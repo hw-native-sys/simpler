@@ -62,6 +62,7 @@ static_assert(kQueueCapacity + 1 <= _POSIX_SEM_VALUE_MAX);
 
 #if defined(SIMPLER_HOST_LOG_TEST_HOOKS)
 std::atomic<void (*)(size_t)> g_after_queue_claim_hook{nullptr};
+std::atomic<void (*)()> g_before_encode{nullptr};
 std::atomic<void (*)()> g_before_gap_wait_hook{nullptr};
 #endif
 
@@ -72,9 +73,34 @@ constexpr size_t kHostSpanAttributesCapacity = SIMPLER_HOST_SPAN_ATTRIBUTES_CAPA
 static_assert(kHostSpanNameCapacity + kHostSpanAttributesCapacity <= _POSIX_PIPE_BUF - 256);
 static_assert(kRecordCapacity >= 2);
 
-struct QueuedRecord {
+struct TextRecord {
     uint32_t size;
     char data[kRecordCapacity];
+};
+
+// The writer may outlive the producer thread and its DSO. Keep both thread
+// identifiers and the original clock sample with owned field bytes.
+struct CapturedSpan {
+    int64_t monotonic_ns;
+    unsigned long thread;
+    long tid;
+    uint64_t invocation_id;
+    uint64_t callable_hash;
+    int32_t depth;
+    int64_t timestamp_ns;
+    int64_t duration_ns;
+    // One extra input byte distinguishes an exact fit from truncation.
+    char name[kHostSpanNameCapacity + 2];
+    char attributes[kHostSpanAttributesCapacity + 2];
+};
+static_assert(sizeof(CapturedSpan) <= kRecordCapacity);
+
+struct QueuedRecord {
+    enum class Kind { Text, Span } kind;
+    union {
+        TextRecord text;
+        CapturedSpan span;
+    };
 };
 
 struct QueueSlot {
@@ -118,14 +144,13 @@ std::string encode_host_span_field(const char *value, size_t capacity, bool attr
     return encoded;
 }
 
-// Renders the timestamp/thread/level prefix, the caller's message, and an
-// optional trailing newline into `buffer`, and returns the length of the whole
-// record. A return value of `capacity` or more means `buffer` holds a truncated
-// record and the caller must replace its tail with the truncation marker.
-size_t format_record(
-    char *buffer, size_t capacity, int64_t monotonic_ns, unsigned long tid, const char *level_tag, const char *func,
-    const char *fmt, va_list args, bool append_newline
+void format_record(
+    TextRecord &record, int64_t monotonic_ns, unsigned long tid, const char *level_tag, const char *func,
+    const char *fmt, va_list args
 ) {
+    char *buffer = record.data;
+    constexpr size_t capacity = sizeof(record.data);
+    const bool append_newline = fmt[0] != '\0' && fmt[strlen(fmt) - 1] != '\n';
     size_t length = 0;
     auto tail = [&]() -> char * {
         return length < capacity ? buffer + length : nullptr;
@@ -139,7 +164,8 @@ size_t format_record(
         func
     );
     if (prefix < 0) {
-        return 0;
+        record.size = 0;
+        return;
     }
     length += static_cast<size_t>(prefix);
 
@@ -158,7 +184,12 @@ size_t format_record(
         }
         length += 1;
     }
-    return length;
+    if (length >= capacity) {
+        buffer[capacity - 2] = '~';
+        buffer[capacity - 1] = '\n';
+        length = capacity;
+    }
+    record.size = static_cast<uint32_t>(length);
 }
 
 bool write_fd(int fd, const char *record, size_t size) {
@@ -201,6 +232,50 @@ long host_trace_tid() {
 #else
     return static_cast<long>(getpid());
 #endif
+}
+
+template <size_t N>
+void copy_span_field(char (&dst)[N], const char *src) {
+    const size_t length = strnlen(src, N - 1);
+    std::memcpy(dst, src, length);
+    dst[length] = '\0';
+}
+
+CapturedSpan capture_span(const SimplerHostSpan &span, int64_t monotonic_ns) {
+    CapturedSpan captured;
+    captured.monotonic_ns = monotonic_ns;
+    captured.thread = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(pthread_self()));
+    captured.tid = host_trace_tid();
+    captured.invocation_id = span.invocation_id;
+    captured.callable_hash = span.callable_hash;
+    captured.depth = span.depth;
+    captured.timestamp_ns = span.timestamp_ns;
+    captured.duration_ns = span.duration_ns;
+    copy_span_field(captured.name, span.name);
+    copy_span_field(captured.attributes, span.attributes ? span.attributes : "");
+    return captured;
+}
+
+void format_span_line(TextRecord &record, const CapturedSpan &span, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    format_record(record, span.monotonic_ns, span.thread, "TIMING", "emit_host_span", fmt, args);
+    va_end(args);
+}
+
+void render_span(TextRecord &record, const CapturedSpan &span) {
+#if defined(SIMPLER_HOST_LOG_TEST_HOOKS)
+    if (auto hook = g_before_encode.load(std::memory_order_acquire)) hook();
+#endif
+    const std::string name = encode_host_span_field(span.name, kHostSpanNameCapacity, false);
+    const std::string attributes = encode_host_span_field(span.attributes, kHostSpanAttributesCapacity, true);
+    format_span_line(
+        record, span,
+        "[STRACE] v=1 pid=%d tid=%ld inv=%" PRIu64 " hid=%" PRIx64 " depth=%d name=%s ts=%" PRId64 " dur=%" PRId64
+        " %s",
+        static_cast<int>(getpid()), span.tid, span.invocation_id, span.callable_hash, span.depth, name.c_str(),
+        span.timestamp_ns, span.duration_ns, attributes.c_str()
+    );
 }
 
 struct HostLogFileSink {
@@ -356,6 +431,24 @@ struct HostLogAsyncSink {
     pid_t pid;
 
     static int enqueue(void *context, SimplerHostLogState *state, const char *record, uint32_t size) {
+        return submit(context, state, size, [&](QueuedRecord &out) {
+            out.kind = QueuedRecord::Kind::Text;
+            out.text.size = size;
+            std::memcpy(out.text.data, record, size);
+        });
+    }
+
+    static int
+    enqueue_span(void *context, SimplerHostLogState *state, const SimplerHostSpan *span, int64_t monotonic_ns) {
+        return submit(context, state, sizeof(CapturedSpan), [&](QueuedRecord &out) {
+            out.kind = QueuedRecord::Kind::Span;
+            out.span = capture_span(*span, monotonic_ns);
+        });
+    }
+
+private:
+    template <class Fill>
+    static int submit(void *context, SimplerHostLogState *state, size_t size, Fill fill) {
         auto *sink = static_cast<HostLogAsyncSink *>(context);
         if (sink == nullptr) {
             atomic_sub_u64(&state->sink_producer_state, 1);
@@ -399,8 +492,7 @@ struct HostLogAsyncSink {
         if (auto hook = g_after_queue_claim_hook.load(std::memory_order_acquire); hook != nullptr) hook(position);
 #endif
 
-        slot->record.size = size;
-        std::memcpy(slot->record.data, record, size);
+        fill(slot->record);
         atomic_add_u64(&state->pending_record_count, 1);
         slot->sequence.store(position + 1, std::memory_order_release);
         sink->queue_size.fetch_add(1, std::memory_order_release);
@@ -409,7 +501,6 @@ struct HostLogAsyncSink {
         return 1;
     }
 
-private:
     void producer_done() {
         // Producers never take the drain waiter's mutex. A waiter polls the
         // atomic producer count at a bounded interval, so it cannot miss this
@@ -461,7 +552,15 @@ private:
             }
             --ready_tokens;
 
-            if (!write_record_now(state, record.data, record.size)) {
+            try {
+                TextRecord rendered;
+                if (record.kind == QueuedRecord::Kind::Span) render_span(rendered, record.span);
+                const auto &line = record.kind == QueuedRecord::Kind::Span ? rendered : record.text;
+                if (!write_record_now(state, line.data, line.size)) {
+                    count_drop(state, SIMPLER_HOST_LOG_DROP_OUTPUT_FAILED);
+                }
+            } catch (...) {
+                // An allocation failure must not stop the writer or strand flush waiters.
                 count_drop(state, SIMPLER_HOST_LOG_DROP_OUTPUT_FAILED);
             }
             atomic_sub_u64(&state->pending_record_count, 1);
@@ -484,7 +583,7 @@ private:
 // binds the process-owned state. Missing binding is therefore observable as an
 // absent module stream rather than output filtered at the wrong threshold.
 SimplerHostLogState g_module_log_state{
-    static_cast<int32_t>(LogLevel::NUL), 0, {}, 0, 0, nullptr, nullptr, 0, 0, 0, {}, 0, 0, 0, 0,
+    static_cast<int32_t>(LogLevel::NUL), 0, {}, 0, 0, nullptr, nullptr, 0, 0, 0, {}, 0, 0, 0, 0, nullptr,
 };
 
 static_assert(std::is_trivial_v<SimplerHostTraceState> && std::is_standard_layout_v<SimplerHostTraceState>);
@@ -656,6 +755,7 @@ bool HostLogger::start_writer() {
     auto *candidate = new (std::nothrow) HostLogAsyncSink(shared);
     if (candidate == nullptr || !candidate->start()) {
         delete candidate;
+        __atomic_store_n(&shared->sink_enqueue_span, nullptr, __ATOMIC_RELEASE);
         atomic_store_enqueue(&shared->sink_enqueue, nullptr);
         atomic_store_pointer(&shared->sink_context, nullptr);
         int32_t claim = -pid;
@@ -670,6 +770,7 @@ bool HostLogger::start_writer() {
     sink_.store(candidate, std::memory_order_release);
     atomic_store_pointer(&shared->sink_context, candidate);
     atomic_store_enqueue(&shared->sink_enqueue, &HostLogAsyncSink::enqueue);
+    __atomic_store_n(&shared->sink_enqueue_span, &HostLogAsyncSink::enqueue_span, __ATOMIC_RELEASE);
     atomic_store_i32(&shared->sink_owner_pid, pid);
     __atomic_fetch_and(&shared->sink_producer_state, ~kProducerStopFlag, __ATOMIC_RELEASE);
     return true;
@@ -694,6 +795,7 @@ bool HostLogger::prepare_to_fork(uint32_t timeout_ms) {
         return false;
     }
 
+    __atomic_store_n(&shared->sink_enqueue_span, nullptr, __ATOMIC_RELEASE);
     atomic_store_enqueue(&shared->sink_enqueue, nullptr);
     atomic_store_pointer(&shared->sink_context, nullptr);
     sink_.store(nullptr, std::memory_order_release);
@@ -812,39 +914,10 @@ const char *HostLogger::level_name(LogLevel level) const {
     return "?";
 }
 
-bool HostLogger::emit(const char *level_tag, const char *func, const char *fmt, va_list args) {
-    const int64_t monotonic_ns = simpler::log::monotonic_now_ns();
-    auto tid = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(pthread_self()));
-
-    const bool append_newline = fmt[0] != '\0' && fmt[strlen(fmt) - 1] != '\n';
-
-    char record[kRecordCapacity];
-    const size_t length =
-        format_record(record, sizeof(record), monotonic_ns, tid, level_tag, func, fmt, args, append_newline);
-    size_t size = length;
-    if (length >= sizeof(record)) {
-        // A bounded record is part of the producer non-blocking contract. Keep
-        // a visible truncation marker and a complete physical log line.
-        record[sizeof(record) - 2] = '~';
-        record[sizeof(record) - 1] = '\n';
-        size = sizeof(record);
-    }
-
-    SimplerHostLogState *shared = state();
+namespace {
+template <class Callback, class... Args>
+bool enqueue_record(SimplerHostLogState *shared, Callback *callback, Args... args) {
     const int32_t pid = static_cast<int32_t>(getpid());
-    const int32_t owner = atomic_load_i32(&shared->sink_owner_pid);
-    const auto current_enqueue = atomic_load_enqueue(&shared->sink_enqueue);
-    void *current_context = atomic_load_pointer(&shared->sink_context);
-    const uint64_t producer_state = atomic_load_u64(&shared->sink_producer_state);
-    if (owner == 0 && current_enqueue == nullptr && current_context == nullptr &&
-        (producer_state & kProducerStopFlag) == 0) {
-        // Hierarchical processes deliberately have no writer until their final
-        // local fork. Preserve initialization records with the synchronous
-        // path; steady-state producers below remain bounded and do no output I/O.
-        if (write_record_now(shared, record, size)) return true;
-        count_drop(shared, SIMPLER_HOST_LOG_DROP_OUTPUT_FAILED);
-        return false;
-    }
     if (!acquire_sink_producer(shared)) {
         count_drop(shared, SIMPLER_HOST_LOG_DROP_NOT_ADMITTED);
         return false;
@@ -854,7 +927,7 @@ bool HostLogger::emit(const char *level_tag, const char *func, const char *fmt, 
         count_drop(shared, SIMPLER_HOST_LOG_DROP_NOT_ADMITTED);
         return false;
     }
-    const auto enqueue = atomic_load_enqueue(&shared->sink_enqueue);
+    const auto enqueue = __atomic_load_n(callback, __ATOMIC_ACQUIRE);
     void *context = atomic_load_pointer(&shared->sink_context);
     if (enqueue == nullptr || context == nullptr) {
         release_sink_producer(shared);
@@ -863,7 +936,32 @@ bool HostLogger::emit(const char *level_tag, const char *func, const char *fmt, 
     }
     // A rejection is attributed by the sink, which is the only side that knows
     // whether the queue was full or the claim budget ran out.
-    return enqueue(context, shared, record, size) != 0;
+    return enqueue(context, shared, args...) != 0;
+}
+
+bool submit_text(SimplerHostLogState *shared, const TextRecord &record) {
+    const int32_t owner = atomic_load_i32(&shared->sink_owner_pid);
+    const auto current_enqueue = atomic_load_enqueue(&shared->sink_enqueue);
+    void *current_context = atomic_load_pointer(&shared->sink_context);
+    const uint64_t producer_state = atomic_load_u64(&shared->sink_producer_state);
+    if (owner == 0 && current_enqueue == nullptr && current_context == nullptr &&
+        (producer_state & kProducerStopFlag) == 0) {
+        // Hierarchical processes deliberately have no writer until their final
+        // local fork. Preserve initialization records with the synchronous
+        // path; steady-state producers below remain bounded and do no output I/O.
+        if (write_record_now(shared, record.data, record.size)) return true;
+        count_drop(shared, SIMPLER_HOST_LOG_DROP_OUTPUT_FAILED);
+        return false;
+    }
+    return enqueue_record(shared, &shared->sink_enqueue, record.data, record.size);
+}
+}  // namespace
+
+bool HostLogger::emit(const char *level_tag, const char *func, const char *fmt, va_list args) {
+    TextRecord record;
+    auto tid = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(pthread_self()));
+    format_record(record, simpler::log::monotonic_now_ns(), tid, level_tag, func, fmt, args);
+    return submit_text(state(), record);
 }
 
 bool HostLogger::emit_ungated(const char *level_tag, const char *func, const char *fmt, ...) {
@@ -910,26 +1008,18 @@ const char *HostLogger::log_directory() const {
 }
 
 void HostLogger::log_host_span(const SimplerHostSpan *span) {
-    if (!is_enabled(LogLevel::TIMING)) return;
-    if (span == nullptr || span->name == nullptr) {
+    if (!is_enabled(LogLevel::TIMING) || span == nullptr || span->name == nullptr) return;
+    const int64_t now = simpler::log::monotonic_now_ns();
+    auto *shared = state();
+    if (__atomic_load_n(&shared->sink_enqueue_span, __ATOMIC_ACQUIRE) != nullptr) {
+        enqueue_record(shared, &shared->sink_enqueue_span, span, now);
         return;
     }
-    const std::string name = encode_host_span_field(span->name, kHostSpanNameCapacity, false);
-    const std::string attributes =
-        encode_host_span_field(span->attributes == nullptr ? "" : span->attributes, kHostSpanAttributesCapacity, true);
 
-    // One record grammar, in one place. Where it lands is the logger's business,
-    // not this emitter's.
-    char record[kRecordCapacity];
-    (void)std::snprintf(
-        record, sizeof(record),
-        "[STRACE] v=1 pid=%d tid=%ld inv=%" PRIu64 " hid=%" PRIx64 " depth=%d name=%s ts=%" PRId64 " dur=%" PRId64
-        " %s",
-        static_cast<int>(getpid()), host_trace_tid(), span->invocation_id, span->callable_hash, span->depth,
-        name.c_str(), span->timestamp_ns, span->duration_ns, attributes.c_str()
-    );
-
-    log(LogLevel::TIMING, "emit_host_span", "%s", record);
+    // Initialization before the final fork and synchronous text-only sinks.
+    TextRecord record;
+    render_span(record, capture_span(*span, now));
+    submit_text(shared, record);
 }
 
 extern "C" __attribute__((visibility("default"))) int simpler_host_log_bind_state(SimplerHostLogState *state) {
@@ -937,6 +1027,9 @@ extern "C" __attribute__((visibility("default"))) int simpler_host_log_bind_stat
 }
 
 #if defined(SIMPLER_HOST_LOG_TEST_HOOKS)
+extern "C" void simpler_host_log_set_span_encode_hook_for_test(void (*before_encode)()) {
+    g_before_encode.store(before_encode, std::memory_order_release);
+}
 extern "C" void simpler_host_log_set_queue_hooks_for_test(void (*after_claim)(size_t), void (*before_gap_wait)()) {
     g_after_queue_claim_hook.store(after_claim, std::memory_order_release);
     g_before_gap_wait_hook.store(before_gap_wait, std::memory_order_release);

@@ -68,6 +68,7 @@ _ARM_CALLABLE_ID = 1
 
 
 @scene_test(level=2, runtime="host_build_graph")
+@pytest.mark.usefixtures("device_strace")
 class TestConcurrentPrepareStressHbg(SceneTestCase):
     """Prepare-while-active stress across two pipeline slots (a2a3 onboard)."""
 

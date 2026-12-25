@@ -455,6 +455,7 @@ def _assert_results(expectations, trace, case_runs, what):
     )
 
 
+@pytest.mark.usefixtures("device_strace")
 class _A2a3TmrEarlyEnqueueBase(SceneTestCase):
     """The submission sequence and its expectations, shared by every class below."""
 

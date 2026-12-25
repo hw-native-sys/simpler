@@ -105,6 +105,64 @@ def test_native_selection_keeps_the_recorded_timestamps_and_only_the_requested_r
     assert not any(e.get("args", {}).get("step_id") is not None for e in trace["traceEvents"])
 
 
+def test_elapsed_stack_keeps_host_bounds_and_chip_flow_endpoints():
+    spans = captured_spans()
+    next(s for s in spans if s.inv == 7 and s.name == "chip.run.runner_run").tid = 201
+    trace = build_host_trace(reversed(spans), run_ids=[7], step_records=submit_records())
+    events = [e for e in trace["traceEvents"] if e["ph"] == "X"]
+    stack = [e for e in events if e["cat"] in {"host_lifetime", "host_device_execution"}]
+    assert [e["name"] for e in stack] == [
+        "step685 / run7 Host call",
+        "step685 / run7 Host runner",
+        "step685 / run7 Chip Execution",
+    ]
+    assert [(e["ts"], e["dur"]) for e in stack] == [(1000, 2550), (1120, 2400), (1200, 2000)]
+    assert [e["args"].get("os_tid") for e in stack] == [200, 201, None]
+    assert all(e["args"]["cpu_utilization_available"] is False for e in stack[:2])
+    [lane] = trace["metadata"]["host_views"]["processes"][-1]["logical_state_tracks"]
+    assert lane > 201 and {e["tid"] for e in stack} == {lane}
+    chip = stack[-1]
+    assert [e["relation"] for e in chip["args"]["incoming_dependencies"]] == ["launch to chip"]
+    assert [e["relation"] for e in chip["args"]["outgoing_dependencies"]] == ["chip to completion observation"]
+    assert all(e["tid"] == lane for e in trace["traceEvents"] if e.get("bind_id") == chip["id"])
+    assert not trace["metadata"]["host_flows"]["ambiguous_tracks"]
+
+
+@pytest.mark.parametrize("missing", ["chip.run", "chip.run.runner_run", "chip.run.runner_run.device_wall"])
+def test_partial_capture_keeps_only_recorded_host_lifetimes(missing):
+    spans = [s for s in captured_spans() if s.inv == 7 and s.name != missing]
+    trace = build_host_trace(spans)
+    lifetimes = [e for e in trace["traceEvents"] if e.get("cat") == "host_lifetime"]
+    assert [e["args"]["source_event_name"] for e in lifetimes] == [
+        name for name in ("chip.run", "chip.run.runner_run") if name != missing
+    ]
+    assert not any(e.get("cat") == "host_device_execution" for e in trace["traceEvents"])
+    assert len(trace["unalignedDeviceSpans"]) == (0 if missing.endswith("device_wall") else 1)
+
+
+def test_equal_boundaries_nest_in_source_order_and_overlapping_invocations_use_separate_lanes():
+    # Physical events put the first pair of lifetime blocks on opposite sides of ID 10.
+    spans = [Span(20, 21, 0, "0", 1, "node.scheduler_loop", n, 1, "") for n in range(9)]
+    for inv, start, dur in [(1, 10, 50), (2, 15, 35), (3, 60, 10)]:
+        spans += [
+            Span(20, 21, inv, "0", 0, "chip.run", start, dur, "run_id=0 dispatch_id=0 slot_id=0 generation=1"),
+            Span(20, 21, inv, "0", 1, "chip.run.runner_run", start, dur, ""),
+        ]
+    trace = build_host_trace(reversed(spans))
+    bars = [e for e in trace["traceEvents"] if e.get("cat") == "host_lifetime"]
+    assert [e["name"] for e in bars] == [f"inv{i} Host {label}" for i in (1, 2, 3) for label in ("call", "runner")]
+    a, b = bars[0]["tid"], bars[2]["tid"]
+    assert a != b and [e["tid"] for e in bars] == [a, a, b, b, a, a]
+    assert not trace["metadata"]["host_flows"]["edges"]
+
+
+def test_host_runner_outside_its_call_cannot_create_false_nesting():
+    spans = captured_spans()
+    next(s for s in spans if s.name == "chip.run").dur = 1
+    with pytest.raises(ValueError, match="outside its chip.run"):
+        build_host_trace(spans)
+
+
 def test_ambiguous_parent_process_does_not_create_a_call_lifetime():
     spans = captured_spans()
     duplicate = copy.deepcopy(next(s for s in spans if s.name == "node.dispatch" and s.inv == 7))
@@ -225,10 +283,17 @@ def test_native_process_selection_excludes_foreign_parent_events_with_reused_run
     assert {e["args"]["os_pid"] for e in trace["traceEvents"] if e.get("ph") == "X"} == {100, 200}
 
 
-def test_missing_launch_omits_only_the_ineligible_chip_observation():
-    spans = [s for s in captured_spans() if not (s.inv == 7 and s.name.endswith("aicpu_launch"))]
+@pytest.mark.parametrize("missing", ["launch", "cycles"])
+def test_incomplete_timing_omits_only_the_ineligible_chip_observation(missing):
+    spans = captured_spans()
+    if missing == "launch":
+        spans = [s for s in spans if not (s.inv == 7 and s.name.endswith("aicpu_launch"))]
+    else:
+        next(s for s in spans if s.inv == 7 and s.is_device).attrs = "clk=dev dev_id=0"
     trace = build_host_trace(spans)
     assert [e["args"]["run_id"] for e in trace["traceEvents"] if e.get("cat") == "host_device_execution"] == [8]
+    assert [s["inv"] for s in trace["unalignedDeviceSpans"]] == [7]
+    assert [e["args"]["run_id"] for e in trace["traceEvents"] if e.get("cat") == "host_lifetime"] == [7, 7, 8, 8]
     assert any(e.get("name") == "run7 Native Prepare" for e in trace["traceEvents"])
 
 

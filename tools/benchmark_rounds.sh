@@ -285,7 +285,7 @@ run_bench() {
     local run_cmd
     if [[ -n "$test_file" ]]; then
         run_cmd=(
-            python3 "$test_file"
+            env SIMPLER_DEVICE_STRACE_ENABLE=1 python3 "$test_file"
             --platform "$PLATFORM" --device "$DEVICE_ID"
             --rounds "$ROUNDS" --skip-golden
         )

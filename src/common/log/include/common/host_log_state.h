@@ -42,8 +42,9 @@ extern "C" {
  * boundary from a child that inherited owner=0; the child
  * starts fresh counters. The high bit of sink_producer_state closes admission;
  * its low bits count callers that may still hold sink_context. Bound private
- * logger copies submit complete records through sink_enqueue without exporting
- * or interposing another ELF symbol.
+ * logger copies submit text or spans through process-owned callbacks. The
+ * callbacks copy all borrowed data before returning. Only the owner formats
+ * queued spans, so unloading a producer cannot invalidate queued work.
  *
  * dropped_record_count is the total; dropped_by_reason attributes it. A total
  * without the breakdown cannot answer the question a reader actually has —
@@ -53,6 +54,7 @@ extern "C" {
  * reports a growth rather than repeating a cumulative figure at every fork.
  */
 struct SimplerHostLogState;
+struct SimplerHostSpan;
 
 /* Why a record never reached the destination. Each drop increments the total and
  * exactly one of these. */
@@ -62,7 +64,7 @@ enum SimplerHostLogDropReason {
     /* kProducerClaimAttempts atomic attempts did not win a position. Distinct
      * from a full queue: the queue had room and contention took the budget. */
     SIMPLER_HOST_LOG_DROP_CLAIM_EXHAUSTED = 1,
-    /* write(2) to the file or to stderr failed. */
+    /* Span encoding or output to the file or stderr failed. */
     SIMPLER_HOST_LOG_DROP_OUTPUT_FAILED = 2,
     /* Admission was closed, or no sink was published to submit to. */
     SIMPLER_HOST_LOG_DROP_NOT_ADMITTED = 3,
@@ -74,6 +76,12 @@ enum SimplerHostLogDropReason {
  * callee, so the caller must not count it again. */
 typedef int (*SimplerHostLogEnqueueFn)(
     void *context, struct SimplerHostLogState *state, const char *record, uint32_t size
+);
+
+/* Called on the producer thread. The process writer owns the queue layout.
+ * Text-only sinks receive the formatted line through sink_enqueue instead. */
+typedef int (*SimplerHostLogEnqueueSpanFn)(
+    void *context, struct SimplerHostLogState *state, const struct SimplerHostSpan *span, int64_t monotonic_ns
 );
 
 typedef struct SimplerHostLogState {
@@ -95,6 +103,7 @@ typedef struct SimplerHostLogState {
     uint64_t trace_key_plus_one;
     uint64_t trace_error_reported;
     uint64_t trace_next_invocation;
+    SimplerHostLogEnqueueSpanFn sink_enqueue_span;
 } SimplerHostLogState;
 
 typedef int (*SimplerHostLogBindStateFn)(SimplerHostLogState *state);

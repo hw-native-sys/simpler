@@ -12,6 +12,6 @@
 #ifndef SIMPLER_COMMON_PLATFORM_ONBOARD_HOST_DEVICE_PHASE_CAPTURE_H
 #define SIMPLER_COMMON_PLATFORM_ONBOARD_HOST_DEVICE_PHASE_CAPTURE_H
 
-bool device_phase_capture_enabled();
+bool device_phase_capture_enabled(bool clock_alignment = false);
 
 #endif  // SIMPLER_COMMON_PLATFORM_ONBOARD_HOST_DEVICE_PHASE_CAPTURE_H

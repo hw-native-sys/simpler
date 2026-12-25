@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "common/device_phase.h"
+#include "host/device_phase_request.h"
 #include "common/module_thread_value.h"
 #include "common/strace.h"
 #include "host/host_clock_alignment_log.h"
@@ -978,24 +979,11 @@ int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, cons
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
-// Runtime gate for device-domain phase emission. SIMPLER_DEVICE_STRACE_ENABLE=0
-// suppresses the device (clk=dev) markers so a deployment can profile host and
-// device independently; any other value (or unset) keeps them on. Host-side
-// [STRACE] spans are unaffected — they ride SIMPLER_HOST_STRACE + the log level.
-// Read once and cached (process-lifetime config knob).
-static bool device_profiling_enabled() {
-    static const bool enabled = [] {
-        const char *v = std::getenv("SIMPLER_DEVICE_STRACE_ENABLE");
-        return v == nullptr || std::strcmp(v, "0") != 0;
-    }();
-    return enabled;
-}
-
 // Emit device-domain phase markers (RunWall + its 4 AICPU subdivisions),
 // mirroring the onboard c_api. Phases never stamped (0 ns) are skipped.
 // STRACE_DEV_SPAN_AT self-compiles to nothing when profiling is off.
-static void emit_device_phase_markers(SimDeviceRunnerBase *runner) {
-    if (!device_profiling_enabled()) return;
+static void emit_device_phase_markers(SimDeviceRunnerBase *runner, uint32_t pipeline_slot) {
+    if (!device_phase_requested(runner->host_clock_alignment_log_required(pipeline_slot))) return;
     if (runner->last_aicore_wall_ns() != 0) {
         STRACE_DEV_SPAN_AT_A(
             "chip.run.runner_run.aicore_wall", 0, static_cast<long long>(runner->last_aicore_wall_ns()), 2,
@@ -1427,7 +1415,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
         emit_native_run_runner_wall(state);
         collect_completion_feedback(state);
-        emit_device_phase_markers(state->runner);
+        emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
         state->clock_alignment_log_required =
             state->runner->host_clock_alignment_log_required(state->descriptor.pipeline_slot);
         const bool pending_outputs = state->runtime != nullptr && state->runtime->has_pending_outputs();
@@ -1580,7 +1568,8 @@ int simpler_finalize_run_with_detail(
                     state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
                 if (validation_rc == 0) validation_rc = release_rc;
             }
-            if (launched && execution_rc == 0 && !state->execution_retired) emit_device_phase_markers(state->runner);
+            if (launched && execution_rc == 0 && !state->execution_retired)
+                emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
         } else {
             validation_rc = attach_rc;
         }

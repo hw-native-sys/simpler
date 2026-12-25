@@ -20,13 +20,8 @@ macro(log_case src)
         LABEL no_hardware ${ARGN})
 endmacro()
 
-log_case(test_host_log_nonblocking.cpp
-    DEFINES SIMPLER_HOST_LOG_TEST_HOOKS=1
-    TIMEOUT 8)
-
-# A dlopened module that compiles the host logger owns a private buffered
-# stream on the shared log file, so unloading it must not strand that buffer.
-# Two such modules, one per case, built from support/ sources.
+# Each consumer binds its private logger to the process writer. Queued
+# records must survive unloading the DSO that submitted them.
 foreach(consumer host_log_unload_consumer host_log_consumer)
     add_library(test_${consumer} SHARED
         ${CMAKE_SOURCE_DIR}/common/support/${consumer}.cpp
@@ -61,6 +56,9 @@ target_include_directories(test_strace_consumer PRIVATE ${log_includes})
 target_compile_options(test_strace_consumer PRIVATE -fvisibility=hidden
     $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>)
 target_link_libraries(test_strace_consumer PRIVATE pthread)
+log_case(test_host_log_nonblocking.cpp
+    DEFINES SIMPLER_HOST_LOG_TEST_HOOKS=1 TEST_STRACE_CONSUMER_PATH="$<TARGET_FILE:test_strace_consumer>"
+    LINK ${CMAKE_DL_LIBS} DEPENDS test_strace_consumer TIMEOUT 8)
 log_case(test_strace_lifetime.cpp
     DEFINES TEST_STRACE_CONSUMER_PATH="$<TARGET_FILE:test_strace_consumer>"
     LINK ${CMAKE_DL_LIBS} DEPENDS test_strace_consumer TIMEOUT 15)

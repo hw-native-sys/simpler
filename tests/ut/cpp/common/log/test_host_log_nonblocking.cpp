@@ -9,26 +9,34 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <csignal>
 #include <atomic>
-#include <chrono>
+#include <csignal>
 #include <condition_variable>
 #include <mutex>
+#include <new>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
+#include "common/strace.h"
 #include "host_log.h"
 
 using simpler::log::LogLevel;
 
 extern "C" void simpler_host_log_set_queue_hooks_for_test(void (*after_claim)(size_t), void (*before_gap_wait)());
+extern "C" void simpler_host_log_set_span_encode_hook_for_test(void (*before_encode)());
 
 namespace {
 
@@ -36,7 +44,8 @@ std::mutex g_gap_mutex;
 std::condition_variable g_gap_cv;
 bool g_first_claimed = false;
 bool g_release_first = false;
-bool g_writer_waiting_for_gap = false;
+std::thread::id g_writer;
+std::atomic<size_t> g_encodes{0};
 
 void pause_first_queue_claim(size_t position) {
     if (position != 0) return;
@@ -50,8 +59,58 @@ void pause_first_queue_claim(size_t position) {
 
 void observe_writer_gap_wait() {
     std::scoped_lock lock(g_gap_mutex);
-    g_writer_waiting_for_gap = true;
+    if (g_writer != std::thread::id{}) return;
+    g_writer = std::this_thread::get_id();
     g_gap_cv.notify_all();
+}
+
+void observe_span_encode() {
+    EXPECT_EQ(std::this_thread::get_id(), g_writer);
+    ++g_encodes;
+}
+
+// A missing first slot keeps all subsequent records queued until submit returns.
+template <typename Submit>
+std::string while_writer_waits_for_gap(Submit submit) {
+    HostLogger &logger = HostLogger::get_instance();
+    EXPECT_TRUE(logger.prepare_to_fork());
+    logger.set_level(LogLevel::TIMING);
+    g_first_claimed = false;
+    g_release_first = false;
+    g_writer = {};
+    g_encodes = 0;
+    simpler_host_log_set_queue_hooks_for_test(pause_first_queue_claim, observe_writer_gap_wait);
+    testing::internal::CaptureStderr();
+    std::thread first([&logger] {
+        logger.log(LogLevel::ERROR, "producer", "first-reserved");
+    });
+    {
+        std::unique_lock<std::mutex> lock(g_gap_mutex);
+        g_gap_cv.wait(lock, [] {
+            return g_first_claimed;
+        });
+    }
+    logger.log(LogLevel::ERROR, "producer", "second-published");
+    {
+        std::unique_lock<std::mutex> lock(g_gap_mutex);
+        g_gap_cv.wait(lock, [] {
+            return g_writer != std::thread::id{};
+        });
+    }
+    simpler_host_log_set_span_encode_hook_for_test(observe_span_encode);
+    submit();
+    EXPECT_EQ(g_encodes.load(), 0u);
+    {
+        std::scoped_lock lock(g_gap_mutex);
+        g_release_first = true;
+    }
+    g_gap_cv.notify_all();
+    first.join();
+    EXPECT_TRUE(logger.flush());
+    EXPECT_TRUE(logger.prepare_to_fork());
+    simpler_host_log_set_queue_hooks_for_test(nullptr, nullptr);
+    simpler_host_log_set_span_encode_hook_for_test(nullptr);
+    return testing::internal::GetCapturedStderr();
 }
 
 }  // namespace
@@ -175,43 +234,99 @@ TEST(HostLogNonblockingTest, QuiescingALiveWriterKeepsTheSynchronousFallback) {
 }
 
 TEST(HostLogNonblockingTest, WriterSleepsWhenAdjacentProducersPublishOutOfOrder) {
-    HostLogger &logger = HostLogger::get_instance();
-    logger.set_level(LogLevel::ERROR);
-    {
-        std::scoped_lock lock(g_gap_mutex);
-        g_first_claimed = false;
-        g_release_first = false;
-        g_writer_waiting_for_gap = false;
-    }
-    simpler_host_log_set_queue_hooks_for_test(pause_first_queue_claim, observe_writer_gap_wait);
+    const auto captured = while_writer_waits_for_gap([] {});
+    EXPECT_LT(captured.find("first-reserved"), captured.find("second-published"));
+    EXPECT_NE(captured.find("second-published"), std::string::npos);
+}
 
-    std::thread first([&logger] {
-        logger.log(LogLevel::ERROR, "producer", "first-reserved");
+TEST(HostLogNonblockingTest, WriterEncodesSpansAfterProducerExitAndConsumerUnload) {
+    auto &owner = HostLogger::get_instance();
+    void *handle = dlopen(TEST_STRACE_CONSUMER_PATH, RTLD_NOW | RTLD_LOCAL);
+    ASSERT_NE(handle, nullptr) << dlerror();
+    auto bind = reinterpret_cast<int (*)(SimplerHostLogState *)>(dlsym(handle, "test_strace_bind"));
+    auto touch = reinterpret_cast<bool (*)()>(dlsym(handle, "test_strace_touch"));
+    ASSERT_NE(bind, nullptr);
+    ASSERT_NE(touch, nullptr);
+    ASSERT_EQ(bind(owner.state()), 0);
+
+    std::string prefix;
+    const auto captured = while_writer_waits_for_gap([&] {
+        std::thread producer([&] {
+            std::ostringstream expected;
+            expected << "[T0x" << std::hex << reinterpret_cast<uintptr_t>(pthread_self()) << std::dec
+                     << "][TIMING] emit_host_span: [STRACE] v=1 pid=" << getpid() << " tid=";
+#if defined(__linux__) && defined(SYS_gettid)
+            expected << syscall(SYS_gettid);
+#else
+            expected << getpid();
+#endif
+            prefix = expected.str();
+            STRACE_CONTEXT(7, 0x1234, 2);
+            char name[] = "chip.run validate";
+            char attrs[] = "result=a\nb";
+            STRACE_HOST_SPAN_AT_A(name, 100, 25, 2, attrs);
+            name[0] = 'x';
+            attrs[0] = 'x';
+            EXPECT_TRUE(touch());
+            STRACE("restored");
+        });
+        producer.join();
+        EXPECT_EQ(dlclose(handle), 0);
+        EXPECT_EQ(owner.pending_records(), 4u);  // The second text record and all three spans.
     });
-    {
-        std::unique_lock<std::mutex> lock(g_gap_mutex);
-        EXPECT_TRUE(g_gap_cv.wait_for(lock, std::chrono::seconds(1), [] {
-            return g_first_claimed;
-        }));
-    }
 
-    std::thread second([&logger] {
-        logger.log(LogLevel::ERROR, "producer", "second-published");
+    EXPECT_EQ(g_encodes.load(), 3u);
+    const auto first =
+        captured.find(prefix + " inv=7 hid=1234 depth=2 name=chip.run%20validate ts=100 dur=25 result=a%0Ab");
+    const auto second = captured.find(prefix + " inv=71 hid=53 depth=2 name=unloaded_consumer ");
+    const auto third = captured.find(prefix + " inv=7 hid=1234 depth=2 name=restored ");
+    EXPECT_LT(first, second) << captured;
+    EXPECT_LT(second, third) << captured;
+    EXPECT_NE(third, std::string::npos) << captured;
+}
+
+TEST(HostLogNonblockingTest, QueueFullDropsSpanWithoutEncodingOrSynchronousFallback) {
+    auto &logger = HostLogger::get_instance();
+    const auto captured = while_writer_waits_for_gap([&] {
+        const auto initial = logger.dropped_records(SIMPLER_HOST_LOG_DROP_QUEUE_FULL);
+        for (size_t i = 0; i < 10000 && logger.dropped_records(SIMPLER_HOST_LOG_DROP_QUEUE_FULL) == initial; ++i)
+            logger.log(LogLevel::ERROR, "producer", "fill");
+        ASSERT_EQ(logger.dropped_records(SIMPLER_HOST_LOG_DROP_QUEUE_FULL), initial + 1);
+        const auto before = logger.dropped_records();
+        const auto pending = logger.pending_records();
+        const SimplerHostSpan rejected{1, 0, 0, 0, 100, 25, "rejected", nullptr};
+        unified_log_host_span(&rejected);
+        EXPECT_EQ(logger.dropped_records(), before + 1);
+        EXPECT_EQ(logger.dropped_records(SIMPLER_HOST_LOG_DROP_QUEUE_FULL), initial + 2);
+        EXPECT_EQ(logger.pending_records(), pending);
     });
-    second.join();
-    {
-        std::unique_lock<std::mutex> lock(g_gap_mutex);
-        EXPECT_TRUE(g_gap_cv.wait_for(lock, std::chrono::seconds(1), [] {
-            return g_writer_waiting_for_gap;
-        })) << "writer did not return to sem_wait for the missing earlier slot";
-        g_release_first = true;
-    }
-    g_gap_cv.notify_all();
-    first.join();
-    simpler_host_log_set_queue_hooks_for_test(nullptr, nullptr);
+    EXPECT_EQ(g_encodes.load(), 0u);
+    EXPECT_EQ(captured.find("[STRACE]"), std::string::npos);
+}
 
+TEST(HostLogNonblockingTest, WriterCountsEncodingFailureAndContinues) {
+    auto &logger = HostLogger::get_instance();
+    ASSERT_TRUE(logger.prepare_to_fork());
+    logger.set_level(LogLevel::TIMING);
+    const auto drops = logger.dropped_records();
+    const auto failures = logger.dropped_records(SIMPLER_HOST_LOG_DROP_OUTPUT_FAILED);
+    testing::internal::CaptureStderr();
+    simpler_host_log_set_span_encode_hook_for_test([] {
+        simpler_host_log_set_span_encode_hook_for_test(nullptr);
+        throw std::bad_alloc();
+    });
+    SimplerHostSpan span{1, 0, 0, 0, 100, 25, "first_span", nullptr};
+    unified_log_host_span(&span);
+    span.name = "second_span";
+    unified_log_host_span(&span);
     EXPECT_TRUE(logger.flush());
-    EXPECT_TRUE(logger.prepare_to_fork());
+    simpler_host_log_set_span_encode_hook_for_test(nullptr);
+    const auto text = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(logger.pending_records(), 0u);
+    EXPECT_EQ(logger.dropped_records(), drops + 1);
+    EXPECT_EQ(logger.dropped_records(SIMPLER_HOST_LOG_DROP_OUTPUT_FAILED), failures + 1);
+    EXPECT_EQ(text.find("first_span"), std::string::npos);
+    EXPECT_NE(text.find("name=second_span "), std::string::npos);
 }
 
 TEST(HostLogNonblockingTest, FullStderrPipeDoesNotStallProducer) {

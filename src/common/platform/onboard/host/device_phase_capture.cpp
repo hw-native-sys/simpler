@@ -11,20 +11,16 @@
 
 #include "device_phase_capture.h"
 
-#include <cstdlib>
-#include <cstring>
-
+#include "host/device_phase_request.h"
 #include "host_log.h"
 #include "profiling_config.h"
 
-bool device_phase_capture_enabled() {
+bool device_phase_capture_enabled(bool clock_alignment) {
 #if SIMPLER_HOST_STRACE
-    static const bool enabled = [] {
-        const char *v = std::getenv("SIMPLER_DEVICE_STRACE_ENABLE");
-        return v == nullptr || std::strcmp(v, "0") != 0;
-    }();
-    return enabled && HostLogger::get_instance().is_enabled(simpler::log::LogLevel::TIMING);
+    return device_phase_requested(clock_alignment) &&
+           HostLogger::get_instance().is_enabled(simpler::log::LogLevel::TIMING);
 #else
+    (void)clock_alignment;
     return false;
 #endif
 }

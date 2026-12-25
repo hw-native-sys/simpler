@@ -225,6 +225,7 @@ def run(args):
         }
         environment = os.environ.copy()
         environment["SIMPLER_HOST_STRACE"] = "1"
+        environment["SIMPLER_DEVICE_STRACE_ENABLE"] = "1"
         environment["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
         logs = (args.output / label / "ascend").resolve()
         logs.mkdir(parents=True, exist_ok=True)

@@ -274,6 +274,7 @@ class Observe:
         assert until(ordered, "device execution order for the observed joined identities")
 
 
+@pytest.mark.usefixtures("device_strace")
 class AutomaticAdmissionScene(SceneTestCase):
     """One fresh Worker per scene, with the cold observation preceding every warm one."""
 

@@ -40,6 +40,7 @@ def _fake_python_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
             EOF
                 exit 0
             fi
+            [[ "${SIMPLER_DEVICE_STRACE_ENABLE:-}" == 1 ]]
             printf '%s\\n' "$*" >> "$FAKE_BENCH_INVOCATIONS"
             """
         )

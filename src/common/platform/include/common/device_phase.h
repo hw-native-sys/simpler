@@ -125,7 +125,7 @@ struct AicoreWorkWindowAccumulator {
 // task-timing records. Zero means the host may skip the tail D2H.
 struct DevicePhaseBufferHeader {
     uint64_t task_timing_tail_used;
-    uint64_t reserved;
+    uint64_t phase_generation;  // Matches the A5 entry that reset this storage. Zero for Host resets.
     AicoreWorkWindow aicore_work;
 };
 
@@ -172,7 +172,7 @@ reduce_aicpu_phase_windows(const AicpuPhaseRecord *buf, int threads, uint64_t *o
 // =============================================================================
 //
 // A fixed tail appended after the AicpuPhaseRecord region in the SAME device
-// buffer (same base pointer and per-run H2D reset). The header controls whether
+// buffer (same base pointer and per-run reset). The header controls whether
 // the host performs the tail's separate post-sync D2H copy.
 // Orchestration tags selected tasks with a slot id 0..NUM_TASK_TIMING_SLOTS-1;
 // the scheduler folds each tagged task's AICPU dispatch/finish cycles into that
@@ -285,9 +285,9 @@ inline const TaskTimingRecord *task_timing_tail_records(const void *buffer_base,
     );
 }
 
-// Initialize one host or simulator mirror before publishing/copying it to the
-// AICPU. Unset dispatches remain distinguishable from a valid cycle value of 0.
-inline void reset_device_phase_buffer(void *buffer_base, int max_threads) {
+// Reset every row, including inactive threads from a previous run. Unset
+// dispatches remain distinguishable from a valid cycle value of zero.
+inline void reset_device_phase_buffer(void *buffer_base, int max_threads, uint32_t generation = 0) {
     if (buffer_base == nullptr) return;
 
     *device_phase_buffer_header(buffer_base) = DevicePhaseBufferHeader{};
@@ -301,6 +301,7 @@ inline void reset_device_phase_buffer(void *buffer_base, int max_threads) {
     for (int i = 0; i < task_timing_buffer_slots(max_threads); ++i) {
         tail[i] = TaskTimingRecord{kPhaseUnset, 0};
     }
+    device_phase_buffer_header(buffer_base)->phase_generation = generation;
 }
 
 // A dispatched-but-incomplete task still makes the tail relevant: the host

@@ -498,6 +498,7 @@ function(add_device_phase_capture_test name host_strace device_strace expected)
             ${SIMPLER_LOG_DIR}/host_log.cpp
         INCLUDES
             ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host
+            ${SIMPLER_COMMON_PLATFORM_DIR}/include
             ${SIMPLER_SRC}/common/task_interface
             ${SIMPLER_LOG_DIR}
             ${SIMPLER_LOG_DIR}/include

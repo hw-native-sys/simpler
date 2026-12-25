@@ -86,7 +86,7 @@ by **independent layers**:
 | ----- | ------- | ------- |
 | Compile-time (does the code exist?) | macros (`SIMPLER_DFX`, `SIMPLER_HOST_STRACE`, `SIMPLER_*_PROFILING`) | umbrella on, sub-tiers off |
 | Per-run (does this run collect X?) | `SIMPLER_DFX_FLAG_*` bitmask via `CallConfig` | none selected |
-| Runtime emission (does it actually emit?) | env (`SIMPLER_DEVICE_STRACE_ENABLE`, log level) | on |
+| Runtime emission (does it actually emit?) | env (`SIMPLER_DEVICE_STRACE_ENABLE`, log level) | Host on, device off |
 | Runtime detail tier | `get_chip_swimlane_level()` | SCHEDULE_TIMING |
 
 Swimlane granularity comes from each call's `CallConfig.enable_chip_swimlane`.
@@ -97,11 +97,11 @@ Opening a host collection window does not publish device configuration, and
 changing the detail tier does not clear retained record queues. The binary
 on/off bit still travels through the existing kernel launch arguments.
 
-`SIMPLER_HOST_STRACE` (compile) gates whether `[STRACE]` markers exist at all;
-`SIMPLER_DEVICE_STRACE_ENABLE` (runtime env) independently gates device-domain
-markers. Onboard device-phase capture also requires the `LOG_TIMING` level to
-be visible. The capture predicate is shared by buffer setup/reset, readback,
-and emission, so disabled markers do not leave marker-only transfers behind.
+`SIMPLER_HOST_STRACE` controls whether the build includes `[STRACE]` markers.
+Set `SIMPLER_DEVICE_STRACE_ENABLE=1` to request device markers. A mixed
+Host/Device swimlane automatically requests the device window for clock
+alignment. Onboard, the same [capture settings](device-phases.md#gating-device-domain-markers)
+govern setup, readback and emission. All markers require visible `TIMING` logs.
 
 ## Reference: the configuration surface
 

@@ -123,6 +123,7 @@ struct PreparedSubmissionStorage {
     std::unique_ptr<RunCompletionFence> fence;
     std::unique_ptr<RunCallerOrder> caller_order;
     void *device_wall{nullptr};
+    uint32_t phase_generation{0};
 };
 
 class CalendarFaultWatch;
@@ -2420,9 +2421,8 @@ protected:
     /**
      * Prepare the device-phase/task-timing buffer for one run, in that run's
      * pipeline slot. Capture-disabled runs publish a null device base.
-     * Enabled runs allocate lazily and snapshot a full reset into pending
-     * launch metadata. Publication queues the reset before either kernel;
-     * its failure rejects launch. Allocation failure disables timing only.
+     * A5 resets the allocation at AICPU entry. Other platforms publish a
+     * reset on the launch stream. Allocation failure disables timing only.
      */
     int ensure_device_wall_buffer(uint32_t pipeline_slot, KernelArgsHelper &kernel_args);
 
@@ -3448,9 +3448,8 @@ protected:
     // below belong to the single run and do not extend that device lifetime.
     // Per-slot readback results; see device_run_timing().
     RunResourceSlots<DeviceRunTiming> device_run_timing_;
-    // An accepted publication arms the slot; retirement consumes its result.
-    // Preparation cannot overwrite an armed slot. Failed publication leaves it
-    // unarmed, so readback cannot misattribute a predecessor's timing.
+    // Only a complete launch arms the slot. Retirement consumes its result
+    // before another preparation can reuse the same storage.
     RunResourceSlots<bool> device_timing_armed_;
     // Keep every unreturned lease available for checked context close, including
     // failed preparations whose native carrier has already been destroyed.

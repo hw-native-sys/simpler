@@ -335,9 +335,9 @@ plus TMR's AICPU `preamble`/`so_load`/`graph_build`
 (`config_validate`/`arena_wire`/`sm_reset` prep sub-phases)/`post_orch`
 subdivision), parse the `[STRACE]` markers with
 `simpler_setup/tools/strace_timing.py` (add `--tree` for the nested view) — see
-[docs/dfx/host-trace.md](../../../docs/dfx/host-trace.md). Same `SIMPLER_HOST_STRACE`
-gate, no extra flag (set `SIMPLER_DEVICE_STRACE_ENABLE=0` to drop only the device
-`clk=dev` markers).
+[docs/dfx/host-trace.md](../../../docs/dfx/host-trace.md). Host markers remain enabled by default.
+`benchmark_rounds.sh` sets `SIMPLER_DEVICE_STRACE_ENABLE=1` for the benchmarked
+process. Set it explicitly for manual runs that need device timing.
 
 ### Single Mode
 

@@ -15,6 +15,8 @@ from typing import Any
 from . import containment
 from .strace_timing import _PIPELINE_IDENTITY_FIELDS, _parsed_attrs
 
+CHIP_CLOCK_FIELDS = {"dev_id", "dev_start_cycle", "dev_end_cycle", "dev_cnt_hz"}
+
 
 def chip_execution_events(spans, invocations, *, origin_ns) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Preserve same-chip counter spacing within the common Host placement bounds."""
@@ -43,8 +45,7 @@ def chip_execution_events(spans, invocations, *, origin_ns) -> tuple[list[dict[s
         attrs = _parsed_attrs(wall)
         if not wall.is_device or not all(type(identity.get(k)) is int for k in _PIPELINE_IDENTITY_FIELDS):
             raise ValueError("chip envelope lacks native identity or device clock")
-        fields = ("dev_id", "dev_start_cycle", "dev_end_cycle", "dev_cnt_hz")
-        if not all(type(attrs.get(k)) is int for k in fields):
+        if not all(type(attrs.get(k)) is int for k in CHIP_CLOCK_FIELDS):
             raise ValueError("chip envelope lacks absolute cycle boundaries")
         first, last, frequency = attrs["dev_start_cycle"], attrs["dev_end_cycle"], attrs["dev_cnt_hz"]
         if frequency <= 0 or last <= first or wall.dur <= 0:

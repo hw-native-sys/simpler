@@ -1567,6 +1567,23 @@ def test_two_frame_stages_b_without_native_prepare_until_a_finalizes():
         harness.close()
 
 
+def test_two_frame_diagnostic_barrier_is_independent_of_host_log_drain(monkeypatch):
+    harness = _TwoFrameLoopHarness()
+    calls = []
+    monkeypatch.setattr(harness.cw, "flush_diagnostics", lambda ms: calls.append(("device", ms)), raising=False)
+    monkeypatch.setattr(worker_mod, "_flush_host_log_or_warn", lambda _context, ms: calls.append(("host", ms)) or False)
+    try:
+        struct.pack_into("Q", harness.buf, worker_mod._OFF_CALLABLE, worker_mod._CTRL_DFX_FLUSH)
+        struct.pack_into("Q", harness.buf, worker_mod._CTRL_OFF_ARG0, 1000)
+        _mailbox_store_i32(harness.mailbox_addr + _OFF_STATE, worker_mod._CONTROL_REQUEST)
+        harness.start()
+        harness.wait_control_state(worker_mod._CONTROL_DONE)
+        assert struct.unpack_from("i", harness.buf, worker_mod._OFF_ERROR)[0] == 0
+        assert calls == [("device", 1000)]
+    finally:
+        harness.close()
+
+
 @pytest.mark.parametrize("chip_swimlane,flushed", [(4, True), (4, False), (0, False)])
 def test_two_frame_swimlane_log_flush_before_completion(monkeypatch, chip_swimlane, flushed):
     entered = threading.Event()

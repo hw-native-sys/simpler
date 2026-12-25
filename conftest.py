@@ -133,6 +133,12 @@ class Network1Peer(typing.NamedTuple):
 
 
 @pytest.fixture
+def device_strace(monkeypatch):
+    """Enable device timestamps before timing tests start their chip workers."""
+    monkeypatch.setenv("SIMPLER_DEVICE_STRACE_ENABLE", "1")
+
+
+@pytest.fixture
 def drain_host_log(tmp_path_factory):
     """Read new host-log output from the process's active sink.
 

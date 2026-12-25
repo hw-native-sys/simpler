@@ -18,7 +18,7 @@ in its own kernel sources. The contract being verified:
       duration — there's no way a real run took zero steady-clock time;
     * the device-domain wall marker
       (``name=chip.run.runner_run.device_wall``) is present with a positive
-      duration on the default SIMPLER_HOST_STRACE build.
+      duration when device timing is explicitly enabled.
 
 Markers reach the unified host logger's active sink.
 """
@@ -104,6 +104,7 @@ def _drive_one_run(platform: str, device_id: int, *, enable_chip_swimlane: bool 
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.manual(["a2a3sim", "a2a3"])
+@pytest.mark.usefixtures("device_strace")
 def test_simpler_run_emits_strace_markers(st_platform, st_device_ids, capfd, drain_host_log):
     _drive_one_run(st_platform, int(st_device_ids[0]))
     err = drain_host_log(capfd)
@@ -121,7 +122,7 @@ def test_simpler_run_emits_strace_markers(st_platform, st_device_ids, capfd, dra
     dev_durs = _strace_durs(err, "chip.run.runner_run.device_wall")
     assert dev_durs, (
         "no device_wall [STRACE] marker found; the AICPU phase buffer readback "
-        "or marker emission regressed on the default SIMPLER_HOST_STRACE build."
+        "or marker emission regressed with device timing enabled."
     )
     assert max(dev_durs) > 0, f"device_wall marker dur must be > 0 ns, got {dev_durs}"
 

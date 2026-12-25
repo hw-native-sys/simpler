@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <set>
 #include <string>
@@ -268,6 +269,29 @@ TEST(HostLogTest, LongHumanRecordFitsPortableAtomicWriteBound) {
     EXPECT_EQ(std::count(captured.err.begin(), captured.err.end(), '\n'), 1);
     EXPECT_EQ(captured.err[captured.err.size() - 2], '~');
     EXPECT_EQ(captured.err.back(), '\n');
+}
+
+TEST(HostLogTest, ProcessFlushIncludesLastChipRunWhileProducerIsIdle) {
+    std::promise<void> emitted, release;
+    std::thread producer;
+    const auto captured = run_with_config(LogLevel::TIMING, [&] {
+        producer = std::thread([&] {
+            STRACE_CONTEXT(7, 0x1234, 0);
+            STRACE_HOST_SPAN_AT_A("chip.run", 100, 25, 0, "run_id=7 dispatch_id=9 slot_id=1 generation=3");
+            emitted.set_value();
+            release.get_future().wait();
+        });
+        emitted.get_future().wait();
+    });
+    release.set_value();
+    producer.join();
+
+    EXPECT_NE(
+        captured.err.find(
+            "inv=7 hid=1234 depth=0 name=chip.run ts=100 dur=25 run_id=7 dispatch_id=9 slot_id=1 generation=3"
+        ),
+        std::string::npos
+    ) << captured.err;
 }
 
 TEST(HostLogTest, HostSpanEscapesDelimitersAndFitsAtomicPipeRecord) {

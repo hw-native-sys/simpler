@@ -127,7 +127,8 @@ def _crossing_tracks(tracks):
 
 def _flow_order(bars, links):
     """Bind legacy JSON flows to laminar slices and order equal-time handoffs."""
-    ordered = sorted(bars, key=lambda e: (round(e["ts"] * 1000), -round(e["dur"] * 1000), e["id"]))
+    # Preserve outer-to-inner input order for identical bounds, even across ID digit changes.
+    ordered = sorted(bars, key=lambda e: (round(e["ts"] * 1000), -round(e["dur"] * 1000)))
     tracks = defaultdict(list)
     groups = defaultdict(list)
     by_id = {event["id"]: event for event in bars}

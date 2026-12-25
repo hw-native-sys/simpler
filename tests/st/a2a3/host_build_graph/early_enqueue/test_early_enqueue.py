@@ -476,6 +476,7 @@ def _swimlane_artifacts(output_prefix):
     return found
 
 
+@pytest.mark.usefixtures("device_strace")
 class _EarlyEnqueueBase(SceneTestCase):
     """Two-run sequence shared by the joined and serial cases."""
 
@@ -1730,4 +1731,7 @@ class TestWorkedCapacityExample(_EarlyEnqueueBase):
 
 
 if __name__ == "__main__":
-    SceneTestCase.run_module(__name__)
+    from simpler_setup.scene_test import _temporary_env
+
+    with _temporary_env({"SIMPLER_DEVICE_STRACE_ENABLE": "1"}):
+        SceneTestCase.run_module(__name__)
