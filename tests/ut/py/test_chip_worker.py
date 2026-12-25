@@ -1471,11 +1471,12 @@ class TestWorkerNativeChip:
             for node in frame_loop.body
             if isinstance(node, ast.FunctionDef) and node.name == "enqueue_held_if_authorized"
         )
-        discard = next(
+        cleanup = [
             node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "discard_unlaunched_ccu"
-        )
+            for node in frame_loop.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name in {"abandon_before_launch", "discard_unlaunched_ccu", "settle_before_launch"}
+        ]
         observation = next(
             node
             for node in ast.walk(frame_loop)
@@ -1509,6 +1510,7 @@ class TestWorkerNativeChip:
             enqueued_held=False,
             prepare_ordered=False,
             ccu_binding=None,
+            cancelled_before_launch=False,
             chip_run=b_run,
             ended_published=False,
             observation_requested=False,
@@ -1541,7 +1543,7 @@ class TestWorkerNativeChip:
         wrapper = ast.FunctionDef(
             name="exercise",
             args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-            body=[ast.parse('shutdown_message = ""').body[0], discard, held_enqueue, activation, observation],
+            body=[ast.parse('shutdown_message = ""').body[0], *cleanup, held_enqueue, activation, observation],
             decorator_list=[],
         )
 

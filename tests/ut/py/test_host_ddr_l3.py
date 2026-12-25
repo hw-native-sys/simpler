@@ -510,10 +510,16 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     from simpler import worker as worker_module  # noqa: PLC0415
 
     tree = ast.parse(inspect.getsource(worker_module._run_chip_main_loop))
-    helper = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "submit_run")
-    activate = next(
-        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "activate_run"
-    )
+    helpers = {
+        "submit_run",
+        "activate_run",
+        "cancel_before_activation",
+        "settle_before_launch",
+        "discard_unlaunched_ccu",
+    }
+    functions: list[ast.stmt] = [
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in helpers
+    ]
     child = group.children[0]
     args = args_for(group.native)
     group.parent.acquire(1, args, 0)
@@ -526,6 +532,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     staged = SimpleNamespace(
         identity=key,
         pending_args=args,
+        chip_run=None,
         cid=1,
         config=CallConfig(),
         provenance=SimpleNamespace(_asdict=lambda: {}),
@@ -581,7 +588,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     )
     if outcome == "materialization-failed":
         namespace["_materialize_chip_task_args"] = Mock(side_effect=ValueError("materialization failed"))
-    exec(compile(ast.Module(body=[helper, activate], type_ignores=[]), "<actual-child-submit>", "exec"), namespace)
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "<actual-child-submit>", "exec"), namespace)
     if outcome == "accepted":
         namespace["submit_run"](staged)
     else:

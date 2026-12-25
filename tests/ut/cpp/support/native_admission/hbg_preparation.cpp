@@ -33,7 +33,7 @@ void record_entry(const ChipTaskArgs &args, OrchContext *&binding, uint32_t outp
     ASSERT_TRUE(orch.submit_dummy_task(task).task_id().is_valid());
     ASSERT_TRUE(orch.graph_end());
     orch.graph_commit();
-    if (!omit_outer_calendar_hash) binding->ops->set_outer_calendar_hash(binding, 0);
+    if (outer_calendar_hash) binding->ops->set_outer_calendar_hash(binding, *outer_calendar_hash);
     binding = nullptr;
     if (auto hook = std::exchange(callback_hook, {})) hook();
     if (refuse_after_callback) control().ceiling = control().bytes;

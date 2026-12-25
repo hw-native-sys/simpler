@@ -283,8 +283,27 @@ Each preparation retains its own generation and resource references.
 arrive dynamically in P and authorize actual data windows. They have separate
 lifetimes and are not interchangeable.
 
-The existing L2 transaction admits activation only after the predecessor's
-ordinary work, asynchronous completion records and CCU streams have retired.
+L2 starts a CCU run set only after the predecessor's ordinary work, asynchronous
+completion records and CCU streams have retired and the local chip run has
+reached `NATIVE_PREPARED`. Activation permission alone can arrive before Host
+orchestration. Resource waits retain the plan without starting missions.
+L2 checks peer cancellation again after preparation. One decision governs
+unlaunched runs, whether Python requests abandonment, native preparation
+raises, or polling delivers a cached result. The cached result determines
+why the run stopped. The rollback proof determines which resources may
+be released.
+
+- A peer cancellation ends just the cancelled entry when neither CCU nor
+  computation started, native rollback is confirmed, and discarding the
+  unstarted set and releasing the Host mappings both succeeded. Publish
+  failure once, keep admission open and deliver earlier results normally.
+- A preparation failure remains the primary error even when cancellation
+  arrives after rollback. A cleanup failure is reported alongside it.
+  Preserve both error codes ahead of optional context in the mailbox.
+- Unconfirmed rollback retains the set and mappings. Failed cleanup
+  retains remaining owners. Both require closing admission and coordinating
+  recovery with peers, as does a failure after launch.
+
 Activation resets and confirms local Events, launches the locally selected
 missions, and publishes each domain's sparse `ccu_id` control table. Missing
 entries fail device lookup. All selected missions belong to one execution collection. The

@@ -24,6 +24,11 @@ def test_held_grant_prepares_before_enqueue_without_authorizing_execution(stale,
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "enqueue_held_if_authorized"
     )
+    prepare = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "request_ordered_preparation"
+    )
     helper.body = [ast.Global(names=node.names) if isinstance(node, ast.Nonlocal) else node for node in helper.body]
     events = []
     staged = SimpleNamespace(
@@ -63,7 +68,9 @@ def test_held_grant_prepares_before_enqueue_without_authorizing_execution(stale,
         _read_run_entry_identity=lambda buffer: staged.identity,
         republish_native_preparation=lambda run: events.append("publish-prepared"),
     )
-    code = compile(ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[])), module.__file__, "exec")
+    code = compile(
+        ast.fix_missing_locations(ast.Module(body=[prepare, helper], type_ignores=[])), module.__file__, "exec"
+    )
     exec(code, context)  # noqa: S102 -- execute the production helper with controlled mailbox observations
     invoke = context["enqueue_held_if_authorized"]
     assert invoke(staged, module._FRAME_STAGED) is not stale

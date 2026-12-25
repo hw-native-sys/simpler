@@ -44,6 +44,7 @@
 #include "context_preparation.h"
 #include "callable.h"
 #include "fixture.h"
+#include "host_log.h"
 #include "executor_elf.h"
 #include "native_run_context.h"
 #include "host/raii_scope_guard.h"
@@ -3986,7 +3987,7 @@ TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsE
         (platform == "a5" || platform == "a5sim") && std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
     if (a5_hbg) ASSERT_NO_FATAL_FAILURE(runner.attach_image());
 
-    omit_outer_calendar_hash = true;
+    outer_calendar_hash.reset();
     for (int32_t mode :
          {CallConfig::kCalendarPgoDefault, CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
         SCOPED_TRACE(mode);
@@ -4018,7 +4019,7 @@ TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsE
             0
         );
 
-        omit_outer_calendar_hash = false;
+        outer_calendar_hash = 0;
         Attempt explicit_zero(runner, 0, 14);
         EXPECT_EQ(
             simpler_run(
@@ -5175,6 +5176,14 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
             return notifications.acquire(*out, count, purpose, slot, has_retirable_predecessor(slot));
         }
     };
+    constexpr uint64_t low = 7;
+    constexpr uint64_t high = (uint64_t{1} << 63) | low;
+    auto &log = HostLogger::get_instance();
+    const auto saved_level = static_cast<simpler::log::LogLevel>(log.level());
+    auto restore = RAIIScopeGuard([&] {
+        log.set_level(saved_level, true);
+    });
+    log.set_level(simpler::log::LogLevel::INFO, true);
     for (const auto &[automatic, cancel] :
          {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
         SCOPED_TRACE(automatic);
@@ -5188,13 +5197,19 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
         Attempt first(runner, 0, 10), next(runner, 1, 20);
         first.args.tensor(0).address_space = AddressSpace::DEVICE;
         first.args.tensor(0).transfer = TensorTransfer::NONE;
+        outer_calendar_hash = 0;
         ASSERT_EQ(first.prepare(), 0);
         ASSERT_GT(runner.notifications.counts.allocated, 0u);
         runner.notifications.counts.capacity_limit = runner.notifications.counts.allocated;
         ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+        const uint64_t waiting_key = automatic ? high : low;
+        const uint64_t replacement_key = automatic ? low : high;
+        outer_calendar_hash = waiting_key;
         NativeRunDescriptor previous{}, current{};
         ASSERT_EQ(next.prepare(&previous), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
         ASSERT_TRUE(next.empty());
+        // Only a new bind after cancellation may observe this change.
+        outer_calendar_hash = replacement_key;
         ASSERT_NE(runner.get_prepare_plan(1), nullptr);
         // The parked graph still names its HOST tensor backing.
         const auto saved = runner.plan(1).run;
@@ -5212,7 +5227,19 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
             EXPECT_EQ(runner.get_prepare_plan(1), nullptr);
         }
         ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
-        ASSERT_EQ(next.prepare(), 0);
+        // A plan can be cached before the counter wait. Only the successful bind reports the key it selected.
+        ASSERT_TRUE(log.flush());
+        testing::internal::CaptureStderr();
+        const int result = next.prepare();
+        EXPECT_TRUE(log.flush());
+        const auto messages = testing::internal::GetCapturedStderr();
+        ASSERT_EQ(result, 0) << messages;
+        const std::string marker = "kind=outer key=";
+        const auto key = messages.find(marker);
+        ASSERT_NE(key, std::string::npos) << messages;
+        EXPECT_EQ(
+            std::stoull(messages.substr(key + marker.size(), 16), nullptr, 16), cancel ? replacement_key : waiting_key
+        ) << messages;
         EXPECT_EQ(callbacks, baseline + (cancel ? 3 : 2));
         EXPECT_EQ(runner.get_prepare_plan(1), nullptr);
         ASSERT_EQ(simpler_launch_run(&runner, next.storage), 0);
