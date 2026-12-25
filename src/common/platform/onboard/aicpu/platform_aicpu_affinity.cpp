@@ -39,15 +39,18 @@ simpler::AffinityTlsKey &affinity_tls_key() {
     return value;
 }
 simpler::AffinityBindingCohort binding_cohort;
-}  // namespace
-extern "C" __attribute__((visibility("default"))) int platform_aicpu_affinity_bind_thread(int32_t *cell) {
-    const int error = affinity_tls_key().bind(cell);
+
+void report_binding_error(int error, int32_t *cell) {
     if (error == ENOSPC)
         LOG_ERROR(
             "AICPU affinity record pool exhausted: all %d records are checked out", simpler::kAffinityRecordPoolSize
         );
-    else if (error != 0)
-        LOG_ERROR("AICPU affinity TLS binding failed: pthread error=%d cell=%p", error, static_cast<void *>(cell));
+    else LOG_ERROR("AICPU affinity TLS binding failed: pthread error=%d cell=%p", error, static_cast<void *>(cell));
+}
+}  // namespace
+extern "C" __attribute__((visibility("default"))) int platform_aicpu_affinity_bind_thread(int32_t *cell) {
+    const int error = affinity_tls_key().bind(cell);
+    if (error != 0) report_binding_error(error, cell);
     return error;
 }
 
@@ -56,22 +59,19 @@ extern "C" __attribute__((visibility("default"))) int platform_aicpu_affinity_bi
 // =============================================================================
 //
 // All `total_launched` threads enter, each reads sched_getcpu() and reports
-// to s_filter_thread_cpu[]. After the barrier, the CAS-winner classifies:
-// for each report, look up cpu_id in `allowed_cpus[]`; if found, the thread
-// survives and gets exec_idx = index in allowed_cpus[]. Misses are dropped.
+// to s_filter_thread_cpu[]. The last publisher assigns execution roles:
+// match each allowed CPU once, then fill missing roles in report order.
+// Callbacks without a role still participate in initialization and cleanup.
 
 // Per-launch barrier + classification state.
 // Two counters: s_filter_claim hands out a unique slot via fetch_add so each
 // thread writes to a distinct s_filter_thread_cpu[idx]. s_filter_published
-// is bumped (release) AFTER the cpu write — the classification barrier
-// waits on the publish counter (acquire), so when it equals total_launched
-// every thread's cpu write is visible. A single counter cannot do this:
+// is bumped after the CPU write. The last publisher acquires all earlier
+// reports before assigning roles. A single counter cannot do this:
 // if the barrier waits on the same counter that fetch_add already moved,
 // the cpu store between fetch_add and the barrier check is unordered.
 static std::atomic<int32_t> s_filter_claim{0};
 static std::atomic<int32_t> s_filter_published{0};
-static std::atomic<int32_t> s_filter_classify_init{0};
-static std::atomic<int32_t> s_filter_classify_ready{0};
 static std::atomic<int32_t> s_filter_cleanup{0};
 static int32_t s_filter_thread_cpu[MAX_GATE_THREADS];
 static int32_t s_filter_thread_exec_idx[MAX_GATE_THREADS];
@@ -111,18 +111,10 @@ static bool filter_gate_impl(
         s_filter_logical_counts[idx] = valid ? allowed_count : -1;
     }
 
-    // Publish: release-ordered increment ensures the s_filter_thread_cpu[idx]
-    // store above is visible to any thread that observes the new published
-    // value via acquire load.
-    s_filter_published.fetch_add(1, std::memory_order_release);
-    // Barrier: wait until every launched thread has published its cpu.
-    while (s_filter_published.load(std::memory_order_acquire) < total_launched) {}
-
-    // One thread classifies for everyone.
-    int32_t expected = 0;
-    if (s_filter_classify_init.compare_exchange_strong(
-            expected, 1, std::memory_order_acq_rel, std::memory_order_acquire
-        )) {
+    // The last publisher acquires every CPU report and initializes once.
+    // Other callbacks can install TLS while they wait for classification.
+    // The initializer may use TLS itself, so its owner prepares after it returns.
+    if (s_filter_published.fetch_add(1, std::memory_order_acq_rel) + 1 == total_launched) {
         for (int32_t i = 0; i < total_launched && i < MAX_GATE_THREADS; ++i)
             s_filter_thread_exec_idx[i] = -1;
         s_filter_entry_status = 0;
@@ -192,20 +184,23 @@ static bool filter_gate_impl(
             const int32_t init_status = native->initialize(native->context);
             if (init_status != 0) s_filter_entry_status = init_status;
         }
-        s_filter_classify_ready.store(1, std::memory_order_release);
     }
 
-    while (s_filter_classify_ready.load(std::memory_order_acquire) == 0) {}
+    simpler::AffinityTlsRecord *record = nullptr;
+    const int bind_error = affinity_tls_key().prepare(record);
+    if (bind_error != 0) {
+        report_binding_error(bind_error, &s_filter_thread_exec_idx[idx]);
+        binding_cohort.record(bind_error);
+    }
 
-    binding_cohort.record(platform_aicpu_affinity_bind_thread(&s_filter_thread_exec_idx[idx]));
-    bool survive = affinity_tls_key().value() >= 0 && (native == nullptr || s_filter_entry_status == 0);
-
-    // Every participant copies the error before the last participant resets it.
-    // Native initialization still runs on failure so every callback can retire.
+    // The classifier joins this barrier after initialization. It publishes
+    // the slot values and status together with all participants' TLS errors.
     const int error = binding_cohort.arrive_and_read(total_launched);
     if (error_out) *error_out = error;
-    survive = survive && error == 0;
-    if (!survive) affinity_tls_key().invalidate();
+    const bool survive =
+        error == 0 && (native == nullptr || s_filter_entry_status == 0) && s_filter_thread_exec_idx[idx] >= 0;
+    if (survive) record->attach(&s_filter_thread_exec_idx[idx]);
+    else affinity_tls_key().invalidate();
     if (result != nullptr) *result = {idx, error != 0 ? -1 : s_filter_entry_status, survive};
 
     // Reset gate state after the last thread has read its result.
@@ -213,8 +208,6 @@ static bool filter_gate_impl(
         binding_cohort.reset_after_readers();
         s_filter_claim.store(0, std::memory_order_release);
         s_filter_published.store(0, std::memory_order_release);
-        s_filter_classify_init.store(0, std::memory_order_release);
-        s_filter_classify_ready.store(0, std::memory_order_release);
         s_filter_cleanup.store(0, std::memory_order_release);
     }
 

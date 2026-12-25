@@ -28,6 +28,11 @@ namespace simpler {
 struct AffinityTlsRecord {
     int32_t *cell{nullptr};  // cell updated by publish(); nullptr while unbound
     int32_t value{-1};       // identity returned while cell is bound
+
+    void attach(int32_t *identity) {
+        cell = identity;
+        value = *identity;
+    }
 };
 
 // Two records per gate participant. MAX_GATE_THREADS covers the launch budget;
@@ -51,9 +56,18 @@ public:
     // observable per launch.
     int bind(int32_t *cell) {
         if (cell == nullptr) return unbind();
+        AffinityTlsRecord *record = nullptr;
+        const int error = prepare(record);
+        if (error == 0) record->attach(cell);
+        return error;
+    }
+
+    // Install the thread's record without reading a classification slot. Only
+    // the owning thread may attach a cell after a successful prepare.
+    int prepare(AffinityTlsRecord *&record) {
         const int key_error = ensure_key();
         if (key_error != 0) return key_error;
-        AffinityTlsRecord *record = record_ptr();
+        record = record_ptr();
         bool fresh = false;
         if (record == nullptr) {
             record = checkout_record();
@@ -63,10 +77,9 @@ public:
         const int set_error = pthread_setspecific(key_, record);
         if (set_error != 0) {
             if (fresh) return_record(record);
+            record = nullptr;
             return set_error;
         }
-        record->cell = cell;
-        record->value = *cell;
         return 0;
     }
 
@@ -123,29 +136,32 @@ private:
         return 0;
     }
 
+    // A failed unbind leaves the record owned by the original thread, even
+    // when another callback gets the same gate index on the next launch.
     AffinityTlsRecord *checkout_record() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (int i = 0; i < kAffinityRecordPoolSize; ++i) {
-            if (!in_use_[i]) {
-                in_use_[i] = true;
-                records_[i] = AffinityTlsRecord{};
-                return &records_[i];
+        uint32_t available = available_.load(std::memory_order_relaxed);
+        while (available != 0) {
+            const uint32_t remaining = available & (available - 1);
+            if (available_.compare_exchange_weak(
+                    available, remaining, std::memory_order_acquire, std::memory_order_relaxed
+                )) {
+                return &records_[__builtin_ctz(available)];
             }
         }
         return nullptr;
     }
 
     void return_record(AffinityTlsRecord *record) {
-        if (record < records_ || record >= records_ + kAffinityRecordPoolSize) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        in_use_[static_cast<int>(record - records_)] = false;
+        // The next successful checkout acquires all prior writes to this slot.
+        available_.fetch_or(uint32_t{1} << (record - records_), std::memory_order_release);
     }
 
     pthread_key_t key_{};
     std::atomic<bool> ready_{false};
     std::mutex mutex_;
     AffinityTlsRecord records_[kAffinityRecordPoolSize]{};
-    bool in_use_[kAffinityRecordPoolSize]{};
+    static_assert(kAffinityRecordPoolSize <= 32);
+    std::atomic<uint32_t> available_{(uint64_t{1} << kAffinityRecordPoolSize) - 1};
 };
 
 // Backend classification remains separate. Every advertised participant must
