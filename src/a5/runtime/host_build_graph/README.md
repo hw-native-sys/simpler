@@ -665,11 +665,21 @@ kernel start, output barrier completion, defer registration, and defer
 settlement. These samples distinguish physical lane occupancy from logical
 completion.
 
-The Host scores the sampled placement and up to nine candidate calendars. The
-candidates cover submission order, wait-aware priority, backfill, and vector
-placement variants. Backfill can fill an idle interval with ready work of the
-same resource class while preserving the selected task's estimated start and
-placements. For phases containing synchronized MIX tasks (`sync_start`), both
+The Host compares the sampled placement with up to ten placement variants
+and can then refine vector lanes using the measured start times. The variants
+cover submission order, wait-aware priority, backfill, vector batches and
+independent MIX blocks. Backfill can fill an idle interval with ready work of
+the same resource class while preserving the selected task's estimated start
+and placements.
+
+For a barrier-eligible full-width 1C2V task without `sync_start` or deferred
+completion, the `mix_blocks` candidate places each block on the earliest
+available cluster. A cluster can run multiple blocks while another is busy.
+Each block keeps its local MIX join. The Host derives waits and barriers from
+the resulting layout and selects the candidate only if it lowers the protocol
+score. Cross-phase placement also considers this candidate.
+
+For phases containing synchronized MIX tasks (`sync_start`), both
 intra-phase training and cross-phase placement restrict candidates to the
 whole-wave `submission` placement (retaining the cold placement if rejected),
 reserve full-width synchronized MIX starts from their true dependency-ready

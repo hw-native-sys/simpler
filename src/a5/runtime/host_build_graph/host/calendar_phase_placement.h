@@ -15,7 +15,6 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -140,27 +139,18 @@ inline uint64_t score_ordinary_phase(
         }
         consider(plan);
     };
-    if (calendar_allows_training_variant("submission", has_start_cohorts)) {
-        CalendarPlan submission;
-        auto options = calendar_training_placement_options({}, has_start_cohorts);
+    std::vector<CalendarRowCost> weights;
+    const bool can_rank =
+        !has_start_cohorts && calendar_placement_costs(phase.tasks, clusters, costs, calendar_priority_costs, &weights);
+    for (const auto &variant : calendar_training_variants) {
+        if (!variant.score_phase_moves || !variant.applies_to(phase.tasks, clusters, has_start_cohorts)) continue;
+        const bool ranked = variant.placement.ranking == CalendarPriority::WORK_AND_WAIT;
+        if (ranked && !can_rank) continue;
+        CalendarPlan candidate;
+        auto options = calendar_training_placement_options(variant.placement, has_start_cohorts);
         options.resource_index = &resource_index;
-        if (build_static_calendar(phase.tasks, clusters, costs, &submission, options)) consider_candidate(submission);
-    }
-    if (calendar_allows_training_variant("wait_aware", has_start_cohorts) ||
-        calendar_allows_training_variant("vector_4", has_start_cohorts)) {
-        std::vector<CalendarRowCost> weights;
-        if (calendar_placement_costs(phase.tasks, clusters, costs, calendar_priority_costs, &weights)) {
-            for (const auto &variant : calendar_training_variants) {
-                if (std::string_view(variant.name) != "wait_aware" && std::string_view(variant.name) != "vector_4")
-                    continue;
-                if (!calendar_allows_training_variant(variant.name, has_start_cohorts)) continue;
-                CalendarPlan candidate;
-                auto options = calendar_training_placement_options(variant.placement, has_start_cohorts);
-                options.resource_index = &resource_index;
-                if (build_static_calendar(phase.tasks, clusters, weights, &candidate, options))
-                    consider_candidate(candidate);
-            }
-        }
+        if (build_static_calendar(phase.tasks, clusters, ranked ? weights : costs, &candidate, options))
+            consider_candidate(candidate);
     }
     return best < INVALID_PHASE_SCORE - ordinary_phase_boundary ? best + ordinary_phase_boundary : INVALID_PHASE_SCORE;
 }

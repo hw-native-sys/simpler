@@ -684,12 +684,18 @@ inline bool calendar_has_start_cohorts(const std::vector<TaskInput> &tasks) {
     return std::any_of(tasks.begin(), tasks.end(), calendar_start_cohort);
 }
 
+inline bool calendar_can_split_mix(const TaskInput &task, CalendarBarrierKind kind) {
+    return kind == CalendarBarrierKind::Mix && task.block_num > 1 && !task.sync_start && !task.may_defer &&
+           !task.inline_completed;
+}
+
 struct CalendarPlacementOptions {
     CalendarBlockOrder block_order{CalendarBlockOrder::SUBMISSION};
     uint64_t priority_window_cycles{0};
     CalendarPriority ranking{CalendarPriority::LONGEST_ROW};
     bool fill_wait_gaps{false};
     uint32_t independent_vector_batches{1};
+    bool independent_mix_blocks{false};
     uint64_t side_branch_window{0};
     bool stable_mix_blocks{false};
     bool reserve_mix_cohort_start{false};
@@ -990,8 +996,9 @@ inline bool build_static_calendar(
         const auto capacity = !task.is_mix && task.core_type_index == 1 ? 2U * cluster_count : cluster_count;
         const bool one_wave = costs.empty() && !task.has_predicate && !task.may_defer && blocks <= capacity;
         uint32_t width = task.sync_start || one_wave || kind != CalendarBarrierKind::None ? blocks : 1U;
-        // Independent vector blocks retain their logical block numbers. The
-        // image builder derives whole-wave barriers from the resulting layout.
+        // Width counts blocks. Each MIX block still occupies all its roles on one cluster.
+        // The image builder derives whole-wave barriers from the resulting layout.
+        if (options.independent_mix_blocks && !costs.empty() && calendar_can_split_mix(task, kind)) width = 1;
         if (options.independent_vector_batches > 1 && kind == CalendarBarrierKind::Vector && !task.sync_start &&
             !task.has_predicate && !task.may_defer && blocks % options.independent_vector_batches == 0) {
             width = blocks / options.independent_vector_batches;
