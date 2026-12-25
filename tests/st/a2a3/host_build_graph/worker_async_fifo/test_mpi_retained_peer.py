@@ -308,11 +308,10 @@ def _nested_peer(orch, args, cfg):
 @pytest.mark.direct_mpi
 @pytest.mark.precompile(prepare=_peer_read)
 @pytest.mark.manual(["a2a3"])
-@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.requires_capability("a3_fabric")
 @pytest.mark.parametrize("submission", _SUBMISSIONS)
 def test_mpi_two_root_requests_one_subtree(st_platform, st_device_ids, require_mpi, monkeypatch, submission):
     require_mpi(native=True, default_mpich=True)
-    fabric.require_a3_fabric(st_device_ids[0])
     chip = _peer_read(st_platform)
     _observe_ranks(monkeypatch, Path(__file__).parent)
     leaves = [WorkerSpec(2, device_id=int(device)) for device in st_device_ids]
