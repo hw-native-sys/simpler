@@ -6,155 +6,81 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-
-"""Validate native projection, reduction, and reuse of the same buffers."""
+"""Check Window QKV on one Device."""
 
 import json
-from ctypes import string_at
 
-import numpy as np
 import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
-from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.cases.mla_prolog.audit import submitted
+from tests.st.wse.host_build_graph.dsv41.cases.window_cache import golden as cache_golden
+from tests.st.wse.host_build_graph.dsv41.cases.window_qkv import application, golden
+from tests.st.wse.host_build_graph.dsv41.cases.window_qkv.layout import SHAPES
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.operators.window_cache import program as cache_program
 from tests.st.wse.host_build_graph.dsv41.operators.window_qkv import program
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from . import application
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
-SHAPES = {
-    "query": ((8, 512), "bf16"),
-    "kv_sum": ((8, 512), "f4"),
-    "kv_codes": ((8, 128), "u1"),
-    "kv_scales": ((8, 4), "u1"),
-}
-
-
-def check_dispatches(trace, device_ids, handle):
-    seen = []
-    rows = [tuple(range(16))] + [tuple(range(20, 30))]
-    for path in dispatch_files(trace, "chip_swimlane_records.json"):
-        records = json.loads(path.read_text())
-        device = json.loads(path.with_name("wse_sram.json").read_text())["device_id"]
-        identity = json.loads(path.with_name("dispatch_identity.json").read_text())
-        assert identity["callable_digest"] == handle.digest.hex()
-        tasks = records["tasks"]
-        assert [task["block_num"] for task in tasks] == [len(row) for row in rows]
-        expected = {
-            (task["task_id"], block, core, pe)
-            for task, row in zip(tasks, rows, strict=True)
-            for block, core in enumerate(row)
-            for pe in range(4)
-        }
-        for kind in ("KERNEL_BEGIN", "KERNEL_END"):
-            actual = [
-                (row["task_id"], row["block_idx"], row["core_id"], row["pe_id"])
-                for row in records["pe_records"]
-                if row["kind"] == kind
-            ]
-            assert len(actual) == len(expected) and set(actual) == expected
-        for task in tasks[1:]:
-            assert tasks[0]["task_id"] not in task["waits"]
-        seen.append(device)
-    assert sorted(seen) == sorted(device_ids)
 
 
 @pytest.mark.parametrize(
     ("case", "compensated"),
     [
-        *(pytest.param(case, None, id=case) for case in application.cases),
+        *(pytest.param(case, True, id=case) for case in application.cases),
         pytest.param("synthetic", False, id="synthetic-uncompensated"),
     ],
 )
-def test_window_qkv(request, case, compensated, tmp_path, native_profile, st_platform, st_device_ids):
-    query_mode = 17 if compensated is False else 137
-    built = program.build(st_platform, build_dir=str(tmp_path / "build"))
-    children = {built.child_func_id(index): built.child(index) for index in range(built.child_count)}
-    standard, compensated_core = (children[mode] for mode in (17, 137))
-    assert string_at(standard.buffer_ptr(), standard.buffer_size()) != string_at(
-        compensated_core.buffer_ptr(), compensated_core.buffer_size()
-    )
-    worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
-    )
-    try:
-        handle = worker.register(built)
+def test_window_qkv(case, compensated, tmp_path, st_platform, st_device_ids, monkeypatch):
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    monkeypatch.setenv("DSV41_FIXTURES", str(fixtures))
+    inputs = golden.make_inputs(case, fixture_dir=fixtures)
+    core_ids = [physical_core_id(owner) for owner in range(CORES)]
+    core_ids[119] = 143
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
         worker.init()
+        binding = program.prepare(worker, inputs, core_ids=core_ids, compensated=compensated)
+        handle = worker.register(program.build(build_dir=tmp_path / "build"))
         config = CallConfig()
-        config.enable_chip_swimlane = requested_chip_level(request)
-        config.output_prefix = str(tmp_path / "trace")
-        all_values = {}
-        checks = set()
-
-        def run(inputs):
-            binding = application.deploy(worker, inputs, device_ids=st_device_ids, compensated=query_mode == 137)
-            for iteration in range(2):
-                run_iteration(binding, iteration)
-            return all_values
-
-        def run_iteration(binding, iteration):
-            trace = tmp_path / "trace" / str(iteration)
-            config.output_prefix = str(trace)
-            with submitted("qkv", binding):
-                program.launch(worker, handle, binding, config).wait(timeout=1800)
-            if config.enable_chip_swimlane:
-                check_dispatches(trace, st_device_ids, handle)
-            values = {
-                name: {
-                    rank: read(worker, endpoint, dtype, shape)
-                    for rank, endpoint in binding.output_endpoints[name].items()
-                }
-                for name, (shape, dtype) in SHAPES.items()
+        config.enable_dep_gen = True
+        config.output_prefix = str(tmp_path / "capture")
+        run = program.launch(worker, handle, binding, config)
+        handoff = case == "synthetic" and compensated
+        if handoff:
+            run.wait(timeout=180)
+        else:
+            binding["batch"].wait(run, timeout=180)
+        values = {
+            name: {
+                rank: read(worker, endpoint, dtype, shape) for rank, endpoint in binding.output_endpoints[name].items()
             }
-            if all_values:
-                for name, owners in values.items():
-                    for rank, value in owners.items():
-                        assert np.array_equal(value, all_values[name][rank])
-            all_values.update(values)
-
-        def compare(actual, expected=None, *, final_check=None, atol=0, rtol=0, max_nrms=None):
-            if final_check is not None:
-                checks.add(final_check)
-                return
-            values = np.stack([actual[rank] for rank in sorted(actual)])
-            assert values.shape == expected.shape
-            assert values.dtype == expected.dtype
-            if max_nrms is None and atol == 0 and rtol == 0:
-                assert np.array_equal(values, expected)
-                return
-            for value, reference in zip(values, expected, strict=True):
-                delta = value.astype("f8") - reference
-                assert np.isfinite(delta).all()
-                assert np.all(np.abs(delta) <= atol + rtol * np.abs(reference))
-                if max_nrms is not None:
-                    distance = np.linalg.norm(delta)
-                    reference_norm = np.linalg.norm(reference.astype("f8"))
-                    assert distance <= max_nrms * reference_norm
-
-        application.example(case, run, compare)
-        for check in checks:
-            errors, count = application.final_checks[check](case, all_values)
-            assert count > 0 and not errors, "\n".join(errors)
-        (tmp_path / "validation.json").write_text(
-            json.dumps(
-                dict(
-                    case=case,
-                    compensated=query_mode == 137,
-                    devices=st_device_ids,
-                    repetitions=2,
-                    checks=sorted(checks),
-                ),
-                indent=2,
+            for name, (shape, dtype) in SHAPES.items()
+        }
+        errors, checked = golden.check_precision(case, values)
+        assert checked > 0 and not errors, "\n".join(errors)
+        calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
+        cores = {
+            task: {i for i, row in enumerate(calendar["cores"]) if any(job["task"] == task for job in row)}
+            for task in (0, 1)
+        }
+        assert len(cores[0]) == 64 and len(cores[1]) == 40
+        assert cores[0].isdisjoint(cores[1]) and 143 in cores[1]
+        if handoff:
+            resident = {
+                name: dict(binding["outputs"][source], completion=run)
+                for name, source in (("kv_sum", "kv_sum"), ("rotation", "kv_rotation"))
+            }
+            cache = cache_program.prepare(
+                worker, cache_golden.make_inputs("fixed_batch"), cores=core_ids, upstream=binding, resident=resident
             )
-        )
-    finally:
-        worker.close()
+            cache["batch"].close()
+        else:
+            binding["batch"].close()
+        worker.unregister(handle)

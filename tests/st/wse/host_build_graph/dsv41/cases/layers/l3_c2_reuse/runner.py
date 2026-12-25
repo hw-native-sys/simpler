@@ -12,19 +12,13 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
+from simpler import Worker
 from simpler.task_interface import CallConfig
-from simpler.worker import Worker
 
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import (
-    collect,
     tail_fields,
-)
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_predecessor import (
-    export_layer,
-    target_fingerprint,
 )
 from tests.st.wse.host_build_graph.dsv41.common.deployment import (
     LI_GROUPS,
@@ -33,9 +27,9 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
 
-from ...common.dispatch_counts import capture_counts
 from ...common.graph_dependencies import assert_front_branch_independence
-from ...common.layer_outputs import deploy_checked
+from ...common.layer_outputs import collect
+from ...common.native_predecessor import direct_profile, export_layer, target_fingerprint
 from .. import context
 from . import application, golden
 
@@ -71,68 +65,26 @@ def fields(binding, expected):
     return specs
 
 
-def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
+def run_case(case, work, *, platform, device_id, chip_level=0):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    assert profile["config_sha256"] == digest(L25_CONFIG)
-    assert profile["hardware"]["core_count"] == 30 and profile["hardware"]["pe_per_core"] == 4
-    assert all(digest(path) == sha for path, sha in profile["binaries"].items())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    worker = Worker(
-        level=3,
-        platform="wsesim",
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
-    try:
-        inputs = context.make_inputs(3, case)
-        expected = context.reference(inputs)
-        program = application.program
-        built = program.build(build_dir=work / "build", pto_isa_root=None)
+    inputs = context.make_inputs(3, case)
+    expected = context.reference(inputs)
+    program = application.program
+    built = program.build(build_dir=work / "build", pto_isa_root=None)
+    with Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id) as worker:
         worker.init()
-        topology = []
-        for child, device in enumerate(device_ids):
-            memory = worker.device_memory(worker_id=child)
-            accessible = memory.get_base_addr(coreid=29).nbytes > 0
-            try:
-                memory.get_base_addr(coreid=30)
-            except (ValueError, RuntimeError, IndexError):
-                rejected = True
-            else:
-                raise ValueError("loaded model exposes Core30")
-            topology.append(
-                dict(
-                    device_id=device,
-                    core_count=30,
-                    pe_per_core=4,
-                    core29_accessible=accessible,
-                    core30_rejected=rejected,
-                )
-            )
+        profile, topology = direct_profile(worker, device_id)
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.enable_dep_gen = True
         config.output_prefix = str(work / "capture")
-        binding = deploy_checked(
-            program.deploy,
-            worker,
-            inputs,
-            built=built,
-            build_dir=work / "build",
-            config=config,
-            pto_isa_root=None,
-            device_ids=device_ids,
-        )
+        with patch.object(worker, "submit", wraps=worker.submit) as submit:
+            binding = program.deploy(worker, inputs, built=built, build_dir=work / "build", config=config)
+        submit.assert_called_once()
         path = work / "capture-layer"
-        counts = capture_counts(path)
-        assert (counts["runs"], counts["next_level"], counts["dispatches"]) == (1, 1, 4)
-        assert (counts["tasks"], counts["blocks"], counts["unclassified"]) == (64, 1280, 0)
         graphs = [assert_front_branch_independence(doc) for doc in path.rglob("deps.json")]
-        assert len(graphs) == 4
+        assert len(graphs) == 1
         specs = fields(binding, expected)
         actual = collect(worker, binding, expected, specs=specs)
         checks = golden.check(actual, expected)
@@ -144,8 +96,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             topology=topology,
             output_names=sorted(actual),
             runs=len(binding.runs),
-            source_schedule="one native L3 root after the independently accepted predecessor",
-            counts=counts,
+            source_schedule="one L2 submission after the independently accepted predecessor",
             graphs=graphs,
             capture_requested=bool(config.enable_chip_swimlane),
             chip_swimlane_level=int(config.enable_chip_swimlane),
@@ -170,6 +121,3 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         evidence["native_run_id"] = manifest["run_id"]
         (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
         return evidence
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous

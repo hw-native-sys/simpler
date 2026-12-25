@@ -9,79 +9,67 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
 #include <array>
 #include <vector>
 
 namespace dsv41::window_qkv {
-inline constexpr unsigned Tensors = 36, KvBase = 7 + 4 * CoreListWords;
-inline constexpr unsigned Scalars = KvBase + 4 * CoreListWords;
-inline constexpr unsigned QueryKernel = 17, CompensatedKernel = 137, KvKernel = 18;
-// Rank r maps to Device r%4 and that Device's KV CoreList entry r/4, four PEs each.
-inline std::vector<wse::GroupEndpoint>
-kv_group_members(const ChipTaskArgs &args, unsigned device_base, unsigned cores_base) {
-    std::vector<wse::GroupEndpoint> members;
-    members.reserve(160);
-    for (unsigned rank = 0; rank < 40; ++rank) {
-        const unsigned device = rank % 4;
-        const CoreList cores(args, cores_base + CoreListWords * device);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({args.scalar<unsigned>(device_base + device), cores.core_at(rank / 4), pe});
-    }
-    return members;
+inline constexpr unsigned Frames = 104, QueryBytes = 696640, KvBytes = 89152, QueryKernel = 17, CompensatedKernel = 137,
+                          KvKernel = 18;
+
+template <class Args>
+inline orchestration::Tasks deploy_phase(
+    orchestration::Composition &graph, const Args &root, bool query, const orchestration::Tasks &incoming = {}
+) {
+    return graph.call(
+        root,
+        [&](const ChipTaskArgs &) {
+            const auto device = rt_wse_device_id();
+            if (unsigned(root.tensor_count()) != Frames ||
+                (unsigned(root.scalar_count()) != 2 && unsigned(root.scalar_count()) != 15))
+                throw std::invalid_argument("invalid QKV root arguments");
+            const unsigned group = root.template scalar<unsigned>(0), mode = root.template scalar<unsigned>(1);
+            if (group >= WSE_GROUP_COUNT || mode > 1) throw std::invalid_argument("invalid direct QKV Group or mode");
+            std::vector<CoreTaskArgs> qb(64), kvb(40);
+            std::vector<Tensor> queries(64), keys(40), tables(40);
+            std::vector<wse::GroupEndpoint> members;
+            WseLaunchSpec q_launch, kv_launch;
+            q_launch.thread_num = kv_launch.thread_num = 4;
+            kv_launch.group_ids = {group};
+            for (unsigned rank = 0; rank < 64; ++rank) {
+                queries[rank] = root.tensor(rank).ref().slice(0, 0, QueryBytes);
+                queries[rank].manual_dep = true;
+                qb[rank].add_inout(queries[rank]);
+                q_launch.placement.emplace_back(physical_core_id(root, 2, rank, interleaved_owner(rank)));
+                q_launch.block_args.push_back(&qb[rank]);
+            }
+            for (unsigned rank = 0; rank < 40; ++rank) {
+                const unsigned root_rank = 64 + rank;
+                const auto length = rank < 32 ? KvBytes : KvBytes - 2048;
+                const auto core =
+                    physical_core_id(root, 2, root_rank, region_owner(rank % ReticleCount, 20 + rank / ReticleCount));
+                for (unsigned pe = 0; pe < 4; ++pe)
+                    members.push_back({device, core, pe});
+                keys[rank] = root.tensor(root_rank).ref().slice(0, 0, length);
+                tables[rank] = root.tensor(root_rank).ref().slice(0, length, length + 1600);
+                keys[rank].manual_dep = tables[rank].manual_dep = true;
+                kvb[rank].add_inout(keys[rank]);
+                kvb[rank].add_input(tables[rank]);
+                kvb[rank].add_scalar(rank, device, group);
+                kv_launch.placement.emplace_back(core);
+                kv_launch.block_args.push_back(&kvb[rank]);
+            }
+            CoreTaskArgs q_args, kv_args;
+            q_args.launch_spec.set_block_num(qb.size());
+            kv_args.launch_spec.set_block_num(kvb.size());
+            kv_args.launch_spec.set_require_sync_start(true);
+            orchestration::define_group(group, members, true);
+            if (query) orchestration::submit(mode ? CompensatedKernel : QueryKernel, q_args, q_launch);
+            else orchestration::submit(KvKernel, kv_args, kv_launch);
+        },
+        incoming
+    );
 }
-inline void deploy_query(const ChipTaskArgs &args) {
-    const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1);
-    if (child >= 4 || group >= 8 || args.tensor_count() != Tensors || args.scalar_count() != Scalars ||
-        args.scalar<unsigned>(3 + child) != rt_wse_device_id())
-        __builtin_trap();
-    const CoreList query(args, 7 + CoreListWords * child);
-    std::array<Tensor, 16> q;
-    std::array<CoreTaskArgs, 16> q_compute;
-    WseLaunchSpec q_launch;
-    q_launch.thread_num = 4;
-    for (unsigned local = 0; local < 16; ++local) {
-        q[local] = args.tensor(local).ref();
-        q[local].manual_dep = true;
-        q_compute[local].add_inout(q[local]);
-        q_launch.placement.emplace_back(query.core_at(local));
-        q_launch.block_args.push_back(&q_compute[local]);
-    }
-    CoreTaskArgs project_q;
-    project_q.launch_spec.set_block_num(16);
-    orchestration::submit(args.scalar<unsigned>(2) ? CompensatedKernel : QueryKernel, project_q, q_launch);
-}
-inline void deploy_kv(const ChipTaskArgs &args) {
-    const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1);
-    if (child >= 4 || group >= 8 || args.tensor_count() != Tensors || args.scalar_count() != Scalars ||
-        args.scalar<unsigned>(3 + child) != rt_wse_device_id())
-        __builtin_trap();
-    const CoreList kv(args, KvBase + CoreListWords * child);
-    const auto members = kv_group_members(args, 3, KvBase);
-    orchestration::define_group(group, members, true);
-    std::array<Tensor, 10> k, tables;
-    WseLaunchSpec k_launch;
-    std::array<CoreTaskArgs, 10> tasks;
-    k_launch.thread_num = 4;
-    k_launch.group_ids = {group};
-    for (unsigned local = 0; local < 10; ++local) {
-        k_launch.placement.emplace_back(kv.core_at(local));
-        k[local] = args.tensor(16 + local).ref();
-        tables[local] = args.tensor(26 + local).ref();
-        k[local].manual_dep = tables[local].manual_dep = true;
-        tasks[local].add_inout(k[local]);
-        tasks[local].add_input(tables[local]);
-        tasks[local].add_scalar(4 * local + child, rt_wse_device_id(), group);
-        k_launch.block_args.push_back(&tasks[local]);
-    }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(10);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(KvKernel, invocation, k_launch);
-}
-inline void deploy(const ChipTaskArgs &args) {
-    deploy_query(args);
-    deploy_kv(args);
-}
+
 }  // namespace dsv41::window_qkv

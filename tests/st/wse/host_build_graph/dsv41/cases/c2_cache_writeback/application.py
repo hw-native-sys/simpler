@@ -24,9 +24,10 @@ CACHE_OWNERS = (2, 5, 18, 26, 44, 65, 89, 110)
 PROBE_BLOCK = 114
 
 
-def deploy(worker, inputs, *, built, config, device_ids, scope_owners):
+def deploy(worker, inputs, *, built, config, device_ids, scope_owners, k_members=None):
     """Keep every real K operand, observed cache row and optional score until the final read."""
     copies = tuple(range(8)) if "query" in inputs else CACHE_OWNERS
+    members = tuple(scope_owners[:8] if k_members is None else k_members)
     plan = program.prepare(
         worker,
         inputs,
@@ -36,8 +37,8 @@ def deploy(worker, inputs, *, built, config, device_ids, scope_owners):
         scope=scope_owners,
         replicas=copies,
         probe=PROBE_BLOCK,
-        k_members=scope_owners[:8],
-        k_owner=scope_owners[0],
+        k_members=members,
+        k_owner=members[0],
     )
     program.launch(plan, config=config)
     outputs = c1_cache.cache_outputs(plan.cache.main, plan.cache.index, page_tables=False)

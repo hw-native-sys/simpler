@@ -13,18 +13,23 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, Tensor
+from simpler.task_interface import CoreCallable, DataType, Tensor
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
-from ...common.host_binding import encode_bf16, preparation
+from ...common.deployment import PHYSICAL_CORE_WORDS
+from ...common.host_binding import encode_bf16, physical_core_words, preparation
+from ...common.orchestration.standalone import bind_root, build_entry, input_carrier, require_entry, unique_inputs
+from ...common.topology import device_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments, bind_resident_inputs, resident_endpoints
 from .kernels.orchestration.norm import launch as launch_norm
 from .kernels.orchestration.norm import resident_norm
 
-GROUP_ID_SCALAR = 7 + 4 * CORE_LIST_WORDS
+_ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+_ENTRY = "dsv41_hc_qa_frames"
+
+GROUP_ID_SCALAR = 7 + 4 * PHYSICAL_CORE_WORDS
 SCALARS = GROUP_ID_SCALAR + 1
 
 
@@ -71,19 +76,36 @@ def encode_inputs(inputs, *, pending_x=False):
     return encoded
 
 
-def prepare(worker, inputs, *, batch=None, device_ids=(0, 1, 2, 3), cores=None, rms_epsilon=1e-6, group_id=0):
+def prepare(worker, inputs, *, batch=None, device_ids=None, cores=None, rms_epsilon=1e-6, group_id=0):
+    device = device_id(worker, device_ids)
+    cores = placement_override(cores)
     encoded = encode_inputs(inputs)
     _, deps = bind_resident_inputs(encoded)
     with preparation(worker, batch) as active:
         binding = deployment.prepare(
-            active, encoded, device_ids=device_ids, cores=cores, rms_epsilon=rms_epsilon, group_id=group_id
+            active, encoded, device_ids=device, cores=cores, rms_epsilon=rms_epsilon, group_id=group_id
         )
         binding["dependencies"] = deps
+        if batch is None:
+            _bind_standalone(binding, deps)
         return binding
 
 
-def signature():
-    return [D.INOUT] * 20 + [D.IN] * 60 + [D.SCALAR] * SCALARS
+def _bind_standalone(binding, dependencies):
+    cores = tuple(core for rank in zip(*binding["cores"], strict=True) for core in rank)
+    frames = tuple(address.tensor((deployment.ARENA_BYTES + 3200,), DataType.UINT8) for address in binding.arenas)
+    writers = dict(zip(cores, frames, strict=True))
+    resident = binding["resident"]
+    names = tuple(name for name in ("x", "pre_mix") if name in resident)
+    inputs = []
+    for rank in range(len(frames)):
+        views = tuple(resident[name][rank] for name in names)
+        carrier = input_carrier(views, writers) if len(views) == 2 else None
+        inputs.extend((carrier,) if carrier is not None else (view.tensor for view in views))
+    inputs, repeats, words = unique_inputs(inputs)
+    epsilon = np.asarray(binding["rms_epsilon"], dtype="<f4").view("<u4").item()
+    scalars = (binding["group_id"], epsilon, binding["mask"] | repeats << 8, *physical_core_words(cores), *words)
+    bind_root(binding, frames, inputs, scalars, dependencies=dependencies)
 
 
 def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -116,48 +138,25 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     return children
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
-    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
-    return ChipCallable.build(
-        signature=signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=compiled_children,
+def build(binding, *, build_dir, pto_isa_root=None):
+    return build_entry(
+        binding, "wsesim", _ORCHESTRATION, _ENTRY, build_dir, children(build_dir=build_dir, pto_isa_root=pto_isa_root)
     )
 
 
-def invoke(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch prepared native operands inside the caller's Host graph."""
-    calls = []
-    for child in range(4):
-        args = arguments(binding, child)
-        for dependency in dependencies:
-            args.add_dep(dependency)
-        calls.append(args)
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
-
-
 def launch(worker, handle, binding, config):
-    return launch_norm(worker, binding, lambda orch, _args, _config: invoke(orch, handle, binding, config))
-
-
-def register(worker, platform="wsesim", **kwargs):
-    return worker.register(build(platform, **kwargs))
+    require_entry(binding, _ENTRY, handle)
+    tasks = binding["root_args"]
+    args = tasks[0]
+    return launch_norm(worker, binding, handle, args=args, config=config)
 
 
 __all__ = [
-    "invoke",
     "encode_inputs",
     "prepare",
     "arguments",
-    "signature",
     "children",
-    "build",
     "launch",
-    "register",
     "bind_resident_inputs",
     "resident_endpoints",
     "resident_norm",

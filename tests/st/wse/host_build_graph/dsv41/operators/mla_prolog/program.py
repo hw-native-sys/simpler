@@ -12,11 +12,12 @@
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.host_binding import encode_bf16, preparation
+from ...common.topology import device_id, placement_override
 from ..hc_qa import program as hc_qa
 from ..qa_norm import program as qa_norm
 from ..window_cache import program as window_cache
@@ -60,8 +61,12 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
         compensated_wq_b=inputs.get("compensated_wq_b", False),
         dependencies=deps,
     )
+    kwargs["device_ids"] = (device_id(worker, kwargs.get("device_ids")),)
+    kwargs["core_ids"] = placement_override(kwargs.get("core_ids"))
     with preparation(worker, batch) as active:
         binding = deployment.prepare(active, fields, **kwargs)
+        abi = binding["bindings"]
+        binding["root_args"] = abi.seal(active, dependencies=deps)
     if batch is None:
         for replica in binding["outputs"]["rotation"]["endpoints"]:
             replica.retain_initialized(binding["cleanup"])
@@ -122,39 +127,23 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None, flash_norm
 
 
 def build(binding, platform="wsesim", *, build_dir, pto_isa_root=None):
-    binding_header(binding, build_dir)
-    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    binary = KernelCompiler(platform).compile_orchestration(
-        "host_build_graph",
-        str(source),
-        extra_include_dirs=[str(Path(build_dir))],
-        build_dir=build_dir,
+    return binding["bindings"].compile_callable(
+        platform,
+        source,
+        build_dir,
+        children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
+        reusable_for=__name__,
     )
-    return ChipCallable.build(
-        signature=binding["bindings"].signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=compiled_children,
-    )
-
-
-def invoke(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch prepared native operands inside the caller's Host graph."""
-    calls = []
-    for child in range(4):
-        args = arguments(binding, child)
-        for dependency in dependencies:
-            args.add_dep(dependency)
-        calls.append(args)
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
 
 
 def launch(worker, handle, binding, config):
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
-    return binding["batch"].launch(lambda orch, _args, _config: invoke(orch, handle, binding, config))
+    abi, batch, args = binding["bindings"], binding["batch"], binding["root_args"]
+    abi.require_live(batch, args)
+    abi.require_callable(handle, reusable_for=__name__)
+    return batch.launch(handle, args[0], config)
 
 
 def register(worker, built):
@@ -166,7 +155,6 @@ def deploy(worker, inputs, *, rms_epsilon=1e-6, **kwargs):
 
 
 __all__ = [
-    "invoke",
     "prepare",
     "arguments",
     "binding_header",

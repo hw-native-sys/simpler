@@ -15,62 +15,65 @@
 #include <stdexcept>
 #include <vector>
 
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
 #include "layout.h"
 
 namespace dsv41::retrieval {
 inline constexpr unsigned Kernel = 138;
 inline constexpr unsigned TensorCount = Blocks * Fields;
-inline constexpr unsigned BoundArgs = TensorCount + CoreListWords;
 
-template <bool Layer>
-inline void submit_scan(const ChipTaskArgs &args) {
-    if (args.tensor_count() != TensorCount || args.scalar_count() != CoreListWords)
-        throw std::invalid_argument("Scan argument count differs from its Block table");
-    const CoreList row(args, 0);
-    std::array<CoreTaskArgs, Blocks> tasks;
-    std::array<std::array<Tensor, Fields>, Blocks> views;
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const orchestration::RootViewArguments &args,
+    const orchestration::Tasks &incoming = {}, bool layer = false
+) {
+    constexpr unsigned TokenCount = 8, CoreCount = TokenCount * Stripes, FirstGroup = 8;
+    if (args.tensor_count() != CoreCount * Fields || (args.scalar_count() != 0 && args.scalar_count() != CoreCount / 8))
+        throw std::invalid_argument("invalid Scan stage views");
+    const auto device = rt_wse_device_id();
+    std::vector<CoreTaskArgs> tasks(CoreCount);
+    std::vector<std::array<Tensor, Fields>> views(CoreCount);
+    std::array<std::vector<wse::GroupEndpoint>, TokenCount> groups;
+    std::vector<wse::GroupEndpoint> layer_members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    const auto device = rt_wse_device_id();
-    for (unsigned token = 0; token < 2; ++token) {
-        std::vector<wse::GroupEndpoint> members;
-        for (unsigned s = 0; s < Stripes; ++s) {
-            const unsigned block = Stripes * token + s;
-            const auto core = row.core_at(block);
+    for (unsigned token = 0; token < TokenCount; ++token) {
+        const unsigned group = FirstGroup + token;
+        launch.group_ids.push_back(group);
+        for (unsigned stripe = 0; stripe < Stripes; ++stripe) {
+            const unsigned block = token * Stripes + stripe;
+            const unsigned owner = (token / 2) * 30 + 3 * (token % 2) + stripe / 5 + 6 * (stripe % 5);
+            const auto core = physical_core_id(args, 0, block, owner);
             for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({device, core, pe});
+                groups[token].push_back({device, core, pe});
             auto &v = views[block];
+            auto &task = tasks[block];
             for (unsigned f = 0; f < Fields; ++f) {
                 v[f] = args.tensor(Fields * block + f).ref();
                 v[f].manual_dep = true;
             }
-            tasks[block].add_inout(v[0]);
+            task.add_inout(v[0]);
             for (unsigned f = 1; f < Fields; ++f)
-                tasks[block].add_input(v[f]);
-            tasks[block].add_scalar(token | (Layer ? LayerGroup << 1 : 0));
+                task.add_input(v[f]);
+            task.add_scalar(group | (layer ? DirectLayerGroup << 8 : 0));
             launch.placement.emplace_back(core);
-            launch.block_args.push_back(&tasks[block]);
+            launch.block_args.push_back(&task);
         }
-        orchestration::define_group(token, members);
-        launch.group_ids.push_back(token);
+        if (layer) layer_members.insert(layer_members.end(), groups[token].begin(), groups[token].end());
     }
-    // The front has already registered all 120 physical Cores with this group.
-    if constexpr (Layer) launch.group_ids.push_back(LayerGroup);
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(Blocks);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(Kernel, invocation, launch);
-}
-
-inline orchestration::Tasks
-deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming = {}) {
-    return graph.call(args, submit_scan<false>, incoming);
-}
-
-inline orchestration::Tasks
-deploy_layer(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming) {
-    return graph.call(args, submit_scan<true>, incoming);
+    if (layer) launch.group_ids.push_back(DirectLayerGroup);
+    return graph.call(
+        args,
+        [&](const ChipTaskArgs &) {
+            for (unsigned t = 0; t < TokenCount; ++t)
+                orchestration::define_group(FirstGroup + t, groups[t]);
+            if (layer) orchestration::define_group(DirectLayerGroup, layer_members, true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(CoreCount);
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(Kernel, invocation, launch);
+        },
+        incoming
+    );
 }
 }  // namespace dsv41::retrieval

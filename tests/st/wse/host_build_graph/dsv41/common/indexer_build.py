@@ -34,4 +34,9 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
 
     children = dict(qw_children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root))
     cores = {name: children[kernel] for name, kernel in QW_IDS.items()}
-    return indexer_runtime.Program(platform, Path(build_dir), Path(__file__).with_name("indexer_qw.cpp"), cores)
+    return indexer_runtime.Program(
+        platform,
+        Path(build_dir),
+        Path(__file__).with_name("indexer_qw.cpp"),
+        cores,
+    )

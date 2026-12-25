@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig, DataType
+from simpler.task_interface import CallConfig, DataType, RunPreparationRefused, TaskArgs
 from simpler.worker import RunReclamationUnconfirmed
 from simpler.wse import SramBinding
 
@@ -177,13 +177,40 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
         image.require(worker, 0)
 
 
+class DirectCompletion(Completion):
+    def __init__(self, outcome):
+        super().__init__(outcome)
+        self._error = None
+        self._cleanup_published = False
+        self._finalization_abandoned = False
+        if outcome == "submit-confirmed":
+            self.error = RunPreparationRefused("original execution error")
+
+    def submit(self, handle, args, config):
+        if self.outcome.startswith("submit"):
+            raise self.error
+        return self
+
+    def finish(self):
+        assert not self.finalized
+        self._cleanup_published = self.outcome.endswith("success")
+        self.finalized = True
+        if not self.outcome.endswith("success"):
+            self._error = self.error
+            raise self.error
+
+    @property
+    def requires_teardown(self):
+        return self.outcome not in ("success", "timeout-success", "submit-confirmed", "compile")
+
+
 def _frame(memory, stack):
     allocations = memory.alloc_local([2], shape=(128,), dtype=DataType.UINT8)
     stack.callback(memory.free_local, allocations)
     return allocations[0]
 
 
-def _predecessor(worker, tmp_path):
+def _predecessor(worker, tmp_path, entry):
     memory = worker.device_memory(worker_id=0)
     front = dict(cleanup=ExitStack())
     with SramBinding(worker) as batch:
@@ -191,7 +218,8 @@ def _predecessor(worker, tmp_path):
         source = _frame(memory, front["cleanup"])
     binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None, batch=batch)
     binding.stages["front"] = front
-    binding.complete(batch.launch(lambda *_: None))
+    with patch.object(worker, "submit", DirectCompletion("success").submit):
+        binding.complete(batch.launch(entry, TaskArgs()))
     return binding, front, source
 
 
@@ -208,16 +236,16 @@ def _predecessor(worker, tmp_path):
         "success",
     ],
 )
-def test_edge_retirement(tmp_path, outcome):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+def test_edge_retirement(tmp_path, outcome, wse_empty_callable):
+    with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0) as worker:
         worker.init()
-        binding, front, source = _predecessor(worker, tmp_path)
+        registration = worker.register(wse_empty_callable)
+        binding, front, source = _predecessor(worker, tmp_path, registration)
         memory = worker.device_memory(worker_id=0)
         frames = [source.identity]
-        result = Completion(outcome)
+        result = DirectCompletion(outcome)
         if outcome == "timeout-twice-unconfirmed":
             result.error = TimeoutError("original execution timed out")
-        registration = object()
         positions = (object(),)
         scan = SimpleNamespace(output_addresses={"selected_positions": positions})
 
@@ -237,7 +265,7 @@ def test_edge_retirement(tmp_path, outcome):
                 batch=batch,
                 producer=producer,
                 scan=scan,
-                tasks=(),
+                tasks=(TaskArgs(),),
                 submitted=None,
                 completed=(),
                 require_live=Mock(),
@@ -281,13 +309,13 @@ def test_edge_retirement(tmp_path, outcome):
                     producer.cache,
                     None if outcome.startswith("submit") else result,
                     error=result.error,
-                    confirmed=not outcome.endswith("unconfirmed"),
+                    confirmed=not result.requires_teardown,
                 )
                 producer.published.assert_called_once_with()
             assert result.waits == (
                 [] if outcome.startswith("submit") else [1200, 1200] if outcome.startswith("timeout") else [1200]
             )
-            if outcome.endswith("unconfirmed"):
+            if result.requires_teardown:
                 assert quarantined(worker)
                 assert set(frames) <= set(worker._fixed_allocations)
                 retire.assert_not_called()
@@ -302,19 +330,19 @@ def test_edge_retirement(tmp_path, outcome):
 @pytest.mark.parametrize(
     "outcome", ["compile", "submit-confirmed", "wait-confirmed", "wait-unconfirmed", "timeout-success"]
 )
-def test_swa_public_retirement(tmp_path, outcome):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+def test_swa_public_retirement(tmp_path, outcome, wse_empty_callable):
+    with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0) as worker:
         worker.init()
         memory = worker.device_memory(worker_id=0)
-        registration = object()
-        result = Completion(outcome)
+        registration = worker.register(wse_empty_callable)
+        result = DirectCompletion(outcome)
         observed = []
 
         def prepare(owner, _inputs):
             with SramBinding(worker) as batch:
                 owner.batch = batch
                 owner.bindings = Mock()
-                owner.bindings.arguments.return_value = ()
+                owner.bindings.arguments.return_value = (TaskArgs(),)
                 stack = ExitStack()
                 batch.callback(stack.close)
                 observed.append(_frame(memory, stack).identity)
@@ -334,11 +362,11 @@ def test_swa_public_retirement(tmp_path, outcome):
                 assert owner.completion is result and result.waits == [1200, 1200]
                 owner.batch.close()
             else:
-                with pytest.raises(ValueError, match="original execution") as caught:
+                with pytest.raises(type(result.error), match="original execution") as caught:
                     swa.deploy(worker, {}, built=descriptor, device_ids=(0,))
                 assert caught.value is result.error
             assert len(observed) == 1
-            if outcome.endswith("unconfirmed"):
+            if result.requires_teardown:
                 assert quarantined(worker) and observed[0] in worker._fixed_allocations
                 retire.assert_not_called()
             else:
@@ -363,20 +391,25 @@ def test_stage_prefix_is_local(tmp_path):
 
 
 def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+    with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0) as worker:
         worker.init()
         binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
         inputs = dict(index=dict(history=([0], [0])), attention=dict(table=[0]), options=dict(index_ratio=2))
         main = Region("main", (64,), 64)
-        sources = Sources(binding, inputs, worker.device_memory(worker_id=0), [main], ())
+        sources = Sources(binding, inputs, worker.device_memory(), [main], ())
         index = sources.index.regions[0]
         batch = binding.batch = Mock()
         cache = SimpleNamespace(batch=batch, sources=sources, active=(), permits=ExitStack(), phase="updating")
         prepared = SimpleNamespace(
-            batch=batch, producer=SimpleNamespace(cache=cache), submitted=None, require_live=Mock()
+            batch=batch,
+            producer=SimpleNamespace(cache=cache),
+            tasks=(TaskArgs(),),
+            submitted=None,
+            completed=(),
+            require_live=Mock(),
         )
 
-        def fail(root):
+        def fail(handle, args, config):
             sources.release()
             raise OSError("launch")
 
@@ -390,21 +423,22 @@ def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
         assert not worker._fixed_allocations
 
 
-def test_bad_pool_keeps_previous_batch_live(tmp_path):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+def test_bad_pool_keeps_previous_batch_live(tmp_path, wse_empty_callable):
+    with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0) as worker:
         worker.init()
-        memory = worker.device_memory(worker_id=0)
-        previous, _, source = _predecessor(worker, tmp_path)
+        registration = worker.register(wse_empty_callable)
+        memory = worker.device_memory()
+        previous, _, source = _predecessor(worker, tmp_path, registration)
         replacement = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
         end = memory.get_base_addr(memory="global").nbytes
         values = dict(options={}, attention=dict(pool=bytes(128), pool_offset=end))
         with (
-            patch.object(program, "require_die", return_value=(memory,)),
             pytest.raises(ValueError, match="exceeds a selected home GM window"),
             deployment(replacement),
         ):
             program._register(replacement, values, None)
         assert source.identity in worker._fixed_allocations
-        previous.complete(previous.batch.launch(lambda *_: None))
+        with patch.object(worker, "submit", DirectCompletion("success").submit):
+            previous.complete(previous.batch.launch(registration, TaskArgs()))
         previous.batch.close()
         assert source.identity not in worker._fixed_allocations

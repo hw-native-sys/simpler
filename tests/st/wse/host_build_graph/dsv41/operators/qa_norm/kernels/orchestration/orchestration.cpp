@@ -9,9 +9,11 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
+
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = dsv41::qa_norm::Tensors + dsv41::qa_norm::Scalars};
+    return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
 }
+
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     dsv41::orchestration::Composition graph;
     graph.call(args, dsv41::qa_norm::deploy);

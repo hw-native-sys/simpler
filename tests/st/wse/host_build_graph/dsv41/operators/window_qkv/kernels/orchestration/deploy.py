@@ -9,12 +9,15 @@
 
 """Reserve native Q/KV frames while retaining complete input identities."""
 
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TensorArgType
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import FrameInputs, allocate_frames, logical_core_rows
+from .....common.host_binding import physical_core_words
 from .....common.host_binding import tensor_endpoint as endpoint
+from .....common.orchestration.native_arguments import StageViews
 from .....common.peer_binding import prepare_sram_peers
 from .....common.rotation import RotationReplica
+from .....common.topology import device_id, interleaved_owner, physical_core_id, region_owner
 from .layout import FIELDS, KV_BYTES, QUERY_BYTES
 
 SPECS = {
@@ -33,47 +36,49 @@ def prepare(  # noqa: PLR0912
     batch,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     query_cores=None,
     kv_cores=None,
     group_id=5,
     compensated=False,
+    core_ids=None,
 ):
     worker = batch.worker
-    devices = tuple(device_ids)
-    memories = require_die(worker, devices)
-    query = core_lists(query_cores, 16)
-    kv = core_lists(kv_cores, 10, first_core=20)
-    if any(set(q) & set(k) for q, k in zip(query, kv, strict=True)):
+    devices = (device_id(worker, device_ids),)
+    query_rows = logical_core_rows(query_cores, 16)
+    kv_rows = logical_core_rows(kv_cores, 10, first_core=20)
+    if any(set(q) & set(k) for q, k in zip(query_rows, kv_rows, strict=True)):
         raise ValueError("Q and KV must use disjoint physical Cores")
     if type(group_id) is not int or not 0 <= group_id < 8:
         raise ValueError("QKV Group ID must be in [0, 8)")
-    rows = tuple(q + v for q, v in zip(query, kv, strict=True))
-    sizes = ([QUERY_BYTES] * 16 + [KV_BYTES + 1600] * 8 + [KV_BYTES - 2048 + 1600] * 2,) * 4
-    frames, cleanup = allocate_frames(batch, memories, rows, sizes)
+    query = tuple(
+        physical_core_id(region_owner(rank % 4, query_rows[rank % 4][rank // 4]), core_ids) for rank in range(64)
+    )
+    kv = tuple(physical_core_id(region_owner(rank % 4, kv_rows[rank % 4][rank // 4]), core_ids) for rank in range(40))
+    cores = query + kv
+    sizes = (QUERY_BYTES,) * 64 + (KV_BYTES + 1600,) * 32 + (KV_BYTES - 2048 + 1600,) * 8
+    flat, cleanup = allocate_frames(batch, cores, sizes)
     initial = FrameInputs(batch)
-    allocations = tuple(dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True))
-    windows = [{} for _ in rows]
+    allocations = dict(zip(cores, flat, strict=True))
+    full_frames = tuple(address.tensor((size,), DataType.UINT8) for address, size in zip(flat, sizes, strict=True))
+    windows = {}
     partials, tables = [], []
     activations = {name: [] for name in ("qr_input", "qr_scales", "hidden")}
     rotations = []
     replicas = []
     coefficients = inputs["rotation"].tobytes()
-    for rank in range(104):
+    for rank, (core, base) in enumerate(zip(cores, flat, strict=True)):
         is_q = rank < 64
         index = rank if is_q else rank - 64
-        child = index % 4
-        core = (query if is_q else kv)[child][index // 4]
-        base = allocations[child][core]
 
-        def view(offset, size, dtype=DataType.UINT8, a=base, c=child, k=core):
+        def view(offset, size, dtype=DataType.UINT8, a=base, k=core):
             start = a + offset
             return batch.view(
-                start.tensor(size if isinstance(size, tuple) else (size,), dtype), address=start, child=c, core=k
+                start.tensor(size if isinstance(size, tuple) else (size,), dtype), address=start, child=0, core=k
             )
 
         length = QUERY_BYTES if is_q else KV_BYTES - (2048 if index >= 32 else 0)
-        windows[child][core] = base.tensor((length,), DataType.UINT8)
+        windows[core] = base.tensor((length,), DataType.UINT8)
         names = ("qr_input", "qr_scales", "wq", "sq", "rotation") if is_q else ("hidden", "wkv", "skv")
         for name in names:
             field = view(*FIELDS[name])
@@ -111,29 +116,23 @@ def prepare(  # noqa: PLR0912
     peers = prepare_sram_peers(batch, name="KV", sources=partials, targets=tables)
     initial.retain(cleanup, tables)
     outputs = {}
-    for name, shape, dtype, cores in (
+    for name, shape, dtype, selected in (
         ("query", (8, 512), DataType.BFLOAT16, query),
         ("rotation", (8, 32, 2), DataType.FLOAT32, query),
-        ("kv_rotation", (8, 32, 2), DataType.FLOAT32, kv),
+        ("kv_rotation", (8, 32, 2), DataType.FLOAT32, kv[:32]),
         ("kv_sum", (8, 512), DataType.FLOAT32, kv),
         ("kv_codes", (8, 128), DataType.UINT8, kv),
         ("kv_scales", (8, 4), DataType.UINT8, kv),
     ):
         outputs[name] = dict(
-            windows=tuple(
-                {
-                    core: (allocations[child][core] + FIELDS[name][0]).tensor(shape, dtype)
-                    for core in row[: 8 if name == "kv_rotation" else len(row)]
-                }
-                for child, row in enumerate(cores)
-            ),
-            cores=cores,
+            windows=({core: (allocations[core] + FIELDS[name][0]).tensor(shape, dtype) for core in selected},),
+            cores=(selected,),
             device_ids=devices,
             layout="qkv_rank_4local_plus_child",
             pending=True,
         )
     for name, values in (("kv_sum", partials), ("kv_rotation", rotations[64:]), ("rotation", rotations[:64])):
-        outputs[name]["operands"] = [{v.core: v for v in values[c::4]} for c in range(4)]
+        outputs[name]["operands"] = ({v.core: v for v in values},)
     return Binding(
         worker=worker,
         batch=batch,
@@ -142,7 +141,8 @@ def prepare(  # noqa: PLR0912
         activations=activations,
         rotations=replicas,
         windows=windows,
-        allocations=tuple(allocations),
+        full_frames=full_frames,
+        allocations=allocations,
         outputs=outputs,
         query_cores=query,
         kv_cores=kv,
@@ -165,16 +165,12 @@ class Binding(dict):
 
     @property
     def output_endpoints(self):
+        memory = self["worker"].device_memory()
+        device = self["device_ids"][0]
         return {
             name: {
-                rank: endpoint(
-                    descriptor["windows"][rank % 4][descriptor["cores"][rank % 4][rank // 4]],
-                    memory=self["worker"].device_memory(worker_id=rank % 4),
-                    child=rank % 4,
-                    core=descriptor["cores"][rank % 4][rank // 4],
-                    device_id=self["device_ids"][rank % 4],
-                )
-                for rank in range(64 if name in ("query", "rotation") else 32 if name == "kv_rotation" else 40)
+                rank: endpoint(descriptor["windows"][0][core], memory=memory, child=0, core=core, device_id=device)
+                for rank, core in enumerate(descriptor["cores"][0])
             }
             for name, descriptor in self["outputs"].items()
         }
@@ -184,19 +180,22 @@ class Binding(dict):
         return self.output_endpoints
 
 
-def arguments(binding, child):
-    args = TaskArgs()
-    for core in binding["query_cores"][child] + binding["kv_cores"][child]:
-        args.add_tensor(binding["windows"][child][core], TensorArgType.INOUT)
-    for table in binding["tables"][child::4]:
-        args.add_tensor(table, TensorArgType.INPUT)
-    for value in (child, binding["group_id"], int(binding["compensated"]), *binding["device_ids"]):
-        args.add_scalar(value)
-    for row in binding["query_cores"]:
-        for value in pack_core_list(row):
-            args.add_scalar(value)
-    for row in binding["kv_cores"]:
-        for value in pack_core_list(row):
-            args.add_scalar(value)
-
+def stage_views(binding):
+    """Build one flat StageViews for Window QKV using the 104 complete frames."""
+    args = StageViews()
+    for frame in binding["full_frames"]:
+        args.add_tensor(frame, TensorArgType.INOUT)
+    args.add_scalar(binding["group_id"])
+    args.add_scalar(int(binding["compensated"]))
+    cores = tuple(binding["query_cores"]) + tuple(binding["kv_cores"])
+    default = tuple(physical_core_id(interleaved_owner(rank)) for rank in range(64)) + tuple(
+        physical_core_id(region_owner(rank % 4, 20 + rank // 4)) for rank in range(40)
+    )
+    if cores != default:
+        for word in physical_core_words(cores):
+            args.add_scalar(word)
     return args
+
+
+def arguments(binding):
+    return stage_views(binding)

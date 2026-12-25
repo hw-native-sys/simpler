@@ -7,11 +7,15 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Select caller-supplied isolated native test libraries before Worker creation."""
+"""Whole original cases; all operator math runs through native public entries."""
 
-import pytest
-
-
-@pytest.fixture
-def native_profile(dsv41_profile):
-    return dsv41_profile
+SHAPES = {
+    "y": ((8, 64), "bf16"),
+    "norm": ((8, 64), "bf16"),
+    "qa": ((8, 1280), "bf16"),
+    "coefficients": ((8, 24), "f4"),
+    "q": ((8, 64), "u1"),
+    "qscale": ((8, 2), "u1"),
+    "cube_a": ((17408,), "u1"),
+    "cube_as": ((8, 4), "u1"),
+}

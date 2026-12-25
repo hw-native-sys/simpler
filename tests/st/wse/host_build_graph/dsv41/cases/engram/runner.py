@@ -9,15 +9,12 @@
 
 """Observe Engram output views and every executed peer read."""
 
-import json
 import struct
-from pathlib import Path
 
 import numpy as np
-from simpler import Worker
 from simpler.task_interface import CallConfig
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint, check_launches
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 
 from ...common.exchange.native import upload
 from ...common.fixed_global_regions import native_span
@@ -26,7 +23,7 @@ from ...operators.engram import program
 from ...operators.engram.kernels.orchestration import deploy as stages
 from ...operators.engram.kernels.orchestration import layout as L
 from ..common.native_validation import read
-from . import application, golden
+from . import golden
 
 
 def check_directories(binding):
@@ -61,109 +58,6 @@ def check_owners(binding, device_ids, owners, placement=None):
         assert binding.outputs["y"][rank].address.base == arena.address.base + (
             0 if binding.all_masked else arena.nbytes
         )
-
-
-def run_case(case, work, *, chip_level=0, device_ids, placement=None):
-    work = Path(work)
-    owners = tuple(range(1, 120)) + (0,) if case == "remapped" else tuple(range(120))
-    worker = Worker(
-        level=3,
-        platform="wsesim",
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
-    try:
-        entry = worker.register(program.build(build_dir=work / "build"))
-        worker.init()
-        evidence = dict(case=case, device_ids=list(device_ids), owners=owners[:80], checks={})
-        names = {}
-
-        def run(inputs):
-            if case == "fixed_batch":
-                verify_rejected_inputs_preserve_sram(worker, inputs, device_ids)
-            if case == "remapped":
-                with np.testing.assert_raises_regex(ValueError, "requires an explicit owners"):
-                    application.deploy(worker, inputs, case=case, device_ids=device_ids)
-            binding = application.deploy(
-                worker, inputs, case=case, owners=owners, placement=placement, device_ids=device_ids
-            )
-            config = CallConfig()
-            config.enable_chip_swimlane = chip_level
-            config.output_prefix = str(work / "capture")
-            completion = binding.launch(entry, config=config)
-            if completion is not None:
-                completion.wait(timeout=600)
-            check_owners(binding, device_ids, owners, placement)
-            if not binding.all_masked:
-                for rank in (0, 79):
-                    arena = binding.arenas[rank]
-                    table, size = native_span(binding.peers.endpoints[rank])
-                    for offset in (
-                        L.WEIGHT,
-                        L.WEIGHT_SCALES,
-                        L.GATE_WEIGHT,
-                        L.IMAGE_MASK,
-                        table - arena.address.base + size - 1,
-                    ):
-                        with np.testing.assert_raises_regex(ValueError, "overlaps retained"):
-                            upload(worker, arena.address + offset, b"\x00")
-            if placement is not None:
-                check_launches(config, entry, placement, [20], group_devices=device_ids, die_group=True)
-            outputs = {}
-            for name, endpoints in binding.outputs.items():
-                dtype = "bf16" if name in ("kv", "y", "low_amplitude_y") else "u1"
-                rows = 1 if name.startswith("masked_y_") or name == "low_amplitude_y" else 8
-                outputs[name] = np.stack([read(worker, e, dtype, (rows, -1)) for e in endpoints])
-                names[id(outputs[name])] = name
-            if case == "fixed_batch":
-                lookup_inputs = inputs
-                if placement is not None:
-                    lookup_inputs = dict(inputs, x=dict(endpoints=binding.residual, completion=completion))
-                    with np.testing.assert_raises_regex(ValueError, "Resident residual"):
-                        program.deploy(worker, lookup_inputs, owners=owners, device_ids=device_ids)
-                _check_layer_lookup(
-                    worker,
-                    lookup_inputs,
-                    owners,
-                    device_ids,
-                    entry,
-                    work,
-                    outputs["y"],
-                    evidence,
-                    chip_level,
-                    placement,
-                )
-            if case == "all_masked":
-                check_passthrough(worker, device_ids, binding, completion, entry, work, chip_level)
-            return outputs
-
-        def compare(actual, expected, *, exact=False, atol=0, rtol=0, max_nrms=None):
-            name = names[id(actual)]
-            assert actual.shape == expected.shape and actual.dtype == expected.dtype, name
-            if exact or max_nrms is None:
-                np.testing.assert_array_equal(actual, expected, err_msg=name)
-                evidence["checks"][name] = dict(passed=True, exact=True, elements=expected.size)
-                return
-            metrics = []
-            for rank, (observed, reference) in enumerate(zip(actual, expected, strict=True)):
-                ref = reference.astype("f8")
-                delta = np.abs(observed.astype("f8") - ref)
-                norm = float(np.linalg.norm(ref.ravel()))
-                error = float(np.linalg.norm(delta.ravel()))
-                assert (
-                    np.isfinite(delta).all() and (delta <= atol + rtol * np.abs(ref)).all() and error <= max_nrms * norm
-                ), (name, rank, delta.max(), error, norm)
-                metrics.append(dict(owner=rank, max_abs=float(delta.max()), nrms=error / norm if norm else 0))
-            evidence["checks"][name] = dict(passed=True, owners=metrics, elements=expected.size)
-
-        application.example(case, run, compare)
-        assert set(names.values()) == set(evidence["checks"])
-        (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
-        return evidence
-    finally:
-        worker.close()
 
 
 def verify_rejected_inputs_preserve_sram(worker, inputs, device_ids):

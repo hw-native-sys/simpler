@@ -76,7 +76,7 @@ def completed_fields(binding):
     front = binding.stages["front"]
     windows = tuple(sorted(front.outputs["window"]))
     operands = front["outputs"]["window"]["operands"]
-    tensors = tuple(operands[o // 30][o % 30].tensor for o in windows)
+    tensors = tuple(operands[o // 30][front.outputs["window"][o].core].tensor for o in windows)
     views = tuple(_public_view(worker, t, front.outputs["window"][o]) for o, t in zip(windows, tensors, strict=True))
     add("window", windows, (256, 544), views, allocations=tensors)
 

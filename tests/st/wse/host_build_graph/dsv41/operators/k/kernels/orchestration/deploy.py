@@ -18,12 +18,13 @@ from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from .....common import fixed_global_regions as storage
 from .....common import indexer_exchange, indexer_runtime
 from .....common.c1_cache import index_generation
-from .....common.deployment import allocate_frames, core_lists, pack_core_list, require_die
-from .....common.host_binding import encode_bf16
+from .....common.deployment import allocate_frames
+from .....common.host_binding import encode_bf16, physical_core_words
 from .....common.index_cache_binding import index_target_spans
 from .....common.index_traffic import track_transfers
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import DEVICE_CORES, LOGICAL_OWNERS_PER_REGION, physical_core_id, placement_override
 from .latent_binding import validate_latent_k64, validate_latent_source
 
 X_BYTES = 128 * 64 * 2
@@ -180,7 +181,7 @@ def index_key_arguments(projection, ht, *, rows, quant_mode=2):
 def placement_rows(inputs, *, placement=None):
     """Optimize the eight ordered K slices together with the result owner's destinations."""
     if placement is not None:
-        return core_lists(placement, (8, 0, 0, 0))
+        return (tuple(physical_core_id(rank, placement) for rank in range(8)), (), (), ())
     members = tuple(inputs.get("k_members", range(8)))
     owner = inputs.get("k_owner", members[0])
     sources = [[] for _ in members]
@@ -200,10 +201,13 @@ def placement_rows(inputs, *, placement=None):
                 group.append((rec["endpoint"], 128))
     targets = (inputs.get("index_cache") or {}).get("split_k", {}).get("endpoints", {})
     if not targets and not any(sources):
-        return core_lists(None, (8, 0, 0, 0))
+        return (tuple(range(8)), (), (), ())
+    candidates = set(range(LOGICAL_OWNERS_PER_REGION))
+    candidates.update(ep.core for group in sources for ep, _ in group if ep.child == 0)
+    candidates.update(ep.core for ep in targets.values() if ep.child == 0)
     # Each mask covers one subset of assigned slices. A Core enters the sweep only once.
-    costs = {0: (0, 0, 0, (30,) * 8)}
-    for core in range(30):
+    costs = {0: (0, 0, 0, (DEVICE_CORES,) * 8)}
+    for core in sorted(candidates):
         saved = []
         for rank, member in enumerate(members):
             total = sum(n for ep, n in sources[rank] if (ep.child, ep.core) == (0, core))
@@ -259,12 +263,14 @@ def _header(fields, rank, pages, start, rows):
     return struct.pack("<16I", *offsets, *words, start % 128)
 
 
-def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start):
+def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start):  # noqa: PLR0913
+    default = tuple(physical_core_id(rank) for rank in range(len(cores)))
+    placement = () if tuple(cores) == default else physical_core_words(cores)
     args = TaskArgs()
     if not frames:
         for i, name in enumerate(POST_NAMES):
             args.add_tensor(fields[0, name].tensor(), TensorArgType.INPUT if i < 5 else TensorArgType.INOUT)
-        scalars = (mode, *pack_core_list(cores))
+        scalars = (mode, *placement)
     else:
         for r, frame in enumerate(frames):
             args.add_tensor(frame.tensor(), TensorArgType.INOUT)
@@ -297,7 +303,7 @@ def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, 
             int(pages is not None),
             start,
             delay,
-            *pack_core_list(cores),
+            *placement,
         )
     for value in scalars:
         args.add_scalar(value)
@@ -332,7 +338,7 @@ def _protected(worker, memories, devices, live_endpoints, source_records, extern
             or root.base != physical.base
             or memory.get_base_addr(coreid=0).identity != root.identity
         ):
-            raise ValueError(f"K child {child} does not own its declared physical Device")
+            raise ValueError("K endpoint does not belong to the selected Device")
     protected = [*live_endpoints, *(r["endpoint"] for r in source_records or ()), *(external or {}).values()]
     if shards is not None:
         protected.extend(shards["endpoints"].values())
@@ -341,7 +347,7 @@ def _protected(worker, memories, devices, live_endpoints, source_records, extern
             protected.extend(value.get("endpoints", {}).values())
     for ep in protected:
         if not isinstance(ep, Endpoint) or ep.device_id != devices[ep.child]:
-            raise ValueError("K endpoint physical Device differs from its child binding")
+            raise ValueError("K endpoint physical Device differs from the selected Device")
         w = memories[ep.child].get_base_addr(coreid=ep.core)
         relative = ep.address.base - w.base
         if (
@@ -399,17 +405,16 @@ def _storage(inputs, memories, devices, members, owner, cores, rows, protected, 
         plans.append((plan, end))
 
     if workspace_offset is None:
-        sites = (cores, (), (), ())
         receiving = tuple(k for r, k in enumerate(cores) if pipeline and r not in direct)
-        x_alloc, _ = allocate_frames(batch, memories, (receiving, (), (), ()), X_BYTES)
-        local = dict(zip(receiving, x_alloc[0], strict=True))
+        x_alloc, _ = allocate_frames(batch, receiving, X_BYTES)
+        local = dict(zip(receiving, x_alloc, strict=True))
         sizes = [length - plan.get("x", (0, 0))[1] for plan, length in plans]
-        allocated, _ = allocate_frames(batch, memories, sites, (sizes, (), (), ()))
+        allocated, _ = allocate_frames(batch, cores, sizes)
     for rank, (plan, end) in enumerate(plans):
         core = cores[rank]
         x_bytes = plan.get("x", (0, 0))[1]
         if workspace_offset is None:
-            base = allocated[0][rank]
+            base = allocated[rank]
             x = local.get(core)
         else:
             x = memories[0].get_base_addr(coreid=core) + workspace_offset
@@ -597,7 +602,7 @@ def prepare(
     inputs,
     *,
     memories=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     workspace_offset=None,
     live_endpoints=(),
     placement=None,
@@ -622,15 +627,16 @@ def prepare(
         latent_image.require(worker, 1)
         latent_image.retain(worker, batch)
         latent_image.retire_with(batch)
-    cores = (placement_rows(inputs, placement=placement) if pipeline else core_lists(placement, (1, 0, 0, 0)))[0]
-    memories = tuple(memories or require_die(worker, devices))
+    memories = tuple(memories or (worker.device_memory(),))
+    if len(memories) != 1 or len(devices) != 1:
+        raise ValueError("K direct binding requires one actual Device")
+    protected = _protected(worker, memories, devices, live_endpoints, records, external, shards, cache)
+    remap = placement_override(placement)
+    cores = placement_rows(inputs, placement=remap)[0] if pipeline else (physical_core_id(0, remap),)
     if workspace_offset is not None and (
         type(workspace_offset) is not int or workspace_offset < 0 or workspace_offset % 64
     ):
         raise ValueError("K workspace_offset must be nonnegative and 64-byte aligned")
-    if len(memories) != 4 or len(set(devices)) != 4 or len(devices) != 4:
-        raise ValueError("K requires four distinct actual Device memory views")
-    protected = _protected(worker, memories, devices, live_endpoints, records, external, shards, cache)
     start = inputs.get("start", 0)
     if type(start) is not int or not 0 <= start <= 131072 - rows:
         raise ValueError("K start must fit the declared index context")

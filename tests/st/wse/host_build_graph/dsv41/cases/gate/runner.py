@@ -9,23 +9,9 @@
 
 """Whole source cases only; imports and collection never initialize a Worker."""
 
-import json
-import os
-from pathlib import Path
-from unittest.mock import patch
-
-from simpler.task_interface import CallConfig
-from simpler.worker import Worker
-
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.cases.gate.audit import audit
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
-from tests.st.wse.host_build_graph.dsv41.common.host_binding import tensor_endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.gate import program
-
-from . import application, golden
 
 
 def collect(worker, binding):
@@ -55,89 +41,3 @@ def collect(worker, binding):
                     rank: read(worker, fields[prefix + f"weight_{row}"][0], "<f4", (1, 1))
                 }
     return views
-
-
-def run_case(case, work, *, repeats=2, chip_level=0, device_ids=(0, 1, 2, 3)):
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    assert profile["config_sha256"] == digest(L25_CONFIG)
-    assert profile["hardware"]["core_count"] == 30 and profile["hardware"]["pe_per_core"] == 4
-    for path, sha in profile["binaries"].items():
-        assert digest(path) == sha
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    worker = Worker(
-        level=3,
-        platform="wsesim",
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
-    try:
-        compiled = program.build(build_dir=work / "build", pto_isa_root=None)
-        worker.init()
-        inputs = golden.make_inputs(case)
-        binding = program.prepare(worker, inputs, device_ids=device_ids)
-        arenas = tuple(
-            tensor_endpoint(
-                binding["frames"][owner],
-                worker.device_memory(worker_id=owner // 30),
-                child=owner // 30,
-                core=owner % 30,
-                device_id=device_ids[owner // 30],
-            )
-            for owner in binding["owners"]
-        )
-        roots = [arenas[rank] for rank in (0, 30, 60, 90)]
-        assert len({endpoint.device_id for endpoint in roots}) == 4
-        assert [sum(endpoint.child == child for endpoint in arenas[:80]) for child in range(4)] == [20] * 4
-        assert [endpoint.core for endpoint in roots] == [0] * 4
-        config = CallConfig()
-        config.enable_chip_swimlane = chip_level
-        config.output_prefix = str(work / "capture")
-        evidence = []
-        calls = []
-        arguments = program.arguments
-
-        def capture(*args, **kwargs):
-            call = arguments(*args, **kwargs)
-            calls.append(call)
-            return call
-
-        previous_views = None
-        for repeat in range(repeats):
-            calls.clear()
-            with patch.object(program, "arguments", capture):
-                run_handle, registrations = program.launch(worker, compiled, binding, config=config, group_ids=(0, 1))
-            try:
-                run_handle.wait(timeout=600)
-            finally:
-                for registration in reversed(registrations):
-                    worker.unregister(registration)
-            report = audit(binding, calls)
-            views = collect(worker, binding)
-            snapshot = {name: {rank: v.tobytes() for rank, v in rows.items()} for name, rows in views.items()}
-            if previous_views is not None:
-                assert snapshot == previous_views
-            previous_views = snapshot
-            errors = []
-            for check in application.final_checks.values():
-                failure, _ = check(case, views)
-                errors.extend(failure)
-            if errors:
-                raise AssertionError("\n".join(errors))
-            evidence.append(
-                dict(
-                    repeat=repeat,
-                    audit=report,
-                    placement=[list((endpoint.child, endpoint.core, endpoint.device_id)) for endpoint in arenas],
-                )
-            )
-        (work / "evidence.json").write_text(json.dumps(evidence, indent=2))
-        binding["batch"].close()
-        return evidence
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous

@@ -26,6 +26,7 @@ from simpler.task_interface import DataType, TensorArgType, get_element_size
 
 from ....common.fixed_global_regions import native_span
 from ....common.host_binding import same_span
+from ....common.topology import region_owner
 from ....operators.hc_qa.kernels.orchestration.layout import ARENA_BYTES as HC_BYTES
 from ....operators.hc_qa.kernels.orchestration.layout import FIELDS as HC_FIELDS
 from ...common.golden.numerics import bf16, bf16_bytes
@@ -259,29 +260,26 @@ def _projections(binding):
     norm = front["hc"]
     ranks = set()
     writers = set()
-    for child, tasks in enumerate(compression.arguments):
-        order = compression.ranks[child]
-        assert tuple(order) == tuple(range(child, 80, 4))
-        mask = 0
-        for i, rank in enumerate(order):
-            core = norm["cores"][child][i]
-            assert compression.placement[rank] == weights.placement[rank] == (child, core)
-            expected = norm["allocations"][child][core] + 182720
-            for task in (tasks, weights.arguments[child]):
-                tensor = task.tensor(2 * i + 1)
-                assert tensor.buffer.identity == expected.identity and native_span(tensor) == (expected.base, 1024)
-                assert tuple(tensor.shapes) == (8, 64) and tuple(tensor.strides) == (64, 1)
-            job = compression.roles[rank]
-            if 0 <= job.reducer < 64:
-                assert job.reducer not in ranks
-                ranks.add(job.reducer)
-            if 0 <= job.pool < 4:
-                assert child == 0 and job.pool not in writers
-                writers.add(job.pool)
-                mask |= 1 << i
-                assert core == (2, 3, 4, 5 if producer.layout.start % 2 else 0)[job.pool]
-        _rank_words([int(tasks.scalar(i)) for i in range(20, 23)], order, mask)
-        assert mask == compression.writer_masks[child]
+    comp_stage = compression.arguments
+    writer_mask = 0
+    for rank in range(80):
+        shard, local = rank % 4, rank // 4
+        core = norm["cores"][shard][local]
+        assert compression.placement[rank] == weights.placement[rank] == (0, core)
+        expected = norm["allocations"][shard][core] + 182720
+        tensor = comp_stage.tensor(2 * rank + 1)
+        assert tensor.buffer.identity == expected.identity and native_span(tensor) == (expected.base, 1024)
+        assert tuple(tensor.shapes) == (8, 64) and tuple(tensor.strides) == (64, 1)
+        job = compression.roles[rank]
+        if 0 <= job.reducer < 64:
+            assert job.reducer not in ranks
+            ranks.add(job.reducer)
+        if 0 <= job.pool < 4:
+            assert job.pool not in writers
+            writers.add(job.pool)
+            writer_mask |= 1 << rank
+            assert core == (2, 3, 4, 5 if producer.layout.start % 2 else 0)[job.pool]
+    assert (comp_stage.scalar(5) | (comp_stage.scalar(6) << 64)) == writer_mask
     assert writers == set(range(4)) and ranks == set(range(64))
     assert len(weights.partials) == 80 and len(weights.reduced) == 8 and len(weights.tables) == 9
     for name, rank, target, sources in weights.tables:
@@ -303,14 +301,13 @@ def _queries(binding):
     q, w = index.projection, index.delivery
     qr = []
     for rank in range(64):
-        child, block = rank % 4, rank // 4
-        core = front["query_cores"][child][block]
-        raw = front["allocations"][child][core]
-        frame = q.frames[child, core]
+        core = front["query_cores"][rank]
+        raw = front["allocations"][core]
+        frame = q.frames[0, core]
         assert frame.rank == rank
         qr.append(frame)
         for offset, size, field in ((0, 10240, 1), (10240, 320, 2)):
-            actual = index.arguments["idx_qb"][child].tensor(3 * block + field)
+            actual = index.arguments["idx_qblock"].tensor(3 * rank + field)
             assert actual.buffer.identity == raw.identity and native_span(actual) == (raw.base + offset, size)
     active = {k for k, frame in binding.stages["retrieval"].frames.items() if frame.fragment.rows}
     assert q.tables.keys() == active
@@ -452,7 +449,7 @@ def _x_sites(binding, prepared):
             allocation = hc["allocations"][child][core]
             arena = stage["tensors"][local]
             field = stage["tensors"][40 + 2 * local]
-            assert field["window"] == arena["window"] == child * 30 + core
+            assert field["window"] == arena["window"] == region_owner(child, core)
             assert field["offset"] == arena["offset"] and field["tag"] == TensorArgType.INPUT.value
             assert field["shapes"] == [4096] and field["strides"] == [1] and field["dtype"] == DataType.UINT8.value
             carrier = nested[field["window"]]

@@ -6,33 +6,36 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Check each compressor's actual K writeback and the subsequent cache readers."""
 
-"""Original complete C1 writer/K/cache-reader cases with exact final checks."""
-
-import os
+from unittest.mock import patch
 
 import pytest
+from simpler import Worker
 
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from . import application
-from .runner import run_case
+from tests.st.wse.host_build_graph.dsv41.cases.c1_cache_writeback import application as c1
+from tests.st.wse.host_build_graph.dsv41.cases.c1_cache_writeback.runner import _collect, compare
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", application.cases)
-def test_c1_cache_writeback(request, case, tmp_path, st_device_ids):
-    run_case(
-        case,
-        tmp_path,
-        chip_level=requested_chip_level(request),
-        profile=os.environ["DSV41_PROFILE"],
-        pto_isa_root=None,
-        device_ids=st_device_ids,
-    )
+@pytest.mark.parametrize("case", c1.cases)
+def test_c1_cache_writeback(case, tmp_path, st_platform, st_device_ids):
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+        worker.init()
+
+        def run(inputs):
+            with patch.object(worker, "submit", wraps=worker.submit) as submit:
+                outputs, plan = c1.deploy_cache_chain(worker, inputs, work=tmp_path, device_ids=st_device_ids)
+            try:
+                submit.assert_called_once()
+                return {name: _collect(worker, field) for name, field in outputs.items()}
+            finally:
+                plan.batch.close()
+
+        c1.example(case, run, compare)

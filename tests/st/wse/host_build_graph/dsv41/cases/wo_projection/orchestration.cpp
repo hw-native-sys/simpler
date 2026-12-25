@@ -16,15 +16,15 @@
 #include "bindings.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = args.tensor_count()};
+    return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     dsv41::orchestration::Composition graph;
-    auto pack = native_bindings::pack(args);
-    auto wo = native_bindings::wo(args);
-    auto hc = native_bindings::hc(args);
-    auto packed = graph.call(pack->value, dsv41::wo_input::deploy);
-    auto projected = graph.call(wo->value, dsv41::wo_projection::deploy, packed);
-    graph.call(hc->value, dsv41::hc_ffn::deploy, projected);
+    const auto pack = native_bindings::pack(args);
+    const auto wo = native_bindings::wo(args);
+    const auto hc = native_bindings::hc(args);
+    const auto packed = dsv41::wo_input::deploy(graph, *pack);
+    const auto projected = dsv41::wo_projection::deploy(graph, *wo, packed);
+    dsv41::hc_ffn::deploy(graph, *hc, projected);
 }

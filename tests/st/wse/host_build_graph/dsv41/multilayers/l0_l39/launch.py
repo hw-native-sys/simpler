@@ -28,31 +28,31 @@ def _compile(model, batch):
         sparse = layer.stages["swa"]["bindings"].records if step.family == "swa" else None
         data.append((abi.records, front.records, sparse))
     first = layers[0].bindings
-    tasks = [TaskArgs() for _ in model.devices]
-    for child, args in enumerate(first.arguments()):
-        for i in range(120):
-            tasks[child].add_tensor(args.tensor(i), args.tag(i))
+    root_args = TaskArgs()
+    base = first.arguments()[0]
+    for i in range(120):
+        root_args.add_tensor(base.tensor(i), base.tag(i))
     for step, owner in zip(steps, layers, strict=True):
         if step.layer not in model.caches:
             continue
-        for child, args in enumerate(owner.bindings.arguments()):
-            tasks[child].add_tensor(args.tensor(120), args.tag(120))
+        args = owner.bindings.arguments()[0]
+        root_args.add_tensor(args.tensor(120), args.tag(120))
     Table().write(model.root, steps, model.devices, data)
     kernels = children(model)
     binary = compile_root(model.root)
     program = ChipCallable.build(
-        signature=first.signature() + [D.INOUT] * len(model.caches),
+        signature=first.signature()[:120] + [D.INOUT] * len(model.caches),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
         children=kernels,
     )
-    return program, tasks
+    return program, root_args
 
 
 def execute(model, batch):
     worker = model.worker
-    program, tasks = _compile(model, batch)
+    program, root_args = _compile(model, batch)
     first = model.layers[0]
     for cache in model.caches.values():
         cache_producers.publish_static(cache)
@@ -67,17 +67,16 @@ def execute(model, batch):
     handle = worker.register(program)
     first.calls.keep(handle)
 
-    def root(orch, _args, _config):
+    def before_submit():
         for scan in model.scans.values():
             if scan.fixed_writes:
                 storage.begin_writes(worker, scan.fixed_writes)
-        orch.submit_next_level_group(handle, tasks, first.config, workers=list(range(4)))
 
     run = None
     try:
         for cache in model.caches.values():
             cache_producers.begin_updates(cache)
-        run = batch.launch(root)
+        run = batch.launch(handle, root_args, first.config, before_submit=before_submit)
         for cache in model.caches.values():
             cache_producers.submitted(cache, run)
         first.complete(run, retry_timeout=True)

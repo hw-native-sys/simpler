@@ -14,13 +14,16 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
+from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.deployment import EXPERT_UP
-from ...common.host_binding import encode_bf16, preparation
+from ...common.host_binding import encode_bf16, launch_registered, preparation
+from ...common.orchestration.native_arguments import StageViews
+from ...common.role_frames import root_arguments
 from ...common.tensor_transfer import Endpoint
+from ...common.topology import device_id, placement_override
 from .kernels.orchestration.deploy import prepare as bind
 
 
@@ -39,16 +42,16 @@ class Compiler(KernelCompiler):
 @dataclass
 class Program:
     core: object
-    orchestration: bytes
 
-    @property
-    def children(self):
-        return [(238, self.core)]
+    orchestration: bytes | None = None
 
-    def register(self, worker):
+    def register(self, worker, args=None):
+        signature = [D.INOUT] * 120 + [D.SCALAR] * 64
+        if args is not None:
+            signature = [D.INOUT] * 120 + [D.IN] * (args.tensor_count() - 120) + [D.SCALAR] * args.scalar_count()
         return worker.register(
             ChipCallable.build(
-                signature=[D.INOUT] * 30 + [D.SCALAR] * 128,
+                signature=signature,
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,
@@ -56,8 +59,12 @@ class Program:
             )
         )
 
+    @property
+    def children(self):
+        return [(238, self.core)]
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=True):
+
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=True, standalone=True):
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = Compiler(platform, recipes_dispatch=recipes_dispatch)
@@ -71,15 +78,16 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=T
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-    )
+    program = Program(core)
+    if standalone:
+        source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+        program.orchestration = compiler.compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+    return program
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=None):
+def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None):
+    device = device_id(worker, device_ids)
+    placement = placement_override(placement)
     producer = inputs.get("hc_binding")
     local = inputs.get("xffn", inputs.get("local"))
     if producer is not None:
@@ -97,25 +105,49 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=No
         bias=np.asarray(inputs["bias"], "<f4").reshape(384).tobytes(),
     )
     with preparation(worker, batch, producer) as active:
-        return bind(active, values, device_ids, placement, batch is not None)
+        result = bind(active, values, device, placement, batch is not None)
+        return result
 
 
-def arguments(binding, child, *, group_ids):
+def _header(binding, *, group_ids):
     if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
         raise ValueError("Gate requires two distinct groups")
-    args = TaskArgs()
-    for frame in binding["frames"][30 * child : 30 * child + 30]:
-        args.add_tensor(frame, TensorArgType.INOUT)
-    for value in (
-        child,
-        *binding["device_ids"],
-        group_ids[0] + 8 * group_ids[1],
+    rows = binding.get("slot_rows", ())
+    if len(rows) != 3 or any(type(row) is not int or not 0 <= row < (1 << 16) for row in rows):
+        raise ValueError("Gate requires three bounded routed slot lengths")
+    return (
+        group_ids[0] + 256 * group_ids[1],
         binding["capacity"],
         binding["external_rows"],
-        *binding["words"],
-    ):
-        args.add_scalar(value)
+        rows[0] | rows[1] << 16 | rows[2] << 32,
+    )
+
+
+def stage_views(binding, *, group_ids):
+    """Build one flat L2 stage view blueprint matching the standalone Gate Root."""
+    from simpler.task_interface import TensorArgType  # noqa: PLC0415
+
+    args = StageViews()
+    for frame in binding["frames"]:
+        args.add_tensor(frame, TensorArgType.INOUT)
+    for scalar in _header(binding, group_ids=group_ids):
+        args.add_scalar(scalar)
+    words = binding["words"]
+    if len(words) != 120 or any(type(word) is not int or not 0 <= word < (1 << 32) for word in words):
+        raise ValueError("Gate rank words must use the single 32-bit encoding")
+    for lo, hi in zip(words[::2], words[1::2], strict=True):
+        args.add_scalar(lo | (hi << 32))
     return args
+
+
+def arguments(binding, *, group_ids):
+    header = _header(binding, group_ids=group_ids)
+    return root_arguments(binding, header, binding["sources"])
+
+
+def launch(worker, program, binding, *, group_ids, config=None):
+    args = arguments(binding, group_ids=group_ids)
+    return launch_registered(worker, binding["batch"], lambda: program.register(worker, args), args, config)
 
 
 def resident_outputs(binding):
@@ -155,11 +187,3 @@ def output_bindings(worker, binding, *, observe_dispatch=False):
                 result[prefix + f"index_{row}"] = (pairs.slice(8 * row, 4),)
                 result[prefix + f"weight_{row}"] = (pairs.slice(8 * row + 4, 4),)
     return result
-
-
-def launch(worker, program, binding, *, group_ids, config=None):
-    """Submit the four native Device calls once; the caller owns the outer wait."""
-    from ...common.host_binding import launch_grouped  # noqa: PLC0415
-
-    calls = [arguments(binding, child, group_ids=group_ids) for child in range(4)]
-    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)

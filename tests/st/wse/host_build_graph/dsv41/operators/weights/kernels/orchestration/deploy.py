@@ -17,8 +17,10 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding, indexer_exchange, indexer_runtime, peer_binding
-from .....common.deployment import allocate_frames, pack_core_list, place_blocks, require_die
+from .....common.deployment import allocate_frames
+from .....common.host_binding import physical_core_words
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import CORES, interleaved_owner, physical_core_id
 from . import layout as L
 
 OWNER = 37
@@ -65,20 +67,27 @@ def _locations(inputs, placement, norm):
     count = inputs.get("resident_cores", 120)
     if type(count) is not int or not 80 <= count <= 120 or max(members) >= count:
         raise ValueError("weights membership exceeds the resident scope")
+    cores = tuple(physical_core_id(owner, placement) for owner in range(CORES))
     if norm is not None and placement is None and "weight_members" not in inputs:
-        slots = _resident_slots(norm)
+        seen = set()
+        same_core = []
+        for ep in norm:
+            core = ep.core
+            keep = ep.child == 0 and core in cores and core not in seen
+            if keep:
+                seen.add(core)
+            same_core.append(core if keep else None)
+        available = iter(core for core in cores if core not in seen)
+        slots = tuple((0, next(available) if core is None else core) for core in same_core)
     else:
-        slots = tuple(place_blocks(((m % 4, m // 4) for m in members), placement))
-    ranks = tuple(tuple(r for r, (child, _) in enumerate(slots) if child == c) for c in range(4))
-    if len(set(slots)) != L.RANKS or any(len(row) != L.BLOCKS for row in ranks):
-        raise ValueError("source placement requires twenty participants per Device")
-    return members, members.index(owner), slots, ranks
+        slots = tuple((0, cores[interleaved_owner(m)]) for m in members)
+    return members, members.index(owner), slots, (tuple(range(L.RANKS)),)
 
 
-def _arguments(placement, ranks, arenas, operands, devices, kernel, group):
-    scalars = [L.BLOCKS, 0, kernel, group, *devices]
-    for row in ranks:
-        scalars.extend(pack_core_list(placement[r][1] for r in row))
+def _arguments(placement, ranks, arenas, operands, kernel, group):
+    cores = tuple(core for _, core in placement)
+    baseline = tuple(physical_core_id(interleaved_owner(rank)) for rank in range(L.RANKS))
+    scalars = (kernel, group, *(() if cores == baseline else physical_core_words(cores)))
     result = []
     for row in ranks:
         a = TaskArgs()
@@ -209,16 +218,11 @@ def _allocate(batch, memories, devices, plans, slots, ranks, arena_offset):
     if arena_offset is not None:
         addresses = [memories[c].get_base_addr(coreid=k) + arena_offset for c, k in slots]
     else:
-        alloc, cleanup = allocate_frames(
+        addresses, cleanup = allocate_frames(
             batch,
-            memories,
-            [[slots[r][1] for r in row] for row in ranks],
-            [[plans[r].extent for r in row] for row in ranks],
+            tuple(k for _, k in slots),
+            tuple(p.extent for p in plans),
         )
-        addresses = [None] * 80
-        for row, allocated in zip(ranks, alloc, strict=True):
-            for rank, address in zip(row, allocated, strict=True):
-                addresses[rank] = address
     full = tuple(Endpoint(a, p.extent, c, k, devices[c]) for a, p, (c, k) in zip(addresses, plans, slots, strict=True))
     arenas = tuple(e.slice(0, p.size) for e, p in zip(full, plans, strict=True))
     return arenas, full, cleanup
@@ -279,7 +283,7 @@ def prepare(
     if batch.worker is not worker or ("input_source" in inputs and source is None):
         raise ValueError("weights requires validated inputs in this Worker batch")
     norm = _normalized(worker, batch, norm_operands, projection, source)
-    memories = tuple(require_die(worker, devices))
+    memories = (worker.device_memory(),)
     members, owner, slots, ranks = _locations(inputs, placement, norm)
     fixtures = inputs["fixtures"]
     if len(fixtures) != 80:
@@ -362,7 +366,7 @@ def prepare(
         plans,
         arenas,
         full,
-        _arguments(slots, ranks, arenas, operands, devices, kernel, group_id),
+        _arguments(slots, ranks, arenas, operands, kernel, group_id),
         tuple(targets),
         tuple(partials),
         tuple(reduced),

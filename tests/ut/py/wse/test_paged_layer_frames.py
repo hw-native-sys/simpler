@@ -23,6 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import valid
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import allocate_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import Region, Reservation, check_frame_writes
+from tests.st.wse.host_build_graph.dsv41.common.topology import physical_core_id
 from tests.st.wse.host_build_graph.dsv41.common.workspace import allocate_workspaces
 
 
@@ -51,9 +52,7 @@ def test_internal_frame_ownership():
 
 def test_candidate_root_identity():
     pool = [
-        SimpleNamespace(
-            child=i // 30, core=i % 30, device_id=3 - i // 30, nbytes=8196, address=SimpleNamespace(base=1024)
-        )
+        SimpleNamespace(child=0, core=physical_core_id(i), device_id=0, nbytes=8196, address=SimpleNamespace(base=1024))
         for i in range(120)
     ]
     roots = [g[0] for g in LI_GROUPS]
@@ -103,9 +102,9 @@ def test_serialized_candidate_root_alias():
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_workspace_respects_resident_cache(ratio):
     inputs = dict(index=dict(history=([0], [0])), attention=dict(table=[0]), options=dict(index_ratio=ratio))
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+    with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0) as worker:
         worker.init()
-        memory = worker.device_memory(worker_id=0)
+        memory = worker.device_memory()
         with ExitStack() as stack, ExitStack() as reader:
             # Different live prefixes must produce different physical offsets.
             prefix = memory.alloc_local((0,), shape=(129,), dtype=DataType.UINT8)

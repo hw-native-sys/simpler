@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
+from simpler.task_interface import CallConfig, CoreCallable
 from simpler.worker import RunReclamationUnconfirmed
 from simpler.wse import SramBinding
 
@@ -26,6 +26,7 @@ from ...operators.k import program as key
 from ...operators.retrieval import program as retrieval
 from .. import host_binding
 from ..indexer_build import qw_children
+from ..topology import device_id
 from .kernels.orchestration import deploy
 
 HERE = Path(__file__).parent / "kernels"
@@ -34,19 +35,18 @@ HERE = Path(__file__).parent / "kernels"
 @dataclass(frozen=True)
 class Build:
     platform: str
-    directory: Path
-    pin: object
-    post: str
+    build_dir: Path
+    pto_isa_root: object
+    k_postprocess: str
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
     return Build(platform, Path(build_dir), pto_isa_root, k_postprocess)
 
 
-def _compile(built, plan):
+def _children(built, plan):
     compiler = KernelCompiler(built.platform)
-    root = built.directory
-    header = plan.bindings.generate(root, namespace="cache_bindings")
+    root = built.build_dir
     probe = root / "probe"
     probe.mkdir(parents=True, exist_ok=True)
     exchange = CoreCallable.build(
@@ -55,38 +55,27 @@ def _compile(built, plan):
             str(HERE / "incore/kernel.cpp"),
             core_type="",
             build_dir=probe,
-            pto_isa_root=built.pin,
+            pto_isa_root=built.pto_isa_root,
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    options = dict(platform=built.platform, pto_isa_root=built.pin)
+    options = dict(platform=built.platform, pto_isa_root=built.pto_isa_root)
     fused = plan.keys[0].rows == 4
     children = [
         (62, exchange),
-        *key.children(build_dir=root / "key", k_postprocess=built.post, fused_k=fused, **options),
+        *key.children(build_dir=root / "key", k_postprocess=built.k_postprocess, fused_k=fused, **options),
     ]
     if plan.compressor is not None:
         module = c1 if plan.keys[0].rows == 8 else c2
         children.extend(module.children(build_dir=root / "compressor", **options))
     if plan.projection is not None:
         children.extend(qw_children(build_dir=root / "projection", fused_q=fused, **options))
-        children.extend(retrieval.children(build_dir=root / "scan", pto_isa_root=built.pin))
-    binary = compiler.compile_orchestration(
-        "host_build_graph",
-        str(HERE / "orchestration/orchestration.cpp"),
-        build_dir=str(header.parent),
-        extra_include_dirs=[str(header.parent)],
-    )
-    return ChipCallable.build(
-        signature=plan.bindings.signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=checked_children(children),
-    )
+        children.extend(retrieval.children(build_dir=root / "scan", pto_isa_root=built.pto_isa_root))
+    return checked_children(children)
 
 
 def prepare(worker, inputs, built, *, device_ids, rows, scope, replicas, probe, k_members, k_owner):
+    device_ids = (device_id(worker, device_ids),)
     with SramBinding(worker) as batch:
         plan = deploy.prepare(
             batch,
@@ -99,7 +88,9 @@ def prepare(worker, inputs, built, *, device_ids, rows, scope, replicas, probe, 
             k_members=k_members,
             k_owner=k_owner,
         )
-        plan.handle = plan.registration = worker.register(_compile(built, plan))
+        source = HERE / "orchestration/orchestration.cpp"
+        chip = plan.bindings.compile_callable(built.platform, source, built.build_dir, _children(built, plan))
+        plan.handle = plan.registration = worker.register(chip)
         batch.callback(host_binding.retire_registrations, worker, (plan.handle,))
         plan.validate()
     try:
@@ -117,20 +108,19 @@ def launch(plan, *, config=None):
     cache = plan.cache
     config = config or CallConfig()
 
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(plan.handle, list(plan.tasks), config, workers=list(range(4)))
-
     cache.begin()
     try:
         for image in plan.images:
             image.retain(plan.batch.worker, plan.readers)
             image.require(plan.batch.worker, 0)
-        run = plan.batch.launch(root)
+        plan.bindings.require_live(plan.batch, plan.tasks)
+        plan.bindings.require_callable(plan.handle)
+        run = plan.batch.launch(plan.handle, plan.tasks[0], config)
         cache.submitted(run)
         try:
-            run.wait(timeout=600)
+            plan.batch.wait(run, timeout=600)
         except TimeoutError:
-            run.wait()
+            plan.batch.wait(run)
         cache.finish(run)
         plan.readers.close()
     except BaseException as error:

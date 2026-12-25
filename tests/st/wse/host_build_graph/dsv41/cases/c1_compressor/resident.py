@@ -18,43 +18,26 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
-from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
-from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.placement import check_launches
 from tests.st.wse.host_build_graph.dsv41.cases.common import hc_norm
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 
 from . import golden
-from .placement import check_placement
 from .runner import _outputs, _read, compare
 
 
-def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
+def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0,)):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    pin = None
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
+    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_ids[0])
     try:
-        compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=pin)
-        entry = compiled.register(worker)
-        producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
+        compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=None)
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         sources, values, readbacks, records, producer = hc_norm.produce(
-            worker, producer_entry, work, 1, config, read=_read, device_ids=device_ids
+            worker, work, 1, config, read=_read, device_ids=device_ids
         )
         original = golden.make_inputs("fixed_batch")
         inputs = dict(wk=original["wk"], norm=sources[0])
@@ -64,8 +47,6 @@ def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0, 1
         inputs["members"] = members
         source = sources[-1]["shards"][-1]["endpoint"]
         window = worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
-        completion = hc_program.launch(worker, producer_entry, producer, config)
-        sources[-1].update(hc_program.resident_norm(producer, completion))
         # The caller keeps the HC generation across the rejected binding and the successful retry.
         retained = producer["cleanup"].pop_all()
         with pytest.raises(ValueError, match="live SRAM"):
@@ -86,14 +67,14 @@ def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0, 1
                 axis=1,
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
+        producer["cleanup"].callback(retained.close)
         deployment = program.prepare(worker, inputs, device_ids=device_ids)
+        entry = compiled.register_device(deployment)
         for _ in range(2):
             completion = deployment.launch(entry, config=config)
             deployment.wait(completion, timeout=600)
             actual = _outputs(deployment, 0)["latent"]
             compare(actual, expected["latent"], atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        check_placement(deployment, inputs, _read, sources=sources)
-        check_launches(config, entry, deployment, runs=2, expected_rounds=2)
         assert deployment.batches == 1
         for batch, source_binding in enumerate(sources):
             observed = np.concatenate(
@@ -125,10 +106,9 @@ def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0, 1
             acknowledgement="HC input retained through the final observation",
         )
         (work / "resident-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+        worker.unregister(entry)
         deployment.batch.close()
-        retained.close()
         producer["batch"].close()
         return verdict
     finally:
         worker.close()
-        RuntimeBuilder._LIB_DIR = previous

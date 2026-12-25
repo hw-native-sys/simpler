@@ -92,9 +92,8 @@ extern "C" void kernel_entry(int64_t *args) {
     if (pe == 0) {
         const auto *ranks = reinterpret_cast<const std::array<uint32_t, layout::RANKS> *>(arena + layout::TABLE);
         const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(ranks + 1);
-        // The parent may span four Devices. Head groups stay within one Device.
-        const auto first = group.rank() / 64 * 64;
-        wse::allgather(args, wse::GroupRanks<layout::RANKS>{group, *ranks, first}, *buffers, layout::PAYLOAD);
+        // Parent group indices in the table are relative to the registered group.
+        wse::allgather(args, wse::GroupRanks<layout::RANKS>{group, *ranks}, *buffers, layout::PAYLOAD);
     }
     block.sync();
     unpack_wo_heads(pe, arena + layout::GATHERED, io + layout::CODES, io + layout::SCALES);

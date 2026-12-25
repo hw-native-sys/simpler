@@ -8,12 +8,11 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
 #include "deploy.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 121}; }
-
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    if (root.tensor_count() != 121 || root.scalar_count()) throw std::invalid_argument("invalid paged layer root");
-    dsv41::orchestration::Composition graph;
-    dsv41::paged_layer::deploy(graph, root);
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count()};
 }
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) { dsv41::l3_c2_reuse::deploy(root); }

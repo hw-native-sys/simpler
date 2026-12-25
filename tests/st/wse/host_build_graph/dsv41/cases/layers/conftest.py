@@ -7,59 +7,43 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Select and verify the explicit 30-Core test runtime at execution time."""
+"""Prepare verified predecessor archives for the file-backed layer cases."""
 
-import json
 import os
 from pathlib import Path
 
 import pytest
+from simpler import Worker
+
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import runner as l2
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full import runner as l20
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l24_c1_reindex import runner as l24
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 
 @pytest.fixture
-def wse_layer_worker(st_device_ids, dsv41_profile):
-    from simpler.worker import Worker  # noqa: PLC0415
-
-    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-    from tests.st.wse.build_profile import L25_CONFIG, digest  # noqa: PLC0415
-
-    profile_path = Path(os.environ["DSV41_PROFILE"])
-    profile = json.loads(profile_path.read_text())
-    if profile["config_sha256"] != digest(L25_CONFIG):
-        raise ValueError("configured 30-Core test profile differs from its recorded SHA256")
-    hardware = profile["hardware"]
-    if hardware["core_count"] != 30 or hardware["pe_per_core"] != 4 or hardware["devices_per_gm_domain"] != 4:
-        raise ValueError("layer acceptance requires four Devices, thirty Cores each and four PEs per Core")
-    for path, sha in profile["binaries"].items():
-        if digest(path) != sha:
-            raise ValueError("selected runtime binary differs from its recorded SHA256: " + path)
-    previous = RuntimeBuilder._LIB_DIR
-    worker = None
-    try:
-        RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-        worker = Worker(
-            level=3,
-            platform="wsesim",
-            runtime="host_build_graph",
-            transport="local",
-            device_ids=st_device_ids,
-            num_sub_workers=0,
-        )
-        worker.init()
-        for child in range(4):
-            memory = worker.device_memory(worker_id=child)
-            if memory.get_base_addr(coreid=29).nbytes <= 0:
-                raise ValueError("Core29 has no application SRAM")
-            try:
-                memory.get_base_addr(coreid=30)
-            except (ValueError, RuntimeError, IndexError):
-                pass
-            else:
-                raise ValueError("selected runtime exposes Core30 instead of the test's 30-Core topology")
-        yield worker
-    finally:
-        try:
-            if worker is not None:
-                worker.close()
-        finally:
-            RuntimeBuilder._LIB_DIR = previous
+def dsv41_predecessors(request, tmp_path, st_platform, st_device_ids, monkeypatch, dsv41_compilation_cache):
+    selected = os.environ.get("DSV41_RUN_ROOT")
+    if selected:
+        return Path(selected)
+    root = tmp_path / "runs"
+    root.mkdir()
+    monkeypatch.setenv("DSV41_RUN_ROOT", str(root))
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    case = request.node.path.parent.name
+    chip_level = requested_chip_level(request)
+    (device,) = st_device_ids
+    options = dict(platform=st_platform, device_id=device, chip_level=chip_level)
+    work = tmp_path / "predecessors"
+    if case == "l3_c2_reuse":
+        l2.run_case("l2_c2_full", work / "l2_c2_full", **options)
+    else:
+        l20.run_case("l20_c1_full", work / "l20_c1_full", **options)
+        if case == "l25_c1_reuse":
+            with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=device) as worker:
+                worker.init()
+                binding, *_ = l24.run_with_worker(
+                    worker, "l24_c1_reindex", work / "l24_c1_reindex", chip_level=chip_level
+                )
+                binding.batch.close()
+    return root

@@ -12,15 +12,22 @@
 from unittest.mock import Mock
 
 import pytest
+from simpler.task_interface import TaskArgs
 from simpler.worker import RunHandle
 
+from tests.st.wse.host_build_graph.dsv41.common import compressor_binding
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
 
 
-def _deployment():
+@pytest.fixture
+def deployment(monkeypatch):
+    def launch(binding, entry, config, before_submit, *, kernel):
+        return binding.batch.launch(entry, binding.arguments, config, before_submit=before_submit)
+
+    monkeypatch.setattr(compressor_binding, "launch_direct", launch)
     deployment = program.Deployment(
         batch=Mock(),
-        device_ids=(0, 1, 2, 3),
+        device_ids=(0,),
         placement=(),
         ranks=(),
         mode=program.layout.NORMALIZE,
@@ -40,13 +47,14 @@ def _deployment():
             for name in ("partial", "normalized")
             for rank in range(8)
         },
+        arguments=TaskArgs(),
     )
+    deployment.batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     deployment.original = deployment._signature()
     return deployment
 
 
-def test_unfinished_and_failed_run_cannot_publish():
-    deployment = _deployment()
+def test_unfinished_and_failed_run_cannot_publish(deployment):
     run = Mock(spec=RunHandle, finalized=False)
     deployment.batch.launch.return_value = run
     assert deployment.launch(object()) is run
@@ -74,8 +82,7 @@ def _check_both_batches(deployment):
             part.slice.assert_called_with(row * 2048, 2048)
 
 
-def test_c1_replay_requires_a_new_success():
-    deployment = _deployment()
+def test_c1_replay_requires_a_new_success(deployment):
     first, second = (Mock(spec=RunHandle, finalized=True) for _ in range(2))
     deployment.batch.launch.side_effect = [first, second]
     deployment.wait(deployment.launch(object()), timeout=600)

@@ -9,7 +9,6 @@
 
 """Checks for the DSV4.1 Scan and attention ABI, placement constraints and consumer lifetimes."""
 
-import json
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -23,9 +22,9 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import 
     assert_layer_graph,
     assert_scan_attention_graph,
 )
-from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, invocation, unpack
+from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, unpack
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import ReplicaImage
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, pack_core_list
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, physical_core_words
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
     Image,
     Region,
@@ -95,16 +94,18 @@ def test_explicit_edge(graph, case):
 @pytest.mark.parametrize("n", [20, 30])
 def test_physical_rows(n):
     row = tuple((7 * i + 13) % 30 for i in range(n))
-    words = pack_core_list(row)
+    words = physical_core_words(row)
     assert unpack(words, n) == row
-    for i, bit in ((0, 63), (2, 5 * max(0, n - 24))):
-        bad = words.copy()
+    last = (n - 1) // 8
+    unused_bit = 8 * (n % 8) if n % 8 else 64
+    for i, bit in ((0, 64), (last, unused_bit)):
+        bad = list(words)
         bad[i] |= 1 << bit
         with pytest.raises(AssertionError):
             unpack(bad, n)
-    for bad_core in (row[0], 30, 31):
-        bad = words.copy()
-        bad[0] = (bad[0] & ~(31 << 5)) | (bad_core << 5)
+    for bad_core in (row[0], 144, 255):
+        bad = list(words)
+        bad[0] = (bad[0] & ~(0xFF << 8)) | (bad_core << 8)
         with pytest.raises(AssertionError):
             unpack(bad, n)
 
@@ -879,89 +880,6 @@ def test_layer_reuse_follows_core_intersections():
     orders[26] = (orders[26][1], *orders[26][1:])
     with pytest.raises(AssertionError, match="invalid physical Core row for 26"):
         assert_layer_graph(layer, 0, 2, orders=orders)
-
-
-@pytest.mark.parametrize("replay", [False, True])
-def test_layer_invocation_checks_every_dispatch_without_barrier_capture(tmp_path, replay):
-    devices = (3, 1, 0, 2)
-    path = tmp_path / ("capture-replay" if replay else "capture-layer")
-    previous, current = object(), object()
-    worker = object()
-    run = 2 if replay else 1
-    graphs = [_layer_capture(child) for child in range(4)]
-    for child, (layer, _, _) in enumerate(graphs):
-        folder = path / f"rank{child}" / f"d{run - 1}"
-        folder.mkdir(parents=True)
-        identity = dict(
-            owner_instance_id="owner",
-            run_id=run,
-            callable_digest="layer",
-            chip_rank=child,
-            group_index=child,
-            group_size=4,
-            endpoint_dispatch_id=run,
-            local_capture_index=run - 1,
-            task_slot=3,
-            pipeline_slot=1,
-            pipeline_generation=run,
-        )
-        (folder / "dispatch_identity.json").write_text(json.dumps(identity))
-        (folder / "wse_sram.json").write_text(json.dumps(dict(device_id=devices[child])))
-        (folder / "deps.json").write_text(json.dumps(layer))
-
-    def rows(role):
-        return [orders[role] for _, _, orders in graphs]
-
-    sites = {
-        (2 * child + block, 14): SimpleNamespace(child=child, core=core)
-        for child, row in enumerate(rows("post"))
-        for block, core in enumerate(row)
-    }
-    arguments = [f"operands-{child}" for child in range(4)]
-    binding = SimpleNamespace(
-        worker=worker,
-        device_ids=devices,
-        calls=SimpleNamespace(completed=(previous, current) if replay else (current,)),
-        scan_audit=dict(argument_hashes=arguments, scan_rows=rows(138), attention_rows=rows(134)),
-        bindings=SimpleNamespace(records={}),
-        scan_producer=SimpleNamespace(index=SimpleNamespace(scan_inputs=dict(scan_q=sites))),
-        stages=dict(
-            front=dict(hc=dict(cores=rows(201)), qkv=dict(kv_cores=rows(18), query_cores=rows(17)), qr_cores=rows(226)),
-            key=SimpleNamespace(cores=graphs[0][2][132]),
-            wo_input=dict(cores=[tuple(row) + tuple(k for k in range(30) if k not in row) for row in rows(26)]),
-            wo_projection=dict(cores=rows(101)),
-            hc_ffn=dict(cores=rows(234)),
-            gate=dict(owners=range(120)),
-            ffn=dict(owners=range(120)),
-        ),
-    )
-    events = [
-        dict(
-            op="submit",
-            owner_instance_id="owner",
-            run_id=run,
-            start_ns=2,
-            end_ns=5,
-            worker=id(worker),
-            handle=id(current),
-        ),
-        dict(
-            op="submit_next_level_group",
-            workers=list(range(4)),
-            arguments=arguments,
-            callable_digest="layer",
-            start_ns=3,
-            end_ns=4,
-        ),
-        dict(op="wait", handle=id(current), finalized=True, start_ns=6),
-    ]
-    actual = invocation(binding, path, events)
-    assert [(row["device"], row["tasks"]) for row in actual] == [(devices[i], g[1]) for i, g in enumerate(graphs)]
-    layer, ids, _ = graphs[3]
-    layer["edges"].append(dict(pred=ids[20], succ=ids[1], source="tensormap"))
-    (path / "rank3" / f"d{run - 1}" / "deps.json").write_text(json.dumps(layer))
-    with pytest.raises(AssertionError, match="unexpected ancestor path"):
-        invocation(binding, path, events)
 
 
 @pytest.mark.parametrize("mutation", ["reader", "old", "already", "targets"])

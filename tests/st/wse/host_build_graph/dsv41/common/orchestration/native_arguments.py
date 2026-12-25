@@ -13,36 +13,85 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from simpler.buffer import BackendKind
+from simpler.callable_identity import CallableHandle, build_chip_callable_descriptor, compute_callable_hashid
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType, get_element_size
+from simpler.task_interface import ChipCallable, DataType, TaskArgs, TensorArgType, get_element_size
+
+from simpler_setup.kernel_compiler import KernelCompiler
 
 from ..fixed_global_regions import arguments as argument_snapshot
 from ..fixed_global_regions import native_span
+from ..topology import CORES, device_id, physical_core_id
+
+_reusable_callables = WeakKeyDictionary()
+
+
+class StageViews:
+    """Unbounded L2 orchestration-internal view blueprint; never a ChipTaskArgs."""
+
+    def __init__(self):
+        self._tensors = []
+        self._tags = []
+        self._transfers = []
+        self._scalars = []
+
+    def add_tensor(self, tensor, tag, transfer=None):
+        self._tensors.append(tensor)
+        self._tags.append(tag)
+        self._transfers.append(transfer)
+
+    def add_scalar(self, *values):
+        for value in values:
+            self._scalars.append(int(value))
+
+    def tensor_count(self):
+        return len(self._tensors)
+
+    def scalar_count(self):
+        return len(self._scalars)
+
+    def tensor(self, index):
+        return self._tensors[index]
+
+    def tag(self, index):
+        return self._tags[index]
+
+    def transfer(self, index):
+        return self._transfers[index]
+
+    def scalar(self, index):
+        return self._scalars[index]
 
 
 class NativeBindings:
     """Describe field views relative to real fixed windows without reading payloads."""
 
-    def __init__(self, worker, device_ids, core_count=30):
+    def __init__(self, worker, device_ids=None, core_count=CORES, *, core_ids=None, reader_core_ids=()):
         self.worker = worker
-        self.devices = tuple(device_ids)
-        self.memories = tuple(worker.device_memory(worker_id=i) for i in range(len(self.devices)))
+        self.device_id = device_id(worker, device_ids)
+        self.devices = (self.device_id,)
+        writers = tuple(physical_core_id(owner) for owner in range(core_count)) if core_ids is None else tuple(core_ids)
+        cores = (*writers, *reader_core_ids)
+        if not writers or len(set(cores)) != len(cores):
+            raise ValueError("native bindings require distinct physical Cores on one Device")
+        core_count = len(writers)
+        self.memories = (worker.device_memory(),)
         self.windows = tuple(
-            tuple(
-                memory.get_base_addr(deviceid=device, coreid=core)
-                for device in self.devices
-                for core in range(core_count)
-            )
+            tuple(memory.get_base_addr(deviceid=device, coreid=core) for device in self.devices for core in cores)
             for memory in self.memories
         )
-        if not self.devices or len(set(self.devices)) != len(self.devices) or len(self.windows[0]) > 256:
-            raise ValueError("native root requires distinct Devices and a bounded root-window ABI")
+        if not self.devices or len(set(self.devices)) != len(self.devices) or not 0 < len(self.windows[0]) <= 256:
+            raise ValueError("native root requires one selected Device and a bounded root-window ABI")
         self._cores = core_count
+        self._core_ids = tuple(cores)
         self._batch = self._tasks = None
+        self._callable_hashids = set()
         self._homes = ()
         self._writers = frozenset()
+        self._root_scalars = ()
         self._read, self._written = set(), set()
         self._fixed, self._allocations = {}, {}
         self._plans, self._nested = {}, {}
@@ -56,6 +105,8 @@ class NativeBindings:
         return tuple(tensor for _, tensor in self._allocations.values())
 
     def _remember(self, child, value):
+        if child != 0:
+            raise ValueError("native SRAM allocations belong to the single selected Device")
         identity = value.buffer.identity
         if identity in self._allocations and self._allocations[identity][1].buffer != value.buffer:
             raise ValueError("conflicting native SRAM allocation descriptors")
@@ -78,9 +129,9 @@ class NativeBindings:
         self._planning(batch)
         for view in operands:
             batch.indirect_input(view)
-            if self.devices[view.child] != view.device:
-                raise ValueError("native operand Device differs from its Worker child")
-            local = self.memories[view.child].get_base_addr(coreid=view.core)
+            if view.child != 0 or self.devices[0] != view.device:
+                raise ValueError("native operand must belong to the selected Device")
+            local = self.memories[0].get_base_addr(coreid=view.core)
             if view.window.identity != local.identity or view.window.base != local.base:
                 raise ValueError("native operand uses another Core window")
             if view.tensor.buffer.identity == local.identity:
@@ -93,9 +144,9 @@ class NativeBindings:
         self._planning(batch)
         homes = tuple(home_tensors)
         writers = frozenset(writer_children)
-        if self._homes or any(self.external) or len(homes) != len(self.devices):
-            raise ValueError("one native home per Device must precede retained payloads")
-        if any(type(child) is not int or child not in range(len(homes)) for child in writers):
+        if self._homes or any(self.external) or len(homes) != 1:
+            raise ValueError("one native home must precede retained payloads")
+        if any(type(child) is not int or child != 0 for child in writers):
             raise ValueError("invalid native home writers")
         for child, (memory, tensor) in enumerate(zip(self.memories, homes, strict=True)):
             home = memory.get_base_addr(memory="global")
@@ -106,9 +157,7 @@ class NativeBindings:
                 or tensor.byte_offset != homes[0].byte_offset
                 or tensor != (home + tensor.byte_offset).tensor(tensor.shapes, DataType.UINT8)
             ):
-                raise ValueError("native home must be the same bounded UINT8 pool on every Device")
-            if memory.get_base_addr(coreid=0).identity != self.windows[child][self._cores * child].identity:
-                raise ValueError("native Device order differs from Worker child order")
+                raise ValueError("native home must be the bounded UINT8 pool on the selected Device")
         self._homes, self._writers = homes, writers
 
     def _admit_sram(self, child, value, window, tag):
@@ -186,27 +235,30 @@ class NativeBindings:
         if not re.fullmatch(r"[a-zA-Z_]\w*", name) or name in self.records:
             raise ValueError("native binding requires a unique C++ identifier")
         nested = isinstance(arguments, NativeBindings)
+        carriers = tuple(0 for _ in self.devices)
         window_slots = frozenset(window_slots)
         if any(type(slot) is not int or slot < 0 for slot in window_slots):
             raise ValueError("resource window slots must be nonnegative integer ABI positions")
         if nested:
             if arguments.worker is not self.worker or arguments.devices != self.devices:
-                raise ValueError("nested bindings must share their Worker and selected Devices")
+                raise ValueError("nested bindings must share their Worker and selected Device")
             self._nested[name] = arguments
+            carriers = tuple(map(len, arguments.windows))
             for child, value in arguments._allocations.values():
                 self._remember(child, value)
             arguments = arguments.arguments()
-        arguments = tuple(arguments)
-        if len(arguments) != len(self.devices):
-            raise ValueError("native binding requires one argument blueprint per Device")
+        if isinstance(arguments, (StageViews, TaskArgs)):
+            arguments = (arguments,)
+        else:
+            arguments = tuple(arguments)
+        if len(arguments) != 1:
+            raise ValueError("native binding requires one argument blueprint for the selected Device")
         records = []
         for child, args in enumerate(arguments):
             if any(slot >= args.tensor_count() for slot in window_slots):
                 raise ValueError("resource window slot exceeds the declared Tensor ABI")
-            if args.scalar_count() > 128 or args.tensor_count() + args.scalar_count() > 256:
-                raise ValueError("native stage exceeds the Chip argument limit")
             tensors = [
-                self._record(child, args, slot, slot in window_slots or (nested and slot < len(self.windows[child])))
+                self._record(child, args, slot, slot in window_slots or slot < carriers[child])
                 for slot in range(args.tensor_count())
             ]
             records.append(dict(tensors=tensors, scalars=[int(args.scalar(i)) for i in range(args.scalar_count())]))
@@ -234,6 +286,7 @@ class NativeBindings:
             devices=self.devices,
             records=self.records,
             writers=sorted(self._writers),
+            root_scalars=list(self._root_scalars),
             nested={name: inner._layout() for name, inner in self._nested.items()},
         )
 
@@ -243,17 +296,16 @@ class NativeBindings:
         if any(self.external):
             raise ValueError("sealed native operands require SRAM or the declared home")
         if self._homes:
-            domain = range(len(self.devices))
-            readers = set(domain if reader_children is None else reader_children)
+            readers = {0} if reader_children is None else set(reader_children)
             if (
-                any(type(c) is not int or c not in domain for c in readers)
+                any(type(c) is not int or c != 0 for c in readers)
                 or not (readers or self._writers)
                 or self._written != self._writers
                 or self._read != readers
             ):
                 raise ValueError("native root does not cover its actual home readers and writers")
         elif reader_children is not None:
-            raise ValueError("reader children require a declared home")
+            raise ValueError("reader selection requires a declared home")
         self._check_plans()
         rows = []
         for child, windows in enumerate(self.windows):
@@ -333,19 +385,73 @@ class NativeBindings:
                 args.add_tensor(value, TensorArgType.INOUT, transfer=transfer)
             for _ in range(max(map(len, self.external), default=0) - len(self.external[child])):
                 args.add_tensor(self._window_tensor(windows[0]), TensorArgType.INOUT)
+            for scalar in self._root_scalars:
+                args.add_scalar(scalar)
             result.append(args)
         return result
 
+    def set_root_scalars(self, scalars):
+        if self._tasks is not None or self._retired:
+            raise ValueError("cannot change sealed native root scalars")
+        values = tuple(int(value) for value in scalars)
+        if len(values) > 128:
+            raise ValueError("native root scalar ABI exceeds 128 values")
+        self._root_scalars = values
+        return self
+
     def signature(self):
         count = len(self.windows[0]) + max(map(len, self.external), default=0) + bool(self._homes)
-        if count > 256:
+        if count + len(self._root_scalars) > 256 or len(self._root_scalars) > 128:
             raise ValueError("native root-window and retained metadata ABI exceeds 256 tensors")
         if self._homes or self._tasks is not None:
             directions = [D.INOUT] * self._cores + [D.IN] * (len(self.windows[0]) - self._cores)
             if self._homes:
                 directions.append(D.INOUT if self._writers else D.IN)
-            return directions
-        return [D.INOUT] * count
+            return directions + [D.SCALAR] * len(self._root_scalars)
+        return [D.INOUT] * count + [D.SCALAR] * len(self._root_scalars)
+
+    def _callable_layout(self, entry):
+        return entry, self._digest(self._layout()), self._core_ids, tuple(self.signature())
+
+    def build_callable(self, binary, children, *, reusable_for=None):
+        """Record the compiled callable that can interpret this binding's root arguments."""
+        target = ChipCallable.build(
+            signature=self.signature(),
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=binary,
+            children=children,
+        )
+        descriptor = build_chip_callable_descriptor(target=target, platform="wsesim", runtime="host_build_graph")
+        hashid = compute_callable_hashid(descriptor)
+        self._callable_hashids.add(hashid)
+        if reusable_for is not None:
+            entries = _reusable_callables.setdefault(self.worker, {})
+            entries.setdefault(hashid, set()).add(self._callable_layout(reusable_for))
+        return target
+
+    def require_callable(self, handle, *, reusable_for=None):
+        if (
+            not isinstance(handle, CallableHandle)
+            or handle.kind != "CHIP_CALLABLE"
+            or handle.target_namespace != "LOCAL_CHIP"
+            or handle.digest.hex() != handle.hashid.removeprefix("sha256:")
+        ):
+            raise ValueError("Chip callable does not match the compiled DSv4.1 SRAM binding")
+        if handle.hashid in self._callable_hashids:
+            return
+        layouts = _reusable_callables.get(self.worker, {}).get(handle.hashid, ())
+        if reusable_for is None or self._callable_layout(reusable_for) not in layouts:
+            raise ValueError("Chip callable does not match the compiled DSv4.1 SRAM binding")
+
+    def compile_callable(
+        self, platform, source, build_dir, children, *, namespace="native_bindings", reusable_for=None
+    ):
+        header = self.generate(build_dir, namespace=namespace)
+        binary = KernelCompiler(platform).compile_orchestration(
+            "host_build_graph", str(source), build_dir=str(header.parent), extra_include_dirs=[str(header.parent)]
+        )
+        return self.build_callable(binary, children, reusable_for=reusable_for)
 
     def generate(self, build_dir, namespace="native_bindings"):
         if not re.fullmatch(r"[a-zA-Z_]\w*(?:::[a-zA-Z_]\w*)*", namespace):
@@ -358,37 +464,44 @@ class NativeBindings:
         manifest = dict(layout, namespace=namespace)
         output = Path(build_dir) / ("bindings-" + self._digest(manifest).hex())
         output.mkdir(parents=True, exist_ok=True)
-        lines = ["#pragma once", f"namespace {namespace} {{", "using dsv41::orchestration::NativeArguments;"]
+        lines = [
+            "#pragma once",
+            f"namespace {namespace} {{",
+            "using dsv41::orchestration::RootView;",
+            "using dsv41::orchestration::ViewDesc;",
+        ]
         for name, records in self.records.items():
             lines += [
-                f"inline std::unique_ptr<NativeArguments> {name}(const ChipTaskArgs &root) {{",
+                "template <class Args>",
+                f"inline std::unique_ptr<RootView> {name}(const Args &root) {{",
                 "switch (rt_wse_device_id()) {",
             ]
             for device, record in zip(self.devices, records, strict=True):
                 tensors, scalars = record["tensors"], record["scalars"]
-                lines += [f"case {device}: {{", f"auto args = std::make_unique<NativeArguments>({len(tensors)});"]
-                words = [len(tensors), len(scalars)]
-                for index, tensor in enumerate(tensors):
-                    shape = ",".join(f"{v}u" for v in tensor["shapes"])
-                    stride = ",".join(f"{v}u" for v in tensor["strides"])
-                    if tensor.get("passthrough"):
+                lines.append(f"case {device}: {{")
+                if tensors:
+                    lines.append("static const ViewDesc descs[] = {")
+                    for tensor in tensors:
+                        shape = ", ".join(f"{v}u" for v in tensor["shapes"] + [0] * (5 - len(tensor["shapes"])))
+                        stride = ", ".join(f"{v}u" for v in tensor["strides"] + [0] * (5 - len(tensor["strides"])))
+                        kind = "1u" if tensor.get("passthrough") else "0u"
                         lines.append(
-                            f"args->tensor_ref({index}, root, {tensor['window']}, "
-                            f"static_cast<TensorArgType>({tensor['tag']}));"
+                            "{" + f"{kind}, {tensor['window']}u, {tensor['offset']}ull, "
+                            f"static_cast<DataType>({tensor['dtype']}), static_cast<TensorArgType>({tensor['tag']}), "
+                            f"{len(tensor['shapes'])}u, {{{shape}}}, {{{stride}}}" + "},"
                         )
-                    else:
-                        lines.append(
-                            f"args->tensor({index}, root, {tensor['window']}, {tensor['offset']}ull, "
-                            f"static_cast<DataType>({tensor['dtype']}), {{{shape}}}, {{{stride}}}, "
-                            f"static_cast<TensorArgType>({tensor['tag']}));"
-                        )
-                    words += [tensor["window"], tensor["offset"], tensor["dtype"], tensor["tag"], len(tensor["shapes"])]
-                    words += tensor["shapes"] + tensor["strides"]
-                lines += [f"args->value.add_scalar(0x{v:016x}ull);" for v in scalars]
-                signature = 0xCBF29CE484222325
-                for word in words + scalars:
-                    signature = ((signature ^ word) * 0x100000001B3) & ((1 << 64) - 1)
-                lines += [f"args->verify(root, 0x{signature:016x}ull);", "return args;", "}"]
+                    lines.append("};")
+                else:
+                    lines.append("static const ViewDesc *const descs = nullptr;")
+                if scalars:
+                    scalar_words = ", ".join(f"0x{v:016x}ull" for v in scalars)
+                    lines.append(f"static const uint64_t scalars[] = {{{scalar_words}}};")
+                else:
+                    lines.append("static const uint64_t *const scalars = nullptr;")
+                lines += [
+                    f"return std::make_unique<RootView>(root, descs, {len(tensors)}u, scalars, {len(scalars)}u);",
+                    "}",
+                ]
             lines += ['default: throw std::invalid_argument("unbound native Device");', "}", "}"]
         lines += ["}"]
         header = output / "bindings.h"

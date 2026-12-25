@@ -15,6 +15,12 @@ import numpy as np
 from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.common import indexer_runtime
+from tests.st.wse.host_build_graph.dsv41.common.topology import (
+    CORES,
+    device_id,
+    physical_core_id,
+    placement_override,
+)
 from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration import deploy as key
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration import deploy as query
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
@@ -87,7 +93,11 @@ def _frames(batch, q, w, k):
 
 
 def deploy(worker, inputs, *, device_ids, q_placement=None, k_placement=None, fixture_rows=None):
-    devices = tuple(device_ids)
+    device = device_id(worker, device_ids)
+    devices = (device,)
+    q_placement = placement_override(q_placement)
+    k_placement = placement_override(k_placement)
+    fixture_rows = placement_override(fixture_rows)
     with SramBinding(worker) as batch:
         bound = inputs["case"] == "li_chain_bound"
         producer = bound_producers.prepare(batch, inputs, device_ids=devices, placement=fixture_rows) if bound else None
@@ -108,10 +118,10 @@ def deploy(worker, inputs, *, device_ids, q_placement=None, k_placement=None, fi
         k = key.prepare(batch, k_args, device_ids=devices, placement=k_placement)
         stages = q.stages()
         stages.update(
-            qa=tuple(qa_norm.arguments(producer.qa, c) for c in range(4)) if bound else indexer_runtime.empty(),
+            qa=(qa_norm.arguments(producer.qa, 0),) if bound else indexer_runtime.empty(1),
             weights=w.arguments,
-            deliver=indexer_runtime.arguments(k.delivery),
-            key=indexer_runtime.local(k.arguments),
+            deliver=indexer_runtime.arguments(k.delivery, 1),
+            key=indexer_runtime.local(k.arguments, 1),
         )
         kernels = dict(q=0, exchange=1, weights=2, k=3)
         if bound:
@@ -119,7 +129,14 @@ def deploy(worker, inputs, *, device_ids, q_placement=None, k_placement=None, fi
         images = (q.image, w.image, k.image)
         if bound:
             images += (producer.image,)
-        root = indexer_runtime.Root(batch, devices, stages, kernels, images=images)
+        cores = tuple(
+            dict.fromkeys(
+                physical_core_id(o, layout)
+                for layout in (None, q_placement, k_placement, fixture_rows)
+                for o in range(CORES)
+            )
+        )
+        root = indexer_runtime.Root(batch, device, stages, kernels, images=images, core_ids=cores, children=(0,))
         binding = Binding(root, producer, q, w, k, tuple(_frames(batch, q, w, k)))
     return binding
 

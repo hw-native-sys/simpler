@@ -9,25 +9,7 @@
 
 """Compare whole-operator outputs with the independent CPU reference."""
 
-import json
-import os
-from pathlib import Path
-
 import numpy as np
-from simpler import Worker
-from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig
-
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.placement import check_launches
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
-    check_groups,
-    check_registration,
-)
-from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
-
-from . import application
-from .placement import check_placement
 
 
 def _read(worker, address, nbytes):
@@ -64,70 +46,3 @@ def _outputs(deployment, batch):
             values.append(value)
         result[name] = np.stack(values)
     return result
-
-
-def run_case(
-    case, work, *, platform="wsesim", chip_level=0, placement=None, expected_rows=None, device_ids=(0, 1, 2, 3)
-):
-    assert (placement is None) == (expected_rows is None)
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
-    try:
-        compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        worker.init()
-
-        result = {}
-        checks = []
-
-        def run(inputs):
-            count = len(inputs["batches"])
-            chip = compiled.chip(count)
-            check_registration(
-                chip,
-                chip_args=[D.INOUT, D.IN] * 20 + [D.IN] * (20 * (count - 1)) + [D.SCALAR] * 23,
-                core_args=[D.INOUT, D.IN] + [D.SCALAR] * 8,
-            )
-            entry = worker.register(chip)
-            deployment = program.prepare(worker, inputs, placement=placement, device_ids=device_ids)
-            config = CallConfig()
-            config.enable_chip_swimlane = chip_level
-            config.output_prefix = str(work / "capture")
-            deployment.wait(deployment.launch(entry, config=config), timeout=600)
-            check_placement(deployment, inputs, _read, placement=expected_rows)
-            check_launches(config, entry, deployment, runs=1, expected_rounds=2 * count)
-            for batch in range(count):
-                suffix = f"_{batch}" if count > 1 else ""
-                result.update({name + suffix: value for name, value in _outputs(deployment, batch).items()})
-            deployment.batch.close()
-            worker.unregister(entry)
-            return result
-
-        groups = {}
-
-        def check(actual, expected=None, *, final_check=None, **kwargs):
-            name = next(name for name, value in result.items() if value is actual)
-            if final_check is not None:
-                groups.setdefault(final_check, []).append(name)
-            else:
-                compare(actual, expected, **kwargs)
-                checks.append(dict(output=name, check="owner", elements=actual.size, **kwargs))
-
-        application.example(case, run, check)
-        views = {key: dict(enumerate(rows)) for key, rows in result.items()}
-        checks.extend(check_groups(case, application.final_checks, groups, views))
-        (work / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")
-        return {"case": case, "status": "PASS"}
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous

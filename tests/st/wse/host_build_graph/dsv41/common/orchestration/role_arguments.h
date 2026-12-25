@@ -10,16 +10,21 @@
  */
 #pragma once
 
-#include "orchestration/native_arguments.h"
-#include "orchestration/composition.h"
-#include "indexer_exchange.h"
-#include "bindings.h"
+#include "orchestration_api.h"
+#include <cstdint>
+#include <stdexcept>
 
-namespace dsv41::indexer {
-inline constexpr int RootWindows = 4 * 30;
-static_assert(RootWindows <= CHIP_MAX_TENSOR_ARGS);
-inline void validate(const ChipTaskArgs &args) {
-    if (args.tensor_count() != RootWindows || args.scalar_count())
-        throw std::invalid_argument("Indexer root requires all 120 physical windows");
+namespace dsv41::orchestration {
+
+template <class Args>
+inline uint64_t role_word(const Args &root, unsigned rank, unsigned header = 3) {
+    constexpr unsigned Blocks = 120;
+    const unsigned packed = header + Blocks / 2;
+    const auto tensors = unsigned(root.tensor_count()), scalars = unsigned(root.scalar_count());
+    if (tensors < Blocks || tensors > 144 || scalars < packed)
+        throw std::invalid_argument("invalid role frame arguments");
+    if (rank >= Blocks) throw std::invalid_argument("invalid role rank");
+    return uint32_t(root.template scalar<uint64_t>(header + rank / 2) >> (32 * (rank % 2)));
 }
-}  // namespace dsv41::indexer
+
+}  // namespace dsv41::orchestration

@@ -271,11 +271,11 @@ extern "C" void kernel_entry(int64_t *args) {
         return reinterpret_cast<uint8_t *>(peers(table)[index].sram);
     };
     operator_linx::invoke(args, [&] {
-        auto dispatch = wse::init_group(args, ids >> 3);
+        auto dispatch = wse::init_group(args, ids >> 8);
         pipe_sync();
         dispatch.sync();
         if (score < 80) {
-            auto barrier = wse::init_group(args, ids & 7);
+            auto barrier = wse::init_group(args, ids & 255);
             auto lane = peer::mixed_group(a + l.scores, 12288, score, 80, peers(l.score_peers), device, &barrier);
             auto *x = l.x ? a + l.x : source(l.source, 0);
             if (l.source && l.x) exchange::gather_input(pe, peers(l.source)[0], x, 1024);

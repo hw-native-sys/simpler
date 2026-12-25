@@ -12,12 +12,15 @@
 import json
 import os
 from collections import Counter, defaultdict
+from itertools import chain
 from pathlib import Path
 
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
-from .graph_dependencies import assert_front_branch_independence, assert_layer_graph, resident_layer_graphs
+from ...common.topology import CORES, interleaved_owner, physical_core_id
+from ...operators.retrieval.kernels.orchestration import layout as scan_layout
+from .graph_dependencies import assert_front_branch_independence, resident_layer_graphs
 
 
 def _members(devices, cores):
@@ -26,6 +29,19 @@ def _members(devices, cores):
 
 def _ffn_group_round_count(keep_down_shards):
     return 5 + int(keep_down_shards)
+
+
+def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine, cores=None):
+    assert keep_down_shards, "Combine requires K244 keep_down_shards"
+    expected = _ffn_group_round_count(keep_down_shards)
+    assert len(rounds) == expected, f"K244 expected {expected} complete Group rounds, got {len(rounds)}"
+    ordered = sorted(rounds, key=lambda barrier: barrier["last"]["epoch"])
+    selected = tuple(physical_core_id(owner) for owner in range(CORES)) if cores is None else cores
+    members = _members(devices, selected)
+    for epoch, barrier in enumerate(ordered, start=ordered[0]["last"]["epoch"]):
+        assert barrier["last"]["epoch"] == epoch, "K244 Group epochs must be consecutive"
+        assert {endpoint(event) for event in barrier["arrivals"].values()} == members, "K244 Group membership"
+    assert ordered[-1]["last"]["monotonic_ns"] <= first_combine, "Combine started before packed Down was ready"
 
 
 def _bounds(records):
@@ -46,11 +62,11 @@ def check_projection(path, devices, *, binding, entry):
     return inspect_projection(path, devices, binding, entry)
 
 
-def check_index_publication(kernels, rounds, roles, key):
+def check_index_publication(kernels, rounds, roles, key, physical_cores):
     """Check the in-place writer and the first die-wide Scan rendezvous in one Run."""
 
     def role(event):
-        return roles[event["device_id"], str(event["task_id"])]
+        return roles[str(event["task_id"])][0]
 
     device = key.device_ids[0]
     writer = device, key.cores[7]
@@ -66,8 +82,8 @@ def check_index_publication(kernels, rounds, roles, key):
             markers.append(first["monotonic_ns"])
         if first["kind"] == "group" and role(first) == 132:
             publication.append(barrier["last"]["monotonic_ns"])
-        if first["kind"] == "group" and role(first) == 138 and first["group_id"] == 4:
-            assert {endpoint(e) for e in barrier["arrivals"].values()} == _members(key.device_ids, range(30))
+        if first["kind"] == "group" and role(first) == 138 and first["group_id"] == 24:
+            assert {endpoint(e) for e in barrier["arrivals"].values()} == _members(key.device_ids, physical_cores)
             releases.append(min(e["monotonic_ns"] for e in barrier["releases"].values()))
     # K shares the records at its fourth Group round and retires all replica writes at its fifth.
     assert len(publication) == 5 and len(releases) == 2
@@ -78,10 +94,13 @@ def check_index_publication(kernels, rounds, roles, key):
 
 
 def check_attention_groups(path, devices):
-    """Each standalone K134 reduces four independent five-Block cohorts per Device."""
+    """Each standalone K134 reduces sixteen independent five-Block cohorts on one Device."""
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
         return
+    path = Path(path)
     folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
+    if not folders and (path / "calendar.json").is_file():
+        folders = [path]
     rows, headers, issues = read_records(
         path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
     )
@@ -101,218 +120,132 @@ def check_attention_groups(path, devices):
             (device,), range(5 * head, 5 * head + 5)
         )
         observed[device, head] += 1
-    assert observed == Counter({(d, h): 20 for d in devices for h in range(4)})
+    assert observed == Counter({(d, h): 20 for d in devices for h in range(16)})
 
 
-def _layer_orders(binding, child):
+def _host_orders(binding, layer, combine):
+    """Return the planned physical Core of every Block in submission order."""
     stages = binding.stages
     front = stages["front"]
-    dense = tuple(front["hc"]["cores"][child])
-    kv = tuple(front["qkv"]["kv_cores"][child])
-    query = tuple(front["qkv"]["query_cores"][child])
-    full = tuple(range(30))
-    post = binding.scan_producer.index.scan_inputs["scan_q"]
+    dense = front["hc"]["cores"]
+    dense_rank_order = tuple(core for rank in zip(*dense, strict=True) for core in rank)
+    kv = front["qkv"]["kv_cores"]
+    cache = front["cache"]
+    qa = front["qa"]
     orders = {
-        **({104: dense} if "engram" in binding.bindings.records else {}),
-        201: dense,
-        229: kv,
-        18: kv,
-        20: kv[:8],
-        61: dense,
-        131: dense,
-        1: dense,
-        14: dense,
-        226: front["qr_cores"][child],
-        17: query,
-        "qb": query,
-        216: full,
-        221: full,
-        "post": [post[key].core for key in sorted(post) if post[key].child == child],
-        138: binding.scan_audit["scan_rows"][child],
-        134: binding.scan_audit["attention_rows"][child],
-        26: stages["wo_input"]["cores"][child][:16],
-        101: stages["wo_projection"]["cores"][child],
-        234: stages["hc_ffn"]["cores"][child],
+        201: dense_rank_order,
+        229: tuple(kv),
+        18: tuple(kv),
+        20: tuple(chain.from_iterable(cache["cores"])),
+        1: dense_rank_order,
+        14: tuple(core for _, core in qa.sites()),
+        226: tuple(chain.from_iterable(front["qr_cores"])),
+        17: tuple(front["qkv"]["query_cores"]),
+        216: front["physical_cores"],
+        221: front["physical_cores"],
+        134: tuple(chain.from_iterable(stages["attention"]["cores"])),
+        26: tuple(stages["wo_input"]["cores"]),
+        101: tuple(core for _, core in stages["wo_projection"]["placement"]),
+        234: tuple(core for _, core in stages["hc_ffn"]["placement"]),
+        238: tuple(stages["gate"]["owners"]),
+        244: tuple(stages["ffn"]["owners"]),
     }
-    for k, name in ((238, "gate"), (244, "ffn")):
-        orders[k] = [r % 30 for r in stages[name]["owners"] if r // 30 == child]
-    if child == 0:
-        orders[132] = stages["key"].cores
+    if "engram" in binding.bindings.records:
+        orders[104] = tuple(row[local] for local in range(20) for row in dense)
+    if layer in (2, 14, 20, 24):
+        producer = binding.scan_producer if layer in (2, 14) else binding.indexed
+        index = producer.index
+        scan = stages["retrieval"] if layer in (2, 14) else producer.scan
+        orders[131] = tuple(core for _, core in index.delivery.placement)
+        orders["qb"] = tuple(payload.core for payload, _ in index.projection.inputs)
+        posts = index.scan_inputs["scan_q"]
+        orders["post"] = tuple(posts[key].core for key in sorted(posts))
+        orders[138] = tuple(scan.frames[key].site[1] for key in sorted(scan.frames))
+    if layer in (2, 14, 20):
+        compressor = stages["compressor"] if layer in (2, 14) else binding.indexed.cache.compressor
+        key = stages["key"] if layer in (2, 14) else binding.indexed.cache.key
+        orders[60 if layer == 20 else 61] = tuple(
+            compressor.placement[rank][1] for row in compressor.ranks for rank in row
+        )
+        orders[132] = tuple(key.cores)
+    if combine:
+        orders[136] = tuple(ep.core for ep in binding.outputs["x"])
     return orders
 
 
 def _layer_groups(binding, orders):
-    devices = binding.device_ids
-    expected = {}
-    for child, device in enumerate(devices):
-        if child == 0:
-            expected[132, device, 0] = (_members((device,), orders[device][132]), 5)
-        expected[26, device, 0] = (_members((device,), orders[device][26]), 1)
-        for head in range(4):
-            cores = orders[device][134][5 * head : 5 * head + 5]
-            expected[134, device, head + 8] = (_members((device,), cores), 19)
-        for index in range(2):
-            token = 2 * child + index
-            blocks = orders[device][138][15 * index : 15 * index + 15]
-            n = binding.scan_audit["scan_rounds"][token]
-            if n:
-                expected[138, device, index] = (_members((device,), blocks), n)
-            paired = binding.scan_audit["paired_cores"][token]
-            if paired:
-                expected[134, device, index] = (_members((device,), paired), 2)
-    extra = 2 * bool(binding.stages["front"]["hc"]["mask"])
-    exchange = 2 * bool(binding.stages["wo_projection"]["exchange"])
-    ffn_rounds = _ffn_group_round_count(binding.stages["ffn"]["keep_down_shards"])
-    for kernel, group, count in (
-        *(((104, 3, 4),) if "engram" in binding.bindings.records else ()),
-        (201, 3, 4 + extra),
-        (229, 7, 2),
-        (18, 7, 3),
-        (61, 3, 4),
-        (131, 3, 3),
-        (1, 3, 3),
-        (226, 3, 2),
-        (216, 4, 2),
-        (221, 4, 2),
-        (138, 4, 2),
-        (134, 2, 1),
-        (101, 6, 2 + exchange),
-        (234, 5, 2),
-        (238, 5, 7),
-        (238, 4, 5),
-        (244, 4, ffn_rounds),
-    ):
-        members = {(d, k, pe) for d in devices for k in orders[d][kernel] for pe in range(4)}
-        if kernel == 238 and group == 5:
-            gate = binding.stages["gate"]
-            selected = [gate["owners"][rank] for rank in gate["scores"]]
-            members = {(devices[x // 30], x % 30, pe) for x in selected for pe in range(4)}
-            assert members == expected[234, None, 5][0]
-        expected[kernel, None, group] = members, count
-    return expected
+    """Layer 2 Group memberships and rendezvous counts from the prepared roles."""
+    stages, devices = binding.stages, binding.device_ids
+    front = stages["front"]
+    groups = {}
+
+    def add(kernel, group, rounds, cores=None):
+        if rounds:
+            cores = orders[kernel] if cores is None else cores
+            groups[kernel, group] = (_members(devices, cores), rounds)
+
+    def scalar(name, i=0):
+        return binding.bindings.records[name][0]["scalars"][i]
+
+    hc, die, kv = front["group_ids"]
+    add(201, hc, 4 + 2 * bool(front["hc"]["mask"]))
+    add(1, hc, 3)
+    add(229, kv, 2)
+    add(18, kv, 3)
+    add(61, 3, 4)
+    add(132, 0, 5)
+    add(131, 3, 3)
+    add(226, hc, 2)
+    add(216, die, 2)
+    add(221, die, 2)
+    add(138, 24, 2)
+    scan = stages["retrieval"]
+    attention = stages["attention"]
+    for token in range(8):
+        flags = scan.frames[token, 0].flags
+        rounds = 2 * bool(flags & scan_layout.GATHER) + 2 * bool(flags & scan_layout.RETURN)
+        add(138, 8 + token, rounds, orders[138][15 * token : 15 * (token + 1)])
+        roles = attention["plans"].roles[token // 2]
+        paired = [orders[134][token * 10 + lane] for lane in range(10) if roles & (1 << (10 * (token % 2) + lane))]
+        if paired:
+            add(134, 16 + token, 2, paired)
+    for head in range(16):
+        add(134, 32 + head, 19, orders[134][5 * head : 5 * head + 5])
+    add(134, 2, 1)
+    packet_group = scalar("wo_input")
+    if scalar("wo_input", 2):
+        for panel in range(4):
+            add(26, packet_group + panel, 1, orders[26][16 * panel : 16 * (panel + 1)])
+    else:
+        add(26, packet_group, 1)
+    add(101, scalar("wo"), 2 + 2 * stages["wo_projection"]["exchange"])
+    add(234, scalar("hc_ffn"), 2)
+    gate = stages["gate"]
+    add(238, scalar("gate") & 255, 7, tuple(gate["owners"][rank] for rank in gate["scores"]))
+    add(238, scalar("gate") >> 8, 5)
+    add(244, scalar("ffn"), _ffn_group_round_count(stages["ffn"]["keep_down_shards"]))
+    if 104 in orders:
+        add(104, scalar("engram"), 4)
+    if 136 in orders:
+        add(136, scalar("combine"), 2)
+    return groups
 
 
-def _layer(binding, path):
-    folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
-    devices = binding.device_ids
-    assert len(folders) == 4
-    rows, headers, issues = read_records(
-        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
-    )
-    kernels, rounds = associate(rows, issues)
-    assert not issues and len(headers) == 4, issues
-    assert len({(h["owner_instance_id"], h["run_id"], h["task_slot"]) for h in headers.values()}) == 1
-    tasks, lookup, orders = {}, {}, {}
-    for folder in folders:
-        device = json.loads((folder / "wse_sram.json").read_bytes())["device_id"]
-        assert device in devices and device not in tasks
-        child = devices.index(device)
-        orders[device] = _layer_orders(binding, child)
-        assert_front_branch_independence(folder / "deps.json")
-        tasks[device] = assert_layer_graph(
-            json.loads((folder / "deps.json").read_bytes()), child, len(orders[device]["post"]), orders=orders[device]
-        )
-        assert orders[device].keys() == tasks[device].keys()
-        lookup.update({(device, task): role for role, task in tasks[device].items()})
-    actual = defaultdict(list)
-    for begin, end in kernels.values():
-        d = begin["device_id"]
-        assert begin["group_size"] == 4 and begin["group_index"] == devices.index(d)
-        actual[d, str(begin["task_id"])].append((begin, end))
-    assert len(actual) == 85 + 4 * int("engram" in binding.bindings.records) and set(actual) == set(lookup)
-    for (d, task), events in actual.items():
-        role = lookup[d, task]
-        order = orders[d][role]
-        assert len(events) == 4 * len(order)
-        assert {(r["block_idx"], endpoint(r)) for r, _ in events} == {
-            (i, (d, core, pe)) for i, core in enumerate(order) for pe in range(4)
-        }, (d, role)
-    for d in devices:
-        _ordered([(kernel, _bounds(actual[d, tasks[d][kernel]])) for kernel in (138, 134, 26)])
-    if binding.stages["key"].arguments.scalar(8):
-        check_index_publication(kernels, rounds, lookup, binding.stages["key"])
-    expected = _layer_groups(binding, orders)
-    observed = defaultdict(set)
-    evidence = []
-    for barrier in rounds:
-        sample = barrier["arrivals"][0]
-        assert barrier["complete"]
-        if sample["kind"] != "group":
-            continue
-        group = sample["group_id"]
-        d = sample["device_id"]
-        kernel = lookup[d, str(sample["task_id"])]
-        key = kernel, d if sample["group_device_count"] == 1 else None, group
-        assert key in expected and sample["epoch"] not in observed[key], key
-        assert {endpoint(event) for event in barrier["arrivals"].values()} == expected[key][0], key
-        for rank, event in barrier["arrivals"].items():
-            assert str(event["task_id"]) == tasks[event["device_id"]][kernel]
-            release = barrier["releases"][rank]
-            assert endpoint(event) == endpoint(release) and event["task_id"] == release["task_id"]
-        evidence.append(
-            dict(
-                kernel=kernel,
-                group=group,
-                device=key[1],
-                generation=sample["group_generation"],
-                epoch=sample["epoch"],
-                arrivals=len(barrier["arrivals"]),
-                releases=len(barrier["releases"]),
-            )
-        )
-        observed[key].add(sample["epoch"])
-    assert observed.keys() == expected.keys(), set(observed) ^ set(expected)
-    for key, epochs in observed.items():
-        assert len(epochs) == expected[key][1] and max(epochs) - min(epochs) + 1 == len(epochs), (key, epochs)
-    report = dict(tasks=tasks, groups=evidence, dispatches=list(headers.values()))
-    (path / "checked_groups.json").write_text(json.dumps(report, indent=2) + "\n")
-    return path.name, _bounds(kernels.values())
-
-
-def _paged_graph(binding, layer, doc, child, combine):
+def _paged_graph(layer, folder, expected, doc=None):
     """Resolve real task IDs, including both K130 submissions, from each physical dispatch."""
+    standalone = doc is None
+    if standalone:
+        doc = json.loads((folder / "deps.json").read_bytes())
+        assert_front_branch_independence(folder / "deps.json")
     edges = {(str(e["pred"]), str(e["succ"])) for e in doc["edges"] if e["source"] == "explicit"}
     ids, projected = {}, []
-    stages = binding.stages
-    core = stages["front"]["hc"]["cores"][child]
-    q = stages["front"]["qkv"]
-    kv = q["kv_cores"][child]
-    query = q["query_cores"][child]
-    orders = {
-        201: core,
-        229: kv,
-        1: core,
-        14: core,
-        18: kv,
-        20: kv[:8],
-        17: query,
-        226: stages["front"]["qr_cores"][child],
-        216: range(30),
-        221: range(30),
-        134: stages["attention"]["cores"][child],
-        26: stages["wo_input"]["cores"][child][:16],
-        101: stages["wo_projection"]["cores"][child],
-        234: stages["hc_ffn"]["cores"][child],
-    }
-    for k, name in ((238, "gate"), (244, "ffn")):
-        orders[k] = [r % 30 for r in stages[name]["owners"] if r // 30 == child]
-    if layer in (20, 24):
-        scan = binding.indexed.scan
-        post = binding.indexed.index.scan_inputs["scan_q"]
-        orders.update(
-            {
-                "qb": query,
-                "post": [post[k].core for k in sorted(post) if post[k].child == child],
-                131: core,
-                138: [ep.core for ep in scan.arenas.values() if ep.child == child],
-            }
-        )
-    if layer == 20:
-        orders[60] = core
-        if not child:
-            orders[132] = stages["key"].cores
-    if combine:
-        orders[136] = range(20)
+    orders = defaultdict(dict)
+    calendar = json.loads((folder / "calendar.json").read_bytes())
+    for core, row in enumerate(calendar["cores"]):
+        for job in row:
+            task = orders[str(job["task"])]
+            assert job["block"] not in task
+            task[job["block"]] = core
     for task in doc["tasks"]:
         (k,) = (k for k in task["kernel_ids"] if k >= 0)
         tid = str(task["task_id"])
@@ -340,157 +273,220 @@ def _paged_graph(binding, layer, doc, child, combine):
         (234, 238),
         (238, 244),
     ]
-    if layer in (20, 24):
+    if layer in (2, 14, 20, 24):
         assert len(projected) == 2
         (ids["qb"],) = (t for t in projected if (t, ids[216]) in edges)
         (ids["post"],) = (t for t in projected if (ids[216], t) in edges)
         required.extend([(201, 131), (226, "qb"), (131, 216), ("qb", 216), ("post", 138), (138, 134)])
     if layer == 20:
         required.extend([(201, 60)])
-        if not child:
-            required.extend([(60, 132), (132, 138)])
-        else:
-            required.append((60, 138))
-    if combine:
+        required.extend([(60, 132), (132, 138)])
+    if layer in (2, 14):
+        required.extend([(201, 61), (61, 132), (132, 138)])
+    if 104 in expected:
+        required.append((104, 201))
+    if 136 in expected:
         required.append((244, 136))
-    assert ids.keys() == orders.keys() and len(ids) == len(doc["tasks"])
+    assert set(ids) == expected.keys(), (set(ids), expected.keys())
+    assert set(ids.values()) == set(orders) if standalone else set(ids.values()) <= set(orders)
+    assert len(ids) == len(doc["tasks"])
     for a, b in required:
         assert (ids[a], ids[b]) in edges, (a, b)
-    for task in doc["tasks"]:
-        (k,) = (r for r, tid in ids.items() if tid == str(task["task_id"]))
-        assert task["block_num"] == len(orders[k]) == len(set(orders[k])), k
-    return {tid: ((layer, k), orders[k]) for k, tid in ids.items()}
+    for kernel, tid in ids.items():
+        row = orders[tid]
+        placement = expected[kernel]
+        assert row == dict(enumerate(placement)), (kernel, row, placement)
+    assert {str(task["task_id"]): task["block_num"] for task in doc["tasks"]} == {
+        tid: len(expected[kernel]) for kernel, tid in ids.items()
+    }
+    return {tid: (kernel, expected[kernel]) for kernel, tid in ids.items()}
 
 
 def _check_paged_attention(rounds, devices, cores):
+    (device,) = devices
+    flat = tuple(chain.from_iterable(cores))
     publications = 0
     reductions = Counter()
     for barrier in rounds:
         sample = barrier["arrivals"][0]
         members = {endpoint(a) for a in barrier["arrivals"].values()}
-        if sample["group_device_count"] > 1:
-            assert sample["group_id"] == 2
-            assert members == {(d, c, pe) for child, d in enumerate(devices) for c in cores[child] for pe in range(4)}
+        group_id = sample["group_id"]
+        if group_id == 2:
+            assert members == _members(devices, flat)
             publications += 1
-        elif sample["group_id"] >= 8:
-            device = sample["device_id"]
-            head = sample["group_id"] - 8
-            local = cores[devices.index(device)]
-            assert members == _members((device,), local[5 * head : 5 * head + 5])
+        elif 32 <= group_id < 48:
+            head = group_id - 32
+            assert members == _members((device,), flat[5 * head : 5 * head + 5])
             reductions[device, head] += 1
     assert publications == 1
-    assert reductions == Counter({(d, h): 19 for d in devices for h in range(4)})
+    assert reductions == Counter({(device, head): 19 for head in range(16)})
 
 
-def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine):
-    assert keep_down_shards, "Combine requires K244 keep_down_shards"
-    expected = _ffn_group_round_count(keep_down_shards)
-    assert len(rounds) == expected, f"K244 expected {expected} complete Group rounds, got {len(rounds)}"
-    ordered = sorted(rounds, key=lambda barrier: barrier["last"]["epoch"])
-    members = _members(devices, range(30))
-    for epoch, barrier in enumerate(ordered, start=ordered[0]["last"]["epoch"]):
-        assert barrier["last"]["epoch"] == epoch, "K244 Group epochs must be consecutive"
-        assert {endpoint(event) for event in barrier["arrivals"].values()} == members, "K244 Group membership"
-    assert ordered[-1]["last"]["monotonic_ns"] <= first_combine, "Combine started before packed Down was ready"
-
-
-def _paged_dispatches(binding, path, layers, *, combine, submission=None):
+def _check_dispatch(binding, layer, path, expected):
     folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
-    assert len(folders) == 4 and len(binding.runs) == 1
-    devices = binding.device_ids
-    tasks = {}
+    if not folders and (path / "calendar.json").is_file():
+        folders = [path]
+    (folder,) = folders
+    (device,) = binding.device_ids
+    tasks = _paged_graph(layer, folder, expected)
+    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
+        return None
+    rows, headers, issues = read_records(
+        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+    )
+    kernels, rounds = associate(rows, issues)
+    assert not issues and len(headers) == 1 and kernels and rounds, issues
+    actual = Counter()
+    records = defaultdict(list)
+    for begin, end in kernels.values():
+        assert begin["device_id"] == device
+        task, cores = tasks[str(begin["task_id"])]
+        assert cores[begin["block_idx"]] == begin["core_id"]
+        assert endpoint(begin) == endpoint(end)
+        actual[task, begin["core_id"], begin["pe_id"]] += 1
+        records[task].append((begin, end))
+    assert actual == Counter((task, core, pe) for task, cores in tasks.values() for core in cores for pe in range(4))
+    if layer in (2, 14) and binding.stages["key"].arguments.scalar(8):
+        check_index_publication(
+            kernels, rounds, tasks, binding.stages["key"], binding.stages["front"]["physical_cores"]
+        )
+    groups = _layer_groups(binding, expected) if layer in (2, 14) else None
+    epochs = defaultdict(set)
+    for barrier in rounds:
+        assert barrier["complete"]
+        arrivals = barrier["arrivals"]
+        labels = {tasks[str(event["task_id"])][0] for event in arrivals.values()}
+        assert len(labels) == 1
+        if groups is not None and arrivals[0]["kind"] == "group":
+            sample = arrivals[0]
+            label = labels.pop(), sample["group_id"]
+            assert label in groups, label
+            assert {endpoint(event) for event in arrivals.values()} == groups[label][0], label
+            assert sample["epoch"] not in epochs[label]
+            epochs[label].add(sample["epoch"])
+            for rank, arrival in arrivals.items():
+                release = barrier["releases"][rank]
+                assert endpoint(arrival) == endpoint(release) and arrival["task_id"] == release["task_id"]
+    if groups is not None:
+        assert epochs.keys() == groups.keys(), (epochs.keys(), groups.keys())
+        for label, found in epochs.items():
+            assert len(found) == groups[label][1] == max(found) - min(found) + 1, (label, found)
+    if 136 in records:
+        ffn_group = binding.bindings.records["ffn"][0]["scalars"][0]
+        ffn_rounds = [
+            barrier
+            for barrier in rounds
+            if barrier["arrivals"][0]["kind"] == "group"
+            and barrier["arrivals"][0]["group_id"] == ffn_group
+            and tasks[str(barrier["arrivals"][0]["task_id"])][0] == 244
+        ]
+        first_combine = min(begin["monotonic_ns"] for begin, _ in records[136])
+        _check_packed_down(
+            ffn_rounds,
+            binding.device_ids,
+            keep_down_shards=binding.stages["ffn"]["keep_down_shards"],
+            first_combine=first_combine,
+            cores=expected[244],
+        )
+    if 138 in records:
+        _ordered([(task, _bounds(records[task])) for task in (138, 134, 26)])
+    return _bounds(kernels.values())
+
+
+def check_chain(binding, submission=None):  # noqa: PLR0912 -- whole-chain submission audit.
+    """Join the shared single-Device submission to the combined DAG and optional PE records."""
+    assert len(binding.runs) == 1
+    expected_dense = [(0, physical_core_id(interleaved_owner(r))) for r in range(80)]
+    for layer in binding.layers.values():
+        for name in ("x", "pre_mix"):
+            assert [(ep.child, ep.core) for ep in layer.outputs[name]] == expected_dense
+    path = Path(binding.actual_prefix)
+    folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
+    if not folders and (path / "calendar.json").is_file():
+        folders = [path]
+    (folder,) = folders
+    (device,) = binding.device_ids
     identities = {}
-    calls = set()
-    for folder in folders:
-        dev = json.loads((folder / "wse_sram.json").read_bytes())["device_id"]
-        info = json.loads((folder / "dispatch_identity.json").read_bytes())
-        identities[dev] = info
-        calls.add((info["owner_instance_id"], info["run_id"], info["task_slot"]))
-        child = devices.index(dev)
-        assert info["group_size"] == 4 and info["chip_rank"] == info["group_index"] == child
-        assert dev not in tasks
-        doc = json.loads((folder / "deps.json").read_bytes())
-        if submission is None:
-            assert_front_branch_independence(folder / "deps.json")
-            (number,) = layers
-            graphs = {number: doc}
-        else:
-            assert all(info[key] == value for key, value in submission.items())
-            graphs = resident_layer_graphs(doc)
-        tasks[dev] = {}
-        for number, graph in graphs.items():
-            tasks[dev].update(_paged_graph(layers[number], number, graph, child, combine))
-        assert len(tasks[dev]) == len(doc["tasks"])
-    assert len(calls) == 1 and set(tasks) == set(devices)
+    identity_file = folder / "dispatch_identity.json"
+    if identity_file.is_file():
+        info = json.loads(identity_file.read_bytes())
+        identities[device] = info
+        if submission is not None:
+            for key, value in submission.items():
+                if value is not None and key in info:
+                    assert info[key] == value, (key, info[key], value)
+    doc = json.loads((folder / "deps.json").read_bytes())
+    graphs = resident_layer_graphs(doc)
+    tasks = {}
+    expected_by_layer = {}
+    for number, graph in graphs.items():
+        expected = _host_orders(binding.layers[number], number, True)
+        expected_by_layer[number] = expected
+        for tid, (kernel, cores) in _paged_graph(number, folder, expected, doc=graph).items():
+            tasks[tid] = ((number, kernel), cores)
+    assert len(tasks) == len(doc["tasks"])
     report = dict(identities=identities, layer_gaps_ns=None)
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
         return report
-    rows, _, issues = read_records(path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+    rows, headers, issues = read_records(
+        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+    )
     kernels, rounds = associate(rows, issues)
-    assert not issues and kernels and rounds
+    assert not issues and len(headers) == 1 and kernels and rounds, issues
     actual = Counter()
     boundaries = defaultdict(list)
     for begin, end in kernels.values():
-        d = begin["device_id"]
-        k, cores = tasks[d][str(begin["task_id"])]
+        assert begin["device_id"] == device
+        role, cores = tasks[str(begin["task_id"])]
         assert cores[begin["block_idx"]] == begin["core_id"]
         assert endpoint(begin) == endpoint(end)
-        actual[d, k, begin["core_id"], begin["pe_id"]] += 1
-        if k[1] in (136, 201):
-            boundaries[d, k].append((begin, end))
-    assert actual == Counter(
-        (d, k, c, pe) for d in tasks for k, cores in tasks[d].values() for c in cores for pe in range(4)
-    )
+        actual[role, begin["core_id"], begin["pe_id"]] += 1
+        if role[1] in (136, 201):
+            boundaries[role].append((begin, end))
+    assert actual == Counter((role, core, pe) for role, cores in tasks.values() for core in cores for pe in range(4))
     group_rounds = defaultdict(list)
     for barrier in rounds:
         assert barrier["complete"]
         participants = barrier["arrivals"].values()
-        roles = {tasks[a["device_id"]][str(a["task_id"])][0] for a in participants}
+        roles = {tasks[str(a["task_id"])][0] for a in participants}
         assert len(roles) == 1
         (role,) = roles
         if next(iter(participants))["kind"] == "group":
             group_rounds[role].append(barrier)
-    for number, layer in layers.items():
-        _check_paged_attention(group_rounds[number, 134], devices, layer.stages["attention"]["cores"])
-        if combine:
-            _check_packed_down(
-                group_rounds[number, 244],
-                devices,
-                keep_down_shards=layer.stages["ffn"]["keep_down_shards"],
-                first_combine=min(_bounds(boundaries[d, (number, 136)])[0] for d in devices),
-            )
-    if submission is not None:
-        gaps = {}
-        for device in devices:
-            gaps[device] = {}
-            for source, target in ((20, 24), (24, 25)):
-                _, end = _bounds(boundaries[device, (source, 136)])
-                begin, _ = _bounds(boundaries[device, (target, 201)])
-                assert end <= begin, (device, source, target)
-                gaps[device][f"{source}->{target}"] = begin - end
-        report["layer_gaps_ns"] = gaps
+    for number, layer in binding.layers.items():
+        _check_paged_attention(group_rounds[number, 134], binding.device_ids, layer.stages["attention"]["cores"])
+        _check_packed_down(
+            group_rounds[number, 244],
+            binding.device_ids,
+            keep_down_shards=layer.stages["ffn"]["keep_down_shards"],
+            first_combine=_bounds(boundaries[number, 136])[0],
+            cores=expected_by_layer[number][244],
+        )
+    gaps = {}
+    for source, target in ((20, 24), (24, 25)):
+        _, end = _bounds(boundaries[source, 136])
+        begin, _ = _bounds(boundaries[target, 201])
+        assert end <= begin, (source, target)
+        gaps[f"{source}->{target}"] = begin - end
+    report["layer_gaps_ns"] = {device: gaps}
     return report
 
 
-def check_chain(binding, submission):
-    """Join the shared Host submission to each Device DAG and its optional PE records."""
-    for layer in binding.layers.values():
-        for name in ("x", "pre_mix"):
-            assert [(ep.child, ep.core) for ep in layer.outputs[name]] == [(r % 4, r // 4) for r in range(80)]
-    return _paged_dispatches(binding, Path(binding.actual_prefix), binding.layers, combine=True, submission=submission)
-
-
-def check_layer(binding, layer, *, replay=None):
-    if layer in (2, 14):
-        if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
-            return False
+def check_layer(binding, layer, *, combine=False, replay=None):
+    sync = os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
+    if sync:
         assert binding.capture_prefix, "sync capture requires a layer trace prefix"
-        spans = [_layer(binding, Path(binding.capture_prefix + "-layer"))]
+    if binding.capture_prefix:
+        assert len(binding.runs) == (2 if replay is not None else 1)
+        expected = _host_orders(binding, layer, combine)
+        path = Path(binding.capture_prefix + "-layer")
+        original = _check_dispatch(binding, layer, path, expected)
         if replay is not None:
-            spans.append(_layer(binding, replay))
-        _ordered(spans)
-    elif binding.capture_prefix:
-        _paged_dispatches(binding, Path(binding.capture_prefix + "-layer"), {layer: binding}, combine=False)
-    else:
-        assert os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1", "sync capture requires a layer trace prefix"
-    return os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
+            later = _check_dispatch(binding, layer, replay, expected)
+            if original is not None:
+                _ordered(((path, original), (replay, later)))
+    if combine:
+        x, pre_mix = (binding.outputs[name] for name in ("x", "pre_mix"))
+        assert len({ep.core for ep in x}) == len(x) == len(pre_mix) == 80
+        assert [(ep.child, ep.core) for ep in x] == [(ep.child, ep.core) for ep in pre_mix]
+    return sync

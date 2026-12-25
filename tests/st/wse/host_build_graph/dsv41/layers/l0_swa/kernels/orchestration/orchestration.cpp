@@ -9,12 +9,18 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
+#include "sparse_bindings.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
     return {.expected_arg_count = args.tensor_count()};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    dsv41::orchestration::Composition graph;
-    dsv41::l0_swa::deploy(graph, args);
+    using namespace dsv41;
+    orchestration::Composition graph;
+    const auto front = l0_swa::deploy_input_window(graph, args);
+    const auto attention = l0_bindings::swa(args);
+    const auto stage = sparse_attn::bindings::attention(*attention);
+    const auto attended = sparse_attn::deploy(graph, *stage, front);
+    l0_swa::deploy_output_ffn(graph, args, attended);
 }

@@ -25,8 +25,9 @@ LAYERS = (20, 24, 25)
 def _shared_root(layers):
     first = layers[20]
     tasks = first.chain_tasks
-    if len(tasks) != 4 or any(args.tensor_count() != 121 or args.scalar_count() for args in tasks):
-        raise ValueError("the resident chain requires four 120-window roots with one GM home each")
+    sram_windows = len(first.bindings.windows[0])
+    if len(tasks) != 1 or any(args.tensor_count() != sram_windows + 1 or args.scalar_count() for args in tasks):
+        raise ValueError("the resident chain requires one SRAM-window root with one GM home")
     for layer in LAYERS:
         binding = layers[layer]
         if binding.batch is not first.batch or binding.device_ids != first.device_ids:
@@ -43,7 +44,7 @@ def _shared_root(layers):
             if args.tensor_count() != root.tensor_count() or args.scalar_count():
                 raise ValueError("resident layer root ABI mismatch")
             for slot in range(root.tensor_count()):
-                tag = root.tag(slot) if slot < 120 else TensorArgType.INPUT
+                tag = root.tag(slot) if slot < sram_windows else TensorArgType.INPUT
                 if (
                     args.tensor(slot) != root.tensor(slot)
                     or args.transfer(slot) != root.transfer(slot)
@@ -62,7 +63,8 @@ def _headers(layers):
         binding = layers[layer]
         front = binding.stages["front"]["bindings"]
         data.append((binding.bindings.records, front.records, None))
-    Table().write(root, [steps[n] for n in LAYERS], layers[20].device_ids, data)
+    sram_windows = len(layers[20].bindings.windows[0])
+    Table().write(root, [steps[n] for n in LAYERS], layers[20].device_ids, data, sram_windows=sram_windows)
     return root / "bindings.h"
 
 

@@ -9,21 +9,18 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+namespace l0_bindings = l2_bindings;
+namespace indexed_bindings = l2_bindings;
+#include "cache_producers.h"
+#include "indexed_layer.h"
 
-namespace {
-using namespace dsv41;
-constexpr unsigned RootTensors = 4 * 30 + 1;
-static_assert(RootTensors <= CHIP_MAX_TENSOR_ARGS);
-}  // namespace
-
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = RootTensors};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count()};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    using namespace dsv41;
-    if (root.tensor_count() != RootTensors || root.scalar_count()) throw std::invalid_argument("invalid C2 layer root");
-    orchestration::Composition graph;
-    l2_c2_full::deploy(graph, root);
+    dsv41::orchestration::Composition graph;
+    dsv41::indexed_layer::deploy(graph, root, dsv41::l2_c2_full::deploy_cache);
 }

@@ -9,27 +9,26 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
-#include "../../../../common/orchestration/composition.h"
-#include "../../../../common/orchestration/native_arguments.h"
 #include "../../../../operators/wo_input/kernels/orchestration/deploy.h"
 #include "../../../../operators/wo_projection/kernels/orchestration/deploy.h"
 #include "../../../../operators/hc_ffn/kernels/orchestration/deploy.h"
 #include "../../../../operators/gate/kernels/orchestration/deploy.h"
 #include "../../../../operators/ffn/kernels/orchestration/deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
 
 namespace dsv41::l0_swa {
-struct OutputArguments {
-    const ChipTaskArgs &input, &projection, &hc, &gate, &ffn;
-};
 
-inline orchestration::Tasks deploy_output_ffn(
-    orchestration::Composition &graph, const OutputArguments &args, const orchestration::Tasks &attention
+inline orchestration::Tasks deploy_output_chain(
+    orchestration::Composition &graph, const orchestration::RootViewArguments &wo_input_args,
+    const orchestration::RootViewArguments &wo, const orchestration::RootViewArguments &hc,
+    const orchestration::RootViewArguments &gate_args, const orchestration::RootViewArguments &ffn_args,
+    const orchestration::Tasks &attended
 ) {
-    const auto packed = graph.call(args.input, wo_input::deploy, attention);
-    const auto projected = graph.call(args.projection, wo_projection::deploy, packed);
-    const auto mixed = graph.call(args.hc, hc_ffn::deploy, projected);
-    const auto routed = graph.call(args.gate, gate::deploy, mixed);
-    return graph.call(args.ffn, ffn::deploy, routed);
+    const auto packed = wo_input::deploy(graph, wo_input_args, attended);
+    const auto projected = wo_projection::deploy(graph, wo, packed);
+    const auto mixed = hc_ffn::deploy(graph, hc, projected);
+    const auto routed = gate::deploy(graph, gate_args, mixed);
+    return ffn::deploy(graph, ffn_args, routed);
 }
+
 }  // namespace dsv41::l0_swa

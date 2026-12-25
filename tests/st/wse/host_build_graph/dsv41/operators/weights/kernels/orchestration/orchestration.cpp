@@ -10,17 +10,18 @@
  */
 #include "deploy.h"
 
-#include "../../../../common/indexer_runtime.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+#include "../../../../common/indexer_exchange.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::indexer::RootWindows};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
-    indexer::validate(root);
     orchestration::Composition graph;
-    auto inputs = index_bindings::norm(root);
-    const auto ready = indexer_exchange::deploy(graph, inputs->value);
-    auto projection = index_bindings::weights(root);
-    weights::deploy(graph, projection->value, ready);
+    auto inputs = native_bindings::norm(root);
+    const auto ready = indexer_exchange::deploy(graph, *inputs);
+    auto projection = native_bindings::weights(root);
+    graph.call(*projection, weights::submit, ready);
 }

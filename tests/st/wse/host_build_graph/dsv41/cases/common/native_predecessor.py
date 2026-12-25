@@ -12,7 +12,6 @@
 import hashlib
 import json
 import logging
-import os
 import shutil
 import subprocess
 import tempfile
@@ -27,9 +26,10 @@ from ...common.deployment import (
     FA_GROUPS,
     LI_GROUPS,
     SOURCE_REVISION,
-    balanced_expert_placement,
     coordinate,
+    expert_owners,
 )
+from ...common.topology import DEVICE_CORES, physical_core_id, region_owner
 from .golden.backbone import slot_rows
 from .golden.experts import route_capacity
 from .layer_outputs import check, check_c1, checked_fields, validate_c1_layout, verify_retained
@@ -143,9 +143,9 @@ def layer_output_owners(layer, case):
     return owners
 
 
-def _location(name, rank, experts):
+def _logical_location(name, rank, experts):
     if name.startswith("slot"):
-        return experts[rank][:2]
+        return (0, experts[rank]) if isinstance(experts[rank], int) else experts[rank][:2]
     if name in ("window", "selected_positions", "candidate_blocks", "cand_pool"):
         child, row, column = coordinate(rank)
         return child, row * COLUMNS + column
@@ -155,6 +155,11 @@ def _location(name, rank, experts):
         return 0, 0
     # Split/combined cache records and their page tables reside on child zero.
     return 0, rank
+
+
+def _location(name, rank, experts):
+    region, local = _logical_location(name, rank, experts)
+    return 0, local if name.startswith("slot") else physical_core_id(region_owner(region, local))
 
 
 def _c1_layout(worker, name, endpoints):
@@ -193,7 +198,7 @@ def _validate_index_records(layer, case, records, expected, topology):
     if records.keys() != owners.keys() or expected.keys() != owners.keys():
         raise ValueError("native predecessor requires every original Indexer layer observation")
     physical = {}
-    experts = balanced_expert_placement([item["device_id"] for item in topology])
+    experts = expert_owners()
     for name, ranks in owners.items():
         record = records[name]
         value = expected[name]
@@ -260,16 +265,50 @@ def _cache_metadata(layer, source):
     return dict(index_cache_basis=basis)
 
 
+def direct_profile(worker, device_id):
+    from simpler_setup.environment import PROJECT_ROOT  # noqa: PLC0415
+    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+    config = PROJECT_ROOT / "src/wse/platform/config/default_simulation.json"
+    builder = RuntimeBuilder("wsesim")
+    binaries = builder.get_binaries("host_build_graph")
+    profile = {
+        "config": str(config),
+        "config_sha256": sha(config),
+        "hardware": json.loads(config.read_text())["hardware"],
+        "lib_dir": str(builder._LIB_DIR),
+        "binaries": {str(p): sha(p) for p in (binaries.host_path, binaries.aicore_path, binaries.sim_context_path)},
+    }
+    memory = worker.device_memory()
+    accessible = memory.get_base_addr(coreid=DEVICE_CORES - 1).nbytes > 0
+    try:
+        memory.get_base_addr(coreid=DEVICE_CORES)
+    except (ValueError, RuntimeError, IndexError):
+        rejected = True
+    else:
+        raise ValueError("native handoff Device exceeds the configured Core count")
+    topology = [
+        dict(
+            device_id=device_id,
+            core_count=DEVICE_CORES,
+            pe_per_core=4,
+            core143_accessible=accessible,
+            core144_rejected=rejected,
+        )
+    ]
+    return profile, topology
+
+
 def _check_export_profile(profile, topology):
-    if profile["hardware"]["core_count"] != 30 or profile["hardware"]["pe_per_core"] != 4:
-        raise ValueError("native handoff requires the selected 30-Core/four-PE model")
-    if len(topology) != 4 or any(
-        v["core_count"] != 30 or v["pe_per_core"] != 4 or not v["core29_accessible"] or not v["core30_rejected"]
-        for v in topology
-    ):
-        raise ValueError("native handoff requires four actually probed Device windows")
-    if len({v["device_id"] for v in topology}) != 4:
-        raise ValueError("native handoff requires four distinct physical Devices")
+    count = DEVICE_CORES
+    if profile["hardware"]["core_count"] != count or profile["hardware"]["pe_per_core"] != 4:
+        raise ValueError("native handoff profile does not match the selected WSE model")
+    if len(topology) != 1 or len({v["device_id"] for v in topology}) != 1:
+        raise ValueError("native handoff requires one physical Device window")
+    last = f"core{count - 1}_accessible"
+    first_invalid = f"core{count}_rejected"
+    if any(v["core_count"] != count or v["pe_per_core"] != 4 or not v[last] or not v[first_invalid] for v in topology):
+        raise ValueError("native handoff requires the probed WSE Device windows")
     if sha(profile["config"]) != profile["config_sha256"]:
         raise ValueError("native handoff configuration changed")
     if any(sha(path) != digest for path, digest in profile["binaries"].items()):
@@ -286,7 +325,7 @@ def _preflight_l2(case, binding, fields, expected, profile, topology, target, pr
     devices = tuple(item["device_id"] for item in topology)
     if devices != tuple(binding.device_ids) or owners.keys() != fields.keys():
         raise ValueError("L2 terminal roster or topology differs")
-    experts = balanced_expert_placement(devices)
+    experts = expert_owners()
     for name, ranks in owners.items():
         if tuple(ranks) != tuple(fields[name]["owners"]):
             raise ValueError(f"{name}: terminal owner order differs")
@@ -295,7 +334,8 @@ def _preflight_l2(case, binding, fields, expected, profile, topology, target, pr
             if (ep.child, ep.core, ep.device_id) != (child, core, devices[child]):
                 raise ValueError(f"{name}[{rank}]: terminal physical placement differs")
     checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
-    if target != target_fingerprint(checkout) or profile != json.loads(Path(os.environ["DSV41_PROFILE"]).read_text()):
+    active_profile = direct_profile(binding.worker, devices[0])[0]
+    if target != target_fingerprint(checkout) or profile != active_profile:
         raise ValueError("L2 source or native profile differs from the executing case")
     if list(provenance) != json.loads(edge.terminals.provenance):
         raise ValueError("L2 input provenance differs from the executing layer")
@@ -491,26 +531,8 @@ class NativeProducer:
             raise ValueError("native predecessor requires complete PASS comparisons")
         metadata = _cache_metadata(layer, meta)
         topology = meta["topology"]
-        if (
-            len(topology) != 4
-            or len({v["device_id"] for v in topology}) != 4
-            or any(
-                (
-                    v["core_count"],
-                    v["pe_per_core"],
-                    v["core29_accessible"],
-                    v["core30_rejected"],
-                )
-                != (30, 4, True, True)
-                for v in topology
-            )
-        ):
-            raise ValueError("native predecessor topology differs")
         profile = meta["profile"]
-        if sha(profile["config"]) != profile["config_sha256"] or any(
-            sha(path) != digest for path, digest in profile["binaries"].items()
-        ):
-            raise ValueError("native predecessor runtime evidence changed")
+        _check_export_profile(profile, topology)
         actual, expected = {}, {}
         for name, output in meta["outputs"].items():
             ref = self._file(output["reference"])
@@ -534,7 +556,10 @@ class NativeProducer:
                 payload = path.read_bytes()
                 if len(payload) != entry["bytes"] or hashlib.sha256(payload).hexdigest() != entry["sha256"]:
                     raise ValueError("native predecessor actual output changed")
-                if entry["device_id"] != topology[entry["child"]]["device_id"] or not 0 <= entry["core"] < 30:
+                if (
+                    entry["device_id"] != topology[entry["child"]]["device_id"]
+                    or not 0 <= entry["core"] < topology[entry["child"]]["core_count"]
+                ):
                     raise ValueError("native predecessor output physical owner differs")
                 values.append(_decode(payload, entry["storage_dtype"], entry["shape"]))
             actual[name] = np.stack(values)

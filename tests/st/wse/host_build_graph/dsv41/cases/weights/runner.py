@@ -16,17 +16,10 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from simpler import Worker
-from simpler.task_interface import CallConfig
 
-from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.barrier_records import associate, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
-from tests.st.wse.host_build_graph.dsv41.operators.weights import program
-
-from . import application
 
 
 def _read(worker, address, nbytes):
@@ -188,56 +181,3 @@ def _check_reduction(worker, deployment):
         else:
             assert header[6] == header[9] == 0
         assert (deployment.inputs[rank].child, deployment.inputs[rank].core) == (child, core)
-
-
-def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
-    try:
-        compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        worker.init()
-
-        def run(inputs):
-            deployment = program.prepare(
-                worker,
-                inputs,
-                placement=placement,
-                device_ids=device_ids,
-            )
-            config = CallConfig()
-            config.enable_chip_swimlane = chip_level
-            config.enable_dep_gen = True
-            config.output_prefix = str(work / "capture")
-            entry = compiled.register(deployment)
-            completion = deployment.launch(entry, config=config)
-            entry.wait(completion, timeout=600)
-            check_projection(config.output_prefix, device_ids, binding=deployment, entry=entry.handle)
-            if placement is not None:
-                _check_arenas(deployment, placement, range(80))
-                check_endpoint(worker, deployment.weight, device_ids, 1, placement[1][9])
-                _check_launches(config, entry, placement, device_ids)
-            _check_reduction(worker, deployment)
-            if case == "sum_fixture":
-                for ep, source in zip(deployment.inputs, inputs["fixtures"], strict=True):
-                    assert _read(worker, ep.address, ep.nbytes) == source.tobytes()
-            result = _outputs(deployment)
-            entry.retire(completion)
-            deployment.batch.close()
-            return result
-
-        application.example(case, run, compare)
-        return {"case": case, "status": "PASS"}
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous

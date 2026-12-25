@@ -1,200 +1,131 @@
 # DSv4.1 deployment acceptance
 
-Use these checks with the [placement conventions](README.md) and the
-[simpler-deploy workflow](../../../../../.claude/skills/simpler-deploy/SKILL.md).
-These are acceptance targets for this application. Record actual observations
-for each tested revision. A partial operator trial cannot certify a layer.
+Use the standard 144-Core wsesim profile with four PEs per Core and the
+[placement and run instructions](README.md). Record the inputs, reference,
+placement, tolerance policy and actual observations for each revision.
 
-## Invocation and numerical checks
+## Invocation and dependencies
 
-Use four local WSEsim Devices in one domain with 30 Cores per Device and
-four PEs per Core. Freeze the runtime profile, inputs, numerical reference,
-placement and tolerance policy. Compare the same mode before and after.
+- Count one Host submit, one Device dispatch and one terminal Run per
+  independent operator, layer, or resident L20, L24 and L25 chain invocation
+  on the same L2 Worker. Record actual Task IDs and Block counts.
+- In Layer 2 C2 Full, verify one K138 Task with 120 Blocks and one K134 Task
+  with 80 Blocks. Verify the K138 to K134 edge and the actual Query and
+  Window producers for K134. Trace QA and Query independently of KV in
+  both directions. Check the explicit edges and the implicit same-Core
+  ordering added during composition against the original producer subsets.
+- Compare the real physical sites with the generated binding descriptors.
+  Include every Q, K, weight, selection and output role. Check K138
+  token membership, cache-pair and attention rounds, and PE participation.
+  Verify that each reused physical Group slot has retired all prior users.
+  The default layout selects 120 Cores. The explicit placement tests use
+  noncontiguous Cores, including Core 143.
+- Before initialization, reject Scan and Attention placements requiring more
+  than eight cross-region Group slots. Layer Scan accounts for one Group per
+  crossing token and the whole-layer barrier. Full-history Retrieval accounts
+  for four PE Groups per crossing token. Paged Attention accounts for each
+  crossing five-Core reduction Group, each token's active cache-pair members,
+  and (in composed layers) the single whole-attention publication Group.
+- In K134, each of the sixteen five-Core attention head Groups (20 PEs) runs
+  19 reduction rounds on its own local Group; standalone attention finishes
+  the final round locally, while composed layers publish all 16 roots once on
+  the shared attention Group before WO reads them.
+- Enable `SIMPLER_WSE_CAPTURE_SYNC=1` for barrier evidence. Match
+  `deps.json`, `calendar.json`, the SRAM report and synchronization events
+  from the same dispatch. Inspect arrivals, releases and epochs against the
+  Task and Group membership. Instruction and link traffic require separate
+  measurements.
 
-| Entry | Tasks | Blocks | Original checks |
-| ----- | ----: | -----: | --------------- |
-| Basic L0 SWA | 64 | 1280 | 110 |
-| MLA Prolog component chain | 40 | 736 | 17 outputs |
-| L2 C2 Full default | 85 | 1640 | 118, covering 350 physical owners |
-| Scan through attention within that layer | 8 | 200 | Included in the same 118 checks |
+## Numerical checks and resident handoffs
 
-For each invocation require one root submission, one Run, one grouped
-NEXT_LEVEL, four Dispatches and one final wait. Count actual task IDs per
-dispatch. Account separately for checks of an already completed handle.
-There must be no intermediate waits, K219 directory tasks, K232 SWA bind
-tasks, equivalent preparation tasks or in-kernel publication of static
-addresses. Explain and verify every count difference. Preserve necessary
-communication. Audit the real graph with the case runner and
-[capture counters](cases/common/dispatch_counts.py).
+Compare each output with the existing CPU reference at its original
+tolerance. Record the actual arrays on replay, changed-input rebind and
+fresh-Worker execution when qualifying those paths. Preserve the Query
+padding and original rounding, ordered candidate IDs, cache bytes,
+routing IDs and replicated outputs. Report any differences by output.
 
-Keep QA and Query independent of KV, including K1, K229, K18 and K20.
-K201 feeds both K1 and K229, and K229 feeds K18. Check both directions
-for accidental paths, including any path between K1 and K229. In L0 both
-branches must reach K134.
-Preserve valid completion edges for shared cores. SWA consumes the projected
-Query and the updated Window, preserving last-write order for duplicate
-slots. Preload static sink, visible positions and controls. Keep dynamic
-retrieval in the consumer. Preserve the logical 32 by 512 BF16 query,
-eight valid rows padded to sixteen per PE, five-Core reduction and rounding.
-
-Check each original Golden result independently. Compare actual arrays on
-replay, same-Worker changed-input rebind and fresh-Worker execution against
-independent CPU references. The L0 perturbation BF16(x * 0.875 + 0.0625)
-has a recorded baseline of 106/110. Report slot0_result through slot3_result
-and their out-of-tolerance counts separately, even when all arrays match the
-baseline. Never relax tolerances or count these failures as a full pass.
-
-## Shared Scan inputs and deferred plans
-
-Check the first and last byte of every GM home during both uses of a full
-Scan batch. Check each of the sixteen split K and scale replicas in a Host
-rescan. Reject overlapping writes before a device copy. After actual
-retirement, check legal reuse at the same addresses. Distinguish a planning
-failure with zero transfers from a failed copy with a committed prefix.
-Test two successive cache updates and confirm exactly one revision per
-successful fence. Inject late conflicts in the final peer table or transfer
-configuration. Reject stale K weights and other replaced fixed inputs
-before the first submission. Retain active inputs until confirmed cleanup.
-
-For every token, read the ordered candidate IDs already observed by the
-[Scan checks](cases/common/native_validation.py). Separate launch count,
-directory entries, synchronization, summary payload, header return and C1
-selection broadcast. An empty rescan can still have fourteen logical
-directory entries and all fifteen synchronization participants. Count
-a summary receiver only when another stripe contributes data. Verify
-actual descriptor loads with instruction evidence separately.
-
-## L2 Scan and attention
-
-The [L2 runner](cases/layers/l2_c2_full/runner.py) records the complete
-layer from input initialization through the FFN fence. Count external
-Engram, Combine and negative-control invocations separately. Check each
-submitted root window and the resolved ABI for each stage. Verify all
-80 normalized shards, 64 QR replicas, active Q and W roles, ordered
-reduction tables, the four pool writers and 128 K destinations. Reconcile
-every Host copy with its planned bytes and physical destination, including
-the one shared pool upload. Check the allocation, alignment tail and fixed
-ranges of every Core. Replay must reproduce all 350 owner byte strings
-without another initialization. The four Device graphs must each contain
-one K138 with 30 Blocks and one K134 with 20 Blocks. Require an explicit
-edge from that Device's K138 to K134, one grouped call, four Dispatches
-and one completion wait for the layer. The front's K216 and K221 must have independent
-Q and KV producer paths through the recorded graph. Check their actual
-output descriptors against the submitted K134 inputs after completion.
-
-The [edge audit](cases/common/scan_attention.py) checks actual control
-records, SRAM offsets, page prefixes, ordered Endpoint tables, stable
-padding, selection headers and the sixteen WO inputs. Its placement
-calculation counts logical payload bytes. Record the measured H2D calls,
-bytes and time separately. Synchronization capture also checks the two
-Device-local Scan groups, each active cache-pair group and the single
-cross-Device K134 publication. Check the exact members of each of the four
-five-Core Groups per Device. Each has 20 PEs and performs 19 reduction rounds.
-The last round is local for standalone attention or shared across all four
-Devices for WO. See [Group placement and recovery](cases/sparse_attn/tensor-shapes.md#device-storage-and-arithmetic).
-Instruction and link traffic require their own measurements. Match all participating PEs by task, role and physical
-Device. Include the two K138 full-die rounds and ordered reuse of local
-Groups 0 and 1. The two independent branches must meet at their real
-consumers. Keep the original explicit K138 to K134 dependency.
-
-For the default layer each Device launches 30 Scan Blocks, of which two
-score nonempty stripes. Check the 212 edge reservations, 306688 B largest
-Core total and 17256960 B sum over Cores. The initial 756 static transfers
-cover 2775616 B. Require each physical byte exactly once, within its actual
-allocation generation. Read stable bytes after completion and compare
-every digest. Equivalent split or packed transfers must cover the same
-bytes and use the same physical allocation. Report call counts separately.
-For this placement, independently reconstruct the 528 runtime write
-declarations covering 14225416 B and compare their multiplicities, offsets,
-lengths, Worker, batch and allocation. Trace the entire physical Scratch
-allocation at each phase, including its unused suffixes. Verify a current
-producer for each read and completion before storage reuse. Declaration
-counts alone cannot establish instruction traffic or first access.
-
-Enable `SIMPLER_WSE_CAPTURE_SYNC=1` for the synchronization checks.
-Join each Dispatch to its submitted Run, callable, child and physical
-Device. Match local Dispatch IDs and capture indices per Device. Check
-actual membership, arrivals, releases and epochs for both the original
-invocation and replay. Preserve failed attempts and timeout waits alongside
-the successful calls.
-
-The capture directory includes the four submitted argument lists and
-[conditional placement costs](cases/common/edge_placement.py). Check
-`score.json` and `partial.json` over all 120 slots and inspect the
-individual merge, paired-reader and reduction alternatives in
-`coupled.json`. Every excluded slot must match a specific placement request.
-The minima apply to the stated role constraints. The case records its
-ordered input inventory and the original per-owner bytes in `storage.bin`.
-Check that inventory, all 350 raw storage records and their original scores
-across the changed and fresh runs, including when numerical checks fail.
-
-- `test_scan_attention_replay_and_rebind` preserves the combined sink
-  and visible-slot change with remapped input, Scan, attention and WO.
-  Compare both same-Worker and fresh-Worker runs before reporting all
-  original numerical failures. The combined sample has a recorded
-  113/118 baseline. Equal arrays across runs still require every check.
-- `test_scan_attention_replay_changed_input_fresh` changes only
-  BF16(x * 0.875 + 0.0625) at fixed placement. Two public third-upload
-  failures must restore the original allocation set. Replay must issue
-  zero initialization. Assert exactly one wait for the current Run and no
-  additional wait on the previous handle.
-- `test_l2_selection_resident_l3` checks a real accepted export and the
-  resident successor. Only the original L2 placement can issue the lease.
-  The file-backed L3 case retains its separate checks.
-
-## Physical handoffs and resources
-
-- Resolve physical owners from actual activation and weight views. For
-  default L0 verify local compute on all 64 Rotation, 64 Codes, 64 Scales
-  and 80 Xffn consumers. Repeat for remapped Devices, noncontiguous Cores
-  and independently reordered stages. Verify each missing range arrives
-  before use. Check all remaining fields, including indirect operands.
-- Check the content, allocation generation and lifetime of rotation copies.
-  Exercise changed content, initialization failure and retired ownership.
-  Inspect HC QA, Hidden, QR, Query and Window for runtime address stores.
-- WO has 64 projection partials and 80 ordered consumer tables of 2560 B
-  each. Check the actual sources and order of every table. Preserve
-  synchronized start and last-read barriers. Test both Host and resident
-  inputs. The 16 reduction-only frames need 1024 B of output plus the table
-  and no projection weights. Check active fields and absolute alignment.
-- Check Window table lifetime against Query writes. For HC FFN, Gate and
-  each FFN slot audit active reservations, valid rows, selection, routing,
-  static padding and dynamic exchange. Preserve real GM uses in Engram
-  and Combine. Basic L0 and MLA must not stage computation through GM.
-- Record H2D calls and bytes, diagnostics, per-Core SRAM high-water marks,
-  GM use, synchronization rounds and transfer bytes. Distinguish requested
-  ranges, observed Tile instructions and physical link measurements.
-  Report missing observations as unverified.
-
-## Regression coverage
-
-For full application qualification start with these nine layer cases.
-Include the actual upstream and downstream chain for each affected operator.
-Exercise resident predecessors, K postprocessing, Combine with
-`publish_layer_output=True`, remaps, replay and changed inputs.
+Layer 2 replay reuses its original SRAM image without copying inputs again.
+Rebind with a changed `x` must match a fresh Worker byte for byte and pass
+the original numerical checks. The combined sink and visible-slot sample
+takes the remapped path for the same-Worker rebind and the default layout
+on a fresh Worker. It also matches the fresh Worker byte for byte and passes
+all 118 fields under the aligned C2 reference.
 
 | Layer | Cases |
 | ----- | ----- |
-| L0 SWA | default, with_engram |
-| L2 C2 Full | default, with_engram |
-| L3 C2 Reuse | default |
-| L20 C1 Full | default |
-| L24 C1 Reindex | default via the resident predecessor chain |
-| L25 C1 Reuse | default |
-| LM Head | full_vocabulary |
+| L0 SWA | Default, with Engram |
+| Layer 2 C2 Full | Default, with Engram, explicit Core remap |
+| Layer 3 C2 Reuse | Accepted Layer 2 archive |
+| Layer 20 C1 Full | Default, including candidate and cache export |
+| Layer 24 C1 Reindex | Accepted Layer 20 archive |
+| Layer 25 C1 Reuse | Accepted Layer 20 cache and Layer 24 selection |
+| LM Head | Full vocabulary |
+| Resident L20 → L24 → L25 | Default and explicit stage remap |
 
-From the repository root in the project virtual environment, use the public
-launcher. Check the collected IDs against child-process results. The paths
-below select the core regression subset. Expand it for full qualification.
+The archive-based calls check the producer's placement, page order and
+verified bytes. The in-memory chain checks that L24 reads L20's candidate
+replicas, L25 uses L24's selection headers, and all three layers use the
+same GM pool. Verify the actual SRAM views for the `x` and `pre_mix`
+handoffs and the allocation release after the final reader.
+
+Use `SramBinding.wait(run)` when the producer owns an L2 SRAM batch.
+Indexer callers use `Registration.wait(run)` to confirm the same completion.
+Replay admission preserves the last issued handle until its completion has
+been confirmed and the next run has been accepted. An unconfirmed submit
+retains the fixed-storage readers through Worker teardown.
+
+## SRAM and GM
+
+- Check actual weights, activations, indirect operand tables and runtime
+  outputs against their allocation generations. Account for alignment and
+  the lifetime of each live field. Verify completion before address reuse.
+  Record application and runtime SRAM separately.
+- Check the shared cache upload, the first and last byte of the pool and
+  the sixteen split-K and scale replicas. Reject overlapping or stale plans
+  before upload. For failed copies, record the completed prefix and the
+  reclamation outcome. A cache revision advances once per successfully
+  completed publication.
+- Check the planned and actual H2D calls, bytes and physical destinations.
+  Validate ordered source tables and nonlocal reads, including remapped WO
+  inputs and the Gate/FFN handoff. Compare SRAM high-water marks by Core.
+  Keep intermediate stage handoffs in SRAM and account for the existing GM
+  operands by purpose. Setup still prepares static descriptors before the
+  graph runs.
+- Distinguish declarations from completed Host operations, observed Tile
+  instructions and physical link measurements. Record unmeasured quantities
+  as unverified.
+
+From the repository root, run the WSE Python unit tests and the manual
+system tests in the order documented in the [run instructions](README.md).
+The system test scheduler reports actual results per child process.
 
 ```bash
-D=tests/st/wse/host_build_graph/dsv41/cases
 python -m pytest tests/ut/py/wse --ut-arches wse -m 'not requires_hardware and not requires_toolkit'
-python -m pytest -s --platform wsesim --runtime host_build_graph --manual include \
-  --device 0-3 --max-parallel 1 "$D"/{wo_input,wo_projection,hc_ffn,gate,ffn,mla_prolog,layers/l0_swa}
 ```
 
-Keep synthetic graph checks in WSE unit tests and actual submission checks
-in WSE system tests. Verify non-WSE test selection separately from actual
-CI execution. Record the first design, first implementation, negative
-controls, independent findings and any post-review corrections.
+The default DSv4.1 ST selection keeps the short standalone Retrieval case.
+Use `--manual include` for the full layer, long-context, remap and replay cases.
+
+| Former four-Device ST | Current single-Device entry |
+| --------------------- | --------------------------- |
+| Layer 2 whole-layer default and Engram | `cases/layers/l2_c2_full/test_l2_c2_full.py::test_whole_layer` |
+| Layer 2 replay and changed-input rebind | `test_scan_attention_replay_and_rebind` and `test_scan_attention_replay_changed_input_fresh` in `cases/layers/l2_c2_full/test_l2_c2_full.py` |
+| Layer 2 resident selection handoff to Layer 3 | `cases/layers/l2_c2_full/test_l2_c2_full.py::test_l2_selection_resident_l3` |
+| Layer 3 file-backed selection reuse | `cases/layers/l3_c2_reuse/test_l3_c2_reuse.py::test_whole_layer` |
+| C1 candidate rescan and Attention | `cases/c1_reindex_fa/test_c1_reindex_fa.py::test_c1_reindex_fa` |
+| C1 candidate delivery, explicit placement and bound cache | `cases/c1_retrieval/test_c1_retrieval.py::test_c1_retrieval` (`delivery` and `bound-cache`) |
+| C2 `swap` and `scatter` writeback, remapped physical probe | `cases/c2_cache_writeback/test_c2_cache_writeback.py::test_whole_case` (`scan_top512-swap`, `scan_top512-scatter`, `single_page-remapped_probe`) |
+| C2 Compressor regular and resident remaps | `cases/c2_compressor/test_c2_compressor.py` (`fixed_batch-remapped`, `norm_following-True`) |
+| Engram masked and remapped BF16 exact checks, one registration for both output modes | `cases/engram/test_engram.py::test_whole_operator` |
+| L0 WO Input and HC FFN independent stage placements | `cases/layers/l0_swa/test_l0_swa.py::test_whole_layer[remapped_output_stages]` |
+| Independent HC FFN → Gate and Gate → FFN | `cases/gate/test_gate.py::test_resident_hc_ffn` and `cases/ffn/test_ffn.py::test_resident_gate_dispatch` |
+| Window QKV → Window Cache after the producing Run completes | `cases/window_qkv/test_window_qkv.py::test_window_qkv[synthetic]` |
+| Other operator and layer cases | Corresponding `cases/<operator-or-layer>/test_*.py` |
+| Resident L20, L24 and L25 chain | `cases/multilayers/l20_l24_l25/test_l20_l24_l25.py` |
+
+The remapped Layer 2 case matches the planned SRAM initialization against
+completed H2D calls, including byte contents and physical destinations. Its
+`stage-uploads.json` records calls and bytes by preparation stage. The Layer 2
+to Layer 3 resident case verifies that a released selection allocation is
+rejected. Instruction-level Local and Remote traffic requires a memory capture
+from the workload run.

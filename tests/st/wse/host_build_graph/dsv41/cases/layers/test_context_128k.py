@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_predecessor import layer_output_owners
+from tests.st.wse.host_build_graph.dsv41.cases.conftest import dsv41_compilation_cache  # noqa: F401
 from tests.st.wse.host_build_graph.dsv41.cases.layers.context import make_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.layers.context import reference as layer_reference
 from tests.st.wse.host_build_graph.dsv41.cases.layers.context_selection import cpu_inputs
@@ -30,7 +31,8 @@ pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
+    pytest.mark.usefixtures("dsv41_compilation_cache"),
 ]
 
 ROOTS = tuple(group[0] for group in LI_GROUPS)
@@ -158,7 +160,7 @@ def check_context(inputs):
         assert len(row) == len(np.unique(row)) == cap and np.all((0 <= row) & (row < limit))
 
 
-def _run(root, layer, context, standalone, devices, monkeypatch, chip_level):
+def _run(root, layer, context, standalone, device, monkeypatch, chip_level):
     from simpler.worker import Worker  # noqa: PLC0415
     from simpler.wse import SramBinding  # noqa: PLC0415
 
@@ -166,20 +168,19 @@ def _run(root, layer, context, standalone, devices, monkeypatch, chip_level):
     case = _case(layer, context, standalone)
     runner = importlib.import_module(f"tests.st.wse.host_build_graph.dsv41.cases.layers.{name}.runner")
     work = root / name
+    monkeypatch.setenv("DSV41_FIXTURES", str(root / "fixtures"))
     monkeypatch.setenv("DSV41_RUN_ROOT", str(root))
     monkeypatch.setenv("DSV41_NATIVE_EXPORT_ROOT", str(root / "layers" / name / "run"))
     if standalone and context == "128k":
         check_context(make_inputs(layer, case))
-    if layer < 20:
-        evidence = runner.run_case(case, work, device_ids=devices, chip_level=chip_level)
+    if layer <= 20:
+        evidence = runner.run_case(case, work, platform="wsesim", device_id=device, chip_level=chip_level)
     else:
-        with Worker(
-            level=3, platform="wsesim", runtime="host_build_graph", device_ids=devices, num_sub_workers=0
-        ) as worker:
+        with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=device) as worker:
             worker.init()
             baseline = set(worker._fixed_allocations)
             binding, inputs, *_, evidence = runner.run_with_worker(
-                worker, case, work, device_ids=devices, chip_level=chip_level
+                worker, case, work, device_ids=(device,), chip_level=chip_level
             )
             if standalone and layer == 24:
                 headers = {ep.address.identity for ep in binding.outputs["selection_fa"].values()}
@@ -191,11 +192,13 @@ def _run(root, layer, context, standalone, devices, monkeypatch, chip_level):
                 if context == "short":
                     for _ in range(2):
                         repeat = runner.program.deploy(
-                            worker, inputs, built=binding.built, build_dir=binding.build_dir, device_ids=devices
+                            worker, inputs, built=binding.built, build_dir=binding.build_dir, device_ids=(device,)
                         )
                         assert len(repeat.outputs["selection_fa"]) == 80
                         repeat.batch.close()
                         assert set(worker._fixed_allocations) == baseline
+            else:
+                binding.batch.close()
     verify_run(root, layer, context, standalone, evidence, chip_level)
 
 
@@ -229,18 +232,14 @@ def record_execution(work, layer, chip_level, handoffs):
     stages = {}
     required = {"capture" if layer == 0 else "layer"}
     if chip_level:
-        dispatches = {p.parent for p in work.glob("capture*/rank*/d*/dispatch_identity.json")}
-        captures = list(work.glob("capture*/rank*/d*/chip_swimlane_records.json"))
-        assert dispatches and dispatches == {p.parent for p in captures}, "incomplete PE captures"
-        for path in captures:
-            stage = path.parents[2].name.removeprefix("capture-")
-            stages.setdefault(stage, set()).add(path.parents[1].name)
-            first, last, calls = _dispatch_times(path)
-            starts.append(first)
-            stops.append(last)
-            kernels += calls
-        assert stages.keys() == required
-        assert all(ranks == {"rank0", "rank1", "rank2", "rank3"} for ranks in stages.values())
+        (stage,) = required
+        path = work / ("capture" if layer == 0 else "capture-layer") / "chip_swimlane_records.json"
+        assert path.is_file(), "incomplete PE captures"
+        first, last, calls = _dispatch_times(path)
+        starts.append(first)
+        stops.append(last)
+        kernels += calls
+        stages[stage] = path.name
     timing = dict(
         runs=len(required),
         chip_swimlane_level=chip_level,
@@ -359,16 +358,16 @@ def verify_run(root, layer, context, standalone, evidence, chip_level):
 
 @pytest.mark.parametrize("context", CONTEXTS)
 @pytest.mark.parametrize("layer", NAMES, ids=NAMES.values())
-def test_standalone(request, layer, context, st_device_ids, monkeypatch):
-    root = Path(os.environ["DSV41_LAYER_WORK"]) / "standalone" / context
-    _run(root, layer, context, True, st_device_ids, monkeypatch, requested_chip_level(request))
+def test_standalone(request, layer, context, st_device_ids, monkeypatch, tmp_path):
+    root = Path(os.environ.get("DSV41_LAYER_WORK", tmp_path)) / "standalone" / context
+    _run(root, layer, context, True, st_device_ids[0], monkeypatch, requested_chip_level(request))
 
 
 @pytest.mark.parametrize("context", CONTEXTS)
 @pytest.mark.parametrize("chain", [(2, 3), (20, 24, 25)], ids=["c2", "c1"])
-def test_strict_chain(request, chain, context, st_device_ids, monkeypatch):
-    root = Path(os.environ["DSV41_LAYER_WORK"]) / "strict" / context
+def test_strict_chain(request, chain, context, st_device_ids, monkeypatch, tmp_path):
+    root = Path(os.environ.get("DSV41_LAYER_WORK", tmp_path)) / "strict" / context
     for layer in chain:
-        _run(root, layer, context, False, st_device_ids, monkeypatch, requested_chip_level(request))
+        _run(root, layer, context, False, st_device_ids[0], monkeypatch, requested_chip_level(request))
     for layer in chain[1:]:
         _check_independent_reference(root, layer, context)

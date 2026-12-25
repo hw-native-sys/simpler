@@ -12,15 +12,14 @@
 from simpler.task_interface import DataType
 
 from ..common import indexer_qw
-from ..common.deployment import LI_GROUPS, core_lists, require_die
+from ..common.deployment import LI_GROUPS
 from ..operators.hc_qa.kernels.orchestration.layout import FIELDS
 from ..operators.retrieval.kernels.orchestration.layout import partition
 from .l0_swa.kernels.orchestration.deploy import index_projection
 from .sources import layer_sources
 
 
-def _active(scan_plan, options, q_placement):
-    pinned = core_lists(q_placement, 30) if q_placement is not None else None
+def _active(scan_plan, options):
     seen = set()
     active = {}
     start = options["index_start"]
@@ -33,23 +32,21 @@ def _active(scan_plan, options, q_placement):
         or len(scan_plan.rows) != 8
     ):
         raise ValueError("Indexer requires the matching Scan plan for this eight-token batch")
-    for t, group in enumerate(LI_GROUPS):
+    for t in range(len(LI_GROUPS)):
         visible = (start + t + 1) // options["index_ratio"]
         spans = partition(visible, rescan=layer_sources(options.get("layer", 0))[0] == "c1_reindex")
-        for s, (owner, site, n) in enumerate(zip(group, scan_plan.sites[t], scan_plan.rows[t], strict=True)):
+        for s, (fragment, site, n) in enumerate(zip(spans, scan_plan.sites[t], scan_plan.rows[t], strict=True)):
             child, core = site
             if (
                 type(child) is not int
                 or type(core) is not int
                 or type(n) is not int
-                or child != t // 2
-                or not 0 <= core < 30
+                or child != 0
+                or not 0 <= core < 144
                 or (child, core) in seen
-                or n != spans[s].rows
+                or n != fragment.rows
             ):
                 raise ValueError("Indexer and Scan differ on the active fragment or physical owner")
-            if pinned is not None and pinned[child][owner % 30] != core:
-                raise ValueError("explicit Scan placement differs from the actual Q and W owners")
             seen.add((child, core))
             if n:
                 active[t, s] = (child, core)
@@ -61,9 +58,9 @@ def _front(batch, front, devices):
     qkv = front["qkv"]
     if front["batch"] is not batch or front["worker"] is not batch.worker or tuple(front["device_ids"]) != devices:
         raise ValueError("Indexer requires the front in the same batch and Device order")
-    qa = core_lists(hc["cores"], 20)
-    query_rows = core_lists(qkv["query_cores"], 16)
-    if any(not set(q) <= set(dense) for q, dense in zip(query_rows, qa, strict=True)):
+    qa = hc["cores"]
+    query = qkv["query_cores"]
+    if any(not set(query[c::4]) <= set(dense) for c, dense in enumerate(qa)):
         raise ValueError("Indexer QR replicas are outside the HC/QA cohort")
     norm = []
     for r in range(80):
@@ -73,18 +70,18 @@ def _front(batch, front, devices):
         original = front["outputs"]["norm"]["windows"][c][k]
         if tuple(original.shapes) != (8, 64) or DataType(original.dtype) != DataType.BFLOAT16:
             raise ValueError("Indexer requires the actual BF16 norm projection")
-        operand = batch.view(original, child=c, core=k, address=address)
-        if operand.device != devices[c]:
+        child = 0
+        operand = batch.view(original, child=child, core=k, address=address)
+        if operand.device != devices[child]:
             raise ValueError("HC norm does not belong to the selected Device")
         norm.append(operand)
     targets, tables = front["delivery"]["qr"]
     if len(targets) != 64 or len(tables) != 64:
         raise ValueError("incomplete QR replica or peer table")
     qr = []
-    for r in range(64):
-        c = r % 4
-        k = query_rows[c][r // 4]
-        base = qkv["allocations"][c][k]
+    for r, k in enumerate(query):
+        child = 0
+        base = qkv["allocations"][k]
         target = targets[r]
         if (
             target.buffer != base.tensor((10560,), DataType.UINT8).buffer
@@ -98,12 +95,12 @@ def _front(batch, front, devices):
             raise ValueError(f"wrong K226 QR delivery at rank {r}")
         pair = []
         for name, offset, width in (("qr_input", 0, 1280), ("qr_scales", 10240, 40)):
-            view = front["outputs"][name]["operands"][c][k]
+            view = front["outputs"][name]["operands"][0][k]
             tensor = view.tensor
             if (
-                view.child != c
+                view.child != child
                 or view.core != k
-                or view.device != devices[c]
+                or view.device != devices[child]
                 or view.address is None
                 or view.address.identity != base.identity
                 or view.base != base.base + offset
@@ -119,13 +116,12 @@ def _front(batch, front, devices):
     return tuple(norm), tuple(qr)
 
 
-def prepare(batch, inputs, front, *, scan_plan, device_ids, q_placement=None, group_ids=(3, 4), fused_q=False):
+def prepare(batch, inputs, front, *, scan_plan, device_ids, group_ids=(3, 4), fused_q=False):
     devices = tuple(device_ids)
-    require_die(batch.worker, devices)
     if tuple(group_ids) != (3, 4):
         raise ValueError("Indexer requires the HC and full-die Group leases")
     options = inputs["options"]
-    active = _active(scan_plan, options, q_placement)
+    active = _active(scan_plan, options)
     norm, qr = _front(batch, front, devices)
     params = index_projection(inputs)
     return indexer_qw.prepare_rows(

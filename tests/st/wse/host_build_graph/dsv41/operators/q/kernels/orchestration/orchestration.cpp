@@ -10,27 +10,29 @@
  */
 #include "deploy.h"
 #include "../../../qa_norm/kernels/orchestration/deploy.h"
-#include "../../../../common/indexer_runtime.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+#include "../../../../common/indexer_exchange.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::indexer::RootWindows};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
-    indexer::validate(root);
     orchestration::Composition graph;
-    auto qa = index_bindings::qa(root);
+    auto qa = native_bindings::qa(root);
     orchestration::Tasks ready;
-    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
-    auto source = index_bindings::producer(root);
-    ready = indexer_exchange::deploy(graph, source->value, ready);
-    auto input = index_bindings::qr(root);
-    auto projected = index_bindings::qb(root);
-    auto rope = index_bindings::rope(root);
-    auto post = index_bindings::post(root);
-    auto latent = index_bindings::latent(root);
-    auto weight = index_bindings::weight(root);
-    q::deploy(
-        graph, q::Route{input->value, projected->value, rope->value, post->value, latent->value, weight->value}, ready
-    );
+    if (qa->tensor_count()) ready = graph.call(*qa, qa_norm::deploy);
+    auto exchange = [&](const orchestration::RootViewArguments &args) {
+        ready = indexer_exchange::deploy(graph, args, ready);
+    };
+    exchange(*native_bindings::producer(root));
+    exchange(*native_bindings::qr(root));
+    auto qblock = native_bindings::qblock(root);
+    ready = q::deploy(graph, *qblock, ready);
+    exchange(*native_bindings::rope(root));
+    auto postblock = native_bindings::postblock(root);
+    ready = q::deploy(graph, *postblock, ready);
+    exchange(*native_bindings::latent(root));
+    exchange(*native_bindings::weight(root));
 }

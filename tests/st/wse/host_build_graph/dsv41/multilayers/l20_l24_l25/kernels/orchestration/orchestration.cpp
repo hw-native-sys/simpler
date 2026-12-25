@@ -9,7 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "../../../l0_l39/kernels/orchestration/arguments.h"
-#include "../../../../layers/l20_c1_full/kernels/orchestration/publish.h"
+#include "bindings.h"
+#include "sparse_bindings.h"
+#include "../../../../layers/l0_swa/kernels/orchestration/deploy.h"
+#include "../../../../layers/l2_c2_full/kernels/orchestration/indexed_layer.h"
+#include "../../../../layers/l20_c1_full/kernels/orchestration/deploy.h"
+#include "../../../../layers/l3_c2_reuse/kernels/orchestration/deploy.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
     return {.expected_arg_count = dsv41::backbone::RootTensors};
@@ -19,11 +24,11 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
     using namespace dsv41::backbone;
     using orchestration::joined;
-    static_assert(Layers == 3 && RootTensors == 121 && RootTensors <= CHIP_MAX_TENSOR_ARGS && DSV41_COMBINE);
+    static_assert(Layers == 3 && RootTensors >= 121 && RootTensors <= CHIP_MAX_TENSOR_ARGS && DSV41_COMBINE);
     if (root.tensor_count() != RootTensors || root.scalar_count()) throw std::invalid_argument("invalid C1 chain root");
     orchestration::Composition graph(resolve_kernel);
     layer = 0;
-    const auto full = c1_layer::deploy_indexed(graph, root, c1_layer::publish);
+    const auto full = indexed_layer::deploy_indexed(graph, root, l20_c1_full::deploy_cache, {}, false);
 
     // K138 fences the cache writers on entry and all candidate/selection replicas on exit.
     auto rescan = [&](orchestration::Composition &, const ChipTaskArgs &, const orchestration::Tasks &) {
@@ -31,7 +36,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     };
     // K136's closing group barrier publishes both x and pre_mix before the next HC norm.
     layer = 1;
-    const auto reindexed = c1_layer::deploy_indexed(graph, root, rescan, full.activations);
+    const auto reindexed = indexed_layer::deploy_indexed(graph, root, rescan, full.activations, false);
     layer = 2;
-    paged_layer::deploy(graph, root, reindexed.activations, joined(full.cache, reindexed.selection));
+    l3_c2_reuse::deploy(graph, root, reindexed.activations, false, joined(full.cache, reindexed.selection));
 }

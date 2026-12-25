@@ -8,28 +8,42 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
+#include <array>
 #include <vector>
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 4 * a.scalar<unsigned>(0) + 2 + dsv41::CoreListWords};
+
+#include "../../../../common/core_map.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    const dsv41::CoreList cores(a, 2);
-    const unsigned count = a.scalar<unsigned>(0), child = a.scalar<unsigned>(1);
-    if (count != 30) __builtin_trap();
-    std::vector<CoreTaskArgs> blocks(count);
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    constexpr unsigned PerShard = 30, Blocks = 4 * PerShard;
+    if (root.tensor_count() != 2 * Blocks || root.scalar_count() != 15)
+        throw std::invalid_argument("invalid LM root arguments");
+    const auto device = rt_wse_device_id();
+    std::vector<CoreTaskArgs> blocks(Blocks);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    for (unsigned i = 0; i < count; ++i) {
-        for (unsigned f = 0; f < 4; ++f) {
-            if (f == 1) blocks[i].add_inout(a.tensor(4 * i + f).ref());
-            else blocks[i].add_input(a.tensor(4 * i + f).ref());
-        }
-        blocks[i].add_scalar(child + 4 * i, rt_wse_device_id());
-        launch.placement.emplace_back(cores.core_at(i));
-        launch.block_args.push_back(&blocks[i]);
+    for (unsigned rank = 0; rank < Blocks; ++rank) {
+        const auto frame = root.tensor(2 * rank).ref();
+        const auto weight = root.tensor(2 * rank + 1).ref();
+        const unsigned width = 16 * (((rank + 1) * (129280 / 16)) / Blocks - (rank * (129280 / 16)) / Blocks);
+        const auto source = frame.slice(0, 0, 8 * 5120 * 2);
+        const auto partial = frame.slice(0, 8 * 5120 * 2, 8 * 5120 * 2 + 16 * width);
+        const auto directory = frame.slice(0, 8 * 5120 * 2 + 16 * width, 8 * 5120 * 2 + 16 * width + 40);
+        auto &block = blocks[rank];
+        block.add_input(source);
+        block.add_inout(partial);
+        block.add_input(weight);
+        block.add_input(directory);
+        block.add_scalar(rank, device);
+        const auto core = dsv41::physical_core_id(root, 0, rank, dsv41::interleaved_owner(rank));
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
     }
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
+    invocation.launch_spec.set_block_num(Blocks);
     rt_submit_wse_task(2, invocation, launch);
 }

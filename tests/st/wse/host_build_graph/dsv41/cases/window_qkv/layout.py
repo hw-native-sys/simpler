@@ -7,11 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Select caller-supplied isolated native test libraries before Worker creation."""
+"""Validate native projection, reduction, and reuse of the same buffers."""
 
-import pytest
-
-
-@pytest.fixture
-def native_profile(dsv41_profile):
-    return dsv41_profile
+SHAPES = {
+    "query": ((8, 512), "bf16"),
+    "kv_sum": ((8, 512), "f4"),
+    "kv_codes": ((8, 128), "u1"),
+    "kv_scales": ((8, 4), "u1"),
+}

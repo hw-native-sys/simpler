@@ -12,7 +12,7 @@
 import json
 from pathlib import Path
 
-from ...common.deployment import FA_GROUPS, LI_GROUPS, core_lists
+from ...common.deployment import FA_GROUPS, LI_GROUPS, logical_core_rows
 
 _SCAN = "explicit scan_placement row in this invocation"
 _Q = "explicit q placement row in LI_GROUPS stripe order in this invocation"
@@ -109,7 +109,7 @@ def _requests(placement):
             return None
         if placement[name] is None:
             raise ValueError(f"{name} requires explicit placement rows")
-        return core_lists(placement[name], width)
+        return logical_core_rows(placement[name], width)
 
     q, scan = rows("q", 30), rows("scan", 30)
     reason = _SCAN if scan is not None else None

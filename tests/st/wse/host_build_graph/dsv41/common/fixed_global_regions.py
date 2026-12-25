@@ -52,12 +52,14 @@ def region(name, address, size):
 
 def global_region(name, memories, devices, offset, size):
     """Normalize a domain-relative offset against the participating home mappings."""
-    if len(memories) not in (1, 4) or len(set(devices)) != len(memories) or len({d // 4 for d in devices}) != 1:
-        raise ValueError("expected one Device or four distinct Devices sharing one GM domain")
+    if len(memories) != 1 or len(devices) != 1:
+        raise ValueError("DSv4.1 fixed GM regions require one Device")
+    if len(set(devices)) != 1:
+        raise ValueError("DSv4.1 fixed GM regions require one selected Device")
     starts = []
     for memory, device in zip(memories, devices, strict=True):
         if memory.get_base_addr(coreid=0).identity != memory.get_base_addr(coreid=0, deviceid=device).identity:
-            raise ValueError("pool physical Device differs from its Worker child")
+            raise ValueError("pool physical Device differs from the selected Device")
         home = memory.get_base_addr(memory="global")
         if type(offset) is not int or offset < 0 or offset > home.nbytes - size:
             raise ValueError(f"{name} exceeds a selected home GM window")
@@ -85,6 +87,7 @@ class _Session:
     # stay indexed only while a plan can still name them.
     retained: set = field(default_factory=set)
     images: weakref.WeakSet = field(default_factory=weakref.WeakSet)
+    staged: weakref.WeakSet = field(default_factory=weakref.WeakSet)
     updates: set = field(default_factory=set)
     unsafe: bool = False
     registrations: dict = field(default_factory=dict)
@@ -124,6 +127,27 @@ def quarantined(worker):
 def reclamation_pending(worker):
     with _lock:
         return _session(worker).unsafe
+
+
+def occupied_ranges(worker, window):
+    """Return sorted relative [start, end) ranges in window occupied by retained or active fixed regions."""
+    base = window.base
+    limit = base + window.nbytes
+    with _lock:
+        state = _claims.get(worker)
+        if state is None:
+            return ()
+        sources = [owner.index[1] for owner in state.retained]
+        sources.extend(image.index[1] for image in state.images if image.pending or image._readers)
+        sources.extend(image.index[1] for image in state.staged)
+        sources.extend(image.index[1] for image in state.updates)
+    ranges = []
+    for intervals in sources:
+        for start, end, _ in intervals:
+            if end <= base or start >= limit:
+                continue
+            ranges.append((max(start, base) - base, min(end, limit) - base))
+    return tuple(sorted(ranges))
 
 
 def publication(worker, address):
@@ -188,6 +212,8 @@ class Image:
             if deferred is not None:
                 self.full_index = _index((*self.regions, deferred))
             batch.callback(self._retire_batch, weakref.ref(batch))
+            with _lock:
+                _session(worker).staged.add(self)
 
     def _check(self, worker, revision, batch=None):
         state = _session(worker)
@@ -250,7 +276,9 @@ class Image:
                 if self.pending or self.readers:
                     raise ValueError("cannot close a fixed image during a read or in-flight update")
                 self.staged = None
-                _session(worker).images.discard(self)
+                state = _session(worker)
+                state.images.discard(self)
+                state.staged.discard(self)
 
     def publish_pool(self, worker, batch, hold):
         """Adopt the single completed GM copy while its exclusive reservation is still live."""
@@ -357,6 +385,7 @@ def activate_batch(batch, images):
         for old in _affected(worker, writes):
             state.images.discard(old)
         for image in staged:
+            state.staged.discard(image)
             state.images.add(image)
             image.staged = None
             image._readers[weakref.ref(batch)] += 1

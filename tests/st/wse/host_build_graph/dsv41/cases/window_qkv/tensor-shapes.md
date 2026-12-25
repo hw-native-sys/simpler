@@ -64,17 +64,13 @@ accumulator. The native Q kernel computes each panel with `TMATMUL_MX` and adds
 it with `TADD` at the source panel boundary. Mode 137 uses the existing TwoSum
 path. Mode 18 uses one K128 panel per rank and preserves the FP32 reduction order.
 
-The independent test runs both original cases through the default compensated
-entry and also runs the synthetic case with explicitly uncompensated Q.
-It checks unchanged outputs on replay. With chip swimlanes enabled each replay also checks the Q and KV placements on disjoint Cores.
-
-Run the independent projection and cache cases and the MLA composition with
-aligned four-Device allocations. The same command accepts `--device 4-7` to
-exercise the nonzero shared-GM domain.
+Run the independent projection and cache cases and the MLA composition
+on one Device. The MLA case checks the independence of the QA/Query and
+KV branches using the recorded dependencies.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/{window_qkv,window_cache,mla_prolog} \
-    --platform wsesim --runtime host_build_graph --device 0-3 --require-pto-isa --manual include
+python -m pytest tests/st/wse/host_build_graph/dsv41/test_{window_qkv,window_cache,mla}_single_device.py \
+    --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --require-pto-isa --manual include
 ```
 
 ## WQ-B projection modes

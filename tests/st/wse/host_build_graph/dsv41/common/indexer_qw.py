@@ -21,8 +21,8 @@ from ..operators.q.kernels.orchestration import deploy as query
 from ..operators.weights.kernels.orchestration import deploy as weights
 from . import fixed_global_regions as storage
 from . import indexer_runtime
-from .deployment import allocate_frames, core_lists, require_die
-from .topology import CORES, LI_GROUPS
+from .deployment import allocate_frames
+from .topology import CORES, LI_GROUPS, device_id, physical_core_id, placement_override, region_owner
 
 QW_IDS = dict(q=130, weights=131)
 KERNEL_IDS = dict(QW_IDS, k=132)
@@ -147,7 +147,15 @@ class Prepared:
         return (
             self.batch,
             tuple(qr.inputs),
-            tuple((name, tuple(map(storage.arguments, tasks))) for name, tasks in self.arguments.items()),
+            tuple(
+                (
+                    name,
+                    storage.arguments(tasks)
+                    if hasattr(tasks, "tensor_count")
+                    else tuple(map(storage.arguments, tasks)),
+                )
+                for name, tasks in self.arguments.items()
+            ),
             self.projection,
             self.image,
             self.delivery,
@@ -185,10 +193,9 @@ class Prepared:
                 for k in row
             ),
             tuple(
-                (name, c, k, front["outputs"][name]["operands"][c][k])
+                (name, 0, k, front["outputs"][name]["operands"][0][k])
                 for name in ("qr_input", "qr_scales")
-                for c, row in enumerate(front["qkv"]["query_cores"])
-                for k in row
+                for k in front["qkv"]["query_cores"]
             ),
             tuple((c, k, front["hc"]["allocations"][c][k]) for c, row in enumerate(front["hc"]["cores"]) for k in row),
         )
@@ -240,7 +247,7 @@ def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_pla
     batch.callback(cleanup.close)
     for child in (w, q):
         cleanup.callback(child.cleanup.pop_all().close)
-    arguments = dict(idx_weights=w.arguments, idx_qb=q.arguments[0], idx_post=q.arguments[1])
+    arguments = dict(idx_weights=w.arguments, idx_qblock=q.arguments[0], idx_postblock=q.arguments[1])
     allocations = (*initial, *(ep.tensor() for child in (w, q) for ep in child.allocations))
     initial_regions = (storage.Region("QR input", (base,), size) for base, size in map(storage.native_span, initial))
     image = indexer_runtime.read_image(batch, initial_regions, operands=q.readonly)
@@ -264,22 +271,23 @@ def prepare_host(
 ):
     """The public 120-row output includes every stripe, including empty Scan stripes."""
     devices = tuple(device_ids)
-    memories = require_die(batch.worker, devices)
     owners = tuple(scope_owners)
     if len(owners) != CORES or any(type(o) is not int for o in owners) or set(owners) != set(range(CORES)):
         raise ValueError("Indexer requires a permutation of 120 physical owners")
-    rows = core_lists(q_placement, 30)
+    mapping = placement_override(q_placement)
+    rows = tuple(tuple(physical_core_id(region_owner(c, k), mapping) for k in range(30)) for c in range(4))
 
     def site(rank):
         c, i = divmod(owners[rank], 30)
-        return c, rows[c][i]
+        return (0), rows[c][i]
 
     active = {(t, s): site(rank) for t, group in enumerate(LI_GROUPS) for s, rank in enumerate(group)}
     code, scale = (np.asarray(query[name]) for name in ("qr", "qs"))
     if code.shape != (8, 1280) or scale.shape != (8, 40) or code.dtype != np.uint8 or scale.dtype != np.uint8:
         raise ValueError("Indexer requires prequantized QR codes[8,1280] and scales[8,40]")
     selected = tuple(row[:16] for row in rows)
-    allocations, _ = allocate_frames(batch, memories, selected, 10560)
+    flat, _ = allocate_frames(batch, tuple(k for row in selected for k in row), 10560)
+    allocations = tuple(flat[i : i + 16] for i in range(0, 64, 16))
     qr = []
     initial = []
     for rank in range(64):
@@ -289,7 +297,7 @@ def prepare_host(
         pair = []
         for address, data in ((base, code), (base + 10240, scale)):
             tensor = address.tensor(data.shape, DataType.UINT8)
-            view = batch.view(tensor, child=c, core=core, address=address)
+            view = batch.view(tensor, child=(0), core=core, address=address)
             batch.input(view, data=data.tobytes())
             pair.append(view)
         qr.append(tuple(pair))
@@ -307,12 +315,25 @@ def prepare_host(
     )
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), q_placement=None, scope_owners=range(120)):
+def prepare(worker, inputs, *, device_ids=None, q_placement=None, scope_owners=range(120)):
+    device_ids = (device_id(worker, device_ids),)
     with SramBinding(worker) as batch:
         prepared = prepare_host(
             batch, inputs, device_ids=device_ids, scope_owners=scope_owners, q_placement=q_placement
         )
+        stages = prepared.arguments
+        options = {}
+        stages = {
+            "idx_weights": stages["idx_weights"],
+            "idx_qblock": prepared.arguments["idx_qblock"],
+            "idx_postblock": prepared.arguments["idx_postblock"],
+        }
+        mapping = placement_override(q_placement)
+        # Weights can still run on their default Cores when Q and the Scan
+        # receivers use a different physical placement.
+        cores = tuple(dict.fromkeys(physical_core_id(o, layout) for layout in (None, mapping) for o in range(CORES)))
+        options = dict(core_ids=cores, children=(0,))
         prepared.root = indexer_runtime.Root(
-            batch, device_ids, prepared.arguments, QW_IDS, images=(prepared.image, prepared.delivery.image)
+            batch, device_ids, stages, QW_IDS, images=(prepared.image, prepared.delivery.image), **options
         )
     return prepared

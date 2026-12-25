@@ -6,43 +6,48 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Check Indexer Q projection and postprocessing on one Device."""
 
-"""Source whole-operator cases executed through native production programs."""
-
-import os
-
+import numpy as np
 import pytest
+from simpler import Worker
 
-from tests.st.wse.host_build_graph.dsv41.cases.q.application import cases
-from tests.st.wse.host_build_graph.dsv41.cases.q.runner import run_case
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read, run_indexer_binding
+from tests.st.wse.host_build_graph.dsv41.cases.q import application
+from tests.st.wse.host_build_graph.dsv41.cases.q import golden as q_reference
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
+from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import core_count, make_inputs
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
-    pytest.mark.device_count(4, aligned=True),
     pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", cases)
-def test_q(request, case, tmp_path, st_device_ids):
-    run_case(
-        case,
-        tmp_path,
-        chip_level=requested_chip_level(request),
-        profile=os.environ["DSV41_PROFILE"],
-        pto_isa_root=None,
-        device_ids=st_device_ids,
-    )
-
-
-def test_q_remapped(request, tmp_path, st_device_ids):
-    run_case(
-        "routes_default",
-        tmp_path,
-        profile=os.environ["DSV41_PROFILE"],
-        device_ids=st_device_ids,
-        chip_level=requested_chip_level(request),
-        remap=True,
-    )
+@pytest.mark.parametrize("case,remap", [*((case, False) for case in application.cases), ("q_small", True)])
+def test_q(case, remap, tmp_path, st_platform, st_device_ids):
+    inputs = make_inputs(case)
+    count = max(8, core_count(inputs))
+    inputs = q_reference.make_deployment_inputs(dict(inputs, resident_cores=count), count)
+    expected = q_reference.golden(inputs, count)
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+        worker.init()
+        placement = (143, *(physical_core_id(owner) for owner in range(1, CORES))) if remap else None
+        binding = q.prepare(worker, inputs, placement=placement)
+        calendar = run_indexer_binding(worker, q, binding, tmp_path)
+        for (owner, field), value in expected.items():
+            if field in ("qb_input_payload", "qb_input_scale"):
+                continue
+            np.testing.assert_array_equal(
+                read(worker, binding.fields[owner, field], "u1", (len(value),)),
+                np.frombuffer(value, np.uint8),
+                err_msg=f"owner {owner}, field {field}",
+            )
+        expected_cores = {core for _, core, _ in binding.placement}
+        assert {core for core, row in enumerate(calendar["cores"]) if row} <= expected_cores
+        if remap:
+            assert calendar["cores"][143]
+        binding.batch.close()

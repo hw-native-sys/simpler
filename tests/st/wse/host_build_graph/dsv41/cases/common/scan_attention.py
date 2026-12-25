@@ -11,7 +11,7 @@
 
 import json
 import struct
-from collections import Counter, defaultdict
+from collections import defaultdict
 from hashlib import sha256
 from pathlib import Path
 
@@ -22,13 +22,10 @@ from simpler.task_interface import DataType, TensorArgType, get_element_size
 from ...common.deployment import FA_GROUPS, LI_GROUPS
 from ...common.fixed_global_regions import native_span
 from ...common.tensor_transfer import Endpoint
-from .dispatch_counts import capture_counts, single_dispatch
 from .edge_placement import Domain
-from .graph_dependencies import assert_front_branch_independence, assert_layer_graph
-from .measurement import Segment, grouped_arguments, reconcile
+from .measurement import Segment, grouped_arguments
 from .native_validation import read, verify_scan_sources
 from .resource_audit import check_lifetimes
-from .task_barrier import _layer_orders
 
 ABSENT = (1 << 32) - 1
 CAPACITY = {128: 31232, 1024: 40448, 8192: 112128, 16384: 194048}
@@ -129,13 +126,13 @@ def check_root(binding, roots):
 
 
 def unpack(words, count):
-    assert len(words) == 3
+    assert len(words) == (count + 7) // 8
     result = []
     for i, word in enumerate(words):
-        live = min(12, max(0, count - 12 * i))
-        assert int(word) >> (5 * live) == 0
-        result.extend((int(word) >> (5 * j)) & 31 for j in range(live))
-    assert len(result) == len(set(result)) == count and max(result) < 30
+        live = min(8, max(0, count - 8 * i))
+        assert int(word) >> (8 * live) == 0
+        result.extend((int(word) >> (8 * j)) & 0xFF for j in range(live))
+    assert len(result) == len(set(result)) == count and max(result) < 144
     return tuple(result)
 
 
@@ -723,81 +720,4 @@ def audit(binding, arguments, inputs, *, placement=None):
         allocations=len(ledger.allocations),
         allocation_ids=sorted(map(repr, ledger.allocations)),
         reserved=ledger.reserved,
-    )
-
-
-def invocation(binding, path, events):
-    """Join the actual submission to all four hardware-local dependency graphs."""
-    (submit,) = [row for row in events if row["op"] == "submit"]
-    (group,) = [row for row in events if row["op"] == "submit_next_level_group"]
-    (wait,) = [row for row in events if row["op"] == "wait"]
-    assert wait["handle"] == submit["handle"] and wait["finalized"]
-    assert submit["worker"] == id(binding.worker) and any(id(h) == submit["handle"] for h in binding.calls.completed)
-    assert submit["start_ns"] <= group["start_ns"] <= group["end_ns"] <= submit["end_ns"] <= wait["start_ns"]
-    assert group["workers"] == list(range(4)) and group["arguments"] == binding.scan_audit["argument_hashes"]
-    result = []
-    for sidecar in sorted(path.rglob("dispatch_identity.json")):
-        identity = json.loads(sidecar.read_bytes())
-        device = json.loads(sidecar.with_name("wse_sram.json").read_bytes())["device_id"]
-        child = binding.device_ids.index(device)
-        assert identity["owner_instance_id"] == submit["owner_instance_id"]
-        assert identity["run_id"] == submit["run_id"] and identity["callable_digest"] == group["callable_digest"]
-        assert identity["group_size"] == 4 and identity["chip_rank"] == identity["group_index"] == child
-        assert identity["endpoint_dispatch_id"] > 0 and identity["local_capture_index"] >= 0
-        active = sum(ep.child == child for ep in binding.scan_producer.index.scan_inputs["scan_q"].values())
-        tasks = assert_layer_graph(
-            json.loads(sidecar.with_name("deps.json").read_bytes()), child, active, orders=_layer_orders(binding, child)
-        )
-        result.append(dict(device=device, identity=identity, tasks=tasks, arguments=group["arguments"][child]))
-    assert len(result) == 4 and len({r["device"] for r in result}) == 4
-    for field in ("task_slot", "pipeline_slot", "pipeline_generation"):
-        assert len({r["identity"][field] for r in result}) == 1
-    return result
-
-
-def check_capture(binding, events):
-    """Count Host calls over the entire native layer. Check real depgen tasks independently on all four Devices."""
-    path = Path(binding.capture_prefix + "-layer")
-    counts = capture_counts(path)
-    ops = Counter(e["op"] for e in events)
-    counts.update(host_submissions=ops["submit"], completion_waits=ops["wait"])
-    assert ops["submit_next_level_group"] == 1 and ops["submit_next_level"] == 0
-    assert single_dispatch(counts, binding.device_ids), counts
-    post = len(binding.scan_producer.index.scan_inputs["scan_q"])
-    eng = int("engram" in binding.bindings.records)
-    assert counts["tasks"] == 85 + 4 * eng and counts["blocks"] == 1632 + post + 80 * eng
-    if eng:
-        assert counts["by_kernel"]["104"] == dict(role="compute", tasks=4, blocks=80)
-    assert counts["unclassified"] == 0
-    for kernel, n in (("138", 120), ("134", 80)):
-        assert counts["by_kernel"][kernel] == dict(role="compute", tasks=4, blocks=n)
-    dispatches = invocation(binding, path, events)
-    graphs = [r["tasks"] for r in dispatches]
-    front = [assert_front_branch_independence(p) for p in path.rglob("deps.json")]
-    assert len(front) == len(graphs) == 4
-    submitted = [e["handle"] for e in events if e["op"] == "submit"]
-    waited = [e["handle"] for e in events if e["op"] == "wait"]
-    assert len(submitted) == 1 and submitted == waited
-    (runtime_writes,) = [e["runtime_writes"] for e in events if e["op"] == "submit"]
-    assert runtime_writes
-    owners = set(binding.scan_audit["allocation_ids"])
-    uploads = [e for e in events if e["op"] == "h2d" and e["owner"] in owners]
-    static = reconcile(
-        uploads,
-        binding.scan_audit["static"],
-        binding.scan_audit["stable"],
-        [w for w in runtime_writes if w["owner"] in owners],
-        expected_writes=binding.scan_audit["expected_writes"],
-    )
-    assert sum(static["nbytes"].values()) == sum(
-        size for group in binding.scan_audit["static"].values() for _, size, _ in group
-    )
-    return dict(
-        counts=counts,
-        graphs=graphs,
-        dispatches=dispatches,
-        front=front,
-        h2d=static,
-        h2d_ns=sum(e["elapsed_ns"] for e in uploads),
-        **binding.scan_audit,
     )

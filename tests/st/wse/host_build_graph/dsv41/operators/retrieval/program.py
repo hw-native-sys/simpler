@@ -18,16 +18,16 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import fixed_global_regions as storage
 from ...common import host_binding
-from ...common.deployment import CORE_LIST_WORDS
 from ...common.exchange.native import upload
+from ...common.orchestration.native_arguments import NativeBindings
+from ...common.topology import device_id
 from ..sparse_attn import program as attention
 from ..sparse_attn.kernels.orchestration import reuse
 from .kernels.orchestration import deploy as deployment
-from .kernels.orchestration.layout import BLOCKS, FIELDS
+from .kernels.orchestration.layout import FIELDS
 
 HERE = Path(__file__).parent
 BLOCK_SIGNATURE = (D.INOUT,) + (D.IN,) * (FIELDS - 1)
-TENSOR_SIGNATURE = BLOCK_SIGNATURE * BLOCKS
 
 
 def _core(work_dir, pto_isa_root, source, signature):
@@ -61,23 +61,61 @@ def _chip(work_dir, source, signature, kernels):
 def build_device_program(work_dir, *, pto_isa_root=None):
     """One Chip call covers all eight tokens on the executing Device."""
     core = _core(work_dir, pto_isa_root, "single_device.cpp", [D.INOUT, D.IN, D.IN, D.SCALAR])
-    return _chip(work_dir, "single_device.cpp", [D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15, [(138, core)])
+    return _chip(work_dir, "orchestration.cpp", [D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15, [(138, core)])
 
 
 def children(*, build_dir, pto_isa_root=None):
     return [(138, _core(build_dir, pto_isa_root, "kernel.cpp", [*BLOCK_SIGNATURE, D.SCALAR]))]
 
 
-def build_program(work_dir, *, pto_isa_root=None):
-    kernels = children(build_dir=work_dir, pto_isa_root=pto_isa_root)
-    return _chip(work_dir, "orchestration.cpp", [*TENSOR_SIGNATURE, *([D.SCALAR] * CORE_LIST_WORDS)], kernels)
+def _bind_direct(scan, attention_binding=None):
+    batch = scan.batch
+    writers = {arena.core for arena in scan.arenas.values()}
+    writers.update(view.core for view, role in batch._roles.items() if role in ("output", "workspace"))
+    readers = {view.core for view in (*batch._indirect_inputs, *scan.page_operands)}
+    if attention_binding is not None:
+        writers.update(core for panel in attention_binding["cores"] for core in panel)
+        readers.update(view.core for view in attention_binding["fixed_operands"])
+    native = NativeBindings(
+        batch.worker, scan.device_ids, core_ids=sorted(writers), reader_core_ids=sorted(readers - writers)
+    )
+    if scan.page_operands:
+        native.bind_operands(batch, scan.page_operands)
+    native.add("scan", scan.task_args)
+    if attention_binding is not None:
+        native.bind_home(batch, attention_binding["pool_tensors"], writer_children=())
+        native.bind_operands(batch, attention_binding["fixed_operands"])
+    native.add("attention", TaskArgs() if attention_binding is None else attention_binding["tasks"])
+    scan.bindings = native
+    scan.root_args = native.seal(batch)
 
 
-def prepare(worker, inputs, *, mode, device_ids=deployment.DEVICE_IDS, workspace_offset=0, global_offset=0, front=None):
+def build_program(binding, work_dir, *, pto_isa_root=None):
+    work_dir = Path(work_dir)
+    kernels = children(build_dir=work_dir / "scan", pto_isa_root=pto_isa_root)
+    if binding.bindings.records["attention"][0]["tensors"]:
+        kernels += attention.children(build_dir=work_dir / "attention", pto_isa_root=pto_isa_root)
+    source = HERE / "kernels/orchestration/orchestration.cpp"
+    return binding.bindings.compile_callable("wsesim", source, work_dir, kernels)
+
+
+def _launch_direct(scan, handle, config):
+    scan.bindings.require_live(scan.batch, scan.root_args)
+    scan.bindings.require_callable(handle)
+    return scan.batch.launch(
+        handle,
+        scan.root_args[0],
+        config,
+        before_submit=lambda: storage.begin_writes(scan.batch.worker, scan.fixed_writes),
+    )
+
+
+def prepare(worker, inputs, *, mode, device_ids=None, workspace_offset=0, global_offset=0, front=None):
     plan = deployment.plan_scan(worker, inputs, mode=mode, device_ids=device_ids, workspace_offset=workspace_offset)
     plan.preflight(global_offset, replacing=True)
     with host_binding.preparation(worker, None, front) as batch:
         bound = deployment.prepare(batch, plan, global_offset=global_offset)
+        _bind_direct(bound)
     try:
         if bound.pool_upload is not None:
             bound.pool_upload.publish(worker, upload)
@@ -91,49 +129,16 @@ def prepare(worker, inputs, *, mode, device_ids=deployment.DEVICE_IDS, workspace
         raise
 
 
-def launch_into(orch, handle, binding, config, *, dependencies=(), permit=None):
-    binding.validate(permit=permit)
-    tasks = [host_binding.invocation_args(args, dependencies) for args in binding.task_args]
-    writes = storage.begin_writes(binding.batch.worker, binding.fixed_writes, permit=permit)
-    result = orch.submit_next_level_group(handle, tasks, config, workers=list(range(4)))
-    storage.written(permit, writes)
-    return result
-
-
 def launch(worker, handle, binding, config):
     if worker is not binding.batch.worker:
         raise ValueError("SRAM binding belongs to another Worker")
     binding.validate()
-
-    def root(orch, _args, _config):
-        launch_into(orch, handle, binding, config)
-
-    return binding.batch.launch(root)
+    return _launch_direct(binding, handle, config)
 
 
-def build_reindex(work_dir, *, pto_isa_root=None):
-    """Compile the two dependent computations under the same grouped root."""
-    work_dir = Path(work_dir)
-    kernels = children(build_dir=work_dir / "scan", pto_isa_root=pto_isa_root)
-    kernels += attention.children(build_dir=work_dir / "attention", pto_isa_root=pto_isa_root)
-    return ChipCallable.build(
-        signature=[
-            *TENSOR_SIGNATURE,
-            *attention.PAGED_SIGNATURE,
-            *([D.SCALAR] * (CORE_LIST_WORDS + attention.PAGED_SCALARS)),
-        ],
-        func_name="reindex_attention",
-        config_name="reindex_attention_config",
-        binary=KernelCompiler("wsesim").compile_orchestration(
-            "host_build_graph", str(HERE / "kernels/orchestration/orchestration.cpp"), build_dir=str(work_dir)
-        ),
-        children=kernels,
-    )
-
-
-def prepare_reindex(worker, inputs, *, device_ids=deployment.DEVICE_IDS, workspace_offset=0, global_offset=0):
+def prepare_reindex(worker, inputs, *, device_ids=None, workspace_offset=0, global_offset=0):
     """Prepare a rescan and attention as one transaction including all page and pool reads."""
-    devices = tuple(device_ids)
+    devices = (device_id(worker, device_ids),)
     plan = deployment.plan_scan(
         worker,
         inputs,
@@ -154,7 +159,8 @@ def prepare_reindex(worker, inputs, *, device_ids=deployment.DEVICE_IDS, workspa
             selection_fa=scan.outputs["selection_fa"],
             global_offset=global_offset,
         )
-        fa = attention.prepare(worker, sparse, device_ids=devices, batch=batch)
+        fa = attention.prepare(worker, sparse, device_ids=devices, batch=batch, placement=inputs.get("core_ids"))
+        _bind_direct(scan, fa)
     try:
         attention.publish_pool(fa)
         for image, _ in scan.images:
@@ -172,19 +178,4 @@ def launch_reindex(worker, handle, scan, fa, config):
         raise ValueError("reindex and attention require a single live binding")
     scan.validate()
     fa.validate()
-
-    def root(orch, _args, _config):
-        tasks = []
-        for parts in zip(scan.task_args, fa.task_args_by_device, strict=True):
-            args = TaskArgs()
-            for part in parts:
-                for i in range(part.tensor_count()):
-                    args.add_tensor(part.tensor(i), part.tag(i), transfer=part.transfer(i))
-            for part in parts:
-                for i in range(part.scalar_count()):
-                    args.add_scalar(part.scalar(i))
-            tasks.append(args)
-        storage.begin_writes(worker, scan.fixed_writes)
-        return orch.submit_next_level_group(handle, tasks, config, workers=list(range(4)))
-
-    return scan.batch.launch(root)
+    return _launch_direct(scan, handle, config)

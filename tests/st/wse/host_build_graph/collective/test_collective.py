@@ -16,8 +16,6 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn import program as hc_ffn
-from tests.st.wse.host_build_graph.dsv41.operators.wo_input import program as wo_input
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
@@ -167,10 +165,6 @@ def test_domain_collectives(st_platform, st_device_ids, kernel, capfd):
             )
         )
         worker.init()
-        # Both operators must reject an inconsistent order before processing any input.
-        for operator in (hc_ffn, wo_input):
-            with pytest.raises(ValueError, match="Worker device order"):
-                operator.prepare(worker, {}, device_ids=st_device_ids)
         windows = []
         bindings = [TaskArgs() for _ in devices]
         host = worker.create_buffer(WINDOW_FLOATS * 4)

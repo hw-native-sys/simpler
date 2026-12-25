@@ -6,108 +6,83 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Check the Light Indexer chain on one Device."""
 
-"""Both original LI cases preserve all exact outputs and two-round reuse."""
-
-import os
 from unittest.mock import patch
 
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from . import application, program, runner
-from .application import cases
-from .deploy import deploy
-from .runner import run_case
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
-    pytest.mark.device_count(4, aligned=True),
     pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", cases)
-def test_li_chain(request, case, tmp_path, st_device_ids):
-    run_case(
-        case,
-        tmp_path,
-        chip_level=requested_chip_level(request),
-        profile=os.environ["DSV41_PROFILE"],
-        pto_isa_root=None,
-        device_ids=st_device_ids,
-    )
+@pytest.mark.parametrize(
+    "case,replay,remap",
+    [
+        ("li_chain", False, False),
+        ("li_chain_bound", False, False),
+        ("li_chain", True, False),
+        ("li_chain_bound", False, True),
+    ],
+    ids=["standalone", "resident", "registration-replay", "remapped"],
+)
+def test_li_chain(case, replay, remap, tmp_path, st_platform, st_device_ids):
+    from tests.st.wse.host_build_graph.dsv41.cases.li_chain import application, program  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.li_chain.deploy import deploy  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.li_chain.runner import _read_outputs, compare  # noqa: PLC0415
 
-
-def test_reuse_registration(request, tmp_path, st_device_ids, st_platform):
-    """A second submission must not retain TaskHandles from the previous run."""
-    built = program.build(st_platform, build_dir=tmp_path / "build")
-    with Worker(
-        level=3,
-        platform=st_platform,
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=st_device_ids,
-        num_sub_workers=0,
-    ) as worker:
+    built = program.build(build_dir=tmp_path, with_qa=case == "li_chain_bound")
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
         worker.init()
-        inputs = application.make_inputs("li_chain")
-        binding = deploy(worker, inputs, device_ids=st_device_ids)
-        registration = built.register(binding)
-        config = CallConfig()
-        config.enable_chip_swimlane = requested_chip_level(request)
-        config.enable_dep_gen = True
-        for generation in range(2):
-            path = tmp_path / f"run_{generation}"
-            path.mkdir()
-            config.output_prefix = str(path / "capture")
-            with patch.object(worker, "copy_to", side_effect=AssertionError("LI launch reinitialized SRAM")):
-                completion = registration.launch(binding, config)
-                registration.wait(completion, timeout=1800)
-            check_projection(path / "capture", st_device_ids, binding=binding, entry=registration.handle)
-            application.example("li_chain", lambda _: runner._read_outputs(worker, binding, None), runner.compare)
-            if generation == 0:
-                first = completion
-                runner.reject_registration_changes(binding, registration)
-                handle = registration.handle
-                duplicate = worker.register(registration.binary)
-                try:
-                    assert duplicate is not handle and duplicate.digest == handle.digest
-                    with (
-                        patch.object(registration, "handle", duplicate),
-                        patch.object(
-                            binding.root.batch, "launch", side_effect=AssertionError("wrong token reached submit")
-                        ),
-                        pytest.raises(ValueError, match="original registration"),
-                    ):
-                        registration.launch(binding, config)
-                finally:
-                    worker.unregister(duplicate)
-        assert completion is not first
-        with patch.object(worker, "unregister", wraps=worker.unregister) as release:
-            with pytest.raises(ValueError, match="latest issued RunHandle"):
-                registration.retire(first)
-            release.assert_not_called()
-            registration.check(binding)
-            registration.retire(completion)
-            assert [c.args[0] for c in release.call_args_list] == [handle]
-            with pytest.raises(RuntimeError, match="already retired"):
-                registration.retire(completion)
-            assert release.call_count == 1
-        binding.root.batch.close()
 
+        def run(inputs):
+            cores = tuple(physical_core_id(owner) for owner in range(CORES))
+            placement = dict(q_placement=(143, *cores[1:]), k_placement=cores[::-1]) if remap else {}
+            binding = deploy(worker, inputs, device_ids=st_device_ids, **placement)
+            entry = built.register(binding)
+            try:
+                with patch.object(worker, "copy_to", side_effect=AssertionError("LI launch reinitialized SRAM")):
+                    first = entry.launch(binding)
+                    entry.wait(first, timeout=300)
+                    actual = _read_outputs(worker, binding, binding.producer)
+                    run = first
+                    if replay:
+                        original = entry.handle
+                        duplicate = worker.register(entry.binary)
+                        try:
+                            assert duplicate is not original and duplicate.digest == original.digest
+                            with (
+                                patch.object(entry, "handle", duplicate),
+                                patch.object(
+                                    worker, "submit", side_effect=AssertionError("wrong token reached submit")
+                                ),
+                                pytest.raises(ValueError, match="original registration"),
+                            ):
+                                entry.launch(binding)
+                        finally:
+                            worker.unregister(duplicate)
+                        run = entry.launch(binding)
+                        entry.wait(run, timeout=300)
+                        assert run is not first
+                        replayed = _read_outputs(worker, binding, binding.producer)
+                        assert replayed.keys() == actual.keys()
+                        for name, value in actual.items():
+                            compare(replayed[name], value, exact=True)
+                        with pytest.raises(ValueError, match="latest issued RunHandle"):
+                            entry.retire(first)
+                entry.retire(run)
+                if replay:
+                    with pytest.raises(RuntimeError, match="already retired"):
+                        entry.retire(run)
+                return actual
+            finally:
+                binding.root.batch.close()
 
-def test_li_chain_remapped(request, tmp_path, st_device_ids):
-    run_case(
-        "li_chain_bound",
-        tmp_path,
-        profile=os.environ["DSV41_PROFILE"],
-        device_ids=st_device_ids,
-        chip_level=requested_chip_level(request),
-        remap=True,
-    )
+        application.example(case, run, compare)

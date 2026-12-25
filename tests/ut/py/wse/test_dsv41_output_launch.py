@@ -7,38 +7,25 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Ownership of the standalone output operators' registration until a launch returns."""
+"""Validate output group IDs when building the Chip arguments."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
+from simpler import Worker
+from simpler.callable_identity import CallableHandle, build_chip_callable_descriptor, compute_callable_hashid
 from simpler.task_interface import TaskArgs
 
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common import host_binding
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import launch_registered
+from tests.st.wse.host_build_graph.dsv41.common.orchestration.native_arguments import NativeBindings
+from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program as swa
 from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
 from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate
 from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn import program as hc_ffn
 from tests.st.wse.host_build_graph.dsv41.operators.wo_input import program as wo_input
 from tests.st.wse.host_build_graph.dsv41.operators.wo_projection import program as wo_projection
-
-
-class Registry:
-    def __init__(self):
-        self.issued = []
-        self.live = set()
-
-    def register(self, program):
-        token = object()
-        self.issued.append(token)
-        self.live.add(token)
-        return token
-
-    def unregister(self, token):
-        self.live.remove(token)
-
-
-class Program:
-    def register(self, worker):
-        return worker.register(self)
 
 
 @pytest.mark.parametrize(
@@ -51,99 +38,92 @@ class Program:
         (ffn, {"group_ids": (8,)}, "one group"),
     ],
 )
-def test_group_rejection_does_not_register(operator, options, reason):
-    worker = Registry()
+def test_invalid_group_rejected_during_argument_binding(operator, options, reason):
     with pytest.raises(ValueError, match=reason):
-        operator.launch(worker, Program(), {}, **options)
-    assert not worker.issued
+        operator.arguments({}, **options)
 
 
-class Batch:
-    """Report admission and reclamation independently of the graph error."""
+def test_layer_rejects_old_callable_with_the_same_signature():
+    with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0) as worker:
+        worker.init()
+        original = NativeBindings(worker, (0,), core_ids=(0,))
+        same_layout = NativeBindings(worker, (0,), core_ids=(0,))
+        replacement = NativeBindings(worker, (0,), core_ids=(143,))
 
-    def __init__(self, worker, outcome):
-        self.worker = worker
-        self.outcome = outcome
-        self.closed = False
-        self.error = ValueError("submission rejected")
+        def handle(chip):
+            descriptor = build_chip_callable_descriptor(target=chip, platform="wsesim", runtime="host_build_graph")
+            return CallableHandle(compute_callable_hashid(descriptor), "CHIP_CALLABLE", "LOCAL_CHIP")
 
-    def launch(self, root):
-        assert not self.closed
-        if self.outcome == "busy":
-            raise self.error
-        root(self, None, None)
-        return self
-
-    def submit_next_level_group(self, handle, calls, config, *, workers):
-        assert handle in self.worker.live
-        assert workers == [0, 1, 2, 3] and len(calls) == 4
-        if self.outcome != "success":
-            raise self.error
-
-    def close(self):
-        if self.outcome == "unconfirmed":
-            raise RuntimeError("unconfirmed reclamation")
-        self.closed = True
-
-
-def _launch(worker, batch):
-    return host_binding.launch_grouped(
-        worker, batch, lambda: worker.register(Program()), [TaskArgs() for _ in range(4)]
-    )
+        entry = swa._layer_entry(None)
+        stale = handle(original.build_callable(b"original layout", [], reusable_for=entry))
+        same_layout.require_callable(stale, reusable_for=entry)
+        with pytest.raises(ValueError, match="does not match"):
+            same_layout.require_callable(stale, reusable_for=("different entry",))
+        current = handle(replacement.build_callable(b"replacement layout", []))
+        assert original.signature() == replacement.signature()
+        batch = Mock(worker=worker)
+        binding = SimpleNamespace(batch=batch, bindings=replacement, config=None, built=None)
+        tasks = (TaskArgs(),)
+        with (
+            patch.object(replacement, "arguments", return_value=tasks),
+            patch.object(replacement, "require_live"),
+        ):
+            with pytest.raises(ValueError, match="does not match the compiled DSv4.1 SRAM binding"):
+                swa.launch(worker, stale, binding)
+            batch.launch.assert_not_called()
+            swa.launch(worker, current, binding)
+        batch.launch.assert_called_once_with(current, tasks[0], None)
 
 
-@pytest.mark.parametrize("outcome", ["busy", "confirmed", "unconfirmed"])
-def test_failed_submission_keeps_only_unconfirmed_registration(outcome):
-    worker = Registry()
-    batch = Batch(worker, outcome)
+@pytest.mark.parametrize("state", ["running", "closed", "quarantined"])
+def test_failed_direct_submission_retires_only_safe_registration(state):
+    worker = Mock()
+    batch = Mock(worker=worker, _state=state)
+    issued = object()
+    error = ValueError("submission rejected")
+    batch.launch.side_effect = error
     with pytest.raises(ValueError) as caught:
-        _launch(worker, batch)
-    assert caught.value is batch.error
-    assert len(worker.issued) == 1
-    assert worker.live == (set(worker.issued) if outcome == "unconfirmed" else set())
-    assert batch.closed == (outcome == "confirmed")
-    if outcome == "unconfirmed":
-        with pytest.raises(RuntimeError, match="teardown"):
-            _launch(worker, batch)
-        assert len(worker.issued) == 1
+        launch_registered(worker, batch, lambda: issued, TaskArgs(), None)
+    assert caught.value is error
+    batch.close.assert_not_called()
+    if state == "quarantined":
+        worker.unregister.assert_not_called()
+        assert storage.quarantined(worker)
     else:
-        storage.preflight(worker, ())
+        worker.unregister.assert_called_once_with(issued)
 
 
-def test_rejected_launch_does_not_retire_a_previous_run():
-    worker = Registry()
-    batch = Batch(worker, "success")
-    run, (handle,) = _launch(worker, batch)
-    assert run is batch and worker.live == {handle}
-    batch.outcome = "busy"
-    with pytest.raises(ValueError, match="submission rejected"):
-        _launch(worker, batch)
-    assert not batch.closed and worker.live == {handle}
-    worker.unregister(handle)
-    batch.outcome = "success"
-    _, (new,) = _launch(worker, batch)
-    assert worker.live == {new}
-    worker.unregister(new)
+def test_busy_direct_submission_preserves_previous_handle():
+    worker = Mock()
+    batch = Mock(worker=worker, _state="running")
+    previous = object()
+    run, registrations = launch_registered(worker, batch, lambda: previous, TaskArgs(), None)
+    assert run is batch.launch.return_value and registrations == (previous,)
+    rejected = object()
+    batch.launch.side_effect = RuntimeError("busy")
+    with pytest.raises(RuntimeError, match="busy"):
+        launch_registered(worker, batch, lambda: rejected, TaskArgs(), None)
+    worker.unregister.assert_called_once_with(rejected)
+    batch.close.assert_not_called()
 
 
-def test_wrong_owner_keeps_the_prepared_batch():
-    owner, other = Registry(), Registry()
-    batch = Batch(owner, "success")
+def test_wrong_direct_owner_leaves_batch_and_registration_alone():
+    worker = Mock()
+    batch = Mock(worker=Mock())
+    register = Mock()
     with pytest.raises(ValueError, match="another Worker"):
-        _launch(other, batch)
-    assert not batch.closed and not other.issued
-    _, (handle,) = _launch(owner, batch)
-    owner.unregister(handle)
+        launch_registered(worker, batch, register, TaskArgs(), None)
+    register.assert_not_called()
+    batch.launch.assert_not_called()
+    batch.close.assert_not_called()
 
 
-def test_failed_unregister_keeps_the_submission_error():
-    class Refusal(Registry):
-        def unregister(self, token):
-            raise RuntimeError("retirement failed")
-
-    worker = Refusal()
-    batch = Batch(worker, "confirmed")
+def test_direct_retirement_error_preserves_submission_error():
+    worker = Mock()
+    batch = Mock(worker=worker, _state="closed")
+    error = ValueError("submission rejected")
+    batch.launch.side_effect = error
+    worker.unregister.side_effect = RuntimeError("retirement failed")
     with pytest.raises(ValueError) as caught:
-        _launch(worker, batch)
-    assert caught.value is batch.error
-    assert len(worker.live) == 1 and storage.quarantined(worker)
+        launch_registered(worker, batch, object, TaskArgs(), None)
+    assert caught.value is error and storage.quarantined(worker)
