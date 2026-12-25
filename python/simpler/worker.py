@@ -5472,6 +5472,9 @@ class RunReclamationUnconfirmed(RuntimeError):
         self.__cause__ = cause
 
 
+_L2LaunchHook = Callable[[set[CanonicalIdentity], dict[CanonicalIdentity, list[tuple[int, int]]]], None]
+
+
 class _MpiHostWindow(NamedTuple):
     """Local grant and original storage coordinates for a peer mapping."""
 
@@ -16531,6 +16534,7 @@ class Worker:
         caller_stream: int | None = None,
         peer_cancel=None,
         defer_launch: bool = False,
+        before_l2_launch: _L2LaunchHook | None = None,
         success_predecessor: RunHandle | None = None,
         completion_callback: Callable[[BaseException | None], None] | None = None,
     ) -> RunHandle:
@@ -16550,6 +16554,7 @@ class Worker:
                 original_handle=callable,
                 peer_cancel=peer_cancel,
                 defer_launch=defer_launch,
+                before_l2_launch=before_l2_launch,
             )
 
         failed_completion: list[BaseException | None] | None = [] if completion_callback is not None else None
@@ -17186,6 +17191,7 @@ class Worker:
         original_handle: CallableHandle | None = None,
         peer_cancel=None,
         defer_launch: bool = False,
+        before_l2_launch: _L2LaunchHook | None = None,
     ) -> RunHandle:
         """Submit through the existing lane admission and completion authority."""
         run_id, args, chip_args, values, local = self._prepare_l2_args(
@@ -17197,11 +17203,16 @@ class Worker:
             submit_options["peer_cancel"] = peer_cancel
         if defer_launch:
             submit_options["defer_launch"] = True
+        launching = False
         try:
+            if before_l2_launch is not None:
+                # The reservation pins the callable and arguments without holding registry locks.
+                before_l2_launch(self._chip_run_touched_identities[run_id], self._chip_window_ranges.get(run_id, {}))
+            launching = True
             native = self._chip_worker._submit_chip_run_direct(callable_id, chip_args, cfg, **submit_options)
         except BaseException as error:
             # Arbitrary native failures carry no proof that source uses ended.
-            safe = isinstance(error, RunPreparationRefused)
+            safe = not launching or isinstance(error, RunPreparationRefused)
             self._discard_l2_reservation(run_id, safe=safe)
             if local is not None and safe:
                 self._release_run_locals(local)

@@ -372,12 +372,12 @@ Rebuild WSE orchestration libraries for ABI v5.
 
 ### Initialize local SRAM before submission
 
-A local L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
+A local L2 or L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
 in `simpler.wse.SramBinding`. Enter the context inside program preparation.
 Exiting it validates the entire batch and performs synchronous Host copies.
 The resulting binding is ready for one native `submit` per launch.
 
-This example uses an existing allocation on child 0, Core 3 and a registered
+This L3 example uses an existing allocation on child 0, Core 3 and a registered
 reader. Its native argument and the upload name the same four bytes.
 
 ```python
@@ -399,6 +399,28 @@ run = binding.launch(root)
 run.wait()
 binding.close()
 ```
+
+On an L2 Worker, use child 0 for the local Device. Pass the registered
+Chip handle and arguments directly.
+Use `binding.wait(run)` so the binding can confirm reclamation before reuse.
+
+```python
+with SramBinding(worker) as binding:
+    address = allocation + 12
+    field = binding.input(address.tensor((4,), DataType.UINT8), child=0, core=3, address=address, data=b"data")
+
+args = TaskArgs()
+args.add_tensor(field.tensor, TensorArgType.INPUT)
+run = binding.launch(read_handle, args)
+binding.wait(run)
+binding.close()
+```
+
+The optional L2 `before_submit` callback runs after the Worker reserves
+the callable, arguments and graph pools, outside the registration lock.
+Preparation errors skip the callback. If the callback raises, the Worker
+rolls back the reservation before any native submission. If the native
+submission outcome is unknown, keep resources alive until Worker teardown.
 
 Assign at most one role per operand during preparation. The role methods return
 an `SramOperand` that preserves the original Tensor.
@@ -423,8 +445,12 @@ an `SramOperand` that preserves the original Tensor.
   logical bytes and `span` includes stride gaps. Protection covers that
   entire span, so initialization in a gap between rows is rejected.
   Declare separate row views if those gaps must remain available.
-- `indirect_input(operand)` pins an indirectly referenced operand before
-  the root callback on each launch without adding a graph argument.
+- On L3, `indirect_input(operand)` pins an indirectly referenced operand
+  before the root callback without adding a graph argument. On L2, the
+  arguments must retain the operand's allocation or its root window.
+  For a root view with an explicit `address`, the submitted views must
+  cover its entire byte span, including stride gaps. A disjoint slice
+  of the same window does not protect those bytes.
   It can precede a role declaration. Call `indirect_input` on a neutral view
   to pin a whole allocation while separate slices declare their own roles.
   This alone does not protect the data from initialization. The application
@@ -460,12 +486,12 @@ Keep the binding alive until cleanup. Call `binding.close()` to discard
 a prepared binding or release it after a Run. Starting another binding or
 exclusive operation after confirmed cleanup retires the old binding.
 
-- After a successful wait, call `binding.launch(root)` again only if the
+- After a successful wait, call `binding.launch(...)` again only if the
   allocations, contents and layout are unchanged. A failed Run requires
   fresh preparation even if cleanup succeeded. A replay attempt reports
   the previous failure and closes the binding.
 - On timeout, wait again on the same handle. `done` alone does not authorize reuse.
-- If `launch` is interrupted after submission but before returning the
+- On L3, if `launch` is interrupted after submission but before returning the
   handle, including during cancellation, the binding retains the outstanding
   Run and blocks handoff. Call
   `binding.close()` to finish waiting and release resources. This can block

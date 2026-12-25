@@ -15,8 +15,9 @@ from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Literal
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
+from ..callable_identity import CallableHandle
 from ..device_memory import FixedDeviceMemory
-from ..task_interface import TaskArgs, TensorArgType
+from ..task_interface import RunPreparationRefused, TaskArgs, TensorArgType
 from ..worker import RunReclamationUnconfirmed
 from ._view import SramOperand, resolve, revalidate, validate_writes
 
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from ..buffer import FixedMemoryAddress
-    from ..task_interface import Tensor
+    from ..task_interface import CallConfig, Tensor
     from ..worker import RunHandle, Worker
     from ._view import OperandRole
 
@@ -37,9 +38,10 @@ def _owner(worker: Worker) -> SramBinding | None:
     if worker not in _owners:
         return None
     owner = _owners[worker]
-    if owner is None:
+    binding = owner() if owner is not None else None
+    if owner is None or (binding is None and worker.level == 2):
         raise RuntimeError("WSE Run cleanup is unconfirmed, Worker teardown required")
-    return owner()
+    return binding
 
 
 class SramBinding:
@@ -70,12 +72,12 @@ class SramBinding:
         worker = self.worker
         config = worker._config
         if (
-            worker.level != 3
+            worker.level not in (2, 3)
             or config.get("platform") != "wsesim"
             or config.get("runtime") != "host_build_graph"
-            or not config.get("device_ids")
+            or (worker.level == 3 and not config.get("device_ids"))
         ):
-            raise ValueError("SRAM preparation requires a local L3 wsesim host_build_graph Worker")
+            raise ValueError("SRAM preparation requires a local L2 or L3 wsesim host_build_graph Worker")
         with _lock:
             if self._state != "new":
                 raise RuntimeError("cannot re-enter an SRAM binding")
@@ -88,7 +90,12 @@ class SramBinding:
         try:
             if previous is not None:
                 previous._resources.close()
-            if not isinstance(worker.device_memory(worker_id=worker._next_level_id(0)), FixedDeviceMemory):
+            memory = (
+                worker.device_memory()
+                if worker.level == 2
+                else worker.device_memory(worker_id=worker._next_level_id(0))
+            )
+            if not isinstance(memory, FixedDeviceMemory):
                 raise ValueError("SRAM preparation requires local fixed memory")
             self._planner = threading.get_ident()
             self._state = "planning"
@@ -198,7 +205,8 @@ class SramBinding:
         if view not in self._indirect_inputs:
             args = TaskArgs()
             args.add_tensor(view.tensor, TensorArgType.INPUT)
-            self._indirect_inputs[view] = (self.worker._next_level_slot(view.child), args)
+            slot = 0 if self.worker.level == 2 else self.worker._next_level_slot(view.child)
+            self._indirect_inputs[view] = (slot, args)
 
     def _validate(self) -> None:
         for view in self._roles:
@@ -271,8 +279,17 @@ class SramBinding:
                 return
         self._release()
 
-    def launch(self, root: Callable) -> RunHandle:
-        """Submit one native root. The returned handle owns the wait protocol."""
+    def launch(
+        self,
+        root: Callable | CallableHandle,
+        args: TaskArgs | None = None,
+        config: CallConfig | None = None,
+        *,
+        before_submit: Callable[[], None] | None = None,
+    ) -> RunHandle:
+        """Submit one L2 Chip or one L3 graph asynchronously."""
+        if self.worker.level == 3 and (args is not None or config is not None or before_submit is not None):
+            raise ValueError("pass L3 arguments and configuration in the graph callback")
         with _lock:
             if _owner(self.worker) is not self:
                 raise RuntimeError("inactive SRAM binding")
@@ -285,24 +302,86 @@ class SramBinding:
                 orch._retain_device_inputs(tuple(self._indirect_inputs.values()))
             root(orch, args, config)
 
+        def on_reserved(identities, window_ranges):
+            for view in self._indirect_inputs:
+                origin = view.window.identity
+                if view.tensor.buffer.identity not in identities and origin not in identities:
+                    raise ValueError(f"missing retained SRAM allocation or root window for Core {view.core}")
+                # Suballocations and borrowed inputs already reserve their full extent.
+                if view.address is not None and view.tensor.buffer.identity == origin:
+                    end = view.offset
+                    for start, stop in sorted(window_ranges.get(origin, ())):
+                        if start > end:
+                            break
+                        end = max(end, stop)
+                    if end < view.offset + view.span:
+                        raise ValueError(f"missing retained SRAM range for Core {view.core}")
+            if before_submit is not None:
+                before_submit()
+            self._state = "submitting"
+
+        previous = self._run
         try:
-            # The completion callback precedes terminal publication. After
-            # _require_idle observes finalized, the cached outcome is immutable.
-            if self._run is not None and self._run._error is not None:
-                raise RuntimeError("previous WSE Run failed; prepare a new SRAM binding") from self._run._error
+            # After _require_idle observes finalized, the cached outcome is immutable.
+            if previous is not None and previous._error is not None:
+                raise RuntimeError("previous WSE Run failed; prepare a new SRAM binding") from previous._error
             self._validate()
-            # A replay can use a different orchestration. The previous run
-            # has retired, so only this launch needs a registration.
-            self._entry.close()
-            entry = self.worker.register(graph, kind="orch")
-            self._entry.callback(self.worker.unregister, entry)
             self._reclaimed = False
-            self._run = self.worker.submit(entry, completion_callback=self._completed)
+            if self.worker.level == 2:
+                with self.worker._submission_lease():
+                    self._run = self.worker._submit_locked(root, args, config, before_l2_launch=on_reserved)
+            else:
+                self._entry.close()
+                entry = self.worker.register(graph, kind="orch")
+                self._entry.callback(self.worker.unregister, entry)
+                self._run = self.worker.submit(entry, completion_callback=self._completed)
+            assert self._run is not None
             self._state = "running"
             return self._run
-        except BaseException:
-            self._submission_failed(graph)
+        except BaseException as error:
+            if self.worker.level == 3:
+                self._submission_failed(graph)
+            elif self._run is not previous or (
+                self._state == "submitting" and not isinstance(error, RunPreparationRefused)
+            ):
+                self._quarantine()
+            elif self._state != "quarantined":
+                self._release()
             raise
+
+    def wait(self, run: RunHandle, timeout: float | None = None) -> None:
+        """Wait for this binding's current Run and confirm its SRAM can be reused."""
+        with _lock:
+            if run is None or run is not self._run:
+                raise ValueError("expected the current SRAM RunHandle")
+        self._wait_and_confirm(run, timeout)
+
+    def _wait_and_confirm(self, run: RunHandle, timeout: float | None) -> None:
+        """Wait on the selected Run. Only its current owner can publish reclamation."""
+        try:
+            run.wait(timeout=timeout)
+        except BaseException as error:
+            unconfirmed = isinstance(error, RunReclamationUnconfirmed)
+            if self.worker.level == 2 and (unconfirmed or run.finalized):
+                with _lock:
+                    if self._state == "running" and self._run is run and not self._reclaimed:
+                        # An L2 fence can publish a terminal error while the
+                        # Worker still owns the device's backing references.
+                        if (
+                            not unconfirmed
+                            and run._cleanup_published
+                            and not run._finalization_abandoned
+                            and not self.worker._source_context_failed
+                        ):
+                            self._reclaimed = True
+                        else:
+                            _owners[self.worker] = None
+                            self._state = "quarantined"
+            raise
+        if self.worker.level == 2:
+            with _lock:
+                if self._state == "running" and self._run is run:
+                    self._reclaimed = True
 
     def _release(self) -> None:
         try:
@@ -346,3 +425,16 @@ def exclusive(worker: Worker) -> Iterator[None]:
     with SramBinding(worker) as binding:
         yield
     binding.close()
+
+
+def _wait_for_sram_run(run: RunHandle) -> None:
+    """Confirm the owning batch's fence when the Run is its current invocation."""
+    with _lock:
+        owner = _owners.get(run._worker)
+        binding = owner() if owner is not None else None
+        if binding is not None and binding._run is not run:
+            binding = None
+    if binding is not None:
+        binding._wait_and_confirm(run, None)
+    else:
+        run.wait()

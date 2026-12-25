@@ -10,15 +10,17 @@
 
 import gc
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.buffer import AccessMode, BufferDescriptor
-from simpler.task_interface import DataType
+from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, TensorArgType
 from simpler.worker import RunReclamationUnconfirmed
-from simpler.wse import SramBinding, exclusive
+from simpler.wse import SramBinding, exclusive, sram_init
 
 
 @pytest.fixture
@@ -562,3 +564,240 @@ def test_exclusion_during_transfer_and_before_launch(worker, slab):
     binding.launch(lambda *_: None).wait(timeout=30)
     with exclusive(worker):
         memory.free_local([allocation])
+
+
+@pytest.fixture(scope="session")
+def wse_empty_callable():
+    from tests.st.wse.host_build_graph.scene_helpers import build_callable  # noqa: PLC0415
+
+    kernels = Path(__file__).resolve().parents[3] / "st/wse/host_build_graph/direct_launch/kernels"
+    return build_callable("wsesim", kernels, "empty_orch.cpp", [], [])
+
+
+@pytest.fixture
+def l2_worker():
+    with Worker(WorkerSpec(2, device_id=4), platform="wsesim", runtime="host_build_graph") as instance:
+        instance.init()
+        yield instance
+
+
+@pytest.fixture
+def l2_entry(l2_worker, wse_empty_callable):
+    return l2_worker.register(wse_empty_callable)
+
+
+@pytest.mark.parametrize("foreign", [False, True], ids=["unregistered", "foreign"])
+def test_direct_sram_rejects_invalid_handle_before_begin_writes(l2_worker, l2_entry, wse_empty_callable, foreign):
+    worker = l2_worker
+    with Worker(WorkerSpec(2, device_id=5), platform="wsesim", runtime="host_build_graph") as other:
+        if foreign:
+            invalid = other.register(wse_empty_callable)
+            assert invalid.digest == l2_entry.digest
+        else:
+            worker.unregister(l2_entry)
+            invalid = l2_entry
+        begin = Mock()
+        with SramBinding(worker) as batch:
+            pass
+        with pytest.raises(KeyError, match="does not belong|not live"):
+            batch.launch(invalid, before_submit=begin)
+        begin.assert_not_called()
+    with exclusive(worker):
+        pass
+
+
+def test_direct_sram_rejects_stale_root_before_begin_writes(l2_worker, l2_entry):
+    worker = l2_worker
+    memory = worker.device_memory()
+    (allocation,) = memory.alloc_local([2], shape=(8,), dtype=DataType.UINT8)
+    args = TaskArgs()
+    args.add_tensor(allocation.tensor((8,), DataType.UINT8), TensorArgType.INPUT)
+    memory.free_local([allocation])
+    begin = Mock()
+    with SramBinding(worker) as batch:
+        pass
+    with pytest.raises(ValueError, match="not a live allocation"):
+        batch.launch(l2_entry, args, before_submit=begin)
+    begin.assert_not_called()
+    with exclusive(worker):
+        pass
+
+
+def test_direct_sram_owner(l2_worker):
+    memory = l2_worker.device_memory()
+    target = allocate(memory, 8)
+    with SramBinding(l2_worker) as batch:
+        batch.callback(memory.free_local, [target])
+        tensor = target.tensor((8,), DataType.UINT8)
+        with pytest.raises(ValueError, match="unknown NEXT_LEVEL Worker ID 1"):
+            batch.view(tensor, child=1, core=2, address=target)
+        view = batch.view(tensor, child=0, core=2, address=target)
+        assert (view.device, view.core) == (4, 2)
+        batch.input(view, data=b"abcdefgh")
+    batch.close()
+
+
+def test_direct_sram_callback_keeps_registration_without_holding_lock(l2_worker, l2_entry, wse_empty_callable):
+    other = l2_worker.register(wse_empty_callable)
+
+    def begin():
+        assert not l2_worker._callable_transaction_lock(other.digest).locked()
+        l2_worker.unregister(other)
+        with pytest.raises(RuntimeError, match="unretired"):
+            l2_worker.unregister(l2_entry)
+
+    with SramBinding(l2_worker) as batch:
+        pass
+    callback = Mock(side_effect=begin)
+    batch.wait(batch.launch(l2_entry, before_submit=callback))
+    callback.assert_called_once_with()
+    batch.close()
+
+
+def test_direct_sram_unknown_submit_failure(l2_worker, l2_entry):
+    released = []
+    with SramBinding(l2_worker) as batch:
+        batch.callback(released.append, True)
+    with patch.object(
+        type(l2_worker._chip_worker), "_submit_chip_run_direct", side_effect=RuntimeError("lost acknowledgement")
+    ):
+        with pytest.raises(RuntimeError, match="lost acknowledgement"):
+            batch.launch(l2_entry)
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        batch.close()
+    with pytest.raises(RuntimeError, match="unconfirmed"), exclusive(l2_worker):
+        pytest.fail("Worker reused without proof of cleanup")
+    assert not released
+
+
+def test_direct_sram_refused_before_admission(l2_worker, l2_entry):
+    released = []
+    with SramBinding(l2_worker) as batch:
+        batch.callback(released.append, True)
+    with patch.object(
+        type(l2_worker._chip_worker), "_submit_chip_run_direct", side_effect=RunPreparationRefused("not admitted")
+    ):
+        with pytest.raises(RunPreparationRefused):
+            batch.launch(l2_entry)
+    with exclusive(l2_worker):
+        assert released == [True]
+
+
+def test_direct_sram_interrupted_publication_keeps_resources(l2_worker, l2_entry):
+    released = []
+    with SramBinding(l2_worker) as batch:
+        batch.callback(released.append, True)
+
+    def set_state(binding, name, value):
+        if binding is batch and name == "_state" and value == "running":
+            raise KeyboardInterrupt
+        object.__setattr__(binding, name, value)
+
+    with (
+        patch.object(SramBinding, "__setattr__", new=set_state),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        batch.launch(l2_entry)
+    with pytest.raises(RuntimeError, match="unconfirmed"), exclusive(l2_worker):
+        pytest.fail("Worker reused after interruption during Run publication")
+    assert not released
+
+
+@pytest.mark.parametrize("offset", [32, 1024])
+def test_indirect_root_requires_full_coverage(l2_worker, l2_entry, offset):
+    root = l2_worker.device_memory().get_base_addr(coreid=2)
+    with SramBinding(l2_worker) as batch:
+        batch.indirect_input(batch.input(writable(batch, root, 64), data=0))
+    args = TaskArgs()
+    for start in (offset, 0):
+        args.add_tensor((root + start).tensor((32,), DataType.UINT8), TensorArgType.INPUT)
+    begin = Mock(side_effect=RuntimeError("cancel before launch"))
+    if offset == 32:
+        with pytest.raises(RuntimeError, match="cancel before launch"):
+            batch.launch(l2_entry, args, before_submit=begin)
+        begin.assert_called_once_with()
+    else:
+        with pytest.raises(ValueError, match="Core 2"):
+            batch.launch(l2_entry, args, before_submit=begin)
+        begin.assert_not_called()
+    l2_worker.unregister(l2_entry)
+    with exclusive(l2_worker):
+        pass
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_direct_sram_indirect_window(l2_worker, l2_entry, covered):
+    memory = l2_worker.device_memory()
+    indirect = allocate(memory, 8)
+    with SramBinding(l2_worker) as batch:
+        batch.callback(memory.free_local, [indirect])
+        batch.indirect_input(batch.input(indirect.tensor((8,), DataType.UINT8), child=0, core=2))
+    args = TaskArgs()
+    root = memory.get_base_addr(coreid=2 if covered else 3)
+    args.add_tensor(root.tensor((1,), DataType.UINT8), TensorArgType.INPUT)
+    native = Mock()
+    with patch.object(type(l2_worker._chip_worker), "_submit_chip_run_direct", return_value=native) as submit:
+        if not covered:
+            with pytest.raises(ValueError, match="Core 2"):
+                batch.launch(l2_entry, args)
+            submit.assert_not_called()
+            return
+        run = batch.launch(l2_entry, args)
+    native.wait.assert_not_called()
+    run.wait()
+    with pytest.raises(RuntimeError, match="busy"):
+        batch.close()
+    batch.wait(run)
+    batch.close()
+
+
+@pytest.mark.parametrize("reclaimed", [False, True])
+def test_direct_sram_terminal_failure_keeps_resources_until_reclaimed(l2_worker, l2_entry, reclaimed):
+    released = []
+    with SramBinding(l2_worker) as batch:
+        batch.callback(released.append, True)
+    native = Mock(_owner_recovery_required=not reclaimed, lane_poisoned=False)
+    native.wait.side_effect = RuntimeError("native failure")
+    with patch.object(type(l2_worker._chip_worker), "_submit_chip_run_direct", return_value=native):
+        run = batch.launch(l2_entry)
+    with pytest.raises(RuntimeError, match="native failure"):
+        batch.wait(run)
+    if reclaimed:
+        batch.close()
+        assert released == [True]
+        return
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        batch.close()
+    assert not released
+
+
+def test_direct_sram_old_waiter_cannot_retire_replay(l2_worker, l2_entry):
+    with SramBinding(l2_worker) as batch:
+        pass
+    first = batch.launch(l2_entry)
+    batch.wait(first)
+    lock = sram_init._lock
+    started, release = Event(), Event()
+
+    @contextmanager
+    def pause_after_lookup():
+        with lock:
+            yield
+        started.set()
+        assert release.wait(10)
+
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            with patch.object(sram_init, "_lock", pause_after_lookup()):
+                late = pool.submit(sram_init._wait_for_sram_run, first)
+                assert started.wait(10)
+            second = batch.launch(l2_entry)
+        finally:
+            release.set()
+        late.result(timeout=10)
+    with pytest.raises(ValueError, match="current SRAM RunHandle"):
+        batch.wait(first)
+    with pytest.raises(RuntimeError, match="busy"):
+        batch.close()
+    batch.wait(second)
+    batch.close()
