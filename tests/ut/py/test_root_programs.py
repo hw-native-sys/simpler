@@ -8,8 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Root programs execute only in the scope of their live registration."""
 
+from functools import partial
+
 import pytest
-from simpler import Worker, WorkerSpec
+from simpler import Worker, WorkerSpec, trace
 from simpler.task_interface import TaskArgs
 
 
@@ -29,6 +31,149 @@ def _stage(orch, args, config):
     if value == 0:
         raise ValueError("stage input must be nonzero")
     orch.submit_sub(args.handle(0), _request(value + 1))
+
+
+async def _coroutine(*args):
+    pass
+
+
+async def _async_generator(*args):
+    yield args
+
+
+def _generator(*args):
+    yield args
+
+
+class _AsyncCallable:
+    async def __call__(self, *args):
+        pass
+
+
+class _AsyncPartial(partial):
+    async def __call__(self, *args):
+        pass
+
+
+class _CallbackDescriptor:
+    def __init__(self, fn):
+        self.__wrapped__ = fn
+
+    def __get__(self, instance, owner=None):
+        return self if instance is None else partial(self, instance)
+
+    def __call__(self, *args):
+        return self.__wrapped__(*args)
+
+
+@pytest.mark.parametrize("call", [_coroutine, _generator, _async_generator])
+@pytest.mark.parametrize("kind", ["orch", "sub"])
+def test_registration_checks_descriptor_call(call, kind):
+    class Descriptor(_CallbackDescriptor):
+        __call__ = call
+
+    callback = Descriptor(lambda *args: None)
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport="mailbox") as root:
+        for target in (callback, partial(callback)):
+            with pytest.raises(TypeError, match="synchronous"):
+                root.register(target, kind=kind)
+
+
+def _nested_partial():
+    inner = partial(_AsyncCallable())
+    inner.label = "dispatch"  # An instance attribute prevents partial from flattening the pair.
+    return partial(inner)
+
+
+@trace.span("stage")
+def _traced_generator(*args):
+    yield args
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        _coroutine,
+        _async_generator,
+        _generator,
+        _AsyncCallable(),
+        partial(_AsyncCallable()),
+        _AsyncPartial(_stage),
+        _nested_partial(),
+        _traced_generator,
+        trace.span("async")(_async_generator),
+    ],
+)
+def test_python_registration_rejects_non_synchronous_callbacks(callback):
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(stage, transport="mailbox") as root:
+        for kind in ("orch", "sub"):
+            with pytest.raises(TypeError, match="synchronous"):
+                root.register(callback, kind=kind)
+
+
+@pytest.mark.parametrize("name", ["_generator", "_traced_generator"])
+def test_imported_orchestration_rejects_a_generator(name):
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport="mailbox") as root:
+        with pytest.raises(TypeError, match="synchronous"):
+            root.register(f"{__name__}:{name}", kind="orch")
+
+
+def test_synchronous_callable_instance_runs_as_root():
+    class Entry:
+        def __init__(self):
+            self.calls = []
+
+        @trace.span("sync")
+        def __call__(self, orch, args, config):
+            self.calls.append(args)
+            return 42
+
+    callback = Entry()
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(stage, transport="mailbox") as root:
+        entry = root.register(partial(callback), kind="orch")
+        root.init()
+        args = TaskArgs()
+        root.run(entry, args)
+        assert callback.calls == [args]
+
+
+class _Awaitable:
+    def __await__(self):
+        yield
+
+
+@pytest.mark.parametrize("factory", [_coroutine, _generator, _async_generator, _Awaitable])
+def test_root_rejects_a_delayed_result_from_a_sync_function(factory):
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(stage, transport="mailbox") as root:
+        entry = root.register(lambda *args: factory(), kind="orch")
+        root.init()
+        with pytest.raises(TypeError, match="synchronous"):
+            root.run(entry)
+
+
+def _delayed_stage(orch, args, config):
+    return _async_generator(orch, args, config)
+
+
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
+def test_child_callbacks_propagate_a_delayed_result_as_failure(transport, require_mpi):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    stage = WorkerSpec(3, name="stage", children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport=transport) as root:
+        entry = root.register(_stage, kind="orch")
+        child = root.child("stage")
+        dispatch = child.register(_stage, kind="orch")
+        delayed = child.register(_delayed_stage, kind="orch")
+        cpu = child.register(lambda args: _generator(args), kind="sub")
+        root.init()
+        with pytest.raises(RuntimeError, match="orchestration callback must be synchronous"):
+            root.run(entry, _request(41, delayed, cpu))
+        with pytest.raises(RuntimeError, match="SubWorker callback must be synchronous"):
+            root.run(entry, _request(41, dispatch, cpu))
 
 
 def test_root_entry_owns_the_graph_until_retirement():
@@ -66,6 +211,26 @@ def test_root_entry_owns_the_graph_until_retirement():
         assert calls == [args, None]
 
 
+@trace.span("report")
+def _report(results, args):
+    with results.open("a") as output:
+        output.write(f"{args.scalar(0)}\n")
+    return 42
+
+
+def test_synchronous_descriptors_run_as_root_and_subworker(tmp_path):
+    results = tmp_path / "descriptor-results"
+    dispatch = _CallbackDescriptor(_stage)
+    report = _CallbackDescriptor(partial(_report, results))
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport="mailbox") as root:
+        root.init()
+        for orch, sub in ((dispatch, report), (partial(dispatch), partial(report))):
+            entry = root.register(orch, kind="orch")
+            cpu = root.register(sub, kind="sub")
+            root.run(entry, _request(41, cpu))
+    assert results.read_text().splitlines() == ["42", "42"]
+
+
 @pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
 def test_same_orchestration_runs_on_root_and_child(transport, require_mpi, tmp_path):
     if transport == "mpi":
@@ -73,9 +238,7 @@ def test_same_orchestration_runs_on_root_and_child(transport, require_mpi, tmp_p
     results = tmp_path / "stage-results"
     results.touch()
 
-    def report(args):
-        with results.open("a") as output:
-            output.write(f"{args.scalar(0)}\n")
+    report = partial(_report, results)
 
     stage = WorkerSpec(3, name="stage", children=[WorkerSpec(kind="sub")])
     with Worker(stage, platform="a2a3sim", transport=transport) as root:
@@ -100,12 +263,17 @@ def test_same_orchestration_runs_on_root_and_child(transport, require_mpi, tmp_p
             root.register(record, children=[root.topology, child])
         with pytest.raises(ValueError, match="importable"):
             root.register("__main__:record", kind="orch", level=3)
+        with pytest.raises(TypeError, match="synchronous"):
+            child.register(_coroutine, kind="orch")
         nested = child.register(_stage, kind="orch")
         cpu = child.register(report, kind="sub")
         both = root.register(f"{__name__}:_stage", children=[root.topology, child])
         assert nested.kind == both.kind == "PYTHON_IMPORT"
         assert nested.digest == both.digest
         root.init()
+        for name in ("_async_generator", "_traced_generator"):
+            with pytest.raises(RuntimeError, match="synchronous"):
+                child.register(f"{__name__}:{name}", kind="orch")
         with pytest.raises(TypeError, match="root"):
             root.run(nested, TaskArgs())
         child.unregister(nested)

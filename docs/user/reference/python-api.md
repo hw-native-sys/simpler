@@ -261,6 +261,8 @@ register them after initialization to install them on live targets before
 `register()` returns. A root-only orchestration stays in the application process
 and may capture local state. On a declared tree, any selection that includes
 a child scheduler requires an importable module-level function on both transports.
+Python orchestration and SubWorker callbacks must be synchronous. Returning
+an awaitable, generator or async generator fails the run.
 
 Each onboard L2 program Worker that owns its context initializes a local SDMA
 workspace on its device. Local prefetch on A2/A3 and A5 needs no communication domain.

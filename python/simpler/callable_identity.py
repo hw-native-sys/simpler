@@ -273,3 +273,5 @@ class _CallableIdentityState:
     state: str = "INSTALLED"
     eligible_worker_ids: tuple[int, ...] = field(default_factory=tuple)
     python_payload: bytes | None = None
+    # Handles using this scheduler's local slot, excluding pure forwarding and root entries.
+    direct_ref_count: int = 0

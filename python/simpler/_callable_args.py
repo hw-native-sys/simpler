@@ -71,50 +71,49 @@ def retain_root_arguments(worker: Worker, args: object) -> None:
         _retain(worker, _callable_arguments(args))
 
 
-def _reference(worker: Worker, child_id: int, handle: CallableHandle) -> bytes:
+def _reference(worker: Worker, child_slot: int, handle: CallableHandle) -> bytes:
     if handle._owner_id == worker._owner_id:
         # Only the control channel's own registrations may resolve by digest.
         state = worker._resolve_handle(handle)
         grant = worker._registration_for(handle)
         if grant is not None:
-            if child_id not in grant.references:
-                raise ValueError(f"CallableHandle has no authorized target in child subtree {child_id}")
-            return grant.references[child_id]
-        if (state.target_namespace == "LOCAL_CHIP" and child_id in worker._nested_chip_targets) or (
+            if child_slot in grant.references:
+                return grant.references[child_slot]
+        elif (state.target_namespace == "LOCAL_CHIP" and child_slot in worker._nested_chip_targets) or (
             state.kind == "PYTHON_SERIALIZED"
             and not state.eligible_worker_ids
-            and child_id in worker._nested_subworker_targets
+            and child_slot in worker._nested_subworker_targets
         ):
             return state.digest
     else:
         # Local descendants inherit their exact pre-fork acquisition. An equal
         # digest registered in another branch must not grant access to it.
         for worker_id, child in zip(worker._next_level_worker_ids, worker._next_level_workers):
-            if worker_id == child_id:
+            if worker_id == child_slot:
                 owner = _owner_in_tree(child, handle._owner_id)
                 if owner is not None:
                     with owner._registry_lock:
                         token = _inherited_token(owner, handle)
                         return bytes.fromhex(owner._owner_id) + token.to_bytes(16, "little")
                 break
-    raise ValueError(f"CallableHandle has no authorized target in child subtree {child_id}")
+    raise ValueError(f"CallableHandle has no authorized target in child subtree {worker._next_level_id(child_slot)}")
 
 
 def bind_arguments(
     worker: Worker | None,
-    child_ids: Sequence[int],
+    child_slots: Sequence[int],
     bound: list[TaskArgs],
     originals: Sequence[TaskArgs],
 ) -> None:
     """Check all members before retaining uses, adopting buffers or opening admission."""
     handles = []
-    for index, (child_id, original) in enumerate(zip(child_ids, originals)):
+    for index, (child_slot, original) in enumerate(zip(child_slots, originals)):
         member = _callable_arguments(original)
         if not member:
             continue
         if worker is None or worker.level < 4:
             raise ValueError("L2 tasks cannot receive handle arguments")
-        refs = [_reference(worker, child_id, handle) for handle in member]
+        refs = [_reference(worker, child_slot, handle) for handle in member]
         bound[index] = bound[index]._with_callable_refs(refs)
         handles.extend(member)
     if handles and worker is not None:
