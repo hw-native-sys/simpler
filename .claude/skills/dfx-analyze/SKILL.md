@@ -15,7 +15,7 @@ Per-DFX docs: `docs/dfx/` (`l2-timing.md`, `sched-overhead-model.md`,
 
 | You want… | Tool | Needs |
 | --------- | ---- | ----- |
-| Per-run **Host / Device / Effective / Orch / Sched** timing | `strace_timing --rounds-table` | nothing extra — `[STRACE]` markers are on stderr (`SIMPLER_HOST_STRACE`, compile-time default on, **NOT** gated by swimlane) |
+| Per-run **Host / Device / Effective / Orch / Sched** timing | `strace_timing --rounds-table` | Set `SIMPLER_DEVICE_STRACE_ENABLE=1` in the measured process to include device timing. Host spans remain enabled by default. |
 | AICPU **scheduler overhead / Tail-OH / critical-path** breakdown | `sched_overhead_analysis` | a `--enable-chip-swimlane` (level≥3) run + `--enable-dep-gen` run |
 | Swimlane → **Perfetto** Chrome trace | `swimlane_converter` | `--enable-chip-swimlane` run (`--overhead` track needs deps.json too) |
 | Task **dependency graph** (text / HTML) | `deps_viewer` | `--enable-dep-gen` run → `deps.json` |
@@ -28,13 +28,13 @@ To answer "where did the time go / is this AICPU-orchestration bound", you do
 **not** need swimlane or custom logging — just tee the run's stderr, then:
 
 ```bash
-python test_*.py -p <platform> -d <device> --rounds N --skip-golden > run.log 2>&1
+SIMPLER_DEVICE_STRACE_ENABLE=1 python test_*.py -p <platform> -d <device> --rounds N --skip-golden > run.log 2>&1
 python -m simpler_setup.tools.strace_timing run.log --rounds-table
 # prints per-round Host / Device / Effective / Orch / Sched (us);
 # Orch≈Sched≈Effective ⇒ AICPU-bound. (Effective = orch∪sched window.)
 # --tree instead shows the nested span tree (device_wall → preamble/so_load/
 #   graph_build → config_validate/arena_wire/sm_reset prep + orch/sched → post_orch).
-# SIMPLER_DEVICE_STRACE_ENABLE=0 drops the device clk=dev markers (host spans stay).
+# Omit the flag for normal Host timing. Chip swimlane can request clock alignment itself.
 ```
 
 For the per-thread `loops`/`tasks_scheduled` deep-dive (not in the markers),

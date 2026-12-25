@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Host operations grouped by real OS process and thread."""
+"""Host operations on OS threads and elapsed invocation stacks in each process."""
 
 import copy
 import json
@@ -54,6 +54,8 @@ LOG_LABELS = {
     "node.dispatch": "Dispatch",
     "node.frame_submit": "Publish Frame",
     "node.activate": "Activate",
+    "chip.run": "Host call",
+    "chip.run.runner_run": "Host runner",
     "chip.run.bind": "Native Prepare",
     "chip.run.stage_inputs": "Stage Inputs",
     "chip.run.prepare_execution": "Prepare Execution",
@@ -76,6 +78,10 @@ def _external_role(names):
 
 
 def _role(events, runtime=None):
+    if any(e.get("cat") == "host_lifetime" for e in events):
+        return "Native lifetime"
+    if all(e.get("cat") == "host_device_execution" for e in events):
+        return "Chip Execution"
     names = {_source_name(e) for e in events}
     if all(n.startswith("ext.") for n in names):
         return _external_role(names)
@@ -207,8 +213,14 @@ def _present(event, role):
     args.update(source_event_name=name, thread_role=role)
     args.pop("display_group", None)
     args.pop("detail_group", None)
-    if event.get("cat") == "host_device_execution":
-        event["name"] = f"run{args['run_id']} Chip Execution"
+    if event.get("cat") in {"host_lifetime", "host_device_execution"}:
+        prefix = (
+            f"inv{args['host_invocation']}"
+            if "host_invocation" in args and not args.get("run_id")
+            else f"run{args['run_id']}"
+        )
+        label = "Chip Execution" if event["cat"] == "host_device_execution" else LOG_LABELS[name]
+        event["name"] = f"{prefix} {label}"
     else:
         label = PHASE_LABELS.get(args.get("phase"), LOG_LABELS.get(name, name))
         if event.get("cat") == "host_prepare_summary":
@@ -227,6 +239,8 @@ def _present(event, role):
         event["cname"] = "cq_build_abandoned"
     elif event.get("cat") == "host_device_execution":
         event["cname"] = "good"
+    elif event.get("cat") == "host_lifetime":
+        event["cname"] = "rail_response" if name == "chip.run" else "cq_build_running"
     else:
         event["cname"] = {
             "Graph Recorder": "rail_animation",
@@ -274,19 +288,57 @@ def _input_intervals(source, metadata):
     return events, points, flows
 
 
-def _assign_actor(event):
-    pid, tid = _actor(event)
-    event["pid"] = pid
-    if event.get("cat") == "host_device_execution":
-        device = event["args"].get("device_id")
-        if type(device) is not int or device < 0:
-            raise ValueError("chip execution requires a device identity")
-        event["tid"] = -1 - device
-        event["args"]["track_kind"] = "device observation"
-    else:
-        event["tid"] = tid
-        event["args"]["track_kind"] = "OS thread"
-    return pid
+def _process_tracks(members):
+    """Keep each invocation together, including when async calls overlap on one TID."""
+    stacks = defaultdict(dict)
+    threads = defaultdict(list)
+    devices = []
+    for event in members:
+        args = event["args"]
+        if event.get("cat") == "host_lifetime":
+            stack = stacks[args["host_invocation"]]
+            name = _source_name(event)
+            if name in stack:
+                raise ValueError("duplicate Host lifetime interval")
+            stack[name] = event
+            args["track_kind"] = "logical observation"
+        elif event.get("cat") == "host_device_execution":
+            device = args.get("device_id")
+            if type(device) is not int or device < 0:
+                raise ValueError("chip execution requires a device identity")
+            args["track_kind"] = "device observation"
+            devices.append(event)
+        else:
+            event["tid"] = args["os_tid"]
+            args["track_kind"] = "OS thread"
+            threads[event["tid"]].append(event)
+
+    lanes = {}
+    ends = []
+    for inv in sorted(stacks, key=lambda i: (min(e["ts"] for e in stacks[i].values()), i)):
+        stack = stacks[inv]
+        outer = stack.get("chip.run") or stack["chip.run.runner_run"]
+        start = round(outer["ts"] * 1000)
+        end = start + round(outer["dur"] * 1000)
+        runner = stack.get("chip.run.runner_run")
+        if runner and (round(runner["ts"] * 1000) < start or round((runner["ts"] + runner["dur"]) * 1000) > end):
+            raise ValueError("Host runner lies outside its chip.run interval")
+        lane = next((i for i, last in enumerate(ends) if last <= start), len(ends))
+        if lane == len(ends):
+            ends.append(end)
+        else:
+            ends[lane] = end
+        lanes[inv] = -1 - lane
+        for name in ("chip.run", "chip.run.runner_run"):
+            if name in stack:
+                stack[name]["tid"] = lanes[inv]
+                threads[lanes[inv]].append(stack[name])
+    for event in devices:
+        args = event["args"]
+        # A standalone device view can lack the enclosing Host intervals.
+        event["tid"] = lanes.get(args.get("host_invocation"), -1 - len(ends) - args["device_id"])
+        threads[event["tid"]].append(event)
+    return threads
 
 
 def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dict[str, Any]:
@@ -305,7 +357,8 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
         events = [e for e in events if not _buffer(e)]
     processes = defaultdict(list)
     for event in events:
-        processes[_assign_actor(event)].append(event)
+        event["pid"], _ = _actor(event)
+        processes[event["pid"]].append(event)
     output = []
     descriptions = []
     order = {
@@ -320,6 +373,7 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
         "Network Facade": 1,
         "Network Scheduler": 2,
         "Chip Execution": 8,
+        "Native lifetime": 8,
     }
     chip_processes = set(metadata.get("chip_processes", ()))
     process_roles = {pid: _process_role(members, pid in chip_processes) for pid, members in processes.items()}
@@ -332,16 +386,13 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
             dict(ph="M", pid=pid, name="process_name", args=dict(name=label)),
             dict(ph="M", pid=pid, name="process_sort_index", args=dict(sort_index=index)),
         ]
-        threads = defaultdict(list)
-        for event in members:
-            threads[event["tid"]].append(event)
-        roles = {
-            tid: "Chip Execution" if tid < 0 else _role(items, metadata.get("runtime"))
-            for tid, items in threads.items()
-        }
+        threads = _process_tracks(members)
+        roles = {tid: _role(items, metadata.get("runtime")) for tid, items in threads.items()}
         for rank, tid in enumerate(sorted(threads, key=lambda t: (order.get(roles[t], 3), -1 - t if t < 0 else t))):
-            if tid < 0:
-                label = f"Chip Execution / device {-1 - tid} [device observation]"
+            if roles[tid] == "Native lifetime":
+                label = f"Native lifetime {-tid} [elapsed]"
+            elif tid < 0:
+                label = f"Chip Execution / device {threads[tid][0]['args']['device_id']} [device observation]"
             else:
                 label = f"{roles[tid]} / TID {tid}"
             output += [
@@ -359,7 +410,7 @@ def organize_host_trace(source, *, buffer_detail=True, supply_records=()) -> dic
         )
     # Perfetto interprets negative TIDs as the process's main thread.
     logical = sorted({(e["pid"], e["tid"]) for e in output if e.get("tid", 0) < 0})
-    next_tid = max([*processes, *(t for p in descriptions for t in p["physical_threads"])], default=0) + 1
+    next_tid = max([*processes, *(e["args"].get("os_tid") or 0 for e in events)], default=0) + 1
     display_ids = {key: next_tid + index for index, key in enumerate(logical)}
     for event in output:
         key = event.get("pid"), event.get("tid")

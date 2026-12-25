@@ -356,6 +356,12 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
         outcome.active = std::move(active);
     }
     const auto *execution = outcome.active ? outcome.active->prepared.get() : outcome.prepared.get();
+    // Publication can succeed before a failed fork or a skipped AICPU
+    // launch. Only a complete submission can produce this run's timing.
+    if (outcome.rc == 0 && outcome.progress == LaunchProgress::Complete &&
+        execution->kernel_args.args.device_wall_data_base != 0) {
+        device_timing_armed_[execution->pipeline_slot] = true;
+    }
     if (outcome.poisoned() && (execution == nullptr || !execution->caller_owns_submission)) {
         // Ownership and the launch result survive a failure in recovery itself.
         try {
@@ -4825,9 +4831,31 @@ DeviceRunTerminal DeviceRunnerBase::device_run_terminal(const OnboardRunResultHa
     return device_run_result_terminal(result->region);
 }
 
+// Only A5 carries a phase generation in its launch header. The generation
+// belongs to the allocation, so retaining a recording also retains its reset.
+template <typename Args>
+static int prepare_phase_buffer(PreparedSubmissionStorage &storage, Args &args) {
+    if constexpr (std::string_view{SIMPLER_PLATFORM_NAME} == "a5") {
+        if (++storage.phase_generation == 0) ++storage.phase_generation;
+        args.phase_generation = storage.phase_generation;
+        return 0;
+    } else {
+        constexpr int kThreads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
+        using BufferImage = DevicePhaseBufferStorage<kThreads>;
+        static const BufferImage init = [] {
+            BufferImage image{};
+            reset_device_phase_buffer(&image, kThreads);
+            return image;
+        }();
+        return storage.args.staged_launch_metadata.append({storage.device_wall, &init, sizeof(init)});
+    }
+}
+
 int DeviceRunnerBase::ensure_device_wall_buffer(uint32_t pipeline_slot, KernelArgsHelper &kernel_args) {
     kernel_args.args.device_wall_data_base = 0;
-    if (!device_phase_capture_enabled() || pipeline_slot >= submission_storage_.size()) return 0;
+    if (pipeline_slot >= submission_storage_.size() ||
+        !device_phase_capture_enabled(host_clock_alignment_log_required(pipeline_slot)))
+        return 0;
     if (device_timing_armed_[pipeline_slot]) {
         LOG_WARN(
             "device_phase slot %u still holds an unconsumed result; disabling phase capture this run", pipeline_slot
@@ -4840,15 +4868,7 @@ int DeviceRunnerBase::ensure_device_wall_buffer(uint32_t pipeline_slot, KernelAr
     void *&slot_ptr = submission_storage_[pipeline_slot]->device_wall;
     if (slot_ptr == nullptr) slot_ptr = allocate_tensor(sizeof(BufferImage));
     if (slot_ptr == nullptr) return 0;
-    static const BufferImage init = [] {
-        BufferImage image{};
-        reset_device_phase_buffer(&image, kThreads);
-        return image;
-    }();
-    // This snapshot shares the slot's pinned DMA source and completion lifetime
-    // with scheduler metadata. Neither preparation nor arming writes device memory.
-    const int rc =
-        submission_storage_[pipeline_slot]->args.staged_launch_metadata.append({slot_ptr, &init, sizeof(init)});
+    const int rc = prepare_phase_buffer(*submission_storage_[pipeline_slot], kernel_args.args);
     if (rc != 0) return rc;
     kernel_args.args.device_wall_data_base = reinterpret_cast<uint64_t>(slot_ptr);
     return 0;
@@ -5022,9 +5042,6 @@ int DeviceRunnerBase::queue_run_entry(
 ) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
         int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
-        if (rc == 0 && prepared.kernel_args.args.device_wall_data_base != 0) {
-            device_timing_armed_[prepared.pipeline_slot] = true;
-        }
         if (rc == 0 && after_publish) rc = after_publish();
         return rc;
     });
@@ -6111,10 +6128,9 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
     // state may already describe a later run.
     out.device_id = device_id_;
     out.sys_cnt_hz = device_sys_cnt_frequency_hz();
-    if (!device_phase_capture_enabled()) return;
-    // An accepted publication arms this slot; failed or skipped publication
-    // leaves it unreadable. Drain precedes every read of the asynchronous reset.
-    if (!device_timing_armed_[pipeline_slot]) return;
+    if (!device_timing_armed_[pipeline_slot] ||
+        !device_phase_capture_enabled(host_clock_alignment_log_required(pipeline_slot)))
+        return;
     void *slot_ptr = submission_storage_[pipeline_slot]->device_wall;
     if (slot_ptr == nullptr) return;
 
@@ -6127,6 +6143,10 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
         LOG_WARN("rtMemcpy(device_phase) D2H failed: %d", wall_rc);
         return;
     }
+
+    // A completed stream alone cannot identify the contents of reused GM
+    // when an AICPU callback failed before reaching its entry gate.
+    if (buf.header.phase_generation != submission_storage_[pipeline_slot]->phase_generation) return;
 
     // Reduce across threads: per phase, min(start) + span = max(end) - min(start)
     // in cycles. RunWall (slot 0) is published as wall_ns for backward

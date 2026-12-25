@@ -912,9 +912,13 @@ def test_interleaved_runs_share_the_physical_thread():
     lines += _run_records(generation=2, slot_id=1, prepare=(150, 30), device=(240, 100), release=340)
     lines += _run_records(generation=3, slot_id=0, prepare=(300, 30), device=(380, 100), release=480)
     trace = build_host_trace(list(parse_spans(lines)))
-    assert _lanes(trace) == {7: "L2 Orch Main / TID 7"}
+    assert _lanes(trace)[7] == "L2 Orch Main / TID 7"
     bars = [event for event in trace["traceEvents"] if event["ph"] == "X"]
-    assert {event["tid"] for event in bars} == {7}
+    assert {event["tid"] for event in bars if event["cat"] == "host_operation"} == {7}
+    calls = [event["tid"] for event in bars if event["args"]["source_event_name"] == "chip.run"]
+    runners = [event["tid"] for event in bars if event["args"]["source_event_name"] == "chip.run.runner_run"]
+    assert calls == runners and calls[0] == calls[2] != calls[1]
+    assert 7 not in calls and len(_lanes(trace)) == 3
     assert [event["args"]["slot_id"] for event in bars if event["args"]["source_event_name"] == "chip.run.bind"] == [
         0,
         1,
@@ -935,9 +939,11 @@ def test_host_trace_keeps_an_invocation_without_any_detailed_host_spans(tmp_path
     events = [e for e in trace["traceEvents"] if e["ph"] == "X"]
     assert [(e["args"]["source_event_name"], e["args"]["host_invocation"]) for e in events] == [
         ("chip.run", 2),
+        ("chip.run", 3),
         ("chip.run.bind", 3),
     ]
-    assert (events[0]["pid"], events[0]["tid"], events[0]["dur"]) == (71, 710, 0.025)
+    assert (events[0]["pid"], events[0]["args"]["os_tid"], events[0]["dur"]) == (71, 710, 0.025)
+    assert events[0]["tid"] == events[1]["tid"] != events[2]["tid"] == 710
 
 
 def test_host_phase_records_loader_keeps_only_well_formed_passes(tmp_path):

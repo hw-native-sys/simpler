@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .host_correlation import correlate_host_steps
-from .host_execution import chip_execution_events
+from .host_execution import CHIP_CLOCK_FIELDS, chip_execution_events
 from .host_flows import DISPATCH_FIELDS, add_host_flows, parent_task_key
 from .host_views import organize_host_trace
 from .strace_timing import (
@@ -26,8 +26,8 @@ from .strace_timing import (
     read_log_spans,
 )
 
-_HIDDEN = {"chip.run.runner_run", "node.post_fence_retirement"}
-_TIMING = {"chip.run", "chip.run.runner_run", "chip.run.runner_run.device_wall", "chip.run.runner_run.aicpu_launch"}
+_LIFETIMES = {"chip.run", "chip.run.runner_run"}
+_TIMING = _LIFETIMES | {"chip.run.runner_run.device_wall", "chip.run.runner_run.aicpu_launch"}
 
 
 def _select_invocations(spans, run_ids, native_pid):
@@ -131,6 +131,19 @@ def _selected_parent_span(span, parents):
     return False
 
 
+def _timed_invocations(spans, selected):
+    """Keep partial observations unplaced and validate complete clocks together."""
+    timing = defaultdict(set)
+    for span in spans:
+        key = span.pid, span.inv
+        if key not in selected or span.name not in _TIMING:
+            continue
+        if span.name == "chip.run.runner_run.device_wall" and not CHIP_CLOCK_FIELDS.issubset(_parsed_attrs(span)):
+            continue
+        timing[key].add(span.name)
+    return {key for key, names in timing.items() if names == _TIMING}
+
+
 def build_host_trace(
     spans,
     *,
@@ -194,11 +207,9 @@ def build_host_trace(
     extra, orphaned, skipped = host_record_spans(spans, passes)
     if orphaned:
         raise ValueError("selected Host phase records have no matching bind interval")
-    # A root is the only visible interval in a capture without detailed Host stages.
-    detailed = {(s.pid, s.inv) for s in host if s.name.startswith("chip.run.") and s.name not in _HIDDEN and s.dur > 0}
     events = []
     for span in host + extra:
-        if span.name in _HIDDEN or (span.name == "chip.run" and (span.pid, span.inv) in detailed):
+        if span.name == "node.post_fence_retirement":
             continue
         attrs = _parsed_attrs(span)
         args = dict(
@@ -215,23 +226,21 @@ def build_host_trace(
             args.update(selected[span.pid, span.inv])
         if attrs.get("src") == "host_phase_records" or span.name.startswith("chip.run.bind."):
             args["phase"] = span.name.rsplit(".", 1)[-1]
+        if span.name in _LIFETIMES:
+            args.update(time_kind="Host monotonic elapsed time", cpu_utilization_available=False)
         events.append(
             dict(
                 ph="X",
                 pid=span.pid,
                 tid=span.tid,
                 name=span.name,
-                cat="host_operation",
+                cat="host_lifetime" if span.name in _LIFETIMES else "host_operation",
                 ts=(span.ts - origin) / 1000,
                 dur=span.dur / 1000,
                 args=args,
             )
         )
-    timing = defaultdict(set)
-    for span in spans:
-        if (span.pid, span.inv) in selected and span.name in _TIMING:
-            timing[span.pid, span.inv].add(span.name)
-    timed = {key for key, names in timing.items() if names == _TIMING}
+    timed = _timed_invocations(spans, selected)
     metadata = dict(
         timeline_origin_ns=origin,
         chip_processes=sorted(

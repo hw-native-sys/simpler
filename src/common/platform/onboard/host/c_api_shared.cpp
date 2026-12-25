@@ -1414,7 +1414,7 @@ int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, cons
 // Capture and emission share one gate, so a gated-off run performs no transfers
 // for markers that cannot reach the log.
 static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipeline_slot) {
-    if (!device_phase_capture_enabled()) return;
+    if (!device_phase_capture_enabled(runner->host_clock_alignment_log_required(pipeline_slot))) return;
     // One read of this run's own record: every field below belongs to the run
     // that owned `pipeline_slot`, not to whatever the runner is doing now.
     const DeviceRunnerBase::DeviceRunTiming &timing = runner->device_run_timing(pipeline_slot);

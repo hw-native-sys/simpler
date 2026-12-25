@@ -76,4 +76,7 @@ class TestAutomaticTwoEndpointFold(AutomaticTwoEndpointScene):
 
 
 if __name__ == "__main__":
-    SceneTestCase.run_module(__name__)
+    from simpler_setup.scene_test import _temporary_env
+
+    with _temporary_env({"SIMPLER_DEVICE_STRACE_ENABLE": "1"}):
+        SceneTestCase.run_module(__name__)

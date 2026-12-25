@@ -135,7 +135,13 @@ def test_external_output_keeps_the_completed_case_result(collector, tmp_path, mo
     monkeypatch.setattr(collector, "PROJECT_ROOT", root)
     monkeypatch.setattr(collector, "ROOT", root)
     monkeypatch.setenv("TASK_DEVICE", "7")
-    monkeypatch.setattr(collector.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    monkeypatch.delenv("SIMPLER_DEVICE_STRACE_ENABLE", raising=False)
+
+    def run_case(*args, **kwargs):
+        assert kwargs["env"]["SIMPLER_DEVICE_STRACE_ENABLE"] == "1"
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(collector.subprocess, "run", run_case)
     monkeypatch.setattr(
         collector,
         "extract_metrics",

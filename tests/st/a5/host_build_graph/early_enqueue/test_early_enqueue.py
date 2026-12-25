@@ -482,6 +482,7 @@ def _assert_results(expectations, trace, case_runs, what):
     )
 
 
+@pytest.mark.usefixtures("device_strace")
 class _A5EarlyEnqueueBase(SceneTestCase):
     """Two-run sequence shared by the joined and serial cases."""
 

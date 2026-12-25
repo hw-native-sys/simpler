@@ -120,27 +120,7 @@ static bool valid_launch_image(const Descriptor &desc, const RuntimeLaunchView &
     return true;
 }
 
-static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntryArgs &entry_args) {
-    // Log severity was snapshot once by simpler_aicpu_init at worker init; the
-    // resident SO keeps it across launches, so exec does not re-snapshot.
-    if (arg == nullptr) {
-        LOG_ERROR("%s", "Invalid kernel arguments: null pointer");
-        return -1;
-    }
-
-    KernelArgs *k_args = reinterpret_cast<KernelArgs *>(arg);
-
-    if (runtime == nullptr) {
-        LOG_ERROR("%s", "Invalid runtime_args: null pointer");
-        return -1;
-    }
-
-    // Publish the phase-buffer base so the finer preamble/so_load/graph_build/
-    // post_orch + orch/sched phases stamped inside aicpu_execute / the scheduler
-    // resolve their per-thread slot via platform_aicpu_affinity_thread_idx()
-    // (no C++ thread_local — see docs/dynamic-linking.md). Idempotent across the
-    // concurrent exec threads (same base). Run-wall is stamped here.
-    set_platform_phase_base(k_args->device_wall_data_base);
+static int execute_platform_task(Runtime *runtime, const PlatformEntryArgs &entry_args) {
     // This thread's own view of the launch package, published under its gate
     // survivor index so no other thread writes the slot and no other thread's
     // arguments are borrowed. Base and offset stay separate: the runtime forms
@@ -160,12 +140,19 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
 }
 
 // The entry gate calls this once, before any scheduler can dispatch a task.
-struct CoreSwimlaneEntry {
+struct PlatformEntry {
     NativeInvocationEntry &invocation;
     const KernelArgs &args;
 
     static int32_t initialize(void *context) {
-        const auto &entry = *static_cast<const CoreSwimlaneEntry *>(context);
+        const auto &entry = *static_cast<const PlatformEntry *>(context);
+        // One writer per invocation, including each replay. A5 is coherent and
+        // the affinity gate releases all readers after this initializer.
+        const uint64_t base = entry.args.device_wall_data_base;
+        reset_device_phase_buffer(
+            reinterpret_cast<void *>(base), PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH, entry.args.phase_generation
+        );
+        set_platform_phase_base(base);
         const int rc = NativeInvocationEntry::initialize(&entry.invocation);
         if (rc != 0) return rc;
         return bind_core_swimlane_execution(entry.args.core_swimlane_execution_control);
@@ -205,15 +192,15 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         configure_dfx_execution_aicpu,
         aicpu_finish_dfx_execution
     };
-    CoreSwimlaneEntry core_swimlane{invocation, *args};
+    PlatformEntry platform_entry{invocation, *args};
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
-        AicpuEntryGateInitializer{CoreSwimlaneEntry::initialize, &core_swimlane}
+        AicpuEntryGateInitializer{PlatformEntry::initialize, &platform_entry}
     );
     const int status = invocation.complete(
         entry,
-        [arg, runtime, &runtime_view] {
-            return execute_platform_task(arg, runtime, runtime_view.entry_args());
+        [runtime, &runtime_view] {
+            return execute_platform_task(runtime, runtime_view.entry_args());
         },
         [runtime, args] {
             (void)abort_aicore_startup(runtime, args->regs);

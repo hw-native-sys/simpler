@@ -93,12 +93,11 @@ LOG_ERROR(fmt, ...)
 
 Each macro injects the source location and passes `__FUNCTION__` separately.
 
-Host spans use `SimplerHostSpan` and `unified_log_host_span`. Callers supply
-what happened—name, duration, invocation identity, and attributes—while
-`HostLogger::log_host_span` owns the PID, TID, timestamp envelope, escaping,
-and the single `[STRACE]` format string. Before constructing attributes, hot
-call sites query `unified_log_host_span_enabled`; the logger rechecks the
-TIMING threshold before validating or encoding a record.
+Host spans use `SimplerHostSpan` and `unified_log_host_span`. The caller
+supplies the name, attributes, time interval and invocation identity. Callers
+can check `unified_log_host_span_enabled` before constructing attributes.
+The logger checks the TIMING threshold at capture. Changing the threshold
+does not discard records already accepted by the writer.
 
 ### Layer 2 — unified logging ABI
 
@@ -150,11 +149,18 @@ Severity and span depth no longer choose synchronous producer-side flush paths.
 Explicit lifecycle drains wait boundedly for records already accepted by the
 process.
 
-`HostLogger::log_host_span` additionally bounds and escapes machine-readable
-fields so a STRACE record fits the portable `PIPE_BUF` floor. Its early gate
-keeps direct ABI and legacy STRACE callers from paying those encoding costs
-when TIMING is disabled; `vlog` remains the final check if the threshold changes
-between the caller's query and emission.
+Host spans share the ordinary log queue. The producer copies the scalar
+fields and bounded name and attribute bytes before returning. It also saves
+the capture timestamp and both thread identifiers. The process writer escapes
+the fields, formats the complete `[STRACE]` line and writes it. A full queue
+counts a drop without making the producer encode a span or wait for space.
+The writer owns all queued bytes even if a producer exits or unloads.
+
+A Host flush covers accepted records from every thread in the process,
+including a final `chip.run` from a worker that is awaiting cleanup.
+`Worker.flush_diagnostics()` reports the device collectors' publication
+status independently of the Host log queue. Before writer startup and for
+synchronous text-only sinks, the caller uses the same formatter directly.
 
 The AICPU `dev_vlog_*` interface remains source-compatible on both platforms.
 Sim implements it as a thin `va_list` adapter into its bound `HostLogger`, so it
@@ -170,9 +176,13 @@ reads the same `SimplerHostLogState`:
 
 ```c
 struct SimplerHostLogState;
+struct SimplerHostSpan;
 typedef int (*SimplerHostLogEnqueueFn)(
     void *context, struct SimplerHostLogState *state,
     const char *record, uint32_t size);
+typedef int (*SimplerHostLogEnqueueSpanFn)(
+    void *context, struct SimplerHostLogState *state,
+    const struct SimplerHostSpan *span, int64_t monotonic_ns);
 
 typedef struct SimplerHostLogState {
     int32_t threshold;
@@ -190,14 +200,15 @@ typedef struct SimplerHostLogState {
     uint64_t trace_key_plus_one;
     uint64_t trace_error_reported;
     uint64_t trace_next_invocation;
+    SimplerHostLogEnqueueSpanFn sink_enqueue_span;
 } SimplerHostLogState;
 
 int simpler_host_log_bind_state(SimplerHostLogState *state);
 ```
 
 The native `_task_interface` extension owns the state for the process.
-Thresholds and counters use fixed-width integers; `sink_context` and
-`sink_enqueue` are process-local native pointer values shared only by modules
+Thresholds and counters use fixed-width integers. The sink context and both callbacks
+are process-local native pointer values shared only by modules
 from the same build. `host_log.cpp` accesses mutable fields with atomic
 builtins. The struct carries no version or size word: every module that binds it
 is compiled from this repository in the same build, and the orchestration SOs
@@ -235,16 +246,16 @@ interposition while still giving loaders one stable binding entry point.
 The first non-empty `log_directory` binding wins, so every bound DSO in the
 process chooses the same output without moving a file already in use.
 
-The owner publishes a C callback and opaque context in the same state. A private
+The owner publishes C callbacks and one opaque context in the same state. A private
 logger in any bound DSO can therefore submit to the one process queue without
-exporting a C++ object or relying on ELF interposition. The callback accepts a
+exporting a C++ object or relying on ELF interposition. Each callback accepts a
 record only after it owns a queue slot. Binding marks that private logger as a
 consumer: it can recognize and use an existing sink, but it cannot create one.
 Only the extension copy that owns the process state creates the writer, so a
 transient DSO cannot leave its callback or thread behind after `dlclose()`.
 `pending_record_count` tracks accepted
-work for bounded drains; `dropped_record_count` tracks enqueue rejection and
-final write failure. The high bit of `sink_producer_state` closes admission
+work for bounded drains. `dropped_record_count` tracks enqueue rejection and
+encoding or write failure. The high bit of `sink_producer_state` closes admission
 before a fork boundary; its low bits keep `sink_context` alive until every DSO
 caller that may have loaded it has returned. `_host_log_dropped_records()`
 exposes the drop counter to diagnostics and tests, while
@@ -261,7 +272,7 @@ It does not drain another process's writer.
 `dropped_by_reason` splits the total four ways, because the total alone is not
 actionable — `queue_full` says the queue is too small for the burst,
 `claim_exhausted` says the lock-free claim budget lost to contention with room
-still in the queue, `output_failed` says the destination rejected the write, and
+still in the queue, `output_failed` covers encoding and write failures, and
 `not_admitted` says there was no sink to submit to. Those call for four different
 fixes. Every drop increments the total and exactly one reason, so the breakdown
 always sums to the total; `_host_log_dropped_records_by_reason()` returns it as a

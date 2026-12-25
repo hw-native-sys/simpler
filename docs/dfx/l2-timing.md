@@ -1,10 +1,9 @@
 # L2 Timing — host_wall / device_wall / Effective / Orch / Sched (`[STRACE]`)
 
-For an L2 run you usually look at a handful of timing numbers. They **all** come
-from **`[STRACE]` markers** (gated on `SIMPLER_HOST_STRACE`, default on in
-`src/common/task_interface/profiling_config.h`): the platform emits one marker
-line per stage to stderr, and `simpler_setup.tools.strace_timing` parses them
-offline. Normal execution only *emits*; parsing is a separate, opt-in step.
+Host timing is enabled by default. Set `SIMPLER_DEVICE_STRACE_ENABLE=1`
+for device timing. Both use `[STRACE]` markers compiled with
+`SIMPLER_HOST_STRACE` and logged at `TIMING`. Use
+`simpler_setup.tools.strace_timing` to parse them offline.
 
 A richer channel — the **chip swimlane** per-task / scheduler-phase capture — is
 opt-in (`--enable-chip-swimlane`) and documented separately in
@@ -22,11 +21,10 @@ opt-in (`--enable-chip-swimlane`) and documented separately in
 | Span | What it measures | Source |
 | ---- | ---------------- | ------ |
 | **`chip.run`** (host_wall) | Host `steady_clock` delta wrapping the dispatch call — includes Python/host overhead. | host side, around the C-ABI run call |
-| **`chip.run.runner_run.device_wall`** | **Full on-NPU kernel wall**: earliest `simpler_aicpu_exec_abi2` start to latest end across launched threads — i.e. **the whole run + teardown**. | Each `simpler_aicpu_exec_abi2` thread stamps its own `AicpuPhase::RunWall` slot in the per-thread `AicpuPhaseRecord` buffer (`KernelArgs.device_wall_data_base`, see `src/{arch}/platform/onboard/aicpu/kernel.cpp`); host reduces `max(end) - min(start)` each run |
+| **`chip.run.runner_run.device_wall`** | AICPU execution window across participating threads. Entry setup precedes this span. | Each participant stamps its own `RunWall` slot. The host reduces `max(end) - min(start)`. |
 
-Both are emitted whenever the runtime was built with `SIMPLER_HOST_STRACE` (the
-default) — **independent of `--enable-chip-swimlane`**. The `device_wall` marker is
-absent only on a `SIMPLER_HOST_STRACE`-off build.
+Mixed Host/Device chip swimlanes that need a clock alignment log automatically
+enable device timing for that run. See [device marker settings](device-phases.md#gating-device-domain-markers).
 
 For `tensormap_and_ringbuffer`, nested under `device_wall` are the AICPU
 orchestrator / scheduler sub-spans (`clk=dev`; captured on both onboard and
@@ -48,8 +46,7 @@ AICPU init and exec teardown around the orchestrate+schedule work.
 For a finer per-stage breakdown of `device_wall` (preamble / SO-load /
 graph-build / post-orch) and of the host side (`bind` / `runner_run` /
 `validate`), see [host-trace.md](host-trace.md) and the device-phase mechanism in
-[device-phases.md](device-phases.md) — both ride on the same `SIMPLER_HOST_STRACE`
-macro, no extra flag.
+[device-phases.md](device-phases.md).
 
 ## 2. Per-round table — `strace_timing --rounds-table`
 
@@ -57,7 +54,7 @@ To get a per-round table for a `--rounds N` run, **tee stderr to a file and pars
 it offline**:
 
 ```bash
-python test_*.py -p a2a3 -d 0 --rounds 100 --skip-golden > run.log 2>&1
+SIMPLER_DEVICE_STRACE_ENABLE=1 python test_*.py -p a2a3 -d 0 --rounds 100 --skip-golden > run.log 2>&1
 python -m simpler_setup.tools.strace_timing run.log --rounds-table
 ```
 
@@ -134,8 +131,8 @@ instead (see Related docs).
 
 ## 4b. Measuring one task's dispatch→finish without the swimlane
 
-Tag a task with `CoreTaskArgs::set_task_timing_slot(0..15)` to measure its
-window. AICPU schedulers use dispatch and finish. A5 HBG uses AICore kernel
+Set `SIMPLER_DEVICE_STRACE_ENABLE=1` and tag a task with
+`CoreTaskArgs::set_task_timing_slot(0..15)` to measure its window. AICPU schedulers use dispatch and finish. A5 HBG uses AICore kernel
 entry and return. The runtime folds executions into one of 16 fixed slots
 and the host emits `…device_wall.task_slot_<N>` `[STRACE]` spans
 with the chip swimlane **off**, no collector threads, and in `SIMPLER_DFX=0`

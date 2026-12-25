@@ -27,6 +27,7 @@ _CHAIN_LENGTH = 64
 
 
 @scene_test(level=2, runtime="host_build_graph")
+@pytest.mark.usefixtures("device_strace")
 class TestNativeRunLifecycle(SceneTestCase):
     CALLABLE = {
         "orchestration": {

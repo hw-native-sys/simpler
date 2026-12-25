@@ -17,12 +17,18 @@ children share.
 `[STRACE]` rides on the compile-time `SIMPLER_HOST_STRACE` macro (default on, in
 `src/common/task_interface/profiling_config.h` — separate from the
 `SIMPLER_DFX` gate on the device Orch/Sched markers) and is emitted at
-`LOG_TIMING` (the default threshold) — **no new env var or flag**. In a
+`LOG_TIMING` (the default threshold). Host spans are on by default. In a
 `SIMPLER_HOST_STRACE`-off build the RAII macros compile to nothing. In an
 enabled build, Host call sites also read the live process threshold before
 constructing span attributes; `WARN`, `ERROR`, and `NUL` therefore disable the
 instrumentation work as well as the output. Device logging still uses the
 initialization-time policy described in [logging.md](../logging.md).
+
+Ordinary runs leave device phase timing off. To include the device layer,
+set `SIMPLER_DEVICE_STRACE_ENABLE=1` before the run and keep Host timing
+enabled. A mixed swimlane capture that needs clock alignment requests device
+timing automatically. Without device timing, Perfetto still shows the recorded
+`Host call` and `Host runner` intervals.
 
 ## Where the records go
 
@@ -93,27 +99,21 @@ the log rather than a second half of it. Records logged before a worker is
 initialized have no handler to forward through yet and stay on the root logger.
 See [logging.md](../logging.md).
 
-Each process has one bounded background writer. A producer formats a complete
-record of at most 512 bytes and submits it through a 4096-slot lock-free queue;
-after that writer is published, it never performs file/stderr I/O or waits for a
-flush. The pre-writer hierarchical initialization window is the deliberate
-exception: it writes synchronously so startup diagnostics survive the final
-local fork. The writer appends each accepted record directly to the process
-file, or to stderr while no directory is bound. Queue-full, bounded-claim
-failure, and final output failure increment an explicit process drop counter, attributed by cause. A quiescent boundary writes that breakdown into the log as `[HOSTLOG_DROPS]` when it has grown, so a reader holding only the log can tell that the timing below it is derived from an incomplete one. Worker shutdown and `os._exit()`
-call sites wait only boundedly for accepted records, so a stuck output cannot
-turn task execution or teardown into an unbounded wait; a timeout reports both
-pending and dropped counts. `WARN`, `ERROR`, and depth-zero spans use the same
-async path as every other steady-state record. An overlong ordinary record is
-truncated to 512 bytes and ends in `~\n`.
+Each process has one background writer and a 4096-slot queue shared by
+all bound modules. A producer records its own timestamp and thread identity,
+then copies the span fields into a slot. The writer escapes the fields,
+formats a line of up to 512 bytes and appends it to the process file or
+stderr. A producer can return, exit or unload its module without retaining
+any of the submitted data. Ordinary messages enter the same queue as text.
+Hierarchical startup writes synchronously until the final local fork.
 
-Every DSO that compiles the logger holds its own buffered stream on that one
-file, so the buffering above is per module rather than per process: a `WARN` from
-one module does not put another module's pending records on disk. Unloading a
-module closes its stream, so a `dlclose` — which the sim device runner performs
-on the AICPU SO at every teardown — leaves no records behind in the mapping it
-drops. A stream inherited across `fork` belongs to the parent and is left alone,
-so a child never flushes the parent's copied buffer a second time.
+If the queue fills or a claim fails, the producer counts the drop and
+continues. Encoding and output failures also count as drops. A quiescent
+boundary reports increases in `[HOSTLOG_DROPS]`. A log with drops may have
+incomplete intervals. Worker shutdown and the worker child's
+`_exit_after_host_log_flush()` wait for accepted records and report pending
+and dropped counts on timeout. Code that calls `os._exit()` directly must
+flush first if it needs pending records.
 
 ## Reading a run back
 
@@ -211,7 +211,7 @@ run uses a private snapshot, the upload and wait occur **after**
 `chip.run.prepare_execution` returns, still inside prepare. See
 [HBG bind phases](hbg-bind-phases.md) for the full-packet path and replay timing.
 
-The `device_wall` span exists for both runtimes. Its
+Both runtimes support the optional `device_wall` span. Its
 `.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}`
 children are TMR-only; HBG orchestration runs on the host and stamps none of
 those phases. All emitted device spans are tagged `clk=dev`. They are not host
@@ -223,7 +223,8 @@ device-log lines. A phase that was never stamped
 (0 ns) is skipped — e.g. `so_load` is ~0 on a cached-callable run. See
 [device-phases.md](device-phases.md) for the device-side mechanism.
 
-A5 HBG also emits `chip.run.runner_run.aicore_wall`, shown
+With device timing enabled, A5 HBG also emits
+`chip.run.runner_run.aicore_wall`, shown
 as `AICore` by `strace_timing --rounds-table`, independently of L1 collection.
 Each core records its first actual business-kernel begin and its latest
 business-kernel end, after the output store barrier. The chip window is
@@ -491,8 +492,8 @@ python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json \
 `strace_timing` groups by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
 buckets by `hid`, and prints each callable's mean `chip.run` plus per-stage
 means. Use `host_trace` for the individual calls in [Perfetto](https://ui.perfetto.dev).
-An invocation with no detailed Host stages retains its `chip.run` interval on
-the recorded thread. When stages are present the timeline shows their detail.
+The timeline keeps the recorded call and runner intervals visible alongside
+any detailed Host stages.
 
 ### Process-organized HostTrace
 
@@ -529,19 +530,37 @@ Prepare retry can add a chip invocation. Their counts need not match.
 Use `--native-pid` to select one worker or disambiguate unrelated processes.
 
 Engine, L3 Worker and L2 Chip Worker Host processes have separate groups.
-Recorded operations and buffer details share the same physical TID.
+Recorded stages such as Native Prepare and Publish Image share their
+physical threads with the corresponding buffer details.
 `--buffer-detail omit` produces a compact pipeline view from the same capture.
 The exporter creates its output exclusively and leaves an existing file intact.
 
-All Host operations stay on their recorded PID/TID. The slot and generation
-are event attributes. The launch-to-completion intervals in
-`metadata.host_async.runs` provide correlation evidence without creating
-overlapping slices on a thread or additional tracks per slot.
+Each `Native lifetime` track shows elapsed time for one call at a time.
+The exporter groups intervals by process and invocation. Overlapping calls
+use separate tracks, even when one call starts and finishes inside another.
+A later call can reuse a free track regardless of slot or generation.
+
+| Perfetto slice | Source | Meaning |
+| -------------- | ------ | ------- |
+| Host call | `chip.run` | Full recorded Host call lifetime |
+| Host runner | `chip.run.runner_run` | Host interval from submission through drain |
+| Chip Execution | `chip.run.runner_run.device_wall` | Measured AICPU wall time placed within the runner |
+
+The Host slices use the original CLOCK_MONOTONIC boundaries. Their durations
+include any nested work and waits. Adding them would double-count time.
+Select a slice to inspect its invocation, original Host TID, slot and
+generation when recorded. Direct calls with run ID zero use the invocation
+number in their labels. A partial log shows just the recorded intervals.
+The logical tracks do not measure CPU utilization.
+
+The launch-to-completion intervals in `metadata.host_async.runs` provide
+correlation evidence only. They end at a parent observation and never
+define the boundaries of a Host or chip slice.
 
 A cross-process link requires one dispatch and one chip invocation for the
 recorded run, dispatch ID, pipeline slot and generation before filtering.
-Dispatch IDs are local to a worker. Completion arrows and lifetimes require
-one matching completion in the same parent process with the same run ID,
+Dispatch IDs are local to a worker. Completion arrows and launch-to-completion
+records require one matching completion in the same parent process with the same run ID,
 dispatch ID, worker ID, task slot and group index. Missing or ambiguous
 evidence leaves the measured intervals visible without an inferred link.
 
@@ -561,11 +580,12 @@ Lightweight `device_wall` markers carry absolute chip cycle boundaries.
 `host_execution.chip_execution_events` preserves their same-chip durations and
 spacing, and intersects the enclosing Host runner/launch bounds for a common
 placement. It validates Host launch evidence and refuses incompatible clocks or
-an empty placement intersection. A `Chip Execution` observation track appears
-inside the L2 Host process only for invocations with all four markers:
+an empty placement intersection. A `Chip Execution` slice appears inside
+`Host runner` only for invocations with all four markers:
 `chip.run`, `chip.run.runner_run`, `chip.run.runner_run.aicpu_launch`, and
-`device_wall` carrying absolute cycles. A run missing its launch marker is
-omitted from the chip track; placement uses the remaining eligible runs.
+`device_wall` carrying absolute cycles. A missing launch marker or incomplete
+cycle fields leave the Host slices visible. The exporter places chip slices
+for the remaining eligible runs.
 An absent envelope does not prove that a run performed no chip work.
 For multiple devices each chip has its own counter origin and Host placement
 bounds in `metadata.chip_execution.devices`. The displayed gap on the same

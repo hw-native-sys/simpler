@@ -48,18 +48,22 @@ deep-dive — see [l2-timing.md](l2-timing.md).
 
 * Host allocates one fixed buffer with layout `DevicePhaseBufferHeader |
   AicpuPhaseRecord[] | TaskTimingRecord[]`. Both record regions are
-  **thread-major**. Onboard preparation snapshots the full reset beside the run's
-  pending launch metadata. Launch copies it asynchronously from slot-owned pinned
-  memory on the AICPU stream before the descriptor and entry fork; both kernels
-  follow that reset. An enqueue failure rejects launch, retains the DMA source
-  until completion or quarantine, and suppresses timing readback. The simulator
-  resets its host mirror directly. With timing enabled, each slot retains
-  a pinned source of `32 + max_threads * (9 + 16) * 16` bytes for the reset.
-  The 32-byte header precedes nine phase records and sixteen task timing records
-  per launch thread. This totals 2,432 bytes on A2/A3 and 5,632 bytes on A5.
-  The source shares descriptor staging and reuses the slot's pinned allocation
-  once it has sufficient capacity.
-  Both paths publish the buffer address
+  **thread-major**. The 32-byte header precedes nine phase records and sixteen
+  task timing records per launch thread. This totals 2,432 bytes on A2/A3 and
+  5,632 bytes on A5 and A6.
+* On A5, a single AICPU entry callback resets the whole buffer on each
+  invocation, including each replay. The affinity gate publishes those stores
+  before the surviving callbacks start `RunWall`. The reset adds no H2D task.
+  The callback echoes the allocation's generation into the header. Host
+  readback requires a complete submission and a matching generation, so a
+  skipped entry cannot contribute a previous invocation's timestamps.
+  Rebuild and deploy the A5 Host, AICPU and AICore binaries together,
+  including any custom runtime binaries. A generation check detects stale
+  timing data. It cannot verify that the executor implements the reset.
+* A2/A3 and A6 queue the reset with launch metadata on the AICPU stream before
+  the entry fork. The slot retains the pinned source until completion or
+  quarantine. Simulation resets its host mirror directly.
+* All paths publish the buffer address
   into the AICPU SO via `set_platform_phase_base()` — a plain global + `extern "C"`
   setter, exactly like `set_platform_dump_base` / `set_platform_chip_swimlane_base`
   (onboard: `kernel.cpp` from `KernelArgs::device_wall_data_base`; sim: the host
@@ -85,25 +89,22 @@ deep-dive — see [l2-timing.md](l2-timing.md).
 
 ### Gating device-domain markers
 
-The device markers can be turned off independently of the host spans so a
-deployment can profile the two domains separately:
+Host spans remain enabled by default. To collect device markers as well, set
+`SIMPLER_DEVICE_STRACE_ENABLE=1` for the run. Unset, empty, and other values
+leave ordinary device timing off. The runtime checks the setting on each run.
+Keep it in effect through completion of asynchronous work.
 
-* **Device** (`clk=dev` markers): `SIMPLER_HOST_STRACE=1`, a visible
-  `LOG_TIMING` level, and the runtime env `SIMPLER_DEVICE_STRACE_ENABLE` must all
-  be enabled. The env is read once; `=0` disables the markers, while any other
-  value (or unset) keeps them on (**default on**). Onboard, the same predicate
-  controls buffer setup/reset, AICPU stamping, D2H readback, and marker
-  emission. A disabled predicate leaves the device base null, so stamping
-  no-ops and the marker-only H2D/D2H transfers are skipped.
-* **Host** (`chip.run` / `bind` / `runner_run` / `validate` spans): no new
-  knob — they ride the compile-time `SIMPLER_HOST_STRACE` macro and the log level
-  (`LOG_TIMING`), so raising the log threshold drops them.
+Mixed Host/Device chip swimlanes automatically collect the timing needed to
+align clocks. This applies when the run has a finished Host phase recording,
+an output prefix and chip swimlane level 3 or higher. Other collectors can run
+without device timing. Both Host and device markers require a build with
+`SIMPLER_HOST_STRACE=1` and a log threshold that admits `TIMING`.
 
-The simulator still applies `SIMPLER_DEVICE_STRACE_ENABLE` at emission time;
-the transfer optimization above is specific to the onboard device buffer.
-
-`RunWall` is the whole on-NPU wall (the former `RunTiming.device_wall`); it is
-emitted as the `chip.run.runner_run.device_wall` marker, not returned.
+Onboard, disabled capture passes a null base, skips AICPU stamping and avoids
+timing transfers in both directions. Simulation applies the setting when
+emitting markers. The `chip.run.runner_run.device_wall` span measures
+`RunWall` across the surviving callbacks. On A5 the entry gate and phase
+buffer reset precede that span.
 
 ### Reading the phases — they nest and overlap, don't sum them
 
@@ -179,15 +180,16 @@ threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
   `CoreTaskArgs::set_task_timing_slot(id)` (`id` in `0..15`; forwarded by
   `CoreTaskArgsWithDeps`). Untagged is the default sentinel
   (`TASK_TIMING_SLOT_NONE = -1`); an out-of-range id fails through the standard
-  invalid-arg path. **No env var and no compile gate** — tagging is the only
-  switch. An untagged task's only added hot-path cost is one cache-hot sentinel
+  invalid-arg path. Enable device markers with `SIMPLER_DEVICE_STRACE_ENABLE=1`
+  to see the selected task windows. An untagged task's only added hot-path
+  cost is one cache-hot sentinel
   compare; it never reads `get_sys_cnt_aicpu()`.
 * **Transport reuses this same buffer.** The id rides the scheduler's hot
   `ChipTaskSlotState` in the `TaskAttrs` byte (bit 3 `is_timed` + bits 4-7 the
   0..15 tag), co-located with the other per-task scheduling flags. The 16 slots
   are a fixed `TaskTimingRecord[16]` **tail** appended after the `AicpuPhaseRecord`
-  region in the same device buffer — same base pointer and per-run H2D reset.
-  A 16-byte header at the front lets the host skip the tail D2H entirely when
+  region in the same device buffer — same base pointer and per-run reset.
+  A 32-byte header at the front lets the host skip the tail D2H entirely when
   no task was tagged (saving 1536 bytes on a2a3 and 3584 bytes on a5 per run).
   The tail is a distinct record type (dispatch/finish, not start/end) reduced by
   **min(dispatch) / max(finish)**, not an `AicpuPhase`
@@ -235,7 +237,7 @@ Seams: `common/device_phase.h` (`TaskTimingRecord`, `reduce_task_timing_slots`,
 buffer-layout helpers), `aicpu/device_phase_aicpu.h`
 (`aicpu_task_timing_dispatch/finish(slot, thread_idx)`), the a2a3
 `scheduler_dispatch.cpp` / `scheduler_completion.cpp` fold points, and the
-host reset/readback/emit in the onboard + sim runners and `c_api_shared`.
+reset at A5 entry or on the host, and readback and emission in the runners and `c_api_shared`.
 
 ## Variable phases (design, not yet implemented)
 

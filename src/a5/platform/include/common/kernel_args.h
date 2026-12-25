@@ -112,10 +112,8 @@ struct KernelArgs {
     uint64_t scope_stats_data_base{0};  // ScopeStatsBuffer device pointer; 0 when scope_stats is off.
                                         // a5 has no halHostRegister — host keeps a separate shadow and
                                         // refreshes it via rtMemcpy DEVICE_TO_HOST at dump time.
-    // Device pointer to an 8-byte buffer that the platform AICPU entry writes
-    // the run-wall (ns) into. Allocated once at simpler_init, kept resident.
-    // See the a2a3 kernel_args.h for the full design rationale (CANN's
-    // AICPU args copy makes inline fields write-only).
+    // Onboard AICPU writes timing into this run's device buffer. CANN
+    // copies the launch arguments, so inline writes would never reach Host.
     uint64_t device_wall_data_base{0};
 
     // A zero address disables private result publication.
@@ -150,6 +148,7 @@ struct KernelArgs {
     // still classifies the entry as SIMT.
     uint32_t force_simt_anchor{0};
     uint32_t runtime_descriptor_bytes{0};
+    uint32_t phase_generation{0};  // Echoed in the phase header only after AICPU entry resets the buffer.
     RuntimeDescriptorSection runtime_section{};
     // An ordinary launch carries an all-zero gate tuple.
     uint64_t execution_gate_address{};
@@ -175,6 +174,7 @@ static_assert(
 static_assert(offsetof(KernelArgs, dfx_recording_key) == 144, "DFX recording key offset drift");
 static_assert(offsetof(KernelArgs, dfx_execution_control) == 152, "DFX execution control offset drift");
 static_assert(offsetof(KernelArgs, force_simt_anchor) == 164, "SIMT anchor offset drift");
+static_assert(offsetof(KernelArgs, phase_generation) == 172);
 static_assert(offsetof(KernelArgs, runtime_section) == 176, "runtime descriptor section offset drift");
 static_assert(offsetof(KernelArgs, execution_gate_address) == 184);
 static_assert(offsetof(KernelArgs, execution_gate_identity) == 192);

@@ -460,7 +460,7 @@ static void *result_target;
 static const void *result_source;
 static bool fail_result_initialization;
 static void *fail_cancel_after_write;
-bool device_phase_capture_enabled() { return true; }
+bool device_phase_capture_enabled(bool) { return true; }
 extern "C" const char *get_platform();
 extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *) noexcept {
     ++metadata_extensions;
@@ -967,6 +967,7 @@ public:
     using DeviceRunnerBase::discharge_boundary_waits;
     using DeviceRunnerBase::ensure_device_run_result_region;
     using DeviceRunnerBase::ensure_device_wall_buffer;
+    using DeviceRunnerBase::read_device_wall_ns;
     using DeviceRunnerBase::slot_persistent_args;
     int finish_common() { return finalize_common(); }
     void *whole_event(const NativeRunIdentity &identity) {
@@ -2155,7 +2156,8 @@ static void check_timing_prepare_refusal() {
     prepared.resources_owned = true;
     assert(runner.ensure_device_wall_buffer(0, prepared.kernel_args) == 0);
     const size_t reset_bytes = runner.slot_persistent_args(0).staged_launch_metadata.size();
-    assert(reset_bytes != 0 && !runner.timing_armed());
+    assert((reset_bytes == 0) == (std::strcmp(get_platform(), "a5") == 0));
+    assert(prepared.kernel_args.args.device_wall_data_base != 0 && !runner.timing_armed());
     runner.abandon_prepared_execution(prepared);
     assert(runner.slot_persistent_args(0).staged_launch_metadata.size() == 0);
     assert(!runner.timing_armed());
@@ -2191,7 +2193,8 @@ static void check_timing_publication(int fault) {
     assert(timing_target != nullptr);
     constexpr int threads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
     constexpr size_t bytes = device_phase_buffer_bytes(threads);
-    assert(slot.staged_launch_metadata.size() == sizeof(scheduler_source) + bytes);
+    const bool reset_on_entry = std::strcmp(get_platform(), "a5") == 0;
+    assert(slot.staged_launch_metadata.size() == sizeof(scheduler_source) + (reset_on_entry ? 0 : bytes));
     std::memset(timing_target, 0xa5, bytes);
     assert(copies == 0 && !runner.timing_armed());
     assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), slot) == 0);
@@ -2206,17 +2209,36 @@ static void check_timing_publication(int fault) {
         assert(outcome.rc == 0 && outcome.progress == LaunchProgress::Complete);
         assert(runner.timing_armed());
         assert(scheduler_target == scheduler_source);
-        assert(trace[0] == "publish" && trace[1] == "publish");
-        for (int i : {0, 1})
-            assert(stream_trace[i] == outcome.active->prepared->streams.aicpu);
-        // The DMA reader outlives the per-run host snapshot, with no intervening wait.
+        assert(trace[0] == "publish");
+        assert(stream_trace[0] == outcome.active->prepared->streams.aicpu);
         outcome.active->prepared->kernel_args.release_run_view();
-        assert(timing_source != nullptr && timing_bytes == bytes);
         assert(static_cast<unsigned char *>(timing_target)[0] == 0xa5);
-        std::memcpy(timing_target, timing_source, timing_bytes);
-        DevicePhaseBufferStorage<threads> expected{};
-        reset_device_phase_buffer(&expected, threads);
-        assert(std::memcmp(timing_target, &expected, bytes) == 0);
+        if (reset_on_entry) {
+            assert(timing_source == nullptr);
+            assert(std::count(trace.begin(), trace.end(), "publish") == 1);
+            const uint32_t generation = runner.submission()->phase_generation;
+            assert(generation != 0);
+            // Simulate a failure before the AICPU gate, leaving valid but
+            // stale records in the allocation. The tail must stay unread.
+            reset_device_phase_buffer(timing_target, threads, generation - 1);
+            device_phase_buffer_header(timing_target)->task_timing_tail_used = 1;
+            device_phase_records(timing_target)[0] = {100, 200};
+            const int before = copies;
+            runner.read_device_wall_ns(0);
+            assert(copies == before + 1 && runner.device_run_timing(0).run_wall_start_cycles == 0);
+            reset_device_phase_buffer(timing_target, threads, generation);
+            device_phase_records(timing_target)[0] = {300, 400};
+            runner.read_device_wall_ns(0);
+            assert(copies == before + 2 && runner.device_run_timing(0).run_wall_start_cycles == 300);
+        } else {
+            // The DMA reader outlives the per-run host snapshot.
+            assert(trace[1] == "publish" && stream_trace[1] == outcome.active->prepared->streams.aicpu);
+            assert(timing_source != nullptr && timing_bytes == bytes);
+            std::memcpy(timing_target, timing_source, timing_bytes);
+            DevicePhaseBufferStorage<threads> expected{};
+            reset_device_phase_buffer(&expected, threads);
+            assert(std::memcmp(timing_target, &expected, bytes) == 0);
+        }
         KernelArgsHelper unread;
         assert(runner.ensure_device_wall_buffer(0, unread) == 0);
         assert(unread.args.device_wall_data_base == 0);

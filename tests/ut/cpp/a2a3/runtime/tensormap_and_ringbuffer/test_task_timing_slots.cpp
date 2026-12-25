@@ -60,7 +60,7 @@ TEST(TaskTimingSlots, BufferResetClearsHeaderAndRecords) {
 
     const DevicePhaseBufferHeader *header = device_phase_buffer_header(&storage);
     EXPECT_EQ(header->task_timing_tail_used, 0u);
-    EXPECT_EQ(header->reserved, 0u);
+    EXPECT_EQ(header->phase_generation, 0u);
 
     const AicpuPhaseRecord *phases = device_phase_records(&storage);
     for (int i = 0; i < aicpu_phase_buffer_slots(kThreads); ++i) {
@@ -72,6 +72,25 @@ TEST(TaskTimingSlots, BufferResetClearsHeaderAndRecords) {
     for (int i = 0; i < task_timing_buffer_slots(kThreads); ++i) {
         EXPECT_EQ(tail[i].dispatch_cycle, kPhaseUnset);
         EXPECT_EQ(tail[i].finish_cycle, 0u);
+    }
+}
+
+TEST(TaskTimingSlots, EntryResetClearsPriorWindowsOnEveryReplay) {
+    constexpr int kThreads = 14;
+    DevicePhaseBufferStorage<kThreads> storage{};
+    for (uint32_t generation : {7u, 7u, 8u}) {
+        storage.header.task_timing_tail_used = 1;
+        storage.header.aicore_work = {123, 456};
+        storage.phases[aicpu_phase_buffer_slots(kThreads) - 1] = {123, 456};
+        storage.tail[task_timing_buffer_slots(kThreads) - 1] = {123, 456};
+
+        reset_device_phase_buffer(&storage, kThreads, generation);
+        EXPECT_EQ(storage.header.phase_generation, generation);
+        EXPECT_EQ(storage.header.task_timing_tail_used, 0u);
+        EXPECT_EQ(storage.header.aicore_work.start_cycle, 0u);
+        EXPECT_EQ(storage.header.aicore_work.end_cycle, 0u);
+        EXPECT_EQ(storage.phases[aicpu_phase_buffer_slots(kThreads) - 1].start_cycle, kPhaseUnset);
+        EXPECT_EQ(storage.tail[task_timing_buffer_slots(kThreads) - 1].dispatch_cycle, kPhaseUnset);
     }
 }
 

@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "common/device_phase.h"
+#include "host/device_phase_request.h"
 #include "common/module_thread_value.h"
 #include "common/strace.h"
 #include "common/unified_log.h"
@@ -708,24 +709,11 @@ int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, cons
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
-// Runtime gate for device-domain phase emission. SIMPLER_DEVICE_STRACE_ENABLE=0
-// suppresses the device (clk=dev) markers so a deployment can profile host and
-// device independently; any other value (or unset) keeps them on. Host-side
-// [STRACE] spans are unaffected — they ride SIMPLER_HOST_STRACE + the log level.
-// Read once and cached (process-lifetime config knob).
-static bool device_profiling_enabled() {
-    static const bool enabled = [] {
-        const char *v = std::getenv("SIMPLER_DEVICE_STRACE_ENABLE");
-        return v == nullptr || std::strcmp(v, "0") != 0;
-    }();
-    return enabled;
-}
-
 // Emit device-domain phase markers (RunWall + its 4 AICPU subdivisions),
 // mirroring the onboard c_api. Phases never stamped (0 ns) are skipped.
 // STRACE_DEV_SPAN_AT self-compiles to nothing when profiling is off.
 static void emit_device_phase_markers(WseHostRunner *runner) {
-    if (!device_profiling_enabled()) return;
+    if (!device_phase_requested(false)) return;
     const uint64_t run_wall_ns = runner->last_device_phase_ns(AicpuPhase::RunWall);
     if (run_wall_ns != 0) {
         STRACE_DEV_SPAN_AT("chip.run.runner_run.device_wall", 0, static_cast<long long>(run_wall_ns), 2);
