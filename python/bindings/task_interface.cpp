@@ -98,6 +98,7 @@ struct PyChipCallable {
 // still own a snapshot. Uncontended submissions share the descriptor storage.
 struct SpmdTaskArgsBuilder {
     std::shared_ptr<SpmdTaskArgs> plan = std::make_shared<SpmdTaskArgs>();
+    bool readonly_window{false};
 
     std::optional<LocalSpmdGroup> prepare_local(
         std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts, std::string token, const PyChipCallable *chip,
@@ -2332,6 +2333,8 @@ void add_spmd_tensor(
     auto &plan = self.edit();
     if (!plan.scalars.empty()) throw std::logic_error("SpmdTaskArgs: cannot add tensor after scalar");
     plan.tensors.push_back(std::move(slot));
+    for (const auto &source : plan.tensors.back().sources)
+        self.readonly_window |= is_readonly_window(source.buffer);
 }
 
 void add_dependencies(TaskArgs &args, const nb::args &deps, bool retain) {
@@ -3606,6 +3609,7 @@ NB_MODULE(_task_interface, m) {
 
     nb::class_<LocalSpmdGroup>(m, "_LocalSpmdGroup");
     nb::class_<SpmdTaskArgsBuilder>(m, "SpmdTaskArgs")
+        .def_ro("_has_readonly_window", &SpmdTaskArgsBuilder::readonly_window)
         .def(
             "_local_group",
             [](const SpmdTaskArgsBuilder &self, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
@@ -3919,6 +3923,13 @@ NB_MODULE(_task_interface, m) {
             }
         )
 
+        .def(
+            "_readonly_window_slots",
+            [](const TaskArgs &self) -> nb::object {
+                if (!self.tensor_usage().readonly_window) return nb::none();
+                return matching_tensor_slots(self, &TaskArgs::TensorUsage::readonly_window);
+            }
+        )
         .def(
             "_host_control_slots",
             [](const TaskArgs &self) {
@@ -5419,7 +5430,8 @@ NB_MODULE(_task_interface, m) {
                uint32_t domain_rank, size_t window_size, uint64_t commit_flag_address, uint32_t workspace_mask,
                const std::string &host_shm_name, uint32_t urma_jetties_per_aiv, uint32_t urma_sq_depth,
                uint32_t ccu_mode, uint32_t rdma_qp_num, uint32_t rdma_base_port, const std::string &rdma_local_ip,
-               bool retain_after_run) {
+               bool retain_after_run, const std::string &host_file_path, uint64_t host_file_offset,
+               uint64_t host_file_device, uint64_t host_file_inode) {
                 if (commit_flag_address == 0 || commit_flag_address % alignof(uint64_t) != 0) {
                     throw std::invalid_argument("comm_alloc_domain_windows: commit flag address is invalid");
                 }
@@ -5429,10 +5441,12 @@ NB_MODULE(_task_interface, m) {
                 CommWorkspaceConfig config{urma_jetties_per_aiv, urma_sq_depth,  ccu_mode,
                                            rdma_qp_num,          rdma_base_port, {}};
                 std::memcpy(config.rdma_local_ip, rdma_local_ip.data(), rdma_local_ip.size());
+                if (host_file_path.find('\0') != std::string::npos) throw std::invalid_argument("invalid file path");
+                const CommHostFile file{host_file_path.c_str(), host_file_offset, host_file_device, host_file_inode};
                 auto [device_ctx, local_window_base, actual_window_size] = self.comm_alloc_domain_windows(
                     comm_handle, allocation_id, rank_ids, domain_rank, window_size, workspace_mask,
                     reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(commit_flag_address)), host_shm_name, &config,
-                    retain_after_run
+                    retain_after_run, host_file_path.empty() ? nullptr : &file
                 );
                 return nb::make_tuple(device_ctx, local_window_base, actual_window_size);
             },
@@ -5441,6 +5455,8 @@ NB_MODULE(_task_interface, m) {
             nb::arg("host_shm_name") = "", nb::arg("urma_jetties_per_aiv") = 1, nb::arg("urma_sq_depth") = 0,
             nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED}, nb::arg("rdma_qp_num") = 1,
             nb::arg("rdma_base_port") = 0, nb::arg("rdma_local_ip") = "", nb::arg("retain_after_run") = false,
+            nb::arg("host_file_path") = "", nb::arg("host_file_offset") = 0, nb::arg("host_file_device") = 0,
+            nb::arg("host_file_inode") = 0,
             "Collectively allocate a fresh per-rank pool for a subset; returns "
             "(device_ctx, local_window_base, actual_window_size) for this rank. The ownership reply is 1 for retained "
             "resources or 2 for a confirmed rejection without resources; zero means no reply. Ownership does not "

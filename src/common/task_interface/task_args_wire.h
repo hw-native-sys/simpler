@@ -76,6 +76,11 @@ struct TensorStorageReference {
 
 inline bool access_permits(const BufferDescriptor &buffer, TensorArgType tag);
 
+inline bool is_readonly_window(const BufferDescriptor &buffer) {
+    return buffer.backend_kind == static_cast<uint8_t>(BackendKind::VMM_WINDOW) &&
+           buffer.access == static_cast<uint8_t>(AccessMode::READ);
+}
+
 // Dependency tags do not authorize the reads and writes declared by the callable.
 inline bool needs_host_grant_check(const BufferDescriptor &buffer, TensorTransfer request) {
     return buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
@@ -122,6 +127,7 @@ public:
     struct TensorUsage {
         bool map{false};
         bool host_control{false};
+        bool readonly_window{false};
         bool device_allocation{false};
         bool device_reference{false};
 
@@ -130,6 +136,7 @@ public:
             const auto kind = static_cast<BackendKind>(t.buffer.backend_kind);
             map |= request == TensorTransfer::MAP;
             host_control |= needs_host_grant_check(t.buffer, request);
+            readonly_window |= is_readonly_window(t.buffer);
             device_allocation |= kind == BackendKind::DEVICE_MALLOC || kind == BackendKind::VMM_WINDOW;
             device_reference |= space == AddressSpace::DEVICE && kind == BackendKind::REMOTE_SIDECAR;
         }

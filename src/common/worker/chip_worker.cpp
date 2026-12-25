@@ -541,6 +541,8 @@ void ChipWorker::init(
         comm_alloc_domain_windows_fn_ = module->required<CommAllocDomainWindowsFn>("comm_alloc_domain_windows");
         comm_alloc_host_domain_windows_fn_ =
             module->optional<CommAllocHostDomainWindowsFn>("comm_alloc_host_domain_windows");
+        comm_alloc_file_domain_windows_fn_ =
+            module->optional<CommAllocFileDomainWindowsFn>("comm_alloc_file_domain_windows");
         comm_release_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_release_domain_windows");
         comm_query_domain_fabric_handle_fn_ =
             module->optional<CommQueryDomainFabricHandleFn>("comm_query_domain_fabric_handle");
@@ -1128,6 +1130,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_query_global_domain_allocation_fn_ = nullptr;
     comm_alloc_domain_windows_fn_ = nullptr;
     comm_alloc_host_domain_windows_fn_ = nullptr;
+    comm_alloc_file_domain_windows_fn_ = nullptr;
     comm_release_domain_windows_fn_ = nullptr;
     comm_query_domain_fabric_handle_fn_ = nullptr;
     comm_abort_domain_windows_fn_ = nullptr;
@@ -3194,7 +3197,7 @@ uint64_t ChipWorker::comm_derive_context(
 std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids, uint32_t domain_rank,
     size_t window_size, uint32_t workspace_mask, uint64_t *ownership_flag, const std::string &host_shm_name,
-    const CommWorkspaceConfig *workspace_config, bool retain_after_run
+    const CommWorkspaceConfig *workspace_config, bool retain_after_run, const CommHostFile *file
 ) {
     require_comm_cleanup_confirmed();
     if (comm_alloc_domain_windows_fn_ == nullptr) {
@@ -3216,6 +3219,9 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     uint64_t device_ctx = 0;
     uint64_t local_window_base = 0;
     size_t actual_window_size = 0;
+    if (file && (!host_shm_name.empty() || !comm_alloc_file_domain_windows_fn_)) {
+        throw std::runtime_error("file windows require an A5 Host URMA domain without a shared memory name");
+    }
     if (!host_shm_name.empty() && comm_alloc_host_domain_windows_fn_ == nullptr) {
         throw std::runtime_error("Host-source communication domains are not supported by this runtime");
     }
@@ -3226,17 +3232,24 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     auto [tracked, inserted] =
         joined_domain_spans_.try_emplace(identity, JoinedDomainAllocation{rank_ids.size(), domain_rank, {}});
     if (!inserted) throw std::runtime_error("communication allocation already tracked");
-    const int rc =
-        host_shm_name.empty() ?
-            comm_alloc_domain_windows_fn_(
-                reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
-                window_size, workspace_mask, &device_ctx, &local_window_base, &actual_window_size, workspace_config
-            ) :
-            comm_alloc_host_domain_windows_fn_(
-                reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
-                window_size, workspace_mask, host_shm_name.c_str(), &device_ctx, &local_window_base,
-                &actual_window_size, workspace_config
-            );
+    int rc;
+    if (file) {
+        rc = comm_alloc_file_domain_windows_fn_(
+            reinterpret_cast<CommHandle>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
+            window_size, workspace_mask, file, &device_ctx, &local_window_base, &actual_window_size, workspace_config
+        );
+    } else if (host_shm_name.empty()) {
+        rc = comm_alloc_domain_windows_fn_(
+            reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
+            window_size, workspace_mask, &device_ctx, &local_window_base, &actual_window_size, workspace_config
+        );
+    } else {
+        rc = comm_alloc_host_domain_windows_fn_(
+            reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
+            window_size, workspace_mask, host_shm_name.c_str(), &device_ctx, &local_window_base, &actual_window_size,
+            workspace_config
+        );
+    }
     const bool owns_allocation =
         rc == 0 || rc == COMM_INITIALIZATION_ABORT_REQUIRED || rc == COMM_RECLAMATION_UNCONFIRMED;
     if (ownership_flag != nullptr) {
@@ -3297,7 +3310,7 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
         }
         register_domain_owner(comm_handle, allocation_id, views);
         const bool joinable =
-            host_shm_name.empty() ||
+            (host_shm_name.empty() && !file) ||
             (retain_after_run && actual_window_size >= window_size &&
              covers_domain_windows(views, rank_ids.size(), device_ctx, local_window_base, actual_window_size));
         if (workspace_mask == 0 && joinable) {

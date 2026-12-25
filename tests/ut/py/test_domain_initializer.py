@@ -19,15 +19,25 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import simpler.worker as worker_mod
+from simpler import FileSource
 from simpler.buffer import AddressSpace
 from simpler.orchestrator import _admit_task_submission
-from simpler.task_interface import ChipCallable, CommBufferSpec, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import (
+    ArgDirection,
+    ChipCallable,
+    CommBufferSpec,
+    DataType,
+    SpmdTaskArgs,
+    TaskArgs,
+    TensorArgType,
+)
 from simpler.worker import Worker
 
 
 @pytest.fixture(params=["a5", "a2a3"])
-def host_domain_worker(request, monkeypatch, native_host_memory):
-    platform = request.param
+def host_domain_worker(request, monkeypatch, native_host_memory, tmp_path):
+    file_window = request.param == "file"
+    platform = "a5" if file_window else request.param
     worker = Worker(
         l2_transport="mailbox",
         level=3,
@@ -46,9 +56,10 @@ def host_domain_worker(request, monkeypatch, native_host_memory):
         def dispatch(*, workers, request_shms, reply_shms, op, allocation_id):
             if op == "release":
                 for chip in workers:
-                    owner = owners.pop((allocation_id, chip))
-                    owner.close()
-                    owner.unlink()
+                    if not file_window:
+                        owner = owners.pop((allocation_id, chip))
+                        owner.close()
+                        owner.unlink()
                 return
             allocations.append(allocation_id)
             for chip in workers:
@@ -57,14 +68,17 @@ def host_domain_worker(request, monkeypatch, native_host_memory):
                 assert identity == allocation_id and rank == chip and count == 2
                 tail = worker_mod._DOMAIN_REQ_HEADER.size + buffer_count * 8 + count * 4
                 name = worker_mod._read_shm_name(request, tail)
-                owners[allocation_id, chip] = native_host_memory(name=name, size=size)
+                if file_window:
+                    assert not name
+                else:
+                    owners[allocation_id, chip] = native_host_memory(name=name, size=size)
                 base = 0x100000 * (chip + 1)
                 response = reply_shms[chip].buf
                 worker_mod._DOMAIN_REPLY_HEADER.pack_into(response, 0, 1, base + size, base, size, buffer_count)
                 struct.pack_into("<2Q", response, worker_mod._DOMAIN_REPLY_HEADER.size, base, base + 64)
 
         monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
-        config = dict(
+        config: dict = dict(
             name="engram",
             members=[0, 1],
             window_size=4096,
@@ -72,6 +86,10 @@ def host_domain_worker(request, monkeypatch, native_host_memory):
             memory_source=AddressSpace.HOST,
             retain_after_run=True,
         )
+        if file_window:
+            path = tmp_path / "table.bin"
+            path.write_bytes(bytes(4096))
+            config.update(workspace_engines=("urma",), sources=dict.fromkeys([0, 1], FileSource(path, nbytes=4096)))
         yield SimpleNamespace(worker=worker, request=config, owners=owners, allocations=allocations)
     finally:
         worker.close()
@@ -117,6 +135,7 @@ def test_close_drains_admitted_host_access(host_domain_worker, retained):
     assert domains[0].freed and not env.owners
 
 
+@pytest.mark.parametrize("host_domain_worker", ["a5", "a2a3", "file"], indirect=True)
 @pytest.mark.parametrize("writing", [True, False], ids=["write", "read"])
 def test_host_window_rejects_device_copy(host_domain_worker, monkeypatch, writing):
     env = host_domain_worker
@@ -133,16 +152,63 @@ def test_host_window_rejects_device_copy(host_domain_worker, monkeypatch, writin
             patch.setattr(native_type, "copy_to", unexpected_copy)
             patch.setattr(native_type, "copy_from", unexpected_copy)
             patch.setattr(window, "shm", None)
+            patch.setattr(env.worker, "create_buffer", lambda *_: pytest.fail("unexpected staging allocation"))
+            message = "file-backed" if "sources" in env.request else r"Buffer\.shm\.buf"
             if writing:
-                with pytest.raises(ValueError, match=r"Buffer\.shm\.buf"):
+                with pytest.raises(ValueError, match=message):
                     orch.copy_to_domain(domain, 0, b"test", buffer="table")
-                with pytest.raises(ValueError, match=r"Buffer\.shm\.buf"):
+                with pytest.raises(ValueError, match=message):
                     env.worker.copy_to(window, staging)
             else:
-                with pytest.raises(ValueError, match=r"Buffer\.shm\.buf"):
+                with pytest.raises(ValueError, match=message):
                     orch.copy_from_domain(domain, 0, 4, buffer="table")
-                with pytest.raises(ValueError, match=r"Buffer\.shm\.buf"):
+                with pytest.raises(ValueError, match=message):
                     env.worker.copy_from(staging, window)
+
+    env.worker.run(env.worker.register(model, kind="orch"))
+
+
+@pytest.mark.parametrize("host_domain_worker", ["file"], indirect=True)
+def test_file_window_checks_task_access_before_dispatch(host_domain_worker, monkeypatch):
+    env = host_domain_worker
+    monkeypatch.setattr(env.worker, "_post_init_register", lambda *args, **kwargs: None)
+    writers = [
+        ChipCallable.build(signature=sig, func_name=f"write{i}", binary=b"x", children=[])
+        for i, sig in enumerate(([ArgDirection.OUT], [ArgDirection.INOUT], []))
+    ]
+
+    handles = [env.worker.register(writer) for writer in writers]
+
+    def model(orch, *_):
+        domain = orch.allocate_domain(**env.request)
+        window = domain.member(0).buffers["table"]
+        tensor = window.tensor((64,), DataType.UINT8)
+        for tag in (TensorArgType.OUTPUT_EXISTING, TensorArgType.INOUT):
+            with pytest.raises(ValueError, match="access"):
+                TaskArgs().add_tensor(tensor, tag)
+        for tag in (TensorArgType.OUTPUT, TensorArgType.NO_DEP):
+            tagged = TaskArgs()
+            tagged.add_tensor(tensor, tag)
+            with pytest.raises(ValueError, match="INPUT tag"):
+                orch.submit_next_level(handles[0], tagged, worker=0)
+            with pytest.raises(ValueError, match="INPUT tag"):
+                orch.submit_next_level_group(handles[0], [tagged], workers=[0])
+            tagged_group = SpmdTaskArgs()
+            tagged_group.add_tensor([tensor], tag)
+            with pytest.raises(ValueError, match="INPUT tag"):
+                orch.submit_next_level_group(handles[0], tagged_group, workers=[0])
+        args = TaskArgs()
+        args.add_tensor(tensor)
+        spmd = SpmdTaskArgs()
+        spmd.add_tensor([tensor])
+        for target, writer in zip(writers, handles):
+            with pytest.raises(ValueError, match="read-only window"):
+                worker_mod._validate_window_inputs(target, args._readonly_window_slots())
+            with pytest.raises(ValueError, match="read-only window"):
+                orch.submit_next_level(writer, args, worker=0)
+            for group in ([args], spmd):
+                with pytest.raises(ValueError, match="read-only window"):
+                    orch.submit_next_level_group(writer, group, workers=[0])
 
     env.worker.run(env.worker.register(model, kind="orch"))
 
@@ -499,11 +565,15 @@ def test_initializer_returned_export_does_not_block_rollback(host_domain_worker,
         traceback.clear_frames(caught.value.__traceback__)
 
 
-def test_initializer_submits_domain_tensor_in_same_orchestration(host_domain_worker, monkeypatch):
+@pytest.mark.parametrize("host_domain_worker", ["a5", "a2a3", "file"], indirect=True)
+def test_host_domain_submits_and_reuses_tensor(host_domain_worker, monkeypatch):
     env = host_domain_worker
     # The host registry is real; intercept device installation and the final native submit.
     monkeypatch.setattr(env.worker, "_post_init_register", lambda *args, **kwargs: None)
-    entry = env.worker.register(ChipCallable.build(signature=[], func_name="consume_table", binary=b"x", children=[]))
+    entry = env.worker.register(
+        ChipCallable.build(signature=[ArgDirection.IN], func_name="consume_table", binary=b"x", children=[])
+    )
+    file_window = "sources" in env.request
     calls, initialized = [], []
 
     def initialize(domain):
@@ -511,13 +581,14 @@ def test_initializer_submits_domain_tensor_in_same_orchestration(host_domain_wor
         initialized.append(domain.domain_id)
 
     def model(orch, *_):
-        domain = orch.get_or_allocate_domain(**env.request, initializer=initialize)
+        domain = orch.get_or_allocate_domain(**env.request, initializer=None if file_window else initialize)
         buffer = domain.member(1).buffers["table"]
         args = TaskArgs()
         args.add_tensor(buffer.tensor((64,), DataType.UINT8), TensorArgType.INPUT)
 
         def native_submit(*call):
-            assert bytes(env.owners[domain.allocation_id, 1].buf[64:128]) == bytes([18]) * 64
+            if not file_window:
+                assert bytes(env.owners[domain.allocation_id, 1].buf[64:128]) == bytes([18]) * 64
             submitted = call[3]
             assert submitted.tensor(0).buffer == buffer.to_descriptor()
             assert submitted.tensor(0).byte_offset == 0
@@ -528,11 +599,17 @@ def test_initializer_submits_domain_tensor_in_same_orchestration(host_domain_wor
         with monkeypatch.context() as patch:
             patch.setattr(orch, "_o", SimpleNamespace(submit_next_level=native_submit))
             orch.submit_next_level(entry, args, worker=1)
+        if len(calls) == 2:
+            domain.release()
+            assert domain.released and not domain.freed
+            released.append(domain)
 
+    released = []
     model_entry = env.worker.register(model, kind="orch")
     for _ in range(2):
         env.worker.run(model_entry)
-    assert len(initialized) == 1 and len(calls) == 2
+    assert len(initialized) == int(not file_window) and len(calls) == 2
+    assert len(env.allocations) == 1 and released[0].freed
     for call in calls:
         assert call[0] == entry.digest
         assert call[1:3] == ("CHIP_CALLABLE", "LOCAL_CHIP")

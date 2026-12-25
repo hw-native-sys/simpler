@@ -38,7 +38,7 @@ from __future__ import annotations
 import contextlib
 import operator
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
@@ -75,6 +75,7 @@ from .task_interface import (
     _validate_remote_sidecar_access,
     get_element_size,
 )
+from .window_source import WindowSource
 from .worker_spec import WorkerTopology
 from .workspace_config import WorkspaceEngines
 
@@ -509,6 +510,7 @@ class Orchestrator:
                 c_args,
                 cpp_worker_id,
                 local_mappings,
+                callable_handle=callable_handle,
                 device_target=target_namespace == "LOCAL_CHIP",
                 mpi_chip=remote_chip,
             )
@@ -753,6 +755,7 @@ class Orchestrator:
                     c_args,
                     worker_ids[g],
                     local_mappings,
+                    callable_handle=callable_handle,
                     device_target=target_namespace == "LOCAL_CHIP",
                     mpi_chip=remote_chips[g],
                 )
@@ -900,7 +903,7 @@ class Orchestrator:
     # duration of the alloc / release handshake)
     # ------------------------------------------------------------------
 
-    def allocate_domain(
+    def allocate_domain(  # noqa: PLR0913 -- domain configuration is keyword-only
         self,
         *,
         name: str,
@@ -913,6 +916,7 @@ class Orchestrator:
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
         bindings: dict | None = None,
+        sources: Mapping[int | WorkerTopology, WindowSource] | None = None,
     ) -> CommDomainHandle:
         """Create a domain using L3 chip ids or L4 ``(node, chip)`` members.
 
@@ -942,12 +946,18 @@ class Orchestrator:
         onboard L3 A2/A3 TMR and A5 TMR or HBG. Local device access uses MTE. For A5 peer
         access, request ``workspace_engines=("urma",)``. For A2/A3 peer access,
         request ``workspace_engines=("sdma",)``.
-        L3 CPU access uses ``Buffer.shm.buf`` and ``domain.buffer_range(name)``.
+        For runtime-allocated Host windows L3 CPU access uses ``Buffer.shm.buf`` and ``domain.buffer_range(name)``.
         ``initializer(domain)`` optionally fills all Host rank windows synchronously
         on the L3 CPU after mapping/registration and before this call returns.
         Only L3 Host-source domains support it. It must return None and may not
         submit tasks, issue Worker/control operations, or release the domain.
         Failure rolls back creation; live CPU exports can defer physical cleanup.
+
+        For A5 Host URMA, map each member ID to a FileSource via ``sources``.
+        Equal source lengths determine ``window_size`` when omitted. Each L2
+        maps the specified range of its existing writable file directly.
+        No L3 shm view or initializer is available. Keep files stable until
+        ``handle.freed`` is true or Worker cleanup completes. Device writes can modify the files.
 
         On L3 wsesim, ``bindings={name: {"source": gm_tensor, "reader_ranks": [...]}}``
         maps existing home-GM pages read-only into selected members instead of allocating.
@@ -973,6 +983,7 @@ class Orchestrator:
             memory_source=memory_source,
             initializer=initializer,
             bindings=bindings,
+            sources=sources,
             reuse=False,
         )
 
@@ -988,10 +999,12 @@ class Orchestrator:
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
         bindings: dict | None = None,
+        sources: Mapping[int | WorkerTopology, WindowSource] | None = None,
     ) -> CommDomainHandle:
         """Return the same live handle on an exact configuration match, otherwise create it.
 
         Member order, full buffer definitions, window request, retention and topology must match.
+        Source file identities and byte ranges must also match.
         A hit neither allocates nor initializes the existing window, even if a
         different ``initializer`` is supplied. The callback is not retained or
         compared as configuration. Recreating a released domain initializes again.
@@ -1007,10 +1020,11 @@ class Orchestrator:
             memory_source=memory_source,
             initializer=initializer,
             bindings=bindings,
+            sources=sources,
             reuse=True,
         )
 
-    def _domain(
+    def _domain(  # noqa: PLR0913 -- shared allocation and reuse contract
         self,
         name,
         members,
@@ -1022,6 +1036,7 @@ class Orchestrator:
         memory_source=AddressSpace.DEVICE,
         initializer=None,
         bindings=None,
+        sources=None,
         reuse,
     ):
         if self._worker is None:
@@ -1037,6 +1052,7 @@ class Orchestrator:
             memory_source=memory_source,
             initializer=initializer,
             bindings=bindings,
+            sources=sources,
         )
 
     def _retain_device_inputs(self, inputs: tuple[tuple[int, TaskArgs], ...]) -> None:
@@ -1121,7 +1137,8 @@ class Orchestrator:
         """Synchronously stage bytes into a Device-source domain.
 
         L3 staging precedes task submission and stays within declared buffer slices.
-        Use `Buffer.shm.buf` and `domain.buffer_range(name)` for Host-source domains.
+        Use `Buffer.shm.buf` and `domain.buffer_range(name)` for runtime-allocated Host windows.
+        File-backed windows have no shared memory view.
         """
         self._copy_domain(handle, domain_rank, bytes(data), buffer, offset, writing=True)
 
@@ -1161,6 +1178,7 @@ class Orchestrator:
             self._worker._use_domain(handle)
         size = len(data) if writing else data
         handle._require_live()
+        handle._require_device_copy()
         absolute = self._global_copy_range(handle, buffer=buffer, offset=offset, nbytes=size)
         handle.member(rank)
         end = absolute + size

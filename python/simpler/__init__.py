@@ -39,6 +39,7 @@ from .workspace_config import CcuConfig, RdmaConfig, SdmaConfig, UrmaConfig
 
 if TYPE_CHECKING:
     from ._registration_scope import WorkerRef
+    from .window_source import FileSource, WindowSource
 
 __all__ = [
     "CcuConfig",
@@ -46,6 +47,8 @@ __all__ = [
     "SdmaConfig",
     "UrmaConfig",
     "DEFAULT_THRESHOLD",
+    "FileSource",
+    "WindowSource",
     "Worker",
     "WorkerRef",
     "WorkerSpec",
@@ -62,6 +65,8 @@ __all__ = [
 
 # name -> (module, attribute). Resolved by __getattr__ on first access.
 _LAZY_ATTRS = {
+    "FileSource": (f"{__name__}.window_source", "FileSource"),
+    "WindowSource": (f"{__name__}.window_source", "WindowSource"),
     "Worker": (f"{__name__}.worker", "Worker"),
     "WorkerRef": (f"{__name__}._registration_scope", "WorkerRef"),
     "RuntimeEnv": (f"{__name__}.task_interface", "RuntimeEnv"),

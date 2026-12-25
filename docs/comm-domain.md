@@ -77,12 +77,14 @@ with orch.allocate_domain(
 Buffer sizes and `window_size` are validated on the orch thread **before** any
 chip-side allocation. Each `CommBufferSpec.nbytes` is a physical allocation size
 and must be a positive multiple of **64 bytes**; `window_size` must also be a
-multiple of 64 covering their sum, so consecutive rank windows stay aligned.
+multiple of 64 covering their sum. These checks align relative slice offsets.
+A file window starts at the specified byte offset. The caller must meet any
+absolute alignment required by its kernel or data type.
 Invalid requests raise `ValueError` without registering a backend allocation.
 The caller (including pypto codegen) supplies the padding. Simpler places buffers
 consecutively in declaration order and never rounds their sizes or offsets.
 For example, a one-element `int32` signal uses `count=1, nbytes=64`; its tensor
-view still has shape `(1,)`. This separates named buffers at cache-line boundaries;
+view still has shape `(1,)`. For an aligned base this separates named buffers at cache-line boundaries;
 concurrent signal slots inside one buffer still require a kernel-defined safe layout.
 
 ### Unified creation and reuse
@@ -120,13 +122,15 @@ one reply per L2, so these domains accept up to 4,096 buffers per rank.
 | Mailbox Device | A `VMM_WINDOW` descriptor | L3 binds the scalar locally. The chip resolves the shared Host Buffer and copies to the device. |
 | Native Direct MPI Device with workspaces | A `REMOTE_SIDECAR` reference to the chip's `VMM_WINDOW` | The target resolves the bound context. Ordinary Buffer copies travel over MPI in chunks of up to 1 MiB. |
 | Direct MPI Fabric Device | A member reference granted at commit | The target resolves the bound context. Domain copies use bounded global-domain control operations. |
-| Host source | A borrowed Host mapping | Access the window via `Buffer.shm.buf` within the slice bounds. The MPI target binds the context for the selected engine. |
+| Runtime-allocated Host source | A borrowed Host mapping | Access the window via `Buffer.shm.buf` within the slice bounds. The MPI target binds the context for the selected engine. |
 
+For A5 file windows each local mailbox L2 borrows a file range. L3 has no shared memory view.
+Direct MPI members cannot use file windows.
 For L3 member metadata, `node_worker_id=-1` denotes the creator's own node.
 
 Handle attributes and context/buffer mappings are read-only metadata by contract;
 reassigning them is unsupported. Configure domains through allocation arguments
-and end ownership through `release()`. Buffer contents remain writable.
+and end ownership through `release()`. File windows and read-only bindings are inputs.
 
 ```python
 # Retained L3 Fabric domain on an initialized Worker.
@@ -292,11 +296,14 @@ fence. L3 staging precedes task submission and must stay inside the
 declared slices, including when `buffer=None`. Native domains stage through
 ordinary Buffer copies. Fabric domains use the global copy path.
 L4 permits bounded whole-window copies. `buffer_range(name)`
-returns the slice's window offset and byte size. `requested_window_size` preserves the request;
-`mapping_size` reports the backend's actual mapping extent. Complete buffer definitions remain available.
+returns the slice's window offset and byte size. `requested_window_size` preserves the request.
+For file windows, `mapping_size` and `actual_window_size` report the logical length
+exposed to URMA. ACL registration can span additional bytes on either end to cover
+whole pages. Other allocated windows report the backend mapping extent.
 
-For Host-source domains, use `Buffer.shm.buf` and `domain.buffer_range(name)` for CPU access.
-Domain copy helpers and `Worker.copy_to` / `Worker.copy_from` reject the mapped device address.
+For runtime-allocated Host windows, use `Buffer.shm.buf` and `domain.buffer_range(name)` for CPU access.
+Domain copy helpers and `Worker.copy_to` / `Worker.copy_from` reject both
+runtime-allocated and file-backed Host windows.
 
 L4 Buffer/Tensor views reach their owning chip through local or remote L3s, preserving canonical
 identity without exposing remote device addresses. Pass an immutable `CommDomainRef` (creator instance,
@@ -329,7 +336,7 @@ and bind the context with `args.add_domain_context(handle, rank)`.
 | `domain_size` | number of ranks in the subset |
 | `device_ctx` | device-side `CommContext` address for this chip. Use `args.add_domain_context(handle, rank)` for MPI tasks |
 | `local_window_base` | base device address of this rank's window |
-| `actual_window_size` | window size actually allocated |
+| `actual_window_size` | accessible window length in bytes |
 | `buffers` | `{buffer_name: Buffer}` for each `CommBufferSpec`, with the transport-specific representation described above |
 
 For Device-source domains, `device_ctx` exposes the local window base. The
@@ -337,7 +344,7 @@ default domain also exposes imported peer windows. On A5, URMA and RDMA domains
 leave peer window slots zero and provide peer MRs in their respective workspaces.
 For Host-source domains, peer access follows the platform rules below. Use `buffers[name].tensor(shapes, dtype)` to pass a local slice to a task.
 
-On both A5 and A2/A3, each owner reserves its POSIX backing before mapping and
+For runtime-allocated Host windows on A5 and A2/A3, each owner reserves its POSIX backing before mapping and
 registering it. If tmpfs lacks space, domain creation fails and the existing
 rollback releases the partial allocation.
 
@@ -346,12 +353,19 @@ rollback releases the partial allocation.
 L3 A5 `tensormap_and_ringbuffer` and `host_build_graph` domains
 accept `memory_source=AddressSpace.HOST` with `workspace_engines=()` for
 synchronous peer MTE reads on PR and DT.
-The default remains `AddressSpace.DEVICE`. Each participating L2 owns independent
+The default remains `AddressSpace.DEVICE`. By default each participating L2 owns independent
 Host shared memory, maps it to its Device, and optionally registers an URMA
 workspace with `workspace_engines=("urma",)` on TMR or HBG. Other Host workspace engines and
 L4 Host domains are rejected before allocation.
 
-The L3 creator accesses the rank's entire Host window through
+For A5 Host URMA, `allocate_domain` and `get_or_allocate_domain` also accept
+`sources={member_id: FileSource(path, offset=..., nbytes=...), ...}`. Each
+L2 maps an existing writable file range. All members must supply the same
+length, which determines `window_size`. A file window has no L3 shared memory
+view and cannot use `initializer` or `bindings`. See
+[using existing files](a5-host-comm-domain.md#use-existing-files-as-windows).
+
+For runtime allocations the L3 creator accesses the rank's entire Host window through
 `domain.member(rank).buffers[name].shm.buf` and selects a named slice with
 `domain.buffer_range(name)`. Its `.tensor(...)` already addresses the named
 slice through the owning Device's mapping. L2 owns allocation and unlink;
@@ -627,8 +641,9 @@ For repeated native domain allocations on one Worker, the following rules apply.
 
 ## 4. Backends
 
-Both backends present the same `ChipDomainContext`; they differ only in how the
-symmetric window is realized:
+The table below covers newly allocated Device windows. Host windows follow the
+[Host allocation rules](#a5-host-source-windows). File windows retain the existing
+file contents and are never zeroed or unlinked by the runtime.
 
 | Aspect | Sim | HCCL (onboard) |
 | ------ | --- | -------------- |
@@ -637,7 +652,7 @@ symmetric window is realized:
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
 | Async-DMA workspace | Inert scratch for address injection, no STARS streams | A2/A3 and A5 Workers own SDMA. Domains own their requested URMA (A5) or RDMA (A3 TMR and A5) resources. |
 
-The window is zero-initialized on both backends so scratch/signal protocols see
+A newly allocated Device window is zero-initialized on both backends so scratch/signal protocols see
 a known starting state (matching the historical static-path contract).
 
 The wipe happens before the window becomes reachable by any peer — before the

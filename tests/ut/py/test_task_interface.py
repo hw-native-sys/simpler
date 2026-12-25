@@ -1439,6 +1439,14 @@ class TestTaskArgs:
         args.add_tensor(host, transfer=TensorTransfer.MAP)
         assert args._host_control_slots() == [1, 3]
         assert args._device_reference_slots() == [2]
+        owner = mint_owner_instance_id()
+        writable = wrap_vmm_window(0x3000, 64, owner, 1).tensor((4,), DataType.INT32)
+        readonly = wrap_vmm_window(0x4000, 64, owner, 2, access=AccessMode.READ).tensor((4,), DataType.INT32)
+        args.add_tensor(writable)
+        assert args._readonly_window_slots() is None
+        replaced = args._with_tensor_views({4: readonly})
+        assert replaced._readonly_window_slots() == [4]
+        assert replaced._with_tensor_views({4: writable})._readonly_window_slots() is None
         args.clear()
         assert args._host_control_slots() == []
         assert args._device_reference_slots() == []

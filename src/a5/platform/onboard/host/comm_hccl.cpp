@@ -154,6 +154,7 @@ struct DomainAllocation {
     std::vector<DomainHostPeerWindow> host_peer_windows;
     bool local_mapped = false;
     void *host_buf = nullptr;
+    size_t host_mapped_bytes = 0;  // Full ACL and mmap range, including any file prefix and tail.
     std::string host_shm_name;
     bool host_shm_owned = false;
     bool host_registered = false;
@@ -1161,7 +1162,7 @@ static int init_urma_workspace(
 
     const aclError size_status = pto::comm::PtoCommGetWorkspaceSize(pto::comm::DmaEngine::URMA, req, &workspace_size);
     if (size_status != ACL_SUCCESS || workspace_size == 0) {
-        LOG_ERROR("[comm rank %d] URMA GetWorkspaceSize rejected configuration", h->rank);
+        LOG_ERROR("[comm rank %d] URMA GetWorkspaceSize rejected configuration: %d", h->rank, int(size_status));
         return COMM_DOMAIN_URMA_INIT_FAILED;
     }
     if (aclrtMalloc(&alloc.urma_workspace_addr, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
@@ -1173,7 +1174,7 @@ static int init_urma_workspace(
         pto::comm::WorkspaceFailurePolicy::Retain
     );
     if (status != ACL_SUCCESS) {
-        LOG_ERROR("[comm rank %d] URMA workspace initialization failed", h->rank);
+        LOG_ERROR("[comm rank %d] URMA workspace initialization failed: %d", h->rank, int(status));
         if (workspace.impl != nullptr) {
             // Keep the partially initialized manager with the domain allocation.
             alloc.urma_workspace = workspace;
@@ -1274,17 +1275,23 @@ static bool close_domain_resources(DomainAllocation &alloc) {
         }
     }
     alloc.host_peer_windows.clear();
-    if (alloc.host_shm_owned) {
+    if (alloc.host_shm_owned || alloc.host_buf != nullptr) {
         if (alloc.host_registered) {
             if (aclrtHostUnregister(alloc.host_buf) != ACL_SUCCESS) return false;
             alloc.host_registered = false;
             alloc.local_buf = nullptr;
         }
         if (alloc.host_buf != nullptr) {
-            if (munmap(alloc.host_buf, alloc.mapping_size) != 0) return false;
+            if (munmap(alloc.host_buf, alloc.host_mapped_bytes) != 0) return false;
             alloc.host_buf = nullptr;
         }
-        if (shm_unlink(alloc.host_shm_name.c_str()) != 0 && errno != ENOENT) return false;
+        if (alloc.host_shm_owned) {
+            if (shm_unlink(alloc.host_shm_name.c_str()) != 0 && errno != ENOENT) return false;
+        } else {
+            LOG_INFO(
+                "[comm rank %d] file window cleanup complete: URMA released, ACL unregistered, unmapped", alloc.rank
+            );
+        }
         alloc.host_shm_owned = false;
     } else if (!release_domain_window(alloc.local_buf, alloc.own_handle, alloc.local_mapped)) {
         return false;
@@ -2349,29 +2356,54 @@ static void advise_host_domain_nohugepage(CommHandle h, void *host, size_t size,
 
 static int prepare_host_domain_window(
     CommHandle h, size_t window_size, const char *host_shm_name, DomainAllocation &alloc,
-    comm_domain_onboard::HostDomainAllocTimings &timings
+    comm_domain_onboard::HostDomainAllocTimings &timings, const CommHostFile *file
 ) {
     const auto local_t0 = std::chrono::steady_clock::now();
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return -1;
     const size_t page = static_cast<size_t>(page_size);
-    if (window_size > std::numeric_limits<size_t>::max() - (page - 1)) return -1;
-    const size_t size = ((window_size + page - 1) / page) * page;
+    const size_t delta = file ? file->offset % page : 0;
+    if (window_size > std::numeric_limits<size_t>::max() - (page - 1) - delta) return -1;
+    const size_t size = ((window_size + delta + page - 1) / page) * page;
     if (size > static_cast<size_t>(std::numeric_limits<off_t>::max())) return -1;
-    alloc.mapping_size = size;
-    alloc.host_shm_name = std::string("/") + host_shm_name;
-    const int fd = shm_open(alloc.host_shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    alloc.host_shm_owned = true;
-    const int reserve_error = posix_fallocate(fd, 0, static_cast<off_t>(size));
-    if (reserve_error != 0) {
-        close(fd);
-        LOG_ERROR("[comm rank %d] Host domain posix_fallocate failed: error=%d", h->rank, reserve_error);
+    alloc.host_mapped_bytes = size;
+    alloc.mapping_size = file ? window_size : size;
+    int fd;
+    off_t start = 0;
+    if (file) {
+        fd = open(file->path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            LOG_ERROR("[comm rank %d] file window open failed: errno=%d", h->rank, errno);
+            return -1;
+        }
+        struct stat info{};
+        if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_dev != file->device || info.st_ino != file->inode ||
+            info.st_size < 0 || file->offset > static_cast<uint64_t>(info.st_size) ||
+            window_size > static_cast<uint64_t>(info.st_size) - file->offset) {
+            close(fd);
+            LOG_ERROR("[comm rank %d] file window identity or range mismatch", h->rank);
+            return -1;
+        }
+        start = static_cast<off_t>(file->offset - delta);
+    } else {
+        alloc.host_shm_name = std::string("/") + host_shm_name;
+        fd = shm_open(alloc.host_shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) return -1;
+        alloc.host_shm_owned = true;
+        const int reserve_error = posix_fallocate(fd, 0, static_cast<off_t>(size));
+        if (reserve_error != 0) {
+            close(fd);
+            LOG_ERROR("[comm rank %d] Host domain posix_fallocate failed: error=%d", h->rank, reserve_error);
+            return -1;
+        }
+    }
+    void *host = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, start);
+    const int map_error = errno;
+    close(fd);
+    if (host == MAP_FAILED) {
+        LOG_ERROR("[comm rank %d] Host domain mmap failed: errno=%d", h->rank, map_error);
         return -1;
     }
-    void *host = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (host == MAP_FAILED) return -1;
     alloc.host_buf = host;
     advise_host_domain_nohugepage(h, host, size, -1);
     const auto reg_t0 = std::chrono::steady_clock::now();
@@ -2382,10 +2414,24 @@ static int prepare_host_domain_window(
     }
     alloc.host_registered = true;
     status = aclrtHostGetDevicePointer(host, &alloc.local_buf, 0);
+    if (status != ACL_SUCCESS || !alloc.local_buf) {
+        LOG_ERROR("[comm rank %d] Host device pointer failed: %d", h->rank, static_cast<int>(status));
+        return -1;
+    }
+    if (file) {
+        auto *base = static_cast<uint8_t *>(alloc.local_buf);
+        alloc.local_buf = base + delta;
+        LOG_INFO(
+            "[comm rank %d] file inode=%llu offset=%llu ACL register=0 get_pointer=0 base=%p bytes=%zu "
+            "URMA start=%p length=%zu",
+            h->rank, static_cast<unsigned long long>(file->inode), static_cast<unsigned long long>(file->offset),
+            static_cast<void *>(base), size, alloc.local_buf, alloc.mapping_size
+        );
+    }
     const auto reg_t1 = std::chrono::steady_clock::now();
     timings.local_prep_ms = comm_domain_onboard::host_domain_elapsed_ms(local_t0, reg_t0);
     timings.local_reg_ms = comm_domain_onboard::host_domain_elapsed_ms(reg_t0, reg_t1);
-    return status == ACL_SUCCESS && alloc.local_buf != nullptr ? 0 : -1;
+    return 0;
 }
 
 static std::string host_prepare_failure_path(CommHandle h, uint64_t allocation_id) {
@@ -2504,9 +2550,42 @@ static int map_host_peer_windows(
     return 0;
 }
 
+static bool validate_file_mrs(const DomainAllocation &alloc) {
+    using pto::comm::urma::UrmaMemInfo;
+    pto::comm::urma::UrmaInfo info{};
+    const auto base = reinterpret_cast<uint64_t>(alloc.urma_workspace.addr);
+    const auto bytes = alloc.urma_workspace.bytes;
+    if (!UrmaDomainReader{}.read(base, info) || info.localMrBase != reinterpret_cast<uint64_t>(alloc.local_buf) ||
+        info.localMrLength != alloc.mapping_size || info.rankCount != static_cast<uint32_t>(alloc.nranks) ||
+        info.layout != pto::comm::urma::UrmaLayout::PER_PEER || !info.rowsPerPeer || info.memPtr < base ||
+        info.memPtr - base > bytes)
+        return false;
+    const uint64_t count = uint64_t{info.rowsPerPeer} * info.rankCount;
+    if (count > (bytes - (info.memPtr - base)) / sizeof(UrmaMemInfo)) return false;
+    std::vector<UrmaMemInfo> regions(count);
+    const auto size = count * sizeof(UrmaMemInfo);
+    if (aclrtMemcpy(regions.data(), size, reinterpret_cast<void *>(info.memPtr), size, ACL_MEMCPY_DEVICE_TO_HOST) !=
+        ACL_SUCCESS)
+        return false;
+    for (uint32_t peer = 0; peer < info.rankCount; ++peer) {
+        const auto first = static_cast<size_t>(peer) * info.rowsPerPeer;
+        const auto address = regions[first].addr;
+        if (!address || (peer == static_cast<uint32_t>(alloc.rank) && address != info.localMrBase)) return false;
+        for (size_t i = first; i < first + info.rowsPerPeer; ++i) {
+            if (regions[i].addr != address || regions[i].len != alloc.mapping_size) return false;
+        }
+        LOG_INFO(
+            "[comm rank %d] file MR peer=%u addr=%p bytes=%zu rows=%u", alloc.rank, peer,
+            reinterpret_cast<void *>(address), alloc.mapping_size, info.rowsPerPeer
+        );
+    }
+    return true;
+}
+
 static int domain_alloc_host(
     CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, size_t rank_count, uint32_t domain_rank,
-    size_t window_size, uint32_t workspace_mask, const char *host_shm_name, DomainAllocation &alloc
+    size_t window_size, uint32_t workspace_mask, const char *host_shm_name, DomainAllocation &alloc,
+    const CommHostFile *file
 ) {
     const auto abort_path = host_prepare_failure_path(h, allocation_id);
     RAIIScopeGuard failure([&] {
@@ -2515,7 +2594,7 @@ static int domain_alloc_host(
     comm_domain_onboard::HostDomainAllocTimings timings{};
     const auto alloc_t0 = std::chrono::steady_clock::now();
     const bool urma = (workspace_mask & comm_workspace_bit(CommWorkspaceKind::URMA)) != 0;
-    int rc = prepare_host_domain_window(h, window_size, host_shm_name, alloc, timings);
+    int rc = prepare_host_domain_window(h, window_size, host_shm_name, alloc, timings, file);
     if (urma && rank_count > 1) {
         // Every rank must have a local window before any rank enters the HCCL collective.
         if (rc == 0) {
@@ -2538,12 +2617,17 @@ static int domain_alloc_host(
     ctx.rankId = domain_rank;
     ctx.rankNum = static_cast<uint32_t>(rank_count);
     ctx.winSize = alloc.mapping_size;
-    ctx.windowsIn[domain_rank] = ctx.windowsOut[domain_rank] = reinterpret_cast<uint64_t>(alloc.local_buf);
+    ctx.windowsIn[domain_rank] = reinterpret_cast<uint64_t>(alloc.local_buf);
+    if (!file) ctx.windowsOut[domain_rank] = ctx.windowsIn[domain_rank];
     if (urma) {
         // Remote MR addresses belong to the URMA workspace, not the local device address space.
         const auto urma_t0 = std::chrono::steady_clock::now();
         const int urma_rc = init_urma_workspace(h, allocation_id, rank_ids, rank_count, domain_rank, alloc);
         if (urma_rc != 0) return urma_rc;
+        if (file && !validate_file_mrs(alloc)) {
+            LOG_ERROR("[comm rank %d] invalid file MR metadata", h->rank);
+            return COMM_DOMAIN_URMA_WORKSPACE_INVALID;
+        }
         timings.urma_init_ms = comm_domain_onboard::host_domain_elapsed_ms(urma_t0, std::chrono::steady_clock::now());
         set_comm_workspace(
             ctx, CommWorkspaceKind::URMA, reinterpret_cast<uint64_t>(alloc.urma_workspace.addr),
@@ -2582,13 +2666,19 @@ static int domain_alloc_host(
 static int allocate_domain_windows(
     CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, size_t rank_count, uint32_t domain_rank,
     size_t window_size, uint32_t workspace_mask, const char *host_shm_name, uint64_t *device_ctx_out,
-    uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config
+    uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config,
+    const CommHostFile *file = nullptr
 ) try {
     if (!h || !rank_ids || !device_ctx_out || !local_window_base_out || !actual_window_size_out) return -1;
     std::lock_guard collective_lock(h->domain_collectives_mutex);
     if (h->destroy_requested) return COMM_DOMAIN_ADMISSION_STOPPED;
-    if (host_shm_name != nullptr) {
-        if (!comm_domain_onboard::valid_host_shm_name(host_shm_name)) return -1;
+    const bool host_source = file || host_shm_name;
+    if (host_source) {
+        if (file) {
+            if (host_shm_name || !file->path || !file->path[0] ||
+                workspace_mask != comm_workspace_bit(CommWorkspaceKind::URMA))
+                return -1;
+        } else if (!comm_domain_onboard::valid_host_shm_name(host_shm_name)) return -1;
         if ((workspace_mask & ~comm_workspace_bit(CommWorkspaceKind::URMA)) != 0)
             return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     }
@@ -2599,7 +2689,7 @@ static int allocate_domain_windows(
         );
         return -1;
     }
-    if (host_shm_name != nullptr && workspace_mask == 0) {
+    if (host_source && workspace_mask == 0) {
         for (size_t rank = 0; rank < rank_count; ++rank) {
             if (rank_ids[rank] >= static_cast<uint32_t>(h->nranks) ||
                 std::find(rank_ids, rank_ids + rank, rank_ids[rank]) != rank_ids + rank)
@@ -2615,7 +2705,7 @@ static int allocate_domain_windows(
         LOG_ERROR("[comm rank %d] alloc_domain: unsupported workspace combination 0x%x", h->rank, workspace_mask);
         return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     }
-    if (urma_requested && !validate_urma_ranks(h, rank_ids, rank_count, host_shm_name != nullptr)) {
+    if (urma_requested && !validate_urma_ranks(h, rank_ids, rank_count, host_source)) {
         return COMM_DOMAIN_URMA_CONFIG_INVALID;
     }
     const CommWorkspaceConfig config =
@@ -2671,7 +2761,7 @@ static int allocate_domain_windows(
                 jetties
             );
             if (rank_count > 1) {
-                if (host_shm_name != nullptr) {
+                if (host_source) {
                     publish_host_prepare_failure(h, host_prepare_failure_path(h, allocation_id));
                 } else {
                     publish_prepare_failure(h, device_prepare_failure_path(h, allocation_id), "Device");
@@ -2694,13 +2784,13 @@ static int allocate_domain_windows(
     alloc->rank_ids.assign(rank_ids, rank_ids + rank_count);
     int rc = -1;
     try {
-        rc = host_shm_name == nullptr ?
+        rc = !host_source ?
                  domain_alloc_via_ipc(
                      h, allocation_id, rank_ids, rank_count, domain_rank, window_size, workspace_mask, alloc.get()
                  ) :
                  domain_alloc_host(
                      h, allocation_id, rank_ids, rank_count, domain_rank, window_size, workspace_mask, host_shm_name,
-                     *alloc
+                     *alloc, file
                  );
     } catch (const std::exception &e) {
         LOG_ERROR("[comm] alloc_domain: exception: %s", e.what());
@@ -2783,6 +2873,18 @@ extern "C" int comm_alloc_host_domain_windows(
     return allocate_domain_windows(
         h, allocation_id, rank_ids, rank_count, domain_rank, window_size, workspace_mask, host_shm_name, device_ctx_out,
         local_window_base_out, actual_window_size_out, workspace_config
+    );
+}
+
+extern "C" int comm_alloc_file_domain_windows(
+    CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, size_t rank_count, uint32_t domain_rank,
+    size_t window_size, uint32_t workspace_mask, const CommHostFile *file, uint64_t *device_ctx_out,
+    uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config
+) {
+    if (!file) return -1;
+    return allocate_domain_windows(
+        h, allocation_id, rank_ids, rank_count, domain_rank, window_size, workspace_mask, nullptr, device_ctx_out,
+        local_window_base_out, actual_window_size_out, workspace_config, file
     );
 }
 
