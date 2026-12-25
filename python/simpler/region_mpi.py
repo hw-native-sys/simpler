@@ -24,10 +24,6 @@ from .region_owner import OwnerRollbackError, RegionOwner
 from .remote_l3_protocol import MAX_INLINE_PAYLOAD_BYTES
 
 
-class RegionRejected(RuntimeError):
-    """The executor confirmed that it rejected this operation."""
-
-
 class Operation(IntEnum):
     OPEN = 1
     CLOSE = 2
@@ -38,6 +34,20 @@ class Operation(IntEnum):
     LOOKUP = 7
     UPLOAD = 8
     DOWNLOAD = 9
+
+
+class RegionExchangeError(RuntimeError):
+    """Request identity comes from the correlated exchange, independent of the diagnostic."""
+
+    def __init__(self, message: str, worker_id: int, operation: Operation, identity: tuple[bytes, int]):
+        super().__init__(message)
+        self.worker_id = worker_id
+        self.operation = operation
+        self.allocation_identity = identity
+
+
+class RegionRejected(RegionExchangeError):
+    """The executor confirmed that it rejected this operation."""
 
 
 _HEADER = struct.Struct("<B8sQ")
@@ -57,19 +67,17 @@ def _name_bytes(name: str) -> bytes:
     return name.encode()
 
 
-def publish_host_buffer(exports: dict, name: str, data, *, writable: bool) -> None:
+def prepare_host_buffer(name: str, data, *, writable: bool) -> tuple[bytes, tuple[memoryview, bool]]:
     """Borrow application storage without importing any address from the parent."""
     key = _name_bytes(name)
     if not isinstance(writable, bool):
         raise TypeError("writable must be bool")
-    if key in exports:
-        raise ValueError("duplicate Region Host buffer name")
-    view = memoryview(data)
-    if "O" in view.format or "P" in view.format:
-        raise ValueError("Host buffers cannot contain object or pointer fields")
-    if not view.c_contiguous or not view.nbytes or (writable and view.readonly):
-        raise ValueError("expected nonempty contiguous storage with the requested access")
-    exports[key] = (view.cast("B"), writable)
+    with memoryview(data) as view:
+        if "O" in view.format or "P" in view.format:
+            raise ValueError("Host buffers cannot contain object or pointer fields")
+        if not view.c_contiguous or not view.nbytes or (writable and view.readonly):
+            raise ValueError("expected nonempty contiguous storage with the requested access")
+        return key, (view.cast("B"), writable)
 
 
 @dataclass(frozen=True)
@@ -195,11 +203,14 @@ class RegionClient:
 
     def _request(self, op, body, expected=0):
         message = _HEADER.pack(op, *self._identity) + body
-        result = self._hub.region_exchange(self._worker_id, message, self._timeout)
+        try:
+            result = self._hub.region_exchange(self._worker_id, message, self._timeout)
+        except (RuntimeError, OSError) as exc:
+            raise RegionExchangeError(str(exc), self._worker_id, op, self._identity) from exc
         if result[:1] == _ERROR:
-            raise RegionRejected(result[1:].decode(errors="replace"))
+            raise RegionRejected(result[1:].decode(errors="replace"), self._worker_id, op, self._identity)
         if result[:1] != _OK or len(result) != expected + 1:
-            raise RuntimeError("malformed MPI Region reply")
+            raise RegionExchangeError("malformed MPI Region reply", self._worker_id, op, self._identity)
         return result[1:]
 
     def open(self):

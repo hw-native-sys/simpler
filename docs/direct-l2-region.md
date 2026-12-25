@@ -52,7 +52,10 @@ worker.register_region_host_buffer("output", destination, writable=True)
 ```
 
 The application owns both objects. The executor holds a contiguous byte view
-until shutdown. Names are unique within this executor and contain 1 to 128
+until shutdown. Before the command loop starts, the Worker owns the views.
+Initialization rollback or closing an unstarted Worker drops them. After
+handoff, the executor retains the views if Region release is unconfirmed.
+Names are unique within this executor and contain 1 to 128
 UTF-8 bytes without NUL. Publishing allows upload. Download requires explicit
 write permission and writable storage. Use ordinary byte or numeric arrays.
 A read-only input may require a temporary copy on B. The application must
@@ -106,6 +109,10 @@ device addresses for the task on B. Never dereference these addresses on A.
   use the existing command tags, with distinct frame types 18 and 19.
   Source, worker, session, sequence and flags are checked before a Region
   reply can wake its caller. Task completions retain their own queue.
+  A thread without an orchestration or control context cannot issue a
+  payload or counter operation. This refusal leaves the Region usable.
+  If the Host or shared-memory budget cannot be determined, MPI task
+  staging admits only the active task.
 - The little-endian body starts with a one-byte operation, eight-byte
   registry nonce and 64-bit transaction. A named copy adds five 64-bit fields
   for buffer ID, generation, Host offset, payload offset and size. This is
@@ -119,6 +126,12 @@ device addresses for the task on B. Never dereference these addresses on A.
   when available and ACL copies otherwise. Use a single writer per counter.
   A wait on A repeats short tests. Its comparison deadline is checked between
   samples, and each in-flight exchange has the MPI session timeout.
+- A Region exchange failure identifies the worker, operation and allocation
+  (session nonce and transaction) independently of the diagnostic text.
+  If a single L2 enters release-only drain, its completion identifies the
+  route for that run. All Direct Regions on that route become unusable.
+  If several routes drain, the Worker blocks new work without attributing
+  the first error to a specific route.
 - A comparison timeout is retryable. A missing exchange reply or invalid
   correlation fails the transport. Never replay an uncertain notification.
   After task failure the draining endpoint accepts release only after

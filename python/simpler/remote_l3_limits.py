@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """SLR3 frame limits shared by extension-free launcher code."""
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
 
@@ -65,10 +67,14 @@ def _available_host_bytes() -> int:
 
 def mpi_staging_limit(ranks: int, pending_bytes: int, *, executor: bool = False, host_routes: int | None = None) -> int:
     """Bound per-route staging by Host storage and the aggregate MPI receipt budget."""
-    available = _available_host_bytes()
-    if executor:
-        shm = os.statvfs("/dev/shm")
-        available = min(available, shm.f_bavail * shm.f_frsize)
+    try:
+        available = _available_host_bytes()
+        if executor:
+            shm = os.statvfs("/dev/shm")
+            available = min(available, shm.f_bavail * shm.f_frsize)
+    except (OSError, ValueError):
+        # Without a memory budget only the active task can be admitted.
+        return 1
     # One maximum frame per slot. Each successor also needs an outstanding receipt.
     slots = available // ((host_routes or ranks) * MAX_FRAME_BYTES)
     receipts = pending_bytes // (ranks * (FRAME_HEADER_BYTES + 1))

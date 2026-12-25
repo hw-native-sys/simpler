@@ -341,6 +341,10 @@ class RefusalReason(str, Enum):
     MPI_SESSION_UNAVAILABLE = "MPI_SESSION_UNAVAILABLE"
 
 
+class _RegionControlContextError(RuntimeError):
+    """This thread has no orchestration or control context for the region."""
+
+
 class MaterializationError(RuntimeError):
     pass
 
@@ -527,6 +531,16 @@ class RegionInstanceRegistry:
                 self._retire(id(instance))
         if errors:
             raise errors[0]
+
+    def record_direct_drain(self, run_scope: object, worker_id: int, error: BaseException) -> bool:
+        """A draining Direct MPI route accepts only CLOSE for all of its Regions."""
+        matched = False
+        for instance in self._iter_run(run_scope):
+            if isinstance(instance.plan, DirectRegionPlan) and instance.worker_id == worker_id:
+                matched = True
+                if instance._data_plane_error is None:
+                    instance._data_plane_error = error
+        return matched
 
     def record_data_plane_failure(self, run_scope: Any, resource_id: int, error: BaseException) -> None:
         resource_id = int(resource_id)

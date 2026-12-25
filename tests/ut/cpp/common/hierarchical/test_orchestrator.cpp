@@ -1379,10 +1379,15 @@ TEST_F(OrchestratorFixture, LostRouteFailsTaskAndRunWaitersWithoutPublishingPhys
     orch.close_run_submission(run_id);
     const auto queued = orch.begin_run();
     orch.close_run_submission(queued);
-    orch.note_l2_draining(run_id);
+    orch.note_l2_draining(run_id, 0);
+    orch.note_l2_draining(run_id, 0);
+    EXPECT_EQ(orch.run_draining_worker(run_id), 0);
+    EXPECT_FALSE(orch.run_draining_worker(queued).has_value());
+    orch.note_l2_draining(run_id, 1);
+    EXPECT_EQ(orch.run_draining_worker(run_id), -1);
     orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost staging receipt")));
-    EXPECT_TRUE(orch.run_l2_draining(run_id));
-    EXPECT_FALSE(orch.run_l2_draining(queued));
+    EXPECT_EQ(orch.run_draining_worker(run_id), -1);
+    EXPECT_FALSE(orch.run_draining_worker(queued).has_value());
     EXPECT_THROW((void)completion->wait(0.0), std::runtime_error);
     EXPECT_THROW(orch.wait_run(run_id), ParentCancelCleanupFailed);
     EXPECT_THROW(orch.wait_run(queued), ParentCancelCleanupFailed);

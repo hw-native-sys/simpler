@@ -432,10 +432,10 @@ and `descriptor_scalars`. `free` and orchestration cleanup remain valid.
 
 L2 endpoint errors own structured fields inside L2, including `region_id`,
 operation, counter address, operand, observed counter, kind, and message. The
-current L3 Host poisoning path does not receive structured cross-level fatal
-metadata; it depends on the wrapper's canonical fatal text format:
-`L3-L2 endpoint error ... region=<id>`. When multiple live regions exist, the
-L3 Host poisons only the region parsed from that text.
+[cross-host Direct MPI path](direct-l2-region.md#protocol-and-lifecycle)
+uses the run's validated draining route to invalidate its Direct Regions.
+For other endpoints, the L3 Host still uses the wrapper's canonical fatal
+text format `L3-L2 endpoint error ... region=<id>` to identify a single region.
 
 A2/A3 TMR carries the first explicit fatal prefix in the run's terminal
 snapshot. Direct MPI providers use the high 32 bits of the opaque region ID

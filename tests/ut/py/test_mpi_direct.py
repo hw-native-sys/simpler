@@ -1435,6 +1435,19 @@ def test_mpi_staging_respects_nested_memory_controller(monkeypatch, entry, mount
         assert limits.mpi_staging_limit(1, limits.MAX_FRAME_BYTES) == 3
 
 
+@pytest.mark.parametrize("executor", [False, True])
+def test_mpi_staging_is_serial_when_memory_budget_is_unknown(monkeypatch, executor):
+    from simpler import remote_l3_limits as limits  # noqa: PLC0415
+
+    monkeypatch.setattr(limits.Path, "read_text", Mock(side_effect=FileNotFoundError))
+    if executor:
+        monkeypatch.setattr(limits, "_available_host_bytes", lambda: 16 * limits.MAX_FRAME_BYTES)
+        monkeypatch.setattr(limits.os, "statvfs", Mock(side_effect=FileNotFoundError))
+    else:
+        monkeypatch.setattr(limits.os, "sysconf", Mock(side_effect=ValueError("unsupported name")))
+    assert limits.mpi_staging_limit(2, limits.MAX_FRAME_BYTES, executor=executor) == 1
+
+
 def test_mpi_staging_grant_accounts_for_local_ranks_shared_memory_and_receipts(monkeypatch):
     from simpler import remote_l3_limits as limits  # noqa: PLC0415
 

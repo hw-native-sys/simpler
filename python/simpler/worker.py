@@ -257,6 +257,7 @@ from .comm_region import (
     RegionInstance,
     RegionInstanceRegistry,
     RegionInstanceState,
+    _RegionControlContextError,
     _resolve_delegated_provider_route,
     materialize_region_instance,
     project_region_allocation_spec,
@@ -6870,8 +6871,7 @@ class Worker:
         self._next_level_worker_ids: list[int] = []
         self._next_level_shms: list[SharedMemory] = []
         self._next_level_pids: list[int] = []
-        self._region_host_exports: dict[bytes, tuple[memoryview, bool]] = {}
-        self._region_exports_sealed = False
+        self._region_host_exports: dict[bytes, tuple[memoryview, bool]] | None = {}
         self._mpi_direct_session: _MpiDirectSessionRuntime | None = None
         self._mpi_direct_worker_ids: list[int] = []
         self._mpi_host_links: dict[int, socket.socket] = {}
@@ -10917,6 +10917,8 @@ class Worker:
         """
         with self._hierarchical_start_cv:
             self._retire_mpi_direct_session_locked()
+            pending_exports, self._region_host_exports = self._region_host_exports, None
+        del pending_exports
         deadline = _monotonic() + _ROLLBACK_GRACEFUL_TIMEOUT_S
 
         with contextlib.suppress(BaseException):
@@ -10988,9 +10990,22 @@ class Worker:
         )
         return True
 
-    def _poison_run_endpoint(self, error: BaseException | None, resources: _RunResources, l2_draining: bool) -> None:
-        if error is not None and not self._poison_spsc_queue_from_endpoint_error(error, resources):
-            self._poison_worker_chip_region_from_endpoint_error(error, resources, l2_draining=l2_draining)
+    def _poison_run_endpoint(
+        self, error: BaseException | None, resources: _RunResources, draining_worker: int | None
+    ) -> None:
+        if error is None:
+            return
+        if draining_worker is not None:
+            # The first exception can belong to a different task than the validated drain.
+            if draining_worker < 0 or self._region_instance_registry.record_direct_drain(
+                resources, draining_worker, error
+            ):
+                self._record_unreclaimable("L2 is draining; no further work is admitted", error)
+                return
+        if not self._poison_spsc_queue_from_endpoint_error(error, resources):
+            self._poison_worker_chip_region_from_endpoint_error(
+                error, resources, l2_draining=draining_worker is not None
+            )
 
     def _poison_worker_chip_region_from_endpoint_error(
         self, exc: BaseException, resources: _RunResources | None = None, *, l2_draining: bool = False
@@ -11196,11 +11211,30 @@ class Worker:
 
     def register_region_host_buffer(self, name: str, data, *, writable: bool = False) -> None:
         """Publish contiguous L2 Host storage before the Direct MPI executor starts."""
-        from .region_mpi import publish_host_buffer  # noqa: PLC0415
+        from .region_mpi import prepare_host_buffer  # noqa: PLC0415
 
-        if self.level != 2 or self._region_exports_sealed:
-            raise RuntimeError("publish Region Host buffers on L2 before entering the command loop")
-        publish_host_buffer(self._region_host_exports, name, data, writable=writable)
+        # Buffer exporters may run application code. Only publication needs the lifecycle lock.
+        key, entry = prepare_host_buffer(name, data, writable=writable)
+        with self._hierarchical_start_cv:
+            if self.level != 2 or self._region_host_exports is None or self._lifecycle is _Lifecycle.CLOSED:
+                refusal = RuntimeError("publish Region Host buffers on L2 before entering the command loop")
+            elif key in self._region_host_exports:
+                refusal = ValueError("duplicate Region Host buffer name")
+            else:
+                self._region_host_exports[key] = entry
+                return
+        # A retained traceback must not pin either the rejected view or the export table.
+        entry[0].release()
+        raise refusal
+
+    def _take_region_host_exports(self) -> dict[bytes, tuple[memoryview, bool]]:
+        """Transfer borrowed views to the executor exactly once."""
+        with self._hierarchical_start_cv:
+            exports = self._region_host_exports
+            if exports is None or self._lifecycle in (_Lifecycle.CLOSED, _Lifecycle.FAILED):
+                raise RuntimeError("Region Host buffers are no longer available")
+            self._region_host_exports = None
+            return exports
 
     def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
         if payload_bytes <= 0:
@@ -17475,7 +17509,9 @@ class Worker:
         if id(self) in _held_control_reservations():
             self._require_no_ordered_cleanup_failure(api)
             return
-        raise RuntimeError(f"Worker.{api}: RegionInstance access requires an active orchestration/control context")
+        raise _RegionControlContextError(
+            f"Worker.{api}: RegionInstance access requires an active orchestration/control context"
+        )
 
     def _require_region_control_before_submit(self, api: str) -> None:
         # A ready-queue task in the same run has no defined order against
@@ -18301,13 +18337,10 @@ class Worker:
             resources = handle._resources
             orch = self._orch
             # Capture the validated child status before releasing or abandoning the native Run.
-            l2_draining = (
-                native_error is not None
-                and orch is not None
-                and self._mpi_direct_session is not None
-                and orch._run_l2_draining(run_id)
-            )
-            if l2_draining and handle._parent_task is not None:
+            draining_worker = None
+            if native_error is not None and orch is not None and self._mpi_direct_session is not None:
+                draining_worker = orch._run_draining_worker(run_id)
+            if draining_worker is not None and handle._parent_task is not None:
                 handle._parent_task.l2_draining = True
             # Constructing the native diagnostic can itself fail. Its type cannot
             # establish that this run has retired or that its mappings can be freed.
@@ -18341,7 +18374,7 @@ class Worker:
 
             cursor = _RunFinalizationCursor(
                 steps=(
-                    ("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, l2_draining)),
+                    ("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, draining_worker)),
                     ("remote_slot_refs", lambda: self._release_active_remote_slot_refs(resources)),
                     ("remote_frees", self._flush_pending_remote_frees),
                     ("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)),
@@ -18933,7 +18966,7 @@ class Worker:
             if attempt is not None:
                 had_live = True  # conservative default if a read below is interrupted
                 cleanup_complete = False
-                detached_registry: tuple[dict, dict, dict] | None = None
+                detached_registry: tuple[dict, dict, dict, dict | None] | None = None
                 try:
                     deferred_native_cleanup_error = self._consume_worker_host_mapped_cleanup_error("close")
                     if result is None and deferred_native_cleanup_error is not None:
@@ -18992,7 +19025,9 @@ class Worker:
                                 self._callable_registry,
                                 self._identity_registry,
                                 self._live_handles,
+                                self._region_host_exports,
                             )
+                            self._region_host_exports = None
                             self._callable_registry = {}
                             self._identity_registry = {}
                             self._live_handles = {}

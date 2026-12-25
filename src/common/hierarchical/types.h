@@ -191,7 +191,8 @@ struct RunState {
     bool submission_closed{false};
     bool submission_failed{false};
     bool cancel_cleanup_failed{false};  // Protected by completion_mu. Resources remain owned until teardown.
-    bool l2_draining{false};            // Protected by completion_mu, independent of which task failed first.
+    // Protected by completion_mu. Empty until a route drains, -1 if multiple routes drain.
+    std::optional<int32_t> draining_worker;
     bool lease_released{false};
     // Protected by completion_mu. Physical ends release execution admission;
     // semantic active_tasks and IO references remain until normal delivery.

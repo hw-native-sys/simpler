@@ -761,8 +761,7 @@ class _ExecutorChannel:
     def start_regions(self, worker) -> None:
         from .region_mpi import RegionService  # noqa: PLC0415
 
-        worker._region_exports_sealed = True
-        self.region_service = RegionService(self._spec, worker._region_host_exports)
+        self.region_service = RegionService(self._spec, worker._take_region_host_exports())
 
     def has_regions(self) -> bool:
         return self.region_service is not None and bool(self.region_service.owners)
@@ -775,7 +774,6 @@ class _ExecutorChannel:
             errors.append(RuntimeError("unreleased MPI Regions"))
             return False
         self.region_service.views.clear()
-        worker._region_host_exports.clear()
         return True
 
     def _region_request(self, decoded, *, active: bool) -> bool:
@@ -1314,7 +1312,9 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         fatal_error = exc
         request_failure(exc)
     if "direct_regions" in kwargs and not channel.finish_regions(worker, cleanup_errors):
-        fatal_error = _UnconfirmedExecutorDrain("MPI Region shutdown before confirmed release")
+        drain_error = _UnconfirmedExecutorDrain("MPI Region shutdown before confirmed release")
+        drain_error.__cause__ = fatal_error
+        fatal_error = drain_error
     failures = [cleanup_failure("command-loop buffer release", exc) for exc in cleanup_errors]
     if fatal_error is None:
         fatal_error = next((exc for exc in cleanup_errors if not isinstance(exc, Exception)), None)
@@ -1339,8 +1339,11 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     if reporter is not None:
         reporter.finish(failures)
     if isinstance(fatal_error, _UnconfirmedExecutorDrain) and (failure is None or not failure.requested.is_set()):
-        print(str(fatal_error), file=sys.stderr, flush=True)
-        os._exit(124)
+        try:
+            traceback.print_exception(type(fatal_error), fatal_error, fatal_error.__traceback__)
+            sys.stderr.flush()
+        finally:
+            os._exit(124)
     if fatal_error is not None:
         raise fatal_error
     return 1 if failures else 0

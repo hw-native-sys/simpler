@@ -221,7 +221,9 @@ void Worker::init() {
         [this](WorkerCompletion completion) {
             // A validated drain survives a lost Host-stage close, which cannot certify physical END.
             if (completion.l2_draining) {
-                orchestrator_.note_l2_draining(allocator_.slot_state(completion.task_slot)->run_id);
+                orchestrator_.note_l2_draining(
+                    allocator_.slot_state(completion.task_slot)->run_id, completion.worker_id
+                );
             }
             if (completion.execution_unconfirmed) {
                 // Route shutdown is a local event. Retain the run, ring slots

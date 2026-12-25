@@ -1365,8 +1365,8 @@ class Orchestrator:
     def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
         return bool(self._o._run_cancel_cleanup_failed(run_id))
 
-    def _run_l2_draining(self, run_id: int) -> bool:
-        return bool(self._o._run_l2_draining(run_id))
+    def _run_draining_worker(self, run_id: int) -> int | None:
+        return self._o._run_draining_worker(run_id)
 
     def _release_run(self, run_id: int) -> None:
         self._o._release_run(run_id)

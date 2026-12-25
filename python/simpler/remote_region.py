@@ -91,7 +91,8 @@ class _DirectRegion(RegionInstance):
             # registry sweep. Only L2 knows which VMM stages can be retried.
             return exc
         except BaseException as exc:
-            self._release_receipt.failed = True
+            terminal = self._record_terminal_release("Direct MPI CLOSE outcome unknown")
+            terminal.__cause__ = exc
             return exc
         self._release_receipt.committed = True
         return None
