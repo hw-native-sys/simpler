@@ -679,7 +679,7 @@ def test_fabric_window_mapping_protects_its_owner_until_retirement(monkeypatch, 
             _release_fn=lambda released: live.pop(released.name),
         )
         domain._fabric_windows = ((bytes(128), 4096, 3),)
-        domain._request_scope, domain._config = worker._domain_request_scope, object()
+        domain._config = object()
         live[domain.name] = domain
         exported = worker.export_comm_domain_window(domain, 0)
         with closing(DomainWindowMapping(exported)) as mapping:

@@ -1409,11 +1409,6 @@ class CommDomainHandle:
         "_ccu_registrations",
         "_ccu_registration_lock",
         "_ccu_registration_failed",
-        "_request_scope",
-        "_request_lock",
-        "_request_owner",
-        "_request_required",
-        "_request_error",
     )
 
     def __init__(  # noqa: PLR0913 -- preserve the L3 and legacy L4 constructor keywords
@@ -1448,11 +1443,6 @@ class CommDomainHandle:
         self._ccu_registrations = {}
         self._ccu_registration_lock = threading.RLock()
         self._ccu_registration_failed = False
-        self._request_scope = None
-        self._request_lock = threading.RLock()
-        self._request_owner = None
-        self._request_required = False
-        self._request_error = None
         # Cleanup and dispatch keep the backend routes even when the public member IDs are sparse.
         self._node_slots = tuple(member.node_worker_id for member in members)
         self._worker_slots = self.workers = tuple(workers)
@@ -1490,21 +1480,6 @@ class CommDomainHandle:
         self._freed = False
         self._ref = ref
         self.requested_window_size = self.mapping_size if requested_window_size is None else int(requested_window_size)
-
-    def request(self) -> contextlib.AbstractContextManager:
-        """Exclusively own a retained domain across copies and multiple Runs.
-
-        Enter outside an orchestration callback, on the thread driving those
-        Runs. Exit waits for this domain's accepted Runs, including on a body
-        exception. Concurrent and nested requests fail immediately. After the
-        first request, further data access requires a request scope.
-        """
-        self._require_ready()
-        if self.borrowed or self._request_scope is None:
-            raise RuntimeError("domain requests require the creating Worker")
-        if not self.retain_after_run:
-            raise RuntimeError("domain requests require retain_after_run=True")
-        return self._request_scope(self)
 
     def get_or_register_ccu(self, callable_handle: CallableHandle, *, ccu_id: int, worker: int):
         """Register a kernel on a domain member without launching it.
@@ -1596,20 +1571,18 @@ class CommDomainHandle:
     def released(self) -> bool:
         """True once release has been accepted (including ``with`` exit).
 
-        Backend memory may still be alive — it is freed by the Worker after
-        DAG drain at end-of-run.  Use this to gate further indexing /
-        submission, not to assert physical teardown (use ``freed`` for that).
+        The Worker keeps the window alive for all accepted uses. Check
+        ``freed`` to confirm physical reclamation.
         A release refused because of live Host CPU exports leaves this false.
         """
         return self._released
 
     @property
     def freed(self) -> bool:
-        """True once the backend ``comm_release_domain_windows`` has executed.
+        """True once the Worker confirms physical reclamation.
 
-        Flips after the owning run's fence and physical release. Releasing a
-        retained handle after run completion frees it synchronously. An ``orch_fn``
-        will never observe ``True`` for a handle it released within the same run.
+        All accepted uses must reach their fences first. An ``orch_fn`` will
+        never observe ``True`` for a handle it released within the same run.
         """
         return self._freed
 
@@ -1674,11 +1647,12 @@ class CommDomainHandle:
     def release(self) -> None:
         """Mark this handle for collective release.
 
-        Inside an orch function, this is a non-blocking mark — the actual
-        backend ``comm_release_domain_windows`` runs after
-        the owning run's completion wait so that tasks already submitted with
-        this domain's ``device_ctx`` see live memory through execution.
-        Serial release after run completion frees a retained domain immediately.
+        Coordinate release across threads sharing the owning handle. Even
+        outside a callback, release can return with ``released=True`` and
+        ``freed=False`` while accepted runs still use the window. Wait for
+        those runs with ``RunHandle.result()`` and check ``freed``. With all
+        uses retired, a first successful release frees the window synchronously.
+
         Host CPU arrays and memoryviews must be dropped first. Live exports
         raise ``BufferError`` without marking the domain released; retry after
         dropping them. Accepted release prevents new CPU exports immediately.
@@ -1686,11 +1660,9 @@ class CommDomainHandle:
         Once release is accepted, indexing raises and the handle cannot be
         used for new submissions. If all ranks defer release
         (``CommTeardownDeferred``), views stay revoked; retry ``release()`` or
-        ``worker.close()`` after active uses retire. Repeated ``release()`` is a
-        no-op after successful reclamation or an accepted in-callback mark, and
-        after a terminal cleanup failure it returns without re-running backend
-        teardown; check ``freed`` for physical reclamation, while unconfirmed
-        cleanup obligations remain tracked for ``Worker.close()``.
+        ``worker.close()`` after active uses retire. Repeated ``release()``
+        does not drain pending runs or retry a terminal cleanup failure.
+        The Worker tracks unconfirmed cleanup for ``Worker.close()``.
         """
         if self._initializing:
             raise RuntimeError("cannot release a domain from its initializer")

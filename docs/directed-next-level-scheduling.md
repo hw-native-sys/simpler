@@ -63,12 +63,12 @@ the arguments for logical rank `i` from the list or template.
 
 On A3 and A5, a Direct MPI L3 using `host_build_graph` applies the same
 checks to adjacent runs with one task per participating chip. Each L2
-must have staging capacity for the successor. A retained Device domain
-request can mix singles and groups. Groups accept a list of `TaskArgs`
-or a `GroupTaskArgs` template. A group that needs chunked Host staging
-or a first-use Host FD stays at the FIFO head until normal dispatch.
-The scheduler checks the entire group before it reserves any target for
-early preparation.
+must have staging capacity for the successor. Adjacent runs can alternate
+between singles and groups on the same retained Device domain. Groups
+accept a list of `TaskArgs` or a `GroupTaskArgs` template. A group that
+needs chunked Host staging or a first-use Host FD stays at the FIFO head
+until normal dispatch. The scheduler checks the entire group before it
+reserves any target for early preparation.
 
 ## Invariants
 

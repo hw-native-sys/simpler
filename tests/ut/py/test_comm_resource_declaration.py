@@ -187,17 +187,18 @@ def test_ordered_activation_requires_retained_resources_without_a_declaration(pl
         "dispatched",
         "unbound",
         "mixed",
+        "passive",
         "borrowed",
         "foreign-owner",
-        "outside-request",
+        "detached",
         "tm",
     ],
 )
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
-def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case, platform):
+def test_direct_mpi_ordered_activation_requires_one_retained_device_use(case, platform):
     runtime = "tensormap_and_ringbuffer" if case == "tm" else "host_build_graph"
     worker = Worker(WorkerSpec(3), platform=platform, runtime=runtime)
-    topology = SimpleNamespace(controller_level=4 if case in {"nested", "dispatched"} else 3)
+    topology = SimpleNamespace(controller_level=4 if case in {"nested", "dispatched", "borrowed", "detached"} else 3)
     worker._mpi_direct_session = SimpleNamespace(topology=topology)
     worker._mpi_direct_worker_ids = [0, 1]
     native = Mock()
@@ -219,17 +220,17 @@ def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case
     domain._config = DomainConfig.capture(
         (0, 1), 64, (), True, (), memory_source=source, workspace_engines=("rdma",) if case == "workspace" else ()
     )
-    worker._live_global_domains[domain.name] = domain
-    resources.live_global_domains[domain.name] = domain
-    if case != "outside-request":
-        resources.request_domains.add(domain)
-    worker._retain_backing(resources, (worker._owner_instance_id, 71, 1 if case == "stale" else 2), domain)
+    if case != "detached":
+        worker._live_global_domains[domain.name] = domain
+    if case != "passive":
+        resources.live_global_domains[domain.name] = domain
+    worker._retain_backing(resources, (owner, 71, 1 if case == "stale" else 2), domain)
     if case == "released":
         domain._released = True
     if case == "mixed":
         worker._retain_backing(resources, 3, CommDomainHandle(name="local", allocation_id=3, _release_fn=None))
 
-    resources.parent_dispatch = case in {"dispatched", "unbound"}
+    resources.parent_dispatch = case in {"dispatched", "unbound", "borrowed", "detached"}
     worker._seal_comm_resources(7, resources)
 
     eligible = case in {"device", "dispatched"}
@@ -237,10 +238,8 @@ def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case
     native._seal_run_resources.assert_called_once_with(7, [], False, eligible, identity)
 
 
-def test_parent_dispatch_scopes_only_the_childs_own_window():
+def test_parent_dispatch_tracks_the_childs_window_per_run():
     worker = Worker(WorkerSpec(3), platform="a2a3", runtime="host_build_graph")
-    resources = _RunResources(parent_dispatch=True)
-    worker._building_run_resources = resources
     domain = CommDomainHandle(
         name="peer",
         workers=(0, 1),
@@ -250,18 +249,19 @@ def test_parent_dispatch_scopes_only_the_childs_own_window():
         retain_after_run=True,
         _release_fn=lambda _h: None,
     )
-    domain._request_required = True
-    with _callback_run(7, worker), pytest.raises(RuntimeError, match="requires domain.request"):
-        worker._use_domain(domain)
     worker._live_global_domains[domain.name] = domain
+    first = _RunResources(parent_dispatch=True)
+    second = _RunResources(parent_dispatch=True)
     try:
-        with _callback_run(7, worker):
-            worker._use_domain(domain)
-            assert resources.request_domains == {domain}
-            assert domain._run_uses[id(resources)] is resources
-        with pytest.raises(RuntimeError, match="requires domain.request"):
-            worker._use_domain(domain)
+        for run_id, resources in enumerate((first, second), start=1):
+            worker._building_run_resources = resources
+            with _callback_run(run_id, worker):
+                worker._use_domain(domain)
+        assert domain._run_uses == {id(first): first, id(second): second}
+        worker._retire_run_domains(first)
+        assert domain._run_uses == {id(second): second}
+        worker._retire_run_domains(second)
+        assert not domain._run_uses
     finally:
         worker._building_run_resources = None
         worker._live_global_domains.clear()
-        domain._run_uses.clear()

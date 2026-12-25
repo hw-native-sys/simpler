@@ -12,7 +12,6 @@ import re
 import struct
 import sys
 from collections import deque
-from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -249,35 +248,34 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
             worker.run(worker.register(read, kind="orch"))
             return struct.unpack(f"<{count}f", values[0])
 
-        with device.request() if mpi and device is not None else nullcontext():
+        if device is not None:
+            worker.run(worker.register(initialize_outputs, kind="orch"))
+        run_gather_entry = worker.register(run_gather, kind="orch")
+        second_entry = worker.register(partial(run_gather, slot=1), kind="orch")
+        for value in (1.0, 5.0):
+            if "host" in state:
+                fill_tables(state["host"], value)
+            pending = worker.submit(run_gather_entry)
+            following = worker.submit(second_entry) if depth == 2 else None
+            pending.wait()
+            if following is not None:
+                following.wait()
+            assert initializer_calls == 1
+            host, device = state["host"], state.get("device")
+            windows = [host.member(rank).buffers["table"].shm for rank in range(2)]
+            assert all(bytes(window.buf[:prefix]) == bytes(prefix) for window in windows)
             if device is not None:
-                worker.run(worker.register(initialize_outputs, kind="orch"))
-            run_gather_entry = worker.register(run_gather, kind="orch")
-            second_entry = worker.register(partial(run_gather, slot=1), kind="orch")
-            for value in (1.0, 5.0):
-                if "host" in state:
-                    fill_tables(state["host"], value)
-                pending = worker.submit(run_gather_entry)
-                following = worker.submit(second_entry) if depth == 2 else None
-                pending.wait()
-                if following is not None:
-                    following.wait()
-                assert initializer_calls == 1
-                host, device = state["host"], state.get("device")
-                windows = [host.member(rank).buffers["table"].shm for rank in range(2)]
-                assert all(bytes(window.buf[:prefix]) == bytes(prefix) for window in windows)
-                if device is not None:
-                    for rank, data in enumerate((value + 1.0, value)):
-                        for name, expected in (("out", data), ("result", data + 1.0)):
-                            for slot in range(depth):
-                                assert read_device(rank, name, slot) == (expected,) * count, (
-                                    rank,
-                                    name,
-                                    slot,
-                                )
-                else:
-                    offset, _ = host.buffer_range("out")
-                    assert struct.unpack_from(f"<{count}f", windows[0].buf, offset) == (value,) * count
+                for rank, data in enumerate((value + 1.0, value)):
+                    for name, expected in (("out", data), ("result", data + 1.0)):
+                        for slot in range(depth):
+                            assert read_device(rank, name, slot) == (expected,) * count, (
+                                rank,
+                                name,
+                                slot,
+                            )
+            else:
+                offset, _ = host.buffer_range("out")
+                assert struct.unpack_from(f"<{count}f", windows[0].buf, offset) == (value,) * count
         with pytest.raises(RuntimeError, match="belongs to L2"):
             windows[0].unlink()
         with windows[0].buf[prefix : prefix + nbytes] as exported:
@@ -288,8 +286,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
         host.release()
         assert host.freed and all(window.buf is None for window in windows)
         if device is not None:
-            with device.request() if mpi else nullcontext():
-                assert read_device(1, "out") == (5.0,) * count
+            assert read_device(1, "out") == (5.0,) * count
             device.release()
     except BaseException:
         try:

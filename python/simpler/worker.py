@@ -5616,7 +5616,6 @@ class _RunResources:
     remote_slot_refs: list[_RemoteSlotRefClaim | RemoteBufferHandle] = field(default_factory=list)
     live_domains: dict[str, CommDomainHandle] = field(default_factory=dict)
     parent_dispatch: bool = False
-    request_domains: set[CommDomainHandle] = field(default_factory=set)
     ccu_domains: dict[int, CommDomainHandle] = field(default_factory=dict)
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
     pending_release_domains: list[CommDomainHandle] = field(default_factory=list)
@@ -10780,15 +10779,12 @@ class Worker:
                 self._publish_domain_ids(handle)
                 handle._ccu_register_fn = self._get_or_register_domain_ccu
                 handle._use_fn = self._use_domain
-                handle._request_scope = self._domain_request_scope
-                self._use_domain(handle, config=config)
+                self._use_domain(handle)
                 self._initialize_domain(handle, initializer)
                 handle._config = config
-                if mixed:
-                    handle._request_required = config.retain_after_run
-                    if config.retain_after_run:
-                        with self._domain_lifetime_mu:
-                            self._retained_domain_backings[self._domain_provenance_key(handle)] = handle
+                if mixed and config.retain_after_run:
+                    with self._domain_lifetime_mu:
+                        self._retained_domain_backings[self._domain_provenance_key(handle)] = handle
                 return handle
             except BaseException as creation_error:
                 # The backend live table also owns partially committed allocations. Close the
@@ -10803,110 +10799,6 @@ class Worker:
                     except BaseException as cleanup_error:
                         raise creation_error from cleanup_error
                 raise
-
-    def _owns_dispatched_domain(self, handle: CommDomainHandle) -> bool:
-        # A remote L3 has no submitting user thread outside its callback.
-        # Each bound dispatch supplies its own lifetime for child-owned windows.
-        resources = self._building_run_resources
-        return (
-            self.level == 3
-            and resources is not None
-            and resources.parent_dispatch
-            and _callback_frame_for(self) is not None
-            and self._live_global_domains.get(handle.name) is handle
-            and not handle.borrowed
-        )
-
-    @staticmethod
-    def _check_domain_request(handle: CommDomainHandle, *, allow_idle: bool = False) -> None:
-        with handle._request_lock:
-            if handle._request_error is not None:
-                raise RuntimeError(f"domain {handle.name!r} request cleanup is unconfirmed") from handle._request_error
-            owner = handle._request_owner
-            if owner is not None and owner != threading.get_ident():
-                raise RuntimeError(f"domain {handle.name!r} belongs to another active request")
-            if handle._request_required and owner is None and not allow_idle:
-                raise RuntimeError(f"domain {handle.name!r} data access requires domain.request()")
-
-    def _drain_domain_request_runs(self, domain: CommDomainHandle) -> None:
-        with self._hierarchical_start_cv:
-            handles = tuple(
-                handle
-                for handle in self._accepted_run_handles
-                if domain in handle._resources.request_domains
-                or any(
-                    table.get(domain.name) is domain
-                    for table in (handle._resources.live_domains, handle._resources.live_global_domains)
-                )
-            )
-        first_terminal: BaseException | None = None
-        first_deferred_interrupt: BaseException | None = None
-        first_deferred: CommTeardownDeferred | None = None
-        for handle in handles:
-            while True:
-                try:
-                    handle.wait()
-                    break
-                except CommTeardownDeferred as error:
-                    if first_deferred is None:
-                        first_deferred = error
-                    break
-                except BaseException as error:  # noqa: BLE001 -- drain every accepted use before unwinding
-                    if _is_deferred_join_interrupt(error):
-                        if first_deferred_interrupt is None:
-                            first_deferred_interrupt = error
-                    elif first_terminal is None:
-                        first_terminal = error
-                    with self._hierarchical_start_cv:
-                        if isinstance(error, Exception) or handle not in self._accepted_run_handles:
-                            break
-        if first_terminal is not None:
-            raise first_terminal
-        if first_deferred_interrupt is not None:
-            raise first_deferred_interrupt
-        if first_deferred is not None:
-            raise first_deferred
-
-    @contextlib.contextmanager
-    def _domain_request_scope(self, handle: CommDomainHandle):
-        if _callback_frame_for(self) is not None:
-            raise RuntimeError("domain.request() must surround Runs, outside their orchestration callback")
-        with self._operation_lease("domain.request"):
-            with self._domain_serialization(), handle._request_lock:
-                handle._require_ready()
-                self._require_no_ordered_cleanup_failure("domain.request")
-                if self.live_domains.get(handle.name) is not handle:
-                    raise ValueError("domain.request() requires this Worker's live owned domain")
-                self._check_domain_request(handle, allow_idle=True)
-                if handle._request_owner is not None:
-                    raise RuntimeError("nested domain requests are not supported")
-                handle._request_required = True
-                handle._request_owner = threading.get_ident()
-            request_failed = False
-            try:
-                self._drain_domain_request_runs(handle)
-                handle._require_ready()
-                yield handle
-            except BaseException:
-                request_failed = True
-                raise
-            finally:
-                try:
-                    self._drain_domain_request_runs(handle)
-                except CommTeardownDeferred:
-                    if not request_failed:
-                        raise
-                except BaseException as error:
-                    if _is_deferred_join_interrupt(error):
-                        if not request_failed:
-                            raise
-                    else:
-                        with handle._request_lock:
-                            handle._request_error = error
-                        raise
-                finally:
-                    with handle._request_lock:
-                        handle._request_owner = None
 
     def _supports_early_domain_use(self, config: DomainConfig) -> bool:
         if not config.retain_after_run or config.workspace_engines:
@@ -10949,12 +10841,10 @@ class Worker:
         ):
             return None
         domain = next(iter(resources.live_global_domains.values()))
-        # Idle windows may also be pinned for L2 teardown. Require actual
-        # use by a bound parent dispatch or a standalone L3 request. The
-        # child owns its window and pins the exact generation for each Run.
+        # A live use and a matching backing are both required. An idle window
+        # pinned for L2 teardown alone does not appear in live_global_domains.
         if (
-            domain not in resources.request_domains
-            or self._live_global_domains.get(domain.name) is not domain
+            self._live_global_domains.get(domain.name) is not domain
             or domain.borrowed
             or domain.released
             or domain.freed
@@ -11017,9 +10907,8 @@ class Worker:
         assert orch is not None
         orch._set_comm_execution_fence(allocation_id, active)
 
-    def _use_domain(self, handle, *, config=None, _allow_idle_request=False) -> None:
+    def _use_domain(self, handle: CommDomainHandle) -> None:
         handle._require_ready()
-        self._check_domain_request(handle, allow_idle=_allow_idle_request or self._owns_dispatched_domain(handle))
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
         if resources is not None:
             self._record_domain_use(handle, resources)
@@ -11039,8 +10928,6 @@ class Worker:
         with resources.domain_lock:
             table = resources.live_domains if local else resources.live_global_domains
             table[handle.name] = handle
-            if handle._request_owner is not None or self._owns_dispatched_domain(handle):
-                resources.request_domains.add(handle)
             if not handle.retain_after_run:
                 resources.requires_ordered_cleanup = True
         release = self._release_domain_handle if local else self._release_global_domain_handle
@@ -11092,15 +10979,14 @@ class Worker:
             if state.eligible_worker_ids and slot not in state.eligible_worker_ids:
                 raise ValueError("CCU callable must be available on the target worker")
             key = (worker, callable_handle.digest, ccu_id)
-            with domain._request_lock, domain._ccu_registration_lock:
+            with domain._ccu_registration_lock:
                 if key in domain._ccu_registrations:
                     binding = domain._ccu_registrations[key]
                     binding.require_live(self)
                     self._use_domain(domain)
                     return binding
-            with self._control_admission("get_or_register_ccu"), domain._request_lock, domain._ccu_registration_lock:
+            with self._control_admission("get_or_register_ccu"), domain._ccu_registration_lock:
                 domain._require_ready()
-                self._check_domain_request(domain)
                 if domain._ccu_registration_failed:
                     raise RuntimeError("CCU registration cleanup is unconfirmed; domain cannot be reused")
                 if key not in domain._ccu_registrations:
@@ -11305,7 +11191,7 @@ class Worker:
     def _retain_mpi_chip_domains(self, worker_id: int) -> None:
         # An L2 refuses unmap while any task is prepared or running, even a
         # task with only Host arguments. This protects the physical window
-        # without authorizing access or joining a different domain request.
+        # without registering a task binding for the window.
         resources = self._building_run_resources
         if resources is None:
             return
@@ -11320,9 +11206,8 @@ class Worker:
             with self._hierarchical_start_cv:
                 if self._domain_window_has_exports_locked(handle):
                     raise BufferError("external domain window exports must retire before release")
-            self._check_domain_request(handle, allow_idle=True)
             if not handle.released and not handle._initialization_failed:
-                self._use_domain(handle, _allow_idle_request=True)
+                self._use_domain(handle)
             yield
 
     def _domain_window_has_exports_locked(self, handle: CommDomainHandle) -> bool:
@@ -11347,7 +11232,6 @@ class Worker:
         with (
             self._operation_lease("export_comm_domain_window"),
             self._domain_serialization(),
-            handle._request_lock,
             self._hierarchical_start_cv,
         ):
             if self._lifecycle is not _Lifecycle.READY:
@@ -11356,7 +11240,6 @@ class Worker:
             if table.get(handle.name) is not handle or not handle.retain_after_run:
                 raise ValueError("window export requires a live retained communication domain owned by this Worker")
             handle._require_live()
-            self._check_domain_request(handle, allow_idle=True)
             member = handle.member(operator.index(domain_rank))
             if not handle._fabric_windows:
                 raise ValueError("window export requires an A3 Fabric communication domain")
@@ -11432,7 +11315,7 @@ class Worker:
                         )
                     return state.borrowed_handle
             if context_domains is None:
-                self._use_domain(handle, _allow_idle_request=_callback_frame_for(self) is None)
+                self._use_domain(handle)
             else:
                 context_domains.append(handle)
             return handle
@@ -14288,10 +14171,6 @@ class Worker:
     def _use_domains(self, domains: dict[CommDomainHandle, None]) -> None:
         if not domains:
             return
-        # Request admission is serialized with submission. Check every owner
-        # before publishing the first use, including domains only named by scalars.
-        for handle in domains:
-            self._check_domain_request(handle, allow_idle=self._owns_dispatched_domain(handle))
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
         # A failed earlier run can concurrently revoke retained domains at its fence.
         with self._hierarchical_start_cv:
@@ -19248,7 +19127,6 @@ class Worker:
                     if live.get(handle.name) is handle:
                         live.pop(handle.name)
                     pending[:] = [entry for entry in pending if entry is not handle]
-                    resources.request_domains.discard(handle)
                     resources.retained_domain_uses.pop(key, None)
 
             _raise_first(retire_domain, list(resources.retained_domain_uses.values()))

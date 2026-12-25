@@ -557,15 +557,16 @@ and [A2/A3 Host-source windows](../../comm-domain.md#a2a3-host-source-windows).
 
 `domain.member(rank).buffers[name].tensor(...)` has the same L3/L4 semantics and routes to its owning chip.
 `domain.ref` is immutable across nodes; `local_context(rank)` requires a local mapping.
-Borrowed handles reject `release()` and `with`. Cached Tensor use enrolls later runs automatically;
-release waits for accepted tasks, and unknown cleanup remains tracked and reported with `freed=False`.
+Borrowed handles reject `release()` and `with`. Cached Tensor use enrolls later runs automatically.
+Any thread holding the owning handle can call `domain.release()`. Coordinate release with other
+submitters. Once accepted, release sets `domain.released` and rejects new uses. Even outside a
+callback, `release()` can return while accepted runs still hold the window. Wait for each such
+run with `RunHandle.result()` and check `domain.freed` to confirm physical reclamation.
 When all participating ranks defer a collective release (`CommTeardownDeferred` from
 `simpler.task_interface`, subclass of `RuntimeError`), views stay revoked and callers can retry
-`domain.release()` or `worker.close()` after active uses retire; inside `with domain.request():`,
-an error already raised by the request body takes precedence over an exit-time `CommTeardownDeferred`.
-Repeated `release()` is a no-op after successful reclamation or an accepted in-callback mark, and
-after a terminal cleanup failure it returns without re-running backend teardown (check `domain.freed`
-for physical reclamation; unconfirmed cleanup obligations stay tracked for `worker.close()`).
+`domain.release()` or `worker.close()` after active uses retire.
+Repeated `release()` does not wait for pending runs or retry a terminal cleanup failure.
+The Worker tracks unconfirmed cleanup for `worker.close()`.
 For scalar-only ref/context tasks, the owner's callback must call `get_domain(name_or_ref)`;
 a child lookup does not enroll the owner's run.
 

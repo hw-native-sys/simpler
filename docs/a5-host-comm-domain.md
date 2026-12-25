@@ -327,10 +327,10 @@ allows the operation to be retried; it does not transfer allocation ownership
 from L2 to L3. Each requester owns its imported registration and mapping but
 never unlinks a peer's backing. Failed initialization retains partially acquired
 resources until all rank initialization requests have joined and rollback can
-close them. A successful release waits for device use before unregistering.
+close them. The Worker unregisters a window only after device use finishes.
 
-Accepted release prevents new CPU exports while it waits for Device use to
-finish. After physical release, `.shm.buf` is `None`. Automatic run cleanup
+Accepted release prevents new CPU exports immediately, even if device use
+continues. After physical release, `.shm.buf` is `None`. Automatic run cleanup
 uses the same export check. A cleanup refusal reports the run error and keeps
 the domain owned by the Worker; drop the views and close the Worker to clean up.
 

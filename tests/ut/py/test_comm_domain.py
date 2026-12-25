@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from multiprocessing import get_context, shared_memory
@@ -262,9 +263,8 @@ def test_domain_rank_uses_caller_order_with_sparse_worker_ids(level, transport, 
 
         write_entry = worker.register(write, kind="orch")
         read_entry = worker.register(read, kind="orch")
-        with domain.request():
-            worker.run(write_entry)
-            worker.run(read_entry)
+        worker.run(write_entry)
+        worker.run(read_entry)
         domain.release()
         assert domain.freed
 
@@ -790,8 +790,6 @@ def test_success_held_domain_copy_is_rejected_before_use(domain_worker, writing)
 
 
 def test_global_domain_copy_cannot_block_behind_an_unresolved_successor():
-    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-
     with _domain_worker(4) as (worker, members):
         domain = _retained(worker, members)
         noop = worker.register(lambda *_: None, kind="orch")
@@ -850,55 +848,33 @@ def test_retained_domain_serial_access_and_run_registration(domain_worker):
     assert domain.freed
 
 
-def test_domain_request_spans_runs_and_copies(domain_worker):
+def test_retained_domain_allows_independent_submitters(domain_worker):
     worker, members = domain_worker
     domain = _retained(worker, members)
-    orch = worker._orch
-    assert orch is not None
-    with domain.request() as current:
-        assert current is domain
-        with pytest.raises(RuntimeError, match="nested"):
-            with domain.request():
-                pytest.fail("nested request was admitted")
-        orch.copy_to_domain(domain, 0, b"request", buffer="payload")
-        entry_point = worker.register(lambda current, _args, _cfg: current.get_domain(domain.ref), kind="orch")
-        for _ in range(2):
-            worker.run(entry_point)
-        assert orch.copy_from_domain(domain, 0, 7, buffer="payload") == b"request"
-    with pytest.raises(RuntimeError, match="requires domain.request"):
-        orch.copy_to_domain(domain, 0, b"outside", buffer="payload")
-    assert orch.get_domain(domain.ref) is domain
-    with domain.request():
-        assert orch.copy_from_domain(domain, 0, 7, buffer="payload") == b"request"
-    domain.release()
+    cached = _tensor_args(domain)
+
+    def graph(orch, _args, _cfg):
+        assert orch.get_domain(domain.ref) is domain
+        worker._use_domains_for_identities(set(cached.identities()))
+
+    entry = worker.register(graph, kind="orch")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = worker.submit(entry)
+        try:
+            second = pool.submit(worker.submit, entry).result(timeout=10)
+            try:
+                for run in (first, second):
+                    assert domain in run._resources.retained_domain_uses.values()
+                pool.submit(domain.release).result(timeout=10)
+                assert domain.released and not domain.freed
+                with pytest.raises(RuntimeError, match="already released"):
+                    domain.member(0)
+            finally:
+                second.result()
+            assert not domain.freed
+        finally:
+            first.result()
     assert domain.freed
-
-
-def test_domain_request_rejects_another_thread_and_cached_tensor_use(domain_worker):
-    worker, members = domain_worker
-    domain = _retained(worker, members)
-    cached_args = _tensor_args(domain)
-    refusals = []
-
-    def competing_request():
-        try:
-            with domain.request():
-                refusals.append("unexpected request admission")
-        except RuntimeError as error:
-            refusals.append(str(error))
-        try:
-            worker._use_domains_for_identities(set(cached_args.identities()))
-        except RuntimeError as error:
-            refusals.append(str(error))
-
-    with domain.request():
-        thread = threading.Thread(target=competing_request)
-        thread.start()
-        thread.join(10)
-        assert not thread.is_alive()
-        assert len(refusals) == 2
-        assert all("another active request" in message for message in refusals)
-    domain.release()
 
 
 @pytest.fixture
@@ -929,27 +905,29 @@ def test_rejected_group_preserves_domain_uses(group_worker, domain_group_callabl
 
     def catch_rejection(orch, args, cfg):
         resources = worker._building_run_resources
-        with pytest.raises(RuntimeError, match="requires domain.request"):
+        with pytest.raises(RuntimeError, match="initializing"):
             submit(orch, args, cfg)
         assert not resources.live_domains and not resources.touched_identities
         allowed = 1 - denied
         orch.submit_next_level_group(reader, [cached[allowed]], workers=[members[allowed]])
-        with pytest.raises(RuntimeError, match="requires domain.request"):
+        with pytest.raises(RuntimeError, match="initializing"):
             submit(orch, args, cfg)
         domain = domains[allowed]
         assert resources.live_domains == {domain.name: domain}
         assert resources.touched_identities == set(cached[allowed].identities())
 
     submit_entry = worker.register(submit, kind="orch")
-    with domains[denied].request():
-        worker.run(submit_entry)
-    if caught:
-        worker.run(worker.register(catch_rejection, kind="orch"))
-    else:
-        with pytest.raises(RuntimeError, match="requires domain.request"):
-            worker.run(submit_entry)
-    with domains[denied].request():
-        worker.run(submit_entry)
+    worker.run(submit_entry)
+    domains[denied]._initializing = True
+    try:
+        if caught:
+            worker.run(worker.register(catch_rejection, kind="orch"))
+        else:
+            with pytest.raises(RuntimeError, match="initializing"):
+                worker.run(submit_entry)
+    finally:
+        domains[denied]._initializing = False
+    worker.run(submit_entry)
 
 
 @pytest.fixture
@@ -966,8 +944,6 @@ def test_rejected_domain_releases_new_host_input(local_tmr_worker, domain_group_
     reader = worker.register(domain_group_callable(ArgDirection.IN))
     guarded = worker.register(domain_group_callable(ArgDirection.IN, ArgDirection.SCALAR))
     domain = _retained(worker, members)
-    with domain.request():
-        pass
 
     fresh, prior = worker.create_buffer(64), worker.create_buffer(64)
     tensors = [buffer.tensor([8], DataType.UINT8) for buffer in (fresh, prior)]
@@ -985,14 +961,21 @@ def test_rejected_domain_releases_new_host_input(local_tmr_worker, domain_group_
 
     def submit(orch, _args, _cfg):
         orch.submit_next_level(reader, accepted, worker=members[1])
+        mappings = worker._host_group_mappings
+        assert mappings is not None
+        # Reject at publication, after Host backing validation.
         with (
+            patch.object(mappings, "_validate_backing", wraps=mappings._validate_backing) as validate,
+            patch.object(worker, "_use_domains", side_effect=RuntimeError("domain rejected")) as publish,
             patch.object(orch, "_o", wraps=orch._o) as native,
-            pytest.raises(RuntimeError, match="requires domain.request"),
+            pytest.raises(RuntimeError, match="domain rejected"),
         ):
             if mode == "single":
                 orch.submit_next_level(guarded, denied[0], worker=members[0])
             else:
                 orch.submit_next_level_group(guarded, denied, workers=members)
+        validate.assert_any_call(fresh, fresh.to_descriptor())
+        publish.assert_called_once_with({domain: None})
         native.submit_next_level.assert_not_called()
         native.submit_next_level_group.assert_not_called()
         assert fresh._mapping_registration is None
@@ -1006,64 +989,6 @@ def test_rejected_domain_releases_new_host_input(local_tmr_worker, domain_group_
     finally:
         run.wait()
         worker.release_buffer(prior)
-
-
-@pytest.mark.parametrize("body_error", (False, True, "interrupted_wait"))
-def test_domain_request_exit_keeps_ownership_until_related_run_wait(domain_worker, body_error):
-    worker, members = domain_worker
-    domain = _retained(worker, members)
-    waiting, finish = threading.Event(), threading.Event()
-    results = []
-
-    class PendingRun:
-        _resources = worker_mod._RunResources(request_domains={domain})
-        interrupted = False
-
-        def wait(self):
-            if body_error == "interrupted_wait" and not self.interrupted:
-                self.interrupted = True
-                raise KeyboardInterrupt
-            waiting.set()
-            assert finish.wait(10)
-            with worker._hierarchical_start_cv:
-                worker._accepted_run_handles.remove(self)
-
-    pending = PendingRun()
-
-    def request():
-        try:
-            with domain.request():
-                with worker._hierarchical_start_cv:
-                    worker._accepted_run_handles.add(pending)
-                if body_error is True:
-                    raise LookupError("request body failed")
-        except BaseException as error:
-            results.append(error)
-
-    thread = threading.Thread(target=request)
-    thread.start()
-    try:
-        assert waiting.wait(10)
-        with pytest.raises(RuntimeError, match="another active request"):
-            with domain.request():
-                pytest.fail("successor admitted before request's Run completed")
-    finally:
-        finish.set()
-        thread.join(10)
-    assert not thread.is_alive()
-    assert len(results) == int(bool(body_error))
-    if body_error == "interrupted_wait":
-        assert isinstance(results[0], KeyboardInterrupt)
-        assert pending not in worker._accepted_run_handles
-        with pytest.raises(RuntimeError, match="request cleanup is unconfirmed"):
-            with domain.request():
-                pytest.fail("interrupted request was reused")
-        return
-    if body_error is True:
-        assert isinstance(results[0], LookupError)
-    with domain.request():
-        pass
-    domain.release()
 
 
 def test_accepted_callback_can_release_while_close_drains(domain_worker):
@@ -2911,92 +2836,6 @@ def test_l3_concurrent_release_interrupted_join_preserves_causes_and_retries(mon
             retired.set()
 
 
-@pytest.mark.timeout(30)
-def test_l3_domain_request_terminal_failure_outranks_interrupted_join():
-    with _domain_worker(3) as (worker, members):
-        domain = _retained(worker, members)
-        calls = 0
-        terminal_error = RuntimeError("terminal second run boom")
-        interrupt = KeyboardInterrupt("ctrl-c during domain request exit join")
-        accepted_handles: Any = worker._accepted_run_handles
-
-        class _ControlledHandle:
-            def __init__(self) -> None:
-                self._resources = SimpleNamespace(
-                    request_domains=(domain,),
-                    live_domains={},
-                    live_global_domains={},
-                )
-
-            def wait(self) -> None:
-                nonlocal calls
-                calls += 1
-                with worker._hierarchical_start_cv:
-                    accepted_handles.discard(self)
-                if calls == 1:
-                    try:
-                        raise CommTeardownDeferred("deferred across 2/2 chips")
-                    except CommTeardownDeferred as deferred:
-                        raise interrupt from deferred
-                raise terminal_error
-
-        handles = (_ControlledHandle(), _ControlledHandle())
-        try:
-            with pytest.raises(RuntimeError, match="terminal second run boom") as exc_info:
-                with domain.request():
-                    with worker._hierarchical_start_cv:
-                        accepted_handles.update(handles)
-
-            assert calls == 2
-            assert exc_info.value is terminal_error
-            assert domain._request_error is terminal_error
-            assert not isinstance(domain._request_error, KeyboardInterrupt)
-            assert not domain.freed
-            assert worker._comm_domain_error is None
-        finally:
-            with worker._hierarchical_start_cv:
-                for handle in handles:
-                    accepted_handles.discard(handle)
-            worker.close()
-
-
-@pytest.mark.timeout(30)
-def test_l3_domain_request_body_error_beats_interrupted_exit_drain(monkeypatch):
-    retired, release_pids = _install_deferred_release_gate(monkeypatch)
-    interrupt = KeyboardInterrupt("ctrl-c during domain request body failure unwind")
-    _inject_next_domain_free_interrupt(monkeypatch, interrupt)
-
-    with _domain_worker(3) as (worker, members):
-        domain = _retained(worker, members)
-        body_error = RuntimeError("domain request body failed")
-
-        def release_in_orch(orch, _args, _cfg):
-            orch.get_domain(domain.name).release()
-
-        try:
-            with pytest.raises(RuntimeError, match="domain request body failed") as exc_info:
-                with domain.request():
-                    worker.submit(worker.register(release_in_orch, kind="orch"))
-                    raise body_error
-
-            assert exc_info.value is body_error
-            assert domain._request_error is None
-            assert release_pids[0] == 2
-            first_round = set(release_pids[1:3])
-            assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
-            assert not domain.freed
-            assert worker._comm_domain_error is None
-
-            retired.set()
-            domain.release()
-            assert release_pids[0] == 4
-            assert set(release_pids[3:5]) == first_round
-            assert domain.freed and not worker.live_domains
-            worker.close()
-        finally:
-            retired.set()
-
-
 def test_l3_close_surfaces_deferred_run_interrupt_when_teardown_retry_succeeds(monkeypatch):
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
@@ -3064,8 +2903,7 @@ def test_cleanup_journal_drive_prioritizes_terminal_over_deferred_join_interrupt
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("body_fails", [False, True], ids=["release-deferred", "preserve-body-error"])
-def test_l3_domain_request_exit_deferral_retries_across_two_ranks(monkeypatch, body_fails):
+def test_l3_run_deferral_retries_across_two_ranks(monkeypatch):
     ctx = get_context("fork")
     retired = ctx.Event()
     release_pids = ctx.Array("q", 5)
@@ -3096,21 +2934,12 @@ def test_l3_domain_request_exit_deferral_retries_across_two_ranks(monkeypatch, b
             orch.get_domain(domain.name).release()
 
         try:
-            body_error = RuntimeError("domain request failed")
-            expected_type = RuntimeError if body_fails else CommTeardownDeferred
-            expected_message = "domain request failed" if body_fails else "deferred across 2/2 chips"
-            with pytest.raises(expected_type, match=expected_message) as observed:
-                with domain.request():
-                    worker.submit(worker.register(release_in_orch, kind="orch"))
-                    if body_fails:
-                        raise body_error
-            if body_fails:
-                assert observed.value is body_error
+            run = worker.submit(worker.register(release_in_orch, kind="orch"))
+            with pytest.raises(CommTeardownDeferred, match="deferred across 2/2 chips"):
+                run.result()
             assert release_pids[0] == 2
             first_round = set(release_pids[1:3])
             assert len(first_round) == 2 and 0 not in first_round and os.getpid() not in first_round
-            assert domain._request_error is None
-            assert domain._request_owner is None
             assert domain.released and not domain.freed
             assert worker._comm_domain_error is None
             assert worker._ordered_cleanup_error is None
