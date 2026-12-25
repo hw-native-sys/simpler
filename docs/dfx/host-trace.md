@@ -310,10 +310,10 @@ which every one of those levels runs on:
 | Span | Decision point |
 | ---- | -------------- |
 | `<level>.graph_build` | serialized Python graph callback |
-| `<level>.spmd_check` | Validate views and grants, collect access records and size the current local template. Counts include logical operands, stored descriptors, domains, admission envelopes and read/write records. |
-| `<level>.spmd_stage` | Lease and populate a shared template. Counts include block creation, allocated blocks and total capacity. |
-| `<level>.spmd_dependencies` | Resolve the current Run's producers inside submit. `merge_locked_ns` reports the separate, earlier admission merge under the Run registry lock. |
-| `chip.spmd_read` | Decode a member. `spmd_mapped=1` means the child opened a mapping for this request. |
+| `<level>.group_check` | Validate views and grants, collect access records and size the current local template. Counts include logical operands, stored descriptors, domains, admission envelopes and read/write records. |
+| `<level>.group_stage` | Lease and populate a shared template. Counts include block creation, allocated blocks and total capacity. |
+| `<level>.group_dependencies` | Resolve the current Run's producers inside submit. `merge_locked_ns` reports the separate, earlier admission merge under the Run registry lock. |
+| `chip.group_read` | Decode a member. `group_mapped=1` means the child opened a mapping for this request. |
 | `<level>.submit` | next-level task construction after slot allocation through posting the registration command |
 | `<level>.register_dependencies` | Scheduler attaches the task's edges and determines `state` and `live_fanins` |
 | `<level>.dispatch` | scheduler handoff to a worker thread |

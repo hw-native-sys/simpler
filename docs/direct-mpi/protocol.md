@@ -517,8 +517,9 @@ context and all mapped windows through native retirement. Launch follows
 local device order. Each completion and its output still belong to the
 corresponding command sequence, even while the next task is queued.
 
-Explicit groups and SPMD templates share the same per-target frames. The
-controller checks all targets before claiming a group for staging. Every
+Groups submitted with a list of `TaskArgs` or a `GroupTaskArgs` template
+use the same per-target frames. The controller checks all targets before
+claiming a group for staging. Every
 required Host FD must already have a successful import acknowledgement
 on its own L2. A cold FD keeps the whole group on the ordered preparation
 barrier. The controller sends the domain identity, domain rank and scalar

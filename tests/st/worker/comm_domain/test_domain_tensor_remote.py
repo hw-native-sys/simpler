@@ -17,7 +17,7 @@ from simpler.task_interface import (
     CommBufferSpec,
     CommDomainRef,
     DataType,
-    SpmdTaskArgs,
+    GroupTaskArgs,
     TaskArgs,
     TensorArgType,
 )
@@ -236,8 +236,8 @@ def test_domain_tensor_reaches_same_host_mpi_l3(st_platform, st_device_ids, cach
         exercise_domain_tensors(worker, [(25, 7)], st_platform, cached=cached)
 
 
-def forward_spmd(orch, args, cfg):
-    from simpler.spmd import window_members  # noqa: PLC0415
+def forward_group(orch, args, cfg):
+    from simpler.group import window_members  # noqa: PLC0415
 
     ref = CommDomainRef(args.scalar(0).to_bytes(8, "little"), args.scalar(1), args.scalar(2))
     domain = orch.get_domain(ref)
@@ -248,13 +248,13 @@ def forward_spmd(orch, args, cfg):
     def views(name, count):
         return window_members(domain, workers, name, (count,), DataType.FLOAT32)
 
-    producer = SpmdTaskArgs()
+    producer = GroupTaskArgs()
     producer.add_tensor(views("input", _NUMEL))
     producer.add_tensor(views("input", _NUMEL))
     producer.add_tensor(views("partial", _NUMEL), TensorArgType.OUTPUT_EXISTING)
     ready = orch.submit_next_level_group(vector, producer, cfg, workers=workers)
 
-    consumer = SpmdTaskArgs()
+    consumer = GroupTaskArgs()
     # Only the explicit group dependency orders the peer reads after both writes.
     consumer.add_tensor(views("partial", COUNT), TensorArgType.NO_DEP)
     consumer.add_tensor(views("result", COUNT), TensorArgType.OUTPUT_EXISTING)
@@ -270,14 +270,14 @@ def forward_spmd(orch, args, cfg):
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
-def test_nested_spmd_reads_peer_outputs_through_borrowed_domain(st_platform, st_device_ids, require_mpi):
+def test_nested_group_reads_peer_outputs_through_borrowed_domain(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
     chips = [WorkerSpec(2, worker_id=key, device_id=device) for key, device in zip((25, 7), st_device_ids)]
     spec = WorkerSpec(4, children=[WorkerSpec(3, worker_id=25, children=chips)])
     with Worker(spec, transport="mpi", platform=st_platform, runtime=_RUNTIME) as worker:
         vector = worker.register(build_chip_callable(st_platform))
         tload = worker.register(_build_tload_callable(st_platform, _RUNTIME))
-        dispatch = worker.register(forward_spmd, kind="orch", level=3)
+        dispatch = worker.register(forward_group, kind="orch", level=3)
         worker.init()
         domains = []
 

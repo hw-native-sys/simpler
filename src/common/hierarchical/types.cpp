@@ -52,7 +52,7 @@ void TaskSlotState::reset() {
     worker_type = WorkerType::NEXT_LEVEL;
     callable = CallableIdentity{};
     config = CallConfig{};
-    spmd_payload.reset();
+    group_payload.reset();
     task_args.clear();
     task_args_list.clear();
     is_group_ = false;

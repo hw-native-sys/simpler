@@ -24,7 +24,7 @@ import threading
 from unittest.mock import MagicMock
 
 import pytest
-from _task_interface import DataType, TensorArgType
+from _task_interface import DataType, TensorArgType, _LocalGroupTemplate
 from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
@@ -38,7 +38,7 @@ from simpler.buffer import (
 from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_protocol import ControlName
-from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, CommDomainHandle, SpmdTaskArgs, TaskArgs
+from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, CommDomainHandle, GroupTaskArgs, TaskArgs
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
 from ._harness import ObservedCondition, _FakeChipImpl, fake_chip_l3
@@ -58,10 +58,10 @@ def _buffer_args(buf) -> TaskArgs:
     return args
 
 
-def _group_args(first, second, *, template: bool) -> list[TaskArgs] | SpmdTaskArgs:
+def _group_args(first, second, *, template: bool) -> list[TaskArgs] | GroupTaskArgs:
     if not template:
         return [_buffer_args(first), _buffer_args(second)]
-    args = SpmdTaskArgs()
+    args = GroupTaskArgs()
     args.add_tensor([buf.tensor((16,), _F32) for buf in (first, second)])
     return args
 
@@ -83,7 +83,7 @@ def _fake_orchestrator(w: Worker, monkeypatch: pytest.MonkeyPatch) -> Orchestrat
 
 class TestTouchedIdentityTracking:
     @pytest.mark.parametrize("binding", ["window", "allocation", "gm"])
-    def test_spmd_requires_member_storage_references_only_for_its_own_operands(self, monkeypatch, binding):
+    def test_group_template_requires_member_storage_references_only_for_its_own_operands(self, monkeypatch, binding):
         w = _l3()
         w._chip_shms = [object(), object()]
         orch = _fake_orchestrator(w, monkeypatch)
@@ -109,8 +109,8 @@ class TestTouchedIdentityTracking:
         # Every use of an alias requires a storage reference, even once its lifetime is retained.
         for args in (alias, plain, alias):
             orch.submit_next_level_group(object(), args, workers=[0, 1])
-        orch._o.submit_local_spmd.assert_called_once()
-        assert orch._o.submit_next_level_group.call_count == 2
+        calls = orch._o.submit_next_level_group.call_args_list
+        assert [type(call.args[3]) for call in calls] == [list, _LocalGroupTemplate, list]
         assert w._building_run_resources.touched_identities == {first.identity, operand.identity, ordinary.identity}
 
     def test_reused_args_track_only_current_backings_in_each_run(self, monkeypatch):
@@ -172,10 +172,10 @@ class TestTouchedIdentityTracking:
         ("submission", "direction", "access", "accepted"),
         [
             ("single", ArgDirection.INOUT, AccessMode.READ, False),
-            ("group", ArgDirection.INOUT, AccessMode.READ, False),
-            ("spmd", ArgDirection.INOUT, AccessMode.READ, False),
-            ("spmd", ArgDirection.INOUT, AccessMode.READWRITE, True),
-            ("spmd", ArgDirection.IN, AccessMode.READ, True),
+            ("explicit", ArgDirection.INOUT, AccessMode.READ, False),
+            ("template", ArgDirection.INOUT, AccessMode.READ, False),
+            ("template", ArgDirection.INOUT, AccessMode.READWRITE, True),
+            ("template", ArgDirection.IN, AccessMode.READ, True),
         ],
     )
     def test_chip_checks_host_grants_before_dispatch(self, submission, direction, access, accepted):
@@ -195,19 +195,18 @@ class TestTouchedIdentityTracking:
                 second.access = access
                 if accepted:
                     orch.submit_next_level_group(handle, _group_args(first, second, template=True), workers=[0, 1])
-                    native.submit_local_spmd.assert_called_once()
+                    native.submit_next_level_group.assert_called_once()
                     assert worker._building_run_resources.touched_identities == {first.identity, second.identity}
                     return
-                prefix = "rank 1, worker 1, " if submission == "spmd" else ""
+                prefix = "rank 1, worker 1, " if submission == "template" else ""
                 with pytest.raises(ValueError, match=prefix + "argument 0.*HOST/H2D.*grant"):
                     if submission == "single":
                         orch.submit_next_level(handle, _buffer_args(second), worker=1)
                     else:
-                        args = _group_args(first, second, template=submission == "spmd")
+                        args = _group_args(first, second, template=submission == "template")
                         orch.submit_next_level_group(handle, args, workers=[0, 1])
                 native.submit_next_level.assert_not_called()
                 native.submit_next_level_group.assert_not_called()
-                native.submit_local_spmd.assert_not_called()
                 assert not worker._building_run_resources.touched_identities
             finally:
                 worker._chip_shms = []
@@ -216,7 +215,7 @@ class TestTouchedIdentityTracking:
                 second.close()
 
     @pytest.mark.parametrize("tag", [TensorArgType.INPUT, TensorArgType.NO_DEP])
-    def test_spmd_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch, tag):
+    def test_group_template_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch, tag):
         w = _l3()
         w._chip_shms = [object(), object()]
         orch = _fake_orchestrator(w, monkeypatch)
@@ -224,7 +223,7 @@ class TestTouchedIdentityTracking:
         host = create_host_shared_buffer(64, _OID, buffer_id=1)
         devices = [wrap_device_malloc(0x1000, 64, _OID, 2 + i, owner_worker_id=i) for i in range(2)]
         try:
-            template = SpmdTaskArgs()
+            template = GroupTaskArgs()
             template.add_tensor(host.tensor((16,), _F32))
             template.add_tensor([buf.tensor((16,), _F32) for buf in devices], tag)
             with w._child_prov_lock:
@@ -254,7 +253,7 @@ class TestTouchedIdentityTracking:
             replacement = wrap_device_malloc(0x1000, 64, _OID, 4, owner_worker_id=1)
             with w._child_prov_lock:
                 w._record_device_alloc(replacement)
-            changed = SpmdTaskArgs()
+            changed = GroupTaskArgs()
             changed.add_tensor(host.tensor((16,), _F32))
             changed.add_tensor([devices[0].tensor((16,), _F32), replacement.tensor((16,), _F32)], tag)
             orch.submit_next_level_group(object(), changed, workers=[0, 1])
@@ -343,7 +342,7 @@ class TestTouchedIdentityTracking:
             orch.submit_next_level_group(object(), [_buffer_args(first), _buffer_args(second)], workers=[0, 1])
         assert w._building_run_resources.touched_identities == {first.identity, second.identity}
 
-    @pytest.mark.parametrize("template", [True, False], ids=["spmd", "explicit"])
+    @pytest.mark.parametrize("template", [True, False], ids=["template", "explicit"])
     @pytest.mark.parametrize("fail_release", [False, True], ids=["release", "cancel"])
     def test_group_file_backed_heap_slices_follow_the_allocating_scope(self, monkeypatch, template, fail_release):
         import os  # noqa: PLC0415
@@ -394,10 +393,7 @@ class TestTouchedIdentityTracking:
             assert w._orch is not None
             orch = Orchestrator(MagicMock(wraps=w._orch._o), w)
             dispatch = MagicMock()
-            if template:
-                orch._o.submit_local_spmd = dispatch
-            else:
-                orch._o.submit_next_level_group = dispatch
+            orch._o.submit_next_level_group = dispatch
             with monkeypatch.context() as scoped:
                 scoped.setattr(w, "_orch", orch)
                 handle = w.register(graph, kind="orch")
@@ -411,7 +407,7 @@ class TestTouchedIdentityTracking:
         finally:
             w.close()
 
-    @pytest.mark.parametrize("template", [True, False], ids=["spmd", "explicit"])
+    @pytest.mark.parametrize("template", [True, False], ids=["template", "explicit"])
     def test_group_rejects_released_host_descriptor_before_other_members_are_recorded(self, monkeypatch, template):
         w, first = _l3_with_registered_buffer()
         w._chip_shms = [object(), object()]

@@ -17,7 +17,7 @@ import torch
 from simpler import Worker, WorkerSpec
 from simpler.remote_l3_protocol import ControlName
 from simpler.startup_preparation import NodeStartupHook
-from simpler.task_interface import CallConfig, CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, CommBufferSpec, DataType, GroupTaskArgs, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.hardware import verify_l2_transport
@@ -281,7 +281,7 @@ class _DeferredNotify:
             retain_after_run=True,
         )
 
-    def exchange(self, orch, cfg, handle, *, spmd=False):
+    def exchange(self, orch, cfg, handle, *, use_template=False):
         elements = local_scene.N
         domain = self.domain
         tasks = []
@@ -304,11 +304,11 @@ class _DeferredNotify:
                 # The CHIP signature drives Host writeback even with the default dependency tag.
                 args.add_tensor(make_tensor_arg(self.worker, self.host_result))
             args.add_tensor(member.buffers["notify_counter"].tensor((1,), DataType.INT32))
-            if not spmd:
+            if not use_template:
                 args.add_domain_context(domain, rank)
             tasks.append(args)
-        if spmd:
-            template = SpmdTaskArgs()
+        if use_template:
+            template = GroupTaskArgs()
             for index in range(tasks[0].tensor_count()):
                 template.add_tensor([task.tensor(index) for task in reversed(tasks)], tasks[0].tag(index))
             template.add_domain_context(domain)
@@ -387,7 +387,7 @@ def _nested_orchestration(orch, args, config):
     if phase == _ALLOCATE:
         request.allocate(orch, args, config)
     elif phase == _EXCHANGE:
-        request.exchange(orch, config, args.handle(0), spmd=bool(args.scalar(2)))
+        request.exchange(orch, config, args.handle(0), use_template=bool(args.scalar(2)))
     else:
         request.verify(orch, args, config)
 
@@ -414,20 +414,20 @@ def _run_nested_deferred_notify(platform, host, chips, capfd, python_executable=
         submit_entry = worker.register(submit, kind="orch")
         worker.init()
 
-        def run_phase(phase, request_id, *, spmd=False, last=False):
+        def run_phase(phase, request_id, *, use_template=False, last=False):
             args = TaskArgs()
             args.add_scalar(phase)
             args.add_scalar(request_id)
             if phase == _EXCHANGE:
-                args.add_scalar(int(spmd))
+                args.add_scalar(int(use_template))
                 args.add_handle(chip)
             elif phase == _VERIFY:
                 args.add_scalar(int(last))
             worker.run(submit_entry, args)
 
         run_phase(_ALLOCATE, 0)
-        for request_id, spmd in enumerate((False, True)):
-            run_phase(_EXCHANGE, request_id, spmd=spmd)
+        for request_id, use_template in enumerate((False, True)):
+            run_phase(_EXCHANGE, request_id, use_template=use_template)
             run_phase(_VERIFY, request_id, last=request_id == 1)
 
     reports = [

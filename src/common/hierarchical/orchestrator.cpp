@@ -261,12 +261,12 @@ void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target) {
 
 struct Orchestrator::Inputs {
     const std::vector<TaskArgs> &args;
-    const LocalSpmdGroup *spmd;
+    const LocalGroupTemplate *group_template;
     mutable int64_t merge_ns{};
 
-    size_t size() const { return spmd ? spmd->workers.size() : args.size(); }
+    size_t size() const { return group_template ? group_template->workers.size() : args.size(); }
     size_t tensor_count() const {
-        if (spmd) return spmd->plan->tensors.size() * size();
+        if (group_template) return group_template->plan->tensors.size() * size();
         size_t count = 0;
         for (const auto &member : args)
             count += member.tensor_count();
@@ -292,9 +292,9 @@ void Orchestrator::collect_run_resources(
         run->native_resources_complete = false;
     }
     auto &resources = run->tensor_resources;
-    if (inputs.spmd) {
-        const auto start = inputs.spmd->check_start ? simpler::host_trace::now_ns() : 0;
-        const auto &group = inputs.spmd->access;
+    if (inputs.group_template) {
+        const auto start = inputs.group_template->check_start ? simpler::host_trace::now_ns() : 0;
+        const auto &group = inputs.group_template->access;
         if (!group.complete || !inputs.args.front().ccu_bindings().empty()) run->native_resources_complete = false;
         if (resources.empty()) {
             resources = group.resources;
@@ -1802,21 +1802,21 @@ SubmitResult Orchestrator::submit_next_level_group(
     );
 }
 
-std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare(
-    const SpmdTaskArgs &source, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts,
+std::optional<LocalGroupTemplate> LocalGroupTemplate::prepare(
+    const GroupTaskArgs &source, const std::vector<int32_t> &workers, const GroupTaskArgs::Contexts &contexts,
     const std::string &token, const ChipCallable *chip
 ) {
     // Moving a vector would leave caller-held element references pointing
     // into the validated snapshot. Only the binding owns a copy-on-write plan.
-    return prepare_snapshot(std::make_shared<const SpmdTaskArgs>(source), workers, contexts, token, chip, {});
+    return prepare_snapshot(std::make_shared<const GroupTaskArgs>(source), workers, contexts, token, chip, {});
 }
 
-std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
-    std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
+std::optional<LocalGroupTemplate> LocalGroupTemplate::prepare_snapshot(
+    std::shared_ptr<const GroupTaskArgs> plan, std::vector<int32_t> workers, GroupTaskArgs::Contexts contexts,
     std::string token, const ChipCallable *chip, const BufferVisitor &visit_buffer, GroupRequirements needs
 ) {
     const size_t count = workers.size();
-    if (!plan || !count) throw std::invalid_argument("SpmdTaskArgs requires a plan and at least one worker");
+    if (!plan || !count) throw std::invalid_argument("GroupTaskArgs requires a plan and at least one worker");
     const auto check_start = simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
     GroupAccess access;
     access.complete = needs.envelope;
@@ -1834,7 +1834,7 @@ std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
                 const auto direction = declared ? chip->sig(static_cast<int32_t>(i)) : ArgDirection::SCALAR;
                 if (!host_access_permits(static_cast<AccessMode>(view.buffer.access), direction)) {
                     throw std::invalid_argument(
-                        "SpmdTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(workers[rank]) +
+                        "GroupTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(workers[rank]) +
                         ", argument " + std::to_string(i) + ": HOST/" +
                         (request == TensorTransfer::H2D ? "H2D" : "NONE") +
                         " access grant does not cover callable direction " +
@@ -1847,11 +1847,11 @@ std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
         }
     }
     size_t descriptors = 0;
-    const size_t bytes = spmd_wire_size(*plan, count, &descriptors);
+    const size_t bytes = group_wire_size(*plan, count, &descriptors);
     if (TASK_ARGS_BLOB_HEADER_SIZE + plan->tensors.size() * sizeof(Tensor) + plan->scalars.size() * sizeof(uint64_t) >
         MAILBOX_ARGS_CAPACITY)
         throw std::invalid_argument("args blob exceeds mailbox capacity");
-    LocalSpmdGroup group(std::move(plan), std::move(workers), std::move(contexts), std::move(token), bytes);
+    LocalGroupTemplate group(std::move(plan), std::move(workers), std::move(contexts), std::move(token), bytes);
     group.descriptors = descriptors;
     group.check_start = check_start;
     group.check_ns = check_start ? simpler::host_trace::now_ns() - check_start : 0;
@@ -1868,13 +1868,13 @@ GroupRequirements Orchestrator::group_requirements() const {
     return {reads, run->retired.empty()};
 }
 
-SubmitResult Orchestrator::submit_local_spmd(
-    const CallableIdentity &callable, const LocalSpmdGroup &group, const CallConfig &config,
+SubmitResult Orchestrator::submit_next_level_group(
+    const CallableIdentity &callable, const LocalGroupTemplate &group, const CallConfig &config,
     const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion
 ) {
     if (!group.plan || group.workers.empty() || callable.kind != CallableKind::CHIP_CALLABLE ||
         callable.target_namespace != TargetNamespace::LOCAL_CHIP)
-        throw std::invalid_argument("SPMD templates require local CHIP workers");
+        throw std::invalid_argument("Group templates require local CHIP workers");
     if constexpr (TaskArgs::kFullValidation) {
         // The overlap diagnostic is per member, never between two ranks.
         for (size_t rank = 0; rank < group.workers.size(); ++rank) {
@@ -1910,12 +1910,14 @@ SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
     std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion,
-    const LocalSpmdGroup *spmd
+    const LocalGroupTemplate *group_template
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
     config.validate();
-    validate_worker_eligibility(worker_type, callable, args_list, target_worker_ids, eligible_worker_ids, spmd);
+    validate_worker_eligibility(
+        worker_type, callable, args_list, target_worker_ids, eligible_worker_ids, group_template
+    );
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
     validate_explicit_deps(*run, args_list);
     validate_submit_access(args_list);
@@ -1945,7 +1947,7 @@ SubmitResult Orchestrator::submit_impl(
     try {
         return build_task_slot(
             run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
-            std::move(remote_sidecars), completion, spmd
+            std::move(remote_sidecars), completion, group_template
         );
     } catch (...) {
         auto error = std::current_exception();
@@ -1971,7 +1973,7 @@ bool Orchestrator::assign_group_lease(RunState &run, TaskSlotState &next, const 
             task->callable.target_namespace != TargetNamespace::LOCAL_CHIP || !task->remote_sidecars.empty())
             return false;
         if (task->config.diagnostics_any()) return false;
-        // LocalSpmdGroup admits only local views without MAP or remote sidecars.
+        // LocalGroupTemplate admits only local views without MAP or remote sidecars.
         // Its per-rank TaskArgs exist only in the chip workers.
         for (size_t rank = 0; rank < task->task_args_list.size(); ++rank) {
             if (!task->task_args_list[rank].supports_local_device_order(task->target_worker_ids[rank])) return false;
@@ -2002,16 +2004,19 @@ SubmitResult Orchestrator::build_task_slot(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
     const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
     std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
-    const LocalSpmdGroup *spmd
+    const LocalGroupTemplate *group_template
 ) {
     if (completion) request_run_observation(run);
-    const Inputs inputs{args_list, spmd};
+    const Inputs inputs{args_list, group_template};
     const size_t count = inputs.size();
 #if SIMPLER_HOST_STRACE
-    const auto stage_start = spmd && simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
+    const auto stage_start = group_template && simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
 #endif
-    auto payload =
-        spmd ? spmd_pool_.stage(*spmd->plan, count, spmd->contexts, spmd->shm_token, spmd->wire_bytes) : nullptr;
+    auto payload = group_template ? group_pool_.stage(
+                                        *group_template->plan, count, group_template->contexts,
+                                        group_template->shm_token, group_template->wire_bytes
+                                    ) :
+                                    nullptr;
 #if SIMPLER_HOST_STRACE
     const auto stage_ns = stage_start ? simpler::host_trace::now_ns() - stage_start : 0;
 #endif
@@ -2031,29 +2036,31 @@ SubmitResult Orchestrator::build_task_slot(
         std::ostringstream trace_attrs;
         trace_attrs << "run_id=" << run->id << " task_slot=" << slot << " group_index=" << (count == 1 ? 0 : -1)
                     << " group_size=" << count;
-        if (spmd) {
+        if (group_template) {
             using namespace simpler::host_trace;
-            trace_attrs << " spmd_template=1 spmd_stage_ns=" << stage_ns << " spmd_bytes=" << spmd->wire_bytes;
+            trace_attrs << " group_template=1 group_stage_ns=" << stage_ns
+                        << " group_bytes=" << group_template->wire_bytes;
             // Each interval owns its attributes so the fixed Host Span record fits even for large Groups.
-            if (spmd->check_start) {
+            if (group_template->check_start) {
                 std::ostringstream attrs;
                 attrs << "task_slot=" << slot << " operands=" << inputs.tensor_count()
-                      << " descriptors=" << spmd->descriptors << " domains=" << spmd->contexts.size()
-                      << " envelopes=" << spmd->access.resources.size()
-                      << " reads=" << spmd->access.dependencies.reads.size()
-                      << " writes=" << spmd->access.dependencies.writes.size();
+                      << " descriptors=" << group_template->descriptors
+                      << " domains=" << group_template->contexts.size()
+                      << " envelopes=" << group_template->access.resources.size()
+                      << " reads=" << group_template->access.dependencies.reads.size()
+                      << " writes=" << group_template->access.dependencies.writes.size();
                 emit(
-                    host_span_name(HostSpan::SpmdCheck), run->id, trace_callable_hash, 0, spmd->check_start,
-                    spmd->check_ns, attrs.str().c_str()
+                    host_span_name(HostSpan::GroupCheck), run->id, trace_callable_hash, 0, group_template->check_start,
+                    group_template->check_ns, attrs.str().c_str()
                 );
             }
             if (stage_start) {
-                const auto stats = spmd_pool_.stats();
+                const auto stats = group_pool_.stats();
                 std::ostringstream attrs;
-                attrs << "task_slot=" << slot << " spmd_blocks=" << stats.blocks << " spmd_pool_bytes=" << stats.bytes
-                      << " spmd_created=" << stats.created;
+                attrs << "task_slot=" << slot << " group_blocks=" << stats.blocks << " group_pool_bytes=" << stats.bytes
+                      << " group_created=" << stats.created;
                 emit(
-                    host_span_name(HostSpan::SpmdStage), run->id, trace_callable_hash, 0, stage_start, stage_ns,
+                    host_span_name(HostSpan::GroupStage), run->id, trace_callable_hash, 0, stage_start, stage_ns,
                     attrs.str().c_str()
                 );
             }
@@ -2110,7 +2117,7 @@ SubmitResult Orchestrator::build_task_slot(
         std::ostringstream attrs;
         attrs << "task_slot=" << slot << " producers=" << producers.size() << " merge_locked_ns=" << inputs.merge_ns;
         emit(
-            host_span_name(HostSpan::SpmdDependencies), run->id, trace_callable_hash, 1, dep_start, duration,
+            host_span_name(HostSpan::GroupDependencies), run->id, trace_callable_hash, 1, dep_start, duration,
             attrs.str().c_str()
         );
     }
@@ -2135,13 +2142,13 @@ SubmitResult Orchestrator::build_task_slot(
     } else {
         std::lock_guard<std::mutex> lk(s.group_mu);
         s.is_group_ = true;
-        if (!spmd) s.task_args_list = std::move(args_list);
+        if (!group_template) s.task_args_list = std::move(args_list);
         s.remote_sidecars = std::move(remote_sidecars);
         s.group_member_states.swap(group_member_states);
         s.group_member_outcomes.swap(group_member_outcomes);
     }
     s.target_worker_ids = std::move(target_worker_ids);
-    s.spmd_payload = std::move(payload);
+    s.group_payload = std::move(payload);
     if (!off_scheduler()) {
         register_dependencies(run, slot, producers);
     } else {
@@ -2328,9 +2335,9 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
 void Orchestrator::validate_worker_eligibility(
     WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
     const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-    const LocalSpmdGroup *spmd
+    const LocalGroupTemplate *group_template
 ) const {
-    const auto args_count = spmd ? spmd->workers.size() : args_list.size();
+    const auto args_count = group_template ? group_template->workers.size() : args_list.size();
     if (worker_type == WorkerType::SUB) {
         for (const auto &args : args_list) {
             if (!args.callable_refs().empty())
@@ -2375,7 +2382,7 @@ void Orchestrator::validate_worker_eligibility(
     const std::vector<int32_t> empty_eligible;
     for (size_t i = 0; i < args_count; ++i) {
         const auto &eligible = eligible_worker_ids.empty() ? empty_eligible : eligible_worker_ids[i];
-        const TaskArgs &args = args_list[spmd ? 0 : i];
+        const TaskArgs &args = args_list[group_template ? 0 : i];
         if (!args.callable_refs().empty() &&
             (callable.kind == CallableKind::CHIP_CALLABLE || callable.target_namespace == TargetNamespace::LOCAL_CHIP))
             throw std::invalid_argument("chip arguments cannot carry callable references");
@@ -2400,8 +2407,8 @@ void Orchestrator::validate_worker_eligibility(
                 );
             }
             const auto endpoint = target->caps().kind;
-            if (spmd && endpoint != WorkerEndpointKind::LOCAL_MAILBOX)
-                throw std::invalid_argument("SPMD template requires local mailbox endpoints");
+            if (group_template && endpoint != WorkerEndpointKind::LOCAL_MAILBOX)
+                throw std::invalid_argument("Group template requires local mailbox endpoints");
             if (endpoint == WorkerEndpointKind::LOCAL_MAILBOX && task_args_blob_size(args) > MAILBOX_ARGS_CAPACITY)
                 throw std::invalid_argument("args blob exceeds mailbox capacity");
             if (!args.callable_refs().empty() && endpoint == WorkerEndpointKind::REMOTE_L2)
@@ -2612,9 +2619,10 @@ void Orchestrator::infer_deps(
     // The callback is the only producer. A group's own writes are published after all reads.
     const bool has_producers = tensor_count_hint && !tensormap_->empty(run_id);
     // Never publish a snapshot without reads against an intervening writer.
-    if (has_producers && inputs.spmd && !inputs.spmd->access.reads_collected)
-        throw std::logic_error("SPMD preparation no longer matches the live writers");
-    const size_t reads = inputs.spmd ? inputs.spmd->access.dependencies.reads.size() : tensor_count_hint;
+    if (has_producers && inputs.group_template && !inputs.group_template->access.reads_collected)
+        throw std::logic_error("Group preparation no longer matches the live writers");
+    const size_t reads =
+        inputs.group_template ? inputs.group_template->access.dependencies.reads.size() : tensor_count_hint;
     const size_t hint = (has_producers ? reads : 0) + explicit_dep_count_hint;
     if (hint) producer_indices.reserve(hint);
 
@@ -2649,7 +2657,7 @@ void Orchestrator::infer_deps(
             }
         );
     };
-    if (inputs.spmd) return resolve(inputs.spmd->access.dependencies);
+    if (inputs.group_template) return resolve(inputs.group_template->access.dependencies);
 
     TensorMap::Accesses accesses;
     if (has_producers) accesses.reads.reserve(tensor_count_hint);
@@ -2779,7 +2787,7 @@ bool Orchestrator::on_consumed(TaskSlot slot) {
     if (s.fanout_total && s.fanout_released.load(std::memory_order_acquire) <= s.fanout_total) return false;
     s.state.store(TaskState::CONSUMED, std::memory_order_release);
 
-    s.spmd_payload.reset();
+    s.group_payload.reset();
     RunId run_id = s.run_id;
     mark_task_ended(slot);
     // A failed writer still supplies the error for later overlapping reads.

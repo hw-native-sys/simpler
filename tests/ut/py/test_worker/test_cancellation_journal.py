@@ -60,7 +60,7 @@ def _comm_marker_owner(monkeypatch, tmp_path, nested):
     return owner, rootinfo, group
 
 
-def _publish_spmd_group(mailboxes, token):
+def _publish_group_template(mailboxes, token):
     """Leave a real L3 submission in flight with no L2 consuming either frame."""
     os.setpgrp()
     native = worker_mod._Worker(3, 1 << 20)
@@ -68,7 +68,7 @@ def _publish_spmd_group(mailboxes, token):
     for rank in range(2):
         native.add_next_level_worker(worker_mod._buffer_field_addr(mailboxes, rank * size), size)
     native.init()
-    plan = worker_mod.SpmdTaskArgs()
+    plan = worker_mod.GroupTaskArgs()
     plan.add_scalar([1, 2])
     group, _, _ = plan._local_group(
         [0, 1], [], token, None, worker_mod.ProvenanceTable(), worker_mod._RunBufferUses(), None
@@ -76,7 +76,7 @@ def _publish_spmd_group(mailboxes, token):
     orch = native.get_orchestrator()
     run_id = orch._begin_run()
     orch._scope_begin()
-    orch.submit_local_spmd(b"d" * 32, "CHIP_CALLABLE", "LOCAL_CHIP", group, worker_mod.CallConfig(), [])
+    orch.submit_next_level_group(b"d" * 32, "CHIP_CALLABLE", "LOCAL_CHIP", group, worker_mod.CallConfig(), [])
     orch._scope_end()
     orch._close_run_submission(run_id)
     signal.pause()
@@ -496,7 +496,7 @@ class TestShmNames:
             with contextlib.suppress(FileNotFoundError):
                 foreign_shm.unlink()
 
-    def test_root_reclaims_native_spmd_template_after_nested_l3_is_killed(self):
+    def test_root_reclaims_native_group_template_after_nested_l3_is_killed(self):
         if not os.path.isdir("/dev/shm"):
             pytest.skip("namespace scanning requires Linux /dev/shm")
         posixshmem = pytest.importorskip("_posixshmem")
@@ -505,7 +505,7 @@ class TestShmNames:
         root._assign_shm_namespace()
         with mmap.mmap(-1, 2 * worker_mod.mailbox_size(1)) as mailboxes:
             child = multiprocessing.get_context("fork").Process(
-                target=_publish_spmd_group, args=(mailboxes, nested._shm_token)
+                target=_publish_group_template, args=(mailboxes, nested._shm_token)
             )
             child.start()
             prefix = f"sp-{nested._shm_token[:8]}-g-{child.pid:x}-"
@@ -515,7 +515,7 @@ class TestShmNames:
                     # The first frame's state publishes the template name to its L2 reader.
                     frame = worker_mod.MAILBOX_FRAME_SIZE
                     state = worker_mod._buffer_field_addr(mailboxes, frame)
-                    with _hard_timeout(_TEST_WALL_BUDGET_S, "L3 did not publish the SPMD request frame"):
+                    with _hard_timeout(_TEST_WALL_BUDGET_S, "L3 did not publish the group request frame"):
                         while worker_mod._mailbox_load_i32(state) == worker_mod._IDLE:
                             assert child.is_alive()
                             os.sched_yield()

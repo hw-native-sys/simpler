@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
+from simpler.task_interface import CommBufferSpec, DataType, GroupTaskArgs, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestLevel, scene_level
@@ -27,7 +27,7 @@ from tests.st.a2a3.host_build_graph.worker_async_fifo.mpi_peer_gate import PEER_
 
 _NBYTES = PEER_COUNT * 4
 _RANKS = (0, 1)
-_SUBMISSIONS = ("single", "group", "spmd")
+_SUBMISSIONS = ("single", "explicit", "template")
 _LOCAL_SUBMISSIONS = [
     pytest.param(
         form,
@@ -211,8 +211,8 @@ def _submit_peer(orch, handle, cfg, domain, slot, submission, outputs, markers):
     gates = [b[f"gate{slot}"].tensor((32,), DataType.INT64) for b in buffers]
     order = [b["order"].tensor((32,), DataType.INT64) for b in buffers]
     markers = [markers[rank] for rank in ranks]
-    if submission == "spmd":
-        template = SpmdTaskArgs()
+    if submission == "template":
+        template = GroupTaskArgs()
         template.add_tensor(payloads)
         template.add_tensor(results, TensorArgType.OUTPUT_EXISTING)
         template.add_tensor(gates, TensorArgType.INOUT)

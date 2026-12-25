@@ -91,7 +91,7 @@ each handle only in its authorized subtree during that invocation.
 ## 3. `TaskArgs` — one class, four representations
 
 The four phases below trace arguments from the user callback to chip
-execution. A CHIP group may start with one `SpmdTaskArgs` template or a list
+execution. A CHIP group may start with one `GroupTaskArgs` template or a list
 of explicit `TaskArgs`.
 
 The C++ builder in
@@ -119,7 +119,7 @@ The local mailbox path rejects these remote sidecars.
 
 | Phase | Form | Backing memory | Who writes | Who reads |
 | ----- | ---- | -------------- | ---------- | --------- |
-| **① User submit** | `TaskArgs` or `SpmdTaskArgs` with `Tensor` records | parent heap | user orchestration | Orchestrator |
+| **① User submit** | `TaskArgs` or `GroupTaskArgs` with `Tensor` records | parent heap | user orchestration | Orchestrator |
 | **② Slot storage** | `TaskArgs` or a shared template leased by the task slot | parent heap or POSIX shm | Orchestrator | endpoint at dispatch |
 | **③ Dispatch wire (PROCESS only)** | explicit argument blob or a local CHIP template reference | shm mailbox | endpoint | child decoder and ImportRegistry |
 | **④ L2 ABI edge** | `ChipStorageTaskArgs` containing `ChipTensor` records | child-owned materialization | child materializer | native chip runtime |
@@ -160,7 +160,7 @@ the separate [TASK encoding](direct-mpi/protocol.md#task-payload).
 
 The shared segment contains a group header followed by tensor and scalar
 columns. Each column stores one value for broadcast or one value per logical
-rank. [`read_spmd_member`](../src/common/task_interface/spmd_task_args.cpp)
+rank. [`read_group_member`](../src/common/task_interface/group_task_args.cpp)
 checks the header generation and column bounds, selects the appropriate
 source and applies the tensor's
 byte offset and rank stride. The resulting `TaskArgs` belongs to the child.
@@ -652,7 +652,7 @@ class Orchestrator:
 ```
 
 The group accepts an explicit list of `TaskArgs` or, for local or Direct MPI L3 CHIP tasks,
-one [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs).
+one [`GroupTaskArgs` template](user/reference/python-api.md#grouptaskargs).
 Both builders accept an opaque task handle via `add_dep` or `add_dep_wait`.
 The former retains the producer until the consumer completes. The latter
 only waits for producer completion. Handles from another run are rejected
@@ -704,7 +704,7 @@ LocalMailboxEndpoint::submit_progress              Child
        └─ write_blob ──► inline arguments ───────► decode member arguments
 
   Shared local CHIP group
-    slot.spmd_payload (slot.task_args_list empty)
+    slot.group_payload (slot.task_args_list empty)
        └─ reference ───► block reference ────────► map or reuse the segment
     run-state entry
        └───────────────► group_index, group_size ► select columns for this rank
@@ -726,7 +726,7 @@ runs `_child_worker_loop` instead, which re-exports rather than maps
 | `Ring` slot-state table | parent heap | builder before handoff, Scheduler through retirement | until Scheduler reclamation or global reset |
 | `TaskCompletion` | parent heap | Scheduler and observers | independent of slot lifetime, while held |
 | Explicit `slot.task_args` (single) or `slot.task_args_list[N]` (group) | parent heap | same | owned by the slot |
-| `slot.spmd_payload` (local CHIP template) | POSIX shm | L3 writes once, each L2 reads its own member | until slot reaches CONSUMED |
+| `slot.group_payload` (local CHIP template) | POSIX shm | L3 writes once, each L2 reads its own member | until slot reaches CONSUMED |
 | per-WT mailbox | shm MAP_SHARED | parent WorkerThread writes, child reads | lifetime of WorkerThread |
 | **HeapRing[0..3]** (`orch.alloc`) | four shared mappings | parent and forked children | per-ring FIFO, selected by scope depth |
 | tensor data bytes (user-provided) | torch shm (`share_memory_()` or equiv) | kernel reads/writes | user-managed |
@@ -971,7 +971,7 @@ blob must fit in one request frame.
 
 For a shared CHIP group the parent writes a single immutable template to
 a POSIX shared memory pool at submission. The slot holds its lease in
-`spmd_payload` and leaves `task_args_list` empty. Only a reference travels
+`group_payload` and leaves `task_args_list` empty. Only a reference travels
 in each frame, so the entire template can exceed a frame even though each
 member must fit the ordinary argument limit. Acknowledging one frame
 allows its reuse while other members can still open the same template.

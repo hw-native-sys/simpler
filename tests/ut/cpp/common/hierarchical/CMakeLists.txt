@@ -31,7 +31,7 @@ add_library(hierarchical_objs OBJECT
     ${HIERARCHICAL_SRC_DIR}/worker_manager.cpp
     ${HIERARCHICAL_SRC_DIR}/scheduler.cpp
     ${HIERARCHICAL_SRC_DIR}/worker.cpp
-    ${SIMPLER_SRC}/common/task_interface/spmd_task_args.cpp
+    ${SIMPLER_SRC}/common/task_interface/group_task_args.cpp
     ${WORKER_SRC_DIR}/chip_run_lane.cpp
     ${WORKER_SRC_DIR}/chip_worker.cpp
     ${WORKER_SRC_DIR}/native_submission_state.cpp

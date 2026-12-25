@@ -9,7 +9,7 @@ Calendar 桶。[#3942](https://github.com/hw-native-sys/simpler/issues/3942)
 
 | 信息 | 决策方 | 生命周期 |
 | ---- | ------ | -------- |
-| 张量和标量 | 调用方通过 `TaskArgs` 或 `SpmdTaskArgs` 提交 | 一次调用 |
+| 张量和标量 | 调用方通过 `TaskArgs` 或 `GroupTaskArgs` 提交 | 一次调用 |
 | DFX 诊断、输出目录和 PGO 训练模式 | 调用方通过 `CallConfig` 指定 | 一次提交 |
 | 顶层执行计划的桶号 | 顶层 C++ 编排通过 `rt_set_outer_calendar_hash` 声明 | 一个成员的一次绑定 |
 | 子图执行计划的桶号 | 支持分桶的 `rt_submit_graph` 通过 `GraphSubmitOptions` 指定 | 一次子图调用 |
@@ -94,7 +94,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
 将分桶条件移入实际决定调度结构的编排分支。删除仅用来传递桶号的
 `CallConfig` 构造、包装函数和调用参数。保留真正使用 DFX 的配置。
 如果调用已提供行数、路由或控制张量，直接复用这些输入。显式参数列表与
-SPMD 模板使用相同的提交接口，无需在 Python 端按 rank 维护额外参数。
+`GroupTaskArgs` 模板都通过 `submit_next_level_group` 提交，每次提交生成一个组任务，
+无需在 Python 端按 rank 维护额外参数。
 
 Python 绑定、原生客户端、运行时和编排动态库必须用同一版本源码构建和部署。
 本地 mailbox 的父子进程和 Direct MPI 的所有 rank 都必须使用同一版本的 Simpler。
@@ -104,7 +105,7 @@ Python 绑定、原生客户端、运行时和编排动态库必须用同一版�
 
 ## 验收
 
-验收使用显式参数列表和 SPMD 模板，验证重排后的成员、实际输出和各自的缓存事件。
+验收使用显式参数列表和 `GroupTaskArgs` 模板，验证重排后的成员、实际输出和各自的缓存事件。
 例如按行数分桶时，两个成员从 `[128, 256]` 变为 `[128, 384]`，
 第一个成员应复用 128，另一个成员应首次构建 384。还需覆盖显式零、最大值、
 固定桶、漏设、重复设置、子图误用、缓存关闭、异步回放与跨模式复用。
@@ -123,4 +124,4 @@ python -m pytest tests/st/a5/host_build_graph/graph_calendar_cache \
 另一个用例让第二个成员漏设键，检查两张卡的输出均未变化，补齐键后在同一组上重试并核对输出。
 [原生准备测试](../../../tests/ut/cpp/common/platform/test_native_admission.cpp)
 覆盖资源等待、取消和失败释放。实际芯片验证依照[测试指南](../../testing.md)
-在队列中逐个运行列表和 SPMD 用例。
+在队列中逐个运行列表和模板用例。

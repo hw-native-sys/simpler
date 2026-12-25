@@ -11,7 +11,7 @@
 
 #include "worker_manager.h"
 #include "remote_wire.h"
-#include "../task_interface/spmd_task_args.h"
+#include "../task_interface/group_task_args.h"
 #include "worker/comm_teardown_error.h"
 
 #include <fcntl.h>
@@ -218,12 +218,14 @@ void WorkerEndpoint::control_remote_release_import(const RemoteBufferHandle &) {
 std::vector<uint8_t> WorkerEndpoint::control_remote_domain(remote_l3::ControlName, const std::vector<uint8_t> &) {
     throw_unsupported_control("control_remote_domain");
 }
-struct SpmdReference {
+struct GroupTemplateReference {
     uint64_t block;
     uint64_t generation;
 };
-static_assert(sizeof(SpmdReference) == 16);
-static_assert(std::is_trivially_copyable_v<SpmdReference> && std::is_standard_layout_v<SpmdReference>);
+static_assert(sizeof(GroupTemplateReference) == 16);
+static_assert(
+    std::is_trivially_copyable_v<GroupTemplateReference> && std::is_standard_layout_v<GroupTemplateReference>
+);
 
 // RAII guard for a POSIX shm segment: create on construction, unlink on
 // destruction. mmaps the region so the staged blob can be memcpy'd in
@@ -277,7 +279,7 @@ public:
         fd_ = -1;
     }
 
-    void write_control(const void *payload, SpmdTemplatePool *templates) {
+    void write_control(const void *payload, GroupTemplatePool *templates) {
         reserve_pages("control staging", [templates] {
             return templates && templates->trim_idle();
         });
@@ -294,7 +296,7 @@ public:
     }
 
     size_t size() const { return size_; }
-    SpmdReference image{};
+    GroupTemplateReference image{};
     size_t image_bytes{0};
     void *addr() { return addr_; }
     const std::string &name() const { return name_; }
@@ -308,7 +310,7 @@ private:
 
 // Slot addresses in the deque stay stable when the sole builder grows
 // the pool. The final reader only returns its slot to the free list.
-struct SpmdTemplatePool::Storage {
+struct GroupTemplatePool::Storage {
     struct Slot {
         size_t index;
         std::unique_ptr<PosixShmHolder> block;
@@ -369,26 +371,26 @@ struct SpmdTemplatePool::Storage {
     }
 };
 
-SpmdTemplatePool::Stats SpmdTemplatePool::stats() const {
+GroupTemplatePool::Stats GroupTemplatePool::stats() const {
     const auto storage = std::atomic_load(&storage_);
     if (!storage) return {};
     std::lock_guard<std::mutex> lk(storage->mutex);
     return storage->stats;
 }
 
-bool SpmdTemplatePool::trim_idle() {
+bool GroupTemplatePool::trim_idle() {
     const auto storage = std::atomic_load(&storage_);
     return storage && storage->trim_idle();
 }
 
-std::shared_ptr<PosixShmHolder> SpmdTemplatePool::stage(
-    const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts, const std::string &token,
+std::shared_ptr<PosixShmHolder> GroupTemplatePool::stage(
+    const GroupTaskArgs &plan, size_t count, const GroupTaskArgs::Contexts &contexts, const std::string &token,
     size_t bytes
 ) {
     // A killed nested L3 cannot unlink its templates. The root knows the
     // tree token and waits for this entire process group before cleanup.
     if (token.size() < 8 || token.find_first_not_of("0123456789abcdef") < 8) {
-        throw std::invalid_argument("SPMD staging: missing or invalid worker namespace");
+        throw std::invalid_argument("Group staging: missing or invalid worker namespace");
     }
     // Control calls can encounter memory pressure during the first submission.
     if (!storage_) std::atomic_store(&storage_, std::make_shared<Storage>());
@@ -411,17 +413,17 @@ std::shared_ptr<PosixShmHolder> SpmdTemplatePool::stage(
             static_cast<unsigned long long>(next.fetch_add(1, std::memory_order_relaxed))
         );
         if (n < 0 || static_cast<size_t>(n) >= sizeof(name)) {
-            throw std::runtime_error("SPMD staging: shm name overflow");
+            throw std::runtime_error("Group staging: shm name overflow");
         }
-        auto replacement = std::make_unique<PosixShmHolder>(name, bytes, "SPMD staging");
-        replacement->reserve_pages("SPMD staging", [&] {
+        auto replacement = std::make_unique<PosixShmHolder>(name, bytes, "Group staging");
+        replacement->reserve_pages("Group staging", [&] {
             return storage_->trim_idle(slot);
         });
         storage_->install(*slot, std::move(replacement));
     }
     block->image = {slot->index, ++storage_->generation};
     block->image_bytes = bytes;
-    write_spmd_wire(static_cast<uint8_t *>(block->addr()), bytes, plan, count, contexts, block->image.generation);
+    write_group_wire(static_cast<uint8_t *>(block->addr()), bytes, plan, count, contexts, block->image.generation);
     return std::shared_ptr<PosixShmHolder>(lease, block.get());
 }
 
@@ -492,7 +494,7 @@ void validate_mailbox_region(const char *who, const void *mailbox, size_t mailbo
 
 LocalMailboxEndpoint::LocalMailboxEndpoint(
     int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-    bool supports_cohort_prepare, SpmdTemplatePool *templates
+    bool supports_cohort_prepare, GroupTemplatePool *templates
 ) :
     mailbox_(mailbox),
     templates_(templates),
@@ -1465,7 +1467,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     TaskSlotState *slot_state = ring->slot_state(dispatch.task_slot);
     if (slot_state == nullptr) throw std::out_of_range("LocalMailboxEndpoint::submit_progress: invalid task slot");
     TaskSlotState &state = *slot_state;
-    const auto &payload = state.spmd_payload;
+    const auto &payload = state.group_payload;
     if (!state.remote_sidecar_for(dispatch.group_index).empty()) {
         throw std::runtime_error("remote task sidecar is not supported by local mailbox");
     }
@@ -1473,8 +1475,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         (granted_sets_ > 1 && state.pipeline_lease.slot_id >= granted_sets_)) {
         throw std::runtime_error("task frame has an invalid pipeline lease identity");
     }
-    const size_t blob_bytes =
-        payload ? CTRL_SHM_NAME_BYTES + sizeof(SpmdReference) : task_args_blob_size(state.args(dispatch.group_index));
+    const size_t blob_bytes = payload ? CTRL_SHM_NAME_BYTES + sizeof(GroupTemplateReference) :
+                                        task_args_blob_size(state.args(dispatch.group_index));
     if (blob_bytes > MAILBOX_ARGS_CAPACITY) {
         throw std::runtime_error(
             "args blob exceeds mailbox capacity: need " + std::to_string(blob_bytes) + ", capacity " +

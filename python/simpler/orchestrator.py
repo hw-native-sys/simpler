@@ -42,7 +42,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
-from _task_interface import _CompletionCallbackThread, _group_host_sources, _SpmdExpander
+from _task_interface import _CompletionCallbackThread, _group_host_sources, _GroupArgsExpander
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from ._callable_args import bind_arguments
@@ -60,13 +60,13 @@ from .task_interface import (
     DeviceMemoryInfo,
     GlobalCommDomainHandle,
     GlobalCommDomainView,
+    GroupTaskArgs,
     RemoteAddressSpace,
-    SpmdTaskArgs,
     TaskArgs,
     TaskCompletion,
     TaskHandle,
     TensorTransfer,
-    _bind_spmd_domain_slots,
+    _bind_group_domain_slots,
     _empty_remote_sidecar_for,
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
@@ -367,7 +367,7 @@ class Orchestrator:
         # Worker's chip mailboxes.  None when the Orchestrator is constructed
         # in isolation for tests.
         self._worker = worker
-        self._spmd_expander = _SpmdExpander()
+        self._group_expander = _GroupArgsExpander()
         # An exec chip's heap fd stays open across scopes. Only the allocating
         # scope can vouch for a slice, even after the same offset is reused.
         self._heap_scopes: list[dict[int, tuple[Buffer, BufferDescriptor]]] = []
@@ -556,21 +556,21 @@ class Orchestrator:
                     completion,
                 )
 
-    def _spmd_snapshot(
-        self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool], context_domains: list[CommDomainHandle]
+    def _group_snapshot(
+        self, args: GroupTaskArgs, workers: list[int], remote_chips: list[bool], context_domains: list[CommDomainHandle]
     ):
         direct_mpi = any(remote_chips)
         if direct_mpi:
             assert self._worker is not None
             chips = self._worker._mpi_direct_chip_ids
             if self._worker.level != 3 or not all(remote_chips) or not chips.issuperset(workers):
-                raise ValueError("SpmdTaskArgs requires direct L2 CHIP children of the submitting L3")
+                raise ValueError("GroupTaskArgs requires direct L2 CHIP children of the submitting L3")
         elif self._worker is not None:
             if self._worker.level != 3:
-                raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
+                raise ValueError("GroupTaskArgs requires an L3-to-L2 CHIP submission")
             for rank, target in enumerate(workers):
                 if target >= len(self._worker._chip_shms):
-                    raise ValueError(f"SpmdTaskArgs rank {rank}: no local CHIP worker {target}")
+                    raise ValueError(f"GroupTaskArgs rank {rank}: no local CHIP worker {target}")
 
         # Resolve each generation once. Expansion may still fail on a later rank.
         plan, domains = args._submission_snapshot()
@@ -578,7 +578,7 @@ class Orchestrator:
         for domain, (_, ref) in domains:
             domain._require_ready()
             if self._lookup_domain(ref, context_domains) is not domain:
-                raise ValueError(f"SpmdTaskArgs: stale or foreign domain {domain.name!r}")
+                raise ValueError(f"GroupTaskArgs: stale or foreign domain {domain.name!r}")
             if direct_mpi:
                 # L2 resolves its own addresses from the same sidecars as an explicit Group.
                 contexts.append([0] * len(workers))
@@ -589,7 +589,7 @@ class Orchestrator:
                 ctx = domain.contexts.get(worker_id)
                 if ctx is None or not ctx.device_ctx:
                     raise ValueError(
-                        f"SpmdTaskArgs rank {rank}, worker {worker_id}: no device context in domain {domain.name!r}"
+                        f"GroupTaskArgs rank {rank}, worker {worker_id}: no device context in domain {domain.name!r}"
                     )
                 row.append(ctx.device_ctx)
             contexts.append(row)
@@ -598,16 +598,18 @@ class Orchestrator:
     def submit_next_level_group(  # noqa: PLR0912 -- linear per-member sidecar + eligibility + kind4-provenance passes, one branch each
         self,
         callable_handle: Any,
-        args_list: list[TaskArgs] | SpmdTaskArgs,
+        args_list: list[TaskArgs] | GroupTaskArgs,
         config: CallConfig | None = None,
         *,
         workers: Sequence[int | WorkerTopology],
         ccu_bindings=None,
         completion: TaskCompletion | None = None,
     ) -> TaskHandle:
-        """Submit one group DAG node from a list of TaskArgs or a CHIP template.
+        """Submit one group DAG node with explicit or templated member arguments.
 
-        A single ``SpmdTaskArgs`` selects tensor descriptors by logical rank
+        Pass one ``TaskArgs`` per worker or one ``GroupTaskArgs`` for the group.
+        Both forms return one handle and share dependency and completion rules.
+        A ``GroupTaskArgs`` template selects tensor descriptors by logical rank
         and resolves domain resources by worker ID for local or Direct MPI
         L3-to-L2 submissions, including nested L3s. The full group must pass
         the same validation as an explicit list before it can be published.
@@ -636,8 +638,8 @@ class Orchestrator:
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
         worker_ids = [self._next_level_slot(value, argument="workers entries") for value in workers]
-        template = args_list if isinstance(args_list, SpmdTaskArgs) else None
-        if not isinstance(args_list, SpmdTaskArgs) and len(worker_ids) != len(args_list):
+        template = args_list if isinstance(args_list, GroupTaskArgs) else None
+        if not isinstance(args_list, GroupTaskArgs) and len(worker_ids) != len(args_list):
             raise ValueError("workers length must match args_list length")
         if len(set(worker_ids)) != len(worker_ids):
             raise ValueError("workers must not contain duplicate NEXT_LEVEL worker ids")
@@ -664,21 +666,21 @@ class Orchestrator:
         if ccu_bindings is not None and any(remote_chips):
             raise ValueError("ccu_bindings require local CHIP submissions")
         context_domains = []
-        if isinstance(args_list, SpmdTaskArgs):
+        if isinstance(args_list, GroupTaskArgs):
             if target_namespace != "LOCAL_CHIP":
-                raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
-            plan, domains, contexts = self._spmd_snapshot(args_list, worker_ids, remote_chips, context_domains)
+                raise ValueError("GroupTaskArgs requires an L3-to-L2 CHIP submission")
+            plan, domains, contexts = self._group_snapshot(args_list, worker_ids, remote_chips, context_domains)
             if self._worker is not None and not any(remote_chips) and ccu_bindings is None:
-                group = self._worker._prepare_local_spmd(plan, worker_ids, contexts, context_domains, chip)
+                group = self._worker._prepare_local_group_template(plan, worker_ids, contexts, context_domains, chip)
                 if group is not None:
                     eligible = [eligible_worker_ids] * len(worker_ids) if eligible_worker_ids else []
                     with _admit_next_level_submission(self._worker, callable_handle, worker_ids):
-                        return self._o.submit_local_spmd(
+                        return self._o.submit_next_level_group(
                             digest, kind, target_namespace, group, cfg, eligible, completion
                         )
-            args_list = self._spmd_expander.expand(plan, worker_ids, contexts)
+            args_list = self._group_expander.expand(plan, worker_ids, contexts)
             if any(remote_chips) and domains:
-                _bind_spmd_domain_slots(plan, domains, worker_ids, args_list)
+                _bind_group_domain_slots(plan, domains, worker_ids, args_list)
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
@@ -761,7 +763,7 @@ class Orchestrator:
                         c_args,
                         worker_ids[index],
                         api="submit_next_level_group",
-                        spmd=(index, template) if template is not None else None,
+                        group_template=(index, template) if template is not None else None,
                     )
                 prepared = worker._prepare_buffer_references(
                     c_args, remote_sidecars[index] if remote_sidecars is not None else None, worker_ids[index]

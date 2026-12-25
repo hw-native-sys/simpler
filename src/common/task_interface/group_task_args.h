@@ -22,7 +22,7 @@
 #include "task_args_wire.h"
 
 // The submission template owns its sources. The shared representation contains only values.
-struct SpmdTaskArgs {
+struct GroupTaskArgs {
     struct TensorSlot {
         std::vector<Tensor> sources;
         // A one-element sequence is still rank-indexed and requires a group of one.
@@ -53,21 +53,21 @@ struct SpmdTaskArgs {
 
 // All workers share one column image. The reader takes the exact image size and
 // the logical rank in submission order, independently of the physical worker ID.
-size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count, size_t *descriptors = nullptr);
-void write_spmd_wire(
-    uint8_t *dst, size_t capacity, const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts,
+size_t group_wire_size(const GroupTaskArgs &plan, size_t count, size_t *descriptors = nullptr);
+void write_group_wire(
+    uint8_t *dst, size_t capacity, const GroupTaskArgs &plan, size_t count, const GroupTaskArgs::Contexts &contexts,
     uint64_t generation
 );
-TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t count, uint64_t generation);
+TaskArgs read_group_member(const uint8_t *src, size_t size, size_t rank, size_t count, uint64_t generation);
 
 // One lazy pool per L3 parent orchestrator. Helpers only read native snapshots.
 // All helpers finish the current generation before the caller can release its storage.
-class SpmdExpander {
+class GroupArgsExpander {
 public:
-    ~SpmdExpander();
+    ~GroupArgsExpander();
 
     std::vector<TaskArgs>
-    expand(const SpmdTaskArgs &plan, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts);
+    expand(const GroupTaskArgs &plan, const std::vector<int32_t> &workers, const GroupTaskArgs::Contexts &contexts);
 
 private:
     struct Group;

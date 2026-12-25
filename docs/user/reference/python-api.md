@@ -440,7 +440,7 @@ At L3 and above, the Worker calls the registered function as
 | Method | Notes |
 | ------ | ----- |
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
-| `submit_next_level_group(callable_handle, args_list, config=None, *, workers, ccu_bindings=None, completion=None) -> TaskHandle` | Select workers by ID or topology node. Submit one group DAG node from a list of `TaskArgs` or one L3 CHIP [`SpmdTaskArgs`](#spmdtaskargs) template |
+| `submit_next_level_group(callable_handle, args_list, config=None, *, workers, ccu_bindings=None, completion=None) -> TaskHandle` | Select workers by ID or topology node. Submit one group DAG node from a list of `TaskArgs` or one L3 CHIP [`GroupTaskArgs`](#grouptaskargs) template |
 | `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |
 | `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
 | `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
@@ -468,7 +468,7 @@ Here `chip` is a registered child program. The application supplies the
 step count `steps`, `build_args(step, slot)` and `consume_result(step, slot)`.
 Keep both sets of buffers allocated until the run ends. Build current
 arguments each time as either a list of `TaskArgs` or one
-[`SpmdTaskArgs`](#spmdtaskargs).
+[`GroupTaskArgs`](#grouptaskargs).
 
 ```python
 from simpler.task_interface import TaskCompletion
@@ -667,7 +667,7 @@ For an owning Worker running a Program, the chip callable signature determines
 which bytes move. The same rules apply to direct L2 calls and L3 chip submissions,
 including groups. A dependency tag cannot grant extra access to a Host buffer.
 For local chip groups, L3 checks each member against the callable signature
-before dispatch, whether the caller supplies a list or a shared SPMD template.
+before dispatch, whether the caller supplies a list or a `GroupTaskArgs` template.
 If any member lacks permission, the submission raises `ValueError` before any
 member is dispatched.
 
@@ -702,18 +702,19 @@ subtree, for the duration of the invocation. Submit to L2 or a SubWorker
 with data alone and pass the execution handle as the first submit argument.
 See [passing programs to nested schedulers](../../callable-identity-registration.md#passing-programs-to-nested-schedulers).
 
-### SpmdTaskArgs
+### GroupTaskArgs
 
-For a local or Direct MPI L3 submitting one CHIP callable to several workers,
-construct one template in the orchestration callback. Keep each backing
-allocation live through run completion.
+`GroupTaskArgs` describes the arguments for one CHIP group. In a local or
+Direct MPI L3 callback, pass it to `submit_next_level_group` in place of a
+list of per-worker `TaskArgs`. Both forms create one DAG node and return one
+`TaskHandle`. Keep each backing allocation live through run completion.
 
 ```python
-from simpler.task_interface import SpmdTaskArgs, TensorArgType
+from simpler.task_interface import GroupTaskArgs, TensorArgType
 
 # x is a contiguous FP32 Tensor of shape (2, 128, 64). The ordered
 # outputs are separate (128, 64) Tensors accessible to workers 1 and 0.
-args = SpmdTaskArgs()
+args = GroupTaskArgs()
 args.add_tensor(x, shape=(128, 64), strides=x.strides[1:], rank_stride_bytes=x.strides[0] * 4)
 args.add_tensor(outputs, TensorArgType.OUTPUT_EXISTING, name="outputs")
 workers = [1, 0]

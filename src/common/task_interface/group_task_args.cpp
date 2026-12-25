@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "spmd_task_args.h"
+#include "group_task_args.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,7 +23,7 @@ namespace {
 void check_scalar_count(size_t index, size_t size, size_t count) {
     if (size != count) {
         throw std::invalid_argument(
-            "SpmdTaskArgs scalar " + std::to_string(index) + ": sequence length " + std::to_string(size) +
+            "GroupTaskArgs scalar " + std::to_string(index) + ": sequence length " + std::to_string(size) +
             " does not match worker count " + std::to_string(count)
         );
     }
@@ -65,17 +65,17 @@ TensorTransfer apply_view(
 
 // A tensor column is its header followed by one or count Tensor values.
 // Scalar columns use only a uint32_t width followed by that many uint64_t values.
-constexpr uint32_t kSpmdMagic = 0x53504D44;
+constexpr uint32_t kGroupTemplateMagic = 0x53504D44;
 constexpr uint8_t kDefaultTransfer = UINT8_MAX;
 
-struct SpmdHeader {
+struct GroupTemplateHeader {
     uint32_t magic;
     uint32_t members;
     uint32_t tensors;
     uint32_t scalars;
     uint64_t generation;
 };
-static_assert(std::is_trivially_copyable_v<SpmdHeader> && std::is_standard_layout_v<SpmdHeader>);
+static_assert(std::is_trivially_copyable_v<GroupTemplateHeader> && std::is_standard_layout_v<GroupTemplateHeader>);
 
 struct TensorColumn {
     int64_t offset_bytes;
@@ -87,7 +87,7 @@ static_assert(std::is_trivially_copyable_v<TensorColumn> && std::is_standard_lay
 
 template <typename T>
 T consume(const uint8_t *&src, size_t &remaining, size_t width = 1, size_t index = 0) {
-    if (index >= width || width > remaining / sizeof(T)) throw std::invalid_argument("invalid SPMD column extent");
+    if (index >= width || width > remaining / sizeof(T)) throw std::invalid_argument("invalid Group column extent");
     T value;
     std::memcpy(&value, src + index * sizeof(T), sizeof(T));
     src += width * sizeof(T);
@@ -97,7 +97,7 @@ T consume(const uint8_t *&src, size_t &remaining, size_t width = 1, size_t index
 
 }  // namespace
 
-Tensor SpmdTaskArgs::TensorSlot::view(size_t rank, size_t count, TensorTransfer *request) const {
+Tensor GroupTaskArgs::TensorSlot::view(size_t rank, size_t count, TensorTransfer *request) const {
     if (rank >= count || sources.size() != (per_rank ? count : 1)) {
         throw std::invalid_argument(
             "sequence length " + std::to_string(sources.size()) + " does not match worker count " +
@@ -118,20 +118,20 @@ Tensor SpmdTaskArgs::TensorSlot::view(size_t rank, size_t count, TensorTransfer 
 }
 
 Tensor
-SpmdTaskArgs::checked_tensor(size_t index, size_t rank, int32_t worker, size_t count, TensorTransfer *request) const {
+GroupTaskArgs::checked_tensor(size_t index, size_t rank, int32_t worker, size_t count, TensorTransfer *request) const {
     const auto &slot = tensors.at(index);
     try {
         return slot.view(rank, count, request);
     } catch (const std::invalid_argument &error) {
         const auto label = slot.name.empty() ? "" : " (" + slot.name + ")";
         throw std::invalid_argument(
-            "SpmdTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(worker) + ", arg " +
+            "GroupTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(worker) + ", arg " +
             std::to_string(index) + label + ": " + error.what()
         );
     }
 }
 
-TaskArgs SpmdTaskArgs::resolve(size_t rank, const std::vector<int32_t> &workers, const Contexts &contexts) const {
+TaskArgs GroupTaskArgs::resolve(size_t rank, const std::vector<int32_t> &workers, const Contexts &contexts) const {
     TaskArgs args = dependencies;
     args.reserve(tensors.size(), scalars.size());
     for (size_t i = 0; i < tensors.size(); ++i) {
@@ -153,10 +153,10 @@ TaskArgs SpmdTaskArgs::resolve(size_t rank, const std::vector<int32_t> &workers,
     return args;
 }
 
-struct SpmdExpander::Group {
-    const SpmdTaskArgs &plan;
+struct GroupArgsExpander::Group {
+    const GroupTaskArgs &plan;
     const std::vector<int32_t> &workers;
-    const SpmdTaskArgs::Contexts &contexts;
+    const GroupTaskArgs::Contexts &contexts;
     std::vector<TaskArgs> members;
     std::vector<std::exception_ptr> errors;
     std::atomic<size_t> next{0};
@@ -173,10 +173,10 @@ struct SpmdExpander::Group {
     }
 };
 
-std::vector<TaskArgs> SpmdExpander::expand(
-    const SpmdTaskArgs &plan, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts
+std::vector<TaskArgs> GroupArgsExpander::expand(
+    const GroupTaskArgs &plan, const std::vector<int32_t> &workers, const GroupTaskArgs::Contexts &contexts
 ) {
-    if (workers.empty()) throw std::invalid_argument("SpmdTaskArgs requires at least one worker");
+    if (workers.empty()) throw std::invalid_argument("GroupTaskArgs requires at least one worker");
     // Small groups stay on the submitting thread without waking the helper pool.
     if (workers.size() <= 2) {
         std::vector<TaskArgs> members;
@@ -194,7 +194,7 @@ std::vector<TaskArgs> SpmdExpander::expand(
     std::lock_guard<std::mutex> submit(submission_);
     std::unique_lock<std::mutex> lock(mutex_);
     while (helpers_.size() < std::min<size_t>(7, workers.size() - 1)) {
-        helpers_.emplace_back(&SpmdExpander::run, this, generation_);
+        helpers_.emplace_back(&GroupArgsExpander::run, this, generation_);
     }
     group_ = &group;
     pending_ = helpers_.size();
@@ -214,7 +214,7 @@ std::vector<TaskArgs> SpmdExpander::expand(
     return std::move(group.members);
 }
 
-void SpmdExpander::run(uint64_t generation) {
+void GroupArgsExpander::run(uint64_t generation) {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
         ready_.wait(lock, [&] {
@@ -230,7 +230,7 @@ void SpmdExpander::run(uint64_t generation) {
     }
 }
 
-SpmdExpander::~SpmdExpander() {
+GroupArgsExpander::~GroupArgsExpander() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
@@ -240,21 +240,21 @@ SpmdExpander::~SpmdExpander() {
         thread.join();
 }
 
-size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count, size_t *descriptors) {
+size_t group_wire_size(const GroupTaskArgs &plan, size_t count, size_t *descriptors) {
     if (!count || count > INT32_MAX || plan.tensors.size() > INT32_MAX || plan.scalars.size() > INT32_MAX) {
-        throw std::invalid_argument("invalid SPMD group or argument count");
+        throw std::invalid_argument("invalid Group member or argument count");
     }
-    size_t bytes = sizeof(SpmdHeader);
+    size_t bytes = sizeof(GroupTemplateHeader);
     size_t tensors = 0;
     auto add = [&](size_t header, size_t width, size_t element) {
         if (header > SIZE_MAX - bytes || width > (SIZE_MAX - bytes - header) / element) {
-            throw std::invalid_argument("SPMD template exceeds addressable size");
+            throw std::invalid_argument("Group template exceeds addressable size");
         }
         bytes += header + width * element;
     };
     for (const auto &slot : plan.tensors) {
         if (slot.sources.size() != (slot.per_rank ? count : 1)) {
-            throw std::invalid_argument("SPMD tensor count does not match group");
+            throw std::invalid_argument("GroupTaskArgs tensor slot has the wrong number of sources");
         }
         add(sizeof(TensorColumn), slot.sources.size(), sizeof(Tensor));
         tensors += slot.sources.size();
@@ -270,27 +270,27 @@ size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count, size_t *descriptor
     return bytes;
 }
 
-void write_spmd_wire(
-    uint8_t *dst, size_t capacity, const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts,
+void write_group_wire(
+    uint8_t *dst, size_t capacity, const GroupTaskArgs &plan, size_t count, const GroupTaskArgs::Contexts &contexts,
     uint64_t generation
 ) {
     if (!dst || !count || count > INT32_MAX || plan.tensors.size() > INT32_MAX || plan.scalars.size() > INT32_MAX)
-        throw std::invalid_argument("invalid SPMD template or group size");
+        throw std::invalid_argument("invalid Group template or member count");
     auto put = [&dst, &capacity](const auto *data, size_t n = 1) {
-        if (n > capacity / sizeof(*data)) throw std::invalid_argument("SPMD template does not fit");
+        if (n > capacity / sizeof(*data)) throw std::invalid_argument("Group template does not fit");
         capacity -= n * sizeof(*data);
         std::memcpy(dst, data, n * sizeof(*data));
         dst += n * sizeof(*data);
     };
     const auto members = static_cast<uint32_t>(count);
-    const SpmdHeader header{
-        kSpmdMagic, members, static_cast<uint32_t>(plan.tensors.size()), static_cast<uint32_t>(plan.scalars.size()),
-        generation
+    const GroupTemplateHeader header{
+        kGroupTemplateMagic, members, static_cast<uint32_t>(plan.tensors.size()),
+        static_cast<uint32_t>(plan.scalars.size()), generation
     };
     put(&header);
     for (const auto &slot : plan.tensors) {
         if (slot.sources.size() != (slot.per_rank ? count : 1))
-            throw std::invalid_argument("SPMD tensor count does not match group");
+            throw std::invalid_argument("GroupTaskArgs tensor slot has the wrong number of sources");
         const TensorColumn column{
             slot.offset_bytes, slot.rank_stride_bytes, static_cast<uint32_t>(slot.sources.size()),
             slot.transfer ? static_cast<uint32_t>(*slot.transfer) : kDefaultTransfer
@@ -304,26 +304,28 @@ void write_spmd_wire(
             put(&width);
             put(value);
         } else {
-            const auto *domain = std::get_if<SpmdTaskArgs::DomainIndex>(&slot);
+            const auto *domain = std::get_if<GroupTaskArgs::DomainIndex>(&slot);
             const auto &values = domain ? contexts.at(domain->value) : std::get<std::vector<uint64_t>>(slot);
-            if (values.size() != count) throw std::invalid_argument("SPMD context count does not match group");
+            if (values.size() != count) {
+                throw std::invalid_argument("GroupTaskArgs scalar column length does not match worker count");
+            }
             put(&members);
             put(values.data(), count);
         }
     }
 }
 
-TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t count, uint64_t generation) {
-    if (!src || rank >= count) throw std::invalid_argument("invalid SPMD rank or template");
-    const auto header = consume<SpmdHeader>(src, size);
-    if (header.generation != generation) throw std::invalid_argument("stale SPMD template generation");
-    if (header.magic != kSpmdMagic || header.members != count || header.tensors > INT32_MAX ||
+TaskArgs read_group_member(const uint8_t *src, size_t size, size_t rank, size_t count, uint64_t generation) {
+    if (!src || rank >= count) throw std::invalid_argument("invalid Group rank or template");
+    const auto header = consume<GroupTemplateHeader>(src, size);
+    if (header.generation != generation) throw std::invalid_argument("stale Group template generation");
+    if (header.magic != kGroupTemplateMagic || header.members != count || header.tensors > INT32_MAX ||
         header.scalars > INT32_MAX || header.tensors > size / (sizeof(TensorColumn) + sizeof(Tensor)) ||
         header.scalars > size / (sizeof(uint32_t) + sizeof(uint64_t))) {
-        throw std::invalid_argument("invalid SPMD template header");
+        throw std::invalid_argument("invalid Group template header");
     }
     auto index = [=](uint32_t width) -> size_t {
-        if (width != 1 && width != count) throw std::invalid_argument("invalid SPMD column width");
+        if (width != 1 && width != count) throw std::invalid_argument("invalid Group column width");
         return width == 1 ? 0 : rank;
     };
     TaskArgs args;
@@ -331,7 +333,7 @@ TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t c
     for (uint32_t i = 0; i < header.tensors; ++i) {
         const auto col = consume<TensorColumn>(src, size);
         if (col.transfer > kDefaultTransfer) {
-            throw std::invalid_argument("invalid SPMD tensor column");
+            throw std::invalid_argument("invalid Group tensor column");
         }
         Tensor tensor = consume<Tensor>(src, size, col.width, index(col.width));
         std::optional<TensorTransfer> transfer;
@@ -343,6 +345,6 @@ TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t c
         const auto width = consume<uint32_t>(src, size);
         args.add_scalar(consume<uint64_t>(src, size, width, index(width)));
     }
-    if (size) throw std::invalid_argument("trailing data in SPMD template");
+    if (size) throw std::invalid_argument("trailing data in Group template");
     return args;
 }

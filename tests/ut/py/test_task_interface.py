@@ -61,12 +61,12 @@ from simpler.task_interface import (
     PROV_NOT_LIVE,
     ChipDomainContext,
     CommDomainHandle,
+    GroupTaskArgs,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
     RemoteBufferHandle,
     RemoteTensorRef,
-    SpmdTaskArgs,
     TensorTransfer,
     _remote_sidecar_for,
 )
@@ -937,8 +937,8 @@ class _GroupSink:
         return workers, args_list
 
 
-def test_host_spmd_column_stride_and_nested_view_bounds():
-    from simpler.spmd import array_element, view_fields  # noqa: PLC0415
+def test_host_group_column_stride_and_nested_view_bounds():
+    from simpler.group import array_element, view_fields  # noqa: PLC0415
 
     workers = [2, 0, 6, 4]
     # The first slice drops the batch axis. The second selects columns,
@@ -962,8 +962,8 @@ def test_host_spmd_column_stride_and_nested_view_bounds():
 
 
 @pytest.mark.parametrize("container", [list, tuple])
-def test_host_spmd_array_slice_uses_local_coordinates(container):
-    from simpler.spmd import view_fields  # noqa: PLC0415
+def test_host_group_array_slice_uses_local_coordinates(container):
+    from simpler.group import view_fields  # noqa: PLC0415
 
     row = SimpleNamespace(shapes=(8, 16), strides=(32, 1))
     other = SimpleNamespace(shapes=(8, 16), strides=(32, 1))
@@ -982,8 +982,8 @@ def test_host_spmd_array_slice_uses_local_coordinates(container):
 
 
 @pytest.mark.parametrize("short_axis", range(5))
-def test_host_spmd_rejects_mismatched_view_dimensions(short_axis):
-    from simpler.spmd import view_fields  # noqa: PLC0415
+def test_host_group_rejects_mismatched_view_dimensions(short_axis):
+    from simpler.group import view_fields  # noqa: PLC0415
 
     axes = [(8, 16), (32, 1), (8, 4), (0, 1), (0, 4)]
     axes[short_axis] = axes[short_axis][:1]
@@ -993,7 +993,7 @@ def test_host_spmd_rejects_mismatched_view_dimensions(short_axis):
 
 
 def test_window_members_reuses_views_only_for_matching_live_domain():
-    from simpler.spmd import window_members  # noqa: PLC0415
+    from simpler.group import window_members  # noqa: PLC0415
 
     contexts = {
         w: ChipDomainContext(
@@ -1018,12 +1018,12 @@ def test_window_members_reuses_views_only_for_matching_live_domain():
         window_members(domain, [3, 1], "x", (4,), DataType.UINT8)
 
 
-class TestSpmdTaskArgs:
+class TestGroupTaskArgs:
     handle = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
 
     @pytest.mark.parametrize("container", [list, tuple])
     def test_leading_selection_uses_bound_rows_and_independent_shard_strides(self, container):
-        from simpler.spmd import require_host  # noqa: PLC0415
+        from simpler.group import require_host  # noqa: PLC0415
 
         workers = [2, 0]
         orch = Orchestrator(_GroupSink())
@@ -1031,7 +1031,7 @@ class TestSpmdTaskArgs:
         data = storage.tensor((2, 4), DataType.FLOAT32, strides=(8, 1), byte_offset=12)
         shard = _dev_ref(0x2000, (16,), DataType.FLOAT32).buffer
         descriptors = container(shard.tensor((4,), DataType.FLOAT32, strides=(s,)) for s in (1, 3))
-        plan = SpmdTaskArgs()
+        plan = GroupTaskArgs()
         require_host(data, "chip", 0)
         plan.add_tensor(
             data,
@@ -1051,7 +1051,7 @@ class TestSpmdTaskArgs:
 
     def test_rank_selects_5d_chip_view_from_6d_host_tensor(self):
         source = _fork_ref(0x1000, (2, 2, 1, 1, 16, 16), DataType.FLOAT32)
-        plan = SpmdTaskArgs()
+        plan = GroupTaskArgs()
         plan.add_tensor(
             source, shape=source.shapes[1:], strides=source.strides[1:], rank_stride_bytes=source.strides[0] * 4
         )
@@ -1074,7 +1074,7 @@ class TestSpmdTaskArgs:
             args.add_scalar(1.25)
             expected.append(args)
 
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_tensor(source, shape=(4,), strides=(1,), offset_bytes=48, rank_stride_bytes=-16)
         template.add_tensor(outputs, TensorArgType.OUTPUT_EXISTING)
         template.add_scalar(ctypes.c_int8(-1))
@@ -1104,7 +1104,7 @@ class TestSpmdTaskArgs:
             args.add_scalar(tag)
             expected.append([args.scalar(i) for i in range(3)])
 
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar(values)
         template.add_scalar(len(values))
         template.add_scalar(tags)
@@ -1129,7 +1129,7 @@ class TestSpmdTaskArgs:
             ref=CommDomainRef(mint_owner_instance_id(), 1, 1),
             _release_fn=None,
         )
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar([7, 8])
         template.add_domain_context(domain)
         lookups = []
@@ -1203,7 +1203,7 @@ class TestSpmdTaskArgs:
         worker._live_global_domains[domain.name] = domain
         return domain
 
-    @pytest.mark.parametrize("submission", ["single", "group", "spmd"])
+    @pytest.mark.parametrize("submission", ["single", "explicit", "template"])
     def test_direct_mpi_domain_rejection_releases_only_new_host_views(self, monkeypatch, submission):
         from unittest.mock import Mock
 
@@ -1224,8 +1224,8 @@ class TestSpmdTaskArgs:
             orch.submit_next_level(self.handle, accepted, cfg, worker=0)
 
             with pytest.raises(RuntimeError, match="requires domain.request"):
-                if submission == "spmd":
-                    template = SpmdTaskArgs()
+                if submission == "template":
+                    template = GroupTaskArgs()
                     template.add_tensor(unused.tensor((8,), DataType.UINT8))
                     template.add_domain_context(domain)
                     orch.submit_next_level_group(self.handle, template, cfg, workers=[2, 0])
@@ -1253,7 +1253,7 @@ class TestSpmdTaskArgs:
     def test_direct_mpi_template_binds_domain_by_target_and_scalars_by_position(self, monkeypatch, nested):
         worker, sink, orch = self._mpi_group(monkeypatch, nested=nested)
         domain = self._mpi_domain(worker)
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar([7, 9])
         template.add_domain_context(domain)
         template.add_scalar(0)
@@ -1283,10 +1283,10 @@ class TestSpmdTaskArgs:
         _, sink, orch = self._mpi_group(monkeypatch, nested=True)
 
         def unexpected_lookup(*_args):
-            pytest.fail("SPMD expansion must not rescan the MPI topology")
+            pytest.fail("Group argument expansion must not rescan the MPI topology")
 
         monkeypatch.setattr(MpiDirectTopology, "children_of", unexpected_lookup)
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar([17, 23])
         for targets in ([2, 0], [0, 2]):
             orch.submit_next_level_group(self.handle, template, workers=targets)
@@ -1294,7 +1294,7 @@ class TestSpmdTaskArgs:
 
     def test_nested_mpi_template_only_targets_direct_chips(self, monkeypatch):
         worker, sink, orch = self._mpi_group(monkeypatch, nested=True)
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar([17, 23])
         targets, members = orch.submit_next_level_group(self.handle, template, workers=[2, 0])
         assert targets == [2, 0] and [member.scalar(0) for member in members] == [17, 23]
@@ -1308,7 +1308,7 @@ class TestSpmdTaskArgs:
         sink = _GroupSink()
         dispatcher = CallableHandle("sha256:" + "00" * 32, "PYTHON_IMPORT", "REMOTE_TASK_DISPATCHER")
         with pytest.raises(ValueError, match="L3-to-L2 CHIP"):
-            Orchestrator(sink).submit_next_level_group(dispatcher, SpmdTaskArgs(), workers=[0])
+            Orchestrator(sink).submit_next_level_group(dispatcher, GroupTaskArgs(), workers=[0])
         assert not sink.groups
 
     def test_nested_mpi_template_uses_only_granted_global_ranks(self, monkeypatch):
@@ -1343,7 +1343,7 @@ class TestSpmdTaskArgs:
         view._committed = True
         grant = _GlobalNodeDomainState(command, contexts=contexts, phase=command.phase, view=view)
         worker._global_node_domains[ref.domain_id] = grant
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_domain_context(orch.get_domain(ref))
         orch.submit_next_level_group(self.handle, template, workers=[0, 2])
         assert [s.domain_contexts[0].domain_rank for s in sink.sidecars] == [2, 1]
@@ -1362,7 +1362,7 @@ class TestSpmdTaskArgs:
                 return 4
 
         values = [First(), 9]
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar(values)
         assert not values
         _, members = Orchestrator(_GroupSink()).submit_next_level_group(self.handle, template, workers=[1, 0])
@@ -1371,7 +1371,7 @@ class TestSpmdTaskArgs:
     @pytest.mark.parametrize("values", [[], (1,), [1, 2, 3]])
     def test_scalar_sequence_requires_exact_worker_count(self, values):
         sink = _GroupSink()
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar(7)
         template.add_scalar(values)
         with pytest.raises(ValueError, match=rf"scalar 1.*length {len(values)}.*worker count 2"):
@@ -1380,7 +1380,7 @@ class TestSpmdTaskArgs:
 
     @pytest.mark.parametrize(("bad", "error"), [([2], ValueError), (1 << 64, OverflowError)])
     def test_bad_last_scalar_leaves_template_unchanged(self, bad, error):
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_scalar(7)
         with pytest.raises(error, match="add_scalar"):
             template.add_scalar([1, bad])
@@ -1397,7 +1397,7 @@ class TestSpmdTaskArgs:
         sink = _GroupSink()
         orch = Orchestrator(sink)
         source = _fork_ref(0x1000, (4,), DataType.FLOAT32)
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_tensor(
             source, shape=(1,), strides=(1,), offset_bytes=offset, rank_stride_bytes=stride, name="weights"
         )
@@ -1406,7 +1406,7 @@ class TestSpmdTaskArgs:
         assert sink.groups == []
         # A failed expansion leaves the pool usable even as group size changes.
         for count in (1, 8, 2, 12):
-            valid = SpmdTaskArgs()
+            valid = GroupTaskArgs()
             valid.add_scalar(list(range(count)))
             _, members = orch.submit_next_level_group(self.handle, valid, workers=list(reversed(range(count))))
             assert [member.scalar(0) for member in members] == list(range(count))
@@ -1415,7 +1415,7 @@ class TestSpmdTaskArgs:
         sink = _GroupSink()
         orch = Orchestrator(sink)
         source = _fork_ref(0x1000, (2, 8), DataType.FLOAT32)
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         for key in ("shape", "strides"):
             with pytest.raises(ValueError, match="shape and strides"):
                 template.add_tensor(source, **{key: (2, 4)})
@@ -1424,7 +1424,7 @@ class TestSpmdTaskArgs:
             orch.submit_next_level_group(self.handle, template, workers=[1, 0])
         assert sink.groups == []
 
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_tensor(source, shape=(2, 4), strides=(8, 1), rank_stride_bytes=16, transfer=TensorTransfer.NONE)
         template.add_tensor(
             (_dev_ref(0x1000, (8,), DataType.INT32), _dev_ref(0x1000, (8,), DataType.INT32)),
@@ -1445,7 +1445,7 @@ class TestSpmdTaskArgs:
         sink = _GroupSink()
         orch = Orchestrator(sink)
         source = _fork_ref(0x1000, (4,), DataType.FLOAT32)
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         template.add_tensor([source])
         with pytest.raises(ValueError, match="length"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 1])
@@ -1470,14 +1470,14 @@ class TestSpmdTaskArgs:
     def test_grants_and_homogeneous_element_types(self):
         sink = _GroupSink()
         orch = Orchestrator(sink)
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         a = _fork_ref(0x1000, (4,), DataType.FLOAT32)
         b = _fork_ref(0x2000, (4,), DataType.INT32)
         template.add_tensor([a, b])
         with pytest.raises(ValueError, match="shape and dtype"):
             orch.submit_next_level_group(self.handle, template, workers=[1, 0])
 
-        template = SpmdTaskArgs()
+        template = GroupTaskArgs()
         read_only = wrap_fork_inherited(0x1000, 16, mint_owner_instance_id(), next(_REF_BID), access=AccessMode.READ)
         template.add_tensor([a, read_only.tensor((4,), DataType.FLOAT32)], TensorArgType.OUTPUT_EXISTING)
         with pytest.raises(ValueError, match="rank 1.*access not granted"):

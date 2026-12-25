@@ -292,5 +292,5 @@ private:
     Orchestrator orchestrator_;
     std::shared_ptr<SchedulerTransportProgress> transport_progress_;
     Scheduler scheduler_;
-    WorkerManager manager_{&orchestrator_.spmd_pool()};
+    WorkerManager manager_{&orchestrator_.group_pool()};
 };

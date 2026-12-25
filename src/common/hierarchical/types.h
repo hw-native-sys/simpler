@@ -543,7 +543,7 @@ struct TaskSubmission {
 
     // Local CHIP templates share one immutable payload. Other submissions
     // carry a single TaskArgs or one explicit TaskArgs per group member.
-    std::shared_ptr<PosixShmHolder> spmd_payload;
+    std::shared_ptr<PosixShmHolder> group_payload;
     TaskArgs task_args;
     std::vector<TaskArgs> task_args_list;
     bool is_group_{false};

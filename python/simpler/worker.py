@@ -98,7 +98,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _MpiDirectTransportHub,
     _publish_staged_and_wait_activate,
     _read_control_copy_request,
-    _read_spmd_member,
+    _read_group_member,
     _region_vmm_granularity,
     _RunBufferUses,
     _set_host_span_level_prefix,
@@ -370,13 +370,13 @@ from .task_interface import (
     ExecutionContextRefused,
     GlobalCommDomainHandle,
     GlobalCommDomainView,
+    GroupTaskArgs,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
     RemoteBufferHandle,
     RunPreparationRefused,
     RuntimeEnv,
-    SpmdTaskArgs,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
@@ -4022,17 +4022,17 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if template_bytes > template.size:
                         raise RuntimeError("Group template length exceeds shared memory capacity")
                     with template.buf[:template_bytes] as payload:
-                        args = _read_spmd_member(payload, group_index, group_size, image_generation)
+                        args = _read_group_member(payload, group_index, group_size, image_generation)
                     if read_start:
                         _emit_host_span(
-                            "chip.spmd_read",
+                            "chip.group_read",
                             run_id,
                             0,
                             0,
                             read_start,
                             time.monotonic_ns() - read_start,
                             f"run_id={run_id} task_slot={_task_slot} group_index={group_index} group_size={group_size} "
-                            f"spmd_block={block} spmd_generation={image_generation} spmd_mapped={int(mapped)}",
+                            f"group_block={block} group_generation={image_generation} group_mapped={int(mapped)}",
                         )
                 else:
                     args = read_args_from_blob(frame_addrs[frame_index] + _OFF_TASK_ARGS_BLOB, _MAILBOX_ARGS_CAPACITY)
@@ -6542,7 +6542,7 @@ class _DeviceAllocations:
     def allow_mapped_worker(self, identity: CanonicalIdentity, worker: int) -> None:
         self._table.allow_mapped_worker(identity, worker)
 
-    def prepare_spmd(self, plan, workers, contexts, token, chip, touched: _RunBufferUses, orch):
+    def prepare_group_template(self, plan, workers, contexts, token, chip, touched: _RunBufferUses, orch):
         return plan._local_group(workers, contexts, token, chip, self._table, touched, orch)
 
     def check_group(
@@ -14170,7 +14170,7 @@ class Worker:
         """Every tensor arg's identity in ``args``."""
         return set(args.identities())
 
-    def _prepare_local_spmd(self, plan, workers, contexts, context_domains, chip):
+    def _prepare_local_group_template(self, plan, workers, contexts, context_domains, chip):
         """Authorize a shared template while the callback owns its backing resources."""
         resources = self._building_run_resources
         if resources is None:
@@ -14179,7 +14179,7 @@ class Worker:
             # Alias checks need every operand, including identities retained earlier in this run.
             check_aliases = bool(self._fixed_windows or self._gm_source_references)
             touched = _RunBufferUses() if check_aliases else resources.touched_identities
-            prepared = self._child_alloc.prepare_spmd(
+            prepared = self._child_alloc.prepare_group_template(
                 plan,
                 workers,
                 contexts,
@@ -14305,7 +14305,7 @@ class Worker:
         self,
         sources: Iterable[tuple[int, int, BufferDescriptor]],
         workers: list[int],
-        template: SpmdTaskArgs | None,
+        template: GroupTaskArgs | None,
     ) -> None:
         # Local release_buffer is serialized against the whole graph callback.
         # Imported shared-memory descriptors remain under the exporter's lease.
@@ -14329,7 +14329,7 @@ class Worker:
                 )
 
     def _child_prov_check_dispatch_locked(
-        self, args: Any, target_worker_id: int, *, api: str, spmd: tuple[int, SpmdTaskArgs] | None = None
+        self, args: Any, target_worker_id: int, *, api: str, group_template: tuple[int, GroupTaskArgs] | None = None
     ) -> None:
         """Validate device args against the worker they are dispatched to.
 
@@ -14353,8 +14353,8 @@ class Worker:
         arg_index, reason = failure
         target_worker_id = self._next_level_id(target_worker_id)
         identity = args.tensor(arg_index).buffer.identity
-        if spmd is not None:
-            rank, template = spmd
+        if group_template is not None:
+            rank, template = group_template
             name = template._tensor_name(arg_index) or f"arg {arg_index}"
             bound = self._child_alloc.get(identity)
             detail = "stale allocation" if bound is None else f"actual worker {bound.owner_worker_id}"
