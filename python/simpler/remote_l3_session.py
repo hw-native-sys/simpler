@@ -21,6 +21,7 @@ import struct
 import threading
 import time
 import traceback
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
@@ -1180,8 +1181,18 @@ class _StagePhase(Enum):
 @dataclass
 class _NestedRun:
     parent: ParentCancellation
-    run: RunHandle | Exception
-    owners: contextlib.ExitStack
+    owners: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+    submission: Future[RunHandle] | None = None
+    release_front: Callable[[], None] | None = None
+
+    def join(self) -> RunHandle:
+        assert self.submission is not None
+        try:
+            return self.submission.result()
+        finally:
+            if self.release_front is not None:
+                self.release_front()
+                self.release_front = None
 
 
 @dataclass
@@ -1498,28 +1509,52 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 task.staged_run[0].wait()
             raise
 
-    def submit_nested(task: _PreparedTask, parent: ParentCancellation) -> _NestedRun:
+    def submit_nested(task: _PreparedTask, request: _NestedRun) -> RunHandle:
         assert not isinstance(task.target, CallableHandle)
         refs = task.wire.args.callable_refs
         installed = {key[2]: values[-1] for key, values in inner_handles.items() if values} if refs else {}
-        with contextlib.ExitStack() as owners:
-            try:
-                owners.enter_context(borrow_arguments(inner_worker, task.args, refs, installed))
-                run = inner_worker._submit_dispatched(task.target, task.args, task.wire.config)  # noqa: SLF001
-            except Exception as exc:  # noqa: BLE001 -- delivered on this token's ordered reply
-                run = exc
-            return _NestedRun(parent, run, owners.pop_all())
+        with request.parent.activate(inner_worker):
+            request.owners.enter_context(borrow_arguments(inner_worker, task.args, refs, installed))
+            return inner_worker._submit_dispatched(task.target, task.args, task.wire.config)  # noqa: SLF001
 
+    graph_executor: ThreadPoolExecutor | None = None
     deferred_cancel: Frame | None = None
+    deferred_release_error: Exception | None = None
+
+    def close_parent_args(sequence: int, release: Callable[[], Exception | None]) -> Exception | None:
+        # release_buffer takes the same lock as graph construction. A second
+        # graph waiting for feedback must not obstruct the first result.
+        # At depth two only one successor can own the prior private copies.
+        pending = next(iter(staged.values()), None)
+        successor = pending.nested if nested and isinstance(pending, _PreparedTask) else None
+        if successor is None or successor.submission is None or successor.submission.done():
+            return release()
+
+        def release_front() -> None:
+            nonlocal deferred_release_error
+            if error := release():
+                failure = RuntimeError(f"{label} sequence={sequence} Host argument cleanup: {error}")
+                failure.__cause__ = error
+                if cleanup_errors is not None:
+                    cleanup_errors.append(failure)
+                elif deferred_release_error is None:
+                    deferred_release_error = failure
+
+        assert successor.release_front is None
+        successor.release_front = release_front
+        return None
 
     def retire_staged(task: _PreparedTask) -> None:
         if task.nested is not None:
             try:
-                run = task.nested.run
+                if deferred_cancel is None:
+                    task.nested.parent.request()
+                run = None
+                # A callback can observe cancellation while it is still building.
+                with contextlib.suppress(Exception):
+                    run = task.nested.join()
                 abandoned = False
-                if not isinstance(run, Exception):
-                    if deferred_cancel is None:
-                        task.nested.parent.request()
+                if run is not None:
                     try:
                         run.wait()
                     except Exception:  # noqa: BLE001 -- only a confirmed terminal retires the request
@@ -1669,16 +1704,21 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 StageAck.CANCELLED if kind == FrameType.TASK_CANCEL else StageAck.VALIDATED,
             )
 
-    def launch_staged(task: _PreparedTask, token: int) -> None:
+    def launch_staged(task: _PreparedTask, token: int, draining: bool) -> None:
+        nonlocal graph_executor
         if nested:
             # The device grant may have narrowed since our PREPARED reply.
             # Keep draining the front. ACTIVATE submits this graph exactly once.
-            if not inner_worker._can_submit_dispatched(1):  # noqa: SLF001
+            if not draining or not inner_worker._can_submit_dispatched(1):  # noqa: SLF001
                 task.phase = _StagePhase.LAUNCH_DEFERRED
                 return
-            parent = ParentCancellation()
-            with parent.activate(inner_worker):
-                task.nested = submit_nested(task, parent)
+            # A graph may block inside TaskCompletion.wait(). Keep the
+            # command thread available to deliver the previous result.
+            if graph_executor is None:
+                graph_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simpler-child-graph")
+            request = _NestedRun(ParentCancellation())
+            request.submission = graph_executor.submit(submit_nested, task, request)
+            task.nested = request
             task.phase = _StagePhase.ACTIVATED
             return
         native = require_staged_native(task)
@@ -1689,7 +1729,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         trace_task("early_activate", token, submitted=int(native.launched))
         task.phase = _StagePhase.ACTIVATED
 
-    def stage_command(frame: Frame) -> None:
+    def stage_command(frame: Frame, *, draining: bool = False) -> None:
         check_staging(frame)
         token = frame.header.sequence
         if frame.header.frame_type == FrameType.TASK_IMPORT_FD:
@@ -1711,7 +1751,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 raise RuntimeError("MPI early launch does not name the first prepared task")
             if task.phase != _StagePhase.PREPARED:
                 raise RuntimeError("MPI early launch requires an unactivated native preparation")
-            launch_staged(task, token)
+            launch_staged(task, token, draining)
             return
         if frame.header.frame_type == FrameType.TASK_PREPARE:
             task = staged.get(token)
@@ -1739,14 +1779,15 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         reply_stage(token, disposition)
 
     def run_nested(task: _PreparedTask, parent: ParentCancellation, sequence: int) -> None:
-        nonlocal deferred_cancel
         # The ordered command owns result delivery. A staging token can
         # already own the very same run and its cancellation binding.
-        request = task.nested or submit_nested(task, parent)
-        run = request.run
-        if isinstance(run, Exception):
-            request.owners.close()
-            raise run
+        request = task.nested or _NestedRun(parent)
+        with request.owners:
+            run = request.join() if request.submission else submit_nested(task, request)
+            drain_nested(run, parent, sequence)
+
+    def drain_nested(run: RunHandle, parent: ParentCancellation, sequence: int) -> None:
+        nonlocal deferred_cancel
         try:
             conn.send_frame(FrameHeader(FrameType.TASK_PROGRESS, session_id, worker_id, sequence), b"")
             # Poll the two sources of progress without treating a graph's
@@ -1771,7 +1812,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         waiting.nested.parent.request()
                         deferred_cancel = incoming
                         break
-                stage_command(incoming)
+                stage_command(incoming, draining=True)
             run.wait()
         except BaseException as exc:
             if run.finalized:
@@ -1781,8 +1822,6 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             with contextlib.suppress(Exception):
                 run.wait()
             raise _L2EndpointFailure("MPI parent command failed during nested dispatch") from exc
-        finally:
-            request.owners.close()
 
     def encode_task_failure(
         frame: Frame,
@@ -2633,17 +2672,18 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             inner_worker._close_framework()  # noqa: SLF001
                     elif inline_backings or stage.views:
                         release = partial(_close_inline_backings, inline_backings, release_inline_buffer)
-                        if inner_worker.level == 2 or not inner_worker._defer_abandoned_input_release(
-                            task_args, release
-                        ):
+                        if inner_worker.level == 2:
                             release()
+                        elif not inner_worker._defer_abandoned_input_release(task_args, release):
+                            close_parent_args(header.sequence, release)
                         elif stage.views:
                             # Worker.close owns registered buffers until the abandoned tree has exited.
                             stage.retained = True
                             task_admission_closed = True
                     raise
                 if inline_backings:
-                    cleanup_error = _close_inline_backings(inline_backings, retire_inline_buffer)
+                    release = partial(_close_inline_backings, inline_backings, retire_inline_buffer)
+                    cleanup_error = close_parent_args(header.sequence, release) if nested else release()
                     if cleanup_error is not None:
                         raise cleanup_error
                 stage.complete = stage.used
@@ -2662,7 +2702,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 stage_command(deferred_cancel)
                 deferred_cancel = None
     finally:
-        drain_staged()
+        try:
+            drain_staged()
+        finally:
+            if graph_executor is not None:
+                graph_executor.shutdown()
         regions.sweep(manifest, cleanup_errors)
         if stage.fd.link is not None:
             stage.fd.link.close()
@@ -2693,3 +2737,5 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         buffers.clear()
         with _INNER_HANDLE_LOCK:
             _INNER_HANDLES.clear()
+        if deferred_release_error is not None:
+            raise deferred_release_error

@@ -180,6 +180,11 @@ the first is executing. Each request has its own handle, arguments, error
 and output. Graph callbacks still run one at a time. Mailbox and Direct MPI
 both honor child capacity, pending cleanup and explicit success dependencies.
 
+An L3 that builds a graph while a previous Run drains uses one lazy
+builder thread. A callback can wait on its own `TaskCompletion` without
+delaying the previous result. Keep shared state on the Worker or in the
+arguments. Consecutive callbacks can run on different threads.
+
 Child admission alone says nothing about device launch. The L3 applies
 [per-chip ordering and domain lifetime rules](comm-domain.md) to its L2s.
 Use separate output slots and order conflicting reads and writes across

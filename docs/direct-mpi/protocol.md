@@ -421,8 +421,9 @@ Rules:
 
 An L3 with staging-capable L2 children can negotiate up to two parent
 requests. Both L4 graphs must close with one ordinary call to the same
-child. A single slot, a startup hook, direct control, diagnostics or a
-chunked parent transfer keeps the calls ordered through completion.
+child. A single slot, a startup hook returning a state object, direct control,
+diagnostics or a chunked parent transfer keeps the calls ordered through
+completion.
 
 The L3 builds graphs serially. After submitting the first graph it sends
 `TASK_PROGRESS` and continues receiving staging commands while waiting for
@@ -436,6 +437,11 @@ If the grant narrowed or cleanup intervened, activation submits the deferred
 graph once. A cancellation signals its Run immediately. Retirement that
 depends on the front Run waits until the front result has been published.
 The parent can receive the first result while the second kernel is executing.
+If the second callback still holds the graph lock, writeback completes
+before replying and the second submission takes ownership of a single
+pending cleanup for the first request's private Host copies. Activation
+or cancellation joins that submission and runs the cleanup. Cleanup errors
+retain the original sequence number.
 
 ## Direct MPI L2 staging
 

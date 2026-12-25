@@ -86,6 +86,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
@@ -2536,6 +2537,7 @@ class _NestedMailboxRun:
         self.relay = relay
         self.staged = staged
         self.owners = contextlib.ExitStack()
+        self.build: Future[RunHandle] | None = None
         self.run: RunHandle | None = None
 
     def publish(self) -> None:
@@ -2551,9 +2553,9 @@ class _NestedMailboxRun:
         ):
             raise _RequestHeaderInvalid("stale nested run-state entry")
 
-    def progress(self, active: int) -> bool:
+    def progress(self, active: int, builder: ThreadPoolExecutor) -> bool:
         """Return true only after this invocation's terminal state is visible."""
-        if self.run is None:
+        if self.run is None and self.build is None:
             if self.staged:
                 state = _mailbox_load_i32(self.addr + _OFF_ENTRY_STATE)
                 if state == _CANCEL_STAGED:
@@ -2563,8 +2565,15 @@ class _NestedMailboxRun:
             if not self.worker._can_submit_dispatched(active):
                 return False
             self._check_identity()
+        if self.run is None:
             try:
-                self.run = self.submit(self.owners)
+                if active and self.build is None:
+                    # The receiver must deliver the front result even when
+                    # the next callback waits on its own TaskCompletion.
+                    self.build = builder.submit(self.submit, self.owners)
+                if self.build is not None and not self.build.done():
+                    return False
+                self.run = self.build.result() if self.build is not None else self.submit(self.owners)
             except Exception as exc:  # noqa: BLE001 -- failures belong to this request.
                 return self._finish(1, _format_exc("child_worker level=3", exc))
             _mailbox_store_i32(self.addr + _OFF_ENTRY_ACCEPTED, _TASK_ACCEPTED)
@@ -2693,10 +2702,13 @@ def _run_mailbox_loop(
         finally:
             entry_buf.release()
 
+    # No thread starts until a second callback overlaps a live predecessor.
+    builder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simpler-child-graph")
+
     def progress_pending() -> None:
         active = 0
         for invocation in tuple(pending):
-            if invocation.progress(active):
+            if invocation.progress(active, builder):
                 pending.remove(invocation)
             elif invocation.run is None:
                 break  # No later callback can overtake this activation.
@@ -2740,6 +2752,7 @@ def _run_mailbox_loop(
         _mailbox_store_i32(shutdown_addr, _SHUTDOWN_REQUESTED)
     finally:
         try:
+            builder.shutdown(wait=True)
             if on_shutdown is not None:
                 on_shutdown()
         finally:
@@ -12224,19 +12237,15 @@ class Worker:
             and not handle.borrowed
         )
 
-    def _check_domain_request(self, handle: CommDomainHandle, *, allow_idle: bool = False) -> None:
+    @staticmethod
+    def _check_domain_request(handle: CommDomainHandle, *, allow_idle: bool = False) -> None:
         with handle._request_lock:
             if handle._request_error is not None:
                 raise RuntimeError(f"domain {handle.name!r} request cleanup is unconfirmed") from handle._request_error
             owner = handle._request_owner
             if owner is not None and owner != threading.get_ident():
                 raise RuntimeError(f"domain {handle.name!r} belongs to another active request")
-            if (
-                handle._request_required
-                and owner is None
-                and not allow_idle
-                and not self._owns_dispatched_domain(handle)
-            ):
+            if handle._request_required and owner is None and not allow_idle:
                 raise RuntimeError(f"domain {handle.name!r} data access requires domain.request()")
 
     def _drain_domain_request_runs(self, domain: CommDomainHandle) -> None:
@@ -12430,7 +12439,7 @@ class Worker:
 
     def _use_domain(self, handle, *, config=None, _allow_idle_request=False) -> None:
         handle._require_ready()
-        self._check_domain_request(handle, allow_idle=_allow_idle_request)
+        self._check_domain_request(handle, allow_idle=_allow_idle_request or self._owns_dispatched_domain(handle))
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
         if resources is not None:
             self._record_domain_use(handle, resources)
@@ -15690,7 +15699,7 @@ class Worker:
         # Request admission is serialized with submission. Check every owner
         # before publishing the first use, including domains only named by scalars.
         for handle in domains:
-            self._check_domain_request(handle)
+            self._check_domain_request(handle, allow_idle=self._owns_dispatched_domain(handle))
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
         # A failed earlier run can concurrently revoke retained domains at its fence.
         with self._hierarchical_start_cv:

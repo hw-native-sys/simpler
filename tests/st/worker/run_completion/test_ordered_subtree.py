@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, TaskCompletion, TensorArgType
 
 from simpler_setup.scene_test import compile_chip_callable_spec
 
@@ -49,11 +49,15 @@ def _decode(orch, args, cfg):
     frame = TaskArgs()
     for i in range(args.tensor_count()):
         frame.add_tensor(args.tensor(i), args.tag(i))
-    orch.submit_next_level(args.handle(0), frame, cfg, worker=0)
-    if args.scalar_count():
+    done = TaskCompletion() if args.scalar_count() else None
+    orch.submit_next_level(args.handle(0), frame, cfg, worker=0, completion=done)
+    if done is not None:
         events = bytes(args.scalar(i) for i in range(args.scalar_count()))
         with os.fdopen(os.open(events, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0) as stream:
             stream.write(b"C")
+        # The parent releases the second kernel only after receiving the
+        # first result. The L3 receiver must progress while this callback waits.
+        assert done.wait(timeout=2 * _TIMEOUT)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="The simulator gate uses Linux read/write FIFOs")
