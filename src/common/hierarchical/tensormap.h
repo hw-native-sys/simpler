@@ -89,7 +89,7 @@ public:
         }
     }
 
-    // CONSUMED transfers the output journal. The slot can be reclaimed immediately.
+    // Failed writers stay visible to new submissions even after consumption.
     void retire_outputs(RunId run_id, TaskSlot owner, std::vector<TensorKey> &&keys);
 
     // Number of (key, view) producer entries currently tracked. A key holding two disjoint

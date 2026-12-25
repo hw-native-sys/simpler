@@ -490,7 +490,12 @@ public:
     void fail(const std::string &message);
     void fail(std::exception_ptr error);
 
+    // The observer runs under mutex_ after this wait passes the success-fence checks.
+    bool wait_for_test(const std::function<void()> &before_gated_wait) const;
+
 private:
+    template <typename BeforeGatedWait>
+    bool wait_impl(std::optional<double> timeout, const BeforeGatedWait &before_gated_wait) const;
     void publish(std::exception_ptr error);
 
     mutable std::mutex mutex_;
@@ -566,7 +571,7 @@ struct TaskSlotState : TaskSubmission {
     int32_t fanout_total{0};                  // scope ref + retained consumer refs
     std::atomic<int32_t> fanout_released{0};  // incremented as each ref is released
 
-    // --- TensorMap keys registered by this task (for cleanup on CONSUMED) ---
+    // Failed writers keep their TensorMap journal through the last registration.
     std::vector<TensorKey> output_keys;
 
     // --- Producer tasks this task depends on (for deferred release) ---

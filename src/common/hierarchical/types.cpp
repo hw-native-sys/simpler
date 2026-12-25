@@ -88,6 +88,15 @@ bool TaskCompletion::done() const {
 }
 
 bool TaskCompletion::wait(std::optional<double> timeout) const {
+    return wait_impl(timeout, [] {});
+}
+
+bool TaskCompletion::wait_for_test(const std::function<void()> &before_gated_wait) const {
+    return wait_impl(std::nullopt, before_gated_wait);
+}
+
+template <typename BeforeGatedWait>
+bool TaskCompletion::wait_impl(std::optional<double> timeout, const BeforeGatedWait &before_gated_wait) const {
     using Clock = std::chrono::steady_clock;
     if (timeout && (!std::isfinite(*timeout) || *timeout < 0)) {
         throw std::invalid_argument("TaskCompletion timeout must be finite and non-negative");
@@ -114,6 +123,7 @@ bool TaskCompletion::wait(std::optional<double> timeout) const {
                     );
                 }
             }
+            before_gated_wait();
         }
     }
     const auto ready = [this] {

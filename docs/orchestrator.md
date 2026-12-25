@@ -123,16 +123,19 @@ error in the task's own builder or in a completion callback that must
 return to release the fence. Other callers can wait after submission.
 Polling and bounded waits remain available.
 
-The run lifecycle and outer `scope_begin` / `scope_end` are invoked from Python
-`Worker.submit` through private bindings. They are not part of the user-facing
-orch-fn API. `Worker.submit` runs the callback, checks arguments and posts task
-registrations, scope releases and a final close command in FIFO order.
-The close command owns the run's resource declaration. Once posted, the
-caller gets a `RunHandle` and can build another run if capacity allows.
-The Scheduler finishes registration, verifies the resource declaration
-and closes admission for that run without reading the next callback's scope.
-No Scheduler acknowledgement is required to return the handle. The usual
-lease, dependency and activation checks still apply to execution.
+Python `Worker.submit` manages the run and its outer scope through private
+bindings. During the callback the builder checks arguments and posts task
+registrations and scope releases in FIFO order. After closing the outer
+scope, `seal_run_resources` snapshots the resource declaration on the run.
+`close_run_submission` posts a final command holding that run and releases
+the builder. The caller gets a `RunHandle` without a Scheduler acknowledgement
+and can build another run if capacity allows.
+
+The Scheduler processes the close command after the preceding registrations
+and scope releases. It checks the snapshot against the registered tasks,
+marks submission closed and refreshes lease and activation eligibility.
+It never reads the next callback's scope. A registration failure triggers
+cancellation and reaches the caller through feedback and the run handle.
 
 A resident callback can submit many Groups before posting close. Each
 Group can deliver feedback while the callback is still running. Both
@@ -276,10 +279,10 @@ count before publishing PENDING or READY. It routes READY work through
 [`enqueue_ready`](scheduler.md#1-queue-topology). The builder can continue
 constructing tasks without waiting for dispatch.
 
-`Scheduler::post` transfers a command without waiting for it. Operations
-that need an answer, including sealing run resources and closing submission,
-use `Scheduler::invoke` to wait for their command and observe prior posts.
-Closing submission does not wait for the devices to finish.
+`Scheduler::post` transfers a command without waiting for it, including
+the [final close command](#1-python-facade-and-c-internal-api).
+Operations that need a reply, such as cancelling a failed submission,
+use `Scheduler::invoke` to observe prior posts and wait for their command.
 
 ---
 
@@ -656,9 +659,16 @@ covered writer remains relevant to the rest of its view.
 ### Retirement
 
 Before inserting a write, the builder journals its key on the slot.
-On CONSUMED the Scheduler calls
-`retire_outputs(run_id, slot, std::move(output_keys))`. It transfers the
-journal under a short inbox lock and can release the slot. The builder
+A successful writer retires its journal on CONSUMED. A failed writer
+returns its ring position at the same point but keeps its mapping until
+a covering write supersedes it or submission closes.
+An overlapping `INPUT` or `INOUT` submitted after scope exit therefore
+inherits the error. Disjoint views can still run. A partial overwrite
+does not split the old view, so a read of just the overwritten portion
+can still inherit the failure.
+
+`retire_outputs(run_id, slot, std::move(output_keys))` transfers the
+journal under a short inbox lock. The builder
 drains the inbox before each task, lookup, insertion or size check, then
 erases entries outside the inbox lock. Run ID, key and producer ID must
 all match. An old journal cannot remove a replacement writer or a writer
