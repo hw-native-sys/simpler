@@ -31,12 +31,13 @@
  *
  * Unlike the L2 ChipTensorMap, this implementation:
  *   - Uses std::unordered_map (no ring buffer entry pool)
- *   - Cleans up a task's entries when it is CONSUMED, skipping the views a
- *     newer same-run producer has taken over
+ *   - The builder applies retirements before reading or publishing producers.
+ *     A later write to the same backing keeps its own entries.
  */
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -62,15 +63,16 @@ public:
     };
 
     // All members read the previous writers before any member publishes an output.
-    // Both callbacks run under the map lock. Journal each key before its potentially
-    // throwing insertion so cancellation can remove exactly this slot's writes.
+    // Journal each key before its potentially throwing insertion. A retirement arriving
+    // during these callbacks applies to the next task's snapshot.
     template <typename RecordProducer, typename JournalOutput>
     void resolve_task(
         RunId run_id, TaskSlot slot, const std::vector<Access> &args, RecordProducer record, JournalOutput journal
     ) {
-        if (args.empty()) return;
-        std::vector<TaskSlot> overlapping;
+        if (args.empty() && !pending_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mu_);
+        drain_retirements();
+        std::vector<TaskSlot> overlapping;
         if (!map_.empty()) {
             for (const auto &[key, view, tag] : args) {
                 if (tag != TensorArgType::INPUT && tag != TensorArgType::INOUT) continue;
@@ -87,11 +89,8 @@ public:
         }
     }
 
-    // Remove the entries under 'keys' still owned by 'owner'.
-    // Called when a producer task transitions to CONSUMED. A view that a newer same-run
-    // producer has since superseded is already gone; one it left standing belongs to nobody
-    // else and is dropped here.
-    void erase_task_outputs(RunId run_id, TaskSlot owner, const std::vector<TensorKey> &keys);
+    // CONSUMED transfers the output journal. The slot can be reclaimed immediately.
+    void retire_outputs(RunId run_id, TaskSlot owner, std::vector<TensorKey> &&keys);
 
     // Number of (key, view) producer entries currently tracked. A key holding two disjoint
     // live writers counts twice.
@@ -102,6 +101,8 @@ private:
     void
     lookup_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, std::vector<TaskSlot> &out) const;
     void insert_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, TaskSlot producer);
+    void drain_retirements() const;
+    void erase_owned(RunId run_id, TaskSlot owner, const std::vector<TensorKey> &keys) const;
 
     struct RunTensorKey {
         RunId run_id{INVALID_RUN_ID};
@@ -124,6 +125,18 @@ private:
         TaskSlot producer{INVALID_SLOT};
     };
 
+    struct Retirement {
+        RunId run_id;
+        TaskSlot owner;
+        std::vector<TensorKey> keys;
+    };
+
+    // Only transferring the journal takes the inbox lock. Both vectors retain capacity
+    // across batches. The builder also serializes with the allocation-failure fallback.
+    mutable std::mutex inbox_mu_;
+    mutable std::atomic<bool> pending_{false};
+    mutable std::vector<Retirement> inbox_;
     mutable std::mutex mu_;
-    std::unordered_map<RunTensorKey, std::vector<Entry>, RunTensorKeyHash> map_;
+    mutable std::vector<Retirement> batch_;
+    mutable std::unordered_map<RunTensorKey, std::vector<Entry>, RunTensorKeyHash> map_;
 };

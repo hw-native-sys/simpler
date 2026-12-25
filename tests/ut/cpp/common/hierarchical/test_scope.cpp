@@ -20,7 +20,7 @@ TEST(Scope, InitialDepthIsZero) {
 
 TEST(Scope, ScopeEndWithoutBeginThrows) {
     Scope sc;
-    EXPECT_THROW(sc.scope_end([](TaskSlot) {}), std::runtime_error);
+    EXPECT_THROW(sc.scope_end(), std::runtime_error);
 }
 
 TEST(Scope, SingleScope_ReleasesRegisteredTasks) {
@@ -30,10 +30,7 @@ TEST(Scope, SingleScope_ReleasesRegisteredTasks) {
     sc.register_task(10);
     sc.register_task(20);
 
-    std::vector<TaskSlot> released;
-    sc.scope_end([&](TaskSlot s) {
-        released.push_back(s);
-    });
+    auto released = sc.scope_end();
 
     EXPECT_EQ(sc.depth(), 0);
     ASSERT_EQ(released.size(), 2u);
@@ -55,18 +52,12 @@ TEST(Scope, NestedScopes) {
     sc.register_task(2);
     EXPECT_EQ(sc.depth(), 2);
 
-    std::vector<TaskSlot> inner_released;
-    sc.scope_end([&](TaskSlot s) {
-        inner_released.push_back(s);
-    });
+    auto inner_released = sc.scope_end();
     EXPECT_EQ(sc.depth(), 1);
     ASSERT_EQ(inner_released.size(), 1u);
     EXPECT_EQ(inner_released[0], 2);
 
-    std::vector<TaskSlot> outer_released;
-    sc.scope_end([&](TaskSlot s) {
-        outer_released.push_back(s);
-    });
+    auto outer_released = sc.scope_end();
     EXPECT_EQ(sc.depth(), 0);
     ASSERT_EQ(outer_released.size(), 1u);
     EXPECT_EQ(outer_released[0], 1);
@@ -75,9 +66,5 @@ TEST(Scope, NestedScopes) {
 TEST(Scope, EmptyScopeReleasesNothing) {
     Scope sc;
     sc.scope_begin();
-    int calls = 0;
-    sc.scope_end([&](TaskSlot) {
-        ++calls;
-    });
-    EXPECT_EQ(calls, 0);
+    EXPECT_TRUE(sc.scope_end().empty());
 }

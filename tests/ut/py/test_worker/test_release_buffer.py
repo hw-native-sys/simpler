@@ -339,7 +339,8 @@ class TestTouchedIdentityTracking:
         assert w._building_run_resources.touched_identities == {first.identity, second.identity}
 
     @pytest.mark.parametrize("template", [True, False], ids=["spmd", "explicit"])
-    def test_group_file_backed_heap_slices_follow_the_allocating_scope(self, monkeypatch, template):
+    @pytest.mark.parametrize("fail_release", [False, True], ids=["release", "cancel"])
+    def test_group_file_backed_heap_slices_follow_the_allocating_scope(self, monkeypatch, template, fail_release):
         import os  # noqa: PLC0415
 
         from ._harness import install_fake_chip  # noqa: PLC0415
@@ -367,6 +368,8 @@ class TestTouchedIdentityTracking:
                 orch.submit_next_level_group(reader, members, workers=[1, 0])
             saved = _group_args(outer, outer, template=template)
             orch.submit_next_level_group(reader, saved, workers=[1, 0])
+            if fail_release:
+                orch._o._scope_end.side_effect = MemoryError("scope release enqueue failed")
 
         def successor(orch, args, config):
             current = orch.alloc((16,), DataType.FLOAT32)
@@ -382,7 +385,7 @@ class TestTouchedIdentityTracking:
 
         w.init()
         try:
-            # Keep real native heap allocations and scope fences, intercept only chip dispatch.
+            # Cancellation and allocation use the native heap even if the outer release cannot be posted.
             assert w._orch is not None
             orch = Orchestrator(MagicMock(wraps=w._orch._o), w)
             dispatch = MagicMock()
@@ -392,7 +395,13 @@ class TestTouchedIdentityTracking:
                 orch._o.submit_next_level_group = dispatch
             with monkeypatch.context() as scoped:
                 scoped.setattr(w, "_orch", orch)
-                w.run(w.register(graph, kind="orch"))
+                handle = w.register(graph, kind="orch")
+                if fail_release:
+                    with pytest.raises(MemoryError, match="scope release enqueue failed"):
+                        w.run(handle)
+                    orch._o._scope_end.side_effect = None
+                else:
+                    w.run(handle)
                 w.run(w.register(successor, kind="orch"))
         finally:
             w.close()

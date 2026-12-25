@@ -852,10 +852,7 @@ TEST_F(OrchestratorFixture, ScopeRegistersAndReleasesRef) {
     TaskSlot slot;
     rq.try_pop(slot);
 
-    {
-        std::lock_guard<std::mutex> lk(S(slot).fanout_mu);
-        EXPECT_EQ(S(slot).fanout_total, 1);
-    }
+    EXPECT_EQ(S(slot).fanout_total, 1);
 
     // Simulate the completion path that would run if this test drove the
     // full scheduler: state -> COMPLETED + the self try_consume that
@@ -974,8 +971,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAfterSetupAndKeepsTheOuter
     }
 
     EXPECT_EQ(allocator.slot_state(first.task_slot), nullptr);
-    for (auto slot : S(allocation).fanout_consumers)
-        EXPECT_NE(allocator.slot_state(slot), nullptr);
+    EXPECT_TRUE(S(allocation).fanout_consumers.empty());
     EXPECT_EQ(allocator.slot_state(first.task_slot + 32), nullptr);
     EXPECT_EQ(map_producer(tm, run_id, ref_key(0xA00)), allocation);
     EXPECT_EQ(S(setup.task_slot).state.load(), TaskState::COMPLETED);
@@ -1283,13 +1279,9 @@ TEST_F(OrchestratorFixture, InoutWiresCreatorAsFanin) {
     EXPECT_EQ(S(writer.task_slot).fanin_count, 0);
     ASSERT_EQ(S(writer.task_slot).fanin_producers.size(), 1u);
     EXPECT_EQ(S(writer.task_slot).fanin_producers[0], creator.task_slot);
-    // Creator's fanout_total bumped so it waits for writer before CONSUMED.
-    {
-        std::lock_guard<std::mutex> lk(S(creator.task_slot).fanout_mu);
-        EXPECT_EQ(S(creator.task_slot).fanout_total, 1);
-        ASSERT_EQ(S(creator.task_slot).fanout_consumers.size(), 1u);
-        EXPECT_EQ(S(creator.task_slot).fanout_consumers[0], writer.task_slot);
-    }
+    // The writer retains the creator's storage without needing a completion notification.
+    EXPECT_EQ(S(creator.task_slot).fanout_total, 1);
+    EXPECT_TRUE(S(creator.task_slot).fanout_consumers.empty());
 }
 
 TEST_F(OrchestratorFixture, OutputAndOutputExistingAreInsertOnly) {
@@ -1314,35 +1306,25 @@ TEST_F(OrchestratorFixture, OutputAndOutputExistingAreInsertOnly) {
         EXPECT_EQ(map_producer(tm, run_id, ref_key(c.key)), writer.task_slot);
         EXPECT_EQ(S(writer.task_slot).fanin_count, 0);
         EXPECT_TRUE(S(writer.task_slot).fanin_producers.empty()) << "tag=" << static_cast<int>(c.tag);
-        {
-            std::lock_guard<std::mutex> lk(S(prior.task_slot).fanout_mu);
-            EXPECT_EQ(S(prior.task_slot).fanout_total, 0) << "tag=" << static_cast<int>(c.tag);
-        }
+        EXPECT_EQ(S(prior.task_slot).fanout_total, 0) << "tag=" << static_cast<int>(c.tag);
     }
 }
 
-TEST_F(OrchestratorFixture, ReleasingOneRunDoesNotWaitForCompactionWhileAnotherIsOpen) {
+TEST_F(OrchestratorFixture, AnOpenRunWithoutTasksAlsoPreventsCompaction) {
     orch.close_run_submission(run_id);
     orch.wait_run(run_id);
     const RunId next = orch.begin_run();
-    std::mutex scheduler_mutex;
-    orch.set_scheduler_loop_mutex(&scheduler_mutex);
-    std::unique_lock<std::mutex> held(scheduler_mutex);
-    std::promise<void> entered;
-    auto started = entered.get_future();
-    auto release = std::async(std::launch::async, [&]() {
-        entered.set_value();
-        orch.release_run(run_id);
+    bool compacted = false;
+    orch.set_test_hook([&](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_COMPACTION) compacted = true;
     });
-    started.wait();
-    const auto state = release.wait_for(std::chrono::milliseconds(250));
-    held.unlock();
-    release.get();
-    EXPECT_EQ(state, std::future_status::ready);
+    orch.release_run(run_id);
+    EXPECT_FALSE(compacted);
     orch.close_run_submission(next);
     orch.wait_run(next);
     orch.release_run(next);
-    orch.set_scheduler_loop_mutex(nullptr);
+    EXPECT_TRUE(compacted);
+    orch.set_test_hook(nullptr);
 }
 
 TEST_F(OrchestratorFixture, EmptyRunCompletesWhenSubmissionCloses) {
@@ -1651,6 +1633,9 @@ TEST_F(OrchestratorFixture, CancelKeepsProducerRefsHeldByARunningConsumer) {
 
     // The consumer is on the device when the graph callback throws.
     S(consumer.task_slot).state.store(TaskState::RUNNING, std::memory_order_release);
+    // Mirror Worker.submit closing its scope before it cancels the run.
+    // Count only releases made by cancellation.
+    orch.scope_end();
     const int32_t released_before = S(producer.task_slot).fanout_released.load(std::memory_order_acquire);
 
     orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("orchestration: boom")));
@@ -1668,7 +1653,6 @@ TEST_F(OrchestratorFixture, CancelKeepsProducerRefsHeldByARunningConsumer) {
     // release the last reference, and that path belongs to the scheduler.
     S(consumer.task_slot).state.store(TaskState::COMPLETED, std::memory_order_release);
     (void)orch.on_consumed(consumer.task_slot);
-    orch.scope_end();
 }
 
 // The converse: a consumer the cancel path *did* fail must release the producer
@@ -1678,14 +1662,16 @@ TEST_F(OrchestratorFixture, CancelReleasesProducerRefsHeldByAnUnstartedConsumer)
     auto producer = orch.submit_next_level(C(72), single_tensor_args(0x7200, TensorArgType::OUTPUT), cfg, 0);
     auto consumer = orch.submit_next_level(C(73), single_tensor_args(0x7200, TensorArgType::INPUT), cfg, 0);
     ASSERT_EQ(S(consumer.task_slot).state.load(std::memory_order_acquire), TaskState::PENDING);
+    // Mirror Worker.submit closing its scope before it cancels the run.
+    // Count only releases made by cancellation.
+    orch.scope_end();
     const int32_t released_before = S(producer.task_slot).fanout_released.load(std::memory_order_acquire);
 
     orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("orchestration: boom")));
 
-    EXPECT_GT(S(producer.task_slot).fanout_released.load(std::memory_order_acquire), released_before)
-        << "a cancelled consumer must release the producer it will never read";
-
-    orch.scope_end();
+    EXPECT_EQ(S(producer.task_slot).fanout_released.load(std::memory_order_acquire), released_before + 2)
+        << "the producer must receive both its own release and the cancelled consumer's";
+    EXPECT_EQ(S(producer.task_slot).state.load(), TaskState::CONSUMED);
 }
 
 // retire erases a run's ready-queue partitions. A late enqueue — a dependency
@@ -1879,11 +1865,8 @@ TEST_F(OrchestratorFixture, FailedReverseEdgePublicationRollsBackTheProducerRefe
     );
     ASSERT_TRUE(injected);
 
-    {
-        std::lock_guard<std::mutex> lk(S(producer.task_slot).fanout_mu);
-        EXPECT_TRUE(S(producer.task_slot).fanout_consumers.empty());
-        EXPECT_EQ(S(producer.task_slot).fanout_total, 0);
-    }
+    EXPECT_TRUE(S(producer.task_slot).fanout_consumers.empty());
+    EXPECT_EQ(S(producer.task_slot).fanout_total, 0);
 
     orch.set_test_hook({});
     EXPECT_NO_THROW(
@@ -2162,7 +2145,7 @@ TEST(SubmitFailure, ASlotWhoseSubmitThrewIsFullyReclaimedByCancellation) {
 
     orch.set_test_hook({});
     orch.scope_end();
-    orch.close_run_submission(run);
+    EXPECT_THROW(orch.close_run_submission(run), std::bad_alloc);
 
     EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED)
         << "a slot charged a scope reference it never registered stalls the run fence";
@@ -2185,8 +2168,7 @@ TEST_F(OrchestratorFixture, AllocRegistrationFailureReleasesTheUnownedRingSlot) 
     id.buffer_id = 1;
     EXPECT_THROW((void)orch.alloc(std::vector<uint32_t>{16}, DataType::UINT8, id), std::bad_alloc);
     ASSERT_TRUE(injected);
-    ASSERT_NE(allocator.slot_state(0), nullptr);
-    EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED);
+    EXPECT_EQ(allocator.slot_state(0), nullptr);
     EXPECT_EQ(allocator.active_count(), 0) << "a slot the run never owned was left live in the Ring";
 
     orch.set_test_hook({});
@@ -2261,6 +2243,25 @@ TEST_F(OrchestratorFixture, AllocOutputPublicationFailureLeavesAReclaimableJourn
     orch.release_run(run_id);
 }
 
+TEST_F(OrchestratorFixture, CaughtAllocCompletionPostFailureStillFailsAndDrainsTheRun) {
+    orch.scope_begin();
+    orch.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_ALLOC_COMPLETION_POST) throw std::bad_alloc();
+    });
+    EXPECT_THROW((void)orch.alloc({16}, DataType::UINT8, identity_for(1)), std::bad_alloc);
+    orch.set_test_hook({});
+    ASSERT_EQ(tm.size(), 1);
+
+    // The callback caught the allocation error and returned normally.
+    orch.scope_end();
+    EXPECT_THROW(orch.close_run_submission(run_id), std::bad_alloc);
+    EXPECT_THROW((void)orch.wait_run_for(run_id, 0.0), std::bad_alloc);
+    EXPECT_EQ(allocator.active_count(), 0);
+    EXPECT_EQ(tm.size(), 0);
+    ASSERT_TRUE(orch.run_done(run_id));
+    orch.release_run(run_id);
+}
+
 TEST_F(OrchestratorFixture, SubmitRegistrationFailureReleasesTheUnownedHeapRingSlot) {
     bool injected = false;
     orch.set_test_hook([&](OrchestratorTestPoint point) {
@@ -2286,8 +2287,7 @@ TEST_F(OrchestratorFixture, SubmitRegistrationFailureReleasesTheUnownedHeapRingS
     ASSERT_TRUE(injected);
     EXPECT_TRUE(completion->done());
     EXPECT_THROW((void)completion->wait(0.0), std::bad_alloc);
-    ASSERT_NE(allocator.slot_state(0), nullptr);
-    EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED);
+    EXPECT_EQ(allocator.slot_state(0), nullptr);
     EXPECT_EQ(allocator.active_count(), 0) << "a task slot absent from its run kept the HeapRing slab live";
     EXPECT_EQ(tm.size(), 0);
 

@@ -223,6 +223,8 @@ def _present(event, role):
         event["name"] = f"{prefix} {label}"
     else:
         label = PHASE_LABELS.get(args.get("phase"), LOG_LABELS.get(name, name))
+        if node_span_leaf(name) == "register_dependencies" and "state" in args:
+            label = f"Register Dependencies {args['state']}"
         if event.get("cat") == "host_prepare_summary":
             label = "Native Prepare"
         prefix = f"run{args['run_id']} " if args.get("run_id") is not None else ""

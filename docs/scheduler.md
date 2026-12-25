@@ -1,9 +1,9 @@
 # Scheduler — DAG Dispatch Internals
 
-The Scheduler is the single-threaded DAG executor for one hierarchical
-`Worker`. The Orchestrator constructs slots and dependencies; the Scheduler
-dispatches READY slots, processes worker completions, releases downstream
-dependencies, and retires terminal slots.
+One Scheduler thread owns each hierarchical Worker's live DAG and drives
+its endpoint lanes. The builder posts a prepared slot ID and producer IDs.
+The Scheduler attaches edges, routes ready tasks, settles completions
+and reclaims execution records.
 
 See [orchestrator.md](orchestrator.md) for submission and dependency inference,
 and [worker-manager.md](worker-manager.md) for endpoint execution.
@@ -24,7 +24,8 @@ ReadyQueue
 └── shared SUB FIFO (untargeted singles and groups)
 
 Scheduler
-└── completion FIFO
+├── command FIFO (registration, scope release, lifecycle, reclamation)
+└── completion FIFO (member result, early failure, terminal result)
 ```
 
 `Orchestrator::enqueue_ready` is the only READY router:
@@ -63,79 +64,40 @@ successor keeps the endpoint busy after physical END.
 
 Early activation of staged work requires all preceding submissions to close and all
 their dispatches to reach acceptance without error. The scheduler offers
-the entire authorized prefix to the endpoints. Only natively prepared
-work can activate early.
+the authorized prefix to the endpoints. A CHIP task must report native
+preparation. A nested orchestration callback can start after validation
+to construct its own child tasks.
 See [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
 
-Root submission, run activation, stop requests, a worker publishing itself
-idle, and group-member completions that do not enqueue an event advance
-a wake generation under the Scheduler condition-variable mutex. Failure
-notices and terminal results enter the completion FIFO under the same mutex. The wait predicate checks for a completion or an
-unconsumed wake generation.
-Blocked queue heads therefore remain queued without keeping the predicate
-permanently true. Ready queues have no blocking pop or shutdown state.
-
-The predicate is edge-triggered, and that is a contract on everything that
-feeds it: **any state change that turns already-queued work into placeable
-work must push a completion or advance the generation.** The predicate no
-longer re-reads queue occupancy or worker state, so a change that only mutates
-those is invisible to a parked Scheduler.
-
-Two producers are easy to miss because neither pushes a completion.
-`dispatch_ready` re-queues work it could not place — through
-`enqueue_ready_cb`, which by design does not notify — so the retry depends
-entirely on a later edge. And an endpoint lane publishes its completion *before*
-it publishes its lane state: it calls `on_complete` and only then decrements
-`inflight_`. That order is deliberate, so a stopping Scheduler cannot read a
-worker as no longer busy while its final completion is still unqueued — which
-means the completion wake alone can land on a worker that still reads as
-occupied, and the dispatch pass it triggers finds nothing placeable.
-
-What makes the retry happen is that the Scheduler does not park while any lane
-is busy: the wait on `completion_cv_` is taken only when
-`WorkerManager::any_busy()` is false. A lane that is still occupied therefore
-gets another progress round and another dispatch pass without needing an edge
-at all, and the edge-triggered predicate governs only the genuinely idle case.
-
-Popping a slot is not the same as owning it. A run whose graph callback throws
-fails and consumes its own unstarted slots, so the Scheduler claims each slot
-with an atomic `READY -> RUNNING` compare-exchange at the moment it dispatches;
-a lost claim means the cancelling path already owns that slot.
+The idle Scheduler waits for commands, completions or a change to the
+wake generation. The wait predicate and both inboxes share the same mutex.
+A blocked ready head alone cannot trigger a busy loop. While any endpoint
+owns work the Scheduler keeps polling. Run activation, returned capacity
+and shutdown notify the Scheduler when the set of eligible work changes.
 
 ## 2. Scheduler loop
 
-The Scheduler drains completions before dispatching new work:
+`post` appends a command and wakes the Scheduler. `invoke` waits for
+a reply when called by another thread. The Scheduler executes its own
+`invoke` calls inline to avoid waiting on its own queue.
 
-```cpp
-while (true) {
-    wait_until_completion_or_new_wake_generation();
-
-    drain_completions();  // Propagate failures before examining the ready queues.
-
-    reserved_workers = dispatch_next_level_group();
-    dispatch_next_level_singles(reserved_workers);
-    dispatch_sub_ready();
-    dispatch_targeted_sub_ready();
-    if (scan_preparable) {
-        for (auto run : eligible_independent_subtrees()) {
-            dispatch_next_level_singles({}, run, /*verify_group_barrier=*/false);
-        }
-        dispatch_preparable_next_level();
-    }
-    authorize_eligible_staged_launches();
-
-    if (stop_requested && all workers are idle) {
-        drain final completions;
-        dispatch one final pass;
-        break;
-    }
-}
+```text
+Take the current command batch and release the inbox lock
+Poll transport and endpoint lanes
+Drain completion events and propagate failures
+Apply the command batch in FIFO order
+Dispatch eligible Groups, directed tasks and free SUB work
+Advance staged work and return to polling
 ```
 
-`loop_mutex` covers completion and dispatch slot access.
-`Orchestrator::release_run` uses the same mutex to retire a completed
-independent request's slot or compact a quiescent ring. Neither can
-remove a slot while the Scheduler holds a reference.
+A producer can finish while the builder is preparing its consumer.
+If completion runs first, registration sees the final outcome.
+Otherwise completion visits the registered edge. The Scheduler finishes
+each traversal before processing any command that could remove its slots.
+
+The loop mutex serializes endpoint handoff with shutdown. The builder
+never acquires it to reclaim feedback. When stopping, the Scheduler drains
+owned work and queued events before closing command admission.
 
 ## 3. Directed NEXT_LEVEL dispatch
 
@@ -209,43 +171,34 @@ does not provide a compatibility path for omitted NEXT_LEVEL targets.
 
 ## 5. Dependency release and PENDING updates
 
-Submission counts outstanding dependencies in `fanin_count`. A consumer
-with outstanding waits enters PENDING. Each dependency releases once.
-Ordinary dependencies wait for successful completion. An eligible local
-Device edge waits only until the producer leaves the Group FIFO for
-dispatch. If the producer is already running, that wait is satisfied at
-submission. The scheduler still checks acceptance on each target before
-dispatching the consumer. The Device edge retains the producer and
-propagates failure even after the consumer becomes READY.
+The Scheduler counts outstanding waits during registration. A task with
+live waits stays PENDING until `try_mark_ready` observes the final release.
+The Scheduler then enqueues the task once using its own type and target.
 
-```cpp
-if (++consumer.fanin_released >= consumer.fanin_count) {
-    if (CAS(consumer.state, PENDING, READY)) {
-        enqueue_ready_cb(consumer_slot);
-    }
-}
-```
+An ordinary edge releases on success. An eligible local Device edge
+releases when the producer leaves the Group FIFO for dispatch, or is
+already satisfied if the producer is running. The Scheduler still checks
+each chip's acceptance before handing off the consumer. The producer's
+terminal result propagates failures and never releases the same wait
+twice. An unrelated dependency remains outstanding.
 
-The compare-and-swap ensures that exactly one producer completion performs
-the PENDING-to-READY transition. The callback routes by the consumer's own
-type and exact target, not by the producer.
-
-If a producer fails, `poison_task` moves not-yet-running downstream consumers
-to FAILED instead of READY. Poisoned tasks are never dispatched but still
-release references and retire normally.
+Only a real edge conveys failure or retains the producer. The same-chip
+`queued_after` relationship alone is a placement constraint.
 
 ## 6. Completion and group aggregation
 
-Each `WorkerThread` reports a `WorkerCompletion` containing the slot,
-`group_index`, outcome, and error message. A single-task completion goes
-directly to the Scheduler completion FIFO.
+`worker_done` receives a `WorkerCompletion` with slot, member index,
+outcome and error. Calls from outside the Scheduler post a member event.
+Scheduler-driven endpoint progress handles the member immediately. A
+synchronous rejection during local Group publication can therefore stop
+the remaining dispatches before the next member is sent. An endpoint that
+already owns a frame must still return its terminal result.
 
-Group members update per-member terminal state under `group_mu`. If one
-member fails while peers are still running, `worker_done` queues a failure
-notice. The scheduler cancels unpublished descendants, propagating the error
-through running Device consumers. Those consumers keep their resources and
-cannot report success. Independent Groups remain eligible. Undispatched SUB
-members are marked skipped.
+The Scheduler records each member once. The first failure cancels peers
+and queues an early failure notice if members remain outstanding.
+`poison_task` fails unstarted dependents and invalidates results through
+running Device consumers. Those consumers keep their resources until
+delivery. Undispatched SUB members are marked skipped.
 
 The last member queues the aggregate result. If an early Device consumer
 delivers successfully while its producer is still awaiting a final result,
@@ -254,15 +207,13 @@ Group on the same chips can use this edge. The scheduler resumes delivery
 when the producer settles, including any inherited error. Sharing a FIFO
 without a dependency adds no such wait.
 
-When the result is settled, the Scheduler
-
-1. moves the slot to COMPLETED or FAILED;
-2. releases or poisons downstream consumers;
-3. releases references held on this task's producers;
-4. calls `try_consume` when all fanout references are released.
-
-The Orchestrator's consume callback erases TensorMap entries that still point
-to the slot, releases its Ring storage, and decrements the active-task count.
+Once the outcome is settled, the Scheduler publishes `TaskCompletion`,
+releases or fails dependents and returns each retaining reference.
+Scope release arrives in a separate command. When all references are
+gone, the consume callback transfers the output journal to
+[TensorMap](orchestrator.md#retirement), releases the Ring position and
+decrements the run's active count. The Scheduler can reclaim consumed
+slots later without invalidating an observed result.
 
 ## 7. Lifecycle and invariants
 

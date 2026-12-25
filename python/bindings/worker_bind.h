@@ -466,7 +466,9 @@ inline void bind_worker(nb::module_ &m) {
         .def_prop_ro("is_current", &CompletionCallbackThread::is_current);
 
     nb::class_<TaskCompletion>(m, "TaskCompletion")
-        .def(nb::init<>())
+        .def(nb::new_([] {
+            return std::make_shared<TaskCompletion>();
+        }))
         .def_prop_ro("done", &TaskCompletion::done)
         .def(
             "wait", &TaskCompletion::wait, nb::arg("timeout") = nb::none(), nb::call_guard<nb::gil_scoped_release>(),
@@ -640,14 +642,18 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "_seal_run_resources", &Orchestrator::seal_run_resources, nb::arg("run_id"),
             nb::arg("domain_allocation_ids"), nb::arg("complete") = false,
-            nb::arg("runtime_resources_retained") = false, nb::arg("retained_mpi_domain") = nb::none()
+            nb::arg("runtime_resources_retained") = false, nb::arg("retained_mpi_domain") = nb::none(),
+            nb::call_guard<nb::gil_scoped_release>()
         )
         .def("_run_activation_authorized", &Orchestrator::run_activation_authorized)
         .def(
             "_request_parent_cancel", &Orchestrator::request_parent_cancel, nb::arg("run_id"),
             nb::call_guard<nb::gil_scoped_release>()
         )
-        .def("_close_run_submission", &Orchestrator::close_run_submission, nb::arg("run_id"))
+        .def(
+            "_close_run_submission", &Orchestrator::close_run_submission, nb::arg("run_id"),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
         .def(
             "_abandon_parent_cancel", &Orchestrator::abandon_parent_cancel, nb::arg("run_id"),
             nb::call_guard<nb::gil_scoped_release>()
@@ -660,7 +666,7 @@ inline void bind_worker(nb::module_ &m) {
                     message.empty() ? std::exception_ptr{} : std::make_exception_ptr(std::runtime_error(message))
                 );
             },
-            nb::arg("run_id"), nb::arg("message") = std::string(),
+            nb::arg("run_id"), nb::arg("message") = std::string(), nb::call_guard<nb::gil_scoped_release>(),
             "Close a run whose submission failed. A non-empty message becomes the run's first error."
         )
         .def(
@@ -688,7 +694,7 @@ inline void bind_worker(nb::module_ &m) {
             "_begin_run_waiter_count_for_test", &Orchestrator::begin_run_waiter_count_for_test,
             "Return the number of begin_run calls waiting for FIFO admission."
         )
-        .def("_release_run", &Orchestrator::release_run, nb::arg("run_id"));
+        .def("_release_run", &Orchestrator::release_run, nb::arg("run_id"), nb::call_guard<nb::gil_scoped_release>());
 
     // --- Worker ---
     // Bound as `_Worker` because the Python user-facing `Worker` factory

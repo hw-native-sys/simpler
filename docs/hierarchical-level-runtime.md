@@ -97,45 +97,26 @@ same Orchestrator/Scheduler/Worker code runs unchanged.
 
 ## 2. Three Components — Roles
 
-Every level L3+ runs three cooperating components. Each has its own dedicated
-thread in the parent process.
+At each L3+ level the orchestration callback and a dedicated Scheduler
+thread cooperate through the parent Worker's queues.
 
 ### Orchestrator (Orch thread)
 
-The **DAG builder**. Exposed to the user's orchestration function as the
-first argument of `submit_*`. Runs single-threaded on the user's thread.
+The callback uses the Orchestrator to reserve a task slot in `Ring`,
+validate the current arguments and manage scopes. The builder looks up
+overlapping tensor views in `TensorMap`, merges explicit dependencies and
+posts a registration command with the slot and producer IDs. Each scope
+closes by transferring its slot list to the Scheduler.
 
-Owns:
-
-- `Ring` — fixed-size slot pool, allocates with back-pressure
-- `TensorMap` — tensor dependency key to producer slot lookup, drives automatic
-  dep inference. Local keys contain a pointer; remote keys contain buffer
-  identity and logical offset.
-- `Scope` — lifetime management for intermediate tensors
-
-One `submit_next_level(callable, task_args, config, worker=worker_id)` call:
-
-1. allocates a slot
-2. moves task data into the slot
-3. walks `TaskArgs` tags (INPUT/OUTPUT/INOUT/OUTPUT_EXISTING/NO_DEP) to
-   lookup/insert TensorMap entries
-4. records fanin metadata on producer slots
-5. attaches fanout edges and routes READY work to its target queue
-
-See [orchestrator.md](orchestrator.md) for the 7-step submit flow and state machine.
+See [orchestrator.md](orchestrator.md) for submission and storage lifetime.
 
 ### Scheduler (Scheduler thread)
 
-The **DAG executor and endpoint progress owner**. A dedicated C++ thread that handles:
-
-- **directed NEXT_LEVEL queues** — one single-task FIFO per stable worker ID
-  plus one all-targets-ready group FIFO
-- **shared SUB queue** — freely select idle SUB WorkerThreads
-- **completion queue** — slots whose worker finished; release fanout, wake downstream consumers, retire slot
-- **endpoint progress** — submit, activate, poll, and stop every endpoint lane
-
-The Scheduler never inspects task data — it just moves slot ids between queues
-and consults TaskSlotState metadata.
+The Scheduler owns live dependencies, task placement and endpoint progress.
+It registers producers and consumers, dispatches READY work, propagates
+outcomes and releases references. It can reclaim successful consumed slots
+while a resident callback continues submitting work. The builder can wait
+for one Group's feedback independently of slot reclamation.
 
 See [scheduler.md](scheduler.md) for the dispatch loop and coordination.
 
@@ -166,40 +147,28 @@ what flows through `ChipWorker::run`.
 ## 3. Component Coordination
 
 ```text
-                   Orch thread                    Scheduler thread             Endpoint lanes
-                   ───────────                    ────────────────             ──────────────
-  User code ──► Orchestrator                      Scheduler
-                 │                                 │
-                 │ submit(callable, args, config)  │
-                 │   1. ring.alloc()               │
-                 │   2. TensorMap lookup/insert    │
-                 │   3. attach fanout + fanin      │
-                 │   4. if READY, enqueue directed/shared ready queue
-                 │   5. notify Scheduler ─────────►│ wake Scheduler
-                 │                                 │ drain completion_queue
-                 │                                 │   release/poison fanout
-                 │                                 │ pop directed/shared queue
-                 │                                 │ resolve target (NL) or idle SUB
-                 │                                 │ wt.dispatch(slot_id) ──────► WorkerThread
-                 │                                 │                              publish mailbox frame → drive progress
-                 │                                 │                              (compat: wait TASK_DONE;
-                 │                                 │                               A2/A3 chip: active + staged lanes)
-                 │                                 │◄── completion_queue ────── on_complete_(completion)
-                 │                                 │ on_task_complete:
-                 │                                 │   success → COMPLETED
-                 │                                 │   failure → FAILED + poison downstream
-                 │                                 │   try_consume → ring release
-                 │ wait_run(id) ◄── run becomes terminal
+Builder                          Scheduler                      Endpoint lanes
+reserve slot, fill arguments
+resolve views and handles
+post registration ─────────────► attach edges, publish readiness
+                                 dispatch ready members ───────► publish frames
+post scope release ────────────► release scope references
+                                 drive progress ◄─────────────── report events
+read TaskCompletion ◄─────────── publish outcome
+                                 release dependents and storage
+drain TensorMap inbox ◄───────── transfer retired output keys
 ```
 
-Communication channels:
+Scope release and endpoint completion may arrive in either order.
+A task keeps its storage until both its terminal release and all retaining
+references have arrived.
 
 | Path | Mechanism | Payload |
 | ---- | --------- | ------- |
-| Orchestrator/Scheduler → ready queues | direct `enqueue_ready` queue push | slot id |
-| Orchestrator/Scheduler → Scheduler loop | condition-variable notification | ready wake-up |
+| Orchestrator → Scheduler | command FIFO and wakeup | registration, scope release and run lifecycle operations |
+| Scheduler → ready queues | `enqueue_ready` | task slot ID |
 | Scheduler → WorkerThread | direct endpoint-lane submission | slot id |
-| WorkerThread → Scheduler | completion_queue (mutex + CV) | slot id + group index + outcome |
+| WorkerThread → Scheduler | progress callback or completion event | dispatch identity and outcome |
 | WorkerThread ↔ child | [Local mailbox](worker-manager.md#34-frame-layout) | inline arguments or shared CHIP template reference |
 | Python ↔ C++ | nanobind bindings | TaskArgs / CallConfig / callable handle |
 | Tensor data | `torch.share_memory_()` or host malloc | zero-copy shared address |
@@ -305,7 +274,7 @@ device allocation algorithm.
 | `src/common/hierarchical/remote_wire.{h,cpp}` | Versioned remote L3 frame codec |
 | `src/common/hierarchical/worker.{h,cpp}` | `Worker` (L3+): composes the above |
 | `src/common/hierarchical/ring.{h,cpp}` | slot allocator |
-| `src/common/hierarchical/tensormap.{h,cpp}` | base_ptr → producer slot |
+| `src/common/hierarchical/tensormap.{h,cpp}` | run and backing identity → live producers by view |
 | `src/common/hierarchical/scope.{h,cpp}` | scope lifetime management |
 | `src/common/worker/chip_worker.{h,cpp}` | L2 `ChipWorker` (kernel-running leaf, runs in the forked chip child) |
 | `python/bindings/` | nanobind exposure of C++ engine to Python |

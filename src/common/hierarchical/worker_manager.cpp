@@ -576,7 +576,7 @@ void WorkerThread::start(
     }
 }
 
-void WorkerThread::dispatch(WorkerDispatch d) {
+void WorkerThread::dispatch(WorkerDispatch d, std::string *owned_error) {
     d.prepare_only = false;
     d.active_prepare = false;
     bool lane_occupied = false;
@@ -596,7 +596,7 @@ void WorkerThread::dispatch(WorkerDispatch d) {
     }
     SubmitDispatchResult result;
     try {
-        result = submit_dispatch(d, kActiveLane);
+        result = submit_dispatch(d, kActiveLane, INVALID_RUN_ID, owned_error);
     } catch (const std::exception &e) {
         release_lane_unconditional(kActiveLane);
         complete_unpublished(d, std::string("WorkerThread::dispatch: submit failed: ") + e.what());
@@ -618,7 +618,7 @@ void WorkerThread::dispatch(WorkerDispatch d) {
     }
 }
 
-void WorkerThread::dispatch_active_prepared(WorkerDispatch d) {
+void WorkerThread::dispatch_active_prepared(WorkerDispatch d, std::string *owned_error) {
     d.prepare_only = false;
     d.active_prepare = true;
     if (!caps().supports_cohort_prepare) {
@@ -655,7 +655,7 @@ void WorkerThread::dispatch_active_prepared(WorkerDispatch d) {
     }
     SubmitDispatchResult result;
     try {
-        result = submit_dispatch(d, kActiveLane, slot->run_id);
+        result = submit_dispatch(d, kActiveLane, slot->run_id, owned_error);
     } catch (const std::exception &e) {
         release_lane_unconditional(kActiveLane);
         complete_unpublished(d, std::string("WorkerThread::dispatch_active_prepared: submit failed: ") + e.what());
@@ -676,7 +676,7 @@ void WorkerThread::dispatch_active_prepared(WorkerDispatch d) {
     }
 }
 
-void WorkerThread::dispatch_prepared(WorkerDispatch d) {
+void WorkerThread::dispatch_prepared(WorkerDispatch d, std::string *owned_error) {
     d.prepare_only = true;
     d.active_prepare = false;
     if (!caps().supports_frame_staging) {
@@ -714,7 +714,7 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d) {
     }
     SubmitDispatchResult result;
     try {
-        result = submit_dispatch(d, staged_index, slot->run_id);
+        result = submit_dispatch(d, staged_index, slot->run_id, owned_error);
     } catch (const std::exception &e) {
         release_lane_unconditional(staged_index);
         complete_unpublished(d, std::string("WorkerThread::dispatch_prepared: submit failed: ") + e.what());
@@ -737,7 +737,7 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d) {
 }
 
 WorkerThread::SubmitDispatchResult
-WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expected_run_id) {
+WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expected_run_id, std::string *owned_error) {
 #if SIMPLER_HOST_STRACE
     const bool trace_enabled = simpler::host_trace::enabled();
     const int64_t trace_start_ns = trace_enabled ? simpler::host_trace::now_ns() : 0;
@@ -790,10 +790,10 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
             WorkerCompletion{d.task_slot, d.group_index, EndpointOutcome::TASK_FAILURE, e.what()};
     } catch (const std::exception &e) {
         published = false;
-        deferred_failure = fail_submission_locked(d, std::string("submit_progress failed: ") + e.what());
+        deferred_failure = fail_submission_locked(d, std::string("submit_progress failed: ") + e.what(), owned_error);
     } catch (...) {
         published = false;
-        deferred_failure = fail_submission_locked(d, "submit_progress failed with unknown exception");
+        deferred_failure = fail_submission_locked(d, "submit_progress failed with unknown exception", owned_error);
     }
     admission_lk.unlock();
     if (deferred_failure.has_value()) {
@@ -1146,7 +1146,7 @@ bool WorkerThread::progress() {
 }
 
 std::optional<WorkerEndpointProgress>
-WorkerThread::fail_submission_locked(const WorkerDispatch &dispatch, std::string reason) {
+WorkerThread::fail_submission_locked(const WorkerDispatch &dispatch, std::string reason, std::string *owned_error) {
     shutdown_.store(true, std::memory_order_release);
     bool endpoint_owned = false;
     try {
@@ -1155,13 +1155,7 @@ WorkerThread::fail_submission_locked(const WorkerDispatch &dispatch, std::string
         endpoint_->request_progress_stop();
     }
     if (endpoint_owned) {
-        // Stop further publications without returning this member's credits.
-        auto *task = ring_->slot_state(dispatch.task_slot);
-        if (task && task->is_group() && task->worker_type == WorkerType::NEXT_LEVEL &&
-            (dispatch.prepare_only || caps().kind == WorkerEndpointKind::LOCAL_MAILBOX)) {
-            std::lock_guard<std::mutex> lk(task->group_mu);
-            task->record_group_failure_locked(dispatch.group_index, std::move(reason));
-        }
+        if (owned_error) *owned_error = std::move(reason);
         return std::nullopt;
     }
     WorkerEndpointProgress progress;
@@ -1377,14 +1371,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     // controls may still execute while the native run is active, subject to
     // the child-side registry lifetime gate.
     //
-    // Acquiring it is not always cheap, and the cost is shared. This runs on
-    // the Scheduler thread, which holds loop_mu_ and is the sole progress owner
-    // for every endpoint; run_control_command holds this same mutex while it
-    // blocks on the child, with no deadline by default. So while a control
-    // command is outstanding on any one endpoint, no endpoint makes progress
-    // and loop_mu_ stays held — and Orchestrator shares loop_mu_ with allocator
-    // compaction. Blocking here is bounded only by the child's control latency,
-    // not by anything this function does.
+    // A control command can hold this lock until the child responds. Since
+    // the Scheduler progresses every endpoint, that delay affects all lanes.
     std::lock_guard<std::mutex> mailbox_lk(mailbox_mu_);
     std::lock_guard<std::mutex> lk(progress_mu_);
     if (endpoint_poisoned_) {
@@ -1486,7 +1474,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     record.generation = state.pipeline_lease.generation;
     record.group_size = group_size;
     if (group_size > 1 && state.pending_host_prepares.load(std::memory_order_acquire) != 0) {
-        record.pending_group_prepares = &state.pending_host_prepares;
+        record.preparation.attach(state.pending_host_prepares);
         // A direct dispatch already has permission from the scheduler. Its
         // child must still stage and wait for the other members of this group.
         record.activation_requested = !dispatch.prepare_only && !dispatch.active_prepare;
@@ -1503,7 +1491,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     const MailboxState initial_state =
         dispatch.prepare_only ?
             MailboxState::PREPARE_READY :
-            (dispatch.active_prepare || record.pending_group_prepares ? MailboxState::ACTIVE_PREPARE_READY :
+            (dispatch.active_prepare || record.preparation.attached() ? MailboxState::ACTIVE_PREPARE_READY :
                                                                         MailboxState::TASK_READY);
     write_mailbox_state(initial_state, frame);
 }
@@ -1528,8 +1516,8 @@ bool LocalMailboxEndpoint::try_publish_activation(EntryRecord &record, MailboxRu
     }
     // Peer cancellation must wake the child to abandon its prepared run even
     // though the failed peer will never report a native preparation.
-    if (record.pending_group_prepares && record.pending_group_prepares->load(std::memory_order_acquire) != 0 &&
-        !load_entry_i32(&entry->peer_cancel_requested)) {
+    if (record.preparation.attached() && !load_entry_i32(&entry->peer_cancel_requested) &&
+        record.preparation.waiting()) {
         // A staged FIFO successor may still need authorization to bind at
         // the front. Grant preparation only, keeping device execution blocked.
         if (record.reported_disposition == MailboxPreparationDisposition::VALIDATED_ONLY &&
@@ -1795,8 +1783,7 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             if (report) {
                 record.staged_reported = true;
                 record.reported_disposition = disposition;
-                if (record.pending_group_prepares && disposition == MailboxPreparationDisposition::NATIVE_PREPARED)
-                    record.pending_group_prepares->fetch_sub(1, std::memory_order_acq_rel);
+                if (disposition == MailboxPreparationDisposition::NATIVE_PREPARED) record.preparation.arrive();
             }
             if (record.activation_requested) {
                 (void)try_publish_activation(record, entry);
@@ -1944,8 +1931,7 @@ bool LocalMailboxEndpoint::authorize_held_enqueue(RunId run_id) {
             poison_progress("stale run-state entry identity before held enqueue authorization");
             return false;
         }
-        if (record.pending_group_prepares && record.pending_group_prepares->load(std::memory_order_acquire) != 0)
-            continue;
+        if (record.preparation.waiting()) continue;
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
         if (state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED ||
             state == MailboxState::CANCEL_STAGED || load_entry_i32(&entry->peer_cancel_requested) != 0)

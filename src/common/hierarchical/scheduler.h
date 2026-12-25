@@ -19,7 +19,7 @@
  * NEXT_LEVEL placement is fixed at submit; SUB remains free.
  *
  * Flow:
- *   Orch: submit() → directed NEXT_LEVEL queue or shared SUB queue + notify
+ *   Orch: submit arguments and predecessor ids → Scheduler command FIFO
  *
  *   Scheduler thread:
  *     wait on cv while no endpoint is active
@@ -37,6 +37,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -148,6 +149,7 @@ public:
     void stop();
 
     bool running() const { return running_.load(std::memory_order_acquire); }
+    bool on_scheduler_thread() const noexcept;
     // Diagnostic only — counts dispatch passes so an observer can tell a parked
     // scheduler from one spinning on unplaceable work. Orders nothing.
     uint64_t dispatch_round_count() const { return dispatch_round_count_.load(std::memory_order_relaxed); }
@@ -162,27 +164,36 @@ public:
     // has its own condition variable, but the Scheduler waits on completion_cv_.
     void notify_ready();
 
-    // Mutex held by run() across each loop iteration's slot-touching body
-    // (completion processing + dispatch). Orchestrator::release_run() acquires
-    // it before optional Ring::reset_to_empty() compaction so the ring cannot
-    // be torn down while the scheduler thread is mid-on_task_complete.
+    // FIFO with the same wake source as endpoint completions. Only control
+    // operations need a reply.
+    void post(std::function<void()> command);
+    void invoke(std::function<void()> command);
+
+    // For tests which deliberately pause endpoint progress.
     std::mutex &loop_mutex() { return loop_mu_; }
 
 private:
     Config cfg_;
     std::mutex loop_mu_;
 
-    // Endpoint completion queue owned and drained by the Scheduler thread.
+    // A member result can arrive from a different thread. Only the Scheduler
+    // turns it into an early failure or the group's terminal result.
+    enum class CompletionKind { MEMBER, FAILURE, TERMINAL };
     struct CompletionEvent {
         WorkerCompletion result;
-        bool terminal;
+        CompletionKind kind;
     };
     std::queue<CompletionEvent> completion_queue_;
+    std::deque<std::function<void()>> commands_;
+    bool accepting_commands_{false};
     std::mutex completion_mu_;
     std::condition_variable completion_cv_;
     uint64_t wake_generation_{0};
 
     std::thread sched_thread_;
+    // The loop publishes its own ID. Reading sched_thread_ during start or
+    // join would race the owner of the std::thread object.
+    std::atomic<std::thread::id> scheduler_id_{std::thread::id{}};
     enum class DispatchMode { RUNNING, CONTROL_ONLY, STOPPING };
     std::atomic<DispatchMode> dispatch_mode_{DispatchMode::RUNNING};
     std::atomic<bool> running_{false};
@@ -218,7 +229,8 @@ private:
     std::optional<ReservationStallEpisode> reservation_stall_episode_;
 
     void run();
-    void post_completion(WorkerCompletion result, bool terminal);
+    void finish_member(WorkerCompletion completion);
+    void post_completion(WorkerCompletion result, CompletionKind kind);
     uint64_t drain_completions();
     void on_task_complete(const WorkerCompletion &completion);
     void release_fanin(TaskSlot consumer, TaskSlotState &next);

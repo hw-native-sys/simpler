@@ -19,13 +19,8 @@
  *   - submit_sub_group(CallableIdentity, vector<TaskArgs>)
  *   - alloc(shape, dtype, identity) — runtime-owned intermediate buffer (returns its VA)
  *
- * Each TaskArgs carries per-tensor TensorArgType tags. The Orchestrator
- * walks those tags to drive dependency inference and — for OUTPUT tags with
- * a null data pointer — automatically assigns a slab from the HeapRing
- * (see docs/orchestrator.md §8b).
- *
- * Internal:
- *   - scope_begin / scope_end / drain — invoked only by Worker::run
+ * The builder validates payloads and resolves producer ids. The Scheduler
+ * runs the queued registration, scope release and retirement operations.
  */
 
 #pragma once
@@ -59,6 +54,7 @@
 #include "types.h"
 
 class WorkerManager;
+class Scheduler;
 
 // The only way to obtain a shared group is to check the complete snapshot
 // before resource admission. Bindings can collect Host sources in the same pass.
@@ -126,6 +122,10 @@ enum class OrchestratorTestPoint : int32_t {
     RUN_CLOSE_PHASE_OBSERVED = 11,
     RUN_ACTIVATION_LEASE_ACQUIRED = 12,
     RUN_ACTIVATION_PUBLISHED = 13,
+    BEFORE_COMPACTION = 14,
+    BEFORE_SCOPE_RELEASE_POST = 15,
+    BEFORE_ALLOC_COMPLETION_POST = 16,
+    BEFORE_RUN_CLOSE_POST = 17,
 };
 
 // ---------------------------------------------------------------------------
@@ -359,17 +359,12 @@ public:
     // opens the outermost scope automatically; user orch fns may nest up
     // to `MAX_SCOPE_DEPTH` additional scopes.
     //
-    // Non-blocking: `scope_end` walks the scope's tasks and releases one
-    // ref per task, returning immediately. Actual CONSUMED transitions
-    // happen asynchronously as each task's consumer count reaches
-    // threshold (mirrors the chip runtime's `rt_scope_end`). The owning run fence
-    // provides the synchronous completion boundary.
+    // scope_end transfers all reference releases to the Scheduler without
+    // waiting for completion. The run fence covers the queued releases.
     void scope_begin();
     void scope_end();
 
-    // Exclude scheduler traversal while retiring consumed Groups or
-    // compacting a quiescent worker.
-    void set_scheduler_loop_mutex(std::mutex *m) { sched_loop_mu_ = m; }
+    void set_scheduler(Scheduler *scheduler) { scheduler_ = scheduler; }
 
     // Attach a scheduler/endpoint failure to the task's originating run.
     void report_task_error(TaskSlot slot, const std::string &message);
@@ -379,12 +374,8 @@ public:
     void mark_task_accepted(TaskSlot slot);
     void mark_task_ended(TaskSlot slot, int32_t group_index = -1);
 
-    // Called by Scheduler (via Worker) when a task becomes CONSUMED:
-    // erases TensorMap entries, releases the allocator slot (and implicitly
-    // the slot's heap slab via last_alive).
-    // Returns true iff this call performed the COMPLETED/FAILED -> CONSUMED transition.
-    // The fanout lock serializes consumption with late consumer attachment.
-    // Only the caller that transitions the state performs cleanup.
+    // The Scheduler transfers output keys to the builder and returns heap
+    // space on the single transition from terminal state to CONSUMED.
     bool on_consumed(TaskSlot slot);
 
     // Route a slot whose state is already READY to the queue that owns it.
@@ -437,16 +428,9 @@ private:
     RunId active_run_id_{INVALID_RUN_ID};
     size_t begin_run_waiters_{0};
 
-    // Only the single builder submits dependencies. A half-open range identifies
-    // successful Groups no longer stored in the ring without reusing their ids.
-    TaskHandle retired_begin_{};
-    TaskSlot retired_end_{INVALID_SLOT};
-    bool retired_group(RunId run_id, TaskSlot slot) const;
-    void retire_feedback_groups(RunState &run);
-
-    // Scheduler's loop mutex (not owned). Held across compaction so the
-    // scheduler cannot retain a slot pointer being removed.
-    std::mutex *sched_loop_mu_{nullptr};
+    Scheduler *scheduler_{nullptr};
+    bool off_scheduler() const;
+    void reclaim_consumed(RunState &run);
 
     // Returns nullptr for an unknown id. Bookkeeping reached from the
     // scheduler and worker threads uses this instead of `get_run` — an
@@ -454,6 +438,8 @@ private:
     std::shared_ptr<RunState> find_run(RunId run_id) const;
     std::shared_ptr<RunState> get_run(RunId run_id) const;
     std::shared_ptr<RunState> current_building_run() const;
+    void finalize_resources(RunState &run);
+    void finish_submission(const std::shared_ptr<RunState> &run);
     void finish_run_if_ready(const std::shared_ptr<RunState> &run);
     static bool is_terminal(RunPhase phase);
     // Caller holds the run's completion_mu.
@@ -488,9 +474,9 @@ private:
      * One decrement of the acceptance count certifies that *that* dispatch
      * reached an outcome — an ACCEPTED progress, or a terminal that never saw
      * one — and not that it succeeded, which is the property a successor needs.
-     * The count is complete because the increment happens synchronously inside
-     * `submit_impl`, in the same step that publishes the slot, and
-     * `close_run_submission` runs afterwards on the same building thread.
+     * The Scheduler accounts for each registration before the FIFO close
+     * command publishes submission_closed. Returning to the caller after
+     * posting that command does not establish acceptance.
      *
      * Takes the run's `completion_mu` under `runs_mu_`, the order
      * `acquire_lease_locked` already establishes.
@@ -521,7 +507,7 @@ private:
     bool comm_allows_early_launch_locked(const RunState &successor, size_t index) const;
     RunId held_enqueue_prefix_locked(std::vector<RunId> *grants) const;
     void activate_fifo_head();
-    void retire_terminal_run(const std::shared_ptr<RunState> &run);
+    void retire_terminal_run(const std::shared_ptr<RunState> &run, std::unique_lock<std::mutex> registry);
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);
     void request_run_observation(const std::shared_ptr<RunState> &run);
     void cancel_unstarted_run(const std::shared_ptr<RunState> &run, const std::string &message);
@@ -574,6 +560,10 @@ private:
         bool device_only{false};
     };
 
+    void register_dependencies(
+        const std::shared_ptr<RunState> &run, TaskSlot slot, const std::vector<ProducerDependency> &producers
+    );
+
     // Walk the tags of each TaskArgs in `args_list`, accumulating producer
     // edges (explicit wait/retain deps plus retained INPUT/INOUT deps) and
     // registering outputs in the tensormap (for
@@ -585,7 +575,7 @@ private:
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, std::vector<ProducerDependency> &producers,
         std::vector<TensorKey> &output_keys
     );
-    void validate_explicit_deps(RunId run_id, const std::vector<TaskArgs> &args_list) const;
+    void validate_explicit_deps(const RunState &run, const std::vector<TaskArgs> &args_list) const;
     void validate_worker_eligibility(
         WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
         const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,

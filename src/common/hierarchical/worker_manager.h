@@ -528,6 +528,24 @@ struct WorkerEndpointProgress {
     MailboxPreparationDisposition preparation_disposition{MailboxPreparationDisposition::NONE};
 };
 
+// Each member can report preparation once, during Scheduler-driven poll_progress().
+// Its dispatch keeps the counter alive until the endpoint delivers a terminal result.
+class GroupPreparation {
+public:
+    void attach(std::atomic<int32_t> &remaining) { remaining_ = &remaining; }
+    bool attached() const { return remaining_ != nullptr; }
+    bool waiting() const { return attached() && remaining_->load(std::memory_order_acquire) != 0; }
+    void arrive() {
+        if (arrived_ || !waiting()) return;
+        remaining_->fetch_sub(1, std::memory_order_acq_rel);
+        arrived_ = true;
+    }
+
+private:
+    std::atomic<int32_t> *remaining_{nullptr};
+    bool arrived_{false};
+};
+
 enum class WorkerEndpointKind : int32_t {
     LOCAL_MAILBOX = 0,
     REMOTE_L3 = 1,
@@ -820,7 +838,7 @@ private:
         bool activation_requested{false};
         bool cancellation_requested{false};
         bool activation_published{false};
-        std::atomic<int32_t> *pending_group_prepares{nullptr};
+        GroupPreparation preparation;
         // The disposition this run was last reported with. A staged run may be
         // prepared later than it was staged — its own predecessor had not
         // launched yet when it arrived — and that promotion is published by the
@@ -929,9 +947,11 @@ public:
         MailboxPreparationDisposition disposition{MailboxPreparationDisposition::NONE};
     };
 
-    void dispatch(WorkerDispatch d);
-    void dispatch_active_prepared(WorkerDispatch d);
-    void dispatch_prepared(WorkerDispatch d);
+    // An error after the endpoint takes ownership stops further group publication.
+    // The endpoint still owes a terminal result for this dispatch.
+    void dispatch(WorkerDispatch d, std::string *owned_error = nullptr);
+    void dispatch_active_prepared(WorkerDispatch d, std::string *owned_error = nullptr);
+    void dispatch_prepared(WorkerDispatch d, std::string *owned_error = nullptr);
     // Complete a slot the scheduler already claimed when publication fails.
     // No endpoint capacity was consumed, but the run-level acceptance waiter
     // still needs its conservative terminal fallback.
@@ -1142,7 +1162,8 @@ private:
     std::unordered_set<uint64_t> accepted_dispatch_ids_;
     std::unordered_map<uint64_t, std::string> accept_errors_;
 
-    SubmitDispatchResult submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expected_run_id = INVALID_RUN_ID);
+    SubmitDispatchResult
+    submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expected_run_id, std::string *owned_error);
     static constexpr size_t kActiveLane = 0;
     static constexpr size_t kFirstStagedLane = 1;
     LaneState &lane(LaneKind kind) { return lanes_[static_cast<size_t>(kind)]; }
@@ -1182,7 +1203,8 @@ private:
     void release_lane(size_t lane_index, uint64_t dispatch_id);
     void release_lane_unconditional(size_t lane_index);
     void finish_progress_dispatch(const WorkerEndpointProgress &progress);
-    std::optional<WorkerEndpointProgress> fail_submission_locked(const WorkerDispatch &dispatch, std::string reason);
+    std::optional<WorkerEndpointProgress>
+    fail_submission_locked(const WorkerDispatch &dispatch, std::string reason, std::string *owned_error);
     void fail_progress_driver(const std::string &reason) noexcept;
 };
 

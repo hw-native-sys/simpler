@@ -192,8 +192,8 @@ private:
         bool launch_reported{false};
         HostStage stage;
         bool l2_draining{false};
-        TaskSlotState *group{nullptr};
-        bool arrived{false};
+        GroupPreparation preparation;
+        const std::atomic<bool> *group_failed{nullptr};
         bool peer_cancel_requested{false};
         bool peer_cancel_sent{false};
         WorkerDispatch dispatch{};

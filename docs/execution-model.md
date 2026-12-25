@@ -101,8 +101,10 @@ For example, suppose run B uses a value produced by run A.
 
 ## Errors and cancellation
 
-Construction errors in the hierarchical callback surface during submission.
-After submission, observe the run's outcome through its handle. A wait
+Callback, argument validation and command publication errors surface during
+submission. The Scheduler reports dependency registration and execution
+errors through the affected task's feedback and the run handle, even when
+the error occurs before the callback returns. A wait
 timeout does not cancel the run. If an explicit success predecessor
 fails, the runtime cancels the held successor before its device execution.
 It cannot undo Host side effects that have already happened.

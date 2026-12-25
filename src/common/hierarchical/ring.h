@@ -43,9 +43,9 @@
  *   Worker.run() → orch submits N tasks → each submit calls
  *   `ring.alloc(bytes, scope_depth)` (task id allocated, slot state
  *   constructed, optional slab carved) → scheduler dispatches → workers run →
- *   on_consumed calls `ring.release(id)` → drain waits until `active_count() == 0` →
- *   `ring.reset_to_empty()` resets every ring's cursors and drops all slot
- *   states so the next run starts fresh.
+ *   on_consumed calls `ring.release(id)`. The Scheduler retires the slot
+ *   records of each released run independently. `ring.reset_to_empty()`
+ *   rewinds task IDs and cursors when no registered runs remain.
  */
 
 #pragma once
@@ -87,39 +87,6 @@ struct AllocResult {
     void *heap_ptr{nullptr};
     uint64_t heap_end_offset{0};  // byte offset within the selected ring's heap
     int32_t ring_idx{0};
-};
-
-// One resident builder and one scheduler share the same loop mutex.
-// At a pass boundary, let a blocked builder retire consumed slots before
-// the busy scheduler can reacquire the mutex for another traversal.
-class FeedbackRetirement {
-public:
-    std::unique_lock<std::mutex> acquire(std::mutex &loop) {
-        std::unique_lock<std::mutex> lock(loop, std::try_to_lock);
-        if (!lock) {
-            pending_.store(true, std::memory_order_release);
-            lock.lock();
-            // Clear under the loop mutex so the scheduler cannot miss the
-            // wakeup. It resumes only after retirement releases the mutex.
-            pending_.store(false, std::memory_order_release);
-            resumed_.notify_one();
-        }
-        return lock;
-    }
-
-    bool pending() const { return pending_.load(std::memory_order_acquire); }
-
-    void yield_if_pending(std::unique_lock<std::mutex> &loop) {
-        if (pending()) {
-            resumed_.wait(loop, [this] {
-                return !pending();
-            });
-        }
-    }
-
-private:
-    std::atomic<bool> pending_{false};
-    std::condition_variable resumed_;
 };
 
 class Ring {
@@ -178,12 +145,11 @@ public:
 
     void shutdown();
 
-    FeedbackRetirement &feedback_retirement() { return feedback_retirement_; }
-
 private:
     friend class Orchestrator;
     // Retirement requires consumed slots and exclusion of scheduler access.
-    void retire_consumed(TaskSlot first, TaskSlot end);
+    void retire_consumed(TaskSlot slot);
+    void retire_consumed(const RunState &run);
     RunId slot_run_id(TaskSlot slot) const;
 
     // One scope-layer heap ring. `MAX_RING_DEPTH` instances live side by
@@ -241,7 +207,6 @@ private:
     // Process-wide shutdown flag (atomic so every ring's waiter sees it
     // without holding that ring's mu_).
     std::atomic<bool> shutdown_{false};
-    FeedbackRetirement feedback_retirement_;
 
     // Helpers — `try_bump_ring_heap_locked` runs under `ring.mu`;
     // `advance_last_alive_locked` runs under `ring.mu`.

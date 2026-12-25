@@ -276,6 +276,41 @@ TEST(EarlyLaunchAdmission, CommExecutionFencePreparesSuccessorButWaitsForEveryRa
     h.orch.release_run(second.id);
 }
 
+TEST(EarlyLaunchAdmission, GroupAfterRetiredAllocationsStillRequiresEveryRankToBeReady) {
+    EarlyLaunchHarness h(2);
+    h.rq_next_level.reset({0, 1});
+    auto submit_group = [&] {
+        return h.orch.submit_next_level_group(CallableIdentity{}, {TaskArgs{}, TaskArgs{}}, CallConfig{}, {0, 1});
+    };
+    const auto first = h.orch.begin_run();
+    const auto predecessor = submit_group();
+    h.orch.close_run_submission(first);
+    h.orch.mark_task_accepted(predecessor.task_slot);
+    h.orch.mark_task_accepted(predecessor.task_slot);
+    ASSERT_TRUE(h.orch.run_accepted(first));
+
+    const auto second = h.orch.begin_run();
+    h.orch.scope_begin();
+    const TaskSlot prefix = h.allocator.next_task_id();
+    for (uint64_t i = 0; i < 16; ++i) {
+        CanonicalIdentity id{};
+        id.buffer_id = i + 1;
+        ASSERT_NE(h.orch.alloc({1}, DataType::UINT8, id), 0u);
+    }
+    ASSERT_NE(h.allocator.slot_state(prefix), nullptr);
+    h.orch.scope_end();
+    ASSERT_EQ(h.allocator.slot_state(prefix), nullptr);
+
+    submit_group();
+    h.orch.close_run_submission(second);
+    ASSERT_EQ(h.orch.preparable_run_ids(), std::vector<RunId>{second});
+    EXPECT_FALSE(h.orch.run_activation_authorized(second));
+    h.orch.mark_task_ended(predecessor.task_slot, 0);
+    EXPECT_FALSE(h.orch.run_activation_authorized(second));
+    h.orch.mark_task_ended(predecessor.task_slot, 1);
+    EXPECT_TRUE(h.orch.run_activation_authorized(second));
+}
+
 TEST(EarlyLaunchAdmission, CommExecutionFencesRemainUntilEveryAllocationIsReleased) {
     EarlyLaunchHarness h(2);
     h.orch.set_comm_execution_fence(71, true);

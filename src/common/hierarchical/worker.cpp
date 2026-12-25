@@ -318,8 +318,7 @@ void Worker::init() {
     cfg.reservation_stall_sink = report_reservation_stall;
 
     scheduler_.start(cfg);
-    // Allocator compaction and scheduler slot access share this mutex.
-    orchestrator_.set_scheduler_loop_mutex(&scheduler_.loop_mutex());
+    orchestrator_.set_scheduler(&scheduler_);
     initialized_ = true;
 }
 

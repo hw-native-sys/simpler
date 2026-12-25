@@ -721,22 +721,25 @@ runs `_child_worker_loop` instead, which re-exports rather than maps
 
 | Region | Lives in | Used by | Lifetime |
 | ------ | -------- | ------- | -------- |
-| `Ring` slot-state table (`std::unordered_map<TaskSlot, TaskSlotState>`) | parent heap | Orchestrator, Scheduler, WorkerThread parent side | until feedback retirement or global reset |
+| `Ring` slot-state table | parent heap | builder before handoff, Scheduler through retirement | until Scheduler reclamation or global reset |
+| `TaskCompletion` | parent heap | Scheduler and observers | independent of slot lifetime, while held |
 | Explicit `slot.task_args` (single) or `slot.task_args_list[N]` (group) | parent heap | same | owned by the slot |
 | `slot.spmd_payload` (local CHIP template) | POSIX shm | L3 writes once, each L2 reads its own member | until slot reaches CONSUMED |
 | per-WT mailbox | shm MAP_SHARED | parent WorkerThread writes, child reads | lifetime of WorkerThread |
-| **HeapRing[0..3]** (user OUTPUT auto-alloc + `orch.alloc`) | **4 separate shm MAP_SHARED mmaps**, one per scope-layer ring | output to user code; inherited by forked children | per-ring FIFO via `rings_[r].last_alive`; scope depth picks the ring |
+| **HeapRing[0..3]** (`orch.alloc`) | four shared mappings | parent and forked children | per-ring FIFO, selected by scope depth |
 | tensor data bytes (user-provided) | torch shm (`share_memory_()` or equiv) | kernel reads/writes | user-managed |
 | Registered callables (ChipCallable / orch fn / Python fn) | root registry | selected targets via registration control messages | installed once routes are ready or during dynamic registration |
 
 `ring.slot_state(id)` returns a stable pointer while the slot is live.
-Inserting or retiring other ids preserves that pointer. Between submissions
-a resident callback can retire a contiguous range of successful, consumed
-feedback Groups, including single-member Groups. Releasing an
-[independent L4 request](worker-topology.md#independent-l4-requests)
-can also retire its consumed slot. Lookups of retired slots return
-`nullptr`. The worker resets the remaining
-table and the task id counter when no registered runs or live slots remain.
+Inserting or retiring other IDs preserves that pointer. The Scheduler can
+reclaim successful CONSUMED tasks in batches while a resident callback
+continues building. A slow consumer can keep an older slot live. A retained
+`TaskCompletion` remains readable after reclamation. When the caller
+releases a run, the Scheduler retires its remaining consumed records
+between traversals, even while another run is active. This also covers
+[independent L4 requests](worker-topology.md#independent-l4-requests).
+Lookups of retired slots return `nullptr`. The worker resets the table
+and the task ID counter when no registered runs or live slots remain.
 
 The HeapRing is **partitioned into `MAX_RING_DEPTH = 4` independent
 rings** (Strict-1; matches L2's `CHIP_MAX_RING_DEPTH`). Each ring is its
@@ -761,20 +764,16 @@ to drain. A task using no heap bytes occupies no FIFO position. See
 
 ## 8. Data flow on completion
 
-When the child finishes the kernel, it writes `TASK_DONE` to the mailbox. The
-Scheduler calls `LocalMailboxEndpoint::poll_progress`, which reads the mailbox
-error fields and returns a `WorkerCompletion`. `MAILBOX_OFF_ERROR == 0` maps to
-success; a non-zero child error maps to task failure. The endpoint lane reports
-that completion through `Scheduler::worker_done`.
+The Scheduler polls each endpoint. A physical END event releases execution
+capacity. A terminal `WorkerCompletion` reports the member's result after
+delivery. Successful Host outputs are then visible in the shared backing.
+A failed member's outputs are unspecified. Device-backed outputs remain on
+their owning chip.
 
-At this point:
-
-- A successful task has finished writing its Host outputs through the shared
-  backing. Failed output contents are unspecified. Device-backed outputs stay
-  on their owning chip until the caller requests a copy
-- Control returns to the Scheduler, which marks the slot `COMPLETED` on
-  success or `FAILED` on task/endpoint failure, then releases fanout refs and
-  either wakes or poisons downstream consumers
+`Scheduler::worker_done` aggregates members and reports a failure early
+while published peers drain. The Group can publish success only after
+all members and required producer outcomes have settled. Result publication
+wakes observers independently of the release of retaining references.
 
 For the completion-side mechanics (fanout release, `try_consume`, ring
 release), see [scheduler.md](scheduler.md) §6.
@@ -852,17 +851,17 @@ L4 parent process
 | Step | Where | What happens |
 | ---- | ----- | ------------ |
 | 1 | L4 parent Python | `w4.run(entry)` → resolve root registration → `scope_begin` → `my_l4_orch(orch4, ...)` |
-| 2 | L4 `Orchestrator.submit_next_level` | the L3 callable handle digest is stored in the slot's callable identity; slot pushed to L4's ready queue |
-| 3 | L4 Scheduler | pop the target worker's FIFO → that L3 child's mailbox |
+| 2 | L4 `Orchestrator.submit_next_level` | Store the L3 callable identity and post registration to the L4 Scheduler. |
+| 3 | L4 Scheduler | Register the task, enqueue it when ready and dispatch it to the target L3 child. |
 | 4 | L4 LocalMailboxEndpoint | publish the digest, config, lease and inline arguments in a request frame and signal `TASK_READY` |
 | 5 | L3 child `_child_worker_loop` | wake on `TASK_READY`; read digest → child-local slot → `my_l3_orch` |
 | 6 | L3 child | start L3 run → `scope_begin` → `my_l3_orch(orch3, ...)` |
-| 7 | L3 `Orchestrator.submit_sub` | `l3_sub_handle` digest dispatched to L3's own sub worker child |
+| 7 | L3 `Orchestrator.submit_sub` | Post the SUB task to the L3 Scheduler for dispatch to its SubWorker. |
 | 8 | L3 sub child | child resolves digest to its local Python callable and executes `verify_result()` |
-| 9 | L3 run fence | all L3 tasks complete; `scope_end` + `wait_run` return |
+| 9 | L3 run fence | The L3 Scheduler applies the scope release and delivers all task outcomes. |
 | 10 | L3 child | the inner run completes and `_child_worker_loop` writes `TASK_DONE` |
 | 11 | L4 LocalMailboxEndpoint | sees `TASK_DONE`; returns success completion |
-| 12 | L4 run fence | L4 `scope_end` + `wait_run`; `w4.run()` returns |
+| 12 | L4 run fence | The L4 Scheduler settles the run and `w4.run()` returns. |
 
 Each level's orch fn receives **its own** `Orchestrator` — the recursion is
 symmetric. `Worker` code does not branch on `level`; the level is only a
@@ -916,15 +915,15 @@ Step-by-step (one chip worker):
 | ---- | ----- | ------------ |
 | 1 | parent Python | user builds `args: TaskArgs`, calls `w3.run(entry, args, config)` |
 | 2 | `Worker.submit` | resolve `entry` and invoke the registered Python orchestration with its Orchestrator facade, args, and config |
-| 3 | `Orchestrator::submit_next_level` | allocate a task slot; store its args; infer dependencies using canonical buffer identities and overlapping views; enqueue ready work |
-| 4 | Scheduler thread | pop `slot` from worker 0's FIFO; resolve stable worker ID 0 to WT_chip_0; dispatch |
+| 3 | `Orchestrator::submit_next_level` | Allocate a task slot, resolve tensor views and post registration with producer IDs. |
+| 4 | Scheduler thread | Register dependencies, enqueue the ready slot and dispatch it to worker 0. |
 | 5 | WT_chip_0 parent side | encode one leased task frame: write `config`, digest prefix, and the args blob; publish `TASK_READY` for the active lane or `PREPARE_READY` for a staged successor |
 | 6 | chip_0 child process | validate the request, resolve the digest and report the snapshot and native preparation disposition |
 | 7 | chip_0 native-run path | prepare if needed, enqueue in FIFO order after any required activation, poll execution and finalize the run |
 | 8 | runtime.so | copy inputs to the device, dispatch AICPU and AICore, and finish copying the result into `c` before reporting success |
 | 9 | chip_0 child | native finalization returns; write `TASK_DONE` |
 | 10 | WT_chip_0 parent | observe `TASK_DONE`; push success completion |
-| 11 | Scheduler | mark slot COMPLETED; fanout release (none in this DAG); scope_end will release scope ref |
+| 11 | Scheduler | Publish the outcome and release the task's own reference. The scope releases its reference through a separate command. |
 | 12 | `Worker.run` returns | `c` contains the result in shared memory, visible to the caller |
 
 ---

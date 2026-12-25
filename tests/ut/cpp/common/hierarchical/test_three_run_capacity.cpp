@@ -1308,7 +1308,10 @@ TEST(ThreeRunCapacityEndpointTest, PhysicalEndFoldsMeasuredCapacityBeforeSemanti
                 successors.push_back(next);
             }
             EXPECT_EQ(orch.active_run_id(), successors[0]);
-            EXPECT_EQ(orch.preparable_run_ids(), (std::vector<RunId>{successors[1], successors[2]}));
+            // FIFO close may still be queued when the builder returns.
+            EXPECT_TRUE(settled_within([&] {
+                return orch.preparable_run_ids() == std::vector<RunId>{successors[1], successors[2]};
+            }));
             EXPECT_FALSE(orch.run_done(first));
             EXPECT_EQ(capacity_entry_state(entry), MailboxState::TASK_ENDED);
         }

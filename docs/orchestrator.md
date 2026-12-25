@@ -6,10 +6,11 @@ Older `callable_id`/`cid` examples below are target-local or historical
 internals, not public submit arguments. See
 [callable-identity-registration.md](callable-identity-registration.md).
 
-The Orchestrator is the **DAG builder**. It runs single-threaded on the user's
-thread while a run is open for submission and owns the three data structures
-that turn a sequence of `submit_*` calls into a scheduled DAG: `Ring`,
-`TensorMap`, and `Scope`.
+The user's orchestration thread builds the current task arguments, resolves
+tensor views and explicit handles to producer IDs, and manages scopes.
+The Scheduler owns the live DAG. It records edges, schedules endpoints,
+publishes results and releases references. A resident callback can read
+one Group's result and submit another while the same run remains open.
 
 For the high-level role of the Orchestrator among the three engine components,
 see [hierarchical-level-runtime.md](hierarchical-level-runtime.md). For what
@@ -105,11 +106,9 @@ using SubmitResult = TaskHandle;
 ```
 
 Python does not expose either field or a public constructor. A handle is valid
-only while building the run that returned it; passing it to another run is a
-submit-time error. Naming a producer that has already completed or reached
-`CONSUMED` in the same run is valid and the dependency is already satisfied.
-The monotonic `run_id` prevents a stale handle from accidentally naming a slot
-reused after the Ring resets.
+only within the run that issued it. The builder checks the run ID and
+issued slot IDs without borrowing producer storage. The Scheduler recognizes
+retired successes and still propagates failures from completed tasks.
 
 For single tasks and NEXT_LEVEL Groups, callers can also supply
 a fresh `TaskCompletion`. The scheduler publishes its terminal outcome before
@@ -126,11 +125,18 @@ Polling and bounded waits remain available.
 
 The run lifecycle and outer `scope_begin` / `scope_end` are invoked from Python
 `Worker.submit` through private bindings. They are not part of the user-facing
-orch-fn API. `Worker.submit` invokes the orchestration callback and closes DAG
-submission synchronously, then returns a `RunHandle` before L3 device work has
-necessarily completed. Graph-construction errors therefore remain synchronous;
-device or endpoint errors are attached to the handle and raised by `wait()` or
-`result()`.
+orch-fn API. `Worker.submit` runs the callback, checks arguments and posts task
+registrations, scope releases and a final close command in FIFO order.
+The close command owns the run's resource declaration. Once posted, the
+caller gets a `RunHandle` and can build another run if capacity allows.
+The Scheduler finishes registration, verifies the resource declaration
+and closes admission for that run without reading the next callback's scope.
+No Scheduler acknowledgement is required to return the handle. The usual
+lease, dependency and activation checks still apply to execution.
+
+A resident callback can submit many Groups before posting close. Each
+Group can deliver feedback while the callback is still running. Both
+submission patterns use the same queue and run fence.
 
 **Before submitting overlapping runs**, follow the
 [two caller obligations for asynchronous runs](comm-domain.md#caller-responsibilities-for-asynchronous-runs).
@@ -210,11 +216,12 @@ unrestricted handle use the full SubWorker pool.
 
 ---
 
-## 2. `submit_next_level` — the 7-step flow
+## 2. Submitting work to the Scheduler
 
-This is the entry point for every task in the DAG. All submit variants share
-the same skeleton; `submit_next_level_group` and `submit_sub` differ only in
-how the slot is set up.
+Single tasks and Groups share one handoff. The builder reserves a parent
+slot, registers it with the run and current scope, and fills its arguments.
+It posts the run, slot ID and deduplicated producer IDs to the Scheduler.
+The returned handle identifies the task even while registration is queued.
 
 Each submission records the Buffer identities of its current arguments for
 the run and checks device allocation ownership and liveness on the selected
@@ -227,146 +234,52 @@ obligation to the caller. Both builds use overlapping views across tasks to
 establish ordering. See the
 [Buffer ABI](buffer-abi.md) for the argument validation rules.
 
-```cpp
-SubmitResult Orchestrator::submit_next_level(const CallableIdentity &callable,
-                                              TaskArgs args,
-                                              const CallConfig &config,
-                                              int32_t worker) {
-    // 1. Alloc slot (blocks on back-pressure if ring full)
-    TaskSlot sid = ring_.alloc();
-    TaskSlotState &s = slots_[sid];
-    s.reset();
+### Finding producers
 
-    // 2. Move task data into slot (parent heap, no encoding)
-    s.worker_type = WorkerType::NEXT_LEVEL;
-    s.callable    = callable;
-    s.task_args   = std::move(args);
-    s.config      = config;
-    s.target_worker_ids = {worker};
+The builder collects explicit handles and calls `TensorMap::resolve_task`
+once for all member views. It reads the previous writers before publishing
+any member's outputs. Each producer carries two properties. A retaining
+edge keeps the producer's storage live. A Device-only edge may qualify
+for [local FIFO ordering](#group-ordering-within-a-run). Repeated edges
+combine retention by OR and Device-only eligibility by AND.
 
-    // 3. Collect explicit deps, then walk task_args tags to derive retained
-    //    dependencies. Repeated producers collapse to one edge and retention
-    //    wins when any path names the same producer with retain=true.
-    std::vector<ProducerDependency> producers;
-    for (int i = 0; i < s.task_args.explicit_dep_count(); ++i) {
-        add_unique_producer(s.task_args.explicit_dep(i).task_slot,
-                            s.task_args.explicit_dep_retain(i));
-    }
-    for (int i = 0; i < s.task_args.tensor_count(); i++) {
-        TensorArgType tag = s.task_args.tag(i);
-        TensorKey key     = key_for_tensor_or_remote_sidecar(i);
-
-        if (tag == INPUT || tag == INOUT) {
-            if (TaskSlot prod = tensormap_.lookup(key); prod != INVALID)
-                add_unique_producer(prod, /*retain=*/true);
-        }
-        if (tag == OUTPUT || tag == INOUT || tag == OUTPUT_EXISTING) {
-            tensormap_.insert(key, sid);
-        }
-        // NO_DEP: skip both
-    }
-
-    // 4. Register with scope (holds slot open until scope_end releases ref)
-    scope_.register_task(sid);
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        s.fanout_total += 1;
-    }
-
-    // 5. Attach fanout edges under each producer's mutex. Producers already
-    //    completed do not count as live fanins; failed producers poison this
-    //    slot.
-    int32_t live = attach_fanout_and_count_live_producers(sid, producers);
-
-    // 6. Publication: the one point where the slot leaves BUILDING. The count
-    //    and the transition are published together under fanout_mu — see
-    //    §8 "The BUILDING publication rule".
-    bool ready;
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        s.fanin_count.store(live);
-        ready = s.fanin_released >= live;   // releases that landed while BUILDING
-        if (!s.state.compare_exchange_strong(BUILDING, ready ? READY : PENDING)) {
-            propagate_failure(sid);         // a producer claimed us mid-wiring
-            return {run_id, sid};
-        }
-    }
-    if (ready) enqueue_ready(sid);          // outside the lock: takes runs_mu_
-
-    // 7. Return handle
-    return {run_id, sid};
-}
-```
-
-### Step details
-
-**Step 1 — `ring_.alloc()`**: See [§5 Ring](#5-ring-slot-and-per-scope-heap-allocator). Blocks the Orch thread
-if all slots are in-flight; this is the system's back-pressure mechanism.
-
-**Step 2 — store task data**: `TaskArgs` is moved (not copied). `config` is a
-small POD copied by value. `callable` is a `uint64_t` opaque handle (see
-[task-flow.md](task-flow.md) §2).
-
-**Step 3 — explicit deps and tag walk**: The only place dependency handles and
-tags are consumed. Neither is carried across the dispatch boundary (see
-[task-flow.md](task-flow.md) §3).
 Every TensorMap key starts with the current `RunId`. Local tensors use a
 canonical backing identity and, for device memory, the owning child.
 Remote buffers use `(address_kind, owner_worker_id, buffer_id, generation)`.
-The scheduler checks overlapping views in owner coordinates, including
+The builder checks overlapping views in owner coordinates, including
 views submitted through an import on another worker. See the
 [descriptor rules](direct-mpi/protocol.md#remotetensordesc).
 
-| Tag | `tensormap.lookup` | `tensormap.insert` |
-| --- | ------------------ | ------------------ |
+| Tag | Read prior writers | Publish writer |
+| --- | ------------------ | -------------- |
 | `INPUT` | ✓ | — |
 | `OUTPUT` | — | ✓ |
 | `INOUT` | ✓ | ✓ |
 | `OUTPUT_EXISTING` | — | ✓ |
 | `NO_DEP` | — | — |
 
-`OUTPUT_EXISTING` differs from `OUTPUT` in runtime semantics (user-provided
-buffer vs. runtime-allocated) but dependency tracking is identical: both
-register this task as the new producer of the tensor's dependency key.
+`TaskArgs.add_dep(*handles)` retains producers. `add_dep_wait(*handles)`
+only orders execution. Both wait for success, propagate failure and
+prevent early Device dispatch across that edge. Neither writes TensorMap.
 
-`TaskArgs.add_dep(*handles)` and `TaskArgs.add_dep_wait(*handles)` accept one or
-more handles and may be called before or after `add_tensor` / `add_scalar`.
-Their dynamic host-side vector has no fixed dependency cap. Every handle must
-belong to the current run and name an already submitted task. Both edge kinds
-contribute to the consumer's `fanin_count`, propagate producer failure, and
-delay READY until the producer finishes. `add_dep` additionally retains each
-producer until the consumer finishes; `add_dep_wait` is ordering-only. Neither
-creates a TensorMap entry. Repeated handles and tag-inferred edges deduplicate,
-with lifetime retention winning if any path requests it.
+### Registering a task
 
-Before each output mapping becomes visible, its key is appended to the slot's
-cleanup journal. A failed journal append therefore publishes no mapping, while
-a later failure leaves a key `on_consumed` can erase. Erasure remains
-owner-checked: if publication failed before replacing an older producer, cleanup
-of the failed slot does not remove that older producer's mapping.
+The Scheduler runs `register_dependencies` in submission order. It checks
+the previous task on each target chip, chooses an eligible pipeline lease,
+and attaches the consumer to live producers. For a retaining edge it also
+charges the producer and saves a reverse edge for release. A successful
+producer that still owns storage can be retained without adding a wait.
+An already failed producer fails the consumer.
 
-**Step 4 — scope ref**: A slot submitted inside an open scope registers one
-scope reference in `fanout_total`. Registration precedes the charge, so a
-failed registration cannot leave a reference that no `scope_end` can release.
-See [§6 Scope](#6-scope).
+The Scheduler sets the number of outstanding waits and the run's acceptance
+count before publishing PENDING or READY. It routes READY work through
+[`enqueue_ready`](scheduler.md#1-queue-topology). The builder can continue
+constructing tasks without waiting for dispatch.
 
-**Step 5 — fanout attachment and live-fanin count**: Submission synchronously
-locks each producer's `fanout_mu`, attaches the consumer, and counts only live
-producers. Every edge registers the consumer for completion notification.
-Tensor-derived and explicit `add_dep` edges additionally charge `fanout_total`
-and record a reverse edge so the consumer retains the producer until it
-finishes; `add_dep_wait` edges omit both lifetime operations. A completed
-producer contributes no live fanin. A completed wait-only dependency needs no
-notification edge at all. A [device-ordered Group](#group-ordering-within-a-run)
-retains its producer and receives failure notifications without counting that
-producer as a live completion wait.
-
-**Step 6 — publication and READY routing**: `fanin_count` and the transition
-from BUILDING to PENDING or READY are published together under `fanout_mu`. An
-immediately READY NEXT_LEVEL task enters its worker FIFO or the group FIFO.
-A directed SUB single enters its target worker's FIFO. Untargeted SUB singles
-and SUB groups enter the shared SUB FIFO. The Scheduler uses the same routes
-when the final dependency completes. See [scheduler.md](scheduler.md) §1.
+`Scheduler::post` transfers a command without waiting for it. Operations
+that need an answer, including sealing run resources and closing submission,
+use `Scheduler::invoke` to wait for their command and observe prior posts.
+Closing submission does not wait for the devices to finish.
 
 ---
 
@@ -374,7 +287,8 @@ when the final dependency completes. See [scheduler.md](scheduler.md) §1.
 
 A group task is a single DAG node that executes in parallel on N workers.
 Each worker gets its own `TaskArgs`. The node reaches COMPLETED when all
-N members finish. A [resident loop](user/reference/python-api.md#group-feedback)
+members and required producer outcomes succeed.
+A [resident loop](user/reference/python-api.md#group-feedback)
 observes each Group via its own `TaskCompletion` while the run stays open.
 
 The Python facade also accepts a single [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs)
@@ -455,13 +369,9 @@ SubmitResult Orchestrator::submit_next_level_group(
 }
 ```
 
-`submit_impl` validates that `worker_ids` contains one unique, eligible target
-per group member before it performs shared dependency inference and READY
-routing. It also prepares the member-state and member-outcome vectors as one
-transaction while the slot is still BUILDING. Dispatch therefore never has to
-allocate after claiming READY → RUNNING. A defensive size repair is likewise
-prepared in local vectors before the claim and published only if the Scheduler
-wins; a losing claim cannot overwrite cancellation's terminal bookkeeping.
+`submit_impl` validates one unique, eligible target per member and prepares
+the state and outcome vectors while the slot is BUILDING. The Scheduler
+checks both vector sizes before claiming the Group for dispatch.
 
 The scheduler checks every target before claiming the group FIFO head.
 Ordinary dispatch uses a free active lane and request capacity on each
@@ -474,10 +384,6 @@ encodes `task_args_list[i]`. For a shared group the list is empty. Each L2
 uses `group_index` and `group_size` from its run-state entry to construct its
 own `TaskArgs` from `slot.spmd_payload`. It closes the mapping before
 acknowledging its frame.
-
-The group slot reports one result after every member is terminal. Completion
-validates both bookkeeping-vector sizes. Repair preserves already-terminal
-and still-running members before indexing.
 
 ### Group ordering within a run
 
@@ -618,24 +524,24 @@ scopes can reclaim space independently of outer scopes on other rings.
 **Run completion and compaction.** Every committed slot increments
 `RunState.active_tasks`. The transition to `CONSUMED` decrements the
 owning run's count exactly once. The run fence requires closed submission
-and a zero count. `release_run()` can retire a consumed independent L4
-task's slot while earlier runs remain live. It can reset the entire ring only when
-no registered runs or live slots remain.
+and a zero count. On `release_run()`, the Scheduler retires that run's
+remaining slot records between traversals, even while other runs are
+live. A reservation that fails before registration has no Scheduler
+borrowers and the builder releases it directly. The entire ring can
+reset only when no registered runs or live slots remain.
 
-A resident callback can submit a Group with a fresh `TaskCompletion` in
-each nested scope. Closing the scope releases its reference. Consumers
-retain the producer until their own terminal events. Between submissions
-the builder periodically discards a contiguous range of successful,
-consumed Groups and their physical-end records, regardless of member
-count. A completed setup task or outer allocation may precede this range
-and remain live. The builder
-removes retired consumer ids from those producers and keeps the immediate
-predecessor for the next device-order check. The retired id range makes
-an old `TaskHandle` a satisfied dependency in the same run. Holding a
-`TaskCompletion` keeps its outcome available independently of slot storage.
-After retirement, a partial resource history cannot authorize early launch
-across runs. The runtime drops the cross-run index and keeps the live
-TensorMap for dependencies within the resident callback.
+During an open, unsealed run the Scheduler can reclaim successful CONSUMED
+slots in batches. It schedules reclamation after the current traversal so
+no live callback can be walking their edges. Long-lived allocations and slow
+consumers can leave gaps. The Scheduler keeps intervals of retired IDs
+and compacts the remaining task and physical-end records together. A failed
+or cancelling run keeps the records needed for cleanup.
+
+A held `TaskCompletion` keeps the result after slot retirement, and an earlier
+successful handle remains a satisfied dependency within this run. A partial
+resource history cannot authorize early launch across runs. The builder
+continues to use TensorMap for dependencies inside the current run.
+
 The Python worker still tracks each distinct Buffer identity used during
 the run so that `release_buffer()` can reject premature release. Reusing
 the same two sets of buffers bounds that bookkeeping as well.
@@ -646,8 +552,8 @@ the same two sets of buffers bounds that bookkeeping as well.
 releases it, then takes `slots_mu_` briefly to publish the new slot —
 no nested locking. `reset_to_empty()` takes `slots_mu_` first and each
 ring's mu sequentially. Readers that need both lock in the same order.
-For Group retirement the builder excludes scheduler traversal before
-taking the run registry lock, run completion lock and slot table lock.
+The Scheduler also owns quiescent compaction. It checks the run registry
+while resetting the ring so a new run cannot lose its first slot.
 
 **Ownership by role**:
 
@@ -665,7 +571,7 @@ taking the run registry lock, run completion lock and slot table lock.
 Scope solves two concerns at once:
 
 1. **Lifetime anchoring** — keep a producer available to later consumers
-   in its scope. The scope releases its reference at `scope_end`.
+   in its scope. The Scheduler releases the reference in submission order.
 2. **Per-scope reclamation** — an inner scope on a separate HeapRing (§5)
    can reclaim positions independently of long-lived outer allocations.
 
@@ -675,22 +581,16 @@ the task's own release (§8). This releases its heap position, if any. Actual
 heap reuse follows FIFO order, and slot metadata follows the retirement
 rules in §5.
 
-```cpp
-class Scope {
-public:
-    void    scope_begin();
-    void    scope_end(const std::function<void(TaskSlot)> &release_ref);
-    void    register_task(TaskSlot sid);    // called by Orchestrator.submit_*
-    int32_t depth()         const;          // 1-based: 0 = no open scope
-    int32_t current_depth() const;          // 0-based: L2-style; used for ring selection
-private:
-    std::vector<std::vector<TaskSlot>> stack_;
-};
-```
+`Scope::scope_begin()` pushes a frame on the builder's stack.
+`register_task(slot)` adds the slot to that frame before the builder
+charges its scope reference. The frame retains the slot IDs in submission
+order until the Scheduler accepts the release command. If publication fails,
+submission cancellation detaches the remaining frames from that run and
+releases their scope references. A running consumer keeps its own reference
+until it finishes.
 
-`Worker::run` always opens one outer scope; user orch fns may nest up to
-`MAX_SCOPE_DEPTH = 64` additional scopes on top. Ring selection uses
-the 0-based `current_depth()`:
+The outer scope counts toward `MAX_SCOPE_DEPTH = 64`. The zero-based
+`current_depth()` selects the ring.
 
 | Where you are | `depth()` | `current_depth()` | Ring |
 | ------------- | --------- | ----------------- | ---- |
@@ -700,17 +600,6 @@ the 0-based `current_depth()`:
 | nested x 3 | 4 | 3 | 3 |
 | nested x 4 or deeper | >= 5 | >= 4 | 3 (clamp) |
 
-Flow:
-
-1. `scope_begin` pushes an empty frame onto `stack_`.
-2. Each `submit_*` calls `scope.register_task(sid)`; the Orchestrator
-   has already set `slot.fanout_total = scope_ref` (1 when `depth() > 0`)
-   and stamped `slot.ring_idx = ring_idx_for_scope(current_depth())`
-   before the call.
-3. `scope_end` pops the frame; for each `sid`, invokes the release
-   callback (`Orchestrator::release_ref`) which bumps `fanout_released`
-   by 1 and transitions the slot to CONSUMED if the threshold is met.
-
 ### User-facing API
 
 ```python
@@ -718,8 +607,7 @@ def my_orch(orch, args, cfg):
     with orch.scope():                             # ring 1
         orch.submit_next_level(chip_a, a_args, cfg, worker=0)
         orch.submit_next_level(chip_b, b_args, cfg, worker=1)
-    # Inner tasks are now eligible for reclamation on ring 1,
-    # without waiting for any outer-scope task.
+    # Scope release is queued. Outer allocations can remain live on ring 0.
     orch.submit_next_level(chip_c, c_args, cfg, worker=0)  # ring 0
 ```
 
@@ -730,48 +618,30 @@ state machine).
 
 ### Why `scope_end` is non-blocking
 
-`scope_end` walks the scope's tasks and bumps each one's `fanout_released`
-counter, then returns. A task whose `fanout_released` now meets the
-threshold transitions to CONSUMED inline; others stay COMPLETED or PENDING
-until the scheduler and consumers finish their own releases. This mirrors
-the chip runtime's `rt_scope_end`.
+The Orchestrator posts the entire nonempty vector as one Scheduler command.
+The command follows the registrations in that scope. It releases each scope
+reference once. A terminal slot can reach CONSUMED immediately during this
+command. A live task or retained producer waits for its remaining releases.
 
-The internal run fence, not `scope_end`, provides synchronous completion.
-`Worker.run` closes its outer scope, closes submission, and waits for that
-run's active count to reach zero before returning. There is deliberately no
-per-scope wait primitive.
+A caller can wait for a Group's `TaskCompletion` without closing the outer
+scope. `Worker.run` waits for the run fence, including run-wide cleanup.
 
 ---
 
 ## 7. TensorMap
 
-The TensorMap maps `(RunId, TensorKey) → current_producer_slot`. It drives
-automatic dependency inference without resolving a producer from another run.
-
-```cpp
-class TensorMap {
-public:
-    TaskSlot lookup(RunId run_id, TensorKey key) const;
-    void insert(RunId run_id, TensorKey key, TaskSlot sid);
-    void erase_task_outputs(RunId run_id, TaskSlot owner,
-                            const std::vector<TensorKey> &keys);
-private:
-    std::mutex mu_;
-    std::unordered_map<RunTensorKey, TaskSlot, RunTensorKeyHash> map_;
-};
-```
+`TensorMap` maps a run and backing identity to the writers of live byte
+ranges. Disjoint slices of one backing may have different producers.
+`lookup_overlapping` returns all writers whose footprints intersect the
+input view. A covering write supersedes previous views. A partially
+covered writer remains relevant to the rest of its view.
 
 ### Semantics
 
-- **RAW (read-after-write)**: consumer's `INPUT` sees producer's `OUTPUT`
-  entry → fanin edge recorded.
-- **WAW (write-after-write)**: a new `OUTPUT` on the same address replaces
-  the entry. The previous producer remains live (still has wire references
-  from any prior consumers); new consumers depend only on the latest. The two
-  writers carry no edge between them, so the earlier one can reach CONSUMED
-  first — `erase_task_outputs` therefore drops a key only while it still maps
-  to the consumed slot, leaving the later writer's entry for new consumers to
-  find.
+- **RAW (read-after-write)**. `INPUT` and `INOUT` collect overlapping writers.
+- **WAW (write-after-write)**. `OUTPUT` and `OUTPUT_EXISTING` register new
+  writers without waiting for former writers. Use `INOUT` or an explicit
+  dependency when the writes need ordering.
 - **WAR (write-after-read)** is not tracked directly. Read tasks don't
   register in TensorMap; write tasks only look up current producer. If a
   consumer reads `X` (recording fanin on producer P1) and then a later task
@@ -783,242 +653,78 @@ private:
   [WAR anti-dependencies](war-anti-dependency.md) (issue #1306) for the
   `add_dep` vs `INOUT` trade-off.
 
-### Thread safety
+### Retirement
 
-TensorMap is written by the Orch thread in `submit_*` and modified by the
-Scheduler thread when a slot becomes CONSUMED. A mutex serializes lookup,
-insert, erase, and size operations across those threads.
+Before inserting a write, the builder journals its key on the slot.
+On CONSUMED the Scheduler calls
+`retire_outputs(run_id, slot, std::move(output_keys))`. It transfers the
+journal under a short inbox lock and can release the slot. The builder
+drains the inbox before each task, lookup, insertion or size check, then
+erases entries outside the inbox lock. Run ID, key and producer ID must
+all match. An old journal cannot remove a replacement writer or a writer
+in another run. If inbox allocation fails, the intact journal is applied
+directly under the map lock.
 
 ---
 
 ## 8. Task State Machine
 
-Each `TaskSlotState.state` progresses through:
-
 ```text
-FREE ─► BUILDING ─► PENDING ──► READY ──► RUNNING ──► COMPLETED ──► CONSUMED
-             │                │             │
-             └────────────────┴─────────────┴──► FAILED ─────► CONSUMED
+FREE → BUILDING → PENDING → READY → RUNNING → COMPLETED → CONSUMED
+           │          │        │          │
+           └──────────┴────────┴──────────┴─→ FAILED ───→ CONSUMED
 ```
 
-- **FREE**: initial state before the builder claims the slot
-- **BUILDING**: allocated; submit owns it. Step 3 registers its outputs in the
-  TensorMap and step 5 appends it to its producers' fanout lists, so it is
-  observable from other threads well before its fanin and fanout counters are
-  final. No other thread may advance it — see
-  [the publication rule](#the-building-publication-rule) below
-- **PENDING**: published; waiting on live fanin producers
-- **READY**: all fanins satisfied; queued for Scheduler dispatch
-- **RUNNING**: dispatched to one or more endpoints
-- **COMPLETED**: worker(s) done; may still be referenced by fanout / scope
-- **FAILED**: a worker/endpoint failed, or a failed producer poisoned this
-  slot. Failed slots are never dispatched if they were not already running.
-- **CONSUMED**: all references released. `ring.release(sid)` marks the heap
-  position released. The slot keeps this state until retirement or reset.
+### Publication and failure
 
-State transitions are driven by atomic operations:
+The builder initializes a BUILDING slot before posting its registration.
+Only the Scheduler wires edges and publishes readiness. Registration and
+completion are serialized. A completion either visits an attached consumer
+or settles the producer before the consumer registers. A task with no live
+waits goes straight from BUILDING to READY.
 
-- Orch: FREE → BUILDING at slot claim, BUILDING → PENDING/READY at publication
-- Scheduler: PENDING → READY → RUNNING during dispatch
-- Scheduler: RUNNING → COMPLETED, or BUILDING/PENDING/READY → FAILED during
-  completion / dependency poisoning
-- Scheduler/Orch cleanup: COMPLETED/FAILED → CONSUMED
+If slot registration with the run throws, the builder returns the unowned
+Ring reservation. Once the run owns the slot, cancellation can reclaim a
+partially built task using its scope record, producer references and output
+journal. Callback, validation and command publication errors are
+synchronous. A failed publication that leaves an owned slot also fails
+submission if the callback caught the exception.
 
-### The BUILDING publication rule
+The Scheduler records the first asynchronous failure on the run. A failed
+registration wakes the affected task's feedback immediately, including
+when a resident callback is waiting before it can close. Later tasks
+cannot register against partial edges. Close cancels unstarted work.
+An execution or registration error reaches `RunHandle.wait()` after
+running tasks return their resources. It cannot escape through an unrelated
+submission. `Worker.run()` waits for the same outcome.
 
-Wiring a task to a producer has to happen under that producer's `fanout_mu` —
-otherwise a producer completing concurrently either misses the new consumer or
-releases one that has not counted it. That makes a half-built task reachable
-from another thread, and BUILDING is what tells that thread the counters are
-not final:
-
-- A **producer that fails** claims the slot through `claim_task_failure` and
-  **stops there**. It does not mark group members, poison consumers, or release
-  references — the submitting thread does, once its wiring is done. Running the
-  propagation from both sides releases every producer reference twice, which
-  reclaims a producer's output while the device is still reading it.
-- A **producer that completes** advances `fanin_released` against a
-  `fanin_count` submit has not published, and zero is a count any release
-  passes. Readiness is therefore one decision, not two readable facts:
-  `try_mark_ready` compares the pair and changes the state under `fanout_mu`,
-  and publication writes `fanin_count` together with the transition out of
-  BUILDING under the same lock. A producer that arrives first is re-evaluated
-  by the publication; one that arrives after reads a published count. Neither
-  can act on half of the pair, and exactly one enqueues the task.
-- **Dispatch** never claims a BUILDING slot: there are no final args or fanin
-  count to dispatch on.
-
-`cancel_unstarted_run` is the one caller that *does* propagate for a BUILDING
-slot, because submission is closed before it runs — a slot still BUILDING there
-is one whose submit threw part-way through wiring, and no submitting thread is
-left to publish it. The same applies one step later: a claim won from BUILDING
-sets `failure_propagation_pending`, and cancellation takes over any slot still
-carrying it. Without that, a submit that threw *after* being claimed would
-leave a FAILED slot cancellation skips, holding references the run's fence
-waits on forever.
-
-Cancellation also records debt immediately after it wins a PENDING or READY
-claim. Scheduler-owned PENDING/READY claims expose no takeover debt: their
-claimant propagates exclusively, so cancellation cannot race it over stale slot
-IDs.
-
-Debt settlement is not the start of cancellation propagation. Cancellation
-first marks groups and snapshots the producer lists for **every** slot it owns;
-all of that work is idempotent and may allocate. An exception therefore leaves
-each claimed slot's debt set and any unvisited slot claimable by the next
-attempt. Only after every snapshot succeeds does cancellation clear the debts,
-then perform the non-repeatable self and producer reference releases without
-any further allocation.
-
-### What a submit that throws leaves behind
-
-A submit publishes BUILDING before its slot is charged to the run, so a throw
-part-way has to leave either an unowned Ring slot it releases directly or a
-registered slot the run's cancellation can fully reclaim. These ownership
-rules carry that:
-
-- **Run-slot registration is the ownership boundary.** If registration throws,
-  the slot is absent from the run and cancellation cannot discover it, so
-  submit marks it CONSUMED and directly releases the combined slot/HeapRing
-  reservation before rethrowing. Once registration succeeds, all remaining
-  fallible construction stays BUILDING and cancellation owns rollback.
-
-- **The scope reference is registered before it is charged.** `fanout_total`
-  counts a release that `scope_end` will make; charging it before
-  `scope_->register_task` succeeded would leave a slot owing a release nothing
-  can make. Cancellation contributes only the terminal release, the threshold
-  is never reached, and the slot — and with it the run's task count and its
-  fence — never resolves.
-- **The charge immediately follows successful registration** and precedes Step
-  2 publishing the slot's outputs. A failure between registration and charge
-  leaves an extra scope release, which is safe; the opposite order would leave
-  an unreleasable charge. Once an output is published, retaining consumers
-  increment the same `fanout_total` field.
-- **The output cleanup journal precedes TensorMap publication.** A failure can
-  never leave a mapping cancellation does not know to erase, and the map's
-  owner check preserves a previous producer when the replacement insert never
-  completed.
-
-### The failure claim
-
-Every path that fails a task — a completion poisoning its consumers, a run
-cancelling its unstarted slots, and a submit that wires onto an already-failed
-producer — moves it to FAILED through `claim_task_failure`, and the winner is
-the only one that writes `failure_message`. A plain store could put a CONSUMED
-slot back to FAILED and then consume it, releasing its dependency references a
-second time.
-
-The claim, the message and the fanout snapshot are all taken under `fanout_mu`,
-so a task wiring itself onto a producer either registers before the claim and is
-poisoned by it, or observes FAILED — with its reason — and poisons itself. The
-same lock covers the ordinary terminal transition in `on_task_complete`: split
-from the snapshot, a consumer can wire itself in afterwards and never be
-released, or read COMPLETED, decline to count the fanin, and still be released,
-reaching READY one producer early.
+A failed producer prevents unstarted consumers from dispatching. A running
+consumer keeps its resources through terminal delivery and cannot report
+success after its producer fails. Cancellation marks unstarted members and
+prepares the reference lists before committing releases. Retrying cleanup
+must never release the same producer twice.
 
 ### Fanout-release threshold
 
-Both paths that can trigger COMPLETED/FAILED → CONSUMED (the scheduler's
-`try_consume` and the scope-end `release_ref`) use the same threshold:
-
-```cpp
-if (fanout_released >= fanout_total + 1 &&
-    (state == COMPLETED || state == FAILED))
-    on_consumed(slot);
-```
-
-The `+1` accounts for the slot's own self-release contribution, which normal
-tasks emit from `on_task_complete` (`try_consume(slot)` self-call). Alloc
-slots (§8b) bypass the scheduler and pre-bump `fanout_released` to `1` at
-`alloc()` time to stand in for the self-release. Both paths use `on_consumed`.
-It holds `fanout_mu` while rechecking the threshold and transitioning to
-`CONSUMED`. A retaining consumer that joins between the two checks keeps the
-producer alive. A later submit sees `CONSUMED` and skips the satisfied edge.
+The Scheduler consumes a COMPLETED or FAILED slot when
+`fanout_released >= fanout_total + 1`. Each retaining consumer and each
+scope reference contributes one release. The extra release is the task's
+own terminal event. A result can be readable while a reference still keeps
+the storage alive.
 
 ---
 
 ## 8b. `alloc(shape, dtype, identity)` — runtime-owned intermediate buffers
 
-`alloc` creates a synthetic task slot in `COMPLETED` state that owns a
-1024-byte-aligned slab of the Worker's HeapRing. The slab is reclaimed
-implicitly once the slot reaches `CONSUMED` and `last_alive` sweeps over it
-— no per-slot `munmap` runs.
+`alloc` reserves a slot and a 1024-byte-aligned HeapRing slab. The builder
+registers the scope and publishes a whole-backing TensorMap entry for a
+nonempty allocation. It posts a command to record the synthetic task's
+self-release and mark it COMPLETED. No endpoint dispatch is required.
+A failure before publication leaves the terminal release to cancellation.
 
-```cpp
-uint64_t Orchestrator::alloc(
-    const std::vector<uint32_t> &shape, DataType dtype, const CanonicalIdentity &identity
-) {
-    // 1. Atomic {slot, heap_ptr} from the merged Ring. Blocks on
-    //    back-pressure; throws on timeout.
-    uint64_t aligned = align_up(nbytes(shape, dtype), HEAP_ALIGN);
-    AllocResult ar = allocator_.alloc(aligned);
-    TaskSlotState &s   = slots_[ar.slot];
-    s.reset();
-    // 2. Publish cancellation ownership before registering active_tasks. If
-    //    run-slot registration itself throws, release the unowned Ring slot.
-    s.run_id = current_run_id;
-    s.state = TaskState::BUILDING;
-    current_run.register_slot(ar.slot);
-    // 3. No fanin — alloc has no work to wait on.
-    s.fanin_count = 0;
-    // 4. Register the scope reference before charging it. Consumers that wire
-    //    on this slot in infer_deps later increment fanout_total.
-    int32_t scope_ref = (scope_.depth() > 0) ? 1 : 0;
-    if (scope_ref > 0) scope_.register_task(ar.slot);
-    s.fanout_total = scope_ref;
-    // 5. Key on the identity's canonical hash, so a Tensor carrying the same
-    //    identity resolves to this slot in infer_deps. Journal the key before
-    //    TensorMap publication so cancellation can erase every entry that
-    //    became visible before a later failure.
-    uint64_t key = CanonicalIdentityHash{}(identity);
-    s.output_keys.push_back(key);
-    tensormap_.insert(current_run_id, key, ar.slot);
-    // 6. Sim self-consume so the fanout-release threshold math aligns with
-    //    normal slots (see §8 Fanout-release threshold).
-    s.fanout_released = 1;
-    // 7. Straight to COMPLETED — no dispatch needed.
-    s.state = TaskState::COMPLETED;
-    return reinterpret_cast<uint64_t>(ar.heap_ptr);
-}
-```
-
-All fallible setup after run registration happens while the synthetic slot is
-BUILDING. If `alloc()` throws, graph-failure cancellation can therefore claim
-and consume it just like an interrupted task submit. The synthetic self-release
-is published only after those fallible steps; a failed BUILDING slot gets that
-terminal release from cancellation instead. Run-slot registration is the one
-earlier boundary cancellation cannot cover, so failure there directly releases
-the Ring claim before rethrowing.
-
-`on_consumed` runs the usual `tensormap.erase_task_outputs` and then calls
-`allocator_.release(sid)`. FIFO reclamation inside the allocator returns the
-slab to the heap's free region as `last_alive` advances; callers see no
-per-slab free syscall.
-
-### Consumer interaction
-
-`infer_deps` treats `COMPLETED` producers specially. A retained tensor or
-`add_dep` edge still holds the producer until the consumer finishes, but
-contributes no live fanin. An ordering-only `add_dep_wait` is already satisfied
-and adds no lifetime reference. A producer that is already `FAILED` poisons
-downstream consumers instead of dispatching them.
-
-```cpp
-if (ps_state == TaskState::CONSUMED) continue;  // already gone
-if (!dep.retain && ps_state == TaskState::COMPLETED) continue;
-ps.fanout_consumers.push_back(slot);
-if (dep.retain) {
-    ps.fanout_total++;
-    s.fanin_producers.push_back(prod);
-}
-if (ps_state != TaskState::COMPLETED) {
-    if (prod == s.queued_after) {
-        if (ps_state == TaskState::RUNNING) continue;
-        ps.dispatch_consumer = slot;
-    }
-    live_fanins++;
-}
-```
+A retaining consumer pins this storage without adding a completion wait.
+Once all references are released, the Scheduler retires the journal and
+releases the heap position. The ring reuses the slab in FIFO order.
 
 ### Tag semantics for write-after-write
 
@@ -1044,16 +750,8 @@ overwrite and leaves no lifetime link: if the caller needs the
 buffer to outlive the creator they must maintain that lifetime
 themselves.
 
-### `OUTPUT` auto-allocation
-
-If an `OUTPUT`-tagged tensor arrives at `submit_*` with `data == 0`, the
-Orchestrator reserves a slab from the HeapRing as part of the same
-`Ring::alloc` call that claims the slot. All OUTPUT slabs for a
-single submit share one `alloc(total_bytes)` call — the returned base
-pointer is carved into per-tensor slabs, each 1024-byte aligned.
-OUTPUT tensors whose `data` is already set are left alone (legacy
-"user-provided buffer" path, and the entry point for
-`orch.alloc()`-then-submit). `OUTPUT_EXISTING` is never auto-allocated.
+Ordinary submissions take a slot without allocating a HeapRing slab.
+Use `orch.alloc()` for an intermediate with scope-managed storage.
 
 ### `heap_ring_size` and back-pressure
 
@@ -1063,12 +761,9 @@ C++ ctor — before Python forks the chip / sub child processes — so the
 children inherit the same `MAP_SHARED | MAP_ANONYMOUS` region at the same
 virtual address.
 
-When the heap or the slot window is full, `allocator.alloc()` spin-waits on
-the shared cv. If the `timeout_ms` elapses with no progress, it throws
-`std::runtime_error` (typical wrappers: `"HeapRing exhausted, increase
-heap_ring_size on Worker"` or `"task window full"`). That bubbles out of
-`Worker.run` as a Python exception so users can recover or grow the ring
-instead of stalling forever. Default timeout: 10 s.
+When the selected heap is full, allocation waits on that ring's condition
+variable. The Scheduler continues releasing positions as references drop.
+The default no-progress timeout is 10 seconds.
 
 ## 8c. Fork hygiene
 
@@ -1097,20 +792,16 @@ instead of stalling forever. Default timeout: 10 s.
 
 ## 9. Invariants
 
-1. **Orch is single-threaded**: only one thread builds a run and calls
-   `submit_*` at a time. TensorMap still uses a mutex because Scheduler-driven
-   consumption erases entries concurrently.
-2. **Tags are consumed at submit**: `task_args.tag(i)` is read only inside
-   `submit_*`. Phases after submit (slot storage, dispatch, execution) do not
-   see tags.
-3. **Slot is parent-heap**: all `TaskSlotState` state is in the parent
-   process's heap. Forked child workers never read slot state; they
-   receive task data via the mailbox (see
-   [worker-manager.md](worker-manager.md) §3).
-4. **Ring.alloc is the only blocking point in Orch**: `submit_*` never
-   blocks except on ring pressure.
-5. **Scope.register_task is idempotent per slot per scope level**: each
-   submitted slot gets exactly one scope ref at its current scope depth.
+1. One builder validates the current submission, updates TensorMap and
+   manages the current scope stack.
+2. A posted task owns its argument storage. Registration passes producer
+   IDs across threads without borrowing producer slots.
+3. Only the Scheduler mutates the published DAG, processes completions
+   and retires consumed execution records.
+4. Child processes receive task data through the endpoint protocol.
+   The parent owns all task slots.
+5. A Group result, its execution capacity and its task slot have
+   [different lifetimes](worker-manager.md#2-workerthread).
 
 ---
 

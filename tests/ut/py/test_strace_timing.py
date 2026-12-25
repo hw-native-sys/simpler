@@ -297,6 +297,51 @@ def test_host_swimlane_names_the_scheduler_lane_from_every_role_it_emits():
     assert thread_names == {(41, 411): "L3 Scheduler / TID 411"}
 
 
+def test_command_only_iteration_links_the_pending_group_to_its_submission():
+    lines = [
+        _span_record(
+            pid=41,
+            tid=410,
+            inv=7,
+            name="node.submit",
+            ts=1000,
+            dur=100,
+            attrs="run_id=7 task_slot=12 group_index=-1 group_size=2 role=facade",
+        ),
+        _span_record(
+            pid=41,
+            tid=411,
+            inv=0,
+            name="node.scheduler_loop",
+            ts=1200,
+            dur=200,
+            attrs="role=scheduler drained=0 commands=1 dispatched=0 drain_ns=10 command_ns=165 dispatch_ns=15 spins=0",
+        ),
+        _span_record(
+            pid=41,
+            tid=411,
+            inv=7,
+            name="node.register_dependencies",
+            ts=1230,
+            dur=135,
+            attrs="role=scheduler run_id=7 task_slot=12 state=PENDING live_fanins=1",
+        ),
+    ]
+    trace = build_host_trace(list(parse_spans(lines)))
+    slices = {e["args"]["source_event_name"]: e for e in trace["traceEvents"] if e["ph"] == "X"}
+    loop = slices["node.scheduler_loop"]["args"]
+    assert (loop["drained"], loop["commands"], loop["dispatched"]) == (0, 1, 0)
+    assert (loop["drain_ns"], loop["command_ns"], loop["dispatch_ns"]) == (10, 165, 15)
+    registered = slices["node.register_dependencies"]
+    assert registered["name"] == "run7 Register Dependencies PENDING"
+    assert registered["args"]["thread_role"] == "L3 Scheduler"
+    assert registered["args"]["live_fanins"] == 1
+    assert any(
+        dep["event_id"] == slices["node.submit"]["id"] and dep["relation"] == "submit to registration"
+        for dep in registered["args"]["incoming_dependencies"]
+    )
+
+
 def test_a_scheduler_loop_span_lands_on_the_scheduler_lane_and_no_invocation():
     """It is the one host span that belongs to no run, and both views must cope.
 
@@ -315,7 +360,7 @@ def test_a_scheduler_loop_span_lands_on_the_scheduler_lane_and_no_invocation():
             name="node.scheduler_loop",
             ts=1_400,
             dur=120,
-            attrs="role=scheduler drained=2 dispatched=1 drain_ns=40 spins=917",
+            attrs="role=scheduler drained=2 commands=0 dispatched=1 drain_ns=40 command_ns=0 dispatch_ns=65 spins=917",
         )
     ]
     spans = list(parse_spans(lines))

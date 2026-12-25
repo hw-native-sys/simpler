@@ -279,10 +279,22 @@ RunId Ring::slot_run_id(TaskSlot slot) const {
     return it == slot_states_.end() ? INVALID_RUN_ID : it->second.run_id;
 }
 
-void Ring::retire_consumed(TaskSlot first, TaskSlot end) {
+void Ring::retire_consumed(TaskSlot slot) {
     std::lock_guard<std::mutex> slk(slots_mu_);
-    for (TaskSlot slot = first; slot < end; ++slot)
-        slot_states_.erase(slot);
+    slot_states_.erase(slot);
+}
+
+void Ring::retire_consumed(const RunState &run) {
+    std::lock_guard<std::mutex> slk(slots_mu_);
+    for (TaskSlot slot : run.task_slots) {
+        // A quiescent reset can recycle the ID before a queued retirement.
+        // The builder initializes run_id before the slot reaches CONSUMED.
+        auto it = slot_states_.find(slot);
+        if (it != slot_states_.end() && it->second.state.load(std::memory_order_acquire) == TaskState::CONSUMED &&
+            it->second.run_id == run.id) {
+            slot_states_.erase(it);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
