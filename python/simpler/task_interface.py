@@ -96,6 +96,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     TensorArgType,
     WorkerType,
     _ChipWorker,
+    _register_remote_add_tensor_hook,
     _Worker,
     arg_direction_name,
     get_dtype_name,
@@ -898,12 +899,23 @@ class _RemoteTaskArgsStorage:
     domain_contexts: list[_DomainContextBinding]
 
 
-_TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
-_TASK_ARGS_CLEAR = TaskArgs.clear
-_TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
-_REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
-_REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
-_CALLABLE_ARGUMENTS: weakref.WeakKeyDictionary[TaskArgs, list[CallableHandle]] = weakref.WeakKeyDictionary()
+_TASK_ARGS_CLEAR = getattr(TaskArgs.clear, "_simpler_native_fn", TaskArgs.clear)
+_TASK_ARGS_SNAPSHOT_FOR_REPLAY = getattr(
+    TaskArgs.snapshot_for_replay, "_simpler_native_fn", TaskArgs.snapshot_for_replay
+)
+# Preserve sidecar tables and lock across importlib.reload() so TaskArgs instances created before
+# a reload retain their remote, domain-context, and callable bindings without adding strong refs.
+_existing_remote_storage = globals().get("_REMOTE_TASK_ARGS_STORAGE")
+_REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = (
+    _existing_remote_storage if _existing_remote_storage is not None else weakref.WeakKeyDictionary()
+)
+_existing_remote_lock = globals().get("_REMOTE_TASK_ARGS_STORAGE_LOCK")
+_REMOTE_TASK_ARGS_STORAGE_LOCK = _existing_remote_lock if _existing_remote_lock is not None else threading.Lock()
+_existing_callable_args = globals().get("_CALLABLE_ARGUMENTS")
+_CALLABLE_ARGUMENTS: weakref.WeakKeyDictionary[TaskArgs, list[CallableHandle]] = (
+    _existing_callable_args if _existing_callable_args is not None else weakref.WeakKeyDictionary()
+)
+del _existing_remote_storage, _existing_remote_lock, _existing_callable_args
 
 
 def _task_args_add_handle(self: TaskArgs, handle: CallableHandle) -> None:
@@ -939,11 +951,8 @@ def _require_data_args(args: object) -> None:
         raise ValueError("L2 and SubWorker tasks cannot receive handle arguments")
 
 
-def _sidecar_from_ref(storage: _RemoteTaskArgsStorage, ref: RemoteTensorRef) -> _RemoteTensorSidecar:
-    handle = ref.handle
+def _inline_sidecar_from_ref(storage: _RemoteTaskArgsStorage, ref: RemoteTensorRef) -> _RemoteTensorSidecar:
     assert ref.nbytes is not None
-    if handle.address_space != RemoteAddressSpace.HOST_INLINE:
-        return _RemoteTensorSidecar(True, handle._tensor_descriptor(ref.offset, ref.nbytes), handle)
     desc = _RemoteTensorDesc(
         address_space=RemoteAddressSpace.HOST_INLINE,
         owner_worker_id=0,
@@ -968,43 +977,70 @@ def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
         if storage is None:
             storage = _RemoteTaskArgsStorage([], bytearray(), [])
             _REMOTE_TASK_ARGS_STORAGE[args] = storage
-        while len(storage.sidecars) < args.tensor_count():
+        while len(storage.sidecars) < TaskArgs.tensor_count(args):
             storage.sidecars.append(None)
         return storage
 
 
-def _task_args_add_tensor(
-    self: TaskArgs, tensor, tag: TensorArgType = TensorArgType.INPUT, *, transfer: TensorTransfer | None = None
+def _task_args_add_remote_tensor(
+    self: TaskArgs, tensor: Any, tag: TensorArgType, transfer: TensorTransfer | None
 ) -> None:
-    """Append a ``Tensor`` or a ``RemoteTensorRef``.
+    """Handle non-``Tensor`` arguments passed to ``TaskArgs.add_tensor``.
 
-    A remote reference adds a placeholder Tensor and stores the remote descriptor in the sidecar.
+    A ``RemoteTensorRef`` adds a placeholder ``Tensor`` and stores the remote descriptor in the sidecar.
     """
-    if isinstance(tensor, RemoteTensorRef):
-        from .buffer import AddressSpace, remote_sidecar_tensor
+    if not isinstance(tensor, RemoteTensorRef):
+        raise TypeError(f"TaskArgs.add_tensor requires a Tensor or RemoteTensorRef, got {type(tensor).__name__}")
+    from .buffer import AddressSpace, remote_sidecar_tensor
 
-        storage = _storage_for_remote_task_args(self)
-        handle = tensor.handle
-        inline = handle.address_space == RemoteAddressSpace.HOST_INLINE
-        nbytes = tensor.nbytes
-        assert nbytes is not None
-        placeholder = remote_sidecar_tensor(
-            shapes=tuple(int(s) for s in tensor.shape),
-            dtype=int(tensor.dtype.value),
-            # Overlap checks compare all imports of the same allocation in owner coordinates.
-            nbytes=handle._offset + handle.nbytes,
-            owner_worker_id=0 if inline else handle._owner_slot,
-            buffer_id=0 if inline else int(handle._buffer_id),
-            generation=0 if inline else int(handle._generation),
-            address_space=(
-                AddressSpace.DEVICE if handle.address_space == RemoteAddressSpace.REMOTE_DEVICE else AddressSpace.HOST
-            ),
-            byte_offset=handle._offset + tensor.offset,
-        )
-        _TASK_ARGS_ADD_TENSOR(self, placeholder, tag, transfer=transfer)
-        storage.sidecars.append(_sidecar_from_ref(storage, tensor))
-        return
-    _TASK_ARGS_ADD_TENSOR(self, tensor, tag, transfer=transfer)
+    handle = tensor.handle
+    inline = handle.address_space == RemoteAddressSpace.HOST_INLINE
+    nbytes = tensor.nbytes
+    assert nbytes is not None
+    non_inline_desc = None if inline else handle._tensor_descriptor(tensor.offset, nbytes)
+    placeholder = remote_sidecar_tensor(
+        shapes=tuple(int(s) for s in tensor.shape),
+        dtype=int(tensor.dtype.value),
+        # Overlap checks compare all imports of the same allocation in owner coordinates.
+        nbytes=handle._offset + handle.nbytes,
+        owner_worker_id=0 if inline else handle._owner_slot,
+        buffer_id=0 if inline else int(handle._buffer_id),
+        generation=0 if inline else int(handle._generation),
+        address_space=(
+            AddressSpace.DEVICE if handle.address_space == RemoteAddressSpace.REMOTE_DEVICE else AddressSpace.HOST
+        ),
+        byte_offset=handle._offset + tensor.offset,
+    )
+    # Validate weak-key usability and prepare sidecar storage before mutating the native argument
+    # list so unhashable TaskArgs subclasses leave native arguments unchanged.
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        storage = _REMOTE_TASK_ARGS_STORAGE.get(self)
+        if storage is None:
+            storage = _RemoteTaskArgsStorage([], bytearray(), [])
+            _REMOTE_TASK_ARGS_STORAGE[self] = storage
+            created_storage = True
+        else:
+            created_storage = False
+    # Invoke the native C++ binding directly so TaskArgs subclasses overriding add_tensor are not
+    # re-entered with the internal placeholder, and commit sidecars/payload only after native append succeeds.
+    try:
+        TaskArgs.add_tensor(self, placeholder, tag, transfer=transfer)
+    except BaseException:
+        if created_storage:
+            with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+                if _REMOTE_TASK_ARGS_STORAGE.get(self) is storage and not (
+                    storage.sidecars or storage.inline_payload or storage.domain_contexts
+                ):
+                    _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
+        raise
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        target_len = TaskArgs.tensor_count(self) - 1
+        while len(storage.sidecars) < target_len:
+            storage.sidecars.append(None)
+        if non_inline_desc is not None:
+            storage.sidecars.append(_RemoteTensorSidecar(True, non_inline_desc, handle))
+        else:
+            storage.sidecars.append(_inline_sidecar_from_ref(storage, tensor))
 
 
 def _task_args_clear(self: TaskArgs) -> None:
@@ -1043,10 +1079,12 @@ def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank
     storage.domain_contexts.append(binding)
 
 
+setattr(_task_args_clear, "_simpler_native_fn", _TASK_ARGS_CLEAR)
+setattr(_task_args_snapshot_for_replay, "_simpler_native_fn", _TASK_ARGS_SNAPSHOT_FOR_REPLAY)
+_register_remote_add_tensor_hook(_task_args_add_remote_tensor)
 TaskArgs.add_handle = _task_args_add_handle
 TaskArgs.handle = _task_args_handle
 TaskArgs.add_domain_context = _task_args_add_domain_context
-TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
 TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
@@ -1103,7 +1141,7 @@ def _remote_tensor_nbytes(shape: tuple[int, ...], dtype: DataType) -> int:
 
 
 def _empty_remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar:
-    return _RemoteTaskArgsSidecar(tuple(None for _ in range(args.tensor_count())), b"")
+    return _RemoteTaskArgsSidecar(tuple(None for _ in range(TaskArgs.tensor_count(args))), b"")
 
 
 def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
@@ -1115,7 +1153,7 @@ def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
             return None
         # The wire form is one slot per arg; local args added after the last remote ref are the
         # tail `sidecars` does not reach. More slots than args is storage for a different arg list.
-        missing = args.tensor_count() - len(storage.sidecars)
+        missing = TaskArgs.tensor_count(args) - len(storage.sidecars)
         if missing < 0:
             _REMOTE_TASK_ARGS_STORAGE.pop(args, None)
             return None
@@ -1147,7 +1185,7 @@ def _required_remote_access_for_tag(tag: TensorArgType) -> int:
 def _validate_remote_sidecar_access(args: TaskArgs, remote_sidecar: _RemoteTaskArgsSidecar | None) -> None:
     if remote_sidecar is None:
         return
-    tensor_count = int(args.tensor_count())
+    tensor_count = int(TaskArgs.tensor_count(args))
     if len(remote_sidecar.tensors) != tensor_count:
         raise ValueError("remote tensor sidecar count does not match TaskArgs tensor count")
 

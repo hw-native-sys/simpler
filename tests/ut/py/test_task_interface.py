@@ -348,6 +348,142 @@ class TestTorchInterop:
             # E2M1 values per byte), so a [2, 4] tensor is 8 bytes.
             assert arg.nbytes() == 2 * 4
 
+    def test_make_tensor_arg_torch_size_single_read_and_validation(self):
+        from types import SimpleNamespace
+
+        import torch  # pyright: ignore[reportMissingImports]
+        from simpler.worker import Worker
+
+        from simpler_setup.torch_interop import make_tensor_arg
+
+        class _IntLike:
+            def __init__(self, v: int):
+                self._v = v
+
+            def __int__(self) -> int:
+                return self._v
+
+        worker = Worker(level=3, num_sub_workers=0)
+        t = torch.zeros(2, 3, 4, dtype=torch.bfloat16)
+        assert isinstance(t.shape, torch.Size)
+        arg = make_tensor_arg(worker, t)
+        assert arg.shapes == (2, 3, 4)
+        assert arg.dtype == int(DataType.BFLOAT16.value)
+        assert arg.byte_offset == 0
+
+        # Passing torch.Size must normalize to an exact tuple before reaching worker.make_tensor_arg.
+        seen_shapes = []
+
+        class _RecordingWorker:
+            def make_tensor_arg(self, tensor, *, shapes, dtype):
+                seen_shapes.append((shapes, type(shapes), dtype))
+                return worker.make_tensor_arg(tensor, shapes=shapes, dtype=dtype)
+
+        make_tensor_arg(_RecordingWorker(), t)
+        assert seen_shapes == [((2, 3, 4), tuple, int(DataType.BFLOAT16.value))]
+
+        real = torch.zeros(2, 4, dtype=torch.float32)
+
+        class _CountingTensor:
+            def __init__(self, shape_obj):
+                self._shape_obj = shape_obj
+                self.shape_reads = 0
+                self.dtype = real.dtype
+                self.device = real.device
+
+            def is_contiguous(self) -> bool:
+                return True
+
+            def is_shared(self) -> bool:
+                return False
+
+            def untyped_storage(self):
+                return real.untyped_storage()
+
+            def data_ptr(self) -> int:
+                return real.data_ptr()
+
+            @property
+            def shape(self):
+                self.shape_reads += 1
+                return self._shape_obj
+
+        for shape_factory in (
+            lambda: torch.Size([2, 4]),
+            lambda: [2, 4],
+            lambda: (_IntLike(2), _IntLike(4)),
+            lambda: (x for x in (2, 4)),
+        ):
+            fake_wire = _CountingTensor(shape_factory())
+            wire_arg = make_tensor_arg(worker, fake_wire)
+            assert fake_wire.shape_reads == 1
+            assert wire_arg.shapes == (2, 4)
+            assert wire_arg.dtype == int(DataType.FLOAT32.value)
+
+        with pytest.raises(ValueError, match="Unsupported tensor dtype"):
+            make_tensor_arg(worker, torch.zeros(2, dtype=torch.complex64))
+
+        non_cpu = SimpleNamespace(
+            dtype=torch.float32,
+            device=SimpleNamespace(type="npu"),
+            is_contiguous=lambda: True,
+            shape=torch.Size([2, 3]),
+        )
+        with pytest.raises(ValueError, match="CPU tensor"):
+            make_tensor_arg(worker, non_cpu)
+
+        with pytest.raises(ValueError, match="contiguous"):
+            make_tensor_arg(worker, torch.zeros(3, 4, dtype=torch.float32).t())
+
+    def test_ensure_torch_map_mid_init_failure_leaves_maps_unset(self):
+        import torch  # pyright: ignore[reportMissingImports]
+
+        from simpler_setup import torch_interop
+
+        class _FailingTorch:
+            float32 = torch.float32
+            float16 = torch.float16
+            int32 = torch.int32
+            int16 = torch.int16
+            int8 = torch.int8
+            uint8 = torch.uint8
+            bfloat16 = torch.bfloat16
+            int64 = torch.int64
+            uint16 = torch.uint16
+            uint32 = torch.uint32
+
+            @property
+            def Size(self):
+                raise RuntimeError("injected torch.Size failure")
+
+        saved = (
+            torch_interop._TORCH_DTYPE_MAP,  # noqa: SLF001
+            torch_interop._TORCH_DTYPE_INT_MAP,  # noqa: SLF001
+            torch_interop._TORCH_SIZE_TYPE,  # noqa: SLF001
+            sys.modules["torch"],
+        )
+        try:
+            torch_interop._TORCH_DTYPE_MAP = None  # noqa: SLF001
+            torch_interop._TORCH_DTYPE_INT_MAP = None  # noqa: SLF001
+            torch_interop._TORCH_SIZE_TYPE = None  # noqa: SLF001
+            sys.modules["torch"] = _FailingTorch()  # type: ignore[assignment]
+            with pytest.raises(RuntimeError, match="injected torch.Size failure"):
+                torch_interop._ensure_torch_map()  # noqa: SLF001
+            assert torch_interop._TORCH_DTYPE_MAP is None  # noqa: SLF001
+            assert torch_interop._TORCH_DTYPE_INT_MAP is None  # noqa: SLF001
+            assert torch_interop._TORCH_SIZE_TYPE is None  # noqa: SLF001
+            sys.modules["torch"] = saved[3]
+            torch_interop._ensure_torch_map()  # noqa: SLF001
+            assert torch_interop._TORCH_DTYPE_INT_MAP is not None  # noqa: SLF001
+            assert torch_interop._TORCH_DTYPE_INT_MAP[torch.float32] == int(DataType.FLOAT32.value)  # noqa: SLF001
+        finally:
+            (
+                torch_interop._TORCH_DTYPE_MAP,  # noqa: SLF001
+                torch_interop._TORCH_DTYPE_INT_MAP,  # noqa: SLF001
+                torch_interop._TORCH_SIZE_TYPE,  # noqa: SLF001
+                sys.modules["torch"],
+            ) = saved
+
 
 def _f32_bits(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
@@ -1945,6 +2081,331 @@ class TestRemoteTaskArgsSidecar:
             args.add_tensor(ref, TensorArgType.OUTPUT_EXISTING)
         assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity == args.tensor(2).buffer.identity
         assert [args.tensor(i).byte_offset for i in range(3)] == [8, 8, 16]
+
+    def test_task_args_add_tensor_local_remote_mixed_transfer_and_error_hygiene(self):
+        import simpler.task_interface as task_interface_module
+        from simpler.buffer import wrap_fork_inherited
+
+        host_buf = wrap_fork_inherited(0x2000, 64, mint_owner_instance_id(), 2)
+        host_tensor = host_buf.tensor((4,), DataType.UINT8)
+        dev_tensor = _dev_ref(0x1000, (4,), DataType.UINT8)
+        inline_ref = RemoteTensorRef.host_inline(b"abcd", shape=(4,), dtype=DataType.UINT8)
+
+        args = TaskArgs()
+        args.add_tensor(host_tensor, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
+        args.add_tensor(tensor=host_tensor, tag=TensorArgType.INPUT, transfer=TensorTransfer.H2D)
+        args.add_tensor(inline_ref, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
+        args.add_tensor(tensor=inline_ref, tag=TensorArgType.INPUT, transfer=TensorTransfer.H2D)
+        assert args.tensor_count() == 4
+        assert args.transfer(0) == TensorTransfer.NONE
+        assert args.transfer(1) == TensorTransfer.H2D
+        assert args.transfer(2) == TensorTransfer.NONE
+        assert args.transfer(3) == TensorTransfer.H2D
+        sidecar = task_interface_module._remote_sidecar_for(args)  # noqa: SLF001
+        assert sidecar is not None
+        assert sidecar.tensors[0] is None
+        assert sidecar.tensors[1] is None
+        assert sidecar.tensors[2] is not None and sidecar.tensors[2].present
+        assert sidecar.tensors[3] is not None and sidecar.tensors[3].present
+
+        with pytest.raises((TypeError, RuntimeError)):
+            args.add_tensor(host_tensor, TensorArgType.INPUT, transfer="invalid")  # type: ignore[arg-type]
+        with pytest.raises((TypeError, RuntimeError)):
+            args.add_tensor(inline_ref, TensorArgType.INPUT, transfer="invalid")  # type: ignore[arg-type]
+
+        # Rejected transfer or invalid tag on a clean TaskArgs must not leave a stale sidecar entry.
+        args_bad_transfer = TaskArgs()
+        args_bad_transfer.add_tensor(dev_tensor, TensorArgType.INPUT)
+        with pytest.raises((ValueError, RuntimeError)):
+            args_bad_transfer.add_tensor(inline_ref, TensorArgType.INPUT, transfer=TensorTransfer.D2H)
+        assert args_bad_transfer.tensor_count() == 1
+        assert args_bad_transfer not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
+        snap = args_bad_transfer.snapshot_for_replay()
+        assert snap is not None and snap.tensor_count() == 1
+
+        args_bad_tag = TaskArgs()
+        with pytest.raises(TypeError):
+            args_bad_tag.add_tensor(inline_ref, "bad_tag")  # type: ignore[arg-type]
+        assert args_bad_tag not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
+        assert args_bad_tag.tensor_count() == 0
+
+        # Non-inline REMOTE_DEVICE failures (OOB descriptor, rejected H2D) and remote append
+        # after add_scalar() must leave neither placeholders nor stale sidecar storage behind.
+        remote_dev_handle = RemoteBufferHandle._from_remote_allocation(  # noqa: SLF001
+            worker_id=3,
+            buffer_id=19,
+            generation=1,
+            address_space=RemoteAddressSpace.REMOTE_DEVICE,
+            nbytes=16,
+            remote_addr=0xCAFE,
+            rkey_or_token=0xBEEF,
+        )
+        remote_dev_ref = RemoteTensorRef(handle=remote_dev_handle, offset=0, shape=(4,), dtype=DataType.UINT8)
+        args_bad_dev_transfer = TaskArgs()
+        with pytest.raises((ValueError, RuntimeError)):
+            args_bad_dev_transfer.add_tensor(remote_dev_ref, TensorArgType.INPUT, transfer=TensorTransfer.H2D)
+        assert args_bad_dev_transfer.tensor_count() == 0
+        assert args_bad_dev_transfer not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
+
+        oob_ref = RemoteTensorRef(handle=remote_dev_handle, offset=0, shape=(4,), dtype=DataType.UINT8)
+        object.__setattr__(oob_ref, "offset", 16)
+        args_oob = TaskArgs()
+        with pytest.raises(ValueError):
+            args_oob.add_tensor(oob_ref, TensorArgType.INPUT)
+        assert args_oob.tensor_count() == 0
+        assert args_oob not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
+
+        args_after_scalar = TaskArgs()
+        args_after_scalar.add_scalar(7)
+        with pytest.raises((ValueError, RuntimeError)):
+            args_after_scalar.add_tensor(inline_ref, TensorArgType.INPUT)
+        assert args_after_scalar.tensor_count() == 0
+        assert args_after_scalar not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
+
+    def test_task_args_subclass_remote_add_tensor_called_once_without_reentry(self):
+        import simpler.task_interface as task_interface_module
+
+        local0 = _dev_ref(0x1000, (4,), DataType.UINT8)
+        local2 = _dev_ref(0x2000, (4,), DataType.UINT8)
+        remote1 = RemoteTensorRef.host_inline(b"abcd", shape=(4,), dtype=DataType.UINT8)
+        remote3 = RemoteTensorRef.host_inline(b"efgh", shape=(4,), dtype=DataType.UINT8)
+
+        class _CountingTaskArgs(TaskArgs):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def add_tensor(self, tensor, tag=TensorArgType.INPUT, *, transfer=None):
+                self.calls.append((tensor, tag, transfer))
+                return super().add_tensor(tensor, tag, transfer=transfer)
+
+        sub = _CountingTaskArgs()
+        sub.add_tensor(local0, TensorArgType.INPUT)
+        sub.add_tensor(remote1, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
+        sub.add_tensor(local2, TensorArgType.OUTPUT_EXISTING)
+        sub.add_tensor(remote3, TensorArgType.INPUT, transfer=TensorTransfer.H2D)
+
+        assert len(sub.calls) == 4
+        assert sub.calls[0] == (local0, TensorArgType.INPUT, None)
+        assert sub.calls[1] == (remote1, TensorArgType.INPUT, TensorTransfer.NONE)
+        assert sub.calls[2] == (local2, TensorArgType.OUTPUT_EXISTING, None)
+        assert sub.calls[3] == (remote3, TensorArgType.INPUT, TensorTransfer.H2D)
+        assert sub.tensor_count() == 4
+        assert sub.transfer(0) == TensorTransfer.NONE
+        assert sub.transfer(1) == TensorTransfer.NONE
+        assert sub.transfer(2) == TensorTransfer.NONE
+        assert sub.transfer(3) == TensorTransfer.H2D
+        sidecar = task_interface_module._remote_sidecar_for(sub)  # noqa: SLF001
+        assert sidecar is not None
+        assert len(sidecar.tensors) == 4
+        assert sidecar.tensors[0] is None
+        assert sidecar.tensors[1] is not None and sidecar.tensors[1].present
+        assert sidecar.tensors[2] is None
+        assert sidecar.tensors[3] is not None and sidecar.tensors[3].present
+        assert sidecar.inline_payload == b"abcdefgh"
+
+        # A subclass that rejects raw Tensor arguments must still accept RemoteTensorRef cleanly.
+        class _RemoteOnlyTaskArgs(TaskArgs):
+            def __init__(self):
+                super().__init__()
+                self.count = 0
+
+            def add_tensor(self, tensor, tag=TensorArgType.INPUT, *, transfer=None):
+                assert isinstance(tensor, RemoteTensorRef), f"re-entered with {type(tensor).__name__}"
+                self.count += 1
+                return super().add_tensor(tensor, tag, transfer=transfer)
+
+        remote_only = _RemoteOnlyTaskArgs()
+        remote_only.add_tensor(remote1, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
+        assert remote_only.count == 1
+        assert remote_only.tensor_count() == 1
+        assert remote_only.transfer(0) == TensorTransfer.NONE
+        with pytest.raises((ValueError, RuntimeError)):
+            remote_only.add_tensor(remote3, TensorArgType.INPUT, transfer=TensorTransfer.D2H)
+        assert remote_only.count == 2
+        assert remote_only.tensor_count() == 1
+
+        # Overriding tensor_count() on a TaskArgs subclass must not misalign remote sidecars.
+        class _LyingCountTaskArgs(TaskArgs):
+            def tensor_count(self) -> int:
+                return 999
+
+        lying = _LyingCountTaskArgs()
+        lying.add_tensor(local0, TensorArgType.INPUT)
+        lying.add_tensor(remote1, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
+        assert TaskArgs.tensor_count(lying) == 2
+        raw_storage = task_interface_module._REMOTE_TASK_ARGS_STORAGE[lying]  # noqa: SLF001
+        assert len(raw_storage.sidecars) == 2
+        assert raw_storage.sidecars[0] is None
+        assert raw_storage.sidecars[1] is not None and raw_storage.sidecars[1].present
+        lying_sc = task_interface_module._remote_sidecar_for(lying)  # noqa: SLF001
+        assert lying_sc is not None
+        assert len(lying_sc.tensors) == TaskArgs.tensor_count(lying) == 2
+        assert lying_sc.tensors[0] is None
+        assert lying_sc.tensors[1] is not None and lying_sc.tensors[1].present
+        task_interface_module._validate_remote_sidecar_access(lying, lying_sc)  # noqa: SLF001
+
+        # Unhashable TaskArgs subclasses (explicit __hash__ = None or overriding __eq__ without __hash__)
+        # must fail before mutating the native argument list on both empty and populated instances.
+        class _NoHashTaskArgs(TaskArgs):
+            __hash__ = None  # type: ignore[assignment]
+
+        class _EqOnlyTaskArgs(TaskArgs):  # noqa: PLW1641
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+        for cls in (_NoHashTaskArgs, _EqOnlyTaskArgs):
+            empty_unhashable = cls()
+            with pytest.raises(TypeError):
+                empty_unhashable.add_tensor(remote1)
+            assert TaskArgs.tensor_count(empty_unhashable) == 0
+
+            populated_unhashable = cls()
+            populated_unhashable.add_tensor(local0, TensorArgType.INPUT)
+            with pytest.raises(TypeError):
+                populated_unhashable.add_tensor(remote1)
+            assert TaskArgs.tensor_count(populated_unhashable) == 1
+            assert populated_unhashable.tensor(0) == local0
+
+        # A failed remote append on a TaskArgs that already holds a remote ref must keep prior state intact.
+        args_existing_remote = TaskArgs()
+        args_existing_remote.add_tensor(remote1, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
+        with pytest.raises((ValueError, RuntimeError)):
+            args_existing_remote.add_tensor(remote3, TensorArgType.INPUT, transfer=TensorTransfer.D2H)
+        assert args_existing_remote.tensor_count() == 1
+        existing_sc = task_interface_module._remote_sidecar_for(args_existing_remote)  # noqa: SLF001
+        assert existing_sc is not None
+        assert len(existing_sc.tensors) == 1
+        assert existing_sc.inline_payload == b"abcd"
+
+    def test_register_remote_add_tensor_hook_edge_cases_and_reload_preserves_bindings(self):
+        import gc
+        import subprocess
+
+        import simpler.task_interface as task_interface_module
+        from _task_interface import _register_remote_add_tensor_hook
+
+        local_tensor = _dev_ref(0x1000, (4,), DataType.UINT8)
+        inline_ref = RemoteTensorRef.host_inline(b"abcd", shape=(4,), dtype=DataType.UINT8)
+
+        with pytest.raises(TypeError, match="TaskArgs instance"):
+            TaskArgs.add_tensor(123, local_tensor)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            TaskArgs.add_tensor(None, local_tensor)  # type: ignore[arg-type]
+
+        with pytest.raises(TypeError, match="callable or None"):
+            _register_remote_add_tensor_hook(123)
+
+        try:
+            _register_remote_add_tensor_hook(None)
+            args = TaskArgs()
+            args.add_tensor(local_tensor, TensorArgType.INPUT)
+            assert args.tensor_count() == 1
+            with pytest.raises(TypeError, match="requires a Tensor"):
+                args.add_tensor(inline_ref)
+            with pytest.raises(TypeError, match="requires a Tensor"):
+                args.add_tensor(None)
+
+            def _ephemeral_hook(*_args):
+                raise AssertionError("collected hook must not run")
+
+            _register_remote_add_tensor_hook(_ephemeral_hook)
+            del _ephemeral_hook
+            gc.collect()
+            with pytest.raises(TypeError, match="requires a Tensor"):
+                args.add_tensor(inline_ref)
+        finally:
+            _register_remote_add_tensor_hook(task_interface_module._task_args_add_remote_tensor)  # noqa: SLF001
+
+        reload_script = "\n".join(
+            [
+                "import gc, importlib",
+                "import simpler.buffer as buf",
+                "import simpler.task_interface as ti",
+                "from simpler.callable_identity import CallableHandle",
+                "from _task_interface import _register_remote_add_tensor_hook",
+                "orig_remote_tbl = ti._REMOTE_TASK_ARGS_STORAGE",
+                "orig_callable_tbl = ti._CALLABLE_ARGUMENTS",
+                "orig_lock = ti._REMOTE_TASK_ARGS_STORAGE_LOCK",
+                "assert len(orig_remote_tbl) == 0 and len(orig_callable_tbl) == 0",
+                "ti = importlib.reload(ti)",
+                "assert ti._REMOTE_TASK_ARGS_STORAGE is orig_remote_tbl",
+                "assert ti._CALLABLE_ARGUMENTS is orig_callable_tbl",
+                "assert ti._REMOTE_TASK_ARGS_STORAGE_LOCK is orig_lock",
+                "local_buf = buf.wrap_device_malloc(0x1000, 64, buf.mint_owner_instance_id(), 1, 'L2')",
+                "local_tensor = local_buf.tensor((4,), ti.DataType.UINT8)",
+                "domain = ti.CommDomainHandle(",
+                "    name='d',",
+                "    workers=(0,),",
+                "    members=(",
+                "        ti.GlobalDomainMember(",
+                "            node_worker_id=0, local_worker_id=0, global_device_rank=0, domain_rank=0",
+                "        ),",
+                "    ),",
+                "    contexts={0: ti.ChipDomainContext(",
+                "        name='d', domain_rank=0, domain_size=1, device_ctx=100,",
+                "        local_window_base=0, actual_window_size=64, buffers={},",
+                "    )},",
+                "    ref=ti.CommDomainRef(buf.mint_owner_instance_id(), 1, 1),",
+                "    _release_fn=None,",
+                ")",
+                "prog_handle = CallableHandle('sha256:' + 'a' * 64, 'PYTHON_SERIALIZED', 'LOCAL_PYTHON')",
+                "pre_domain = ti.TaskArgs()",
+                "pre_domain.add_domain_context(domain, 0)",
+                "pre_handle = ti.TaskArgs()",
+                "pre_handle.add_handle(prog_handle)",
+                "pre_remote = ti.TaskArgs()",
+                "pre_remote.add_tensor(ti.RemoteTensorRef.host_inline(b'wxyz', shape=(4,), dtype=ti.DataType.UINT8))",
+                "ephemeral = ti.TaskArgs()",
+                "ephemeral.add_domain_context(domain, 0)",
+                "ephemeral.add_handle(prog_handle)",
+                "_register_remote_add_tensor_hook(None)",
+                "for _ in range(3):",
+                "    ti = importlib.reload(ti)",
+                "    assert pre_domain.snapshot_for_replay() is None",
+                "    dom_sc = ti._remote_sidecar_for(pre_domain)",
+                "    assert dom_sc is not None and len(dom_sc.domain_contexts) == 1",
+                "    assert pre_handle.snapshot_for_replay() is None",
+                "    assert pre_handle.handle(0) is prog_handle",
+                "    assert pre_remote.snapshot_for_replay() is None",
+                "    rem_sc = ti._remote_sidecar_for(pre_remote)",
+                "    assert rem_sc is not None and rem_sc.inline_payload == b'wxyz'",
+                "    local_args = ti.TaskArgs()",
+                "    local_args.add_tensor(local_tensor, ti.TensorArgType.INPUT)",
+                "    snap = local_args.snapshot_for_replay()",
+                "    assert snap is not None and snap.tensor_count() == 1 and snap.tensor(0) == local_tensor",
+                "    remote_args = ti.TaskArgs()",
+                "    ref = ti.RemoteTensorRef.host_inline(b'abcd', shape=(4,), dtype=ti.DataType.UINT8)",
+                "    remote_args.add_tensor(ref, ti.TensorArgType.INPUT)",
+                "    assert remote_args.tensor_count() == 1",
+                "    assert ti._remote_sidecar_for(remote_args) is not None",
+                "    assert remote_args.snapshot_for_replay() is None",
+                "    remote_args.clear()",
+                "    assert remote_args.tensor_count() == 0",
+                "    assert ti._remote_sidecar_for(remote_args) is None",
+                "    remote_args.add_tensor(local_tensor, ti.TensorArgType.INPUT)",
+                "    reused = remote_args.snapshot_for_replay()",
+                "    assert reused is not None and reused.tensor_count() == 1 and reused.tensor(0) == local_tensor",
+                "for obj in (pre_domain, pre_handle, pre_remote):",
+                "    obj.clear()",
+                "    obj.add_tensor(local_tensor, ti.TensorArgType.INPUT)",
+                "    s = obj.snapshot_for_replay()",
+                "    assert s is not None and s.tensor_count() == 1",
+                "del ephemeral",
+                "gc.collect()",
+                "assert len(ti._REMOTE_TASK_ARGS_STORAGE) == 0",
+                "assert len(ti._CALLABLE_ARGUMENTS) == 0",
+            ]
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", reload_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stderr == ""
 
     def test_remote_buffer_export_is_opaque_to_public_constructor_and_repr(self):
         with pytest.raises(TypeError, match="Worker.remote_export"):

@@ -421,10 +421,11 @@ class Buffer:
     unlinked: bool = False
     _remote_ref: tuple[int, int] | None = field(default=None, compare=False, repr=False)
     _owner_slot: int = field(default=0, compare=False, repr=False)
-    # Set only on a Buffer whose descriptor fields are final for the rest of its life — the private
-    # snapshot `Worker._record_device_alloc` registers. `init=False` keeps `replace()` from carrying
-    # it onto a copy, so a handle a caller still holds derives a fresh descriptor on every call and
-    # a field it changes stays visible to the provenance comparison that rejects it.
+    # Set only on a Buffer whose descriptor fields are final for the rest of its life — private
+    # handles such as `_DeviceBufferSource` snapshots, `Worker._record_device_alloc`, and
+    # `Worker.make_tensor_arg`. `init=False` keeps `replace()` from carrying it onto a copy, so a
+    # handle a caller still holds derives a fresh descriptor on every call and a field it changes
+    # stays visible to the provenance comparison that rejects it.
     _descriptor: BufferDescriptor | None = field(default=None, init=False, compare=False, repr=False)
 
     _source_registration: tuple[_DeviceBufferSource, CanonicalIdentity] | None = field(
@@ -522,6 +523,19 @@ class Buffer:
         ``dtype`` accepts a ``DataType`` enum or its int value.
         Transfer requests belong to ``TaskArgs.add_tensor(..., transfer=...)``.
         """
+        # Tensor(Buffer, ...) rejects None for shapes/dtype and non-uint64_t byte_offset in
+        # nanobind before calling to_descriptor(), while strides=None is valid. Guard those
+        # exact conditions (and exact Buffer type) here so invalid arguments and Buffer
+        # subclasses preserve Tensor(self, ...) error/validation semantics, while keeping
+        # valid-argument Buffer calls on the direct BufferDescriptor.tensor() fast path.
+        if (
+            type(self) is Buffer
+            and shapes is not None
+            and dtype is not None
+            and type(byte_offset) is int
+            and 0 <= byte_offset <= 0xFFFFFFFFFFFFFFFF
+        ):
+            return self.to_descriptor().tensor(shapes, dtype, strides, byte_offset)
         return Tensor(self, shapes=shapes, dtype=dtype, strides=strides, byte_offset=byte_offset)
 
     def close(self) -> None:
