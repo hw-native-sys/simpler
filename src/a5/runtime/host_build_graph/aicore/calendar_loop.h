@@ -2631,7 +2631,7 @@ percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarHeader *cal
 #endif
     const bool diagnostics = lane.diagnostics_offset != 0 || cfg.pmu_reg_base != 0 ||
                              cfg.task_timing_slots != nullptr || cfg.profile != nullptr ||
-                             cfg.profile_buffer != nullptr || cfg.args_dump_enabled;
+                             cfg.profile_buffer != nullptr || cfg.args_dump_enabled || cfg.task_marks_enabled;
     const auto execute = [&](auto defer) __aicore__ {
         constexpr bool check_defer = decltype(defer)::value;
         if constexpr (!task_profile_compiled) {

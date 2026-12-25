@@ -119,6 +119,29 @@ TEST(CoreSwimlaneAicpuLifecycle, FailedGateDisableDoesNotClaimProducerStopped) {
     EXPECT_EQ(capture.ends[0].reserved, CORE_SWIMLANE_STATUS_UNTRUSTWORTHY);
 }
 
+TEST(CoreSwimlaneAicpuLifecycle, TaskMarksFollowEffectiveLaunchFlagsOnAicAndAiv) {
+    CoreSwimlaneCaptureFixture capture;
+    capture.configure();
+    auto *state = core_swimlane_buffer_state(capture.dfx, 0);
+    core_swimlane_bind_launch_flags(SIMPLER_DFX_FLAG_CHIP_SWIMLANE | SIMPLER_DFX_FLAG_CORE_SWIMLANE);
+    core_swimlane_note_worker(0, 0, true);
+    EXPECT_EQ(state->task_marks, 1u);
+    core_swimlane_note_worker(1, 1, false);
+    EXPECT_EQ(core_swimlane_buffer_state(capture.dfx, 1)->task_marks, 1u);
+
+    core_swimlane_bind_launch_flags(SIMPLER_DFX_FLAG_CORE_SWIMLANE);
+    core_swimlane_note_worker(0, 0, true);
+    EXPECT_EQ(state->task_marks, 1u);
+
+    // A setup failure can clear Core on the launch while the sampler is still live.
+    for (uint32_t flags : {SIMPLER_DFX_FLAG_CHIP_SWIMLANE, SIMPLER_DFX_FLAG_NONE}) {
+        core_swimlane_bind_launch_flags(flags);
+        core_swimlane_note_worker(0, 0, true);
+        EXPECT_EQ(state->task_marks, 0u);
+    }
+    simpler_aicpu_core_swimlane_snapshot();
+}
+
 TEST(CoreSwimlaneAicpuLifecycle, TerminalSnapshotCoversAllPhysicalSlotsAfterProducerRetirement) {
     CoreSwimlaneCaptureFixture capture;
     capture.configure();
@@ -164,7 +187,7 @@ TEST(CoreSwimlaneAicpuLifecycle, HandshakeOnUnavailableSlotCannotProveStopOrPerm
     accesses_by_core = {};
     for (uint32_t core : {0u, 1u}) {
         core_swimlane_task_start(core);
-        core_swimlane_note_core_type(core, true);
+        core_swimlane_note_worker(core, core, true);
     }
     regs[0][static_cast<unsigned>(RegId::L0_WPTR)] = 16;
     regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] = 16;
@@ -190,7 +213,7 @@ TEST(CoreSwimlaneAicpuLifecycle, StoppedCursorRetriesOnlyUntilStableAndRejectsPe
         capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
         capture.configure(len);
         core_swimlane_task_start(0);
-        core_swimlane_note_core_type(0, true);
+        core_swimlane_note_worker(0, 0, true);
         unsigned reads = 0;
         register_read_hook = [&](RegId reg) {
             if (reg != RegId::L0_WPTR) return;
@@ -231,7 +254,7 @@ TEST(CoreSwimlaneAicpuLifecycle, OrdinaryHandshakeDiscardsPreTaskWrapsAndKeepsTh
     core_swimlane_task_start(1);
     EXPECT_TRUE(accesses_by_core[1].empty());
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, false);
+    core_swimlane_note_worker(0, 0, false);
     ptr = 32;
     count = 2 * len + 32;
     core_swimlane_task_start(0);
@@ -319,7 +342,8 @@ TEST(CoreSwimlaneAicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCu
     };
 
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, false);
+    core_swimlane_bind_launch_flags(SIMPLER_DFX_FLAG_CORE_SWIMLANE | SIMPLER_DFX_FLAG_CHIP_SWIMLANE);
+    core_swimlane_note_worker(0, 1, false);
     emit(0xa1);
     accesses_by_core = {};
     simpler_aicpu_core_swimlane_snapshot();
@@ -338,7 +362,11 @@ TEST(CoreSwimlaneAicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCu
     EXPECT_NE(configure_core_swimlane_capture(stale), 0);
     EXPECT_TRUE(accesses_by_core[0].empty());
     EXPECT_TRUE(accesses_by_core[1].empty());
+    core_swimlane_buffer_state(second.dfx, 0)->task_marks = 1;
+    core_swimlane_buffer_state(second.dfx, 0)->worker_id_plus_one = 2;
     ASSERT_EQ(configure_core_swimlane_capture(successor), 0);
+    EXPECT_EQ(core_swimlane_buffer_state(second.dfx, 0)->task_marks, 0u);
+    EXPECT_EQ(core_swimlane_buffer_state(second.dfx, 0)->worker_id_plus_one, 0u);
     EXPECT_EQ(glitch_filter, 10u);
     const RegisterTrace switch_trace{{Access::Write, RegId::L0_BASE_LO}};
     EXPECT_EQ(accesses_by_core[0], switch_trace);
@@ -347,7 +375,13 @@ TEST(CoreSwimlaneAicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCu
     emit(0xf1);
     accesses_by_core = {};
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, false);
+    // Turning off Chip on a retained worker leaves Core boundaries enabled.
+    core_swimlane_bind_launch_flags(SIMPLER_DFX_FLAG_CORE_SWIMLANE);
+    core_swimlane_note_worker(0, 0, false);
+    EXPECT_EQ(core_swimlane_buffer_state(first.dfx, 0)->task_marks, 1u);
+    EXPECT_EQ(core_swimlane_buffer_state(second.dfx, 0)->task_marks, 1u);
+    EXPECT_EQ(core_swimlane_buffer_state(first.dfx, 0)->worker_id_plus_one, 2u);
+    EXPECT_EQ(core_swimlane_buffer_state(second.dfx, 0)->worker_id_plus_one, 1u);
     EXPECT_EQ(accesses_by_core[0], cursor_trace);
     EXPECT_EQ(second.starts[0].initial_wptr, 12u);
     EXPECT_EQ(payload[1][2], CORE_SWIMLANE_READBACK_GUARD);
@@ -437,7 +471,7 @@ TEST(CoreSwimlaneAicpuLifecycle, ContinuousStartIsOncePerParticipatingCoreAndSto
     core_swimlane_task_start(0);
     core_swimlane_task_start(cold.core_count);
     EXPECT_EQ(accesses_by_core[0], first);
-    core_swimlane_note_core_type(0, true);
+    core_swimlane_note_worker(0, 0, true);
     simpler_aicpu_core_swimlane_snapshot();
     EXPECT_TRUE(accesses_by_core[1].empty());
     EXPECT_EQ(capture.ends[1].reserved, CORE_SWIMLANE_STATUS_STAGED);
@@ -465,7 +499,7 @@ TEST(CoreSwimlaneAicpuLifecycle, LivePointerWindowSurvivesContinuouslyAdvancingC
     ASSERT_EQ(configure_core_swimlane_capture(cold), 0);
     always_advance_counter_on_armed_wptr_read = true;
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, false);
+    core_swimlane_note_worker(0, 0, false);
     regs[0][static_cast<unsigned>(RegId::L0_WPTR)] += 256;
     regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] += 256;
     simpler_aicpu_core_swimlane_snapshot();
@@ -497,7 +531,7 @@ TEST(CoreSwimlaneAicpuLifecycle, MovingFirstCursorPublishesShortWrapOnFirstCheck
     ptr = len - 64;
     always_advance_counter_on_armed_wptr_read = true;
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, true);
+    core_swimlane_note_worker(0, 0, true);
     ptr = 16;
     count = 1112;
     accesses_by_core = {};
@@ -535,7 +569,7 @@ TEST(CoreSwimlaneAicpuLifecycle, UnacceptedWrapKeepsAnchorDespiteExtraGeneratedB
         ptr = len - 64;
         count = 1000;
         core_swimlane_task_start(0);
-        core_swimlane_note_core_type(0, true);
+        core_swimlane_note_worker(0, 0, true);
         ptr = 64;
         count = 1192;  // 160 GM bytes plus 32 generated bytes.
         advance_counter_on_armed_wptr_read = true;
@@ -573,7 +607,7 @@ TEST(CoreSwimlaneAicpuLifecycle, OnlyGmWritesAdvanceTheCopyThresholdAndGuard) {
     capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
     capture.configure(len, len + CORE_SWIMLANE_TAIL_HEADROOM_BYTES);
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, true);
+    core_swimlane_note_worker(0, 0, true);
     auto &state = *core_swimlane_buffer_state(capture.dfx, 0);
     auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
     auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
@@ -610,7 +644,7 @@ TEST(CoreSwimlaneAicpuLifecycle, AcknowledgedRangesMoveGuardAndRetireBeyondOneLa
         config.mode = continuous ? CORE_SWIMLANE_CONFIG_CONTINUOUS_FIRST : CORE_SWIMLANE_CONFIG_INITIAL;
         ASSERT_EQ(configure_core_swimlane_capture(config), 0);
         core_swimlane_task_start(0);
-        core_swimlane_note_core_type(0, true);
+        core_swimlane_note_worker(0, 0, true);
         auto &state = *core_swimlane_buffer_state(capture.dfx, 0);
         uint32_t written = 0;
         auto emit = [&](uint32_t bytes) {
@@ -677,7 +711,7 @@ TEST(CoreSwimlaneAicpuLifecycle, MovingWritePointerKeepsOrderedBytesAcrossTwoPhy
     advance_counter_on_armed_wptr_read = true;
     core_swimlane_task_start(0);
     ASSERT_NE(capture.starts[0].initial_samp_wrt, capture.starts[0].initial_samp_wrt_after);
-    core_swimlane_note_core_type(0, true);
+    core_swimlane_note_worker(0, 0, true);
     auto &state = *core_swimlane_buffer_state(capture.dfx, 0);
     auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
     auto &wptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
@@ -730,7 +764,7 @@ TEST(CoreSwimlaneAicpuLifecycle, RetainedTerminalKeepsFirstEndPointerAcrossWrap)
     auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
     count = ptr = len * 7 / 8;
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, false);
+    core_swimlane_note_worker(0, 0, false);
     count += len / 4;
     ptr = count % wrap;
     const uint32_t end_ptr = ptr;
@@ -762,7 +796,7 @@ TEST(CoreSwimlaneAicpuLifecycle, StoppedRangeRechecksBytesWhenSamplerReachesGuar
         unavailable_core = 1;
         capture.configure(len);
         core_swimlane_task_start(0);
-        core_swimlane_note_core_type(0, true);
+        core_swimlane_note_worker(0, 0, true);
         auto &state = *core_swimlane_buffer_state(capture.dfx, 0);
         for (uint32_t i = 0; i < total; i += 4)
             ring[(i % len) / 4] = 0xf0000001;
@@ -785,7 +819,7 @@ TEST(CoreSwimlaneAicpuLifecycle, OverwrittenGuardPreventsAcceptingAnAcknowledged
     capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
     capture.configure(len);
     core_swimlane_task_start(0);
-    core_swimlane_note_core_type(0, false);
+    core_swimlane_note_worker(0, 0, false);
     regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] = len / 8;
     regs[0][static_cast<unsigned>(RegId::L0_WPTR)] = len / 8;
     checkpoint_core_swimlane_capture(0);
@@ -992,7 +1026,7 @@ TEST(CoreSwimlaneAicpuLifecycle, TerminalOnlyCaptureSkipsCheckpointsButKeepsTask
         auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
         ptr = count = 16;
         core_swimlane_task_start(0);
-        core_swimlane_note_core_type(0, true);
+        core_swimlane_note_worker(0, 0, true);
         EXPECT_EQ(ring[3], continuous ? CORE_SWIMLANE_READBACK_GUARD : 0u);
         ptr = count = 16 + len / 4;
         const auto before = register_accesses;

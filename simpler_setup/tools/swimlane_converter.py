@@ -51,6 +51,7 @@ from simpler_setup.tools._runtime_dispatch import (
     CALENDAR_MODEL,
     HBG_RUNTIME,
     WorkerLaneContext,
+    aicore_record_fields,
     execution_sequence,
     get,
     normalize_task_id_int,
@@ -246,18 +247,6 @@ def _l1_worker_lanes(core_types):
     return lanes
 
 
-def _aicore_record_fields(row, calendar_capture, row_index):
-    expected = 8 if calendar_capture else 6
-    if not isinstance(row, list) or len(row) != expected:
-        raise ValueError(f"aicore_tasks[{row_index}] must contain {expected} columns")
-    if not calendar_capture:
-        return {}
-    block, blocks = row[6:8]
-    if type(block) is not int or type(blocks) is not int or not 0 <= block < blocks:
-        raise ValueError("invalid calendar AICore block identity")
-    return {"block_idx": block, "block_num": blocks}
-
-
 def _calendar_worker_lanes(core_types, platform):
     cluster_count = core_types.count("aic")
     # Calendar places Cubes first, then Vectors in cluster order.
@@ -323,10 +312,8 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
             for worker, (cluster, role) in _calendar_worker_lanes(core_types, metadata.get("platform")).items()
         }
     for index, row in enumerate(rows(raw.get("aicore_tasks", []), "aicore_tasks")):
-        row_fields = _aicore_record_fields(row, calendar_capture, index)
+        row_fields = aicore_record_fields(row, calendar_capture, index)
         core, token, reg, start, end, receive = row[:6]
-        if type(receive) is not int or not 0 <= receive < start:
-            raise ValueError(f"invalid aicore_tasks receive_to_start_cycles at {index}")
         append(
             device,
             "aicore_tasks",
@@ -1127,18 +1114,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
     calendar_worker_lanes = _calendar_worker_lanes(core_types, metadata.get("platform")) if calendar_capture else {}
     worker_fields = {}
     for row_index, row in enumerate(aicore_rows):
-        row_fields = _aicore_record_fields(row, calendar_capture, row_index)
+        row_fields = aicore_record_fields(row, calendar_capture, row_index)
         core_id, task_token, reg_task_id, start_cycles, end_cycles, r2s_cycles = row[:6]
-        start_cycles = int(start_cycles)
-        end_cycles = int(end_cycles)
-        r2s_cycles = int(r2s_cycles)
-        if not (0 < start_cycles <= end_cycles):
-            raise ValueError(f"aicore_tasks[{row_index}] has invalid timing: expected 0 < start_cycles <= end_cycles")
-        if not (0 <= r2s_cycles < start_cycles):
-            raise ValueError(
-                f"aicore_tasks[{row_index}] has invalid receive_to_start_cycles: "
-                "expected 0 <= receive_to_start_cycles < start_cycles"
-            )
         key = (int(core_id), int(reg_task_id))
         if key in aicore_lookup:
             raise ValueError(f"duplicate aicore_tasks join key: {key}")

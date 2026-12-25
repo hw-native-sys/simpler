@@ -357,7 +357,7 @@ bool SchedulerContext::snapshot_retired_core_swimlane(const Runtime &runtime) co
     }
     const Handshake *workers = runtime.get_workers();
     for (int32_t i = 0; i < cores_total_num_; ++i) {
-        core_swimlane_note_core_type(workers[i].physical_core_id, workers[i].core_type == CoreType::AIC);
+        core_swimlane_note_worker(workers[i].physical_core_id, i, workers[i].core_type == CoreType::AIC);
     }
     simpler_aicpu_core_swimlane_snapshot();
     return true;

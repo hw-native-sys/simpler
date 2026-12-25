@@ -63,6 +63,27 @@ def execution_sequence(metadata):
     return sequence
 
 
+def aicore_record_fields(row, calendar_capture, row_index):
+    """Validate one Chip task and return its runtime-specific block identity."""
+    expected = 8 if calendar_capture else 6
+    if not isinstance(row, list) or len(row) != expected:
+        raise ValueError(f"aicore_tasks[{row_index}] must contain {expected} columns")
+    start, end, receive = row[3:6]
+    if type(start) is not int or type(end) is not int or not 0 < start <= end < 1 << 64:
+        raise ValueError(f"aicore_tasks[{row_index}] has invalid timing: expected 0 < start_cycles <= end_cycles")
+    if type(receive) is not int or not 0 <= receive < start:
+        raise ValueError(
+            f"aicore_tasks[{row_index}] has invalid receive_to_start_cycles: "
+            "expected 0 <= receive_to_start_cycles < start_cycles"
+        )
+    if not calendar_capture:
+        return {}
+    block, blocks = row[6:8]
+    if type(block) is not int or type(blocks) is not int or not 0 <= block < blocks <= 0xFFFF:
+        raise ValueError("invalid calendar AICore block identity")
+    return {"block_idx": block, "block_num": blocks}
+
+
 def resolve_runtime(runtime_name, *, source="metadata.runtime"):
     """Validate the runtime a document names, refusing anything else.
 
