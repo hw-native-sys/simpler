@@ -29,6 +29,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -60,7 +61,7 @@ enum class TensorAddressKind : int32_t {
 };
 
 struct TensorKey {
-    uint64_t ptr;
+    uint64_t owner_instance_id;
     int32_t worker_id;  // -1 = host; non-negative values are NEXT_LEVEL worker ids
     TensorAddressKind address_kind{TensorAddressKind::LOCAL_HOST};
     int32_t owner_worker_id{-1};
@@ -68,16 +69,26 @@ struct TensorKey {
     uint64_t generation{0};
     uint64_t offset_begin{0};
 
-    static TensorKey local_host(uint64_t ptr) { return TensorKey{ptr, -1, TensorAddressKind::LOCAL_HOST}; }
-    static TensorKey local_child(uint64_t ptr, int32_t worker_id) {
-        return TensorKey{ptr, worker_id, TensorAddressKind::LOCAL_CHILD};
+    static TensorKey local_host(const CanonicalIdentity &identity) {
+        TensorKey key{};
+        static_assert(sizeof(key.owner_instance_id) == sizeof(identity.owner_instance_id));
+        std::memcpy(&key.owner_instance_id, identity.owner_instance_id, sizeof(key.owner_instance_id));
+        key.worker_id = -1;
+        key.buffer_id = identity.buffer_id;
+        key.generation = identity.generation;
+        return key;
+    }
+    static TensorKey local_child(const CanonicalIdentity &identity, int32_t worker_id) {
+        TensorKey key = local_host(identity);
+        key.address_kind = TensorAddressKind::LOCAL_CHILD;
+        key.worker_id = worker_id;
+        return key;
     }
     static TensorKey remote_buffer(
         TensorAddressKind address_kind, int32_t owner_worker_id, uint64_t buffer_id, uint64_t generation,
         uint64_t offset_begin
     ) {
         TensorKey key{};
-        key.ptr = 0;
         key.worker_id = -1;
         key.address_kind = address_kind;
         key.owner_worker_id = owner_worker_id;
@@ -88,7 +99,7 @@ struct TensorKey {
     }
 
     bool operator==(const TensorKey &o) const {
-        return ptr == o.ptr && worker_id == o.worker_id && address_kind == o.address_kind &&
+        return owner_instance_id == o.owner_instance_id && worker_id == o.worker_id && address_kind == o.address_kind &&
                owner_worker_id == o.owner_worker_id && buffer_id == o.buffer_id && generation == o.generation &&
                offset_begin == o.offset_begin;
     }
@@ -96,7 +107,7 @@ struct TensorKey {
 
 struct TensorKeyHash {
     size_t operator()(const TensorKey &k) const {
-        size_t h = std::hash<uint64_t>{}(k.ptr);
+        size_t h = std::hash<uint64_t>{}(k.owner_instance_id);
         auto mix = [&h](size_t v) {
             h ^= v + 0x9e3779b9 + (h << 6) + (h >> 2);
         };
