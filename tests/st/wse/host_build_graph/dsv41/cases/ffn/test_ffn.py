@@ -6,24 +6,123 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Validate the single-Device residual and expert stages against their original goldens."""
 
-"""Original whole-operator cases, including native address/reuse evidence."""
-
+import numpy as np
 import pytest
+from simpler import Worker
 
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from . import application
-from .runner import run_case
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.ffn import application as ffn_case
+from tests.st.wse.host_build_graph.dsv41.cases.ffn import runner as ffn_runner
+from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_golden
+from tests.st.wse.host_build_graph.dsv41.cases.gate import runner as gate_runner
+from tests.st.wse.host_build_graph.dsv41.cases.gate import wse_views
+from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
+from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", application.cases)
-def test_ffn(request, case, tmp_path, st_device_ids):
-    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+@pytest.fixture
+def worker(st_platform, st_device_ids):
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as runtime:
+        runtime.init()
+        yield runtime
+
+
+@pytest.mark.parametrize("case", ffn_case.cases)
+def test_ffn(worker, case, tmp_path):
+    module, case_module, collector = ffn, ffn_case, ffn_runner.collect
+    inputs = case_module.golden.make_inputs(case)
+    compiled = module.build(build_dir=tmp_path)
+    binding = module.prepare(worker, inputs)
+    handle = compiled.register(worker)
+    batch = binding["batch"]
+    previous = None
+    try:
+        for _ in range(2):
+            run, handles = module.launch(worker, compiled, binding, group_ids=(0,))
+            batch.wait(run, timeout=300)
+            for token in handles:
+                worker.unregister(token)
+            outputs = collector(worker, binding)
+            for check in case_module.final_checks.values():
+                errors, count = check(case, outputs)
+                assert count > 0 and not errors, "\n".join(errors)
+            if previous is not None:
+                for name, tensors in outputs.items():
+                    for rank, value in tensors.items():
+                        np.testing.assert_array_equal(value, previous[name][rank])
+            previous = outputs
+    finally:
+        batch.close()
+    try:
+        placement = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        remapped = module.prepare(worker, inputs, placement=placement)
+        try:
+            run = remapped["batch"].launch(handle, module.arguments(remapped, group_ids=(0,)))
+            remapped["batch"].wait(run, timeout=300)
+            outputs = collector(worker, remapped)
+            for check in case_module.final_checks.values():
+                errors, count = check(case, outputs)
+                assert count > 0 and not errors, "\n".join(errors)
+        finally:
+            remapped["batch"].close()
+    finally:
+        worker.unregister(handle)
+
+
+def test_resident_gate_dispatch(worker, tmp_path):
+    case = "fixed_batch"
+    gate_inputs = gate_golden.make_inputs(case)
+    producer = gate.prepare(worker, gate_inputs)
+    run, (producer_entry,) = gate.launch(worker, gate.build(build_dir=tmp_path / "gate"), producer, group_ids=(0, 1))
+    producer["batch"].wait(run, timeout=300)
+    worker.unregister(producer_entry)
+    views = gate_runner.collect(worker, producer)
+    errors, count = wse_views.check_precision(case, views)
+    assert count > 0 and not errors, errors
+
+    inputs = ffn_case.golden.make_inputs(case)
+    binding = ffn.prepare(worker, dict(inputs, gate=producer))
+    cap = producer["capacity"]
+    for rank, sources in enumerate(binding["sources"]):
+        for slot, view in sources.items():
+            members = EXPERT_UP[slot]
+            owner = next((i for i in members if producer["owners"][i] == binding["owners"][rank]), members[0])
+            source = producer["plans"][owner].endpoint("dispatch")
+            assert view.base == source.address.base + (0 if rank in members else cap * 5280)
+            table = binding["plans"][rank].endpoint(f"{slot}_source")
+            assert read(worker, table, "<u8", (5,))[0] == view.base
+    retained = {view.tensor.buffer.identity for sources in binding["sources"] for view in sources.values()}
+    assert retained <= worker._fixed_allocations.keys()
+
+    run, (entry,) = ffn.launch(worker, ffn.build(build_dir=tmp_path / "ffn"), binding, group_ids=(0,))
+    try:
+        binding["batch"].wait(run, timeout=300)
+        assert retained <= worker._fixed_allocations.keys()
+        actual = ffn_runner.collect(worker, binding)
+        for slot in range(4):
+            prefix = f"slot{slot}_"
+            rows = int(wse_views.gather(views[prefix + "slot_count"])[0].view("<u8").item())
+            codes = wse_views.gather(views[prefix + "expert_input_q"])[0, :rows]
+            scales = wse_views.gather(views[prefix + "expert_input_s"])[0, :rows]
+            expected = ffn_case.golden.expert_rows(inputs, slot, codes, scales)
+            fields = ("expert_full_q", "expert_full_s", "result")
+            for field, kind, reference in zip(fields, ("codes", "scales", "result"), expected, strict=True):
+                for observed in actual[prefix + field].values():
+                    verdict = ffn_case.golden.measure(observed[:rows], reference, kind)
+                    assert verdict["passed"], (slot, field, verdict)
+                    np.testing.assert_array_equal(observed[rows:], 0)
+    finally:
+        binding["batch"].close()
+        worker.unregister(entry)
+    assert retained.isdisjoint(worker._fixed_allocations)

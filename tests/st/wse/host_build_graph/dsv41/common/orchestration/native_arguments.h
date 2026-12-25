@@ -10,34 +10,33 @@
  */
 #pragma once
 #include "orchestration_api.h"
+#include <array>
 #include <initializer_list>
 #include <memory>
+#include <vector>
 
 namespace dsv41::orchestration {
-struct NativeArguments {
-    ChipTaskArgs value;
-    std::vector<simpler::hbg::Tensor> tensors;
-    std::vector<uint32_t> windows;
-    explicit NativeArguments(uint32_t count) :
-        tensors(count),
-        windows(count, UINT32_MAX) {
-        if (count > CHIP_MAX_TENSOR_ARGS) throw std::invalid_argument("native Tensor capacity exceeded");
-    }
-    [[gnu::noinline]] void tensor(
-        uint32_t index, const ChipTaskArgs &root, uint32_t window, uint64_t offset, DataType dtype,
-        std::initializer_list<uint32_t> shape, std::initializer_list<uint32_t> stride, TensorArgType tag
+class ViewBuilder {
+public:
+    explicit ViewBuilder(uint32_t count) :
+        tensors(count) {}
+
+    template <class Args>
+    void tensor(
+        uint32_t index, const Args &root, uint32_t window, uint64_t offset, DataType dtype,
+        std::initializer_list<uint32_t> shape, std::initializer_list<uint32_t> stride, TensorArgType
     ) {
         if (index >= tensors.size() || window >= uint32_t(root.tensor_count()) || shape.size() != stride.size() ||
             !shape.size() || shape.size() > 5)
-            throw std::invalid_argument("invalid native Tensor binding");
-        const auto &source = root.tensor(window).ref();
+            throw std::invalid_argument("invalid orchestration view");
         uint64_t extent = 1;
         auto step = stride.begin();
         for (auto dimension : shape) {
             if (!dimension || !*step || uint64_t(dimension - 1) * *step > UINT64_MAX - extent)
-                throw std::invalid_argument("invalid native Tensor shape or stride");
+                throw std::invalid_argument("invalid orchestration view shape");
             extent += uint64_t(dimension - 1) * *step++;
         }
+        const auto &source = root.tensor(window).ref();
         uint64_t capacity = 1;
         for (int dimension = source.ndims - 1; dimension >= 0; --dimension) {
             if (source.strides[dimension] != capacity)
@@ -45,74 +44,154 @@ struct NativeArguments {
             capacity *= source.shapes[dimension];
         }
         const auto width = get_element_size(dtype);
-        if (source.dtype != DataType::UINT8 || !source.ndims || !width || offset > capacity ||
-            extent > (capacity - offset) / width)
-            throw std::invalid_argument("native Tensor exceeds actual window");
-        tensors[index].copy(
-            simpler::hbg::make_tensor_strided(
-                reinterpret_cast<void *>(source.buffer.addr + source.start_offset + offset), shape.begin(),
-                stride.begin(), shape.size(), dtype
-            )
+        if (source.dtype != DataType::UINT8 || !width || offset > capacity || extent > (capacity - offset) / width)
+            throw std::invalid_argument("orchestration view exceeds its root window");
+        tensors[index] = simpler::hbg::make_tensor_strided(
+            reinterpret_cast<void *>(source.buffer.addr + source.start_offset + offset), shape.begin(), stride.begin(),
+            shape.size(), dtype
         );
-        windows[index] = window;
-        add(index, tag);
     }
-    void tensor_ref(uint32_t index, const ChipTaskArgs &root, uint32_t window, TensorArgType tag) {
+
+    struct Slot {
+        const simpler::hbg::Tensor &tensor;
+        const simpler::hbg::Tensor &ref() const { return tensor; }
+    };
+    Slot tensor(uint32_t index) const {
+        if (index >= tensors.size()) throw std::invalid_argument("orchestration view index out of range");
+        return Slot{tensors[index]};
+    }
+    template <class Args>
+    void tensor_ref(uint32_t index, const Args &root, uint32_t window, TensorArgType tag) {
         if (index >= tensors.size() || window >= uint32_t(root.tensor_count()))
-            throw std::invalid_argument("invalid native retained argument");
-        tensors[index].copy(root.tensor(window).ref());
-        windows[index] = window;
-        add(index, tag);
+            throw std::invalid_argument("invalid orchestration retained view");
+        tensors[index] = root.tensor(window).ref();
     }
-    void add(uint32_t index, TensorArgType tag) {
-        switch (tag) {
-        case TensorArgType::INPUT:
-            value.add_input(tensors[index]);
-            break;
-        case TensorArgType::INOUT:
-            value.add_inout(tensors[index]);
-            break;
-        case TensorArgType::OUTPUT_EXISTING:
-            value.add_output(tensors[index]);
-            break;
-        case TensorArgType::NO_DEP:
-            value.add_no_dep(tensors[index]);
-            break;
-        default:
-            throw std::invalid_argument("native arguments require preallocated views");
-        }
-    }
-    [[gnu::noinline]] void verify(const ChipTaskArgs &root, uint64_t expected) const {
-        if (value.has_error()) throw std::invalid_argument("invalid direct native arguments");
-        uint64_t signature = 0xcbf29ce484222325ull;
-        auto word = [&](uint64_t v) {
-            signature = (signature ^ v) * 0x100000001b3ull;
-        };
-        word(value.tensor_count());
-        word(value.scalar_count());
-        for (int32_t i = 0; i < value.tensor_count(); ++i) {
-            const auto &tensor = value.tensor(i).ref();
-            const auto address = tensor.buffer.addr + tensor.start_offset * get_element_size(tensor.dtype);
-            const auto window = windows[i];
-            if (window >= uint32_t(root.tensor_count())) throw std::invalid_argument("unbound actual Tensor");
-            const auto &base = root.tensor(window).ref();
-            word(window);
-            const auto start = base.buffer.addr + base.start_offset * get_element_size(base.dtype);
-            if (address < start) throw std::invalid_argument("native Tensor precedes bound root");
-            word(address - start);
-            word(static_cast<uint64_t>(tensor.dtype));
-            word(static_cast<uint64_t>(value.tag(i)));
-            word(tensor.ndims);
-            for (uint32_t dimension = 0; dimension < tensor.ndims; ++dimension)
-                word(tensor.shapes[dimension]);
-            for (uint32_t dimension = 0; dimension < tensor.ndims; ++dimension)
-                word(tensor.strides[dimension]);
-        }
-        std::vector<uint64_t> scalars(value.scalar_count());
-        value.pack_scalars(scalars.data());
-        for (auto scalar : scalars)
-            word(scalar);
-        if (signature != expected) throw std::invalid_argument("direct native Args differ from original Host bindings");
-    }
+
+private:
+    std::vector<simpler::hbg::Tensor> tensors;
 };
+
+// A generated view is an orchestration-local descriptor.  It never becomes a
+// ChipTaskArgs and therefore cannot consume another public ABI slot.
+struct ViewDesc {
+    uint8_t source_kind = 0;  // 0 = physical SRAM window + offset, 1 = passthrough (e.g. GM home)
+    uint16_t window = 0;
+    uint64_t offset = 0;
+    DataType dtype = DataType::UINT8;
+    TensorArgType tag = TensorArgType::INPUT;
+    uint8_t ndims = 0;
+    std::array<uint32_t, 5> shape{};
+    std::array<uint32_t, 5> stride{};
+};
+
+class RootViewArguments {
+public:
+    RootViewArguments(
+        const ChipTaskArgs &root, std::vector<simpler::hbg::Tensor> tensors, const uint64_t *scalars,
+        uint32_t scalar_count
+    ) :
+        root_(&root),
+        descs_(nullptr),
+        tensors_(std::move(tensors)),
+        scalars_(scalars),
+        scalar_count_(scalar_count) {}
+
+    template <class Args>
+    RootViewArguments(
+        const Args &root, const ViewDesc *descs, uint32_t tensor_count, const uint64_t *scalars, uint32_t scalar_count
+    ) :
+        root_(&extract_root(root)),
+        descs_(descs),
+        tensors_(tensor_count),
+        scalars_(scalars),
+        scalar_count_(scalar_count) {
+        init_views(root);
+    }
+
+    template <class Args>
+    RootViewArguments(
+        const Args &root, std::vector<ViewDesc> owned_descs, const uint64_t *scalars, uint32_t scalar_count
+    ) :
+        root_(&extract_root(root)),
+        owned_descs_(std::move(owned_descs)),
+        descs_(owned_descs_.data()),
+        tensors_(owned_descs_.size()),
+        scalars_(scalars),
+        scalar_count_(scalar_count) {
+        init_views(root);
+    }
+
+    struct TensorSlot {
+        const simpler::hbg::Tensor &tensor;
+        const simpler::hbg::Tensor &ref() const { return tensor; }
+    };
+
+    TensorSlot tensor(uint32_t index) const {
+        if (index >= tensors_.size()) throw std::invalid_argument("generated native view index out of range");
+        return TensorSlot{tensors_[index]};
+    }
+    const ViewDesc &desc(uint32_t index) const {
+        if (!descs_ || index >= tensors_.size())
+            throw std::invalid_argument("generated native view descriptor out of range");
+        return descs_[index];
+    }
+    TensorArgType tag(uint32_t index) const { return desc(index).tag; }
+    uint32_t tensor_count() const { return static_cast<uint32_t>(tensors_.size()); }
+    uint32_t scalar_count() const { return scalar_count_; }
+    template <class T>
+    T scalar(uint32_t index) const {
+        if (index >= scalar_count_) throw std::invalid_argument("generated native scalar index out of range");
+        return static_cast<T>(scalars_[index]);
+    }
+    const ChipTaskArgs &root() const { return *root_; }
+
+private:
+    template <class Args>
+    void init_views(const Args &root) {
+        for (uint32_t index = 0; index < tensors_.size(); ++index) {
+            const auto &desc = descs_[index];
+            if (desc.window >= uint32_t(root.tensor_count()) || !desc.ndims || desc.ndims > 5)
+                throw std::invalid_argument("invalid generated native view descriptor");
+            if (desc.source_kind == 1) {
+                tensors_[index] = root.tensor(desc.window).ref();
+                continue;
+            }
+            const auto &source = root.tensor(desc.window).ref();
+            uint64_t extent = 1;
+            for (uint32_t dimension = 0; dimension < desc.ndims; ++dimension) {
+                if (!desc.shape[dimension] || !desc.stride[dimension] ||
+                    uint64_t(desc.shape[dimension] - 1) * desc.stride[dimension] > UINT64_MAX - extent)
+                    throw std::invalid_argument("invalid generated native view shape");
+                extent += uint64_t(desc.shape[dimension] - 1) * desc.stride[dimension];
+            }
+            uint64_t capacity = 1;
+            for (int dimension = source.ndims - 1; dimension >= 0; --dimension) {
+                if (source.strides[dimension] != capacity)
+                    throw std::invalid_argument("native root window must be contiguous bytes");
+                capacity *= source.shapes[dimension];
+            }
+            const auto width = get_element_size(desc.dtype);
+            if (source.dtype != DataType::UINT8 || !width || desc.offset > capacity ||
+                extent > (capacity - desc.offset) / width)
+                throw std::invalid_argument("generated native view exceeds its root window");
+            tensors_[index] = simpler::hbg::make_tensor_strided(
+                reinterpret_cast<void *>(source.buffer.addr + source.start_offset + desc.offset), desc.shape.data(),
+                desc.stride.data(), desc.ndims, desc.dtype
+            );
+        }
+    }
+
+    static const ChipTaskArgs &extract_root(const ChipTaskArgs &root) { return root; }
+    static const ChipTaskArgs &extract_root(const RootViewArguments &views) { return views.root(); }
+
+    const ChipTaskArgs *root_;
+    std::vector<ViewDesc> owned_descs_;
+    const ViewDesc *descs_;
+    std::vector<simpler::hbg::Tensor> tensors_;
+    const uint64_t *scalars_;
+    uint32_t scalar_count_;
+};
+
+using RootView = RootViewArguments;
+using RootViewPtr = std::unique_ptr<RootViewArguments>;
 }  // namespace dsv41::orchestration

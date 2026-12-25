@@ -56,20 +56,13 @@ python -m pytest tests/st/wse/host_build_graph/test_hardware_profile.py \
   --platform wsesim --device 0 --max-parallel 1 --require-pto-isa
 ```
 
-DSv4.1 operator cases, including full-size Q `routes_default`, use this 30-Core model.
-Four Devices provide 120 resident owners. The default eight query rows follow
-the 8×15 LI groups: each query owns three adjacent columns, and stripe rank
-walks down a column before the next column. For Q, owner `o` on the full die selects the
-child and local Block with `divmod(o, 30)`. An 8-Core or 80-Core scope uses
-`(o % 4, o // 4)`. The [DSv4.1 placement rows](../host_build_graph/dsv41/README.md)
-map each child’s local Blocks to physical Cores. Leave `DSV41_PROFILE` unset so the fixture builds this
-configuration. A supplied profile must match its hardware and binary hashes.
+DSv4.1 uses the standard 144-Core profile on one L2 Device. The full-size
+Q case has 120 logical owners arranged in eight ordered LI groups of 15
+stripes. The default physical Core for owner `o` is
+`36 * (o // 30) + o % 30`. See the
+[DSv4.1 placement rules](../host_build_graph/dsv41/README.md).
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/q \
-  --platform wsesim --manual include --runtime host_build_graph --device 0-3 \
-  --basetemp /tmp/wse-q-pytest
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/q/test_q.py \
+  -k routes_default --platform wsesim --manual include --runtime host_build_graph --device 0
 ```
-
-The Q runner verifies Core29 is available and Core30 is rejected. Other
-DSv4.1 operator cases select the same 30-Core profile.

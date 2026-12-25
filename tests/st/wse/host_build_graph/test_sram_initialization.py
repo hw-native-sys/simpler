@@ -301,3 +301,57 @@ def test_resident_weights_across_core_boundaries(st_device_ids, st_platform):
             assert actual == reference
             memory.free_local(fresh)
         memory.free_local(resident)
+
+
+@pytest.mark.device_count(1)
+def test_direct_sram_wait_and_replay(st_device_ids, st_platform):
+    with ExitStack() as stack:
+        report, gate = os.pipe(), os.pipe()
+        for fd in report + gate:
+            stack.callback(os.close, fd)
+        device = st_device_ids[0]
+        worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=device)
+        stack.callback(worker.close)
+        signature = [D.IN, D.INOUT] + [D.SCALAR] * 3
+        entry = worker.register(
+            build_callable(
+                st_platform,
+                Path(__file__).parent / "shared_sync/kernels",
+                "reuse_orchestration.cpp",
+                signature,
+                [("reuse_copy.cpp", signature)],
+            )
+        )
+        worker.init()
+        memory = worker.device_memory()
+        frame = memory.alloc_local([2], shape=(2048,), dtype=DataType.UINT8)[0]
+        with SramBinding(worker) as batch:
+            batch.callback(memory.free_local, [frame])
+            (_, args), (_, _, payload) = prepare_copy(batch, frame, 0, device, 2, 64, report[1], gate[0])
+        previous = None
+        for _ in range(2):
+            run = batch.launch(entry, args)
+            try:
+                with selectors.DefaultSelector() as poller:
+                    poller.register(report[0], selectors.EVENT_READ)
+                    assert poller.select(30)
+                assert struct.unpack("<IIQ", os.read(report[0], 16))[0] == 1
+                with pytest.raises(TimeoutError):
+                    batch.wait(run, timeout=0)
+                if previous is not None:
+                    with pytest.raises(ValueError):
+                        batch.wait(previous)
+                with pytest.raises(RuntimeError):
+                    batch.close()
+                with pytest.raises(RuntimeError):
+                    batch.launch(entry, args)
+                with pytest.raises(RuntimeError, match="in-flight"):
+                    memory.free_local([frame])
+            finally:
+                os.write(gate[1], b"G")
+                batch.wait(run, timeout=90)
+            assert struct.unpack("<IIQ", os.read(report[0], 16))[0] == 2
+            batch.wait(run)
+            previous = run
+            assert copy_out(worker, frame, 2048)[1280:1792] == payload
+        batch.close()

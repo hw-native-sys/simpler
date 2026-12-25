@@ -9,7 +9,7 @@
 
 """Pending operand binding for the shared L0 input and output subgraphs."""
 
-from .....common.deployment import core_lists
+from .....common.topology import placement_override
 from .....common.workspace import allocate_workspaces
 from .....operators.ffn import program as ffn
 from .....operators.gate import program as gate
@@ -48,7 +48,7 @@ def validate_stage_placements(stage_placements):
             raise ValueError(f"unsupported output stage placement: {name}")
         if placement is None:
             raise ValueError(f"{name} requires explicit placement rows")
-        rows[name] = core_lists(placement, counts[name])
+        rows[name] = placement_override(placement)
     return rows
 
 
@@ -65,21 +65,16 @@ def output_bindings(binding, *, observe_dispatch=False):
 def bind_output_ffn(binding, *, projection_group=5, hc_group=6, score_group=3, local_packets=False):
     """Bind the shared tail stages without encoding or uploading Host payloads."""
     stages = binding.stages
+    abi = binding.bindings
     allocate_workspaces(
         binding.batch, stages["wo_input"], stages["hc_ffn"], bytes_per_stage=binding.workspace_bytes_per_stage
     )
-    binding.bindings.add("wo_input", wo_input.arguments(stages["wo_input"], group_id=0, local_packets=local_packets))
-    binding.bindings.add("wo", wo.arguments(stages["wo_projection"], group_id=projection_group))
+    abi.add("wo_input", wo_input.stage_views(stages["wo_input"], group_id=0, local_packets=local_packets))
+    abi.add("wo", wo.arguments(stages["wo_projection"], group_id=projection_group))
     # Gate and FFN share the full-die Group with the MLA broadcasts.
-    for name, module, groups in (
-        ("hc_ffn", hc_ffn, dict(group_id=hc_group)),
-        ("gate", gate, dict(group_ids=(score_group, FRONT_GROUPS[1]))),
-        ("ffn", ffn, dict(group_ids=(FRONT_GROUPS[1],))),
-    ):
-        binding.bindings.add(
-            name,
-            [module.arguments(stages[name], child, **groups) for child in range(4)],
-        )
+    abi.add("hc_ffn", hc_ffn.arguments(stages["hc_ffn"], group_id=hc_group))
+    abi.add("gate", gate.stage_views(stages["gate"], group_ids=(score_group, FRONT_GROUPS[1])))
+    abi.add("ffn", ffn.stage_views(stages["ffn"], group_ids=(FRONT_GROUPS[1],)))
     return stages["ffn"]
 
 
@@ -89,4 +84,5 @@ def prepare(binding):
     binding.bindings.add("front", stages["front"]["bindings"])
     binding.bindings.add("swa", stages["swa"]["bindings"])
     bind_output_ffn(binding)
+    binding.bindings.seal(binding.batch, dependencies=stages["front"]["dependencies"])
     return binding

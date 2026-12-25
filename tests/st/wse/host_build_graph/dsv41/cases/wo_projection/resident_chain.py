@@ -14,20 +14,17 @@ independent original CPU references and never return to the device as inputs.
 """
 
 import json
-import os
 from pathlib import Path
 
 import numpy as np
 from simpler import Worker
-from simpler.task_interface import CallConfig, ChipCallable
+from simpler.task_interface import CallConfig
 from simpler.wse import SramBinding
-
-from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.runtime_builder import RuntimeBuilder
 
 from ...common.fixed_global_regions import native_span
 from ...common.host_binding import tensor_endpoint
 from ...common.orchestration.native_arguments import NativeBindings
+from ...common.topology import CORES, physical_core_id, region_owner
 from ...common.workspace import allocate_workspaces
 from ...operators.hc_ffn import program as hc_program
 from ...operators.wo_input import program as input_program
@@ -35,11 +32,8 @@ from ...operators.wo_projection import program as wo_program
 from ..common.inputs import Tensor
 from ..common.native_validation import read
 from ..hc_ffn import golden as hc_golden
-from ..hc_ffn.audit import audit as check_hc
 from ..wo_input import golden as input_golden
-from ..wo_input.audit import audit as check_pack
 from . import golden as wo_golden
-from .audit import check
 from .runner import _check_reduce_scatter
 
 CASE = "finite_resident_chain"
@@ -54,37 +48,27 @@ def _collect(worker, module, deployment, fields):
 
 
 def _chain(worker, platform, work, bindings, children, batch, config, arguments):
-    header = bindings.generate(work / "chain")
-    binary = KernelCompiler(platform).compile_orchestration(
-        "host_build_graph",
-        str(Path(__file__).with_name("orchestration.cpp")),
-        build_dir=header.parent,
-        extra_include_dirs=[str(header.parent)],
-    )
-    program = ChipCallable.build(
-        signature=bindings.signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=children,
+    program = bindings.compile_callable(
+        platform, Path(__file__).with_name("orchestration.cpp"), work / "chain", children
     )
     handle = worker.register(program)
-
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, arguments, config, workers=[0, 1, 2, 3])
-
-    batch.launch(root).wait(timeout=600)
-    worker.unregister(handle)
+    try:
+        batch.wait(batch.launch(handle, arguments[0], config), timeout=600)
+    finally:
+        worker.unregister(handle)
 
 
 def _arenas(worker, first, second, third):
-    result = {}
-    for name, binding in (("wo_input", first), ("wo_projection", second)):
-        result[name] = tuple(
+    result = {
+        "wo_input": tuple(
+            (0, core, address.base, address.nbytes)
+            for core, address in zip(first["cores"], first["windows"], strict=True)
+        ),
+        "wo_projection": tuple(
             (child, core, address.base, address.nbytes)
-            for child, row in enumerate(binding["windows"])
-            for core, address in zip(binding["cores"][child][: len(row)], row, strict=True)
-        )
+            for (child, core), address in zip(second["placement"], second["windows"], strict=True)
+        ),
+    }
     frames = []
     for (child, core), tensor in zip(third["placement"], third["rank_frames"], strict=True):
         endpoint = tensor_endpoint(
@@ -138,21 +122,11 @@ def _hc_check(actual, reference_inputs):
 
 
 def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending producer views across reused stages.
-    work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3), remapped=False
+    work, *, platform="wsesim", chip_level=0, device_ids=(0,), remapped=False
 ):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
+    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_ids[0])
     try:
         children = [
             (26, input_program.build_core(platform, build_dir=work / "pack")),
@@ -167,10 +141,16 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
         first = second = third = None
         arena_history = None
 
-        def placement(count, shift):
+        cores = tuple(physical_core_id(owner) for owner in range(CORES))
+
+        def placement(shift):
             if not remapped:
                 return None
-            return tuple(tuple((7 * i + shift + child) % 30 for i in range(count)) for child in range(4))
+            return tuple(
+                cores[region_owner(panel, (7 * local + shift + panel) % 30)]
+                for panel in range(4)
+                for local in range(30)
+            )
 
         for repetition in range(2):
             config = CallConfig()
@@ -179,10 +159,10 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
             original = _finite_inputs(repetition)
             with SramBinding(worker) as batch:
                 first = input_program.prepare(
-                    worker, original, batch=batch, device_ids=device_ids, placement=placement(30, 1)
+                    worker, original, batch=batch, device_ids=device_ids, placement=placement(1)
                 )
                 second = wo_program.prepare(
-                    worker, weights, pending=first, batch=batch, device_ids=device_ids, placement=placement(20, 5)
+                    worker, weights, pending=first, batch=batch, device_ids=device_ids, placement=placement(5)
                 )
                 attention_binding = wo_program.resident_outputs(second)["attention_out"]
                 third = hc_program.prepare(
@@ -190,10 +170,15 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                     dict(hc_fixture, projection=second),
                     batch=batch,
                     device_ids=device_ids,
-                    placement=placement(20, 11),
+                    placement=placement(11),
                 )
                 assert "workspace" not in first and "workspace" not in third
                 allocate_workspaces(batch, first, third)
+                bindings = NativeBindings(worker, device_ids, core_ids=cores)
+                bindings.add("pack", input_program.stage_views(first, group_id=6))
+                bindings.add("wo", wo_program.arguments(second, group_id=7))
+                bindings.add("hc", hc_program.arguments(third, group_id=0))
+                arguments = bindings.seal(batch)
             assert sorted(r for r in second["projections"] if r is not None) == list(range(64))
             for slot, rank in enumerate(second["projections"]):
                 if rank is None:
@@ -204,21 +189,21 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                     assert native_span(second["operands"][slot][i]) == (endpoint.address.base, endpoint.nbytes)
             for source, endpoint in zip(third["sources"], attention_binding["endpoints"], strict=True):
                 assert native_span(source) == (endpoint.address.base, endpoint.nbytes)
-            for deployment, count, shift in ((first, 30, 1), (second, 20, 5), (third, 20, 11)):
-                expected = placement(count, shift) or (tuple(range(count)),) * 4
-                for child, row in enumerate(expected):
-                    assert tuple(core for c, core in deployment["placement"] if c == child) == row
-            bindings = NativeBindings(worker, device_ids)
-            bindings.add("pack", input_program.arguments(first, group_id=6))
-            bindings.add("wo", wo_program.arguments(second, group_id=7))
-            bindings.add("hc", [hc_program.arguments(third, c, group_id=0) for c in range(4)])
-            arguments = bindings.arguments()
-            audits = dict(
-                pack=check_pack(first, arguments, bindings.records["pack"]),
-                wo=check(worker, second, arguments, producer=first, records=bindings.records["wo"]),
-                hc=check_hc(third, arguments, bindings.records["hc"]),
+            transfer_bytes = sum(
+                first["outputs"][name][rank].nbytes
+                for slot, rank in enumerate(second["projections"])
+                if rank is not None
+                for name in ("codes", "scales")
+                if second["placement"][slot][1] != first["outputs"][name][rank].core
             )
-            assert bool(audits["wo"]["activation_transfer_bytes"]) == remapped
+            assert bool(transfer_bytes) == remapped == second["exchange"]
+            for deployment, count, shift in ((first, 30, 1), (second, 20, 5), (third, 20, 11)):
+                layout = placement(shift) or cores
+                expected = {
+                    core for panel in range(4) for core in layout[region_owner(panel, 0) : region_owner(panel, count)]
+                }
+                assert {core for _, core in deployment["placement"]} == expected
+            config.enable_dep_gen = True
             _chain(worker, platform, work, bindings, children, batch, config, arguments)
             packed = _collect(worker, input_program, first, {"codes": ("u1", (8, 4096)), "scales": ("u1", (8, 128))})
             expected_packed = input_golden.reference(original)
@@ -267,6 +252,7 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                 np.testing.assert_array_equal(replica, statistics[0])
             hc_evidence = dict(precision=hc_precision, statistics_replicas=80)
             batch.close()
+            assert not worker._fixed_allocations
             evidence.append(
                 dict(
                     repetition=repetition,
@@ -275,7 +261,7 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                     wo_projection=wo_evidence,
                     hc_ffn=hc_evidence,
                     arenas=actual_arenas,
-                    audits=audits,
+                    activation_transfer_bytes=transfer_bytes,
                     completion_order=[
                         "WO task depends on WO-input task in one Host graph",
                         "HC task depends on WO task in the same graph",
@@ -287,27 +273,40 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
         return dict(case=CASE, status="PASS", repetitions=2, evidence=evidence)
     finally:
         worker.close()
-        RuntimeBuilder._LIB_DIR = previous
 
 
-def check_completed_chain(worker, devices, work):
+def check_completed_chain(worker, devices, work, *, different_cores=False):
     """Exercise separate Run lifetimes with owner order different from physical order."""
 
-    def launch(module, stage, group, name):
-        build = work / name
-        build.mkdir()
-        program = module.build(build_dir=build)
-        run, handles = module.launch(worker, program, stage, group_id=group)
-        run.wait(timeout=600)
-        for handle in handles:
+    def launch(module, stage, name):
+        directory = work / name
+        if module is input_program:
+            handle = worker.register(module.build(build_dir=directory, attention_count=len(stage["attention"])))
+        elif module is wo_program:
+            handle = worker.register(module.build(stage, build_dir=directory))
+        else:
+            handle = module.register_device(module.build(build_dir=directory), stage)
+        try:
+            launch = module.launch if module is wo_program else module.launch_device
+            stage["batch"].wait(launch(worker, handle, stage), timeout=600)
+        finally:
             worker.unregister(handle)
 
     original = _finite_inputs(1)
     weights = wo_golden.make_inputs("native_grouped_projection")
-    first = input_program.prepare(worker, original, device_ids=devices)
-    launch(input_program, first, 6, "pack")
-    second = wo_program.prepare(worker, weights, device_ids=devices, pending=first)
-    launch(wo_program, second, 7, "projection")
+    cores = tuple(physical_core_id(owner) for owner in range(CORES))
+    placement = (*cores[60:], *cores[:60])
+    first = input_program.prepare(
+        worker, original, device_ids=devices, placement=None if different_cores else placement
+    )
+    launch(input_program, first, "pack")
+    if different_cores:
+        placement = (143, *cores[1:])
+        assert any(ep.core == 0 for ep in input_program.output_bindings(worker, first)["codes"])
+    second = wo_program.prepare(worker, weights, device_ids=devices, pending=first, placement=placement)
+    launch(wo_program, second, "projection")
+    if different_cores:
+        assert any(ep.core == 143 for ep in wo_program.output_bindings(worker, second)["attention_out"])
     packed = input_golden.reference(original)
     for name, width in (("codes", 4096), ("scales", 128)):
         for rank, endpoint in enumerate(first["outputs"][name]):
@@ -320,7 +319,7 @@ def check_completed_chain(worker, devices, work):
     expected = wo_golden.compute(**wo_golden.logical_inputs(ref))
     hc = hc_golden.make_inputs("fixed_batch")
     third = hc_program.prepare(worker, dict(hc, projection=second), device_ids=devices)
-    launch(hc_program, third, 0, "post")
+    launch(hc_program, third, "post")
     actual = _collect(worker, wo_program, second, {"attention_out": ("bf16", (8, 64))})["attention_out"]
     _check_reduce_scatter(worker, second, actual)
     assert wo_golden.compare_output(actual.transpose(1, 0, 2).reshape(8, 5120), expected)["passed"]

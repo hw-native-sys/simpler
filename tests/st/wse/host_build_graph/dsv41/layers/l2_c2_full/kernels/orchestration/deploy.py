@@ -12,10 +12,12 @@
 from dataclasses import dataclass, field
 
 import numpy as np
+from simpler.task_interface import TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions, indexer_qw
-from .....common.deployment import LI_GROUPS, core_lists
+from .....common.deployment import FA_GROUPS, LI_GROUPS
 from .....common.index_cache_binding import index_target_spans
+from .....common.topology import physical_core_id, placement_override
 from .....operators.retrieval.kernels.orchestration import deploy as retrieval
 from .....operators.retrieval.kernels.orchestration import layout
 from .....operators.sparse_attn.kernels.orchestration import deploy as attention
@@ -30,7 +32,7 @@ def pool_offset(inputs):
 
 def check_pool(worker, inputs):
     """An already accepted L2 pool must survive every rejected replacement."""
-    window = worker.device_memory(worker_id=0).get_base_addr(memory="global")
+    window = worker.device_memory().get_base_addr(memory="global")
     offset = pool_offset(inputs)
     nbytes = np.asarray(inputs["attention"]["pool"]).nbytes
     if type(offset) is not int or offset < 0 or offset + nbytes > window.nbytes:
@@ -62,6 +64,7 @@ class ScanLayout:
     fixed_receivers: bool
     q_placement: tuple | None
     remapped: bool
+    receiver_core_ids: tuple | None = None
 
 
 def plan_layout(options, placements):
@@ -72,36 +75,49 @@ def plan_layout(options, placements):
     for name in ("q", "scan", "attention"):
         if name in placements and placements[name] is None:
             raise ValueError(f"{name} requires explicit placement rows")
-    q = core_lists(placements["q"], 30) if "q" in placements else None
-    scan = core_lists(placements["scan"], 30) if "scan" in placements else None
-    receivers = attention.placement_rows(placement=placements.get("attention"))
+    q = placement_override(placements.get("q"))
+    scan = placement_override(placements.get("scan"))
+    if q is not None and scan is not None and q != scan:
+        raise ValueError("explicit Scan placement differs from the actual Q and W owners")
+    q = q if q is not None else scan
+    receiver_core_ids = placement_override(placements.get("attention"))
+    receivers = tuple(
+        tuple(physical_core_id(o, receiver_core_ids) for group in FA_GROUPS[i : i + 4] for o in group)
+        for i in range(0, 16, 4)
+    )
     fixed = "attention" in placements
     cache = frozenset((0, i) for i in range(8))
     slots, sites, rows, merges = [], [], [], []
     for t, owners in enumerate(LI_GROUPS):
-        child, token = divmod(t, 2)
-        row = tuple(q[child][r % 30] if q else r % 30 for r in owners)
-        if scan is not None:
-            pinned = scan[child][15 * token : 15 * (token + 1)]
-            if q is not None and pinned != row:
-                raise ValueError("explicit Scan placement differs from the actual Q and W owners")
-            row = pinned
-        original = tuple((child, c) for c in row)
+        panel, token = divmod(t, 2)
+        child = 0
+        original = tuple((0, physical_core_id(r, q)) for r in owners)
         fragments = layout.partition((start + t + 1) // 2)
         positions, merge = layout.choose_sites(
             original,
             fragments,
             cache,
             pinned=q is not None or scan is not None,
-            receivers=tuple((child, c) for c in receivers[child][10 * token : 10 * (token + 1)]),
+            receivers=tuple((child, c) for c in receivers[panel][10 * token : 10 * (token + 1)]),
             fixed_receivers=fixed,
         )
         slots.append(original)
         sites.append(positions)
         rows.append(tuple(f.rows for f in fragments))
         merges.append(merge)
+    retrieval.check_scan_groups(sites, layer_barrier=True)
     return ScanLayout(
-        start, tuple(slots), tuple(sites), tuple(rows), tuple(merges), cache, receivers, fixed, q, bool(placements)
+        start,
+        tuple(slots),
+        tuple(sites),
+        tuple(rows),
+        tuple(merges),
+        cache,
+        receivers,
+        fixed,
+        q,
+        bool(placements),
+        receiver_core_ids,
     )
 
 
@@ -232,6 +248,7 @@ class PreparedLayer:
     tasks: tuple
     held: object
     remapped: bool
+    receiver_core_ids: tuple | None = None
     submitted: object = None
     completed: tuple = ()
     terminals: Terminals | None = None
@@ -271,6 +288,7 @@ class PreparedLayer:
         self.held.require_live(worker)
         self.scan.validate()
         self.producer.binding.bindings.require_live(self.batch, self.tasks)
+        self.producer.binding.bindings.require_callable(handle)
 
 
 def _fixed_operands(cache):
@@ -286,6 +304,9 @@ def prepare_attention(binding, inputs, cache, index, placement):
     for stage in (cache, index):
         for name, args in stage.arguments.items():
             abi.add(name, args)
+    home = TaskArgs()
+    home.add_tensor(cache.main_cache["pool"]["home_tensors"][0], TensorArgType.INOUT)
+    abi.add("main_pool", (home,))
     plan = retrieval.plan_scan(
         binding.worker,
         dict(
@@ -296,6 +317,7 @@ def prepare_attention(binding, inputs, cache, index, placement):
             start=placement.start,
             publish_pages=True,
             history=inputs["index"]["history"],
+            core_ids=(placement.q_placement),
         ),
         mode=retrieval.RetrievalMode.C2,
         device_ids=binding.device_ids,
@@ -313,7 +335,8 @@ def prepare_attention(binding, inputs, cache, index, placement):
         ),
         device_ids=binding.device_ids,
         group_id=2,
-        placement=placement.receivers,
+        placement=(placement.receiver_core_ids),
+        publish=True,
     )
     abi.add("scan", scan.task_args)
     abi.add("attention", attended.task_args_by_device)

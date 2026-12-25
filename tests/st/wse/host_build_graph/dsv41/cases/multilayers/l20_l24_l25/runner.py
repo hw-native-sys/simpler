@@ -26,10 +26,10 @@ from ....multilayers.l20_l24_l25 import program
 from ....operators.ffn import program as ffn_program
 from ...common import measurement
 from ...common.combine import verify_combine
-from ...common.dispatch_counts import capture_counts, host_counts, single_dispatch
+from ...common.dispatch_counts import host_counts
 from ...common.layer_outputs import (
+    audit_layer_arguments,
     collect,
-    deploy_checked,
     measure_owner,
     tail_fields,
     verify_c1_fetch,
@@ -162,14 +162,15 @@ def verify_resident(binding, inputs):
     assert verify_scan_sources(binding.worker, scan, l20.outputs["index_cache"]) > 0
     pages = inputs[20].index["history"][0]
     for token, group in enumerate(LI_GROUPS):
-        child = token // 2
-        memory = binding.worker.device_memory(worker_id=child)
+        child = 0
+        memory = binding.worker.device_memory()
         for stripe, owner in enumerate(group):
             if 0 < stripe < 10:
                 verify_selection(binding, token, stripe)
-            args = scan.task_args[child]
-            first = 5 * (15 * (token % 2) + stripe)
-            location = dict(child=child, core=owner % 30, device_id=binding.device_ids[child])
+            args = scan.task_args
+            first = 5 * (15 * token + stripe)
+            core = scan.frames[token, stripe].site[1]
+            location = dict(child=child, core=core, device_id=binding.device_ids[child])
             local = tensor_endpoint(args.tensor(first + 4), memory, **location)
             assert same_span(local, l20.outputs["cand_pool"][owner])
             if (token, stripe) in scan.cache_sources:
@@ -183,11 +184,10 @@ def verify_resident(binding, inputs):
     pool = l20.outputs["main_cache"]["pool"]
     for layer in (l20, l24, l25):
         fa = layer.stages["attention"]
-        for child, args in enumerate(fa["tasks"]):
-            native = pool["home_tensors"][child]
-            actual = args.tensor(80)
-            assert actual.buffer == native.buffer and actual.byte_offset == native.byte_offset == pool["global_offset"]
-            assert tuple(actual.shapes) == tuple(pool["shape"])
+        native = pool["home_tensors"][0]
+        actual = fa["tasks"].tensor(320)
+        assert actual.buffer == native.buffer and actual.byte_offset == native.byte_offset == pool["global_offset"]
+        assert tuple(actual.shapes) == tuple(pool["shape"])
         readers = {key: row["pages"] for key, row in fa["endpoints"].items() if "pages" in row}
         assert set(readers) == set(l24.resident_inputs["page_bindings"])
         for key, ep in readers.items():
@@ -199,45 +199,65 @@ def verify_resident(binding, inputs):
 
 def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
     """Measure only native deployment, before the independent audits and rejection controls."""
-    launch = {}
+    captures = []
 
-    def deploy(*args, **options):
-        with (
-            measurement.collect(work, edge=True) as events,
-            patch.object(worker, "copy_from", side_effect=AssertionError("resident deployment read back Device data")),
-        ):
+    with (
+        measurement.collect(work, edge=True) as events,
+        patch.object(worker, "copy_from", side_effect=AssertionError("resident deployment read back Device data")),
+    ):
+        measured_submit = worker.submit
+
+        def observe(handle, args, config):
+            captures.append((config.output_prefix, args))
+            return measured_submit(handle, args, config)
+
+        with patch.object(worker, "submit", side_effect=observe):
             start = perf_counter_ns()
-            chain = program.deploy(*args, **options)
-            cleanup.callback(chain.close)
-            launch["deploy_ns"] = perf_counter_ns() - start
-        assert not events.failed, events.failed
-        assert [event["op"] for event in events.attempts] == ["submit", "submit_next_level_group", "wait"]
-        assert all(row["end_ns"] <= events.attempts[0]["start_ns"] for row in events if row["op"] == "h2d")
-        launch["events"] = events.attempts
-        return chain
-
-    binding = deploy_checked(deploy, worker, inputs, shared_root=True, **kwargs)
-    submit, group, wait = launch["events"]
-    assert submit["worker"] == id(worker) and group["workers"] == list(range(4))
-    assert submit["start_ns"] <= group["start_ns"] <= group["end_ns"] <= submit["end_ns"] <= wait["start_ns"]
-    assert submit["handle"] == wait["handle"] == id(binding.completion) and wait["finalized"]
+            binding = program.deploy(worker, inputs, **kwargs)
+            cleanup.callback(binding.close)
+            deploy_ns = perf_counter_ns() - start
+    assert not events.failed, events.failed
+    assert [event["op"] for event in events.attempts] == ["submit", "wait"]
+    assert all(row["end_ns"] <= events.attempts[0]["start_ns"] for row in events if row["op"] == "h2d")
+    submit_event, wait_event = events.attempts
+    assert submit_event["worker"] == id(worker)
+    assert submit_event["start_ns"] <= submit_event["end_ns"] <= wait_event["start_ns"]
+    assert submit_event["handle"] == wait_event["handle"] == id(binding.completion) and wait_event["finalized"]
     assert binding.completion.finalized and binding.runs == (binding.completion,)
+    assert len(captures) == 1
+    prefix, args = captures[0]
+    assert prefix == binding.layers[20].capture_prefix + "-layer"
+    binding.actual_prefix = prefix
     assert set(binding.layers) == {20, 24, 25}
+    capture = Path(prefix)
+    graph = json.loads((capture / "deps.json").read_text())
+    calendar = json.loads((capture / "calendar.json").read_text())
+    assert len(calendar["cores"]) == 144
+    assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 144
+    assert sum(stage["kernel_ids"][0] == 138 for stage in graph["tasks"]) == 2
+    assert sum(stage["kernel_ids"][0] == 134 for stage in graph["tasks"]) == 3
+    assert sum(stage["kernel_ids"][0] == 136 for stage in graph["tasks"]) == 3
     for number, layer in binding.layers.items():
         assert tuple(layer.runs) == layer.calls.completed == binding.runs
         assert layer.completion is binding.completion
         if number != 20:
             assert layer.resident_inputs["completion"] is binding.completion
-    counts = capture_counts(binding.actual_prefix)
-    counts.update(host_counts(work / "measurement.json"))
-    assert single_dispatch(counts, binding.device_ids) and counts["grouped"] == 1 and not counts["singles"]
-    assert (counts["tasks"], counts["blocks"]) == (241, 4936), counts
-    assert not counts["unmatched_addresses"]
+        layer.actual_roots = (args,)
+        audit_layer_arguments(layer, args, writes_pool=True)
+    counts = host_counts(work / "measurement.json")
+    assert counts["host_submissions"] == 1
+    assert counts["grouped"] == counts["singles"] == 0 and counts["h2d_calls"] > 0
     submission = dict(
-        owner_instance_id=submit["owner_instance_id"], run_id=submit["run_id"], callable_digest=group["callable_digest"]
+        owner_instance_id=submit_event.get("owner_instance_id"),
+        run_id=submit_event.get("run_id"),
+    )
+    launch = dict(
+        deploy_ns=deploy_ns,
+        events=events.attempts,
+        counts=counts,
+        submit_to_completion_ns=wait_event["end_ns"] - submit_event["start_ns"],
     )
     launch.update(check_chain(binding, submission))
-    launch.update(counts=counts, submit_to_completion_ns=wait["end_ns"] - submit["start_ns"])
     return binding, launch
 
 
@@ -252,7 +272,7 @@ def run_with_worker(
     built=None,
     config=None,
     pto_isa_root=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
 ):
     """Keep the chain live for controls and report Golden failures after cleanup."""
     work = Path(work)

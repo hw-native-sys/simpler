@@ -14,7 +14,7 @@
 #include "../../../../common/exchange/broadcast.h"
 #include "../../../../common/linx_core_context.h"
 using BF = __bf16;
-using Input = exchange::BroadcastPanels<BF, 8, 5120, 64>;
+using Input = exchange::BroadcastFlatViews<BF, 8, 5120, 64>;
 using Right = pto::SharedTile<pto::SharedMatrixRight<BF, 8, 64>>;
 using Sum = pto::CubeAccumulatorM32<float, 16, 8>;
 struct Sums {

@@ -24,7 +24,7 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from .. import fixed_global_regions as storage
-from ..host_binding import CORE_CAPACITY, core_words, pack_cores, registering
+from ..host_binding import PHYSICAL_CORES, core_words, physical_core_words, registering
 from ..peer_binding import Uploads
 from ..peer_binding import prepare_peers as bind_peers
 from ..tensor_transfer import reject_source_destination_overlaps
@@ -57,7 +57,7 @@ class Program:
                     worker.register(
                         ChipCallable.build(
                             signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT, D.IN, D.IN)]
-                            + [D.SCALAR] * (5 + core_words(CORE_CAPACITY)),
+                            + [D.SCALAR] * (5 + core_words(PHYSICAL_CORES)),
                             func_name="aicpu_orchestration_entry",
                             config_name="aicpu_orchestration_config",
                             binary=self.orchestration,
@@ -151,7 +151,7 @@ class Plan:
                     ):
                         args.add_tensor(tensor, tag)
                     chosen.append(core)
-                cores = pack_cores(chosen)
+                cores = physical_core_words(chosen, capacity=PHYSICAL_CORES)
                 for scalar in (
                     len(batch),
                     phase,
@@ -203,18 +203,20 @@ class Plan:
 
 
 def _group(operations):
-    by_child = {child: [] for child in range(4)}
+    by_child = {}
     for child, operation in operations:
-        by_child[child].append(operation)
-    batches = {child: [] for child in range(4)}
+        if type(child) is not int or child < 0:
+            raise ValueError("native exchange operations require non-negative child indices")
+        by_child.setdefault(child, []).append(operation)
+    batches = {child: [] for child in sorted(by_child)}
     for child, values in by_child.items():
         pending = []
         cores = set()
         for operation in values:
             core = operation[-1]
-            if type(core) is not int or not 0 <= core < CORE_CAPACITY:
+            if type(core) is not int or not 0 <= core < PHYSICAL_CORES:
                 raise ValueError("exchange core must fit the wire format")
-            if len(pending) == CORE_CAPACITY or core in cores:
+            if len(pending) == PHYSICAL_CORES or core in cores:
                 batches[child].append(tuple(pending))
                 pending = []
                 cores = set()
@@ -261,7 +263,7 @@ def _publications(uploads, sources, peers, memories, cursor):
 
 
 def prepare_publication(
-    worker, sources, memories, *, consumer_devices, global_offset, device_ids=(0, 1, 2, 3), source_indices=None
+    worker, sources, memories, *, consumer_devices, global_offset, device_ids=(0,), source_indices=None
 ):
     """Publish only declared source tables; dynamic reads stay in source kernels.
 
@@ -321,7 +323,7 @@ def _receiver_reads(group, sources, rank, reference, destination, data, memories
     ):
         raise ValueError("gather receiver rank or actual reference/destination ownership differs")
     if destination.device_id != device_ids[destination.child]:
-        raise ValueError("receiver physical Device differs from selected child binding")
+        raise ValueError("receiver physical Device differs from the selected Device")
     window = memories[destination.child].get_base_addr(coreid=destination.core)
     for endpoint in (reference, destination):
         relative = endpoint.address.base - window.base
@@ -382,7 +384,7 @@ def prepare(
     groups,
     memories,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     global_offset,
     group_base=0,
     local_barriers=True,
@@ -396,8 +398,16 @@ def prepare(
     All producer completion dependencies and all consumer acknowledgements must
     enclose Plan.launch before arena or GM reuse.
     """
-    if global_offset < 0 or global_offset % 64 or group_base not in (0, 4):
-        raise ValueError("native exchange requires aligned storage and one four-lane Group range")
+    devices = tuple(device_ids)
+    if (
+        global_offset < 0
+        or global_offset % 64
+        or group_base not in (0, 4)
+        or not memories
+        or len(memories) != len(devices)
+        or len(set(devices)) != len(devices)
+    ):
+        raise ValueError("native exchange requires aligned storage, matching Devices and one four-lane Group range")
     publications = []
     gathers = []
     cursor = global_offset
@@ -490,7 +500,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
     memories,
     *,
     members,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     global_offset,
     group_base=0,
     local_barriers=True,
@@ -511,6 +521,8 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
     receivers = tuple(receivers)
     memories = tuple(memories)
     devices = tuple(device_ids)
+    if not devices or len(memories) != len(devices) or len(set(devices)) != len(devices):
+        raise ValueError("native region exchange requires distinct Devices matching memory views")
     if not regions or group_base not in (0, 4) or global_offset < 0 or global_offset % 64:
         raise ValueError("region gather requires bounded regions and an aligned Group range")
     if len(receivers) != members or {rank for rank, _, _, _ in receivers} != set(range(members)):
@@ -570,7 +582,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         ):
             raise ValueError("region gather receiver/reference ownership differs")
         if destination.device_id != devices[destination.child]:
-            raise ValueError("receiver physical Device differs from child map")
+            raise ValueError("receiver physical Device differs from the selected Device")
         window = memories[destination.child].get_base_addr(coreid=destination.core)
         for endpoint in (reference, destination):
             relative = endpoint.address.base - window.base

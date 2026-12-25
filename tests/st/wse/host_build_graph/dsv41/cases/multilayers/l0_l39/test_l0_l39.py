@@ -18,10 +18,10 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler.orchestrator import Orchestrator
-from simpler.worker import Worker
+from simpler import Worker
 
-from tests.st.wse.build_profile import L25_CONFIG
+from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import fixture, with_index_history
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
@@ -40,7 +40,7 @@ pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
@@ -59,8 +59,8 @@ def _check_reuse(model, step, layer):
     """Short histories have identical IDs across generations. Check the actual readers."""
     fa = layer.stages["attention"]
     homes = model.caches[step.cache].main_cache["pool"]["home_tensors"]
-    for args, home in zip(fa["tasks"], homes, strict=True):
-        assert args.tensor(args.tensor_count() - 1) == home, step
+    tasks = fa["tasks"]
+    assert tasks.tensor(tasks.tensor_count() - 1) == homes[0], step
 
     scan = model.scans[step.selection]
     if step.family == "c1_reuse":
@@ -180,18 +180,50 @@ def _long_history(step, root):
     return inp
 
 
-def test_selection_generations(wse_layer_worker, st_device_ids, tmp_path):
+@pytest.fixture(scope="module")
+def wse_backbone_profile(tmp_path_factory):
+    selected = os.environ.get("DSV41_PROFILE")
+    if selected:
+        profile = json.loads(Path(selected).read_text())
+        if profile.get("config_sha256") == digest(L0_L39_CONFIG):
+            for path, sha in profile["binaries"].items():
+                if digest(path) != sha:
+                    raise ValueError("selected runtime binary differs from its recorded SHA256: " + path)
+            return profile
+    root = tmp_path_factory.mktemp("dsv41-l0-l39-144core")
+    return build_profile(L0_L39_CONFIG, root)
+
+
+@pytest.fixture
+def wse_backbone_worker(st_platform, st_device_ids, wse_backbone_profile):
+    previous = RuntimeBuilder._LIB_DIR
+    worker = None
+    try:
+        RuntimeBuilder._LIB_DIR = Path(wse_backbone_profile["lib_dir"])
+        worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+        worker.init()
+        assert worker.device_memory().get_base_addr(coreid=143).nbytes == (160 << 20) - (2 << 20)
+        yield worker
+    finally:
+        try:
+            if worker is not None:
+                worker.close()
+        finally:
+            RuntimeBuilder._LIB_DIR = previous
+
+
+def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
     """Use real rescans and inspect the KV records fetched by L37 on both halves of every head."""
-    worker = wse_layer_worker
     # Include SWA and C2 Full to supply the other branches of the compiled root.
     steps = tuple(schedule()[i] for i in (0, 2, 20, 24, 36, 37))
     remote = np.zeros((8, 3, 5120), np.float32)
     samples = ((_long_history(s, tmp_path / f"l{s.layer}"), remote) for s in steps)
+    worker = wse_backbone_worker
     with (
         patch.object(program, "schedule", return_value=steps),
         deploy(worker, samples, device_ids=st_device_ids, build_dir=tmp_path / "build") as model,
     ):
-        audit_sram(model, L25_CONFIG)
+        audit_sram(model, L0_L39_CONFIG)
         main = model.caches[20].main_cache
         pool = main["pool"]
         source = Endpoint(pool["addresses"][0], pool["nbytes"], 0, 0, st_device_ids[0])
@@ -216,7 +248,7 @@ def test_selection_generations(wse_layer_worker, st_device_ids, tmp_path):
                     np.testing.assert_array_equal(read(worker, ep, "u1", expected.shape), expected)
 
 
-def test_backbone(wse_layer_worker, st_device_ids):
+def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     steps = schedule()
     assert len(steps) == 40
     assert [s.layer for s in steps] == list(range(40))
@@ -230,9 +262,9 @@ def test_backbone(wse_layer_worker, st_device_ids):
         assert [s.family for s in group] == ["c1_full" if source == 20 else "c1_reindex"] + ["c1_reuse"] * 3
         assert all(s.cache == 20 and s.selection == source for s in group)
 
-    root = Path(os.environ["DSV41_MULTI_WORK"]) / "l0_l39"
+    root = Path(os.environ.get("DSV41_MULTI_WORK", str(tmp_path))) / "l0_l39"
     root.mkdir(parents=True, exist_ok=True)
-    worker = wse_layer_worker
+    worker = wse_backbone_worker
     sequential, local = Reference(), Reference()
     inputs = []
     records = []
@@ -249,33 +281,20 @@ def test_backbone(wse_layer_worker, st_device_ids):
 
     start = monotonic()
     with (
-        patch.object(Worker, "submit", autospec=True, side_effect=Worker.submit) as submit,
-        patch.object(
-            Orchestrator, "submit_next_level", autospec=True, side_effect=Orchestrator.submit_next_level
-        ) as single,
-        patch.object(
-            Orchestrator, "submit_next_level_group", autospec=True, side_effect=Orchestrator.submit_next_level_group
-        ) as group,
+        patch.object(worker, "submit", wraps=worker.submit) as submit,
         deploy(worker, samples(), device_ids=st_device_ids, build_dir=root / "build") as model,
     ):
         assert model.run.finalized
         submit.assert_called_once()
-        group.assert_called_once()
-        single.assert_not_called()
-        assert group.call_args.kwargs["workers"] == list(range(4))
-        assert len(group.call_args.args[2]) == 4
         assert len(model.layers) == 40 and len(model.peak_bytes) == 120
         assert set(model.caches) == {2, 8, 14, 20}
         assert set(model.scans) == {2, 8, 14, 20, 24, 28, 32, 36}
         summary = dict(
             submissions=submit.call_count,
-            groups=group.call_count,
-            singles=single.call_count,
-            workers=group.call_args.kwargs["workers"],
             elapsed=monotonic() - start,
             sram_bound=max(model.peak_bytes.values()),
             fixed_and_runtime=(160 << 20) - model.application_bytes,
-            **audit_sram(model, L25_CONFIG),
+            **audit_sram(model, L0_L39_CONFIG),
         )
         (root / "summary.json").write_text(json.dumps(summary) + "\n")
         # Read only after the unique terminal wait. A second CPU pass consumes each

@@ -9,11 +9,13 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = static_cast<int>(32 + dsv41::wo_input::Scalars + args.scalar<unsigned>(6))};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     dsv41::orchestration::Composition graph;
-    graph.call(args, dsv41::wo_input::deploy);
+    dsv41::wo_input::deploy(graph, root);
 }

@@ -9,27 +9,27 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
+#include "layer_features.h"
 #include "output_chain.h"
 #include "bindings.h"
-#include "layer_features.h"
 
 namespace dsv41::l0_swa {
-inline orchestration::Tasks deploy_output_ffn(
-    orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &attention = {}
-) {
-    auto input = l0_bindings::wo_input(args);
-    auto wo = l0_bindings::wo(args);
-    auto hc = l0_bindings::hc_ffn(args);
-    auto gate = l0_bindings::gate(args);
-    auto ffn = l0_bindings::ffn(args);
-    const auto done =
-        deploy_output_ffn(graph, {input->value, wo->value, hc->value, gate->value, ffn->value}, attention);
+
+inline orchestration::Tasks
+deploy_output_ffn(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &attended) {
+    namespace b = l0_bindings;
+    const auto wo_input_args = b::wo_input(root);
+    const auto wo = b::wo(root);
+    const auto hc = b::hc_ffn(root);
+    const auto gate_args = b::gate(root);
+    const auto ffn_args = b::ffn(root);
+    const auto experts = deploy_output_chain(graph, *wo_input_args, *wo, *hc, *gate_args, *ffn_args, attended);
 #if DSV41_COMBINE
-    auto combine = l0_bindings::combine(args);
-    return graph.call(combine->value, ffn::deploy_combine, done);
+    const auto combine = b::combine(root);
+    return ffn::deploy_combine(graph, *combine, experts);
 #else
-    return done;
+    return experts;
 #endif
 }
+
 }  // namespace dsv41::l0_swa

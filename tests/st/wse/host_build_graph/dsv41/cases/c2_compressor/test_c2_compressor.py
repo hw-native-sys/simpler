@@ -6,52 +6,62 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Run each complete compressor on a single Device."""
 
-"""Original source cases; native execution is serialized by the validation owner."""
+from unittest.mock import patch
 
 import pytest
+from simpler import Worker
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import remapped_rows
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from .application import cases
-from .resident import run_resident_case
-from .runner import run_case
+from simpler_setup.kernel_compiler import KernelCompiler
+from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor import runner as c1_runner
+from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor import application as c2_case
+from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor import runner as c2_runner
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", cases)
-def test_whole_operator(request, case, tmp_path, st_device_ids):
-    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+@pytest.mark.parametrize("case", (*c2_case.cases, "fixed_batch-remapped"))
+def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch):
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    compiled = c2.build(build_dir=tmp_path / "build")
+    remapped = case == "fixed_batch-remapped"
+    placement = (143, *(physical_core_id(i) for i in range(1, CORES))) if remapped else None
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+        worker.init()
+
+        def run(inputs):
+            deployment = c2.prepare(worker, inputs, placement=placement)
+            entry = compiled.register_device(deployment)
+            try:
+                with patch.object(KernelCompiler, "compile_orchestration", side_effect=AssertionError("late compile")):
+                    deployment.wait(deployment.launch(entry), timeout=300)
+                    if remapped:
+                        assert {frame.core for frame in deployment.frames} == {
+                            placement[interleaved_owner(rank)] for rank in range(80)
+                        }
+                    return c2_runner._outputs(deployment)
+            finally:
+                deployment.batch.close()
+                worker.unregister(entry)
+
+        c2_case.example("fixed_batch" if remapped else case, run, c1_runner.compare)
 
 
-@pytest.mark.parametrize("case", ("norm", "norm_following", "norm_following_main_cache"))
-def test_resident_whole_operator(request, case, tmp_path, st_device_ids):
-    run_resident_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+@pytest.mark.parametrize(
+    ("case", "remapped"),
+    [("norm", False), ("norm_following", False), ("norm_following_main_cache", False), ("norm_following", True)],
+)
+def test_resident_whole_operator(case, remapped, tmp_path, st_platform, st_device_ids, monkeypatch):
+    from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.resident import run_resident_case  # noqa: PLC0415
 
-
-def test_c2_compressor_placement_remapped(request, tmp_path, st_device_ids):
-    rows = remapped_rows(20)
-    run_case(
-        "fixed_batch",
-        tmp_path,
-        device_ids=st_device_ids,
-        placement=rows,
-        chip_level=requested_chip_level(request, default=2),
-    )
-
-
-def test_c2_compressor_resident_remapped(request, tmp_path, st_device_ids):
-    run_resident_case(
-        "norm",
-        tmp_path,
-        placement=remapped_rows(20),
-        chip_level=requested_chip_level(request, default=2),
-        device_ids=st_device_ids,
-    )
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    placement = (143, *(physical_core_id(i) for i in range(1, CORES))) if remapped else None
+    run_resident_case(case, tmp_path, platform=st_platform, device_ids=st_device_ids, placement=placement)

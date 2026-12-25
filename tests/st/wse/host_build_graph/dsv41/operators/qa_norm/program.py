@@ -17,19 +17,20 @@ from simpler.task_interface import ChipCallable, CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.compiler import flash_norm_compiler
-from ...common.deployment import CORE_LIST_WORDS
 from ...common.host_binding import encode_bf16, preparation
+from ...common.topology import device_id
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
 from .kernels.orchestration.layout import OWNERS
 
 KERNEL_ID = 14
-CORES_PER_DEVICE = OWNERS // 4
+LOGICAL_OWNERS_PER_REGION = OWNERS // 4
 
 
 def prepare(
-    worker, inputs, *, batch=None, device_ids=(0, 1, 2, 3), cores=None, token_count=8, publish_bf16=True, upstream=None
+    worker, inputs, *, batch=None, device_ids=None, cores=None, token_count=8, publish_bf16=True, upstream=None
 ):
+    device = device_id(worker, device_ids)
     encoded = {}
     for name, shape in (("qa", (8, 1280)), ("gamma", (1280,))):
         value = inputs[name]
@@ -39,14 +40,15 @@ def prepare(
             if np.shape(value) != shape:
                 raise ValueError(f"QA {name} requires {shape}")
             encoded[name] = encode_bf16(value)
+    if batch is None and upstream is not None:
+        publication = upstream.get("norm_publication")
+        if publication is not None:
+            publication.require(worker)
+            upstream["batch"].wait(publication.completion)
     with preparation(worker, batch, upstream) as active:
         return deployment.prepare(
-            active, encoded, device_ids=device_ids, cores=cores, token_count=token_count, publish_bf16=publish_bf16
+            active, encoded, device_ids=device, cores=cores, token_count=token_count, publish_bf16=publish_bf16
         )
-
-
-def signature():
-    return [D.INOUT] * 20 + [D.IN] * 20 + [D.SCALAR] * (3 + CORE_LIST_WORDS)
 
 
 def build_core(platform="wsesim", *, flash_norm=False, build_dir=None, pto_isa_root=None):
@@ -70,62 +72,40 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None, flash_norm
     return [(KERNEL_ID, build_core(platform, flash_norm=flash_norm, build_dir=build_dir, pto_isa_root=pto_isa_root))]
 
 
-def build(platform="wsesim", *, counts=None, build_dir=None, pto_isa_root=None):
-    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+def build(platform="wsesim", *, build_dir=None, pto_isa_root=None, token_count=8):
+    """Compile the direct Chip ABI for the requested token count."""
+    if type(token_count) is not int or not 1 <= token_count <= 8:
+        raise ValueError("QA normalization requires one to eight tokens")
+    if build_dir is not None:
+        Path(build_dir).mkdir(parents=True, exist_ok=True)
+    count = 10 * token_count
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
-    compiled = ChipCallable.build(
-        signature=signature(),
+    return ChipCallable.build(
+        signature=[D.INOUT] * count + [D.IN] * count + [D.SCALAR] * (2 + (count + 7) // 8),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
-        children=compiled_children,
+        children=children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
     )
-    if counts is not None:
-        if not counts or any(type(count) is not int or not 1 <= count <= 20 for count in counts):
-            raise ValueError("QA normalization requires one to twenty owners per Device")
-        return {count: compiled for count in set(counts)}
-    return compiled
-
-
-def invoke(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch prepared native operands inside the caller's Host graph."""
-    if isinstance(handle, dict):
-        missing = sorted({len(row) for row in binding["cores"]} - set(handle))
-        if missing:
-            raise KeyError(f"missing QA normalization handles for Core counts {missing}")
-        handle = next(iter(handle.values()))
-    calls = []
-    for child in range(4):
-        args = arguments(binding, child)
-        for dependency in dependencies:
-            args.add_dep(dependency)
-        calls.append(args)
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
 
 
 def launch(worker, handle, binding, config):
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
-    return binding["batch"].launch(lambda orch, _args, _config: invoke(orch, handle, binding, config))
+    return binding["batch"].launch(handle, arguments(binding, 0, explicit_placement=True), config)
 
 
 def register(worker, platform="wsesim", **kwargs):
-    compiled = build(platform, **kwargs)
-    if isinstance(compiled, dict):
-        handle = worker.register(next(iter(compiled.values())))
-        return {count: handle for count in compiled}
-    return worker.register(compiled)
+    return worker.register(build(platform, **kwargs))
 
 
 __all__ = [
-    "invoke",
     "prepare",
     "arguments",
-    "signature",
     "build_core",
-    "children",
     "build",
-    "launch",
     "register",
+    "children",
+    "launch",
 ]

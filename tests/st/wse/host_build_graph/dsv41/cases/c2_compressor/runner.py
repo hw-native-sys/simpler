@@ -9,20 +9,7 @@
 
 """Compare whole-operator outputs with the independent CPU reference."""
 
-import json
-import os
-from pathlib import Path
-
 import numpy as np
-from simpler import Worker
-from simpler.task_interface import CallConfig
-
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
-from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program
-
-from . import application
-from .placement import check_launches, check_placement
 
 
 def _read(worker, address, nbytes):
@@ -68,52 +55,3 @@ def _outputs(deployment):
             values.append(value)
         result[name] = np.stack(values)
     return result
-
-
-def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
-    try:
-        compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
-        worker.init()
-
-        def run(inputs):
-            deployment = program.prepare(
-                worker,
-                inputs,
-                placement=placement,
-                device_ids=device_ids,
-            )
-            config = CallConfig()
-            config.enable_chip_swimlane = chip_level
-            config.output_prefix = str(work / "capture")
-            completion = deployment.launch(entry, config=config)
-            deployment.wait(completion, timeout=600)
-            check_placement(deployment, range(80), _read, placement=placement)
-            check_launches(config, entry, deployment, runs=1, expected_rounds=3 * deployment.options["batches"] + 1)
-            if placement is not None:
-                for output in deployment.resident_outputs(completion).values():
-                    for rank, endpoint in output["endpoints"].items():
-                        child = rank % 4
-                        check_endpoint(worker, endpoint, device_ids, child, placement[child][rank // 4])
-            actual = _outputs(deployment)
-            deployment.batch.close()
-            return actual
-
-        application.example(case, run, compare)
-        return {"case": case, "status": "PASS"}
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous

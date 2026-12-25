@@ -15,10 +15,8 @@ from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.q.runner import compare_exact
 from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
-from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -27,7 +25,7 @@ pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 Q_FIELDS = (
     "header",
@@ -67,10 +65,7 @@ def check_corruptions(case, views):
 
 @pytest.mark.parametrize("case", application.cases)
 def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
-    with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
-    ) as worker:
-        qa_handles = qa_norm.register(worker, st_platform, counts=(2, 3), build_dir=tmp_path / "qa-build")
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
         compiled_q = q.build(st_platform, build_dir=tmp_path / "q-build", with_qa=True)
         worker.init()
         actual = {}
@@ -90,12 +85,9 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
             qa = binding.qa
             assert len(qa.arenas) == 10
             outputs = qa.output_endpoints
-            with pytest.raises(KeyError, match=r"Core counts \[2\]"):
-                qa_norm.invoke(None, {3: qa_handles[3]}, qa, config)
             registration = compiled_q.register(binding)
             completion = registration.launch(binding, config)
             registration.wait(completion, timeout=1800)
-            check_projection(config.output_prefix, st_device_ids, binding=binding, entry=registration.handle)
             registration.retire(completion)
             gather = binding.transfers[0]
             assert gather.members == 16
@@ -106,7 +98,8 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
                     src for src, dst in gather.transfers if (dst.child, dst.core) == (receptor.child, receptor.core)
                 ]
                 assert len(sources) == 20 and len({e.address.base for e in sources}) == 20
-                assert {e.device_id == receptor.device_id for e in sources} == {True, False}
+                assert all(e.device_id == receptor.device_id for e in sources)
+                assert any(e.core != receptor.core for e in sources)
                 assert [(src.address.base, src.nbytes) for src in sources] == [
                     (outputs[name][rank].address.base, outputs[name][rank].nbytes)
                     for rank in range(10)
@@ -143,4 +136,3 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
 
         application.example(case, run, compare_exact)
         check_corruptions(case, actual)
-        worker.unregister(qa_handles[3])

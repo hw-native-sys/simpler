@@ -14,47 +14,53 @@
 #include <stdexcept>
 #include <vector>
 
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
 
 namespace dsv41::k {
 inline constexpr unsigned Kernel = 132;
-inline constexpr unsigned Scalars = 9 + CoreListWords;
-
-inline void submit_post(const ChipTaskArgs &args) {
-    if (args.tensor_count() != 10 || args.scalar_count() != 1 + CoreListWords)
+template <class Args>
+inline void submit_post(const Args &args) {
+    const auto count = unsigned(args.scalar_count());
+    if (args.tensor_count() != 10 || (count != 1 && count != 2))
         throw std::invalid_argument("invalid K postprocess arguments");
-    const CoreList cores(args, 1);
+    const auto core = physical_core_id(args, 1, 0, 0);
     CoreTaskArgs block, invocation;
     for (unsigned i = 0; i < 5; ++i)
         block.add_input(args.tensor(i).ref());
     for (unsigned i = 5; i < 10; ++i)
         block.add_inout(args.tensor(i).ref());
-    block.add_scalar(args.scalar<unsigned>(0));
+    block.add_scalar(args.template scalar<unsigned>(0));
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.placement.emplace_back(cores.core_at(0));
+    launch.placement.emplace_back(core);
     launch.block_args.push_back(&block);
     invocation.launch_spec.set_block_num(1);
     orchestration::submit(0, invocation, launch);
 }
 
-inline void submit_pipeline(const ChipTaskArgs &args) {
-    if (args.scalar_count() != Scalars || args.scalar<unsigned>(0) != 8)
+template <class Args>
+inline void submit_pipeline(const Args &args) {
+    const auto count = unsigned(args.scalar_count());
+    if ((count != 9 && count != 10) || args.template scalar<unsigned>(0) != 8)
         throw std::invalid_argument("invalid K pipeline arity");
-    const unsigned rows = args.scalar<unsigned>(1), mode = args.scalar<unsigned>(2), owner = args.scalar<unsigned>(3);
-    const auto group = args.scalar<unsigned>(4), kernel = args.scalar<unsigned>(5), cache = args.scalar<unsigned>(6);
-    const auto delay = args.scalar<uint64_t>(8);
+    const unsigned rows = args.template scalar<unsigned>(1), mode = args.template scalar<unsigned>(2),
+                   owner = args.template scalar<unsigned>(3);
+    const auto group = args.template scalar<unsigned>(4), kernel = args.template scalar<unsigned>(5),
+               cache = args.template scalar<unsigned>(6);
+    const auto delay = args.template scalar<uint64_t>(8);
     if (delay > 16777216 || (delay && !cache) || !rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 ||
-        cache > 1 || args.scalar<uint64_t>(7) > 131072 - rows || args.tensor_count() != int(16 + 24 * cache) ||
-        (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
+        cache > 1 || args.template scalar<uint64_t>(7) > 131072 - rows ||
+        args.tensor_count() != unsigned(16 + 24 * cache) || (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
         throw std::invalid_argument("invalid K pipeline placement or writeback");
     const auto device = rt_wse_device_id();
-    const CoreList cores(args, 9);
+    auto core_at_rank = [&](unsigned rank) {
+        return physical_core_id(args, 9, rank, rank);
+    };
     std::vector<wse::GroupEndpoint> members;
     for (unsigned rank = 0; rank < 8; ++rank)
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, cores.core_at(rank), pe});
+            members.push_back({device, core_at_rank(rank), pe});
     orchestration::define_group(group, members);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<simpler::hbg::Tensor, 2>, 8> fields;
@@ -86,7 +92,7 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
             b.add_scalar(base);
         }
         b.add_scalar(delay);
-        launch.placement.emplace_back(cores.core_at(rank));
+        launch.placement.emplace_back(core_at_rank(rank));
         launch.block_args.push_back(&b);
     }
     CoreTaskArgs invocation;
@@ -95,8 +101,23 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
     orchestration::submit(kernel, invocation, launch);
 }
 
+template <class Args>
 inline orchestration::Tasks
-deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming = {}) {
-    return graph.call(args, args.tensor_count() == 10 ? submit_post : submit_pipeline, incoming);
+deploy(orchestration::Composition &graph, const Args &args, const orchestration::Tasks &incoming = {}, bool = false) {
+    if (args.tensor_count() == 10)
+        return graph.call(
+            args,
+            [&](const Args &bound) {
+                submit_post(bound);
+            },
+            incoming
+        );
+    return graph.call(
+        args,
+        [&](const Args &bound) {
+            submit_pipeline(bound);
+        },
+        incoming
+    );
 }
 }  // namespace dsv41::k

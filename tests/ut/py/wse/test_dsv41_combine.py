@@ -17,6 +17,7 @@ import pytest
 from tests.st.wse.host_build_graph.dsv41.cases.common.combine import check_directory, check_reservation
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import _check_packed_down
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
 
 def _directory():
@@ -81,8 +82,9 @@ def test_combine_only_reserves_required_fields(host, scratch, output, table, res
 
 
 def test_combine_rejects_missing_packed_down_sync():
-    devices = (4, 5, 6, 7)
-    members = [(device, core, pe) for device in devices for core in range(30) for pe in range(4)]
+    devices = (0,)
+    cores = tuple(physical_core_id(owner) for owner in range(CORES))
+    members = [(device, core, pe) for device in devices for core in cores for pe in range(4)]
     rounds = []
     for epoch in range(14, 20):
         arrivals = {

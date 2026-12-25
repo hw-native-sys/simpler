@@ -55,7 +55,7 @@ def _resident(model):
             assert len(roots) == 8
             for ep in roots.values():
                 frame, origin, _, _ = model.worker._fixed_allocations[ep.address.identity]
-                assert origin == model.windows[ep.child * 30 + ep.core].identity
+                assert origin == model.windows[model.core_index[ep.core]].identity
                 assert ep.nbytes == 513 * 4 and 0 <= ep.address.base - frame.base <= frame.nbytes - ep.nbytes
         headers = {}
         for name, count, words in (("selection_fa", 80, 513), ("cand_pool", 120, 2049)):
@@ -71,11 +71,15 @@ def _resident(model):
         assert not headers
 
 
-def audit_sram(model, config):
-    profile = json.loads(config.read_text())
-    capacity = profile["hardware"]["sram_bytes_per_core"]
-    reserve = profile["runtime"]["sram_reserve_bytes_per_core"]
+def audit_sram(model, config=None):
     windows = {w.identity: w for w in model.windows}
+    if config is not None:
+        profile = json.loads(config.read_text())
+        capacity = profile["hardware"]["sram_bytes_per_core"]
+        reserve = profile["runtime"]["sram_reserve_bytes_per_core"]
+    else:
+        capacity = model.windows[0].nbytes
+        reserve = 0
     assert len(windows) == 120 and all(w.nbytes + reserve == capacity for w in windows.values())
     spans = {key: [] for key in windows}
     for buffer, origin, offset, size in model.worker._fixed_allocations.values():
@@ -87,14 +91,14 @@ def audit_sram(model, config):
         for name, count in (("wo_input", 64), ("hc_ffn", 80)):
             workspace = layer.stages[name]["workspace"]
             assert len(workspace) == count
-            for (child, core), view in workspace.items():
-                key = model.windows[child * 30 + core].identity
+            for (_, core), view in workspace.items():
+                key = model.windows[model.core_index[core]].identity
                 assert view.window.identity == key and view.nbytes == 64 << 10
                 _, origin, start, size = model.worker._fixed_allocations[view.address.identity]
                 assert origin == key and start <= view.offset <= start + size - view.nbytes
                 slices[key].append((view.offset, view.nbytes, name))
     for name, ep, size in _resident(model):
-        window = model.windows[ep.child * 30 + ep.core]
+        window = model.windows[model.core_index[ep.core]]
         frame, origin, _, _ = model.worker._fixed_allocations[ep.address.identity]
         assert origin == window.identity and ep.nbytes == size, name
         assert frame.base == ep.address.base and frame.nbytes == size, name

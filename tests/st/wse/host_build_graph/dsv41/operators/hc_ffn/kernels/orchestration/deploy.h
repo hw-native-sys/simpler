@@ -15,83 +15,79 @@
 #include <vector>
 #include "../../../../common/orchestration/composition.h"
 #include "../../../../common/orchestration/collective_plan.h"
+
 namespace dsv41::hc_ffn {
 #include "layout.h"
-inline constexpr unsigned Tensors = 40 + 60, Scalars = 6 + 80;
+inline constexpr unsigned Owners = 80, Tensors = 5 * Owners;
 
-// Low bits encode the owner and three inbound transfers. High 32 bits
-// carry the workspace offset relative to the owner's SRAM window.
-inline void deploy(const ChipTaskArgs &args) {
-    if (args.tensor_count() != Tensors || args.scalar_count() != Scalars) throw std::invalid_argument("HC FFN ABI");
-    const unsigned child = args.scalar<unsigned>(0), id = args.scalar<unsigned>(5);
-    unsigned devices[4];
-    for (unsigned i = 0; i < 4; ++i)
-        devices[i] = args.scalar<unsigned>(1 + i);
-    if (child >= 4 || devices[child] != rt_wse_device_id() || id >= 8)
-        throw std::invalid_argument("HC FFN placement/Group");
-
-    std::array<CoreTaskArgs, 20> blocks;
-    std::array<simpler::hbg::Tensor, Tensors> views;
-    std::array<bool, 120> seen{};
-    std::vector<wse::GroupEndpoint> members;
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    launch.group_ids = {id};
-    std::array<orchestration::Placement, layout::RANKS> placement{};
-    std::array<uint8_t *, layout::RANKS> frames{};
-    unsigned slot = 0;
-    for (unsigned rank = 0; rank < 80; ++rank) {
-        const auto word = args.scalar<uint64_t>(6 + rank);
-        const unsigned owner = word & 255, mask = uint32_t(word) >> 8;
-        const auto offset = static_cast<uint32_t>(word >> 32);
-        if (owner >= seen.size() || seen[owner] || mask >= 8) throw std::invalid_argument("HC owner");
-        if (offset % layout::ALIGNMENT || offset > UINT32_MAX - layout::REQUIRED)
-            throw std::invalid_argument("HC frame offset");
-        seen[owner] = true;
-        placement[rank] = {devices[owner / 30], owner % 30, offset};
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({devices[owner / 30], owner % 30, pe});
-        if (owner / 30 != child) continue;
-        if (slot >= blocks.size()) throw std::invalid_argument("HC Block count");
-        auto &block = blocks[slot];
-        auto &frame = views[slot];
-        frame = args.tensor(slot).ref();
-        frame.manual_dep = true;
-        block.add_inout(frame);
-        auto &workspace = views[20 + slot];
-        workspace = args.tensor(20 + slot).ref();
-        workspace.manual_dep = true;
-        block.add_inout(workspace);
-
-        for (unsigned field = 0; field < 3; ++field) {
-            const auto index = 40 + 3 * slot + field;
-            auto &source = views[index];
-            source = args.tensor(index).ref();
-            if (!source.is_contiguous || source.nbytes() != layout::ACTIVATION_BYTES[field] ||
-                source.dtype != (field == 2 ? DataType::FLOAT32 : DataType::BFLOAT16))
-                throw std::invalid_argument("HC activation");
-            source.manual_dep = true;
-            block.add_input(source);
-        }
-        const auto window = rt_wse_local_sram(owner % 30);
-        if (orchestration::workspace_offset(
-                window, frame, workspace, layout::IO_BYTES, layout::REQUIRED, layout::ALIGNMENT
-            ) != offset)
-            throw std::invalid_argument("HC workspace placement");
-        frames[rank] = reinterpret_cast<uint8_t *>(window.base + offset);
-        block.add_scalar(rank, id, mask);
-        launch.placement.emplace_back(owner % 30);
-        launch.block_args.push_back(&block);
-        ++slot;
-    }
-    if (slot != blocks.size()) throw std::invalid_argument("HC local Block count");
-    orchestration::prepare_tables<layout::RANKS, layout::LANES>(
-        placement, frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const orchestration::RootViewArguments &args,
+    const orchestration::Tasks &incoming = {}
+) {
+    return graph.call(
+        args,
+        [&](const ChipTaskArgs &) {
+            if (args.tensor_count() != Tensors || args.scalar_count() != 1 + Owners)
+                throw std::invalid_argument("invalid HC FFN stage views");
+            const auto device = rt_wse_device_id(), id = args.scalar<unsigned>(0);
+            if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid HC FFN Group");
+            std::vector<wse::GroupEndpoint> members;
+            std::vector<CoreTaskArgs> blocks(Owners);
+            std::vector<std::array<Tensor, 5>> views(Owners);
+            std::array<bool, 144> seen{};
+            std::array<orchestration::Placement, layout::RANKS> placement{};
+            std::array<uint8_t *, layout::RANKS> frames{};
+            WseLaunchSpec launch;
+            launch.thread_num = 4;
+            launch.group_ids = {id};
+            for (unsigned rank = 0; rank < Owners; ++rank) {
+                const auto word = args.scalar<uint64_t>(1 + rank);
+                const unsigned core = static_cast<unsigned>(word & 255u);
+                const unsigned mask = static_cast<unsigned>((word >> 8) & 0xFFFFFFu);
+                const auto offset = static_cast<uint32_t>(word >> 32);
+                if (core >= seen.size() || seen[core] || mask >= 8) throw std::invalid_argument("invalid HC FFN owner");
+                if (offset % layout::ALIGNMENT || offset > UINT32_MAX - layout::REQUIRED)
+                    throw std::invalid_argument("invalid HC FFN workspace offset");
+                seen[core] = true;
+                for (unsigned pe = 0; pe < 4; ++pe)
+                    members.push_back({device, core, pe});
+                auto &v = views[rank];
+                v[0] = args.tensor(rank).ref();
+                v[1] = args.tensor(Owners + rank).ref();
+                for (unsigned field = 0; field < 3; ++field) {
+                    v[2 + field] = args.tensor(2 * Owners + 3 * rank + field).ref();
+                    if (!v[2 + field].is_contiguous || v[2 + field].nbytes() != layout::ACTIVATION_BYTES[field] ||
+                        v[2 + field].dtype != (field == 2 ? DataType::FLOAT32 : DataType::BFLOAT16))
+                        throw std::invalid_argument("HC activation");
+                }
+                const auto window = rt_wse_local_sram(core);
+                if (orchestration::workspace_offset(
+                        window, v[0], v[1], layout::IO_BYTES, layout::REQUIRED, layout::ALIGNMENT
+                    ) != offset)
+                    throw std::invalid_argument("HC workspace placement");
+                placement[rank] = {device, core, offset};
+                frames[rank] = reinterpret_cast<uint8_t *>(window.base + offset);
+                for (auto &field : v)
+                    field.manual_dep = true;
+                auto &block = blocks[rank];
+                block.add_inout(v[0]);
+                block.add_inout(v[1]);
+                block.add_input(v[2], v[3], v[4]);
+                block.add_scalar(rank, id, mask);
+                launch.placement.emplace_back(core);
+                launch.block_args.push_back(&block);
+            }
+            orchestration::prepare_tables<layout::RANKS, layout::LANES>(
+                placement, frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
+            );
+            orchestration::define_group(id, members, true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(blocks.size());
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(234, invocation, launch);
+        },
+        incoming
     );
-    orchestration::define_group(id, members, true);
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(234, invocation, launch);
 }
+
 }  // namespace dsv41::hc_ffn

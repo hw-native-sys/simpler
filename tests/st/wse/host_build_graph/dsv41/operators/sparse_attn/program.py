@@ -12,20 +12,19 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
-
-from simpler_setup.kernel_compiler import KernelCompiler
+from simpler.task_interface import CoreCallable
 
 from ...common import host_binding
 from ...common.compiler import compiler_with_flags
-from ...common.deployment import CORE_LIST_WORDS
+from ...common.deployment import PHYSICAL_CORE_WORDS
 from ...common.exchange.native import upload
 from ...common.orchestration.native_arguments import NativeBindings
+from ...common.topology import CORES, device_id, physical_core_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.layout import FIELDS, PAGED_FIELDS
 
 HERE = Path(__file__).parent
-BOUND_SCALARS = 6 + 4 * CORE_LIST_WORDS
+BOUND_SCALARS = 6 + 4 * PHYSICAL_CORE_WORDS
 PAGED_SCALARS = BOUND_SCALARS + 1
 CORE_FIELDS = [D.INOUT] + [D.IN] * (len(FIELDS) - 1)
 PAGED_SIGNATURE = ([D.INOUT] + [D.IN] * (len(PAGED_FIELDS) - 1)) * 20 + [D.IN]
@@ -42,34 +41,6 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None, c2_reuse_mla=Fa
         build_dir=str(build_dir),
     )
     return [(134, CoreCallable.build(signature=CORE_FIELDS + [D.SCALAR] * 7, binary=incore))]
-
-
-def _build(work_dir, pto_isa_root, name, signature, *, c2_reuse_mla=False):
-    compiled = children(build_dir=work_dir, c2_reuse_mla=c2_reuse_mla, pto_isa_root=pto_isa_root)
-    orch = KernelCompiler("wsesim").compile_orchestration(
-        "host_build_graph", str(HERE / "kernels/orchestration/orchestration.cpp"), build_dir=str(work_dir)
-    )
-    return ChipCallable.build(
-        signature=signature,
-        func_name=name,
-        config_name=f"{name}_config",
-        binary=orch,
-        children=compiled,
-    )
-
-
-def build_program(work_dir, *, pto_isa_root=None):
-    return _build(work_dir, pto_isa_root, "bound_attention", CORE_FIELDS * 20 + [D.SCALAR] * BOUND_SCALARS)
-
-
-def build_reuse(work_dir, *, pto_isa_root=None, c2_reuse_mla=False):
-    return _build(
-        work_dir,
-        pto_isa_root,
-        "paged_attention",
-        PAGED_SIGNATURE + [D.SCALAR] * PAGED_SCALARS,
-        c2_reuse_mla=c2_reuse_mla,
-    )
 
 
 def publish_pool(binding):
@@ -91,7 +62,9 @@ def publish_pool(binding):
     binding.validate()
 
 
-def prepare(worker, inputs, *, device_ids=deployment.DEVICE_IDS, group_id=2, placement=None, batch=None):
+def prepare(worker, inputs, *, device_ids=None, group_id=2, placement=None, batch=None, publish=False):
+    devices = (device_id(worker, device_ids),)
+    placement = placement_override(placement)
     values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
     values.setdefault("query", values.get("q"))
     values.setdefault("visible", values.get("slots", values.get("window_slots")))
@@ -99,10 +72,24 @@ def prepare(worker, inputs, *, device_ids=deployment.DEVICE_IDS, group_id=2, pla
         values["query"] = encode_query(values["query"])
     with host_binding.preparation(worker, batch) as active:
         binding = deployment.prepare(
-            active, values, device_ids=tuple(device_ids), group_id=group_id, placement=placement
+            active, values, device_ids=devices, group_id=group_id, placement=placement, publish=publish
         )
-        if "source" not in binding:
-            binding["bindings"] = NativeBindings(worker, device_ids).add("storage", binding["tasks"])
+        physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
+        sources = values["front"]["outputs"] if "front" in values else values
+        source_cores = (
+            core
+            for name in ("query", "window")
+            if isinstance(sources.get(name), dict)
+            for row in sources[name]["cores"]
+            for core in row
+        )
+        abi = NativeBindings(worker, devices, core_ids=tuple(dict.fromkeys((*physical, *source_cores))))
+        if "pool_tensors" in binding:
+            abi.bind_home(active, binding["pool_tensors"], writer_children=())
+            abi.bind_operands(active, binding.get("fixed_operands", ()))
+        abi.add("attention", binding["tasks"])
+        binding["root_args"] = abi.seal(active)
+        binding["bindings"] = abi
     if batch is None and "source" in binding:
         try:
             publish_pool(binding)
@@ -112,16 +99,24 @@ def prepare(worker, inputs, *, device_ids=deployment.DEVICE_IDS, group_id=2, pla
     return binding
 
 
+def build_device(binding, work_dir, *, pto_isa_root=None, c2_reuse_mla=False):
+    return binding["bindings"].compile_callable(
+        "wsesim",
+        HERE / "kernels/orchestration/orchestration.cpp",
+        work_dir,
+        children(build_dir=work_dir, pto_isa_root=pto_isa_root, c2_reuse_mla=c2_reuse_mla),
+        reusable_for=__name__,
+    )
+
+
 def launch(worker, handle, binding, config):
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
     binding.validate()
-
-    def root(orch, _args, _config):
-        calls = [host_binding.invocation_args(task, ()) for task in binding.task_args_by_device]
-        return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
-
-    return binding["batch"].launch(root)
+    abi, batch, args = binding["bindings"], binding["batch"], binding["root_args"]
+    abi.require_live(batch, args)
+    abi.require_callable(handle, reusable_for=__name__)
+    return batch.launch(handle, args[0], config)
 
 
 def binding_header(binding, build_dir):

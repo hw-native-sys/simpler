@@ -13,12 +13,39 @@ import logging
 from contextlib import contextmanager
 
 import numpy as np
+from simpler.task_interface import TensorArgType
 
 from . import fixed_global_regions as storage
 
-CORE_BITS = 5
-CORE_CAPACITY = 1 << CORE_BITS
-CORES_PER_WORD = 64 // CORE_BITS
+PHYSICAL_CORE_BITS = 8
+PHYSICAL_CORES = 144
+CORES_PER_WORD = 64 // PHYSICAL_CORE_BITS
+
+
+def validate_root_budget(args, *, physical_windows=(), check_direction_order=False):
+    """Validate the bounded Root ABI shared by direct DSv4.1 launches.
+
+    A physical SRAM window can produce several internal Tensor views, so the
+    window uniqueness check is intentionally separate from the Tensor count.
+    """
+    tensors = args.tensor_count()
+    scalars = args.scalar_count()
+    if tensors + scalars > 256:
+        raise ValueError("Root Tensor and Scalar arguments exceed the 256-slot ABI")
+    if scalars > 128:
+        raise ValueError("Root Scalar arguments exceed the 128-slot ABI")
+    windows = tuple(physical_windows)
+    if len(windows) != len(set(windows)):
+        raise ValueError("Root physical SRAM windows must be unique")
+    if check_direction_order:
+        saw_input = False
+        for index in range(tensors):
+            tag = args.tag(index)
+            if tag == TensorArgType.INPUT:
+                saw_input = True
+            elif saw_input and tag == TensorArgType.INOUT:
+                raise ValueError("Root INOUT tensors must precede INPUT tensors")
+    return tensors, scalars
 
 
 def rollback_batch(batch):
@@ -67,54 +94,41 @@ def registering(worker, *, owned=None):
         raise
 
 
-def launch_grouped(worker, batch, register, calls, config=None):
-    """Pass the registration to the caller only after a grouped launch returns its handle."""
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
-
+def launch_registered(worker, batch, register, args, config):
+    """Transfer the L2 registration to the caller after admission."""
     if batch.worker is not worker:
         raise ValueError("SRAM binding belongs to another Worker")
     storage.preflight(worker, ())
-    config = CallConfig() if config is None else config
     handle = register()
-    entered = False
-
-    def root(orch, _args, _config):
-        nonlocal entered
-        entered = True
-        orch.submit_next_level_group(handle, calls, config, workers=[0, 1, 2, 3])
-
     try:
-        run = batch.launch(root)
+        run = batch.launch(handle, args, config)
     except BaseException as error:
-        # A busy batch can still own an earlier Run. Only this graph can use the new token.
-        try:
-            if entered:
-                batch.close()
-        except BaseException as cleanup_error:
+        if batch._state == "quarantined":
             storage.quarantine(worker)
-            storage.unresolved_registration(worker, handle, cleanup_error)
+            storage.unresolved_registration(worker, handle, error)
         else:
             retire_registrations(worker, (handle,), cause=error)
         raise
     return run, (handle,)
 
 
+def physical_core_words(cores, *, capacity=None, distinct=True):
+    """Pack eight physical Core IDs into each scalar for direct Chip calls."""
+    values = tuple(cores)
+    if capacity is not None and len(values) > capacity:
+        raise ValueError("physical Core list exceeds its logical capacity")
+    if any(type(core) is not int or not 0 <= core < PHYSICAL_CORES for core in values):
+        raise ValueError(f"physical Core IDs must be distinct values in [0, {PHYSICAL_CORES - 1}]")
+    if distinct and len(set(values)) != len(values):
+        raise ValueError("physical Core IDs must be distinct")
+    if capacity is None:
+        capacity = len(values)
+    data = bytes(values) + bytes(capacity - len(values))
+    return tuple(int.from_bytes(data[start : start + 8], "little") for start in range(0, capacity, 8))
+
+
 def core_words(count):
     return (count + CORES_PER_WORD - 1) // CORES_PER_WORD
-
-
-def pack_cores(cores, *, capacity=CORE_CAPACITY, distinct=True, core_limit=CORE_CAPACITY):
-    """Encode physical IDs in submission order. The runtime checks device availability."""
-    words = [0] * core_words(capacity)
-    seen = set()
-    for index, core in enumerate(cores):
-        if index >= capacity or type(core) is not int or not 0 <= core < min(core_limit, CORE_CAPACITY):
-            raise ValueError("physical Core list exceeds the wire format")
-        if distinct and core in seen:
-            raise ValueError("expected distinct physical cores")
-        seen.add(core)
-        words[index // CORES_PER_WORD] |= core << (CORE_BITS * (index % CORES_PER_WORD))
-    return words
 
 
 # Host input encoding.
@@ -155,16 +169,17 @@ def validate(memories, device_ids, *, live, writes):
 
     from .tensor_transfer import Endpoint  # noqa: PLC0415
 
-    devices = tuple(device_ids)
-    if len(memories) != len(devices) or len(set(devices)) != len(devices):
-        raise ValueError("SRAM preflight memory views and physical Devices differ")
+    memories = tuple(memories) if isinstance(memories, (tuple, list)) else (memories,)
+    devices = (device_ids,) if isinstance(device_ids, int) else tuple(device_ids)
+    if len(memories) != 1 or len(devices) != 1:
+        raise ValueError("DSv4.1 SRAM preflight requires one Device and one memory view")
     live, writes = tuple(live), tuple(writes)
     windows = {}
     for name, endpoint in live + writes:
         if not isinstance(endpoint, Endpoint):
             raise TypeError(f"{name}: SRAM preflight requires an explicit Endpoint")
-        if not 0 <= endpoint.child < len(memories) or endpoint.device_id != devices[endpoint.child]:
-            raise ValueError(f"{name}: physical Device differs from its Worker child")
+        if endpoint.child != 0 or endpoint.device_id != devices[0]:
+            raise ValueError(f"{name}: endpoint must belong to the selected Device")
         key = endpoint.child, endpoint.core
         if key not in windows:
             windows[key] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
@@ -206,7 +221,7 @@ def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=Fals
     window = memory.get_base_addr(coreid=core)
     declared = memory.get_base_addr(coreid=core, deviceid=device_id)
     if window.identity != declared.identity or window.base != declared.base:
-        raise ValueError("resident physical Device differs from its Worker child")
+        raise ValueError("resident physical Device differs from the selected Device")
     address, extent = native_span(tensor)
     relative = address - window.base
     if 0 <= relative <= window.nbytes and 0 < extent <= window.nbytes - relative:
@@ -247,17 +262,18 @@ def resident_dependencies(inputs):
     """Wait submitted producers and retain genuine native task dependencies.
 
     Call before querying Device memory or performing any initialization upload.
-    A successful RunHandle.wait() fences execution and cleanup and propagates
-    producer failure. Even a handle reporting done must be waited. The native
-    scheduler remains responsible for validating TaskHandle scope and lifetime.
+    Confirm a producing SRAM batch's current Run before handing off its views.
+    Even a handle reporting done must be waited. The native scheduler validates
+    TaskHandle scope and lifetime.
     """
 
     from simpler.task_interface import TaskHandle  # noqa: PLC0415
     from simpler.worker import RunHandle  # noqa: PLC0415
+    from simpler.wse.sram_init import _wait_for_sram_run  # noqa: PLC0415
 
     completions = []
     for name, value in inputs.items():
-        if not isinstance(value, dict) or "endpoints" not in value:
+        if not isinstance(value, dict) or not ("endpoints" in value or "windows" in value):
             continue
         completion = value["completion"]
         if not isinstance(completion, (RunHandle, TaskHandle)):
@@ -266,7 +282,7 @@ def resident_dependencies(inputs):
             completions.append(completion)
     for completion in completions:
         if isinstance(completion, RunHandle):
-            completion.wait()
+            _wait_for_sram_run(completion)
     return tuple(completion for completion in completions if isinstance(completion, TaskHandle))
 
 

@@ -6,54 +6,53 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Check Indexer weights on one Device."""
 
-"""Original source cases; native execution is serialized by the validation owner."""
-
+import numpy as np
 import pytest
+from simpler import Worker
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import remapped_rows
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from .application import cases
-from .resident import run_resident
-from .runner import run_case
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read, run_indexer_binding
+from tests.st.wse.host_build_graph.dsv41.cases.weights import application
+from tests.st.wse.host_build_graph.dsv41.cases.weights import golden as weight_reference
+from tests.st.wse.host_build_graph.dsv41.cases.weights.resident import check_resident
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", cases)
-def test_whole_operator(request, case, tmp_path, st_device_ids):
-    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+@pytest.mark.parametrize(
+    "case,remapped",
+    [
+        *(pytest.param(case, False, id=case) for case in application.cases),
+        pytest.param("projection_pipeline", True, id="remapped"),
+    ],
+)
+def test_whole_operator(tmp_path, st_platform, st_device_ids, case, remapped):
+    fixtures = weight_reference.projection_inputs() if case == "projection_pipeline" else weight_reference.inputs()
+    inputs = dict(mode=case, fixtures=fixtures)
+    expected = weight_reference.golden(inputs["mode"], inputs["fixtures"])
+    cores = [physical_core_id(owner) for owner in range(CORES)]
+    if remapped:
+        cores[90] = 143
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+        worker.init()
+        binding = weights.prepare(worker, inputs, placement=cores)
+        calendar = run_indexer_binding(worker, weights, binding, tmp_path)
+        actual = read(worker, binding.weight, "bf16", (8, 32))[None]
+        np.testing.assert_array_equal(actual, expected)
+        assert {job["task"] for row in calendar["cores"] for job in row} == {0}
+        active = {core for core, row in enumerate(calendar["cores"]) if row}
+        assert (143 in active) == remapped and len(active) == 80
+        binding.batch.close()
 
 
-def test_resident_hc_norm_live_completion(request, tmp_path, st_device_ids):
-    run_resident(
-        tmp_path / "resident_hc_norm_live_completion",
-        chip_level=requested_chip_level(request),
-        device_ids=st_device_ids,
-    )
-
-
-def test_weights_placement_remapped(request, tmp_path, st_device_ids):
-    rows = remapped_rows(20)
-    run_case(
-        "projection_pipeline",
-        tmp_path,
-        device_ids=st_device_ids,
-        placement=rows,
-        chip_level=requested_chip_level(request, default=2),
-    )
-
-
-def test_weights_resident_remapped(request, tmp_path, st_device_ids):
-    run_resident(
-        tmp_path,
-        placement=remapped_rows(20),
-        chip_level=requested_chip_level(request, default=2),
-        device_ids=st_device_ids,
-    )
+@pytest.mark.parametrize("remapped", [False, True], ids=["default", "remapped"])
+def test_resident_hc_norm_live_completion(tmp_path, st_platform, st_device_ids, remapped):
+    check_resident(tmp_path, platform=st_platform, device=st_device_ids[0], remapped=remapped)

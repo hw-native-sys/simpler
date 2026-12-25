@@ -12,8 +12,9 @@
 import numpy as np
 from simpler.task_interface import DataType
 
-from .....common.deployment import EXPERT_UP, balanced_expert_placement
+from .....common.deployment import EXPERT_UP, expert_owners
 from .....common.role_frames import Frame, reserve
+from .....common.topology import device_id
 
 FIELDS = (
     "x",
@@ -42,14 +43,11 @@ ROLES = {rank: (slot, lane) for slot, members in enumerate(EXPERT_UP) for lane, 
 def _score_blocks(owners, sources):
     if not sources:
         return tuple(range(80))
-    available = set(range(len(owners)))
+    available = {owner: rank for rank, owner in enumerate(owners)}
     blocks = [None] * 80
     for score, source in enumerate(sources):
-        rank = owners.index(30 * source.child + source.core)
-        if rank in available:
-            blocks[score] = rank
-            available.remove(rank)
-    fallback = iter(sorted(available))
+        blocks[score] = available.pop(source.core, None)
+    fallback = iter(sorted(available.values()))
     return tuple(rank if rank is not None else next(fallback) for rank in blocks)
 
 
@@ -87,7 +85,7 @@ def _dispatch(plan, slot, lane, cap, routes, q, s):
     if remote:
         for name, data in (("external_q", q), ("external_s", s)):
             plan.put(name, b"".join(data[r, t].tobytes() for r, t in remote))
-    return role | len(rows) << 26
+    return role
 
 
 def _sources(local, batch, device_ids, pending):
@@ -110,14 +108,15 @@ def _sources(local, batch, device_ids, pending):
 
 
 def prepare(batch, inputs, device_ids, placement, pending):
-    owners = tuple(30 * c + k for c, k, _ in balanced_expert_placement(device_ids, placement=placement))
+    devices = (device_id(batch.worker, device_ids),)
+    owners = expert_owners(placement=placement)
     routes = inputs["options"]["slot_rows"]
     if len(routes) != 4 or sorted(map(tuple, routes[3])) != [(0, t) for t in range(8)]:
         raise ValueError("expected three routed slots and all eight shared tokens")
     cap = 8 * ((max(map(len, routes[:3])) + 15) // 8)
     q, s = inputs["external_mx"]
     local = inputs["xffn"]
-    sources = _sources(local, batch, device_ids, pending)
+    sources = _sources(local, batch, devices, pending)
     scores = _score_blocks(owners, sources)
     plans = tuple(Frame(FIELDS) for _ in owners)
     words = list(owners)
@@ -128,7 +127,7 @@ def prepare(batch, inputs, device_ids, placement, pending):
             col = slice(64 * score, 64 * (score + 1))
             if sources:
                 plan.table("source", 1)
-                if owners[rank] != 30 * sources[score].child + sources[score].core:
+                if owners[rank] != sources[score].core:
                     plan.sizes["x"] = 1024
             else:
                 plan.put("x", local[:, col].tobytes())
@@ -141,10 +140,17 @@ def prepare(batch, inputs, device_ids, placement, pending):
                 plan.output("selection", 48)
         if rank in ROLES:
             words[rank] |= _dispatch(plan, *ROLES[rank], cap, routes, q, s)
-    result, static = reserve(batch, device_ids, owners, plans)
+    result, static = reserve(batch, devices, owners, plans)
     _tables(plans, scores, sources)
     static.retain(result["cleanup"])
-    result.update(capacity=cap, words=words, scores=scores, external_rows=len(q), sources=sources)
+    result.update(
+        capacity=cap,
+        words=words,
+        scores=scores,
+        external_rows=len(q),
+        slot_rows=tuple(len(rows) for rows in routes[:3]),
+        sources=sources,
+    )
     return result
 
 

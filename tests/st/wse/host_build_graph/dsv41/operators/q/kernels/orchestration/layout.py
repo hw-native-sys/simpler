@@ -11,9 +11,10 @@
 
 import struct
 
-from simpler.task_interface import TaskArgs, TensorArgType
+from simpler.task_interface import TensorArgType
 
-from .....common.deployment import pack_core_list
+from .....common.host_binding import physical_core_words
+from .....common.orchestration.native_arguments import StageViews
 
 PROJECTION = struct.Struct("<16I")
 POST = struct.Struct("<9If24x")
@@ -36,25 +37,19 @@ def post(count, heads, profile, rope, record, hadamard, weight, missing, factor)
 
 
 def arguments(stages, kernel):
-    """Four child-local ordered Block lists, each naming three real Tensor descriptors."""
-    if type(kernel) is not int or not 0 <= kernel <= 0xFFFFFFFF:
-        raise ValueError("invalid Q kernel ID")
-    prepared = []
+    """Build one flat StageViews per Q phase (up to 120 blocks x 3 = 360 L2 views)."""
+    groups = []
     for stage, blocks in enumerate(stages, 1):
-        if len(blocks) != 4 or stage > 2:
-            raise ValueError("Q requires one ordered row per Device")
-        tasks = []
-        for row in blocks:
-            task = TaskArgs()
-            for _core, output, first, second in row:
-                task.add_tensor(output, TensorArgType.INOUT)
-                task.add_tensor(first, TensorArgType.INPUT)
-                task.add_tensor(second, TensorArgType.INPUT)
-            for word in (len(row), stage, kernel, *pack_core_list(r[0] for r in row)):
-                task.add_scalar(word)
-            tasks.append(task)
-        prepared.append(tuple(tasks))
-    return tuple(prepared)
+        args = StageViews()
+        flat = tuple(blocks)
+        for _, output, first, second in flat:
+            args.add_tensor(output, TensorArgType.INOUT)
+            args.add_tensor(first, TensorArgType.INPUT)
+            args.add_tensor(second, TensorArgType.INPUT)
+        if flat:
+            args.add_scalar(len(flat), stage, kernel, *physical_core_words(core for core, *_ in flat))
+        groups.append(args)
+    return tuple(groups)
 
 
 class Frame:

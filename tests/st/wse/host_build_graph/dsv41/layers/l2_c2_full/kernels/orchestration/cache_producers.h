@@ -8,24 +8,22 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#pragma once
 
+#pragma once
+#include "../../../../common/orchestration/native_arguments.h"
 #include "../../../../operators/c2_compressor/kernels/orchestration/deploy.h"
 #include "../../../../operators/k/kernels/orchestration/deploy.h"
-#include "../../../../common/orchestration/native_arguments.h"
 #include "bindings.h"
 
 namespace dsv41::l2_c2_full {
 inline orchestration::Tasks
-deploy_compress(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &norm) {
-    return c2_compressor::deploy(graph, args, norm);
-}
-
-inline orchestration::Tasks deploy_key(
-    orchestration::Composition &graph, const ChipTaskArgs &root, unsigned child, const orchestration::Tasks &compressed
-) {
-    if (child != 0) return compressed;
-    auto key = l2_bindings::k_project(root);
-    return k::deploy(graph, key->value, compressed);
+deploy_cache(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &norm) {
+    namespace b = l2_bindings;
+    const auto compression = b::c2_compress(root);
+    const auto main_pool = b::main_pool(root);
+    const auto &pool = main_pool->tensor(0).ref();
+    const auto compressed = c2_compressor::deploy(graph, *compression, pool.buffer.addr + pool.start_offset, norm);
+    const auto key = b::k_project(root);
+    return k::deploy(graph, *key, compressed, true);
 }
 }  // namespace dsv41::l2_c2_full

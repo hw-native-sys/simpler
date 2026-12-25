@@ -135,16 +135,16 @@ def test_l2_application_comparison_rules_and_wse_flags():
 
 
 def test_qa_norm_output_endpoints_preserve_logical_rank_order():
-    cores = (tuple(reversed(range(20))),) * 4
+    cores = (tuple(reversed(range(80))),)
 
     def windows(size):
-        return tuple({core: (4 * i + child, size) for i, core in enumerate(row)} for child, row in enumerate(cores))
+        return ({core: (rank, size) for rank, core in enumerate(cores[0])},)
 
     binding = QaNormBinding(
         cores=cores,
-        device_ids=tuple(range(4)),
+        device_ids=(0,),
         token_count=8,
-        worker=SimpleNamespace(device_memory=lambda worker_id: worker_id),
+        worker=SimpleNamespace(device_memory=lambda worker_id=0: worker_id),
         outputs={
             name: dict(cores=cores, windows=windows(size)) for name, size in (("qr_codes", 128), ("qr_scales", 4))
         },
@@ -152,7 +152,7 @@ def test_qa_norm_output_endpoints_preserve_logical_rank_order():
 
     def endpoint(window, *, memory, child, core, device_id):
         rank, size = window
-        assert rank == 4 * cores[child].index(core) + child
+        assert child == 0 and device_id == 0 and rank == cores[0].index(core)
         return Endpoint(SimpleNamespace(nbytes=size), size, child, core, device_id)
 
     with patch("tests.st.wse.host_build_graph.dsv41.operators.qa_norm.kernels.orchestration.deploy.endpoint", endpoint):

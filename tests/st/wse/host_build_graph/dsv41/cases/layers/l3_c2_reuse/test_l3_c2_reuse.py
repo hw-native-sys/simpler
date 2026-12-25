@@ -6,34 +6,55 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-
-"""The original full-size l3_c2_reuse layer case."""
+"""Check single-layer invocations against completed predecessor archives."""
 
 import json
 import os
 import shutil
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from simpler import Worker
+from simpler.task_interface import CallConfig
 
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse import runner
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse.application import (
-    cases,
-)
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse.runner import run_case
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect, tail_fields
+from tests.st.wse.host_build_graph.dsv41.cases.conftest import dsv41_compilation_cache  # noqa: F401
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse import golden as l3_golden
+from tests.st.wse.host_build_graph.dsv41.layers.l3_c2_reuse import program as l3
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
+    pytest.mark.usefixtures("dsv41_predecessors"),
 ]
 
 
-@pytest.mark.parametrize("case", cases)
-def test_whole_layer(request, case, tmp_path, st_device_ids, monkeypatch):
-    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+def test_whole_layer(tmp_path, st_platform, st_device_ids, monkeypatch):
+    case, golden = "l3_c2_reuse", l3_golden
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    inputs = golden.make_inputs(case)
+    work = tmp_path / "build"
+    config = CallConfig()
+    config.enable_dep_gen = True
+    config.output_prefix = str(tmp_path / "capture")
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+        worker.init()
+        with patch.object(worker, "submit", wraps=worker.submit) as submit:
+            binding = l3.deploy(worker, inputs, built=l3.build(build_dir=work), build_dir=work, config=config)
+        try:
+            submit.assert_called_once()
+            assert binding.completion.finalized and len(binding.runs) == 1
+            expected = golden.reference(inputs)
+            actual = collect(worker, binding, expected, specs=tail_fields(binding, expected))
+            checks = golden.check(actual, expected)
+            assert all(result["passed"] for result in checks.values()), {
+                name: result for name, result in checks.items() if not result["passed"]
+            }
+        finally:
+            binding.batch.close()
 
     original = Path(os.environ["DSV41_RUN_ROOT"]) / "layers/l2_c2_full/run"
     if not (original / "native-layer.json").is_file():
@@ -75,24 +96,12 @@ def test_whole_layer(request, case, tmp_path, st_device_ids, monkeypatch):
             invalid["case"] = "with_engram"
         elif fault == "wrong-root":
             root_owner = invalid["outputs"]["selected_positions"]["owners"][0]
-            root_owner["core"] = (root_owner["core"] + 1) % 30
+            root_owner["core"] = (root_owner["core"] + 1) % 144
         elif fault == "extra-observation":
             (predecessor / "actual/engram_y-0.bin").write_bytes(bytes(4096))
         if fault != "missing-native":
             path.write_text(json.dumps(invalid))
-        started = []
-
-        def reject_launch(*_args, **_kwargs):
-            started.append(True)
-            raise AssertionError("invalid predecessor reached compilation or Worker startup")
-
         with monkeypatch.context() as environment:
             environment.setenv("DSV41_RUN_ROOT", str(root))
-            environment.setattr(runner.application.program, "build", reject_launch)
-            environment.setattr(runner.Worker, "init", reject_launch)
             with pytest.raises(ValueError, match="native predecessor"):
-                runner.run_case(
-                    case, root / "consumer", chip_level=requested_chip_level(request), device_ids=st_device_ids
-                )
-        assert not started
-        assert not list((root / "consumer").rglob("*kernel*.json"))
+                golden.make_inputs(case)

@@ -20,6 +20,7 @@ inline constexpr unsigned Blocks = 2 * Stripes;
 inline constexpr unsigned Fields = 5;
 // Low bit selects the local token group. Higher bits name the optional full-die group.
 inline constexpr unsigned LayerGroup = 4;
+inline constexpr unsigned DirectLayerGroup = 24;
 inline constexpr uint32_t Absent = UINT32_MAX;
 
 enum Role : uint32_t {

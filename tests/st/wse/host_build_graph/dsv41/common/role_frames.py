@@ -11,11 +11,13 @@
 
 import struct
 
-from simpler.task_interface import DataType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .deployment import FrameInputs, allocate_frames, require_die
+from . import host_binding
+from .deployment import FrameInputs, allocate_frames
 from .peer_binding import prepare_sram_peers
 from .tensor_transfer import Endpoint
+from .topology import device_id
 
 
 class Frame:
@@ -93,23 +95,51 @@ class Frame:
 
 
 def reserve(batch, device_ids, owners, plans):
-    memories = require_die(batch.worker, device_ids)
-    sizes = [0] * 120
-    for owner, plan in zip(owners, plans, strict=True):
-        sizes[owner] = plan.layout()
-    windows, cleanup = allocate_frames(batch, memories, [range(30)] * 4, [sizes[i : i + 30] for i in range(0, 120, 30)])
+    device = device_id(batch.worker, device_ids)
     inputs = FrameInputs(batch)
-    frames = [None] * 120
-    for owner, plan in zip(owners, plans, strict=True):
-        child, core = divmod(owner, 30)
-        frames[owner] = plan.initialize(inputs, windows[child][core], sizes[owner], child, core, device_ids[child])
+    sizes = tuple(plan.layout() for plan in plans)
+    windows, cleanup = allocate_frames(batch, owners, sizes)
+    frames = [
+        plan.initialize(inputs, address, size, 0, core, device)
+        for plan, address, size, core in zip(plans, windows, sizes, owners, strict=True)
+    ]
     binding = dict(
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,
-        device_ids=tuple(device_ids),
+        device_ids=(device,),
         owners=owners,
         plans=plans,
         frames=tuple(frames),
     )
     return binding, inputs
+
+
+def root_arguments(binding, header, sources):
+    """Pack one rank-ordered Root and retain only SRAM windows used by indirect sources."""
+    root = TaskArgs()
+    windows = {}
+    for source in sources:
+        previous = windows.get(source.core)
+        if previous is not None and (
+            previous.identity != source.window.identity or previous.base != source.window.base
+        ):
+            raise ValueError("one logical Core cannot use multiple SRAM root windows")
+        windows[source.core] = source.window
+    for core, frame, plan in zip(binding["owners"], binding["frames"], binding["plans"], strict=True):
+        window = windows.pop(core, None)
+        if window is not None:
+            offset = plan.arena.address.base - window.base
+            frame = (window + offset).tensor(frame.shapes, DataType.UINT8)
+        root.add_tensor(frame, TensorArgType.INOUT)
+    for window in windows.values():
+        root.add_tensor(window.tensor((window.nbytes,), DataType.UINT8), TensorArgType.INPUT)
+    for scalar in header:
+        root.add_scalar(scalar)
+    words = binding["words"]
+    if len(words) != 120 or any(type(word) is not int or not 0 <= word < 1 << 32 for word in words):
+        raise ValueError("rank words must use the single 32-bit Root encoding")
+    for lo, hi in zip(words[::2], words[1::2], strict=True):
+        root.add_scalar((lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32))
+    host_binding.validate_root_budget(root, physical_windows=binding["owners"], check_direction_order=True)
+    return root

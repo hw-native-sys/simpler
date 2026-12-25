@@ -13,4 +13,6 @@ namespace layout {
 constexpr unsigned ACTIVATION = 8 * (4096 + 128);
 constexpr unsigned PARTIAL = 1024;
 constexpr unsigned SCRATCH = PARTIAL + 8 * 5120 * sizeof(float);
+constexpr unsigned TABLE_BYTES = 64 * 40;
+constexpr unsigned WEIGHT_BYTES = 4096 * 128 + 128 * 128 + 128 * 5120 + 5120 * 4;
 }  // namespace layout

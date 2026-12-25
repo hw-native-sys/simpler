@@ -17,12 +17,12 @@ namespace exchange {
 // A publication dependency makes the single source ready on every device.
 // Stream directly into shared panels so receivers need no extra SRAM copy.
 template <class T, unsigned Rows, unsigned Width, unsigned Panel>
-class BroadcastPanels {
+class BroadcastFlatViews {
     static_assert(Width % Panel == 0);
     T *source;
 
 public:
-    BroadcastPanels(const peer::Group &group, T *local) {
+    BroadcastFlatViews(const peer::Group &group, T *local) {
         if (group.size() != 1) __builtin_trap();
         source =
             reinterpret_cast<T *>(group.peer_address(0, reinterpret_cast<uint64_t>(local), Rows * Width * sizeof(T)));

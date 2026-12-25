@@ -23,11 +23,12 @@ from .....operators.retrieval.kernels.orchestration import deploy as retrieval
 from .....operators.retrieval.kernels.orchestration.layout import partition
 from .... import fixed_global_regions as storage
 from .... import host_binding, indexer_qw, indexer_runtime
-from ....deployment import LI_GROUPS, allocate_frames, require_die
+from ....deployment import LI_GROUPS, allocate_frames
 from ....index_cache_binding import index_target_spans
 from ....orchestration.native_arguments import NativeBindings
 from ....peer_binding import prepare_sram_peers
 from ....tensor_transfer import Endpoint
+from ....topology import CORES, physical_core_id
 from .cache import Cache
 
 
@@ -45,9 +46,10 @@ class Probe:
 
 def _address(batch, memories, devices, site, size):
     child, core = site
-    rows = tuple((core,) if i == child else () for i in range(4))
-    allocations, _ = allocate_frames(batch, memories, rows, size)
-    return Endpoint(allocations[child][0], size, child, core, devices[child])
+    if child != 0 or len(memories) != 1 or len(devices) != 1:
+        raise ValueError("single-device writeback address requires the selected Device")
+    allocations, _ = allocate_frames(batch, (core,), size)
+    return Endpoint(allocations[0], size, 0, core, devices[0])
 
 
 def _view(batch, endpoint):
@@ -82,46 +84,42 @@ def _probe(batch, memories, cache, producer, start, site):
     if len(by_site) != 8:
         raise ValueError("K records require eight distinct cache owners")
     writers = {}
+
+    def writer(here, task):
+        if here == (records.child, records.core):
+            source = records
+        else:
+            source = _address(batch, memories, devices, here, 40)
+            tables.append(source)
+            prepare_sram_peers(
+                batch,
+                name="ordered K records",
+                sources=(_view(batch, records),),
+                targets=(_view(batch, source),),
+            )
+        writers[here] = source
+        task.add_tensor(source.tensor(), TensorArgType.INPUT)
+        for name in ("split_k", "split_s", "combined_k"):
+            task.add_tensor(index[name]["pending"][by_site[here]].tensor, TensorArgType.INOUT)
+        return source is records
+
+    scalars = (
+        0 if producer.targets else rows,
+        start % 128,
+        _pages(index["split_table"], start, rows),
+        _pages(index["combined_table"], start, rows),
+    )
     tasks = []
-    for child in range(4):
-        task = TaskArgs()
-        mask = local = 0
-        for core in range(30):
-            here = child, core
-            if here in by_site and not producer.targets:
-                mask |= 1 << core
-                if here == (records.child, records.core):
-                    local |= 1 << core
-                    source = records
-                else:
-                    source = _address(batch, memories, devices, here, 40)
-                    tables.append(source)
-                    prepare_sram_peers(
-                        batch,
-                        name="ordered K records",
-                        sources=(_view(batch, records),),
-                        targets=(_view(batch, source),),
-                    )
-                writers[here] = source
-                task.add_tensor(source.tensor(), TensorArgType.INPUT)
-                for name in ("split_k", "split_s", "combined_k"):
-                    task.add_tensor(index[name]["pending"][by_site[here]].tensor, TensorArgType.INOUT)
-            if here == site:
-                task.add_tensor(directory.tensor(), TensorArgType.INPUT)
-                task.add_tensor(result.tensor(), TensorArgType.INOUT)
-        for value in (
-            child,
-            *devices,
-            0 if producer.targets else rows,
-            start % 128,
-            _pages(index["split_table"], start, rows),
-            _pages(index["combined_table"], start, rows),
-            mask,
-            local,
-            site[1] if child == site[0] else 30,
-        ):
-            task.add_scalar(value)
-        tasks.append(task)
+    task = TaskArgs()
+    entries = []
+    if not producer.targets:
+        for here in sorted(by_site, key=lambda site_: (site_ == site, site_)):
+            entries.append(here[1] | (int(writer(here, task)) << 8))
+    task.add_tensor(directory.tensor(), TensorArgType.INPUT)
+    task.add_tensor(result.tensor(), TensorArgType.INOUT)
+    for value in (*scalars, site[1], *entries):
+        task.add_scalar(value)
+    tasks.append(task)
     image = indexer_runtime.read_image(batch, operands=tables)
     return Probe(start, rows, spans, writers, directory, result, tuple(tasks), image)
 
@@ -132,7 +130,7 @@ def _prepare_scan(batch, inputs, scope, cache):
     qw = indexer_qw.prepare_host(
         batch, inputs["query"], fused_q=True, device_ids=devices, scope_owners=scope, group_ids=(3, 4)
     )
-    slots = tuple(tuple(divmod(scope[owner], 30) for owner in group) for group in LI_GROUPS)
+    slots = tuple(tuple((0, physical_core_id(scope[owner])) for owner in group) for group in LI_GROUPS)
     rows = tuple(tuple(f.rows for f in partition((start + t + 1) // 2)) for t in range(8))
     layout = SimpleNamespace(
         start=start,
@@ -152,7 +150,7 @@ def _prepare_scan(batch, inputs, scope, cache):
         query_rows=1,
         ratio=2,
         start=start,
-        scope_owners=scope,
+        core_ids=tuple(physical_core_id(owner) for owner in scope),
         main_cache=cache.main,
         index_cache=cache.index,
         observe_scores=True,
@@ -184,7 +182,8 @@ def _keys(batch, inputs, cache, rows, members, owner, cores):
             values["publish_delay_iters"] = inputs.get("publish_delay_iters", 0)
         start = data["start"] // (8 // rows)
         values.update(start=start, kernel_id=132, group_id=0, k_members=members, k_owner=owner, observe_input=True)
-        stages.append(key.prepare(batch, values, device_ids=cache.devices, placement=(cores, (), (), ())))
+        selected = (*cores, *(physical_core_id(i) for i in range(CORES) if physical_core_id(i) not in cores))
+        stages.append(key.prepare(batch, values, device_ids=cache.devices, placement=selected))
     return tuple(stages)
 
 
@@ -240,18 +239,28 @@ def _check_compression(compressor, keys, memories, devices):
 
 
 def _seal(batch, cache, compressor, keys, probes, qw, scan):
-    native = NativeBindings(batch.worker, cache.devices)
-    if compressor is not None:
-        native.bind_home(batch, cache.main["pool"]["home_tensors"], writer_children=(0,))
+    return _seal_direct(batch, cache, compressor, keys, probes, qw, scan)
+
+
+def _seal_direct(batch, cache, compressor, keys, probes, qw, scan):
+    native = NativeBindings(batch.worker, cache.devices, core_ids=tuple(physical_core_id(o) for o in range(CORES)))
     native.bind_operands(batch, cache.operands())
-    empty = tuple(TaskArgs() for _ in range(4))
-    native.add("compressor", compressor.arguments if compressor is not None else empty)
+    pool = TaskArgs()
+    if compressor is not None:
+        homes = cache.main["pool"]["home_tensors"]
+        native.bind_home(batch, homes, writer_children=(0,))
+        pool.add_tensor(homes[0], TensorArgType.INOUT)
+        pool.add_scalar(keys[0].rows)
+    native.add("pool", (pool,))
+    native.add("compressor", TaskArgs() if compressor is None else compressor.arguments)
     for i, prefix in enumerate(("", "next_")):
-        native.add(prefix + "key", (keys[i].arguments, *empty[1:]) if i < len(keys) else empty)
-        native.add(prefix + "probe", probes[i].arguments if i < len(probes) else empty)
-    for name in ("idx_weights", "idx_qb", "idx_post"):
-        native.add(name, qw.arguments[name] if qw is not None else empty)
-    native.add("scan", scan.task_args if scan is not None else empty)
+        native.add(prefix + "key", (keys[i].arguments if i < len(keys) else TaskArgs(),))
+        native.add(prefix + "probe", probes[i].arguments if i < len(probes) else (TaskArgs(),))
+    projected = qw.arguments if qw is not None else {}
+    native.add("idx_weights", projected.get("idx_weights", (TaskArgs(),)))
+    native.add("idx_qblock", projected.get("idx_qblock", TaskArgs()))
+    native.add("idx_postblock", projected.get("idx_postblock", TaskArgs()))
+    native.add("scan", scan.task_args if scan is not None else TaskArgs())
     return native, native.seal(batch, reader_children=() if compressor is not None else None)
 
 
@@ -300,7 +309,7 @@ class Binding:
 
 def prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_members, k_owner):
     devices = tuple(device_ids)
-    memories = require_die(batch.worker, devices)
+    memories = (batch.worker.device_memory(),)
     if (
         rows not in (4, 8)
         or len(scope) != 120
@@ -313,7 +322,7 @@ def prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_member
     start = inputs["batches"][0]["start"]
     if any(batch_input["start"] != start + 8 * i for i, batch_input in enumerate(inputs["batches"])):
         raise ValueError("cache updates must describe successive token positions")
-    sites = {block: divmod(scope[block], 30) for block in replicas}
+    sites = {block: (0, physical_core_id(scope[block])) for block in replicas}
     cores = list(range(8))
     if rows == 8:
         # A local replica can read the original K records on their own producer Core.
@@ -337,7 +346,7 @@ def prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_member
     compressor = _compress(batch, inputs, cache, rows, scope, keys)
     _check_compression(compressor, keys, memories, devices)
     probes = tuple(
-        _probe(batch, memories, cache, stage, data["start"] // (8 // rows), divmod(scope[probe], 30))
+        _probe(batch, memories, cache, stage, data["start"] // (8 // rows), (0, physical_core_id(scope[probe])))
         for stage, data in zip(keys, inputs["batches"], strict=True)
     )
     cache.declare(compressor, probes)

@@ -9,9 +9,10 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "../core_map.h"
+#include <array>
 #include <vector>
 
-constexpr unsigned KernelIdIndex = 4 + dsv41::core_words(dsv41::CoreCapacity);
+constexpr unsigned KernelIdIndex = 4 + dsv41::core_words(dsv41::PhysicalCoreCount);
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
     return {.expected_arg_count = 4 * args.scalar<unsigned>(0) + KernelIdIndex + 1};
@@ -20,15 +21,15 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const unsigned count = args.scalar<unsigned>(0), phase = args.scalar<unsigned>(1),
                    barriers = args.scalar<unsigned>(2), base = args.scalar<unsigned>(3);
     const auto available = rt_available_core_count();
-    if (available <= 0 || !count || count > dsv41::CoreCapacity || count > unsigned(available) || base > 4)
+    if (available <= 0 || !count || count > dsv41::PhysicalCoreCount || count > unsigned(available) || base > 4)
         __builtin_trap();
     const auto device = rt_wse_device_id();
-    unsigned resident[dsv41::CoreCapacity];
-    unsigned seen = 0;
+    unsigned resident[dsv41::PhysicalCoreCount];
+    std::array<bool, dsv41::PhysicalCoreCount> seen{};
     for (unsigned i = 0; i < count; ++i) {
-        const unsigned core = dsv41::core_at(args, 4, i);
-        if (core >= unsigned(available) || (seen & (1u << core)) != 0) __builtin_trap();
-        seen |= 1u << core;
+        const unsigned core = dsv41::physical_core_id(args, 4, i, i);
+        if (core >= dsv41::PhysicalCoreCount || core >= unsigned(available) || seen[core]) __builtin_trap();
+        seen[core] = true;
         resident[i] = core;
     }
     if (barriers)

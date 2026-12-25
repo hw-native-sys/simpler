@@ -11,14 +11,15 @@
 
 from collections.abc import Mapping
 
-from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
+from simpler.task_interface import DataType, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
-from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
-from .....common.host_binding import tensor_endpoint
-from .....common.orchestration.native_arguments import NativeBindings
+from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, logical_core_rows
+from .....common.host_binding import physical_core_words, tensor_endpoint
+from .....common.orchestration.native_arguments import NativeBindings, StageViews
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import CORES, physical_core_id, region_owner
 from ....hc_qa.kernels.orchestration import deploy as hc_qa
 from ....qa_norm.kernels.orchestration import deploy as qa_norm
 from ....window_cache.kernels.orchestration import deploy as window_cache
@@ -80,56 +81,96 @@ def qr_source(codes, scales, ready):
     return dict(shape=[tokens, 1280], scale_shape=[tokens, 40], shards=shards, ready_after_task=ready)
 
 
-def _delivery_arguments(binding, child, kind):
-    args = TaskArgs()
+def _delivery_arguments(binding, kind):
+    args = StageViews()
     for values, tag in zip(binding["delivery"][kind], (TensorArgType.INOUT, TensorArgType.INPUT), strict=True):
-        for tensor in values[child::4]:
+        for tensor in values:
             args.add_tensor(tensor, tag)
     # Hidden receivers share the KV Group: both launches use the same 40 Core endpoints.
     group = binding["group_ids"][0 if kind == "qr" else 2 if kind == "hidden" else 1]
-    for value in (child, group, *binding["device_ids"]):
-        args.add_scalar(value)
-    rows = binding["qr_cores"] if kind == "qr" else ()
     if kind == "hidden":
-        rows = binding["qkv"]["kv_cores"]
-    for row in rows:
-        for word in pack_core_list(row):
-            args.add_scalar(word)
+        default = tuple(physical_core_id(region_owner(rank % 4, 20 + rank // 4)) for rank in range(40))
+        selected = tuple(binding["qkv"]["kv_cores"])
+    elif kind == "qr":
+        default = tuple(physical_core_id(region_owner(shard, i)) for shard in range(4) for i in range(20))
+        selected = tuple(core for shard in range(4) for core in binding["qr_cores"][shard])
+    else:
+        default = tuple(physical_core_id(region_owner(shard, i)) for shard in range(4) for i in range(30))
+        selected = tuple(binding["physical_cores"])
+    words = () if selected == default else physical_core_words(selected)
+    for value in (group, *words):
+        args.add_scalar(value)
     return args
+
+
+def _front_sites(worker, device_ids, core_ids, qa_cores, query_cores, kv_cores):
+    physical = tuple(physical_core_id(owner, core_ids) for owner in range(CORES))
+    qa = logical_core_rows(qa_cores, 20)
+    query = logical_core_rows(tuple(row[:16] for row in qa) if query_cores is None else query_cores, 16)
+    kv = logical_core_rows(kv_cores, 10, first_core=20)
+    if any(set(a) & set(k) or not set(q) <= set(a) for a, q, k in zip(qa, query, kv, strict=True)):
+        raise ValueError("MLA requires Query on QA Cores and disjoint KV Cores")
+    qa_cores, query_cores, kv_cores = (
+        tuple(tuple(physical[region_owner(shard, k)] for k in row) for shard, row in enumerate(rows))
+        for rows in (qa, query, kv)
+    )
+    child_memories = (worker.device_memory(),)
+    return physical, qa_cores, query_cores, kv_cores, child_memories
+
+
+def _bind_root(result):
+    native = NativeBindings(result["worker"], result["device_ids"], core_ids=result["physical_cores"])
+    native.add("hc", hc_qa.arguments(result["hc"]))
+    native.add("qa", qa_norm.arguments(result["qa"], 0))
+    native.add("qkv", window_qkv.arguments(result["qkv"]))
+    native.add("cache", window_cache.arguments(result["cache"]))
+    for kind in ("hidden", "qr", "query"):
+        native.add(kind, _delivery_arguments(result, kind))
+    result["bindings"] = native
 
 
 def prepare(
     batch,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     group_ids=(2, 4, 7),
     rms_epsilon=1e-20,
     window_rms_epsilon=1e-20,
     qa_cores=None,
     query_cores=None,
     kv_cores=None,
+    core_ids=None,
 ):
     """Prepare original MLA dependencies and native pending delivery storage."""
     worker = batch.worker
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
-    qa_cores = core_lists(qa_cores, 20)
-    kv_cores = core_lists(kv_cores, 10, first_core=20)
-    if any(set(qa) & set(kv) for qa, kv in zip(qa_cores, kv_cores, strict=True)):
-        raise ValueError("MLA QA normalization and KV projection require disjoint Core groups")
-    query_cores = core_lists(tuple(row[:16] for row in qa_cores) if query_cores is None else query_cores, 16)
-    if any(not set(query) <= set(qa) for query, qa in zip(query_cores, qa_cores, strict=True)):
-        raise ValueError("Query receivers must be in the QA cohort")
+    query_layout = tuple(row[:16] for row in logical_core_rows(qa_cores, 20)) if query_cores is None else query_cores
+    kv_layout = kv_cores
+    physical, qa_cores, query_cores, kv_cores, child_memories = _front_sites(
+        worker, device_ids, core_ids, qa_cores, query_cores, kv_cores
+    )
     qr_cores = tuple(
         query + tuple(core for core in qa if core not in query) for query, qa in zip(query_cores, qa_cores, strict=True)
     )
+
+    def allocate(rows, size):
+        flat, cleanup = allocate_frames(batch, tuple(core for row in rows for core in row), size)
+        count = len(rows[0])
+        return tuple(flat[i : i + count] for i in range(0, len(flat), count)), cleanup
+
     front, qr_gamma = inputs["hc"], inputs["qa_gamma"]
+    hc_placement = tuple(
+        core
+        for shard, row in enumerate(qa_cores)
+        for core in (*row, *(c for c in physical[region_owner(shard, 0) : region_owner(shard + 1, 0)] if c not in row))
+    )
     hc = hc_qa.prepare(
         batch,
         front,
         device_ids=device_ids,
         rms_epsilon=rms_epsilon,
-        cores=qa_cores,
+        cores=hc_placement,
         group_id=group_ids[0],
         pending_x=inputs["pending_x"],
     )
@@ -139,14 +180,15 @@ def prepare(
         dict(qa=hc["outputs"]["qa"], gamma=qr_gamma),
         device_ids=device_ids,
         publish_bf16=False,
-        cores=hc["cores"],
+        cores=hc_placement,
     )
     qkv = window_qkv.prepare(
         batch,
         inputs["qkv"],
         device_ids=device_ids,
-        query_cores=query_cores,
-        kv_cores=kv_cores,
+        query_cores=query_layout,
+        kv_cores=kv_layout,
+        core_ids=core_ids,
         group_id=group_ids[2],
         compensated=bool(inputs.get("compensated_wq_b", False)),
     )
@@ -160,21 +202,22 @@ def prepare(
         device_ids=device_ids,
         group_id=group_ids[1],
         rms_epsilon=window_rms_epsilon,
-        cores=tuple(row[:8] for row in qkv["kv_cores"]),
+        cores=core_ids,
+        compute_cores=tuple(qkv["kv_cores"][shard::4][:8] for shard in range(4)),
     )
-    memories = require_die(worker, device_ids)
     cleanup = hc["cleanup"]
     for child in (qa, qkv, cache):
         cleanup.callback(child["cleanup"].pop_all().close)
     receivers = cache["outputs"]["window"]["cores"]
-    compact_frames, release = allocate_frames(batch, memories, receivers, 32768)
+    compact_frames, release = allocate(receivers, 32768)
     cleanup.callback(release.pop_all().close)
-    compact_views = [{} for _ in device_ids]
-    for child, row in enumerate(receivers):
-        for core, address in zip(row, compact_frames[child], strict=True):
+    compact_views = [{} for _ in receivers]
+    for shard, row in enumerate(receivers):
+        child = 0
+        for core, address in zip(row, compact_frames[shard], strict=True):
             target = batch.view(address.tensor((32, 512), DataType.BFLOAT16), child=child, core=core, address=address)
             batch.output(target)
-            compact_views[child][core] = target
+            compact_views[shard][core] = target
     compact = dict(
         windows=tuple({core: v.tensor for core, v in row.items()} for row in compact_views),
         operands=compact_views,
@@ -187,14 +230,15 @@ def prepare(
 
     def gather(name, rows, sources, targets, width, starts):
         nbytes = 40 * width
-        addresses, release = allocate_frames(batch, memories, rows, nbytes)
+        addresses, release = allocate(rows, nbytes)
         cleanup.callback(release.pop_all().close)
         tables = []
         groups = {}
         for rank, first in enumerate(starts):
-            child = rank % 4
-            core = rows[child][rank // 4]
-            address = addresses[child][rank // 4]
+            shard = rank % 4
+            child = 0
+            core = rows[shard][rank // 4]
+            address = addresses[shard][rank // 4]
             table = batch.view(address.tensor((nbytes,), DataType.UINT8), child=child, core=core, address=address)
             groups.setdefault(first, []).append(table)
             tables.append(table.tensor)
@@ -212,15 +256,15 @@ def prepare(
         result = []
         for rank, base in enumerate(ranked(rows, stage["allocations"])):
             start = base + field
-            child = rank % 4
+            shard = rank % 4
+            child = 0
             result.append(
                 batch.view(
-                    start.tensor((length,), DataType.UINT8), child=child, core=rows[child][rank // 4], address=start
+                    start.tensor((length,), DataType.UINT8), child=child, core=rows[shard][rank // 4], address=start
                 )
             )
         return result
 
-    query_rows = qkv["query_cores"]
     gather(
         "hidden",
         kv_cores,
@@ -229,21 +273,39 @@ def prepare(
         2,
         range(0, 80, 2),
     )
+    qr_sources = [
+        batch.view(
+            (base + qa_norm.FIELDS["qr_codes"][0]).tensor((132,), DataType.UINT8),
+            child=0,
+            core=qa.site(rank)[1],
+            address=base + qa_norm.FIELDS["qr_codes"][0],
+        )
+        for rank, base in enumerate(qa.arenas)
+    ]
     gather(
         "qr",
-        query_rows,
-        sources(qa, qa_norm.FIELDS["qr_codes"][0], qa_cores, 132),
-        [base.tensor((10560,), DataType.UINT8) for base in ranked(query_rows, qkv["allocations"])],
+        query_cores,
+        qr_sources,
+        [qkv["allocations"][core].tensor((10560,), DataType.UINT8) for core in qkv["query_cores"]],
         80,
         [0] * 64,
     )
+    qkv_query_sources = [
+        batch.view(
+            (qkv["allocations"][core] + FIELDS["query"][0]).tensor((8192,), DataType.UINT8),
+            child=0,
+            core=core,
+            address=qkv["allocations"][core] + FIELDS["query"][0],
+        )
+        for core in qkv["query_cores"]
+    ]
     gather(
         "query",
         receivers,
-        sources(qkv, FIELDS["query"][0], query_rows, 8192),
+        qkv_query_sources,
         ranked(receivers, compact["windows"]),
         32,
-        (32 * (receivers[r % 4][r // 4] % 3) for r in range(80)),
+        (32 * (r // 4 % 2) for r in range(80)),
     )
     result = Binding(
         worker=worker,
@@ -256,13 +318,14 @@ def prepare(
         cache=cache,
         device_ids=tuple(device_ids),
         group_ids=tuple(group_ids),
+        physical_cores=physical,
         delivery=delivery,
         dependencies=tuple(inputs.get("dependencies", ())),
     )
     result["outputs"] = dict(
         hc["outputs"],
-        query=compact,
-        window=cache["outputs"]["window"],
+        query=dict(compact, physical_cores=physical),
+        window=dict(cache["outputs"]["window"], physical_cores=physical),
         rotation=dict(endpoints=tuple(qkv["rotations"]), host=inputs["qkv"]["rotation"]),
         projected_query=qkv["outputs"]["query"],
         qr_codes=qa["outputs"]["qr_codes"],
@@ -278,18 +341,14 @@ def prepare(
         front_offsets=dict(residual=0, coefficients=hc_qa.FIELDS["coefficients"][0]),
     )
     for name, shape in (("qr_input", (8, 1280)), ("qr_scales", (8, 40))):
-        operands = [{} for _ in device_ids]
-        for rank, operand in enumerate(qkv["activations"][name]):
-            child = rank % 4
-            core = query_rows[child][rank // 4]
+        operands = {}
+        for core, operand in zip(qkv["query_cores"], qkv["activations"][name], strict=True):
             start = operand.address
-            operands[child][core] = batch.view(
-                start.tensor(shape, DataType.UINT8), child=child, core=core, address=start
-            )
+            operands[core] = batch.view(start.tensor(shape, DataType.UINT8), child=0, core=core, address=start)
         result["outputs"][name] = dict(
-            windows=tuple({core: v.tensor for core, v in row.items()} for row in operands),
-            operands=tuple(operands),
-            cores=qkv["query_cores"],
+            windows=({core: v.tensor for core, v in operands.items()},),
+            operands=(operands,),
+            cores=(qkv["query_cores"],),
             device_ids=tuple(device_ids),
             layout="qkv_rank_4local_plus_child",
             pending=True,
@@ -297,17 +356,7 @@ def prepare(
     result["outputs"]["qa_scales"] = qa["outputs"]["qr_scales"]
     result["hc_frames"] = result["outputs"]["hc_frames"]
     result["front_offsets"] = result["outputs"]["front_offsets"]
-    native = NativeBindings(worker, device_ids)
-    for name, child_deployment, binding in (
-        ("hc", hc_qa, hc),
-        ("qa", qa_norm, qa),
-        ("qkv", window_qkv, qkv),
-        ("cache", window_cache, cache),
-    ):
-        native.add(name, [child_deployment.arguments(binding, child) for child in range(4)])
-    for kind in ("hidden", "qr", "query"):
-        native.add(kind, [_delivery_arguments(result, child, kind) for child in range(4)])
-    result["bindings"] = native
+    _bind_root(result)
     return result
 
 
@@ -362,26 +411,21 @@ def output_bindings(binding):
         if not isinstance(descriptor, dict) or "windows" not in descriptor or name == "hc_frames":
             continue
         if name in ("query", "window"):
-            locations = ((owner, owner // 30, owner % 30) for owner in sorted({x for g in FA_GROUPS for x in g}))
+            locations = (
+                (owner, owner // 30, (binding["physical_cores"][owner]))
+                for owner in sorted({x for g in FA_GROUPS for x in g})
+            )
+        elif len(descriptor["cores"]) == 1:
+            locations = ((rank, 0, core) for rank, core in enumerate(descriptor["cores"][0]))
         else:
-            count = {
-                "projected_query": 64,
-                "rotation": 64,
-                "qr_input": 64,
-                "qr_scales": 64,
-                "kv_shards": 32,
-                "kv_rotation": 32,
-                "kv_codes": 40,
-                "kv_scales": 40,
-                "kv_sum": 40,
-            }.get(name, 80)
+            count = 32 if name == "kv_shards" else 80
             locations = ((rank, rank % 4, descriptor["cores"][rank % 4][rank // 4]) for rank in range(count))
         result[name] = {
             owner: dict(
                 tensor=descriptor["windows"][child][core],
-                child=child,
+                child=(0),
                 core=core,
-                device_id=binding["device_ids"][child],
+                device_id=binding["device_ids"][(0)],
             )
             for owner, child, core in locations
         }

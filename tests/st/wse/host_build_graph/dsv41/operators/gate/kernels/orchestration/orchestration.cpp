@@ -9,10 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::gate::Tensors + dsv41::gate::Scalars};
+#include "../../../../common/orchestration/role_arguments.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     dsv41::orchestration::Composition graph;
-    graph.call(args, dsv41::gate::deploy);
+    dsv41::gate::deploy(graph, root);
 }

@@ -9,18 +9,15 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-extern "C" OrchestrationConfig bound_attention_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::sparse_attn::BoundArgs};
-}
-extern "C" void bound_attention(const ChipTaskArgs &args) {
-    dsv41::orchestration::Composition graph;
-    graph.call(args, dsv41::sparse_attn::deploy_bound<false>);
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 
-extern "C" OrchestrationConfig paged_attention_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::sparse_attn::PagedTensors + dsv41::sparse_attn::PagedScalars};
-}
-extern "C" void paged_attention(const ChipTaskArgs &args) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    auto stage = native_bindings::attention(root);
     dsv41::orchestration::Composition graph;
-    dsv41::sparse_attn::deploy_paged<false>(graph, args, 0, 0);
+    dsv41::sparse_attn::deploy<false>(graph, *stage);
 }

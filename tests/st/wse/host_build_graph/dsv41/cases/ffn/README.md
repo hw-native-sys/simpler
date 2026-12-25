@@ -1,19 +1,17 @@
 # Routed and shared expert FFN
 
-Run all six standalone scenarios with the 120-Core profile described in the
-[model tensor contract](../common/tensor-shapes.md).
+Run the standalone FFN case using the standard single-Device profile.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/ffn \
-  --platform wsesim --runtime host_build_graph --device 0-3 --require-pto-isa
+python -m pytest tests/st/wse/host_build_graph/dsv41/test_experts_single_device.py -k ffn \
+  --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --require-pto-isa --manual include
 ```
 
 The [tensor contract](tensor-shapes.md) covers the four expert slots,
 the ordered H gathers and their synchronization. The standalone
-cases check H codes and E8M0 scales with the Recipes MXFP8 SwiGLU rules.
+case checks H codes and E8M0 scales with the Recipes MXFP8 SwiGLU rules.
 Final BF16 outputs use the PyPTO-Lib expert comparison
-`ratio_reldiff(diff_thd=2e-3, pct_thd=0.01)`. Padding is exact. Cases include
-empty experts, tail rows, reversed owners and the shared-weight layout.
+`ratio_reldiff(diff_thd=2e-3, pct_thd=0.01)`. Padding is exact.
 
 ## Gate and Up projection
 

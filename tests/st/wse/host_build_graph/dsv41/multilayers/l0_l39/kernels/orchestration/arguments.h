@@ -13,11 +13,11 @@
 #include "../../../../common/orchestration/native_arguments.h"
 
 namespace dsv41::backbone {
-using orchestration::NativeArguments;
 struct Layout {
     DataType dtype;
     TensorArgType tag;
-    std::initializer_list<uint32_t> shape, stride;
+    uint8_t ndims;
+    std::array<uint32_t, 5> shape, stride;
     bool passthrough;
 };
 
@@ -48,27 +48,31 @@ inline int32_t resolve_kernel(int32_t kernel) {
     return kernel;
 }
 
-inline std::unique_ptr<NativeArguments> bind(const ChipTaskArgs &root, unsigned stage) {
-    const unsigned device = rt_wse_device_id();
-    unsigned child = 0;
-    while (child < 4 && Devices[child] != device)
-        ++child;
-    if (child == 4 || layer >= Layers || stage >= Stages) throw std::invalid_argument("invalid layer binding");
-    const auto &row = Records[(stage * Layers + layer) * 4 + child];
+inline orchestration::RootViewPtr bind(const ChipTaskArgs &root, unsigned stage) {
+    if (rt_wse_device_id() != Device || layer >= Layers || stage >= Stages)
+        throw std::invalid_argument("invalid layer binding");
+    const auto &row = Records[stage * Layers + layer];
     if (!row.signature) throw std::invalid_argument("unbound layer stage");
-    auto args = std::make_unique<NativeArguments>(row.tensors);
+    std::vector<orchestration::ViewDesc> descs(row.tensors);
     for (unsigned i = 0; i < row.tensors; ++i) {
         const auto &field = Fields[row.first + i];
         const auto &layout = Layouts[field.layout];
-        if (layout.passthrough) {
-            args->tensor_ref(i, root, field.window, layout.tag);
-        } else {
-            args->tensor(i, root, field.window, field.offset, layout.dtype, layout.shape, layout.stride, layout.tag);
-        }
+        auto &desc = descs[i];
+        desc.source_kind = layout.passthrough ? 1 : 0;
+        desc.window = static_cast<uint16_t>(field.window);
+        desc.offset = field.offset;
+        desc.dtype = layout.dtype;
+        desc.tag = layout.tag;
+        desc.ndims = layout.ndims;
+        desc.shape = layout.shape;
+        desc.stride = layout.stride;
     }
-    for (unsigned i = 0; i < row.scalars; ++i)
-        args->value.add_scalar(Scalars[row.scalar + i]);
-    args->verify(root, row.signature);
-    return args;
+    return std::make_unique<orchestration::RootViewArguments>(
+        root, std::move(descs), Scalars + row.scalar, row.scalars
+    );
+}
+
+inline orchestration::RootViewPtr bind(const orchestration::RootViewArguments &view, unsigned stage) {
+    return bind(view.root(), stage);
 }
 }  // namespace dsv41::backbone

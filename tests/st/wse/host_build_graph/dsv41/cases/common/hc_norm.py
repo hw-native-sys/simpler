@@ -23,7 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.l
 __all__ = ["produce", "launch_source"]
 
 
-def launch_source(worker, handle, batch, config, *, device_ids=(0, 1, 2, 3)):
+def launch_source(worker, work, batch, config, *, device_ids=None):
     """Publish an actual HC norm source without waiting in its caller."""
     operands = fixture(41080 + batch)
     binding = hc_program.prepare(
@@ -31,20 +31,23 @@ def launch_source(worker, handle, batch, config, *, device_ids=(0, 1, 2, 3)):
         (operands, "fixed_batch"),
         device_ids=device_ids,
     )
-    completion = hc_program.launch(worker, handle, binding, config)
+    handle = worker.register(hc_program.build(binding, build_dir=work / f"hc-{batch}"))
+    try:
+        completion = hc_program.launch(worker, handle, binding, config)
+        binding["batch"].wait(completion, timeout=600)
+    finally:
+        worker.unregister(handle)
     source = hc_program.resident_norm(binding, completion)
     return source, binding, operands
 
 
-def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3)):
+def produce(worker, work, count, config, *, read, device_ids=None):
     sources, logical, observed, records = [], [], [], []
     previous = None
     for batch in range(count):
-        source, binding, operands = launch_source(worker, handle, batch, config, device_ids=device_ids)
+        source, binding, operands = launch_source(worker, work, batch, config, device_ids=device_ids)
         if previous is not None:
             binding["cleanup"].callback(previous.close)
-        completion = source["completion"]
-        completion.wait(timeout=600)
         if batch + 1 < count:
             previous = binding["cleanup"].pop_all()
         endpoints = binding.output_endpoints["norm"]
