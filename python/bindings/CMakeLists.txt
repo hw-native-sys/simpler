@@ -44,7 +44,7 @@ execute_process(
     ERROR_QUIET
 )
 
-nanobind_add_module(_task_interface ${BINDING_SOURCES} ${HIERARCHICAL_SOURCES})
+nanobind_add_module(_task_interface NOMINSIZE ${BINDING_SOURCES} ${HIERARCHICAL_SOURCES})
 target_include_directories(_task_interface PRIVATE ${CMAKE_SOURCE_DIR}/src/common/platform_comm)
 
 target_compile_definitions(_task_interface PRIVATE
