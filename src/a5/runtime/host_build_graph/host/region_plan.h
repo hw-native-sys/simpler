@@ -106,6 +106,7 @@ struct HostGraphTemplate {
     uint64_t mix_task_count{0};
     uint64_t defer_rows{0};
     uint64_t argument_bytes{};
+    simpler::hbg::CalendarContract contract;
 };
 
 struct GraphInvocationInput {

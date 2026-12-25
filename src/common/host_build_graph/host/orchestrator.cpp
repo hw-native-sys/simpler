@@ -869,66 +869,95 @@ void canonicalize_resource_ids(std::vector<int32_t> &ids, std::vector<int32_t> &
     }
 }
 
-bool calendar_endpoint(OrchestratorState &orch, TaskId task) {
-    if (!task.is_global()) return false;
+bool calendar_endpoint(OrchestratorState &orch, const GraphRecording *recording, TaskId task) {
     const int32_t id = task.local_id();
-    return id >= 0 && task == TaskId::make_global(id) && id < orch.task_allocator.active_count() &&
-           orch.sm_header->tasks.get_slot_state_by_task_id(id).task_kind == TaskKind::KERNEL;
+    if (id < 0) return false;
+    if (recording) {
+        return recording->owns_sub_task(task) && id < recording->task_count &&
+               !recording->tasks[id].active_mask.is_empty();
+    }
+    if (task != TaskId::make_global(id) || id >= orch.task_allocator.active_count()) return false;
+    const auto kind = orch.sm_header->tasks.get_slot_state_by_task_id(id).task_kind;
+    return kind == TaskKind::KERNEL || kind == TaskKind::GRAPH;
 }
 }  // namespace
 
-TaskOutputTensors OrchestratorState::submit_task_with_resource_deps(
-    const MixedKernels &kernels, const CoreTaskArgs &args, const TaskId *deps, uint32_t count
+bool simpler::hbg::CalendarResourceSubmission::prepare(
+    OrchestratorState &orch, GraphRecording *recording, ResourcePredecessors deps
 ) {
-    if (is_fatal()) return {};
-    if (!count) return submit_task(kernels, args);
-    if (!calendar_supported || active_graph_recording(this) || !deps) {
-        report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource submission (%u)", count);
-        return {};
+    if (!orch.calendar_supported || !deps.ids) {
+        orch.report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource submission (%u)", deps.count
+        );
+        return false;
     }
 
-    // Validate and allocate before minting the recipient. No pointer into caller
-    // storage survives submit, even when task submission grows the mirror.
-    std::vector<int32_t> ids;
     // Caller lists may contain arbitrarily many duplicates. Bound the initial
     // reservation by the task window and grow further only for distinct IDs.
-    ids.reserve(std::min({count, static_cast<uint32_t>(task_allocator.active_count()), small_resource_list}));
-    // submit_task advances the epoch again before recording completion edges.
-    next_fanin_seen_epoch(this);
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!calendar_endpoint(*this, deps[i])) {
-            report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource predecessor %u", i);
-            return {};
+    const auto limit = recording ? recording->task_count : orch.task_allocator.active_count();
+    ids.reserve(std::min({deps.count, static_cast<uint32_t>(limit), small_resource_list}));
+    if (recording) {
+        recording->resource_seen.resize(limit);
+    } else {
+        // Kernel and shell submissions advance the epoch again for completion edges.
+        next_fanin_seen_epoch(&orch);
+    }
+    // Each recorder has private scratch. Its next local ID is a fresh stamp
+    // and is nonzero whenever a valid predecessor exists.
+    auto *seen = recording ? recording->resource_seen.data() : orch.fanin_seen_epoch.get();
+    const auto stamp = recording ? static_cast<uint32_t>(limit) : orch.fanin_seen_current_epoch;
+    for (uint32_t i = 0; i < deps.count; ++i) {
+        if (!calendar_endpoint(orch, recording, deps.ids[i])) {
+            orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource predecessor %u", i);
+            return false;
         }
-        const auto id = deps[i].local_id();
-        if (fanin_seen_epoch[id] == fanin_seen_current_epoch) continue;
-        fanin_seen_epoch[id] = fanin_seen_current_epoch;
+        const auto id = deps.ids[i].local_id();
+        if (seen[id] == stamp) continue;
+        seen[id] = stamp;
         ids.push_back(id);
     }
-    std::vector<int32_t> scratch;
     if (ids.size() > small_resource_list) scratch.reserve(ids.size());
-    auto &records = calendar.resources;
+    auto &records = recording ? recording->calendar.resources : orch.calendar.resources;
     if (records.size() == records.capacity()) records.reserve(1 + 2 * records.size());
-    auto output = submit_task(kernels, args);
-    if (is_fatal() || !output.task_id().is_valid()) return output;
+    return true;
+}
 
+void simpler::hbg::CalendarResourceSubmission::finish(OrchestratorState &orch, GraphRecording *recording, int32_t id) {
     // Tensor inference can introduce real dependencies during submit. Completion
     // dominates admission, and must retain its original lifetime and wait row.
-    const auto id = output.task_id().local_id();
+    if (recording) {
+        if (recording->unsupported) return;
+        const auto &task = recording->tasks[id];
+        for (int32_t i = 0; i < task.fanin_count; ++i)
+            recording->resource_seen[recording->internal_fanins[task.fanin_offset + i]] = 0;
+    }
     ids.erase(
         std::remove_if(
             ids.begin(), ids.end(),
             [&](int32_t predecessor) {
-                return fanin_seen_epoch[predecessor] == fanin_seen_current_epoch;
+                return recording ? recording->resource_seen[predecessor] == 0 :
+                                   orch.fanin_seen_epoch[predecessor] == orch.fanin_seen_current_epoch;
             }
         ),
         ids.end()
     );
     canonicalize_resource_ids(ids, scratch);
     if (!ids.empty()) {
-        if (ids.capacity() != ids.size()) ids.shrink_to_fit();
+        auto &records = recording ? recording->calendar.resources : orch.calendar.resources;
         records.push_back({id, std::move(ids)});
     }
+}
+
+TaskOutputTensors OrchestratorState::submit_task_with_resource_deps(
+    const MixedKernels &kernels, const CoreTaskArgs &args, const TaskId *deps, uint32_t count
+) {
+    if (is_fatal()) return {};
+    if (!count) return submit_task(kernels, args);
+    auto *recording = active_graph_recording(this);
+    simpler::hbg::CalendarResourceSubmission resources;
+    if (!resources.prepare(*this, recording, {deps, count})) return {};
+    auto output = submit_task(kernels, args);
+    if (!is_fatal() && output.task_id().is_valid()) resources.finish(*this, recording, output.task_id().local_id());
     return output;
 }
 

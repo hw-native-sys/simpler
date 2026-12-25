@@ -431,39 +431,49 @@ void concurrent_graph_recording_orch_entry(const ChipTaskArgs &) {
     });
 
     for (size_t i = 0; i < graphs.size(); ++i) {
-        std::function<void(const GraphTaskArgs &)> job =
-            [&, i, handle = graphs[i].recording_handle](const GraphTaskArgs &record_args) {
-                if (!orch.graph_prepare(handle, record_args)) {
+        std::function<void(const GraphTaskArgs &)> job = [&, i, handle = graphs[i].recording_handle](
+                                                             const GraphTaskArgs &record_args
+                                                         ) {
+            if (!orch.graph_prepare(handle, record_args)) {
+                orch.graph_abort(handle);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(probe.mutex);
+                ++probe.prepared;
+            }
+            probe.cv.notify_all();
+            {
+                std::unique_lock<std::mutex> lock(probe.mutex);
+                if (!probe.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                        return probe.release;
+                    })) {
+                    lock.unlock();
                     orch.graph_abort(handle);
                     return;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(probe.mutex);
-                    ++probe.prepared;
+            }
+            TaskId previous = TaskId::invalid();
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            for (size_t task_index = 0; task_index < i + 2; ++task_index) {
+                CoreTaskArgs task;
+                task.add_input(record_args.tensor(0).ref());
+                TensorCreateInfo output(shape, 1, DataType::UINT32);
+                task.add_output(output);
+                // Both recorders use the same local IDs while the submitter
+                // advances the outer fanin epoch on its own thread.
+                previous =
+                    orch.calendar_supported ?
+                        orch.submit_task_with_resource_deps(kernels, task, &previous, previous.is_valid()).task_id() :
+                        orch.submit_dummy_task(task).task_id();
+                if (!previous.is_valid()) {
+                    orch.graph_abort(handle);
+                    return;
                 }
-                probe.cv.notify_all();
-                {
-                    std::unique_lock<std::mutex> lock(probe.mutex);
-                    if (!probe.cv.wait_for(lock, std::chrono::seconds(5), [&] {
-                            return probe.release;
-                        })) {
-                        lock.unlock();
-                        orch.graph_abort(handle);
-                        return;
-                    }
-                }
-                for (size_t task_index = 0; task_index < i + 2; ++task_index) {
-                    CoreTaskArgs task;
-                    task.add_input(record_args.tensor(0).ref());
-                    TensorCreateInfo output(shape, 1, DataType::UINT32);
-                    task.add_output(output);
-                    if (!orch.submit_dummy_task(task).task_id().is_valid()) {
-                        orch.graph_abort(handle);
-                        return;
-                    }
-                }
-                probe.recorded[i] = orch.graph_end();
-            };
+            }
+            probe.recorded[i] = orch.graph_end();
+        };
         started[i] = graph_record_start_impl(ctx, *graphs[i].params, &job);
         ASSERT_TRUE(started[i]);
     }
@@ -492,6 +502,13 @@ void concurrent_graph_recording_orch_entry(const ChipTaskArgs &) {
     ASSERT_TRUE(probe.recorded[0]);
     ASSERT_TRUE(probe.recorded[1]);
     orch.graph_commit();
+    EXPECT_TRUE(orch.calendar.resources.empty());
+    if (orch.calendar_supported) {
+        const auto &graphs_by_key = orch.graph_host_state->graphs;
+        using Rows = std::vector<simpler::hbg::CalendarResources>;
+        EXPECT_EQ(graphs_by_key.at(0x531).calendar.resources, (Rows{{1, {0}}}));
+        EXPECT_EQ(graphs_by_key.at(0x532).calendar.resources, (Rows{{1, {0}}, {2, {1}}}));
+    }
 }
 
 void scalar_dump_orch_entry(const ChipTaskArgs &) {
@@ -1028,6 +1045,39 @@ TEST_F(HbgBindLedgerTest, InvalidCalendarEndpointLeavesNoPartialTask) {
     auto cleanup = cleanup_runtime(runtime);
     ChipStorageTaskArgs args;
     EXPECT_NE(bind(runtime, args, nullptr, 0, 4), 0);
+}
+
+TEST_F(HbgBindLedgerTest, InvalidResourceListCannotOpenGraphRecording) {
+    eps_ = {
+        +[](const ChipTaskArgs &input) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            const auto producer = orch.submit_task(kernels, CoreTaskArgs{}).task_id();
+            const auto dummy = orch.submit_dummy_task(CoreTaskArgs{}).task_id();
+            const TaskId bad[] = {dummy, TaskId::make_sub_task(0, 0), TaskId::make_global(2), TaskId::make_param(0)};
+            const auto index = input.scalar(0);
+            const TaskId deps[]{producer, index < 4 ? bad[index] : producer};
+            const auto result = orch.graph_begin(1, GraphTaskArgs{}, {}, {index == 4 ? nullptr : deps, 2});
+            if (result.recording) orch.graph_abort(result.recording_handle);
+            EXPECT_TRUE(result.has_error);
+            EXPECT_FALSE(result.recording);
+            EXPECT_TRUE(orch.is_fatal());
+            EXPECT_EQ(orch.task_allocator.active_count(), 2);
+            EXPECT_TRUE(orch.calendar.resources.empty());
+        },
+        capture_orch_bind
+    };
+    const bool supported = std::strcmp(get_platform(), "a5sim") == 0;
+    for (int i = 0; i < (supported ? 5 : 6); ++i) {
+        SCOPED_TRACE(i);
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        ChipStorageTaskArgs args;
+        args.add_scalar(i);
+        EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+    }
 }
 
 TEST_F(HbgBindLedgerTest, AnEmptyTensorIsPassedThroughAndTakesNoSlice) {
@@ -3151,6 +3201,342 @@ TEST_F(HbgCalendarStorageTest, ReusingAnOuterHashCannotChangeResourcePredecessor
     EXPECT_EQ(submit(1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     ASSERT_EQ(submit(0), 0);
     EXPECT_EQ(cache->outer_calendars.at(7).plan, original);
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+}
+
+TEST_F(HbgCalendarStorageTest, ShellResourcesFollowInvocationsAndTheOuterHash) {
+    using namespace simpler::percounter;
+    eps_ = {
+        +[](const ChipTaskArgs &input) {
+            set_outer_bucket(input.scalar(1));
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            CoreTaskArgs args;
+            const auto before = orch.submit_task(kernels, args).task_id();
+            const auto data = orch.submit_task(kernels, args).task_id();
+            const simpler::hbg::GraphCalendarHint hint{1, 77, 1};
+            GraphTaskArgs boundary;
+            boundary.set_dependencies(&data, 1);
+            TaskId deps[]{data, before, before};
+            const auto first = orch.graph_begin(1, boundary, hint, {deps, input.scalar(0) ? 1U : 3U});
+            ASSERT_TRUE(first.recording);
+            deps[0] = first.task_id;
+            GraphTaskArgs next;
+            const auto pending = orch.graph_begin(1, next, hint, {deps, 1});
+            EXPECT_FALSE(pending.recording);
+            ASSERT_TRUE(orch.graph_prepare(first.recording_handle, boundary));
+            const TaskId local = orch.submit_task(kernels, args).task_id();
+            // Exercise the progress replay as well as the cold placement proof.
+            CoreTaskArgs receiver;
+            receiver.launch_spec.set_may_defer(true);
+            EXPECT_TRUE(orch.submit_task_with_resource_deps(kernels, receiver, &local, 1).task_id().is_valid());
+            ASSERT_TRUE(orch.graph_end());
+            deps[0] = pending.task_id;
+            const auto hit = orch.graph_begin(1, next, hint, {deps, 1});
+            EXPECT_FALSE(hit.recording);
+            deps[0] = hit.task_id;
+            EXPECT_TRUE(orch.submit_task_with_resource_deps(kernels, args, deps, 1).task_id().is_valid());
+            orch.graph_commit();
+            auto &tasks = orch.sm_header->tasks;
+            for (int id = 2; id <= 5; ++id) {
+                auto &payload = tasks.get_slot_state_by_task_id(id).to_payload();
+                EXPECT_EQ(payload.fanin_count, id == 2 ? 1 : 0);
+                if (id == 2) EXPECT_EQ(payload.fanin_data()[0], data.local_id());
+            }
+        },
+        capture_orch_bind
+    };
+    CalendarProbe probe;
+    auto ops = calendar_ops();
+    ops.acquire_calendar_sample_storage = allocate_calendar_sample;
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    api_ = HostApi(
+        &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Default
+    );
+    const auto submit = [&](bool drop_edge, uint64_t outer_bucket = 7) {
+        ChipStorageTaskArgs args;
+        args.add_scalar(static_cast<uint64_t>(drop_edge));
+        args.add_scalar(outer_bucket);
+        return bind(runtime, args, nullptr, 0);
+    };
+    {
+        CalendarPlanningObserver seed;
+        ASSERT_EQ(submit(false), 0);
+        EXPECT_GT(seed.graph.resource_progress, 0U);
+    }
+    auto feedback = runtime.pending_publication().on_execution_complete;
+    ASSERT_TRUE(feedback);
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+    ASSERT_GT(complete_calendar_sample(runtime), 0U);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    EXPECT_EQ(submit(true), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    feedback(api_);
+    feedback = {};
+    const auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+    const auto plan = cache->outer_calendars.at(7).plan;
+    const std::vector<simpler::hbg::CalendarResources> expected{{2, {0}}, {3, {2}}, {4, {3}}, {5, {4}}};
+    EXPECT_EQ(plan->contract.resources, expected);
+    ASSERT_EQ(plan->sequence.size(), 5U);
+    const std::vector<simpler::hbg::CalendarResources> local{{1, {0}}};
+    EXPECT_EQ(cache->graph_plans.at({1, 77}).plan->contract.resources, local);
+    EXPECT_EQ(submit(true), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    for (int hit = 0; hit < 3; ++hit) {
+        CalendarPlanningObserver no_replan;
+        ASSERT_EQ(submit(false), 0);
+        EXPECT_EQ(no_replan.outer.total() + no_replan.graph.total(), 0U);
+        EXPECT_EQ(cache->outer_calendars.at(7).plan, plan);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+
+    const auto graph_plan = cache->graph_plans.at({1, 77}).plan;
+    api_ = HostApi(
+        &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Disabled
+    );
+    ASSERT_EQ(submit(true, 8), 0);
+    EXPECT_EQ(cache->graph_plans.at({1, 77}).plan, graph_plan);
+    EXPECT_EQ(cache->outer_calendars.at(8).plan->contract.resources.size(), 3U);
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+}
+
+TEST_F(HbgCalendarStorageTest, OnlySameRecordingCompletionsCanReplaceResourceEdges) {
+    eps_ = {
+        +[](const ChipTaskArgs &input) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            auto &state = *orch.graph_host_state;
+            const bool foreign = input.scalar(0);
+            const bool inferred = input.scalar(1);
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            GraphTaskArgs boundary;
+            uint32_t shape[]{16};
+            TensorCreateInfo output(shape, 1, DataType::UINT32);
+            CoreTaskArgs producer;
+            producer.add_output(output);
+
+            const auto first = orch.graph_begin(0x701, boundary, simpler::hbg::GraphCalendarHint{1, 77, 1});
+            ASSERT_TRUE(orch.graph_prepare(first.recording_handle, boundary));
+            const auto earlier = orch.submit_task(kernels, producer);
+            // The second recording can reuse the first recording's tensor pool.
+            const auto saved = earlier.get_ref(0);
+            ASSERT_TRUE(orch.graph_end());
+
+            const auto second = orch.graph_begin(0x702, boundary, simpler::hbg::GraphCalendarHint{2, 78, 1});
+            ASSERT_TRUE(orch.graph_prepare(second.recording_handle, boundary));
+            auto abort = RAIIScopeGuard([&] {
+                orch.graph_abort(second.recording_handle);
+            });
+            const auto current = orch.submit_task(kernels, producer);
+            const TaskId local = current.task_id();
+            ASSERT_EQ(saved.owner_task_id.local_id(), local.local_id());
+            ASSERT_NE(saved.owner_task_id.parent_id(), local.parent_id());
+            ASSERT_EQ(saved.buffer.addr, current.get_ref(0).buffer.addr);
+            const auto &source = foreign ? saved : current.get_ref(0);
+            CoreTaskArgs receiver;
+            if (inferred) {
+                receiver.add_input(source);
+            } else {
+                receiver.set_dependencies(&source.owner_task_id, 1);
+            }
+            orch.submit_task_with_resource_deps(kernels, receiver, &local, 1);
+            if (foreign) {
+#ifndef NDEBUG
+                EXPECT_THROW(orch.graph_end(), AssertionError);
+                orch.graph_abort(second.recording_handle);
+#else
+                EXPECT_FALSE(orch.graph_end());
+#endif
+                EXPECT_EQ(state.graphs.count(0x702), 0u);
+            } else {
+                ASSERT_TRUE(orch.graph_end());
+                const auto &record = state.graphs.at(0x702);
+                EXPECT_TRUE(record.calendar.resources.empty());
+                const auto *graph = graph_from_cache_record(state, record);
+                ASSERT_NE(graph, nullptr);
+                EXPECT_EQ(graph->edge_count, 1);
+            }
+            abort.dismiss();
+            orch.graph_commit();
+        },
+        capture_orch_bind
+    };
+    for (const bool inferred : {false, true}) {
+        for (const bool foreign : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "inferred=" << inferred << " foreign=" << foreign);
+            Runtime runtime;
+            init_runtime(runtime, 4);
+            auto cleanup = cleanup_runtime(runtime);
+            install_callable_tables(runtime);
+            ChipStorageTaskArgs args;
+            args.add_scalar(foreign);
+            args.add_scalar(inferred);
+            const int rc = bind(runtime, args, nullptr, 0);
+            EXPECT_EQ(rc == 0, !foreign);
+            if (rc == 0) {
+                ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+                ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+            }
+        }
+    }
+}
+
+TEST_F(HbgCalendarStorageTest, GraphResourceEdgesRequireAnEarlierKernelOfThisRecording) {
+    eps_ = {
+        +[](const ChipTaskArgs &input) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            CoreTaskArgs args;
+            const TaskId outer = orch.submit_task(kernels, args).task_id();
+            GraphTaskArgs boundary;
+            const auto first = orch.graph_begin(0x701, boundary, simpler::hbg::GraphCalendarHint{1, 77, 1});
+            ASSERT_TRUE(orch.graph_prepare(first.recording_handle, boundary));
+            const auto foreign = orch.submit_task(kernels, args).task_id();
+            ASSERT_TRUE(orch.graph_end());
+            const auto second = orch.graph_begin(0x702, boundary, simpler::hbg::GraphCalendarHint{2, 78, 1});
+            ASSERT_TRUE(orch.graph_prepare(second.recording_handle, boundary));
+            const auto local = orch.submit_task(kernels, args).task_id();
+            const auto dummy = orch.submit_dummy_task(args).task_id();
+            EXPECT_EQ(local.local_id(), foreign.local_id());
+            const TaskId invalid[] = {foreign,
+                                      outer,
+                                      first.task_id,
+                                      dummy,
+                                      TaskId::make_param(0),
+                                      TaskId::make_sub_task(local.parent_id(), 2)};
+            const TaskId deps[] = {local, invalid[input.scalar(0)]};
+            EXPECT_FALSE(orch.submit_task_with_resource_deps(kernels, args, deps, 2).task_id().is_valid());
+            EXPECT_TRUE(orch.is_fatal());
+            EXPECT_FALSE(orch.graph_end());
+            orch.graph_commit();
+        },
+        capture_orch_bind
+    };
+    for (uint64_t i = 0; i < 6; ++i) {
+        SCOPED_TRACE(i);
+        Runtime runtime;
+        init_runtime(runtime, 4);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime);
+        ChipStorageTaskArgs args;
+        args.add_scalar(i);
+        EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+    }
+}
+
+TEST_F(HbgCalendarStorageTest, GraphTrainingAccountsForResourceRowsAndPredecessors) {
+    using namespace simpler::percounter;
+    const auto storage = std::make_shared<CalendarStorage>();
+    const auto baseline = std::make_shared<CalendarPlan>();
+    const size_t fixed = sizeof(GraphCalendarTraining) + calendar_storage_bytes(*baseline);
+    {
+        GraphCalendarTraining sample;
+        sample.baseline = baseline;
+        sample.phase.contract.resources = {{2, {0, 1}}, {3, {1}}};
+        const size_t resources = calendar_storage_bytes(sample.phase.contract);
+        ASSERT_GT(resources, 0U);
+        sample.account(storage);
+        EXPECT_EQ(storage->training.load(), fixed + resources);
+        EXPECT_EQ(storage->live.load(), fixed + resources);
+        EXPECT_EQ(storage->peak.load(), fixed + resources);
+    }
+    EXPECT_EQ(storage->training.load(), 0U);
+    EXPECT_EQ(storage->live.load(), 0U);
+}
+
+TEST_F(HbgCalendarStorageTest, GraphResourceEdgesSurviveTrainingAndRejectChangedPredecessors) {
+    using namespace simpler::percounter;
+    eps_ = {
+        +[](const ChipTaskArgs &input) {
+            set_outer_bucket(7);
+            auto &orch = *g_orch_runtime->orchestrator;
+            GraphTaskArgs boundary;
+            const simpler::hbg::GraphCalendarHint hint{1, 77, 1};
+            const auto graph = orch.graph_begin(0x701, boundary, hint);
+            ASSERT_TRUE(graph.recording);
+            ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            CoreTaskArgs args;
+            const TaskId producers[] = {
+                orch.submit_task(kernels, args).task_id(), orch.submit_task(kernels, args).task_id()
+            };
+            const TaskId published = orch.submit_task(kernels, args).task_id();
+            args.set_dependencies(&published, 1);
+            const auto protected_id = input.scalar(0) == 2 ? published : producers[input.scalar(0)];
+            TaskId deps[]{published, protected_id, protected_id};
+            uint32_t shape[]{16};
+            TensorCreateInfo output(shape, 1, DataType::UINT32);
+            args.add_output(output);
+            const auto receiver = orch.submit_task_with_resource_deps(kernels, args, deps, 3);
+            const TaskId receiver_id = receiver.task_id();
+            ASSERT_TRUE(receiver_id.is_valid());
+            // The tensor reader already waits for the writer. Its resource list
+            // must disappear after inference, just like the explicit edge above.
+            CoreTaskArgs reader;
+            reader.add_input(receiver.get_ref(0));
+            EXPECT_TRUE(orch.submit_task_with_resource_deps(kernels, reader, &receiver_id, 1).task_id().is_valid());
+            EXPECT_TRUE(orch.graph_end());
+            EXPECT_FALSE(orch.graph_begin(0x701, boundary, hint).recording);
+            orch.graph_commit();
+        },
+        capture_orch_bind
+    };
+    CalendarProbe probe;
+    auto ops = calendar_ops();
+    ops.acquire_calendar_sample_storage = allocate_calendar_sample;
+    Runtime runtime;
+    init_runtime(runtime, 4);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    api_ = HostApi(
+        &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::GraphOnly
+    );
+    const auto submit = [&](uint64_t predecessor) {
+        ChipStorageTaskArgs args;
+        args.add_scalar(predecessor);
+        return bind(runtime, args, nullptr, 0);
+    };
+    ASSERT_EQ(submit(0), 0);
+    auto feedback = runtime.pending_publication().on_execution_complete;
+    ASSERT_TRUE(feedback);
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+    ASSERT_GT(complete_calendar_sample(runtime), 0U);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    const auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
+    const GraphBucketKey key{1, 77};
+    const auto storage = cache->storage;
+    EXPECT_GT(storage->training.load(), 0U);
+    EXPECT_EQ(storage->live.load(), storage->training.load() + storage->encoded.load());
+    EXPECT_EQ(submit(1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(submit(0), 0);
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    feedback(api_);
+    feedback = {};
+    EXPECT_EQ(storage->training.load(), 0U);
+    EXPECT_EQ(storage->live.load(), storage->encoded.load());
+    const auto &entry = cache->graph_plans.at(key);
+    const auto plan = entry.plan;
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->contract.resources.size(), 1U);
+    EXPECT_EQ(plan->contract.resources.front().task, 3);
+    EXPECT_EQ(plan->contract.resources.front().predecessors, std::vector<int32_t>{0});
+    EXPECT_EQ(submit(1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(submit(2), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    CalendarPlanningObserver no_replan;
+    ASSERT_EQ(submit(0), 0);
+    EXPECT_EQ(no_replan.outer.total() + no_replan.graph.total(), 0U);
+    EXPECT_EQ(cache->graph_plans.at(key).plan, plan);
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }

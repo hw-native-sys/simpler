@@ -151,24 +151,26 @@ Platform documentation: [A2/A3](../src/a2a3/docs/platform.md),
 ### Host Build Graph orchestration ABI
 
 Rebuild the runtime and all orchestration shared libraries together on A2/A3,
-A5 and WSE, including libraries that submit no resource edges. Use
+A5, A6 and WSE, including libraries that submit no resource edges. Use
 `KernelCompiler.compile_orchestration("host_build_graph", ...)` from the
 matching installation and replace cached orchestration binaries. Roll back
 both sides together.
 
 At registration the Host calls the library's `framework_check_orch_abi` with
-ABI version 2, `sizeof(OrchOps)` and the runtime's capability mask. A missing
+ABI version 3, `sizeof(OrchOps)` and the runtime's capability mask. A missing
 symbol, a version or size mismatch, or an unknown bit fails registration.
 Reordering fields without changing the table size requires a version bump
 because the check cannot detect the change.
 
 WSE also checks its placement and communication callbacks with
-`framework_check_wse_orch_abi` (version 1 and `sizeof(WseOrchOps)`).
+`framework_check_wse_orch_abi` (`WSE_ORCH_ABI_VERSION` and `sizeof(WseOrchOps)`).
 Recompile WSE orchestration libraries built before this check was added.
 
-All three backends recognize bit 0 (`ORCH_CALENDAR_RESOURCES`). Only A5
-advertises it and accepts nonempty resource lists for ordinary tasks in
-the same phase. A2/A3 and WSE pass a zero mask and reject nonempty lists
+All four backends recognize bit 0 (`ORCH_CALENDAR_RESOURCES`). Only A5
+advertises it and accepts nonempty lists between outer kernels and Graph
+invocations, or between kernels in a single recording. The `graph_begin`
+callback takes a borrowed `ResourcePredecessors` argument by value.
+A2/A3, A6 and WSE pass a zero mask and reject nonempty lists
 at submission. A zero count follows the backend's ordinary submission rules.
 Use `rt_submit_wse_task` for WSE placement.
 

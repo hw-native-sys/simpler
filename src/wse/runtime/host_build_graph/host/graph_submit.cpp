@@ -768,8 +768,17 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
 }
 
 GraphScopeResult OrchestratorState::graph_begin(
-    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint,
+    simpler::hbg::ResourcePredecessors resources
 ) {
+    if (resources.count) {
+        report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "WSE does not support A5 Calendar resource dependencies"
+        );
+        GraphScopeResult rejected;
+        rejected.has_error = true;
+        return rejected;
+    }
     if (!require_device_arguments(this, args)) {
         GraphScopeResult rejected;
         rejected.has_error = true;

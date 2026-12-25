@@ -128,6 +128,30 @@ struct Capture {
         );
     }
 
+    void record_graph_phase() {
+        HostGraphTemplate body;
+        const auto resource_rows = phase.contract.resources.size();
+        body.fanin_offsets.push_back(0);
+        for (size_t i = 0; i < phase.tasks.size(); ++i) {
+            const auto &input = phase.tasks[i];
+            auto &task = body.tasks.emplace_back();
+            task.active_mask = input.active_mask;
+            task.block_num = input.block_num;
+            task.subtask_total = input.block_num * input.subtask_count;
+            task.sync_start = input.sync_start;
+            task.phase_anchor = input.phase_anchor;
+            const auto &deps = phase.fanins[i];
+            body.fanin_indices.insert(body.fanin_indices.end(), deps.begin(), deps.end());
+            body.fanin_offsets.push_back(body.fanin_indices.size());
+        }
+        body.contract = std::move(phase.contract);
+        phase = CalendarPhase{};
+        phase.invocation = 0;
+        phase.phase_exit_sync = true;
+        ASSERT_TRUE(calendar_phase_detail::populate_graph_phase(body, phase));
+        ASSERT_EQ(phase.contract.resources.size(), resource_rows);
+    }
+
     void check_waits(const CalendarPlan &plan) const {
         const auto &layout = plan.prepared->layout;
         for (auto gather : {51U, 452U}) {
@@ -330,9 +354,13 @@ bool completes(const Capture &capture, const std::array<const Replay *, ranks> &
 
 // The two Gather inputs remain data-dependent on their own Publish. The
 // separate resource constraints only limit placements of the physical rows.
-void replay_choices(bool first, bool second, bool anchors = false) {
+void replay_choices(bool first, bool second, bool anchors = false, bool graph = false) {
     Capture capture;
     ASSERT_NO_FATAL_FAILURE(capture.load(first, second, anchors));
+    if (graph) {
+        ASSERT_NO_FATAL_FAILURE(capture.record_graph_phase());
+    }
+    const auto gather = static_cast<uint32_t>(capture.local.at(51));
     const auto &phase = capture.phase;
     auto baseline = std::make_shared<CalendarPlan>();
     ASSERT_TRUE(build_static_calendar(
@@ -362,7 +390,7 @@ void replay_choices(bool first, bool second, bool anchors = false) {
             ASSERT_GT(batch, 0U);
             const auto logical = baseline->logical_row_by_packed[i];
             uint64_t cycles = 1000 + ((logical * 17 + rank * 23) % 211) * 37;
-            if (rank == 2 && phase.task_ids[task] == 51 && block == 3) {
+            if (rank == 2 && task == gather && block == 3) {
                 cycles = PLATFORM_PROF_SYS_CNT_FREQ / 10000;
                 injected = true;
             }
@@ -406,12 +434,38 @@ void replay_choices(bool first, bool second, bool anchors = false) {
     }
 }
 
+TEST(CalendarTp8, APhaseBoundaryCanStrandAReplyNeededByThePreviousPhase) {
+    // The wait for a reply inside A is invisible to the host scheduler.
+    for (bool split : {false, true}) {
+        LocalEvents events;
+        const auto publish = events.add();
+        const auto reply = events.add();
+        const auto finish = events.add();
+        events.precedes(publish, reply);
+        events.precedes(reply, finish);
+        if (split) {
+            const auto sync_all = events.add();
+            events.precedes(finish, sync_all);
+            events.precedes(sync_all, reply);
+        }
+        EXPECT_EQ(events.propagate(), !split);
+    }
+}
+
 TEST(CalendarTp8, BothResourceEdgesAllowEveryColdAndTrainedCombination) {
     replay_choices(/*first=*/true, /*second=*/true);
 }
 
 TEST(CalendarTp8, ProductionSignalAnchorsAllowEveryColdAndTrainedCombination) {
     replay_choices(/*first=*/true, /*second=*/true, /*anchors=*/true);
+}
+
+TEST(CalendarTp8, GraphBodyProtectsMeshAcrossColdAndTrainedCombinations) {
+    replay_choices(/*first=*/true, /*second=*/true, /*anchors=*/true, /*graph=*/true);
+}
+
+TEST(CalendarTp8, GraphBodyWithoutFirstResourceEdgeCanStallNotifications) {
+    replay_choices(/*first=*/false, /*second=*/true, /*anchors=*/true, /*graph=*/true);
 }
 
 TEST(CalendarTp8, OmittingFirstResourceEdgeCanStallNotifications) { replay_choices(/*first=*/false, /*second=*/true); }

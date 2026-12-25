@@ -67,6 +67,7 @@ struct CalendarDfxDifference {
     const char *field{""};
     uint64_t expected{0};
     uint64_t actual{0};
+    bool resource{false};
 };
 
 // Each variable-length sequence is preceded by its count. The same traversal records
@@ -79,7 +80,7 @@ check_calendar_structure(CalendarDfxReference &reference, Describe describe) {
     if (!reference) {
         calendar_dfx_reference_build_counter().fetch_add(1, std::memory_order_relaxed);
         auto values = std::make_shared<std::vector<uint64_t>>();
-        describe([&](int64_t, const char *, uint64_t value) {
+        describe([&](int64_t, const char *, uint64_t value, bool = false) {
             values->push_back(value);
         });
         reference = std::move(values);
@@ -89,9 +90,9 @@ check_calendar_structure(CalendarDfxReference &reference, Describe describe) {
     calendar_dfx_reference_compare_counter().fetch_add(1, std::memory_order_relaxed);
     std::optional<CalendarDfxDifference> difference;
     size_t index = 0;
-    describe([&](int64_t task, const char *name, uint64_t value) {
+    describe([&](int64_t task, const char *name, uint64_t value, bool resource = false) {
         if (!difference && index < reference->size() && (*reference)[index] != value)
-            difference = CalendarDfxDifference{task, name, (*reference)[index], value};
+            difference = CalendarDfxDifference{task, name, (*reference)[index], value, resource};
         ++index;
     });
     if (!difference && index != reference->size())
@@ -123,6 +124,14 @@ check_graph_structure(CalendarDfxReference &reference, uint32_t clusters, const 
             field(i, "fanin_count", end - body.fanin_offsets[i]);
             for (auto e = body.fanin_offsets[i]; e < end; ++e)
                 field(i, "fanin", body.fanin_indices[e]);
+        }
+        const auto &resources = body.contract.resources;
+        field(-1, "resource_row_count", resources.size(), true);
+        for (const auto &row : resources) {
+            field(row.task, "resource_receiver", row.task, true);
+            field(row.task, "resource_predecessor_count", row.predecessors.size(), true);
+            for (const auto predecessor : row.predecessors)
+                field(row.task, "resource_predecessor", predecessor, true);
         }
     });
 }
@@ -161,6 +170,7 @@ struct GraphCalendarPlan {
     uint64_t identity{};
     CalendarSource source;
     CalendarSpan body;
+    simpler::hbg::CalendarContract contract;
     uint32_t folded_count{};
 };
 
@@ -412,6 +422,7 @@ inline std::shared_ptr<const GraphCalendarPlan> encode_graph_calendar(
     const std::shared_ptr<CalendarStorage> &storage = {}
 ) {
     auto result = std::make_shared<GraphCalendarPlan>();
+    result->contract = phase.contract;
     result->identity = calendar_plan_id(plan);
     for (const auto &task : phase.tasks)
         result->folded_count += task.inline_completed;
@@ -424,7 +435,9 @@ inline std::shared_ptr<const GraphCalendarPlan> encode_graph_calendar(
     decltype(source.fusions){}.swap(source.fusions);
     decltype(source.members){}.swap(source.members);
     decltype(source.exits){}.swap(source.exits);
-    result->allocation.track(storage, sizeof(*result) + calendar_storage_bytes(source));
+    result->allocation.track(
+        storage, sizeof(*result) + calendar_storage_bytes(source) + calendar_storage_bytes(result->contract)
+    );
     return result;
 }
 
@@ -900,6 +913,13 @@ struct GraphCalendarTraining {
     uint64_t training_token{};
     std::shared_ptr<const GraphCalendarPlan> cold;
     CalendarDfxReference reference_structure;
+
+    void account(const std::shared_ptr<CalendarStorage> &storage) {
+        const size_t bytes = sizeof(*this) + calendar_storage_bytes(*baseline) +
+                             calendar_arrays(phase.tasks, phase.fanins, phase.task_ids) +
+                             calendar_storage_bytes(phase.contract);
+        allocation.track(storage, bytes, true);
+    }
 
     ~GraphCalendarTraining() {
         if (!owns_training) return;

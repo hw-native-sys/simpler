@@ -200,7 +200,8 @@ struct OrchestratorState final {
     TaskOutputTensors alloc_tensors(const CoreTaskArgs &args);
     GraphScopeResult graph_begin(
         uint64_t graph_key, const GraphTaskArgs &args,
-        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {}
+        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {},
+        simpler::hbg::ResourcePredecessors resources = {}
     );
     bool graph_prepare(void *recording_handle, const GraphTaskArgs &args);
     void graph_abort(void *recording_handle);

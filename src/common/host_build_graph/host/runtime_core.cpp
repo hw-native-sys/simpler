@@ -52,10 +52,10 @@ static TaskOutputTensors submit_dummy_task_impl(OrchContext *ctx, const CoreTask
 
 static GraphScopeResult graph_begin_impl(
     OrchContext *ctx, uint64_t graph_key, const GraphTaskArgs &args,
-    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, simpler::hbg::ResourcePredecessors resources
 ) {
     if (ctx == nullptr) return GraphScopeResult{};
-    return ctx->orchestrator->graph_begin(graph_key, args, calendar_hint);
+    return ctx->orchestrator->graph_begin(graph_key, args, calendar_hint, resources);
 }
 
 static bool graph_prepare_impl(OrchContext *ctx, void *recording_handle, const GraphTaskArgs &args) {

@@ -25,24 +25,53 @@ namespace simpler::percounter::calendar_phase_detail {
 
 inline constexpr uint64_t INVALID_PHASE_SCORE = UINT64_MAX / 4;
 
+inline bool valid_ordinary_placement(
+    const std::vector<TaskInput> &outer, const std::vector<uint32_t> &positions,
+    const std::vector<CalendarPhase> &phases
+) {
+    if (positions.size() != outer.size()) return false;
+    // Positions omit Graph invocations. Restore their fixed slots before
+    // discarding edges that a phase boundary already satisfies.
+    auto ordered = positions;
+    size_t begin = 0;
+    size_t next_shell = 0;
+    for (uint32_t task = 0; task < positions.size(); ++task) {
+        const uint32_t slot = positions[task];
+        const auto &input = outer[task];
+        if (input.inline_completed) {
+            if (slot != UINT32_MAX) return false;
+            continue;
+        }
+        while (next_shell < phases.size() && phases[next_shell].invocation < 0)
+            ++next_shell;
+        if (input.graph_invocation >= 0) {
+            if (slot != UINT32_MAX || next_shell == phases.size() ||
+                phases[next_shell].invocation != input.graph_invocation)
+                return false;
+            ordered[task] = static_cast<uint32_t>(next_shell++);
+            begin = next_shell;
+        } else {
+            if (slot >= phases.size() || phases[slot].invocation >= 0) return false;
+            if (input.phase_anchor && (slot < begin || slot >= next_shell)) return false;
+        }
+        for (int32_t e = 0; e < input.fanin_count; ++e)
+            if (!outer[input.fanin_ids[e]].inline_completed && ordered[input.fanin_ids[e]] > ordered[task])
+                return false;
+        for (int32_t e = 0; e < input.resource_count; ++e)
+            if (ordered[input.resource_ids[e]] > ordered[task]) return false;
+    }
+    return true;
+}
+
 inline bool apply_ordinary_placement(
     const std::vector<TaskInput> &outer, const std::vector<uint32_t> &positions, std::vector<CalendarPhase> &phases
 ) {
     CalendarPlanningObserver::record(&CalendarPlanningStats::placement);
     if (positions.empty()) return true;
-    if (positions.size() != outer.size()) return false;
+    if (!valid_ordinary_placement(outer, positions, phases)) return false;
     std::vector<std::vector<uint32_t>> ids(phases.size());
-    for (uint32_t task = 0; task < positions.size(); ++task) {
-        const uint32_t slot = positions[task];
-        if (slot == UINT32_MAX) {
-            if (outer[task].graph_invocation < 0 && !outer[task].inline_completed) return false;
-            continue;
-        }
-        if (slot >= phases.size() || phases[slot].invocation >= 0 || outer[task].graph_invocation >= 0 ||
-            outer[task].inline_completed)
-            return false;
-        ids[slot].push_back(task);
-    }
+    for (uint32_t task = 0; task < positions.size(); ++task)
+        if (positions[task] != UINT32_MAX) ids[positions[task]].push_back(task);
     std::vector<int32_t> local_ids(outer.size(), -1);
     std::vector<CalendarPhase> replanned;
     replanned.reserve(phases.size());

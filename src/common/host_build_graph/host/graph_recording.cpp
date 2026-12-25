@@ -364,6 +364,14 @@ bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, 
         return graph_tensor_from_boundary(recording, tensor, owner.local_id());
     }
 
+    if (!recording.owns_sub_task(owner)) {
+        LOG_WARN(
+            "[GraphExecution] sub-task %d uses a tensor from task %d of shell %d, expected shell %d", task_index,
+            owner.local_id(), owner.parent_id(), recording.bound_boundary().shell_id
+        );
+        return false;
+    }
+
     // A task of this body, which may be the consuming task itself reading back an output it
     // is about to write -- its slot is already filled, so both resolve the same way. What
     // neither may do is name a task that is not recorded yet.

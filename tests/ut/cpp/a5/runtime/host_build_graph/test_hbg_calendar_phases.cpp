@@ -1853,6 +1853,30 @@ TEST(CalendarEvents, ResourceProofDoesNotDelayIndependentKernelStarts) {
     EXPECT_EQ(cycles, 100U);
 }
 
+TEST(CalendarEvents, TwoReceiversCannotOccupyBothVectorLanesAheadOfAnIndirectProducer) {
+    // X needs both vector lanes before the cube task A can complete. B and C protect A.
+    const std::vector<Wave> waves{vector_wave(2, {}, true), cube_wave(1, {0}), vector_wave(1), vector_wave(1)};
+    auto phase = wave_phase(waves);
+    phase.contract.resources = {{2, {1}}, {3, {1}}};
+    ASSERT_TRUE(bind_calendar_contract(phase.tasks, phase.contract));
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, &plan));
+    plan.batches = {};
+    uint64_t cycles = 0;
+    ASSERT_TRUE(evaluate_calendar_protocol(phase, 1, plan, {}, {}, &cycles, true));
+    for (uint32_t lane : {1U, 2U}) {
+        const auto first = plan.indices[lane];
+        ASSERT_EQ(plan.indices[lane + 1], first + 2);
+        ASSERT_EQ(percounter_order_task_id(plan.rows[first].entry), 0U);
+        ASSERT_GE(percounter_order_task_id(plan.rows[first + 1].entry), 2U);
+        std::swap(plan.rows[first], plan.rows[first + 1]);
+        std::swap(plan.logical_row_by_packed[first], plan.logical_row_by_packed[first + 1]);
+    }
+    EXPECT_FALSE(evaluate_calendar_protocol(phase, 1, plan, {}, {}, &cycles, true));
+    const auto no_resources = wave_phase(waves);
+    EXPECT_TRUE(evaluate_calendar_protocol(no_resources, 1, plan, {}, {}, &cycles, true));
+}
+
 TEST(CalendarEvents, ABlockedConsumerCannotExcludeAnIndirectResourcePredecessor) {
     CalendarPhase phase;
     phase.fanins = {{}, {0}, {}};
@@ -3565,6 +3589,52 @@ TEST(CalendarPhases, SchedulesGraphAncestorsAndKeepsUnrelatedWorkInTail) {
     ASSERT_EQ(phases[4].tasks[2].fanin_count, 2);
     EXPECT_EQ(phases[4].tasks[2].fanin_ids[0], 0);
     EXPECT_EQ(phases[4].tasks[2].fanin_ids[1], 1);
+}
+
+TEST(CalendarPhases, GraphBoundariesSatisfyOnlyEarlierResourcePredecessors) {
+    HostGraphTemplate body;
+    const BodyTaskShape shapes[] = {{1, false, false, 1, 1}};
+    const int32_t offsets[] = {0, 0};
+    const int32_t unused[] = {0};
+    ASSERT_EQ(build_graph_template(shapes, 1, offsets, unused, 0, 3, &body).status, TemplateStatus::OK);
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {2}, {}, {}, {}, {}};
+    auto outer = cube_tasks(fanins);
+    const GraphInvocationInput invocations[] = {{3, 0}, {6, 0}};
+    const GraphPlanInput graph{&body, 1, invocations, 2};
+    outer[3].graph_invocation = 0;
+    outer[6].graph_invocation = 1;
+    // Task 2 must bring 0 before the first Graph. Task 5 keeps only its
+    // phase-local edge from 4. Task 7 has no local resource predecessor.
+    simpler::hbg::CalendarContract contract{{{2, {0}}, {5, {0, 3, 4}}, {6, {3, 5}}, {7, {6}}}};
+    ASSERT_TRUE(bind_calendar_contract(outer, contract));
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graph, &phases));
+    ASSERT_EQ(phases.size(), 5U);
+    EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(phases[2].task_ids, (std::vector<uint32_t>{4, 5}));
+    EXPECT_EQ(phases[4].task_ids, (std::vector<uint32_t>{1, 7}));
+    for (auto slot : {0, 2}) {
+        const auto &task = phases[slot].tasks.at(1);
+        EXPECT_EQ(task.fanin_count, 0);
+        ASSERT_EQ(task.resource_count, 1);
+        EXPECT_EQ(task.resource_ids[0], 0);
+    }
+    EXPECT_TRUE(phases[4].contract.resources.empty());
+    EXPECT_EQ(phases[4].tasks.at(1).resource_count, 0);
+    EXPECT_EQ(phases[4].tasks.at(1).resource_ids, nullptr);
+    EXPECT_TRUE(phases[1].contract.resources.empty());
+    EXPECT_TRUE(phases[3].contract.resources.empty());
+    auto positions = calendar_phase_detail::describe_initial_ordinary_phases(outer, graph, phases).positions;
+    positions[5] = 0;
+    EXPECT_FALSE(calendar_phase_detail::apply_ordinary_placement(outer, positions, phases));
+    positions[5] = 2;
+    positions[1] = 0;
+    ASSERT_TRUE(calendar_phase_detail::apply_ordinary_placement(outer, positions, phases));
+    EXPECT_EQ(phases[4].tasks.at(0).resource_count, 0);
+    const int32_t future = 6;
+    outer[3].resource_ids = &future;
+    outer[3].resource_count = 1;
+    EXPECT_FALSE(plan_calendar_phases(outer, graph, &phases));
 }
 
 TEST(CalendarPhases, PlacesSampledIndependentWorkBeforeGraphWhenEarlierLanesAreFree) {

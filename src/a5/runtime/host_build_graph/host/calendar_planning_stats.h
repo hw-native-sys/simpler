@@ -21,11 +21,11 @@ namespace simpler::percounter {
 
 struct CalendarPlanningStats {
     uint64_t fold{}, partition{}, placement{}, search{}, offline_seed{}, score{}, emit{}, barriers{}, waits{},
-        polling{}, ancestor{};
+        polling{}, ancestor{}, resource_progress{};
 
     uint64_t total() const {
         return fold + partition + placement + search + offline_seed + score + emit + barriers + waits + polling +
-               ancestor;
+               ancestor + resource_progress;
     }
 };
 

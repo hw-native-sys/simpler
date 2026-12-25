@@ -104,6 +104,7 @@ struct GraphInflightRecording {
 // publication and upload — unless the arena had no room, in which case `spill`
 // holds the image and `object_offset` is GRAPH_NO_OBJECT_OFFSET.
 struct GraphCacheRecord {
+    simpler::hbg::CalendarContract calendar;
     uint64_t invocation_storage_bytes{0};
     size_t object_offset{GRAPH_NO_OBJECT_OFFSET};
     size_t bytes{0};

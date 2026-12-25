@@ -171,6 +171,7 @@ static inline TaskOutputTensors rt_submit_task(const MixedKernels &mixed_kernels
 
 // Resource predecessors protect admission only. The runtime copies this array
 // before returning and never adds a device wait for a resource relationship.
+// Inside a Graph, only earlier kernels of this recording may be predecessors.
 static inline TaskOutputTensors rt_submit_task_with_resource_deps(
     const MixedKernels &kernels, const CoreTaskArgs &args, const TaskId *deps, uint32_t count
 ) {
@@ -211,7 +212,8 @@ static inline TaskOutputTensors rt_submit_dummy_task(const CoreTaskArgs &args) {
 }
 
 static inline GraphScopeResult rt_graph_begin(
-    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint,
+    simpler::hbg::ResourcePredecessors resources
 ) {
     OrchContext *ctx = current_orch_context();
     // Every runtime reaching this header implements graph_begin, so a null one means the ops
@@ -228,7 +230,7 @@ static inline GraphScopeResult rt_graph_begin(
         rejected.has_error = true;
         return rejected;
     }
-    return ctx->ops->graph_begin(ctx, graph_key, args, calendar_hint);
+    return ctx->ops->graph_begin(ctx, graph_key, args, calendar_hint, resources);
 }
 
 // Bind the calling thread to the recording `graph_key` opened. The handle comes
@@ -448,7 +450,8 @@ static inline uint64_t rt_graph_function_id(Function function) {
 template <typename Invoke, typename... Config>
 static inline GraphSubmitResult rt_submit_graph_impl(
     uint64_t graph_key, const GraphTaskArgs &args, Invoke invoke,
-    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {}, const Config &...config
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {},
+    simpler::hbg::ResourcePredecessors resources = {}, const Config &...config
 ) {
     // A boundary cannot hold a runtime-allocated output: GraphTaskArgs::add_output rejects a
     // TensorCreateInfo at compile time, so this tag is reachable only by a bug.
@@ -490,7 +493,7 @@ static inline GraphSubmitResult rt_submit_graph_impl(
     }
     if (record)
         record(static_cast<uint32_t>(HostPhaseKind::OrchSubmitAdmit), entry_ns, rt_orch_phase_now_ns(), graph_key);
-    GraphScopeResult result = rt_graph_begin(graph_key, args, calendar_hint);
+    GraphScopeResult result = rt_graph_begin(graph_key, args, calendar_hint, resources);
     // A failed submission has latched a fatal, so there is no body to run and no phase
     // worth recording: the orchestration it belongs to will not produce a timeline.
     if (result.has_error) return result;
@@ -563,7 +566,7 @@ using GraphFunctionWithConfig = void (*)(const GraphTaskArgs &, const ConfigT &)
 template <typename Function, typename ConfigT>
 static inline GraphSubmitResult rt_submit_configured_graph(
     uint64_t graph_id, Function function, const GraphTaskArgs &args, const ConfigT &config,
-    std::optional<simpler::hbg::GraphCalendarHint> hint
+    std::optional<simpler::hbg::GraphCalendarHint> hint, simpler::hbg::ResourcePredecessors resources = {}
 ) {
     simpler::hbg::assert_config<ConfigT>();
     if (function == nullptr) {
@@ -585,9 +588,9 @@ static inline GraphSubmitResult rt_submit_configured_graph(
     const auto graph_key = simpler::hbg::retain_config(graph_id, config, retained_id);
     if (hint) hint->config_id = config_id;
     if constexpr (std::is_invocable_v<Function, const GraphTaskArgs &, const ConfigT &>) {
-        return rt_submit_graph_impl(graph_key, args, function, hint, config);
+        return rt_submit_graph_impl(graph_key, args, function, hint, resources, config);
     } else {
-        return rt_submit_graph_impl(graph_key, args, function, hint);
+        return rt_submit_graph_impl(graph_key, args, function, hint, resources);
     }
 }
 

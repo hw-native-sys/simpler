@@ -88,7 +88,7 @@ void layer(const GraphTaskArgs &args, const LayerConfig &config) {
 void submit_layer(const GraphTaskArgs &args) {
     // On A2/A3 (no Calendar scheduler):
     //   rt_submit_graph(&layer, args, LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false});
-    // On A5 and WSE (mandatory GraphSubmitOptions{calendar_hash}):
+    // On A5, A6 and WSE (mandatory GraphSubmitOptions{calendar_hash}):
     rt_submit_graph(
         &layer, args, LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false}, simpler::hbg::GraphSubmitOptions{0}
     );
@@ -134,7 +134,7 @@ as the same Graph, rather than letting the Graph function's address decide:
 ```cpp
 // A2/A3:
 //   rt_submit_graph(GRAPH_KEY("qwen_decoder_layer_v1"), &layer, args, LayerConfig{4, false});
-// A5 and WSE:
+// A5, A6 and WSE:
 rt_submit_graph(
     GRAPH_KEY("qwen_decoder_layer_v1"),
     &layer,
@@ -157,7 +157,7 @@ Calendar scheduler and runtimes with Calendar bucketed PGO:
 - **A2/A3** (`src/a2a3/runtime/host_build_graph/common/orchestration_api.h`)
   exposes no `GraphSubmitOptions`; `rt_submit_graph` accepts only the Graph
   identity, boundary `GraphTaskArgs`, and optional `Config`.
-- **A5 and WSE** (`src/{a5,wse}/runtime/host_build_graph/common/orchestration_api.h`)
+- **A5, A6 and WSE** (`src/{a5,a6,wse}/runtime/host_build_graph/common/orchestration_api.h`)
   require `simpler::hbg::GraphSubmitOptions{bucket}` (`uint64_t calendar_hash`,
   with no default constructor and no omitted-options overload) as the final
   argument on every `rt_submit_graph` overload, following `Config` when present:
@@ -166,6 +166,23 @@ Calendar scheduler and runtimes with Calendar bucketed PGO:
 rt_submit_graph(&layer, args, simpler::hbg::GraphSubmitOptions{bucket});
 rt_submit_graph(&layer, args, config, simpler::hbg::GraphSubmitOptions{bucket});
 ```
+
+On A5 an invocation can name earlier outer kernels or Graph calls as resource
+predecessors. For example, this chain protects a producer, then two Graph
+invocations, from a subsequent blocking consumer.
+
+```cpp
+const auto producer = rt_submit_task(producer_kernels, producer_args).task_id();
+const auto g = rt_submit_graph(&layer, args, config, simpler::hbg::GraphSubmitOptions{bucket, &producer, 1});
+const auto h = rt_submit_graph(&layer, other_args, config, simpler::hbg::GraphSubmitOptions{bucket, &g.task_id, 1});
+rt_submit_task_with_resource_deps(consumer_kernels, consumer_args, &h.task_id, 1);
+```
+
+The Host consumes the list during submission, even for a cached or in-flight
+definition. Each invocation owns its outer edges. A sub-task ID is valid
+only within its recording. Cross-boundary order uses the existing phase
+barrier, so the earlier phase must be able to finish independently.
+Use completion dependencies for data. A6 and WSE reject nonempty resource lists.
 
 On A5 `host_build_graph`, all three `CallConfig::calendar_pgo_mode` settings
 look up the same two Calendar scopes per registered Callable. On a miss,
@@ -206,7 +223,7 @@ callable identity is not part of the key.
 
 A caller that emits one C++ function per Graph wants `rt_submit_graph(function,
 args)` on A2/A3 (or `rt_submit_graph(function, args, GraphSubmitOptions{bucket})`
-on A5/WSE) instead: the function's address is already the right identity.
+on A5/A6/WSE) instead: the function's address is already the right identity.
 
 There are no public `GraphArgs`, `GraphBindings`, `Patch`, or `ScalarRef`
 types. The boundary is represented by `GraphTaskArgs`, which a Graph function
