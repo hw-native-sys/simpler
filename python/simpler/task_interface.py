@@ -58,6 +58,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
+    MAILBOX_OFF_SWEEP_REPORT,
     MAILBOX_OFF_TEARDOWN_REPORT,
     MAILBOX_PREPARATION_DISPOSITION_VALUES,
     MAILBOX_REQUEST_FRAME_OFFSETS,
@@ -67,12 +68,19 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     MAILBOX_SIZE,
     MAILBOX_STATE_VALUES,
+    MAILBOX_SWEEP_REPORT_BYTES,
+    MAILBOX_SWEEP_REPORT_CAPACITY,
     MAX_REGISTERED_CALLABLE_IDS,
     MAX_TENSOR_DIMS,
     MAX_WIRE_TENSOR_DIMS,
     PROV_DESCRIPTOR_MISMATCH,
     PROV_NOT_LIVE,
     SIMPLER_TEARDOWN_REPORT_BYTES,
+    SWEEP_PART_FAILED,
+    SWEEP_PART_NOT_RUN,
+    SWEEP_PART_RELEASED,
+    SWEEP_REPORT_MAGIC,
+    SWEEP_REPORT_SCHEMA,
     TEARDOWN_REPORT_SCHEMA,
     ArgDirection,
     CallConfig,
@@ -282,7 +290,15 @@ __all__ = [
     "MAILBOX_STATE_VALUES",
     "MAILBOX_PREPARATION_DISPOSITION_VALUES",
     "MAILBOX_ARGS_CAPACITY",
+    "MAILBOX_OFF_SWEEP_REPORT",
     "MAILBOX_OFF_TEARDOWN_REPORT",
+    "MAILBOX_SWEEP_REPORT_BYTES",
+    "MAILBOX_SWEEP_REPORT_CAPACITY",
+    "SWEEP_PART_FAILED",
+    "SWEEP_PART_NOT_RUN",
+    "SWEEP_PART_RELEASED",
+    "SWEEP_REPORT_MAGIC",
+    "SWEEP_REPORT_SCHEMA",
     "SIMPLER_TEARDOWN_REPORT_BYTES",
     "TEARDOWN_REPORT_SCHEMA",
     "read_args_from_blob",
@@ -2541,13 +2557,13 @@ class ChipWorker:
         """Whether one run's native submission may be ordered behind another's right now."""
         return bool(self._impl.supports_joined_native_launch)
 
-    def set_exported_device_regions_live(self, live):
+    def set_exported_device_regions_live(self, live, *, all_host_retained=False):
         """Declare whether this worker's host side still owns exported device regions.
 
         While it does, no run is ordered behind another: those regions are released before the
         child's device reset.
         """
-        self._impl.set_exported_device_regions_live(bool(live))
+        self._impl.set_exported_device_regions_live(bool(live), bool(all_host_retained))
 
     def runtime_buffer_addr(self, run):
         """Return this native run's host storage address, or zero when unavailable.

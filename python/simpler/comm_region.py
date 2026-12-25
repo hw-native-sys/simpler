@@ -14,7 +14,7 @@ import ctypes
 import itertools
 import threading
 from _thread import LockType
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -226,17 +226,46 @@ class PayloadPart:
     def span(self) -> RegionPartSpan:
         return self._span
 
-    def write(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
-        with _PinnedBuffer(host_buffer) as pinned:
-            size = pinned.nbytes if nbytes is None else int(nbytes)
-            self._validate_payload_range(offset, size, pinned.nbytes)
-            self._access.write_bytes(self._span, int(offset), pinned.addr, size)
+    def write(
+        self,
+        offset: int,
+        host_buffer: Any,
+        nbytes: int | None = None,
+        *,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        self._copy(offset, host_buffer, nbytes, read=False, on_error=on_error)
 
-    def read(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
-        with _PinnedBuffer(host_buffer, writable=True) as pinned:
+    def read(
+        self,
+        offset: int,
+        host_buffer: Any,
+        nbytes: int | None = None,
+        *,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        self._copy(offset, host_buffer, nbytes, read=True, on_error=on_error)
+
+    def _copy(
+        self,
+        offset: int,
+        host_buffer: Any,
+        nbytes: int | None,
+        *,
+        read: bool,
+        on_error: Callable[[Exception], None] | None,
+    ) -> None:
+        with _PinnedBuffer(host_buffer, writable=read) as pinned:
+            offset = int(offset)
             size = pinned.nbytes if nbytes is None else int(nbytes)
             self._validate_payload_range(offset, size, pinned.nbytes)
-            self._access.read_bytes(self._span, int(offset), pinned.addr, size)
+            copy = self._access.read_bytes if read else self._access.write_bytes
+            try:
+                copy(self._span, offset, pinned.addr, size)
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(exc)
+                raise
 
     def _validate_payload_range(self, offset: int, nbytes: int, buffer_nbytes: int) -> None:
         if int(nbytes) > int(buffer_nbytes):
@@ -323,6 +352,14 @@ class RegionInstanceState(str, Enum):
     CLOSE_FAILED = "CLOSE_FAILED"
 
 
+class WorkerOwnedRegionReason(str, Enum):
+    """Why a worker-owned region refuses host data-plane access. Unset means none."""
+
+    RUN_FAILED = "run_failed"
+    PEER_RELEASED = "peer_released"
+    FATE_UNKNOWN = "fate_unknown"
+
+
 class RefusalReason(str, Enum):
     UNSUPPORTED_PLAN = "UNSUPPORTED_PLAN"
     NEEDS_DELEGATION = "NEEDS_DELEGATION"
@@ -332,6 +369,10 @@ class RefusalReason(str, Enum):
     UNSUPPORTED_ATTACHMENT = "UNSUPPORTED_ATTACHMENT"
     REGISTRY_MISMATCH = "REGISTRY_MISMATCH"
     MPI_SESSION_UNAVAILABLE = "MPI_SESSION_UNAVAILABLE"
+
+
+class _RegionControlContextError(RuntimeError):
+    """This thread has no orchestration or control context for the region."""
 
 
 class MaterializationError(RuntimeError):
@@ -351,6 +392,7 @@ class MaterializationContext:
     registry: EndpointRegistry
     plan: BackendPlan | UnsupportedRegionPlan
     layout: RegionLayoutSpec
+    worker_owned: bool = False
 
 
 @dataclass(frozen=True)
@@ -406,12 +448,23 @@ class _MpiRegionReleaseLane:
     receipt: _RegionReleaseReceipt | None = None
 
 
+class _WorkerRegionScope:
+    """Identity token for instances this Worker owns, not any one run.
+
+    The token lives and dies with the RegionInstanceRegistry that holds it.
+    That registry is constructed once on the Worker and is never replaced.
+    """
+
+    __slots__ = ()
+
+
 class RegionInstanceRegistry:
     """Strong reachability for consumer instances. Not an ID-addressed data path."""
 
     def __init__(self) -> None:
         self._instances: dict[int, RegionInstance] = {}
         self._run_scopes: dict[int, Any] = {}
+        self.worker_scope = _WorkerRegionScope()
         self._delegated_session_instance_id: bytes | None = None
         self._next_delegated_transaction_id: int = 1
         self._delegated_admission_closed: bool = False
@@ -428,6 +481,18 @@ class RegionInstanceRegistry:
         key = (session, path)
         lane = self._mpi_release_lanes.get(key)
         return lane if lane is not None else self._mpi_release_lanes.setdefault(key, _MpiRegionReleaseLane())
+
+    @property
+    def delegated_allocation_count(self) -> int:
+        """Number of delegated allocation transactions issued, including failed attempts."""
+        return self._next_delegated_transaction_id - 1
+
+    def live_worker_owned(self) -> tuple[RegionInstance, ...]:
+        """Snapshot worker-owned instances that have been published and remain live."""
+        return tuple(instance for instance in self._iter_run(self.worker_scope) if instance.is_live)
+
+    def is_worker_owned(self, instance: RegionInstance) -> bool:
+        return self._run_scopes.get(id(instance)) is self.worker_scope
 
     def close_delegated_admission(self) -> None:
         self._delegated_admission_closed = True
@@ -514,18 +579,42 @@ class RegionInstanceRegistry:
         if errors:
             raise errors[0]
 
-    def record_data_plane_failure(self, run_scope: Any, resource_id: int, error: BaseException) -> None:
+    def record_data_plane_failure(self, run_scope: Any, resource_id: int, error: BaseException) -> RegionInstance:
         resource_id = int(resource_id)
         matches = [
-            instance for instance in self._iter_run(run_scope) if int(instance.provider_resource_id) == resource_id
+            instance
+            for instance in self._iter_run_or_worker(run_scope)
+            if int(instance.provider_resource_id) == resource_id
         ]
         if not matches:
             raise MaterializationError(f"no region instance for resource {resource_id}")
         if len(matches) > 1:
             raise MaterializationError(f"duplicate region instances for resource {resource_id}")
         instance = matches[0]
-        if instance._data_plane_error is None:
-            instance._data_plane_error = error
+        instance.record_data_plane_error(error)
+        return instance
+
+    def worker_owned_instance_for_endpoint(self, device_id: int, provider_resource_id: int) -> RegionInstance:
+        """Return the one worker-owned instance for this device and provider resource.
+
+        Per-orch instances are not scanned. No match raises
+        ``no region instance for resource ...``. More than one match raises
+        ``duplicate region instances for resource ...``.
+        """
+        device = int(device_id)
+        resource_id = int(provider_resource_id)
+        matches = [
+            instance
+            for instance in self._iter_run(self.worker_scope)
+            if int(instance.provider_resource_id) == resource_id
+            and instance.provider_device_id is not None
+            and int(instance.provider_device_id) == device
+        ]
+        if not matches:
+            raise MaterializationError(f"no region instance for resource {resource_id}")
+        if len(matches) > 1:
+            raise MaterializationError(f"duplicate region instances for resource {resource_id}")
+        return matches[0]
 
     def record_data_plane_failure_by_allocation_identity(
         self,
@@ -533,11 +622,11 @@ class RegionInstanceRegistry:
         session_instance_id: bytes,
         transaction_id: int,
         error: BaseException,
-    ) -> None:
+    ) -> RegionInstance:
         session = bytes(session_instance_id)
         transaction = int(transaction_id)
         matches: list[RegionInstance] = []
-        for instance in self._iter_run(run_scope):
+        for instance in self._iter_run_or_worker(run_scope):
             try:
                 identity = instance._allocation_identity
             except MaterializationError:
@@ -549,8 +638,13 @@ class RegionInstanceRegistry:
         if len(matches) > 1:
             raise MaterializationError("duplicate region instances for allocation identity")
         instance = matches[0]
-        if instance._data_plane_error is None:
-            instance._data_plane_error = error
+        instance.record_data_plane_error(error)
+        return instance
+
+    def _iter_run_or_worker(self, run_scope: Any) -> tuple[RegionInstance, ...]:
+        if run_scope is self.worker_scope:
+            return self._iter_run(run_scope)
+        return self._iter_run(run_scope) + self._iter_run(self.worker_scope)
 
     def _iter_run(self, run_scope: Any) -> tuple[RegionInstance, ...]:
         return tuple(instance for key, instance in self._instances.items() if self._run_scopes[key] is run_scope)
@@ -582,7 +676,6 @@ class RegionInstance:
             f"payload={int(self.layout.payload_bytes)} counter={int(self.layout.counter_bytes)}"
         )
         self._worker = ctx.worker
-        self._cleanup_resources = getattr(ctx.worker, "_building_run_resources", None)
         self._payload_attachment: _RegionPartAttachment | None = None
         self._counter_attachment: _RegionPartAttachment | None = None
         self._payload_part: PayloadPart | None = None
@@ -601,6 +694,7 @@ class RegionInstance:
         self._close_attempted = False
         self._ever_live = False
         self._data_plane_error: BaseException | None = None
+        self._unusable_reason: WorkerOwnedRegionReason | None = None
 
     @property
     def state(self) -> RegionInstanceState:
@@ -625,6 +719,41 @@ class RegionInstance:
     @property
     def data_plane_error(self) -> BaseException | None:
         return self._data_plane_error
+
+    @property
+    def unusable_reason(self) -> WorkerOwnedRegionReason | None:
+        return self._unusable_reason
+
+    @property
+    def provider_device_id(self) -> int | None:
+        return self._delegated_provider_device_id
+
+    @property
+    def is_live(self) -> bool:
+        return self._state is RegionInstanceState.LIVE
+
+    def record_data_plane_error(self, error: BaseException) -> None:
+        if self._data_plane_error is None:
+            self._data_plane_error = error
+
+    def note_run_failed(self, error: BaseException | None = None) -> None:
+        """Record that the previous run failed, unless a more specific reason is already set."""
+        if error is not None:
+            self.record_data_plane_error(error)
+        if self._unusable_reason is None:
+            self._unusable_reason = WorkerOwnedRegionReason.RUN_FAILED
+
+    def note_peer_released(self) -> None:
+        """Record that the chip child released both parts. Overwrites run_failed, not fate_unknown."""
+        if self._unusable_reason is WorkerOwnedRegionReason.FATE_UNKNOWN:
+            return
+        self._unusable_reason = WorkerOwnedRegionReason.PEER_RELEASED
+
+    def note_fate_unknown(self) -> None:
+        """Record that the device-memory fate is unknown. Overwrites run_failed, not peer_released."""
+        if self._unusable_reason is WorkerOwnedRegionReason.PEER_RELEASED:
+            return
+        self._unusable_reason = WorkerOwnedRegionReason.FATE_UNKNOWN
 
     def local_view(self, part: RegionPartKind) -> RegionPartLocalView | None:
         if self._state is not RegionInstanceState.LIVE:
@@ -655,21 +784,21 @@ class RegionInstance:
 
     def payload_write(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
         self._ensure_live()
-        self._worker._require_region_control_context("region_instance.payload_write")
+        self._worker._require_region_control_context("region_instance.payload_write", self)
         payload_part = self._payload_part
         assert payload_part is not None
-        payload_part.write(offset, host_buffer, nbytes)
+        payload_part.write(offset, host_buffer, nbytes, on_error=self.record_data_plane_error)
 
     def payload_read(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
         self._ensure_live()
-        self._worker._require_region_control_context("region_instance.payload_read")
+        self._worker._require_region_control_context("region_instance.payload_read", self)
         payload_part = self._payload_part
         assert payload_part is not None
-        payload_part.read(offset, host_buffer, nbytes)
+        payload_part.read(offset, host_buffer, nbytes, on_error=self.record_data_plane_error)
 
     def counter(self, offset: int):
         self._ensure_live()
-        self._worker._require_region_control_context("region_instance.counter")
+        self._worker._require_region_control_context("region_instance.counter", self)
         counter_part = self._counter_part
         assert counter_part is not None
         return counter_part.counter(offset)
@@ -688,7 +817,7 @@ class RegionInstance:
             self._state = RegionInstanceState.CLOSED
             self._worker._region_instance_registry._settle(self)
             return
-        self._worker._require_region_control_before_submit("region_instance.close")
+        self._worker._require_region_control_before_submit("region_instance.close", self)
         self._worker._region_instance_registry.close(self)
 
     def _bind_delegated_identity(self, session_instance_id: bytes, transaction_id: int, provider_path: bytes) -> None:
@@ -708,6 +837,9 @@ class RegionInstance:
 
     @property
     def _delegated_release_edge(self) -> bool:
+        # A departed peer cannot handle a release. Host mappings still need normal close and retry.
+        if self._unusable_reason in (WorkerOwnedRegionReason.PEER_RELEASED, WorkerOwnedRegionReason.FATE_UNKNOWN):
+            return False
         return (
             self._delegated_allocation_committed
             and not self._provider_release_committed
@@ -822,6 +954,8 @@ class RegionInstance:
             else None
         )
         with lane.lock if lane is not None else nullcontext():
+            if lane is None and self._worker._region_instance_registry.is_worker_owned(self):
+                self._worker._check_provider_before_release(self)
             if not self._delegated_release_edge:
                 return None
             prior = lane.receipt if lane is not None else None
@@ -1127,6 +1261,7 @@ def _delegated_allocate_request(
     layout: RegionLayoutSpec,
     session_instance_id: bytes,
     transaction_id: int,
+    host_retained: bool = False,
 ) -> DelegatedAllocateRequest:
     payload_kind, payload_profile = _consumer_adapter(plan.payload, shape.consumer)
     counter_kind, counter_profile = _consumer_adapter(plan.counter, shape.consumer)
@@ -1146,6 +1281,7 @@ def _delegated_allocate_request(
         payload_consumer_adapter_profile=payload_profile,
         counter_consumer_adapter_kind=counter_kind,
         counter_consumer_adapter_profile=counter_profile,
+        host_retained=bool(host_retained),
     )
 
 
@@ -1153,10 +1289,13 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
     shape = validate_single_owner_region_shape(ctx)
     spec = project_region_allocation_spec(ctx.plan, ctx.layout)
     instance = RegionInstance.planned(ctx, shape)
-    resources = getattr(ctx.worker, "_building_run_resources", None)
-    ctx.worker._region_instance_registry.track(instance, resources)
-    if resources is not None:
-        resources.requires_ordered_cleanup = True
+    if ctx.worker_owned:
+        ctx.worker._region_instance_registry.track(instance, ctx.worker._region_instance_registry.worker_scope)
+    else:
+        resources = getattr(ctx.worker, "_building_run_resources", None)
+        ctx.worker._region_instance_registry.track(instance, resources)
+        if resources is not None:
+            resources.requires_ordered_cleanup = True
     allocator_state = ctx.registry._buffer_identity_allocator_state(shape.provider)
     if allocator_state is not True:
         instance._state = RegionInstanceState.CLOSED
@@ -1180,7 +1319,9 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
                 raise MaterializationRefusal(
                     RefusalReason.UNSUPPORTED_PLAN, "materialized region requires a BackendPlan"
                 )
-            request = _delegated_allocate_request(shape, ctx.plan, ctx.layout, session_instance_id, transaction_id)
+            request = _delegated_allocate_request(
+                shape, ctx.plan, ctx.layout, session_instance_id, transaction_id, host_retained=ctx.worker_owned
+            )
             staged = encode_request(request, staged_capacity=max(ALLOCATE_REQUEST_HARD_CEILING, ALLOCATE_REPLY_BYTES))
             _validate_registry_matches_worker(ctx)
             map_counter = request.counter_consumer_adapter_profile is AdapterProfile.HOST_SVM_MAP

@@ -41,6 +41,7 @@
 #include "runtime_core.h"
 #include "runtime_types.h"
 #include "shared_memory.h"
+#include "tensormap_and_ringbuffer/aicpu/run_terminal_snapshot.h"
 
 // Performance profiling headers
 #include "aicpu/chip_swimlane_collector_aicpu.h"
@@ -1017,13 +1018,7 @@ void AicpuExecutor::snapshot_run_terminal() {
     const bool normal_path = normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
     const RunTerminalSelection selection = run_terminal_select(normal_path, header_status, terminal_);
 
-    const uint8_t *payload = nullptr;
-    size_t payload_bytes = 0;
-    if (selection.verdict == DeviceRunVerdict::Error && header != nullptr) {
-        payload = reinterpret_cast<const uint8_t *>(header) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
-        payload_bytes = SHARED_MEMORY_ERROR_TAIL_BYTES;
-    }
-    terminal_publisher_.take(selection, payload, payload_bytes);
+    simpler::tmr::snapshot_run_result(terminal_publisher_, selection, header);
 }
 
 void AicpuExecutor::handoff_run_terminal() {

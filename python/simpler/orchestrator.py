@@ -1460,6 +1460,13 @@ class Orchestrator:
     def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
         return bool(self._o._run_cancel_cleanup_failed(run_id))
 
+    def _take_endpoint_failures(self, run_id: int) -> list[tuple[dict[str, int] | None, str]]:
+        # A fixed-size mailbox can truncate a multibyte diagnostic.
+        return [
+            (identity, raw.decode("utf-8", errors="replace"))
+            for identity, raw in self._o._take_endpoint_failures(run_id)
+        ]
+
     def _run_l2_draining(self, run_id: int) -> bool:
         return bool(self._o._run_l2_draining(run_id))
 

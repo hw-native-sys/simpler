@@ -341,9 +341,10 @@ def test_python_and_cpp_agree_on_the_record_placement():
 
 def test_the_record_is_reserved_below_the_shutdown_word_and_above_the_args_blob():
     off = worker_module._OFF_TEARDOWN_REPORT
-    # Reserved on every frame, like the shutdown word, so a task-args blob can
-    # never reach it.
-    assert worker_module._OFF_TASK_ARGS_BLOB + worker_module._MAILBOX_ARGS_CAPACITY == off
+    # The args blob ends at the sweep record, and that record ends at this one,
+    # so a task-args blob cannot reach either reserved record.
+    assert worker_module._OFF_TASK_ARGS_BLOB + worker_module._MAILBOX_ARGS_CAPACITY == worker_module._OFF_SWEEP_REPORT
+    assert worker_module._OFF_SWEEP_REPORT + worker_module._SWEEP_REPORT_BYTES == off
     assert off + SIMPLER_TEARDOWN_REPORT_BYTES <= worker_module._OFF_CCU_PEERS_STOPPED
     assert worker_module._OFF_CCU_PEERS_STOPPED + 4 <= worker_module._OFF_SHUTDOWN
     assert off % 8 == 0

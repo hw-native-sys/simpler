@@ -58,6 +58,7 @@
 #include "types.h"
 #include "worker.h"
 #include "worker_manager.h"
+#include "mailbox_bind.h"
 #ifdef SIMPLER_NATIVE_MPI
 #include "mpi_direct_progress.h"
 #endif
@@ -679,6 +680,22 @@ inline void bind_worker(nb::module_ &m) {
         )
         .def("_run_done", &Orchestrator::run_done, nb::arg("run_id"))
         .def("_run_cancel_cleanup_failed", &Orchestrator::run_cancel_cleanup_failed, nb::arg("run_id"))
+        .def(
+            "_take_endpoint_failures",
+            [](Orchestrator &orch, RunId run_id) {
+                nb::list failures;
+                for (const auto &failure : orch.take_endpoint_failures(run_id)) {
+                    failures.append(
+                        nb::make_tuple(
+                            mailbox_identity_dict(failure.identity),
+                            nb::bytes(failure.message.data(), failure.message.size())
+                        )
+                    );
+                }
+                return failures;
+            },
+            nb::arg("run_id")
+        )
         .def("_run_l2_draining", &Orchestrator::run_l2_draining, nb::arg("run_id"))
         .def(
             "_current_run_failed_for_test", &Orchestrator::current_building_run_failed_for_test,
@@ -1211,41 +1228,8 @@ inline void bind_worker(nb::module_ &m) {
     m.attr("DEFAULT_HEAP_RING_SIZE") = static_cast<uint64_t>(DEFAULT_HEAP_RING_SIZE);
     m.attr("MAILBOX_SIZE") = static_cast<uint64_t>(MAILBOX_SIZE);
     m.attr("MAILBOX_REQUEST_FRAMES") = static_cast<uint64_t>(MAILBOX_REQUEST_FRAMES);
-    // Every run-state entry field's real offset, taken with offsetof rather than
-    // recomputed. The Python child reads and writes these words in the parent's
-    // address space, so a field it places differently is a silently misdirected
-    // store in a live process — not something any compiler can catch.
-    nb::dict entry_offsets;
-    entry_offsets["state"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, state));
-    entry_offsets["error"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, error));
-    entry_offsets["accepted"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, accepted));
-    entry_offsets["preparation_disposition"] =
-        static_cast<uint64_t>(offsetof(MailboxRunEntry, preparation_disposition));
-    entry_offsets["entry_generation"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, entry_generation));
-    entry_offsets["frame_consumed_generation"] =
-        static_cast<uint64_t>(offsetof(MailboxRunEntry, frame_consumed_generation));
-    entry_offsets["run_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, run_id));
-    entry_offsets["slot_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, slot_id));
-    entry_offsets["generation"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, generation));
-    entry_offsets["dispatch_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, dispatch_id));
-    entry_offsets["task_slot"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, task_slot));
-    entry_offsets["group_index"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, group_index));
-    entry_offsets["group_size"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, group_size));
-    entry_offsets["error_text"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, error_text));
-    entry_offsets["admissible_run_resource_sets"] =
-        static_cast<uint64_t>(offsetof(MailboxRunEntry, admissible_run_resource_sets));
-    entry_offsets["observation_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, observation_requested));
-    entry_offsets["peer_cancel_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, peer_cancel_requested));
-    entry_offsets["prepare_ordered"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, prepare_ordered));
-    entry_offsets["enqueue_before_success"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, enqueue_before_success));
-    m.attr("MAILBOX_RUN_ENTRY_OFFSETS") = entry_offsets;
-    nb::dict frame_offsets;
-    frame_offsets["entry_index"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_ENTRY_INDEX);
-    frame_offsets["entry_generation"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_ENTRY_GENERATION);
-    frame_offsets["frame_generation"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_GENERATION);
-    m.attr("MAILBOX_REQUEST_FRAME_OFFSETS") = frame_offsets;
-    m.attr("MAILBOX_RUN_ENTRY_STRIDE") = static_cast<uint64_t>(MAILBOX_RUN_ENTRY_STRIDE);
-    m.attr("MAILBOX_RUN_ENTRY_TABLE_OFFSET") = static_cast<uint64_t>(MAILBOX_RUN_ENTRY_TABLE_OFFSET);
+    bind_mailbox_entries(m);
+    bind_mailbox_reports(m);
     m.def(
         "mailbox_run_entry_count",
         [](uint64_t granted_sets) {
@@ -1311,12 +1295,6 @@ inline void bind_worker(nb::module_ &m) {
     mailbox_dispositions["VALIDATED_ONLY"] = static_cast<int32_t>(MailboxPreparationDisposition::VALIDATED_ONLY);
     mailbox_dispositions["NATIVE_PREPARED"] = static_cast<int32_t>(MailboxPreparationDisposition::NATIVE_PREPARED);
     m.attr("MAILBOX_PREPARATION_DISPOSITION_VALUES") = mailbox_dispositions;
-    // The teardown record's placement and size, so the Python producer and
-    // consumer cannot drift from the C++ trailer layout.
-    m.attr("MAILBOX_OFF_TEARDOWN_REPORT") = static_cast<int>(MAILBOX_OFF_TEARDOWN_REPORT);
-    m.attr("SIMPLER_TEARDOWN_REPORT_BYTES") = static_cast<int>(SIMPLER_TEARDOWN_REPORT_BYTES);
-    m.attr("TEARDOWN_REPORT_SCHEMA") = static_cast<int>(TEARDOWN_REPORT_SCHEMA);
-    m.attr("MAILBOX_ARGS_CAPACITY") = static_cast<int>(MAILBOX_ARGS_CAPACITY);
     m.attr("MAX_RING_DEPTH") = static_cast<int32_t>(MAX_RING_DEPTH);
     m.attr("MAX_SCOPE_DEPTH") = static_cast<int32_t>(MAX_SCOPE_DEPTH);
 

@@ -212,36 +212,44 @@ void Worker::set_transport_progress(std::shared_ptr<SchedulerTransportProgress> 
     transport_progress_ = std::move(progress);
 }
 
-void Worker::init() {
-    if (initialized_) throw std::runtime_error("Worker: already initialized");
+void Worker::handle_completion(WorkerCompletion completion) {
+    // Capture every failure before worker_done can wake the run observer. SPSC
+    // allocation identities travel in the individual completion messages.
+    if (completion.outcome == EndpointOutcome::TASK_FAILURE ||
+        completion.outcome == EndpointOutcome::ENDPOINT_FAILURE) {
+        orchestrator_.note_endpoint_failure(
+            allocator_.slot_state(completion.task_slot)->run_id, completion.endpoint_identity, completion.error_message
+        );
+    }
+    // A validated drain survives a lost Host-stage close, which cannot certify physical END.
+    if (completion.l2_draining) {
+        orchestrator_.note_l2_draining(allocator_.slot_state(completion.task_slot)->run_id);
+    }
+    if (completion.execution_unconfirmed) {
+        // Route shutdown is a local event. Retain the run, ring slots
+        // and Python keepalives for whole-tree teardown.
+        const auto run = allocator_.slot_state(completion.task_slot)->run_id;
+        scheduler_.stop_dispatch_from_progress();
+        orchestrator_.abandon_from_progress(run, std::make_exception_ptr(std::runtime_error(completion.error_message)));
+        manager_.request_peer_cancel(run);
+        return;
+    }
+    // Terminal-only host/remote endpoints retain their existing quiesced
+    // completion fallback. Local device ENDED arrives earlier, separately.
+    // A terminal-only endpoint also returns physical credit here.
+    // Its new capacity bounds the leases that retirement may wake.
+    orchestrator_.note_endpoint_capacity(completion.worker_id, completion.admissible_run_resource_sets);
+    orchestrator_.mark_task_ended(completion.task_slot, completion.group_index);
+    scheduler_.worker_done(std::move(completion));
+}
 
+void Worker::start_manager() {
     // Start WorkerManager first — creates endpoint lanes.
     // The on_complete callback routes through the Scheduler's worker_done().
     manager_.start(
         &allocator_,
         [this](WorkerCompletion completion) {
-            // A validated drain survives a lost Host-stage close, which cannot certify physical END.
-            if (completion.l2_draining) {
-                orchestrator_.note_l2_draining(allocator_.slot_state(completion.task_slot)->run_id);
-            }
-            if (completion.execution_unconfirmed) {
-                // Route shutdown is a local event. Retain the run, ring slots
-                // and Python keepalives for whole-tree teardown.
-                const auto run = allocator_.slot_state(completion.task_slot)->run_id;
-                scheduler_.stop_dispatch_from_progress();
-                orchestrator_.abandon_from_progress(
-                    run, std::make_exception_ptr(std::runtime_error(completion.error_message))
-                );
-                manager_.request_peer_cancel(run);
-                return;
-            }
-            // Terminal-only host/remote endpoints retain their existing quiesced
-            // completion fallback. Local device ENDED arrives earlier, separately.
-            // A terminal-only endpoint also returns physical credit here.
-            // Its new capacity bounds the leases that retirement may wake.
-            orchestrator_.note_endpoint_capacity(completion.worker_id, completion.admissible_run_resource_sets);
-            orchestrator_.mark_task_ended(completion.task_slot, completion.group_index);
-            scheduler_.worker_done(std::move(completion));
+            handle_completion(std::move(completion));
         },
         [this](WorkerDispatch dispatch) {
             orchestrator_.mark_task_accepted(dispatch.task_slot);
@@ -261,15 +269,9 @@ void Worker::init() {
             return orchestrator_.run_activation_authorized(run_id);
         }
     );
-    ready_next_level_queues_.reset(manager_.next_level_worker_ids());
-    orchestrator_.init(
-        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_,
-        [this] {
-            scheduler_.notify_ready();
-        },
-        &targeted_sub_queues_
-    );
+}
 
+void Worker::start_scheduler() {
     Scheduler::Config cfg;
     cfg.ring = &allocator_;
     cfg.ready_sub_queue = &ready_sub_queue_;
@@ -318,6 +320,22 @@ void Worker::init() {
     cfg.reservation_stall_sink = report_reservation_stall;
 
     scheduler_.start(cfg);
+}
+
+void Worker::init() {
+    if (initialized_) throw std::runtime_error("Worker: already initialized");
+
+    start_manager();
+    ready_next_level_queues_.reset(manager_.next_level_worker_ids());
+    orchestrator_.init(
+        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_,
+        [this] {
+            scheduler_.notify_ready();
+        },
+        &targeted_sub_queues_
+    );
+
+    start_scheduler();
     // Allocator compaction and scheduler slot access share this mutex.
     orchestrator_.set_scheduler_loop_mutex(&scheduler_.loop_mutex());
     initialized_ = true;

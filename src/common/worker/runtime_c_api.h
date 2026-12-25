@@ -1354,6 +1354,13 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  */
 int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
 
+/** Optional Host diagnostic copied from this run before finalization releases its context. */
+struct EndpointFailureIdentity;
+int simpler_finalize_run_with_endpoint(
+    DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity,
+    struct EndpointFailureIdentity *endpoint
+);
+
 // Internal same-build framework owner operations. Transfer requires independently
 // retired eager DEVICE/NONE work without requested diagnostics/model references.
 // Observation acknowledges a stored original pair only on a returned zero.

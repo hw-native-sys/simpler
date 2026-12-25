@@ -34,6 +34,7 @@
 #include "../task_interface/task_args.h"
 #include "host/chip_swimlane_runs.h"
 #include "callable_artifacts.h"
+#include "native_run_finalize.h"
 #include "task_interface/ccu_build_identity.h"
 #include "native_run_storage_tag.h"
 #include "run_resource_arena.h"
@@ -251,6 +252,14 @@ public:
     void bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request);
     void wait_native_run(const ChipWorkerNativeRun &run);
     void finalize_native_run(const ChipWorkerNativeRun &run);
+    /**
+     * Identity retained for one failed run, or magic 0 when this run published
+     * none. Each run can be taken once.
+     */
+    EndpointFailureIdentity
+    take_run_endpoint_failure(uint64_t run_id, uint64_t slot_id, uint64_t generation, uint64_t dispatch_id) noexcept {
+        return endpoint_failures_.take({run_id, slot_id, generation, dispatch_id});
+    }
 
     /**
      * Run #2267's late-read retention fixture over a launched predecessor and a
@@ -612,7 +621,10 @@ public:
      * naming them when a peer's failure ends the generation must not be queued
      * behind that peer.
      */
-    void set_exported_device_regions_live(bool live) { exported_device_regions_live_ = live; }
+    void set_exported_device_regions_live(bool live, bool all_host_retained = false) {
+        exported_device_regions_live_ = live;
+        exported_regions_all_host_retained_ = live && all_host_retained;
+    }
     bool exported_device_regions_live() const { return exported_device_regions_live_; }
 
     /// Diagnostic snapshot of this run's opaque host storage, or zero when
@@ -1046,6 +1058,7 @@ private:
     };
 
     friend class ChipWorkerNativeRun;
+    friend struct ChipWorkerQuiesceTestPeer;
     // Only the immutable identity may be read without native_run_mu_. Storage
     // can be accessed outside the lock during prepare, a lease or finalization.
     struct NativeRunEntry {
@@ -1208,36 +1221,7 @@ private:
     void retire_native_run_locked(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
     /** Whether a finalization reports to a caller or is closing this worker down. */
     enum class FinalizeMode : uint8_t { Caller, Teardown, FrameworkTransfer };
-    /** Why a finalization has something to report; the message belongs to whoever raises it. */
-    enum class FinalizeFault : uint8_t {
-        None,
-        /** The handle is empty, foreign or already finalized. */
-        Stale,
-        /** Another caller owns this run's finalization. */
-        Reserved,
-        /** The teardown returned success with the carrier still canonical. */
-        NonDestroying,
-        /** The carrier's tag is neither destroyed nor canonical, or teardown progress is unknown. */
-        UnknownDestruction,
-        /** A nonzero code, carried in `rc`. */
-        Failed,
-    };
-    /**
-     * What one finalization established, in a form that costs no allocation to produce.
-     *
-     * `captured` is the original exception when one came out of the runtime or the bookkeeping;
-     * everything else is a reason and a code. A message is built only by a caller that raises,
-     * which is what lets the finalization itself be `noexcept` with nothing to construct —
-     * teardown, which has no caller to report to, builds nothing at all.
-     */
-    struct NativeRunFinalizeOutcome {
-        FinalizeFault fault{FinalizeFault::None};
-        char detail[96]{};
-        int rc{0};
-        bool no_submission_released{false};
-        bool context_destroyed{false};
-        std::exception_ptr captured;
-    };
+    using FinalizeFault = NativeRunFinalizeOutcome::Fault;
     // Cleanup facts survive a persisted run error; its code establishes neither.
     void finalize_native_run_impl(
         const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed = nullptr
@@ -1251,6 +1235,7 @@ private:
     // neither creates nor tracks. Plain: written and read from the one thread
     // that drives this worker's control commands and its run lane.
     bool exported_device_regions_live_ = false;
+    bool exported_regions_all_host_retained_ = false;
     bool comm_reclamation_unconfirmed_ = false;
     // A backend retained communication references; device reset is not a cleanup proof.
     bool comm_cleanup_unconfirmed_ = false;
@@ -1283,6 +1268,7 @@ private:
     std::mutex pending_storage_mu_;
     std::unordered_map<void *, CallerStorageReleaseFn> pending_storage_;
     bool finalized_ = false;
+    RunEndpointFailures endpoint_failures_;
 };
 
 // Copies name a single prepare attempt. A handle cannot be reconstructed

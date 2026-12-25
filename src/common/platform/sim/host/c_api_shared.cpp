@@ -1488,12 +1488,66 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     return state->completion_rc;
 }
 
-int simpler_finalize_run_with_detail(
-    DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity
+static int attach_and_drain_for_finalize(SimNativeRunContext *state, bool launched) {
+    // Bind to the simulated device before drain and validation. A failed attach
+    // leaves a canonical carrier, so the caller can retry without losing its bindings.
+    const int attach_rc = state->runner->attach_current_thread(state->runner->device_id());
+    if (attach_rc != 0) {
+        LOG_ERROR("simpler_finalize_run: attach_current_thread failed: %d (%s)", attach_rc, state->trace_attrs);
+        return attach_rc;
+    }
+    const auto phase = state->phase.load(std::memory_order_acquire);
+    if (phase == NativeRunPhase::Running && launched && !state->physical_complete) {
+        DrainOutcome drain{};
+        try {
+            drain = state->drain_with_peer_cancel();
+        } catch (...) {
+            LOG_ERROR("simpler_finalize_run: drain_execution threw (%s)", state->trace_attrs);
+        }
+        state->record_drain_outcome(drain);
+        if (state->physical_complete) state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
+    }
+    return state->check_finalize_drain(launched);
+}
+
+static int validate_finalized_run(
+    SimNativeRunContext *state, bool launched, int execution_rc, char *detail, size_t capacity,
+    EndpointFailureIdentity *endpoint
 ) try {
+    int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
+    if (launched) collect_completion_feedback(state);
+    {
+        STRACE("chip.run.validate");
+        if (execution_rc != 0) {
+            const auto terminal = launched ? state->active_execution->prepared->terminal_result() : DeviceRunTerminal{};
+            state->host_api.set_observed_run_status(
+                terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
+            );
+        }
+        validation_rc = state->runtime != nullptr || execution_rc != 0 ?
+                            copy_back_run_outputs_impl(
+                                state->runtime.get(), &state->host_api,
+                                launched ? execution_rc : PTO_RUNTIME_ERR_INTERNAL, launched ? 1 : 0
+                            ) :
+                            0;
+        state->host_api.copy_orch_error(detail, capacity, endpoint);
+        const int release_rc =
+            state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
+        if (validation_rc == 0) validation_rc = release_rc;
+    }
+    if (launched && execution_rc == 0 && !state->execution_retired)
+        emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
+    return validation_rc;
+} catch (...) {
+    return PTO_RUNTIME_ERR_INTERNAL;
+}
+
+int simpler_finalize_run_with_endpoint(
+    DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity, EndpointFailureIdentity *endpoint
+) try {
+    if (endpoint != nullptr) *endpoint = {};
     SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
     const long long trace_start_ns = state->trace_start_ns;
@@ -1503,79 +1557,12 @@ int simpler_finalize_run_with_detail(
 
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
 
-    int execution_rc = state->completion_rc;
-    // The launch owner covers both submitted and potentially submitted work:
-    // a backend exception is Partial and keeps its ActiveExecution. Only an
-    // explicit NotStarted result hands back PreparedExecution for rollback.
-    // Every active owner owes a drain; an error or absent receipt does not
-    // establish that the device saw no submission.
+    // Every active execution owes a drain, even if the launch failed after partial submission.
     const bool launched = state->active_execution != nullptr;
-    // Bind the calling thread to this runner's simulated device before the
-    // drain and the validation below. attach_current_thread() is idempotent
-    // for a thread already bound to this device.
-    int attach_rc = PTO_RUNTIME_ERR_INTERNAL;
-    try {
-        attach_rc = state->runner->attach_current_thread(state->runner->device_id());
-    } catch (...) {
-        attach_rc = PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (attach_rc != 0) {
-        LOG_ERROR("simpler_finalize_run: attach_current_thread failed: %d (%s)", attach_rc, state->trace_attrs);
-        // The canonical carrier tag keeps the caller's resources retained for
-        // retry. Neither drain nor binding release is proved by attach failure.
-        return attach_rc;
-    }
-    if (phase == NativeRunPhase::Running && launched && !state->physical_complete) {
-        DrainOutcome drain{};
-        drain.device_rc = attach_rc;
-        if (attach_rc == 0) {
-            drain.device_rc = PTO_RUNTIME_ERR_INTERNAL;
-            try {
-                drain = state->drain_with_peer_cancel();
-            } catch (...) {
-                drain = DrainOutcome{};
-                LOG_ERROR("simpler_finalize_run: drain_execution threw (%s)", state->trace_attrs);
-            }
-        }
-        state->record_drain_outcome(drain);
-        execution_rc = state->completion_rc;
-        if (state->physical_complete) state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
-    }
-    if (const int drain_rc = state->check_finalize_drain(launched); drain_rc != 0) return drain_rc;
+    if (const int rc = attach_and_drain_for_finalize(state, launched); rc != 0) return rc;
     emit_native_run_runner_wall(state);
-
-    int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
-    try {
-        if (attach_rc == 0) {
-            if (launched) collect_completion_feedback(state);
-            {
-                STRACE("chip.run.validate");
-                if (execution_rc != 0) {
-                    const auto terminal =
-                        launched ? state->active_execution->prepared->terminal_result() : DeviceRunTerminal{};
-                    state->host_api.set_observed_run_status(
-                        terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
-                    );
-                }
-                validation_rc = state->runtime != nullptr || execution_rc != 0 ?
-                                    copy_back_run_outputs_impl(
-                                        state->runtime.get(), &state->host_api,
-                                        launched ? execution_rc : PTO_RUNTIME_ERR_INTERNAL, launched ? 1 : 0
-                                    ) :
-                                    0;
-                state->host_api.copy_orch_error(detail, capacity);
-                const int release_rc =
-                    state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
-                if (validation_rc == 0) validation_rc = release_rc;
-            }
-            if (launched && execution_rc == 0 && !state->execution_retired)
-                emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
-        } else {
-            validation_rc = attach_rc;
-        }
-    } catch (...) {
-        validation_rc = PTO_RUNTIME_ERR_INTERNAL;
-    }
+    const int execution_rc = state->completion_rc;
+    const int validation_rc = validate_finalized_run(state, launched, execution_rc, detail, capacity, endpoint);
 
     if (state->prepared_execution != nullptr) {
         state->runner->abandon_prepared_execution(*state->prepared_execution);
@@ -1602,6 +1589,10 @@ int simpler_finalize_run_with_detail(
     return PTO_RUNTIME_ERR_INTERNAL;
 }
 
+int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
+    return simpler_finalize_run_with_endpoint(ctx, runtime, detail, capacity, nullptr);
+}
+
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     return simpler_finalize_run_with_detail(ctx, runtime, nullptr, 0);
 }
@@ -1610,13 +1601,7 @@ int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
 ) {
-    int rc = simpler_prepare_run(ctx, runtime, callable_id, args, config, descriptor);
-    if (rc != 0) return rc;
-    rc = simpler_launch_run(ctx, runtime);
-    if (rc == 0) rc = simpler_wait_run(ctx, runtime);
-    if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return rc;
-    int finalize_rc = simpler_finalize_run(ctx, runtime);
-    return finalize_rc != 0 ? finalize_rc : rc;
+    return run_native_synchronously(ctx, runtime, callable_id, args, config, descriptor);
 }
 
 // Sim prepares under the exclusive execution claim: `simpler_prepare_run` takes

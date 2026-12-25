@@ -25,6 +25,7 @@
 #include "aicpu/aicpu_executor.cpp"
 #include "platform_comm/async/backends/sdma/completion.h"
 #include "platform_comm/async/io.h"
+#include "terminal_snapshot_cases.h"
 
 namespace {
 std::vector<std::pair<const void *, size_t>> invalidations;
@@ -762,32 +763,10 @@ TEST(EntryCacheDeinit, TensorDeadlineFollowsFirstSourceBeforeTerminalPublication
 }
 
 TEST(EntryCacheDeinit, TerminalDrainsRuntimeErrorsButPreservesExplicitApplicationCodes) {
-    using Cancelled = TmrCancelledRunResult<SHARED_MEMORY_ERROR_TAIL_BYTES>;
-    struct Case {
-        int code;
-        bool application_first;
-        int scheduler;
-        bool drain;
-        bool complete;
-    };
-    const Case cases[] = {
-        {101, false, 0, true, false},
-        {102, false, 0, true, false},
-        {105, false, 0, true, true},
-        {106, false, 0, true, true},
-        {107, false, 0, true, true},
-        {108, false, 0, true, true},
-        {200501, false, 0, true, false},
-        {200502, false, 0, true, false},
-        {101, true, 0, false, false},
-        {200501, true, 0, false, false},
-        {200502, true, 0, false, false},
-        {200302, true, 0, false, false},
-        {400101, true, 0, false, false},
-        {200501, true, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE, true, true},
-        {200501, true, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, true, false},
-    };
-    for (const auto &test : cases) {
+    auto clear_identity = RAIIScopeGuard([] {
+        endpoint_failure_identity_reset();
+    });
+    for (const auto &test : terminal_snapshot::kCases) {
         SCOPED_TRACE(test.code);
         SCOPED_TRACE(test.application_first);
         SCOPED_TRACE(test.scheduler);
@@ -809,6 +788,7 @@ TEST(EntryCacheDeinit, TerminalDrainsRuntimeErrorsButPreservesExplicitApplicatio
             reinterpret_cast<uint64_t>(&counter), 0, 1, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0
         };
         slab.count = 1;
+        test.prepare_identity();
         executor->snapshot_run_terminal(context.get());
         NativeInvocationCompletion completion;
         ASSERT_TRUE(completion.begin(1));
@@ -822,20 +802,7 @@ TEST(EntryCacheDeinit, TerminalDrainsRuntimeErrorsButPreservesExplicitApplicatio
                 0, 0,
                 [&](RunTerminalSelection selection, const void *payload, size_t bytes) {
                     EXPECT_EQ(selection.code, -test.code);
-                    EXPECT_EQ(bytes, test.drain ? sizeof(Cancelled) : SHARED_MEMORY_ERROR_TAIL_BYTES);
-                    if (bytes == SHARED_MEMORY_ERROR_TAIL_BYTES) {
-                        SharedMemoryHeader host{};
-                        memcpy(reinterpret_cast<uint8_t *>(&host) + SHARED_MEMORY_ERROR_TAIL_OFFSET, payload, bytes);
-                        EXPECT_TRUE(host.is_application_error(host.orch_error_code.load()));
-                    } else if (bytes == sizeof(Cancelled)) {
-                        Cancelled result;
-                        memcpy(&result, payload, sizeof(result));
-                        EXPECT_EQ(result.retirement.drained_conditions, 1u);
-                        EXPECT_EQ(result.retirement.complete, test.complete ? 1u : 0u);
-                        EXPECT_EQ(
-                            result.retirement.async_error, test.complete ? 0 : SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED
-                        );
-                    }
+                    test.check_payload(payload, bytes);
                     return NativeTerminalPublication::Published;
                 }
             ),

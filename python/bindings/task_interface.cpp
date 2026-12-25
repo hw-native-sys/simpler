@@ -4874,7 +4874,9 @@ NB_MODULE(_task_interface, m) {
         .def_prop_ro("inactive", &StorageReceipt::inactive)
         .def("release", &StorageReceipt::release);
 
-    nb::class_<ChipWorker>(m, "_ChipWorker")
+    nb::class_<ChipWorker> chip_worker(m, "_ChipWorker");
+    bind_chip_communication(chip_worker);
+    chip_worker
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();
         }))
@@ -5284,21 +5286,6 @@ NB_MODULE(_task_interface, m) {
         .def_prop_ro(
             "supports_concurrent_native_prepare", &ChipWorker::supports_concurrent_native_prepare,
             "Whether non-diagnostic native preparation may overlap one active run in another slot."
-        )
-        .def_prop_ro("_host_ddr_mapping_supported", &ChipWorker::host_ddr_mapping_supported)
-        .def("_map_host_ddr", &ChipWorker::map_host_ddr, nb::call_guard<nb::gil_scoped_release>())
-        .def("_unmap_host_ddr", &ChipWorker::unmap_host_ddr, nb::call_guard<nb::gil_scoped_release>())
-        .def("_quiesce_host_uses", &ChipWorker::quiesce_host_uses, nb::call_guard<nb::gil_scoped_release>())
-        .def_prop_ro(
-            "supports_joined_native_launch", &ChipWorker::supports_joined_native_launch,
-            "Whether this worker may order one run's native submission behind another's right now. "
-            "Both a runtime capability and a moment-to-moment fact about the device streams."
-        )
-        .def(
-            "set_exported_device_regions_live", &ChipWorker::set_exported_device_regions_live, nb::arg("live"),
-            "Declare whether this worker's host side still owns exported device regions. While it "
-            "does, no run is ordered behind another: those regions are released before the child's "
-            "device reset."
         )
         .def(
             "runtime_buffer_addr", &ChipWorker::runtime_buffer_addr, nb::arg("run"),

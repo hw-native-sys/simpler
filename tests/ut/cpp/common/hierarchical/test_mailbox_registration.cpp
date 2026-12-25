@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "platform_comm/comm.h"
+#include "orchestrator.h"
 #include "ring.h"
 #include "worker/chip_worker.h"
 #include "worker_manager.h"
@@ -59,7 +60,49 @@ bool all_canary(const char *begin, const char *end) {
     });
 }
 
+struct MailboxRun {
+    TensorMap map;
+    Ring ring;
+    Scope scope;
+    NextLevelReadyQueues next;
+    ReadyQueue sub;
+    Orchestrator orch;
+    RunId id;
+
+    MailboxRun() {
+        constexpr size_t heap_bytes = 1U << 20;
+        ring.init(heap_bytes);
+        next.reset({0});
+        orch.init(&map, &ring, &scope, &sub, &next);
+        id = orch.begin_run();
+    }
+
+    ~MailboxRun() { ring.shutdown(); }
+};
+
 }  // namespace
+
+TEST(MailboxRegistration, MailboxFailureIsScopedToOneOrchestratorAndConsumedOnce) {
+    MailboxRun first;
+    MailboxRun other;
+    ASSERT_EQ(first.id, other.id);
+    const MailboxEndpointIdentity initial{kEndpointFailureIdentityMagic, 1, 1, 0, 41};
+    const MailboxEndpointIdentity subsequent{kEndpointFailureIdentityMagic, 1, 1, 0, 42};
+    first.orch.note_endpoint_failure(first.id, initial, "first");
+    other.orch.note_endpoint_failure(other.id, subsequent, "other");
+    first.orch.note_endpoint_failure(first.id, subsequent, "second");
+    first.orch.note_endpoint_failure(first.id, {}, "queue");
+    const auto failures = first.orch.take_endpoint_failures(first.id);
+    ASSERT_EQ(failures.size(), 3U);
+    EXPECT_EQ(failures[0].identity.provider_resource_id, initial.provider_resource_id);
+    EXPECT_EQ(failures[1].identity.provider_resource_id, subsequent.provider_resource_id);
+    EXPECT_EQ(failures[2].identity.magic, 0U);
+    EXPECT_EQ(failures[2].message, "queue");
+    EXPECT_TRUE(first.orch.take_endpoint_failures(first.id).empty());
+    const auto independent = other.orch.take_endpoint_failures(other.id);
+    ASSERT_EQ(independent.size(), 1U);
+    EXPECT_EQ(independent[0].message, "other");
+}
 
 TEST(MailboxRegistration, RunEntryPacksIdentityAfterTheTwoGenerationWords) {
     EXPECT_EQ(offsetof(MailboxRunEntry, entry_generation), 16u);
@@ -67,12 +110,14 @@ TEST(MailboxRegistration, RunEntryPacksIdentityAfterTheTwoGenerationWords) {
     EXPECT_EQ(offsetof(MailboxRunEntry, run_id), 32u);
     EXPECT_EQ(offsetof(MailboxRunEntry, error_text), 88u);
     EXPECT_EQ(offsetof(MailboxRunEntry, peer_cancel_requested), 352u);
-    EXPECT_EQ(MAILBOX_RUN_ENTRY_STRIDE, 384u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, endpoint_identity_magic), 364u);
+    EXPECT_EQ(offsetof(MailboxRunEntry, endpoint_provider_resource_id), 384u);
+    EXPECT_EQ(MAILBOX_RUN_ENTRY_STRIDE, 448u);
 }
 
 TEST(MailboxRegistration, AGrantPastTheMappedRegionIsRefusedBeforeAnyWrite) {
     // One set mapped, two claimed: the second set's entry starts inside the last
-    // 384 bytes of nothing.
+    // 448 bytes of nothing.
     std::vector<char> region = canary_region(mailbox_size(1));
     EXPECT_THROW(
         { LocalMailboxEndpoint endpoint(0, region.data(), region.size(), /*child_pid=*/-1, /*granted_sets=*/2); },

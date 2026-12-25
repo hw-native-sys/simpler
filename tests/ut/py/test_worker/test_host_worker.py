@@ -3954,6 +3954,10 @@ class TestRunHandle:
                 events.append("wait")
                 raise RuntimeError("native graph failure")
 
+            def _take_endpoint_failures(self, run_id):
+                assert run_id == 1
+                return []
+
             def _run_cancel_cleanup_failed(self, run_id):
                 assert run_id == 1
                 return False
@@ -8939,6 +8943,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
 
 class _StubOrch:
+    def _take_endpoint_failures(self, run_id: int) -> list:
+        return []
+
     def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
         return False
 
@@ -10225,3 +10232,29 @@ def test_public_run_identity_capacity_matches_bootstrap_grant_on_sim():
         runtime="host_build_graph",
     )
     assert worker.run_identity_capacity == 2
+
+
+def test_region_sweep_precedes_child_shutdown_in_teardown(monkeypatch):
+    """Region instances are swept before teardown broadcasts child shutdown.
+
+    ``_teardown_worker_tree`` releases region instances in its pre-transport
+    batch, then closes Worker-Chip orchestration mappings, and only then stores
+    SHUTDOWN into each child mailbox. Delegated release still needs those
+    mailboxes, so the sweep stays ahead of the broadcast.
+    """
+    worker = Worker(WorkerSpec(3))
+    calls: list[str] = []
+
+    def record(name: str):
+        def recorded(*_args: object, **_kwargs: object) -> None:
+            calls.append(name)
+
+        return recorded
+
+    monkeypatch.setattr(worker, "_sweep_region_instances", record("region-sweep"))
+    monkeypatch.setattr(worker, "_close_worker_chip_orch_comm", record("worker-chip-orch-comm"))
+    monkeypatch.setattr(worker, "_broadcast_child_shutdown", record("child-shutdown"))
+
+    worker._teardown_worker_tree(startup_abort=False)
+
+    assert calls.index("region-sweep") < calls.index("worker-chip-orch-comm") < calls.index("child-shutdown")

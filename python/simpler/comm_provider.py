@@ -273,8 +273,11 @@ class RegionPartAllocationSpec:
 class RegionAllocationSpec:
     payload: RegionPartAllocationSpec
     counter: RegionPartAllocationSpec
+    host_retained: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.host_retained, bool):
+            raise TypeError("host_retained must be bool")
         if not isinstance(self.payload, RegionPartAllocationSpec):
             raise TypeError("payload spec must be RegionPartAllocationSpec")
         if not isinstance(self.counter, RegionPartAllocationSpec):
@@ -1069,6 +1072,15 @@ class ProviderRegionStore:
         release left debt behind, and one being swept are all still this store's.
         """
         return bool(self._resources)
+
+    @property
+    def holds_unretained_resources(self) -> bool:
+        """Whether any held resource lacks the host-retained mark.
+
+        A host-retained record is held by the store for the owning Worker's
+        lifetime, past run fences; it is not unconfirmed comm cleanup.
+        """
+        return any(not resource.spec.host_retained for resource in self._resources.values())
 
     def _require_allocator(self) -> EndpointBufferIdentityAllocator:
         allocator = self._identity_allocator

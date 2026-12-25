@@ -16,6 +16,10 @@ from types import SimpleNamespace
 from typing import Any, Optional, Union
 
 import pytest
+from _task_interface import (  # pyright: ignore[reportMissingImports]
+    _ENDPOINT_FAILURE_IDENTITY_MAGIC,
+    _decode_mailbox_endpoint_identity,
+)
 from simpler import WorkerSpec, comm_region
 from simpler import comm_endpoints as ce
 from simpler.buffer import AccessMode, AddressSpace, BackendKind, BufferDescriptor, CanonicalIdentity
@@ -53,7 +57,19 @@ from simpler.comm_region import (
     validate_single_owner_region_shape,
 )
 from simpler.orchestrator import _callback_frame_for, _callback_run
-from simpler.worker import Worker, _Lifecycle, _RunResources
+from simpler.task_interface import MAILBOX_RUN_ENTRY_STRIDE
+from simpler.worker import (
+    _OFF_ENTRY_ENDPOINT_DEVICE_ID,
+    _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+    _OFF_ENTRY_ENDPOINT_KIND,
+    _OFF_ENTRY_ENDPOINT_OP,
+    _OFF_ENTRY_ENDPOINT_RESOURCE_ID,
+    _OFF_ENTRY_RUN_ID,
+    Worker,
+    _Lifecycle,
+    _RunResources,
+)
+from simpler.worker_chip_orch_comm import WorkerChipOrchRegion, worker_chip_orch_region_desc_from_local_views
 
 
 def _ready(worker: Worker) -> Worker:
@@ -172,11 +188,12 @@ def _vmm_descriptor(
     )
 
 
-def _materialize_default_region(worker: Worker):
+def _materialize_default_region(worker: Worker, *, worker_owned: bool = False):
     return worker._materialize_region_instance(
         [ce.at("L3", ce.HOST_CPU), ce.at("L3/L2[1]", ce.DEVICE_AICPU)],
         ce.SingleOwner(provider=ce.at("L3/L2[1]", ce.DEVICE_AICPU)),
         ce.RegionLayoutSpec(payload_bytes=64, counter_bytes=128),
+        worker_owned=worker_owned,
     )
 
 
@@ -531,6 +548,7 @@ class _FakeLease:
         *,
         fail_close: bool = False,
         mapped_base: Optional[int] = 0,
+        worker: Any = None,
     ) -> None:
         self._calls = calls
         self._name = name
@@ -538,11 +556,16 @@ class _FakeLease:
         self.mapped_base = None if mapped_base is None else int(mapped_base)
         self.closed = False
         self._fail_close = fail_close
+        self._worker = worker
 
     def close(self) -> None:
         if self.closed:
             return
-        self._calls.append(("mapping_close", self._name))
+        record_region = self._worker is not None and getattr(self._worker, "_mapping_close_records_region", False)
+        if record_region:
+            self._calls.append(("mapping_close", self._name, _region_id_of_lease(self._worker, self)))
+        else:
+            self._calls.append(("mapping_close", self._name))
         if self._fail_close:
             raise RuntimeError(f"{self._name} mapping close failed")
         self.closed = True
@@ -673,6 +696,22 @@ def _committed_success(
     return result, payload_view, counter_view
 
 
+def _lease_name(part: Optional[RegionPartKind]) -> str:
+    if part is RegionPartKind.PAYLOAD:
+        return "payload"
+    if part is RegionPartKind.COUNTER:
+        return "counter"
+    raise AssertionError(f"imported region part {part!r} is neither payload nor counter")
+
+
+def _region_id_of_lease(worker: Any, lease: _FakeLease) -> int:
+    for instance in worker._region_instance_registry._instances.values():
+        for attachment in (instance._payload_attachment, instance._counter_attachment):
+            if attachment is not None and attachment.native_lease is lease:
+                return int(instance.provider_resource_id)
+    raise AssertionError("mapping close has no owning region")
+
+
 @pytest.fixture
 def region_worker(monkeypatch):
     def build(
@@ -708,18 +747,19 @@ def region_worker(monkeypatch):
             import_owner=None,
             map_counter=False,
         ):
-            name = "payload" if not leases else "counter"
+            name = _lease_name(part)
             lease = _FakeLease(
                 calls,
                 name,
                 handle=100 + len(leases),
                 fail_close=fail_mapping_close,
-                mapped_base=0 if name == "payload" else 64,
+                mapped_base=0 if part is RegionPartKind.PAYLOAD else 64,
+                worker=worker,
             )
             calls.append(("import", name, int(descriptor.nbytes), part))
-            if fail_first_import and name == "payload":
+            if fail_first_import and part is RegionPartKind.PAYLOAD:
                 raise RuntimeError("first import failed")
-            if fail_second_import and name == "counter":
+            if fail_second_import and part is RegionPartKind.COUNTER:
                 raise RuntimeError("second import failed")
             leases.append(lease)
             return lease
@@ -769,10 +809,12 @@ def test_region_instance_constructs_separate_w4_part_slots_and_routes_access(reg
     instance = _materialize_default_region(worker)
     routed: list[tuple[Any, ...]] = []
 
-    def payload_write(self, offset, host_buffer, nbytes=None):
+    def payload_write(self, offset, host_buffer, nbytes=None, *, on_error):
+        assert on_error == instance.record_data_plane_error
         routed.append(("payload_write", self.span, offset, host_buffer, nbytes))
 
-    def payload_read(self, offset, host_buffer, nbytes=None):
+    def payload_read(self, offset, host_buffer, nbytes=None, *, on_error):
+        assert on_error == instance.record_data_plane_error
         routed.append(("payload_read", self.span, offset, host_buffer, nbytes))
 
     def counter(self, offset):
@@ -953,10 +995,12 @@ def test_callback_region_data_plane_after_submit_uses_mapped_view(region_worker,
     worker, _calls, _leases = region_worker()
     routed: list[str] = []
 
-    def payload_write(self, offset, host_buffer, nbytes=None):
+    def payload_write(self, offset, host_buffer, nbytes=None, *, on_error):
+        assert on_error == instance.record_data_plane_error
         routed.append("payload_write")
 
-    def payload_read(self, offset, host_buffer, nbytes=None):
+    def payload_read(self, offset, host_buffer, nbytes=None, *, on_error):
+        assert on_error == instance.record_data_plane_error
         routed.append("payload_read")
 
     def counter(self, offset):
@@ -1188,6 +1232,42 @@ def test_registry_run_membership_cleanup_closes_only_that_run(region_worker):
     assert second_instance.state is RegionInstanceState.CLOSED
     assert _tracked(worker) == ()
     assert [item for item in calls if item[0] == "release"] == [("release", 1, 42), ("release", 1, 42)]
+
+
+def test_worker_owned_scope_survives_run_and_none_cleanup_until_sweep(region_worker):
+    worker, _calls, _leases = region_worker()
+    registry = worker._region_instance_registry
+    first = _RunResources()
+    worker._building_run_resources = first
+    try:
+        run_instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    none_instance = _materialize_default_region(worker)
+    worker_instance = _materialize_default_region(worker, worker_owned=True)
+
+    assert {run_instance, none_instance, worker_instance} == set(_tracked(worker))
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+    assert registry._run_scopes[id(worker_instance)] is not None
+
+    registry.cleanup_run(first)
+    assert run_instance.state is RegionInstanceState.CLOSED
+    assert none_instance.state is RegionInstanceState.LIVE
+    assert worker_instance.state is RegionInstanceState.LIVE
+    assert id(worker_instance) in registry._instances
+    assert _tracked(worker) == (none_instance, worker_instance)
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+
+    registry.cleanup_run(None)
+    assert none_instance.state is RegionInstanceState.CLOSED
+    assert worker_instance.state is RegionInstanceState.LIVE
+    assert id(worker_instance) in registry._instances
+    assert _tracked(worker) == (worker_instance,)
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+
+    registry.sweep()
+    assert registry._instances == {}
+    assert _tracked(worker) == ()
 
 
 def test_registry_run_cleanup_closes_live_instances(region_worker):
@@ -1686,13 +1766,13 @@ def _install_mapped_base_imports(
         import_owner=None,
         map_counter=False,
     ):
-        name = "payload" if not leases else "counter"
+        name = _lease_name(part)
         lease = _FakeLease(
             calls,
             name,
             handle=100 + len(leases),
             fail_close=fail_close,
-            mapped_base=payload_base if name == "payload" else counter_base,
+            mapped_base=payload_base if part is RegionPartKind.PAYLOAD else counter_base,
         )
         calls.append(("import", name, int(descriptor.nbytes), part))
         leases.append(lease)
@@ -1966,7 +2046,7 @@ def test_draining_provider_without_device_record_fences_admission_only(region_wo
     poison = worker._poison_worker_chip_region_from_endpoint_error
     error = RuntimeError("device error 507018")
     assert not poison(error, resources)
-    assert poison(error, resources, l2_draining=True)
+    worker._poison_run_endpoint(error, resources, True, 1)
     assert instance.data_plane_error is None
     with pytest.raises(RuntimeError, match="no further work is admitted"):
         worker._require_no_ordered_cleanup_failure("test")
@@ -3351,3 +3431,465 @@ def test_typed_attachment_keeps_provider_identity(region_worker):
     assert instance._payload_attachment.native_lease is leases[0]
     assert not hasattr(instance, "_payload_mapping")
     assert not hasattr(instance, "_counter_mapping")
+
+
+def test_is_worker_owned_distinguishes_the_three_scopes(region_worker):
+    worker, _calls, _leases = region_worker()
+    registry = worker._region_instance_registry
+    run_resources = _RunResources()
+    worker._building_run_resources = run_resources
+    try:
+        run_instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    none_instance = _materialize_default_region(worker)
+    worker_instance = _materialize_default_region(worker, worker_owned=True)
+
+    assert registry.is_worker_owned(worker_instance) is True
+    assert registry.is_worker_owned(run_instance) is False
+    assert registry.is_worker_owned(none_instance) is False
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+    assert registry._run_scopes[id(run_instance)] is run_resources
+    assert registry._run_scopes[id(none_instance)] is None
+
+
+def _orch_region_for(worker: Worker, instance: RegionInstance) -> WorkerChipOrchRegion:
+    payload = instance.local_view(RegionPartKind.PAYLOAD)
+    counter = instance.local_view(RegionPartKind.COUNTER)
+    assert payload is not None
+    assert counter is not None
+    desc = worker_chip_orch_region_desc_from_local_views(instance.provider_resource_id, payload, counter)
+    return WorkerChipOrchRegion(worker, instance, desc)
+
+
+def test_record_data_plane_failure_finds_a_worker_owned_instance(region_worker):
+    worker, calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    resources = _RunResources()
+    error = RuntimeError("issued local operation failed")
+    found = worker._region_instance_registry.record_data_plane_failure(resources, instance.provider_resource_id, error)
+    assert found is instance
+    assert instance.data_plane_error is error
+    assert instance.state is RegionInstanceState.LIVE
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_worker_owned_endpoint_error_poisons_only_the_region(region_worker):
+    worker, calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    resources = _RunResources()
+    error = _endpoint_error(instance.provider_resource_id)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, resources) is True
+    assert instance.data_plane_error is error
+    assert worker._ordered_cleanup_error is None
+    worker._require_no_ordered_cleanup_failure("submit")
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_a_run_owned_region_still_routes_while_a_worker_owned_one_is_live(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        run_owned = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    worker_owned = _materialize_default_region(worker, worker_owned=True)
+    run_owned._provider_resource_id = 42
+    worker_owned._provider_resource_id = 43
+    error = _endpoint_error(42)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, resources) is True
+    assert run_owned.data_plane_error is error
+    assert worker_owned.data_plane_error is None
+    assert worker._ordered_cleanup_error is not None
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker._require_no_ordered_cleanup_failure("test")
+
+
+def test_ambiguous_endpoint_error_routes_to_no_instance(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        run_owned = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    worker_owned = _materialize_default_region(worker, worker_owned=True)
+    run_owned._provider_resource_id = 42
+    worker_owned._provider_resource_id = 42
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(42), resources) is True
+    assert run_owned.data_plane_error is None
+    assert worker_owned.data_plane_error is None
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker._require_no_ordered_cleanup_failure("test")
+
+
+def test_two_worker_owned_instances_with_one_id_route_to_no_instance(region_worker):
+    worker, _calls, _leases = region_worker()
+    first = _materialize_default_region(worker, worker_owned=True)
+    second = _materialize_default_region(worker, worker_owned=True)
+    second._provider_resource_id = first.provider_resource_id
+    resources = _RunResources()
+    assert (
+        worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(first.provider_resource_id), resources)
+        is True
+    )
+    assert first.data_plane_error is None
+    assert second.data_plane_error is None
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker._require_no_ordered_cleanup_failure("test")
+
+
+def test_run_owned_unique_match_message_and_cleanup_are_unchanged(region_worker):
+    worker, calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    resource_id = instance.provider_resource_id
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(resource_id), resources) is True
+    observed = str(worker._ordered_cleanup_error)
+    assert observed == (
+        f"region instance: issued local operation failed for resource {resource_id}; no further work is admitted"
+    )
+    worker._region_instance_registry.cleanup_run(resources)
+    assert instance.state is RegionInstanceState.CLOSED
+    assert _tracked(worker) == ()
+    assert calls.count(("release", 1, 42)) == 1
+
+
+def test_unknown_resource_message_is_unchanged(region_worker):
+    worker, calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    unknown_id = 99
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(unknown_id), resources) is True
+    observed = str(worker._ordered_cleanup_error)
+    assert observed == (
+        f"region instance: data-plane failure routing failed for resource {unknown_id}; no further work is admitted"
+    )
+    assert instance.data_plane_error is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_ambiguous_match_message_is_unchanged(region_worker):
+    worker, calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        first = _materialize_default_region(worker)
+        second = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    second._provider_resource_id = first.provider_resource_id
+    resource_id = first.provider_resource_id
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(resource_id), resources) is True
+    observed = str(worker._ordered_cleanup_error)
+    assert observed == (
+        f"region instance: data-plane failure routing failed for resource {resource_id}; no further work is admitted"
+    )
+    assert first.data_plane_error is None
+    assert second.data_plane_error is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_the_failure_lookup_set_is_this_run_plus_the_worker_scope(region_worker):
+    worker, calls, _leases = region_worker()
+    registry = worker._region_instance_registry
+    run_a = _RunResources()
+    run_b = _RunResources()
+    worker._building_run_resources = run_a
+    try:
+        scoped_a = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    owned = _materialize_default_region(worker, worker_owned=True)
+    worker._building_run_resources = run_b
+    try:
+        scoped_b = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    scoped_a._provider_resource_id = 42
+    owned._provider_resource_id = 43
+    scoped_b._provider_resource_id = 44
+    error_a = RuntimeError("issued local operation failed")
+    error_owned = RuntimeError("issued local operation failed")
+    assert registry.record_data_plane_failure(run_a, 42, error_a) is scoped_a
+    assert registry.record_data_plane_failure(run_a, 43, error_owned) is owned
+    assert scoped_a.data_plane_error is error_a
+    assert owned.data_plane_error is error_owned
+    with pytest.raises(MaterializationError) as excinfo:
+        registry.record_data_plane_failure(run_a, 44, RuntimeError("unused"))
+    assert str(excinfo.value) == "no region instance for resource 44"
+    assert scoped_b.data_plane_error is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_worker_owned_poisoned_message_names_the_lifetime(region_worker):
+    worker, _calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    resources = _RunResources()
+    error = RuntimeError("issued local operation failed")
+    worker._region_instance_registry.record_data_plane_failure(resources, instance.provider_resource_id, error)
+    region = _orch_region_for(worker, instance)
+    with pytest.raises(RuntimeError) as excinfo:
+        region.descriptor_scalars()
+    observed = str(excinfo.value)
+    assert observed == f"L3-L2 worker-owned region {instance.provider_resource_id} is poisoned"
+
+
+def test_run_owned_poisoned_message_is_unchanged(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    error = RuntimeError("issued local operation failed")
+    worker._region_instance_registry.record_data_plane_failure(resources, instance.provider_resource_id, error)
+    region = _orch_region_for(worker, instance)
+    with pytest.raises(RuntimeError) as excinfo:
+        region.descriptor_scalars()
+    observed = str(excinfo.value)
+    assert observed == f"L3-L2 region {instance.provider_resource_id} is poisoned"
+
+
+def test_worker_owned_endpoint_error_releases_each_region_once_on_close(region_worker):
+    worker, calls, leases = region_worker()
+    worker._mapping_close_records_region = True
+    instance_a = _materialize_default_region(worker, worker_owned=True)
+    instance_b = _materialize_default_region(worker, worker_owned=True)
+    instance_a._provider_resource_id = 42
+    instance_b._provider_resource_id = 43
+    id_a = instance_a.provider_resource_id
+    id_b = instance_b.provider_resource_id
+    assert id_a != id_b
+    assert instance_a._payload_attachment is not None
+    assert instance_a._counter_attachment is not None
+    assert instance_b._payload_attachment is not None
+    assert instance_b._counter_attachment is not None
+    # The stand-in records the last allocated resource id on every release.
+    # Stamp the id of the transaction actually being released so the log groups by region.
+    native = worker._worker
+    region_of_transaction = {
+        instance_a._delegated_transaction_id: id_a,
+        instance_b._delegated_transaction_id: id_b,
+    }
+    dispatch_release = worker._dispatch_delegated_release
+
+    def release_stamped_with_region(*, session_instance_id, transaction_id, provider_path):
+        native._last_resource_id = region_of_transaction[int(transaction_id)]
+        return dispatch_release(
+            session_instance_id=session_instance_id,
+            transaction_id=transaction_id,
+            provider_path=provider_path,
+        )
+
+    worker._dispatch_delegated_release = release_stamped_with_region
+    resources = _RunResources()
+    error = _endpoint_error(id_a)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, resources) is True
+    assert instance_a.data_plane_error is error
+    assert instance_b.data_plane_error is None
+    assert worker._ordered_cleanup_error is None
+    assert [item for item in calls if item[0] in ("release", "mapping_close")] == []
+    assert [lease.closed for lease in leases] == [False, False, False, False]
+
+    worker._region_instance_registry.sweep()
+
+    worker_id = instance_a.worker_id
+    for region_id in (id_a, id_b):
+        assert calls.count(("mapping_close", "payload", region_id)) == 1
+        assert calls.count(("mapping_close", "counter", region_id)) == 1
+        assert calls.count(("release", worker_id, region_id)) == 1
+    assert sum(1 for item in calls if item[0] == "mapping_close") == 4
+    assert sum(1 for item in calls if item[0] == "release") == 2
+    assert instance_a.state is RegionInstanceState.CLOSED
+    assert instance_b.state is RegionInstanceState.CLOSED
+    assert _tracked(worker) == ()
+    assert worker._region_instance_registry._instances == {}
+
+
+def test_record_data_plane_failure_on_the_worker_scope_matches_once(region_worker):
+    worker, _calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    registry = worker._region_instance_registry
+    error = RuntimeError("issued local operation failed")
+    found = registry.record_data_plane_failure(registry.worker_scope, instance.provider_resource_id, error)
+    assert found is instance
+    assert instance.data_plane_error is error
+
+
+def _two_worker_owned(worker: Worker, *, device_a: int, device_b: int, resource_id: int = 1):
+    first = _materialize_default_region(worker, worker_owned=True)
+    second = _materialize_default_region(worker, worker_owned=True)
+    for device_id in (first.provider_device_id, second.provider_device_id):
+        assert isinstance(device_id, int) and not isinstance(device_id, bool)
+    first._provider_resource_id = int(resource_id)
+    second._provider_resource_id = int(resource_id)
+    first._delegated_provider_device_id = int(device_a)
+    second._delegated_provider_device_id = int(device_b)
+    return first, second
+
+
+def _identity(device_id: int, resource_id: int) -> dict[str, int]:
+    return {"device_id": device_id, "kind": 2, "op": 3, "provider_resource_id": resource_id}
+
+
+def _report_failures(worker, run_id, reports):
+    pending = {run_id: reports}
+    worker._orch = SimpleNamespace(_take_endpoint_failures=lambda rid: pending.pop(rid, []))
+
+
+_BARE_FATAL = "finalize_native_run failed with code 507018"
+
+
+def test_endpoint_identity_routes_only_the_instance_on_that_device(region_worker):
+    worker, calls, _leases = region_worker()
+    on_device_0, on_device_1 = _two_worker_owned(worker, device_a=0, device_b=1)
+    registry = worker._region_instance_registry
+    with pytest.raises(MaterializationError) as missing:
+        registry.worker_owned_instance_for_endpoint(7, 1)
+    assert str(missing.value) == "no region instance for resource 1"
+    assert registry.worker_owned_instance_for_endpoint(0, 1) is on_device_0
+    error = RuntimeError(_BARE_FATAL)
+    _report_failures(worker, 11, [(_identity(0, 1), str(error))])
+    worker._poison_run_endpoint(error, _RunResources(), False, 11)
+    assert on_device_0.data_plane_error is error
+    assert on_device_1.data_plane_error is None
+    assert worker._ordered_cleanup_error is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_consumed_endpoint_identity_does_not_route_a_reused_entry(region_worker):
+    worker, _calls, _leases = region_worker()
+    on_device_0, on_device_1 = _two_worker_owned(worker, device_a=0, device_b=1)
+    entry = bytearray(MAILBOX_RUN_ENTRY_STRIDE)
+    struct.pack_into("=Q", entry, _OFF_ENTRY_RUN_ID, 101)
+    struct.pack_into(
+        "=IIII",
+        entry,
+        _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+        _ENDPOINT_FAILURE_IDENTITY_MAGIC,
+        2,
+        3,
+        0,
+    )
+    struct.pack_into("=Q", entry, _OFF_ENTRY_ENDPOINT_RESOURCE_ID, 1)
+    first = RuntimeError(_BARE_FATAL)
+    _report_failures(worker, 101, [(_decode_mailbox_endpoint_identity(bytes(entry)), str(first))])
+    worker._poison_run_endpoint(first, _RunResources(), False, 101)
+    assert on_device_0.data_plane_error is first
+    assert on_device_1.data_plane_error is None
+    assert worker._orch._take_endpoint_failures(101) == []
+
+    struct.pack_into("=Q", entry, _OFF_ENTRY_RUN_ID, 102)
+    struct.pack_into("=I", entry, _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC, 0)
+    assert struct.unpack_from("=Q", entry, _OFF_ENTRY_ENDPOINT_RESOURCE_ID)[0] == 1
+    assert struct.unpack_from("=I", entry, _OFF_ENTRY_ENDPOINT_DEVICE_ID)[0] == 0
+    assert struct.unpack_from("=I", entry, _OFF_ENTRY_ENDPOINT_KIND)[0] == 2
+    assert struct.unpack_from("=I", entry, _OFF_ENTRY_ENDPOINT_OP)[0] == 3
+    third = RuntimeError(_BARE_FATAL)
+    _report_failures(worker, 102, [(_decode_mailbox_endpoint_identity(bytes(entry)), str(third))])
+    worker._poison_run_endpoint(third, _RunResources(), False, 102)
+    assert on_device_0.data_plane_error is first
+    assert on_device_1.data_plane_error is None
+    assert on_device_1.unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+    assert worker._ordered_cleanup_error is None
+    assert str(third) == _BARE_FATAL
+    assert third.__cause__ is None
+    assert getattr(third, "__notes__", []) == []
+
+
+def test_two_instances_on_one_device_stay_on_the_text_route(region_worker):
+    worker, _calls, _leases = region_worker()
+    first, second = _two_worker_owned(worker, device_a=0, device_b=0)
+    registry = worker._region_instance_registry
+    with pytest.raises(MaterializationError) as duplicate:
+        registry.worker_owned_instance_for_endpoint(0, 1)
+    assert str(duplicate.value) == "duplicate region instances for resource 1"
+    error = _endpoint_error(1)
+    _report_failures(worker, 21, [(_identity(0, 1), str(error))])
+    worker._poison_run_endpoint(error, _RunResources(), False, 21)
+    assert first.data_plane_error is None
+    assert second.data_plane_error is None
+    assert str(worker._ordered_cleanup_error) == (
+        "region instance: data-plane failure routing failed for resource 1; no further work is admitted"
+    )
+    assert str(error) == ("L3-L2 endpoint error op=payload_write kind=5 region=1 msg=issued local operation failed")
+    assert error.__cause__ is None
+    assert getattr(error, "__notes__", []) == []
+
+
+def test_per_orch_endpoint_failure_text_matches_the_existing_sentence(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    resource_id = int(instance.provider_resource_id)
+    error = _endpoint_error(resource_id)
+    _report_failures(worker, 31, [(_identity(0, 1), str(error))])
+    worker._poison_run_endpoint(error, resources, False, 31)
+    assert instance.data_plane_error is error
+    assert str(error) == (
+        f"L3-L2 endpoint error op=payload_write kind=5 region={resource_id} msg=issued local operation failed"
+    )
+    assert error.__cause__ is None
+    assert getattr(error, "__notes__", []) == []
+    region = _orch_region_for(worker, instance)
+    with pytest.raises(RuntimeError) as excinfo:
+        region.descriptor_scalars()
+    assert str(excinfo.value) == f"L3-L2 region {resource_id} is poisoned"
+    assert str(worker._ordered_cleanup_error) == (
+        f"region instance: issued local operation failed for resource {resource_id}; no further work is admitted"
+    )
+
+
+def test_worker_owned_queue_error_marks_only_its_allocation(region_worker):
+    worker, _calls, _leases = region_worker()
+    target = _materialize_default_region(worker, worker_owned=True)
+    other = _materialize_default_region(worker, worker_owned=True)
+    error = _queue_endpoint_error(*target._allocation_identity)
+    assert worker._poison_spsc_queue_from_endpoint_error(error, _RunResources())
+    assert target.data_plane_error is error
+    assert target.unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+    assert other.data_plane_error is None
+    assert other.unusable_reason is None
+    worker._require_no_ordered_cleanup_failure("submit")
+
+
+@pytest.mark.parametrize("queue_first", [True, False])
+def test_endpoint_failures_deduplicate_per_resource_and_queue(region_worker, monkeypatch, queue_first):
+    from unittest.mock import Mock
+
+    worker, _calls, _leases = region_worker()
+    region, queue = _two_worker_owned(worker, device_a=0, device_b=1)
+    other = _materialize_default_region(worker, worker_owned=True)
+    for instance in (region, queue):
+        monkeypatch.setattr(instance, "note_run_failed", Mock(wraps=instance.note_run_failed))
+    reports = [
+        (_identity(0, 1), _BARE_FATAL),
+        (None, str(_queue_endpoint_error(*queue._allocation_identity))),
+    ]
+    if queue_first:
+        reports.reverse()
+    _report_failures(worker, 51, reports * 2)
+    first = RuntimeError(reports[0][1])
+    worker._poison_run_endpoint(first, _RunResources(), False, 51)
+    region.note_run_failed.assert_called_once()
+    queue.note_run_failed.assert_called_once()
+    assert str(region.data_plane_error) == _BARE_FATAL
+    assert str(queue.data_plane_error).startswith("SPSC queue endpoint error")
+    assert (queue if queue_first else region).data_plane_error is first
+    assert other.unusable_reason is None
+    assert worker._ordered_cleanup_error is None

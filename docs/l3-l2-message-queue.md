@@ -290,6 +290,40 @@ ownership. A local poison sets the local abort flag for the peer. Observing
 the peer abort flag reports remote abort but does not set the local flag.
 After poison, normal queue operations reject. Cleanup remains valid.
 
+### Worker-owned sessions
+
+The default `orch.create_worker_chip_queue(...)` queue expires at the run
+fence. The internal Worker factory creates a queue between runs. Its Region
+and ten binding scalars stay valid across successful sessions.
+
+```python
+queue = worker._create_owned_worker_chip_queue(
+    worker_id=0, depth=4, input_arena_bytes=4096, output_arena_bytes=4096
+)
+host = worker.create_buffer(4096)
+worker._register_worker_chip_orch_comm_host_buffer(host)
+```
+
+Use this same registered Host buffer in each run. Its registration ends
+when the buffer is released or the Worker closes. Buffers allocated through
+`orch.alloc(...)` remain scoped to their run.
+
+Each run starts a fresh L2 task. Read the binding before publishing STOP.
+STOP closes input for the current session. Finish the run and release all
+output handles, including any results published while draining STOP. To
+drain remaining results between runs, use the Worker's
+`_worker_chip_region_host_access()` scope. Then call `queue._reopen()`
+between runs before obtaining the binding for the next task.
+
+Reopening requires no run in flight, a consumed STOP and an empty output
+ring. A pending input or unread result leaves the session intact. While
+there is no peer, the Host resets both shared head/tail pairs and the local
+arena cursors to zero. New messages start at sequence one. Only the newly
+published tail makes a descriptor readable. Reopening cannot clear poison
+or revive a released queue. Release the allocation between runs through
+`worker._release_owned_worker_chip_region(queue.region)` or let
+`worker.close()` reclaim it.
+
 ## 5. Example
 
 The shipped example lives at:

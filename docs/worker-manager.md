@@ -187,10 +187,9 @@ For a shared CHIP template the list is empty and `group_size()` uses
 Each `LocalMailboxEndpoint` drives a `MAP_SHARED` region of at least
 `mailbox_size(granted_sets)` bytes, and every registration declares the extent
 it mapped so the grant is checked against the region that exists rather than the
-one it implies. The Python facade forks one child per mailbox
-**before** `WorkerManager::start()` (so the parent has only the Python main
-thread when fork runs, avoiding the classical "fork in a multi-threaded process"
-hazard) and the child polls the mailbox for the lifetime of the worker.
+one it implies. The Python facade starts one child per mailbox before
+`WorkerManager::start()`. A chip child can start through `fork` or
+`posix_spawn`. It polls the mailbox throughout its lifetime.
 
 **Payload transport and execution lifetime are separate.** The region holds a
 control frame, a small fixed pool of 64 KiB *request frames*, and a table of
@@ -200,19 +199,21 @@ small *run-state entries*:
 | ------ | ----: | -------: | -------------- |
 | control frame | 1 | 64 KiB | startup and control commands |
 | request frames `F` | `MAILBOX_REQUEST_FRAMES` (2) | 64 KiB | concurrent **hand-off** |
-| run-state entries `E` | `M = granted + K` | 384 B stride | concurrent **in-flight runs** |
+| run-state entries `E` | `granted_sets + MAILBOX_REQUEST_FRAMES` | 448 B stride | concurrent **in-flight runs** |
 
 A request frame carries the callable digest, config, lease and either the
 member's arguments or a reference to the group's shared template. After its
 last read, the child echoes the frame generation into the corresponding
 entry. The parent can then reuse the frame while that run executes. A run-state
 entry carries the run's identity, state, return code, inline error text,
-preparation disposition, and the acceptance word. The native runner can
-publish acceptance after the parent has already reused the request frame.
+optional endpoint failure identity, preparation disposition and acceptance
+word. The native runner can publish acceptance after the parent has already
+reused the request frame.
 
 The facade allocates the mailbox before the chip child starts. A local
-A2/A3 or A5 startup root uses a 64 KiB run-state table to bound its
-identity directory. Other startup roles use the native bootstrap count.
+A2/A3 or A5 startup root uses a 64 KiB run-state table budget. At 448 bytes
+per entry, 146 entries fit. Reserving two for handoffs leaves 144 run
+identities. Other startup roles use the native bootstrap count.
 Each endpoint registers the grant its child actually published. The parent
 validates that the mailbox has room for all entries in this grant.
 
@@ -225,6 +226,7 @@ validates that the mailbox has room for all entries in this grant.
 | `E.frame_consumed_generation` | **child**, once | parent — a **level** |
 | `E.state` `FRAME_STAGED → ACTIVATE` | **parent**, identity-checked CAS | child, acquire |
 | `E.state` later, `E.error`, `E.error_text` | **child** writes the return code and text before the terminal state, its **final** access | parent, acquire |
+| `E.endpoint_*` | child, before publishing the terminal state | parent, after acquiring the terminal state |
 | `E.accepted` | **child's native runner**, at the kernel-launch marker | parent and child |
 
 Both reclaim decisions are levels rather than pulses, so an observation a poll
@@ -366,7 +368,7 @@ waiter cannot hang, but that conservative fallback does not set the mailbox
 word. Endpoint paths with no earlier native marker retain completion-time
 acceptance.
 
-The child inherits the parent's full address space at fork time, so:
+For a forked child, the inherited address space provides:
 
 - ChipCallable objects (pre-fork allocated) are COW-visible at the same VA
 - The Python callable registry is COW-visible
@@ -389,15 +391,31 @@ control frame.
 | `MAILBOX_OFF_TASK_ARGS_BLOB` | [Inline argument blob](task-flow.md#mailbox-argument-layout) | NUL-terminated POSIX shm name in a zero-filled 32-byte slot | Command-specific |
 | Request trailer | Entry index, entry generation, frame generation | Same | Unused |
 
-The base frame also carries the 40-byte `SimplerTeardownReport` at
+The base frame carries the provider sweep report at
+`MAILBOX_OFF_SWEEP_REPORT`, the 40-byte `SimplerTeardownReport` at
 `MAILBOX_OFF_TEARDOWN_REPORT` and the sticky shutdown word at
-`MAILBOX_OFF_SHUTDOWN`. All frames reserve these positions and a fixed-size,
-NUL-terminated error message at the tail.
+`MAILBOX_OFF_SHUTDOWN`. The two preceding 32-bit words record A5 Core Swimlane
+use and whether CCU peers have stopped. All frames reserve these positions
+and a fixed-size, NUL-terminated error message at the tail.
 
 The run-state entry holds four 32-bit status words, the entry generation
 and the frame consumption acknowledgement. Its seven 64-bit identity
 fields start at byte 32 with `run_id` and end with `group_size`.
 Error text starts at byte 88, followed by capacity and progress fields.
+
+The endpoint failure fields begin at byte 364. Four 32-bit fields
+(`endpoint_identity_magic`, `endpoint_kind`, `endpoint_op`,
+`endpoint_device_id`) precede the aligned 64-bit
+`endpoint_provider_resource_id` at byte 384. Zero magic indicates no
+identity. The entry occupies 392 bytes, rounded up to a 448-byte stride.
+The parent copies a valid identity into the completion before reusing
+the entry. Each Orchestrator collects every failed completion in its own
+`RunState` before notifying the scheduler. Each record keeps the identity
+and the corresponding diagnostic together, including a queue's allocation
+key when present. The Host consumes the records once at finalization.
+Workers with equal numeric run IDs have separate records. The caller still
+receives the first failure and the error string retains its full capacity.
+
 For a shared template, L2 checks that the declared length fits in the
 mapping, which may be rounded up to a page. It decodes exactly the declared
 bytes and checks the template's member count against `group_size`. It selects only the
@@ -416,9 +434,22 @@ applies the same cap, so the facade cannot size a region for a grant the
 registration will reject.
 (`MAILBOX_SIZE` is still exported as the size a caller gets when it does not size
 the region itself, which in practice is a fixture standing in for the facade.)
-Python derives frame slicing and offsets from those bindings where possible. `MAILBOX_ARGS_CAPACITY` ends before the teardown
-record, shutdown word, request-frame trailer, and error-message
-tail.
+
+The serialized task arguments occupy bytes `[1120, 64112)` in a request
+frame. `MAILBOX_ARGS_CAPACITY` is 62992 bytes including the tensor and scalar
+counts. The parent rejects a larger blob before publication. The child
+uses the same bound for decoding. Python checks these limits and offsets
+against the native bindings at import.
+
+Every frame reserves 1040 bytes at `MAILBOX_OFF_SWEEP_REPORT` (64112),
+ending at `MAILBOX_OFF_TEARDOWN_REPORT` (65152). Only the control frame
+publishes the provider sweep result. Its 16-byte header holds four
+32-bit words (`magic`, `count`, `capacity`, `schema`). Up to 64 entries
+of 16 bytes each hold a 64-bit provider resource ID and separate 32-bit
+payload and counter outcomes. The child publishes `schema` last. If the
+count exceeds 64, it leaves `schema` unset. The parent accepts only a
+complete record and treats both parts reporting release as confirmation
+for that resource.
 
 `MAILBOX_OFF_SHUTDOWN` carries the termination request on the control base
 frame. The state word has three writers — the parent's `CONTROL_REQUEST`, the

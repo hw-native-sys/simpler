@@ -151,6 +151,14 @@ private:
     std::atomic<std::thread::id> owner_{std::thread::id{}};
 };
 
+struct MailboxEndpointIdentity {
+    uint32_t magic{0};
+    uint32_t kind{0};
+    uint32_t op{0};
+    uint32_t device_id{0};
+    uint64_t provider_resource_id{0};
+};
+
 struct RunState {
     RunState(RunId run_id, PipelineSlotLease slot_lease) :
         id(run_id),
@@ -213,6 +221,12 @@ struct RunState {
     bool submission_failed{false};
     bool cancel_cleanup_failed{false};  // Protected by completion_mu. Resources remain owned until teardown.
     bool l2_draining{false};            // Protected by completion_mu, independent of which task failed first.
+    // Separate from the first exception. Each failed completion may identify another allocation.
+    struct EndpointFailure {
+        MailboxEndpointIdentity identity;
+        std::string message;
+    };
+    std::vector<EndpointFailure> endpoint_failures;  // Protected by completion_mu.
     bool lease_released{false};
     // Protected by completion_mu. Physical ends release execution admission;
     // semantic active_tasks and IO references remain until normal delivery.
@@ -433,6 +447,7 @@ struct WorkerCompletion {
     // This endpoint's share of the reservation still held until tree teardown.
     size_t retained_stage_bytes{0};
     bool l2_draining{false};
+    MailboxEndpointIdentity endpoint_identity{};
 };
 
 // One task's terminal result, independent of its ring slot's lifetime.

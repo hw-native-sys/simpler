@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +21,7 @@
 
 #include "common/chip_swimlane_extension.h"
 #include "common/device_run_result.h"
+#include "common/endpoint_failure_identity.h"
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
 #include "host/scheduler_notifications.h"
@@ -615,11 +617,17 @@ public:
     // Runtime validation observes a const API. Keep the diagnostic local to
     // this run until the platform copies it out during finalization.
     void record_orch_error(const char (&detail)[96]) const noexcept {
-        std::memcpy(orch_error_, detail, sizeof(orch_error_) - 1);
+        std::copy_n(detail, sizeof(orch_error_) - 1, orch_error_);
     }
-    void copy_orch_error(char *out, size_t capacity) const noexcept {
-        if (out != nullptr && capacity >= sizeof(orch_error_)) std::memcpy(out, orch_error_, sizeof(orch_error_));
+    void copy_orch_error(char *out, size_t capacity, EndpointFailureIdentity *endpoint = nullptr) const noexcept {
+        if (out != nullptr && capacity >= sizeof(orch_error_)) std::copy_n(orch_error_, sizeof(orch_error_), out);
+        if (endpoint != nullptr) *endpoint = endpoint_failure_;
     }
+
+    void record_endpoint_failure(const EndpointFailureIdentity &identity) const noexcept {
+        if (endpoint_failure_identity_trusted(identity)) endpoint_failure_ = identity;
+    }
+    EndpointFailureIdentity endpoint_failure() const noexcept { return endpoint_failure_; }
 
     // Directly mapped results remain owned by the execution through its last host observation.
     void bind_run_result(const DeviceRunResultRegion &region) noexcept { result_region_ = &region; }
@@ -666,6 +674,7 @@ public:
 private:
     std::optional<int32_t> observed_run_status_;
     mutable char orch_error_[96]{};
+    mutable EndpointFailureIdentity endpoint_failure_{};
     const DeviceRunResultRegion *result_region_{nullptr};
     /**
      * This run's identity for the caller-buffer table: its pipeline slot, offset so it is never

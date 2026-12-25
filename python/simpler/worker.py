@@ -115,6 +115,9 @@ from _task_interface import (
     _host_spans_active as _native_host_spans_active,
 )
 
+from simpler.comm_region_template import _RegionTemplateCoordinator
+from simpler.worker_chip_message_queue import _bind_queue
+
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
 from ._callable_args import borrow_arguments, retain_root_arguments
@@ -251,6 +254,7 @@ from .comm_region import (
     RegionInstance,
     RegionInstanceRegistry,
     RegionInstanceState,
+    _RegionControlContextError,
     _resolve_delegated_provider_route,
     materialize_region_instance,
     project_region_allocation_spec,
@@ -344,6 +348,7 @@ from .task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
+    MAILBOX_OFF_SWEEP_REPORT,
     MAILBOX_OFF_TEARDOWN_REPORT,
     MAILBOX_PREPARATION_DISPOSITION_VALUES,
     MAILBOX_REQUEST_FRAME_OFFSETS,
@@ -352,9 +357,16 @@ from .task_interface import (
     MAILBOX_RUN_ENTRY_STRIDE,
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     MAILBOX_STATE_VALUES,
+    MAILBOX_SWEEP_REPORT_BYTES,
+    MAILBOX_SWEEP_REPORT_CAPACITY,
     MAX_TENSOR_DIMS,
     PROV_NOT_LIVE,
     SIMPLER_TEARDOWN_REPORT_BYTES,
+    SWEEP_PART_FAILED,
+    SWEEP_PART_NOT_RUN,
+    SWEEP_PART_RELEASED,
+    SWEEP_REPORT_MAGIC,
+    SWEEP_REPORT_SCHEMA,
     TEARDOWN_REPORT_SCHEMA,
     ArgDirection,
     CallConfig,
@@ -462,7 +474,7 @@ _OFF_ARGS = (_OFF_PIPELINE_LEASE + _PIPELINE_LEASE_FMT.size + 7) & ~7
 assert _OFF_ARGS % 8 == 0, "_OFF_ARGS must be 8-aligned for Tensor.data"
 _OFF_TASK_CALLABLE_HASH = _OFF_ARGS
 _OFF_TASK_ARGS_BLOB = _OFF_TASK_CALLABLE_HASH + CALLABLE_HASH_DIGEST_BYTES
-# MAILBOX_ARGS_CAPACITY mirrors the C++ constexpr in worker_manager.h so the
+# MAILBOX_ARGS_CAPACITY mirrors the C++ constexpr in mailbox_layout.h so the
 # Python reader can bounds-check incoming args blobs. Source-of-truth for the
 # constants on the right is the nanobind binding (cannot drift).
 # The parent resets the disposition word to NONE when it allocates an entry, so
@@ -505,7 +517,13 @@ _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
 _OFF_ENTRY_PEER_CANCEL_REQUESTED = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
 _OFF_ENTRY_PREPARE_ORDERED = _OFF_ENTRY_PEER_CANCEL_REQUESTED + 4
 _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS = _OFF_ENTRY_PREPARE_ORDERED + 4
-_ENTRY_BYTES = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 4
+# Appended after every existing field. Magic 0 means this run published no endpoint identity.
+_OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 4
+_OFF_ENTRY_ENDPOINT_KIND = _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC + 4
+_OFF_ENTRY_ENDPOINT_OP = _OFF_ENTRY_ENDPOINT_KIND + 4
+_OFF_ENTRY_ENDPOINT_DEVICE_ID = _OFF_ENTRY_ENDPOINT_OP + 4
+_OFF_ENTRY_ENDPOINT_RESOURCE_ID = (_OFF_ENTRY_ENDPOINT_DEVICE_ID + 4 + 7) & ~7
+_ENTRY_BYTES = _OFF_ENTRY_ENDPOINT_RESOURCE_ID + 8
 _HELD_ENQUEUED = 2  # Child acknowledgement on the separate enqueue grant word.
 # Mirrors MAILBOX_OFF_SHUTDOWN / MAILBOX_SHUTDOWN_REQUESTED: termination is a
 # sticky one-way word on the control frame, not a MailboxState. _OFF_STATE has
@@ -528,7 +546,22 @@ _A5_CORE_SWIMLANE_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
 # `schema` sits at offset 0 of the record and is released last, so a reader
 # that acquire-loads _TEARDOWN_REPORT_SCHEMA has the whole record.
 _OFF_TEARDOWN_REPORT = _OFF_SHUTDOWN - SIMPLER_TEARDOWN_REPORT_BYTES - 8
-_MAILBOX_ARGS_CAPACITY = _OFF_TEARDOWN_REPORT - _OFF_TASK_ARGS_BLOB
+# Same reservation the C++ header keeps in front of the teardown record: a
+# 16-byte header plus one 16-byte entry per slot. The args blob ends at this
+# record, not at the teardown record. Import checks the result against the
+# binding so the two derivations cannot drift.
+_SWEEP_REPORT_HEADER = struct.Struct("<IIII")
+_SWEEP_REPORT_ENTRY = struct.Struct("<QII")
+_SWEEP_REPORT_CAPACITY = 64
+_SWEEP_REPORT_MAGIC = 0x53575231
+_SWEEP_REPORT_SCHEMA = 1
+_SWEEP_PART_NOT_RUN = 0
+_SWEEP_PART_RELEASED = 1
+_SWEEP_PART_FAILED = 2
+_SWEEP_REPORT_BYTES = _SWEEP_REPORT_HEADER.size + _SWEEP_REPORT_CAPACITY * _SWEEP_REPORT_ENTRY.size
+_OFF_SWEEP_REPORT = _OFF_TEARDOWN_REPORT - _SWEEP_REPORT_BYTES
+_OFF_SWEEP_REPORT_SCHEMA = _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size - 4
+_MAILBOX_ARGS_CAPACITY = _OFF_SWEEP_REPORT - _OFF_TASK_ARGS_BLOB
 _OFF_CONTROL_CALLABLE_HASH = _OFF_ARGS + 32
 # MAILBOX_OFF_ERROR_MSG / MAILBOX_ERROR_MSG_SIZE come from the C++
 # nanobind module so the two sides cannot drift.
@@ -624,6 +657,14 @@ def _assert_mailbox_wire_constants() -> None:
     # misplaced read in one process rather than a compile error.
     layout = {
         "MAILBOX_OFF_TEARDOWN_REPORT": (_OFF_TEARDOWN_REPORT, MAILBOX_OFF_TEARDOWN_REPORT),
+        "MAILBOX_OFF_SWEEP_REPORT": (_OFF_SWEEP_REPORT, MAILBOX_OFF_SWEEP_REPORT),
+        "MAILBOX_SWEEP_REPORT_BYTES": (_SWEEP_REPORT_BYTES, MAILBOX_SWEEP_REPORT_BYTES),
+        "MAILBOX_SWEEP_REPORT_CAPACITY": (_SWEEP_REPORT_CAPACITY, MAILBOX_SWEEP_REPORT_CAPACITY),
+        "SWEEP_REPORT_MAGIC": (_SWEEP_REPORT_MAGIC, SWEEP_REPORT_MAGIC),
+        "SWEEP_REPORT_SCHEMA": (_SWEEP_REPORT_SCHEMA, SWEEP_REPORT_SCHEMA),
+        "SWEEP_PART_NOT_RUN": (_SWEEP_PART_NOT_RUN, SWEEP_PART_NOT_RUN),
+        "SWEEP_PART_RELEASED": (_SWEEP_PART_RELEASED, SWEEP_PART_RELEASED),
+        "SWEEP_PART_FAILED": (_SWEEP_PART_FAILED, SWEEP_PART_FAILED),
         "MAILBOX_ARGS_CAPACITY": (_MAILBOX_ARGS_CAPACITY, MAILBOX_ARGS_CAPACITY),
         # The run-state entry's fields, against `offsetof` on the C++ struct.
         # These are the words this child writes into the parent's address
@@ -665,6 +706,20 @@ def _assert_mailbox_wire_constants() -> None:
         "entry.enqueue_before_success": (
             _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS,
             MAILBOX_RUN_ENTRY_OFFSETS["enqueue_before_success"],
+        ),
+        "entry.endpoint_identity_magic": (
+            _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+            MAILBOX_RUN_ENTRY_OFFSETS["endpoint_identity_magic"],
+        ),
+        "entry.endpoint_kind": (_OFF_ENTRY_ENDPOINT_KIND, MAILBOX_RUN_ENTRY_OFFSETS["endpoint_kind"]),
+        "entry.endpoint_op": (_OFF_ENTRY_ENDPOINT_OP, MAILBOX_RUN_ENTRY_OFFSETS["endpoint_op"]),
+        "entry.endpoint_device_id": (
+            _OFF_ENTRY_ENDPOINT_DEVICE_ID,
+            MAILBOX_RUN_ENTRY_OFFSETS["endpoint_device_id"],
+        ),
+        "entry.endpoint_provider_resource_id": (
+            _OFF_ENTRY_ENDPOINT_RESOURCE_ID,
+            MAILBOX_RUN_ENTRY_OFFSETS["endpoint_provider_resource_id"],
         ),
         # And the request frame's header, which binds a payload to its entry.
         "frame.entry_index": (_OFF_FRAME_ENTRY_INDEX, MAILBOX_REQUEST_FRAME_OFFSETS["entry_index"]),
@@ -1105,26 +1160,52 @@ class _SharedExclusiveLock:
         self._shared = 0
         self._exclusive = False
         self._waiting_exclusive = 0
+        self._shared_threads: dict[int, tuple[int, str]] = {}
 
     @contextlib.contextmanager
-    def shared(self) -> Iterator[None]:
-        """Admit alongside other shared holders; excludes exclusive holders."""
+    def shared(self, holder: str = "a control command") -> Iterator[None]:
+        """Admit alongside other shared holders; excludes exclusive holders.
+
+        A nested entry keeps the outermost holder. Only that entry's exit drops the thread.
+        """
+        # Captured for release. Resuming this generator on another thread must not clear that thread.
+        tid = threading.get_ident()
         with self._cv:
             while self._exclusive or self._waiting_exclusive:
                 self._cv.wait()
             self._shared += 1
+            depth, owner = self._shared_threads.get(tid, (0, holder))
+            self._shared_threads[tid] = (depth + 1, owner)
         try:
             yield
         finally:
             with self._cv:
                 self._shared -= 1
+                depth, owner = self._shared_threads[tid]
+                if depth <= 1:
+                    del self._shared_threads[tid]
+                else:
+                    self._shared_threads[tid] = (depth - 1, owner)
                 if self._shared == 0:
                     self._cv.notify_all()
 
     @contextlib.contextmanager
-    def exclusive(self) -> Iterator[None]:
-        """Admit alone: waits out every shared holder and excludes new ones."""
+    def exclusive(self, api: str = "this operation") -> Iterator[None]:
+        """Admit alone: waits out every shared holder and excludes new ones.
+
+        Raises when this thread already holds the lock shared; that wait would never return.
+        """
+        tid = threading.get_ident()
         with self._cv:
+            held = self._shared_threads.get(tid)
+            if held is not None:
+                # No counter changes on this path: a leftover waiter blocks every new shared holder.
+                _, holder = held
+                raise RuntimeError(
+                    f"{api}: this thread already holds this Worker's run-admission serializer for {holder}; "
+                    "this call needs it exclusively and waiting here would never return. "
+                    "Leave that scope first, or make this call from another thread."
+                )
             self._waiting_exclusive += 1
             try:
                 while self._exclusive or self._shared:
@@ -1139,6 +1220,9 @@ class _SharedExclusiveLock:
                 self._exclusive = False
                 self._cv.notify_all()
 
+
+# Advice appended when a run-less device command meets runs that are still in flight.
+_RUN_IN_FLIGHT_ADVICE = "wait on the outstanding handles first, or issue it from inside a run's orchestration callback"
 
 # Which Workers this thread already holds a control reservation on. One control
 # call can be built out of others (a queue out of a region) and the serializer
@@ -2038,6 +2122,39 @@ def _write_error_fields(buf, code: int, msg: str, code_offset: int, message_offs
 def _write_entry_error(buf: memoryview, code: int, msg: str = "") -> None:
     """Write an error pair into one run-state entry before its terminal state."""
     _write_error_fields(buf, code, msg, _OFF_ENTRY_ERROR, _OFF_ENTRY_ERROR_TEXT)
+
+
+def _store_entry_endpoint_identity(entry_buf: memoryview, identity: dict[str, int] | None, device_id: int) -> None:
+    """Write the endpoint-identity tail. ``identity`` None clears it. Does not touch ``error_text``."""
+    if identity is None:
+        struct.pack_into("=IIII", entry_buf, _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC, 0, 0, 0, 0)
+        struct.pack_into("=Q", entry_buf, _OFF_ENTRY_ENDPOINT_RESOURCE_ID, 0)
+        return
+    struct.pack_into(
+        "=IIII",
+        entry_buf,
+        _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+        int(identity["magic"]),
+        int(identity["kind"]),
+        int(identity["op"]),
+        int(device_id) & 0xFFFFFFFF,
+    )
+    struct.pack_into("=Q", entry_buf, _OFF_ENTRY_ENDPOINT_RESOURCE_ID, int(identity["provider_resource_id"]))
+
+
+def _write_entry_endpoint_identity(entry_buf: memoryview, cw: Any, device_id: int, *, failed: bool) -> None:
+    """Copy this run's endpoint identity into the entry, or clear it.
+
+    Taken at the same moment as ``error_text``. A run that did not fail, or that
+    published no identity, leaves magic 0 so a reused entry cannot keep the
+    previous run's resource id.
+    """
+    identity = None
+    take = getattr(cw, "_take_endpoint_failure_identity", None) if failed and cw is not None else None
+    if take is not None:
+        run_id, slot_id, generation, dispatch_id = struct.unpack_from("=QQQQ", entry_buf, _OFF_ENTRY_RUN_ID)
+        identity = take(int(run_id), int(slot_id), int(generation), int(dispatch_id))
+    _store_entry_endpoint_identity(entry_buf, identity, device_id if identity else 0)
 
 
 def _write_entry_admissible_sets(entry_addr: int, sets: int) -> None:
@@ -3270,25 +3387,134 @@ def _publish_teardown_report(buf: memoryview, cw: _ChipWorker) -> None:
         return
 
 
+def _sweep_part_outcomes(result: ProviderReleaseResult) -> tuple[int, int]:
+    """Map one sweep result onto the record's payload and counter outcomes."""
+    failed = {failure.part for failure in result.failures}
+
+    def one(kind: RegionPartKind) -> int:
+        if kind in failed:
+            return _SWEEP_PART_FAILED
+        if result.status in (ProviderReleaseStatus.RELEASED, ProviderReleaseStatus.CLEANUP_INCOMPLETE):
+            return _SWEEP_PART_RELEASED
+        return _SWEEP_PART_NOT_RUN
+
+    return one(RegionPartKind.PAYLOAD), one(RegionPartKind.COUNTER)
+
+
+def _publish_provider_sweep_report(buf: memoryview, results: tuple[ProviderReleaseResult, ...]) -> None:
+    """Publish the sweep record, schema word last.
+
+    A count past the record's capacity publishes nothing: the schema word stays
+    unset, which a reader treats as no record. A failure while writing does the
+    same. The schema store is the release that makes the payload visible.
+    """
+    try:
+        if len(buf) < _OFF_SWEEP_REPORT + _SWEEP_REPORT_BYTES:
+            return
+        schema_addr = _buffer_field_addr(buf, _OFF_SWEEP_REPORT_SCHEMA)
+        _mailbox_store_i32(schema_addr, 0)
+        if len(results) > _SWEEP_REPORT_CAPACITY:
+            return
+        header = _SWEEP_REPORT_HEADER.pack(_SWEEP_REPORT_MAGIC, len(results), _SWEEP_REPORT_CAPACITY, 0)
+        buf[_OFF_SWEEP_REPORT : _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size] = header
+        entry_at = _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size
+        for result in results:
+            payload_outcome, counter_outcome = _sweep_part_outcomes(result)
+            raw = _SWEEP_REPORT_ENTRY.pack(int(result.provider_resource_id), payload_outcome, counter_outcome)
+            buf[entry_at : entry_at + _SWEEP_REPORT_ENTRY.size] = raw
+            entry_at += _SWEEP_REPORT_ENTRY.size
+        record_end = _OFF_SWEEP_REPORT + _SWEEP_REPORT_BYTES
+        if entry_at < record_end:
+            buf[entry_at:record_end] = b"\x00" * (record_end - entry_at)
+        _mailbox_store_i32(schema_addr, _SWEEP_REPORT_SCHEMA)
+    except (BufferError, OverflowError, TypeError, ValueError, struct.error):
+        return
+
+
+def _read_provider_sweep_report(buf) -> dict[int, tuple[int, int]] | None:
+    """Return resource id to (payload, counter) outcomes, or None when no complete record."""
+    try:
+        if buf is None or len(buf) < _OFF_SWEEP_REPORT + _SWEEP_REPORT_BYTES:
+            return None
+        if _mailbox_load_i32(_buffer_field_addr(buf, _OFF_SWEEP_REPORT_SCHEMA)) != _SWEEP_REPORT_SCHEMA:
+            return None
+        magic, count, capacity, schema = _SWEEP_REPORT_HEADER.unpack_from(buf, _OFF_SWEEP_REPORT)
+        if (
+            schema != _SWEEP_REPORT_SCHEMA
+            or magic != _SWEEP_REPORT_MAGIC
+            or capacity != _SWEEP_REPORT_CAPACITY
+            or count > capacity
+        ):
+            return None
+        found: dict[int, tuple[int, int]] = {}
+        entry_at = _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size
+        known = (_SWEEP_PART_NOT_RUN, _SWEEP_PART_RELEASED, _SWEEP_PART_FAILED)
+        for _ in range(count):
+            resource_id, payload_outcome, counter_outcome = _SWEEP_REPORT_ENTRY.unpack_from(buf, entry_at)
+            entry_at += _SWEEP_REPORT_ENTRY.size
+            if resource_id == 0 or resource_id in found:
+                return None
+            if payload_outcome not in known or counter_outcome not in known:
+                return None
+            found[int(resource_id)] = (int(payload_outcome), int(counter_outcome))
+        return found
+    except (BufferError, TypeError, ValueError, struct.error):
+        return None
+
+
+def _proc_status_state(pid: int) -> str | None:
+    """First ``State:`` token, or None when ``/proc/<pid>/status`` is already gone.
+
+    Any other read failure is an empty string: the peer is not observed dead.
+    """
+    if not sys.platform.startswith("linux"):
+        return ""
+    path = f"/proc/{int(pid)}/status"
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+    marker = "State:"
+    for line in text.splitlines():
+        if len(line) < len(marker) or line[: len(marker)] != marker:
+            continue
+        fields = line[len(marker) :].split()
+        if not fields:
+            return ""
+        return fields[0]
+    return ""
+
+
 def _teardown_chip_process_resources(
     import_registry: ImportRegistry,
     cw: _ChipWorker,
     global_domain_store: _L2GlobalDomainStore,
     provider_region_store: ProviderRegionStore,
+    control_buf: memoryview | None = None,
 ) -> None:
     errors: list[BaseException] = []
+    sweep_results: tuple[ProviderReleaseResult, ...] | None = None
     try:
-        import_registry.close()
-    except BaseException as exc:  # noqa: BLE001
-        errors.append(exc)
-    try:
-        _sweep_l2_global_domains(cw, global_domain_store)
-    except BaseException as exc:  # noqa: BLE001
-        errors.append(exc)
-    try:
-        errors.extend(_provider_sweep_debt_errors(provider_region_store.sweep()))
-    except BaseException as exc:  # noqa: BLE001
-        errors.append(exc)
+        try:
+            import_registry.close()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        try:
+            _sweep_l2_global_domains(cw, global_domain_store)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        try:
+            sweep_results = provider_region_store.sweep()
+            errors.extend(_provider_sweep_debt_errors(sweep_results))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+            sweep_results = None
+    finally:
+        if sweep_results is not None and control_buf is not None:
+            _publish_provider_sweep_report(control_buf, sweep_results)
     if not errors:
         return
     aggregated = RuntimeError("chip process resource teardown failed: " + "; ".join(str(item) for item in errors))
@@ -3790,7 +4016,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # whose debt keeps the resource — and the query is non-mutating, so asking costs the
             # error path nothing and changes nothing about it.
             try:
-                cw.set_exported_device_regions_live(provider_region_store.holds_resources)
+                live = provider_region_store.holds_resources
+                if live and provider_region_store.holds_unretained_resources is False:
+                    cw.set_exported_device_regions_live(True, all_host_retained=True)
+                else:
+                    cw.set_exported_device_regions_live(live)
             except Exception as flag_error:  # noqa: BLE001
                 # The flag could not be refreshed, so what this worker owns is unknown. Declare a
                 # region live: withholding every join is the answer that cannot be unsafe.
@@ -3911,8 +4141,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # payload is no longer where it could be re-read.
             return any(staged.digest == digest for staged in staged_runs.values())
 
+        def publish_entry_error(target_entry: memoryview, error_code: int, error_text: str) -> None:
+            """Publish both error fields before the entry state changes."""
+            _write_entry_error(target_entry, error_code, error_text)
+            _write_entry_endpoint_identity(target_entry, cw, device_id, failed=error_code != 0)
+
         def fail_run(staged: _StagedRun, message: str) -> None:
-            _write_entry_error(staged.entry_buf, 1, message)
+            publish_entry_error(staged.entry_buf, 1, message)
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
 
         def release_request_frame(frame_index: int, entry_addr: int, frame_generation: int) -> None:
@@ -4025,7 +4260,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # and the entry the instant it observes that state, so a store made afterwards
                 # lands in a live successor's payload or identity.
                 release_request_frame(frame_index, entry_addr, frame_generation)
-                _write_entry_error(entry_buf, 1, message)
+                publish_entry_error(entry_buf, 1, message)
                 _mailbox_store_i32(entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
                 return None
             release_request_frame(frame_index, entry_addr, frame_generation)
@@ -4096,7 +4331,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
                 raise RuntimeError(f"chip run lane returned invalid preparation disposition {disposition}")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_PREPARATION_DISPOSITION, disposition)
-            _write_entry_error(staged.entry_buf, 0, "")
+            publish_entry_error(staged.entry_buf, 0, "")
             staged.published_disposition = disposition
             if defer_staged_publish:
                 return
@@ -4201,7 +4436,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # rc and text first, the terminal state last: from the instant the parent observes
             # that state it is the entry's sole accessor, so everything it will read has to be
             # in place before the store that hands it over. This is the child's final access.
-            _write_entry_error(staged.entry_buf, code, msg)
+            publish_entry_error(staged.entry_buf, code, msg)
             # What this endpoint can hold, measured after this run released its
             # own resources. Published here for the same reason and under the
             # same ordering as the rc: the parent reads it only once it owns the
@@ -4344,15 +4579,18 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
         def serve_terminal_host_cleanup():
             mappings = import_registry.host_mappings
+            # Child host mappings outlive an empty MAP cache: the parent can
+            # still owe NONE/H2D cleanup. A provider store that still holds
+            # records does too. Delegated release arrives as a cleanup control
+            # on the loop below, and SHUTDOWN is broadcast only after the
+            # parent sweep returns. Read the store before this process sweeps.
             if (
                 not isinstance(mappings, ChildHostMappings)
                 and not ccu_terminal_requested
                 and not global_domain_store.domains
+                and not provider_region_store.holds_resources
             ):
                 return
-            # The parent can retain cleanup obligations after NONE/H2D uses
-            # retire. Keep the endpoint until the parent completes its protocol
-            # and shuts down the transport, even without cached MAP resources.
             cleanup_controls = {
                 _CTRL_HOST_DDR,
                 _CTRL_CCU_DOMAIN,
@@ -4652,7 +4890,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if _mailbox_load_u64(entry_addrs[index] + _OFF_ENTRY_GENERATION) % 2 == 0:
                         continue
                     if _mailbox_load_i32(entry_state_addr) not in (_TASK_DONE, _TASK_FAILED):
-                        _write_entry_error(entry_buf, 1, shutdown_message)
+                        publish_entry_error(entry_buf, 1, shutdown_message)
                         _mailbox_store_i32(entry_state_addr, _TASK_FAILED)
                 serve_terminal_host_cleanup()
                 reclaim_stopped_ccu_owners()
@@ -4695,7 +4933,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if _mailbox_load_u64(entry_addrs[index] + _OFF_ENTRY_GENERATION) % 2 == 0:
                     continue
                 if _mailbox_load_i32(entry_state_addr) not in (_TASK_DONE, _TASK_FAILED):
-                    _write_entry_error(entry_buf, 1, shutdown_message)
+                    publish_entry_error(entry_buf, 1, shutdown_message)
                     _mailbox_store_i32(entry_state_addr, _TASK_FAILED)
             serve_terminal_host_cleanup()
             for entry_buf in entry_bufs:
@@ -4706,7 +4944,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     try:
         run_staged_frame_loop()
     finally:
-        _teardown_chip_process_resources(import_registry, cw, global_domain_store, provider_region_store)
+        _teardown_chip_process_resources(import_registry, cw, global_domain_store, provider_region_store, buf)
 
 
 def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, identities, log config and runtime capacities explicitly
@@ -6876,7 +7114,7 @@ class Worker:
         self._region_access_service: RegionAccessService | None = None
 
         self._region_instance_registry = RegionInstanceRegistry()
-        self._worker_chip_orch_comm_host_buffers: dict[int, int] = {}
+        self._worker_chip_orch_comm_host_buffers: dict[int, tuple[Buffer, int]] = {}
 
         self._init_device_allocation_tables()
 
@@ -8510,7 +8748,7 @@ class Worker:
             return self._plan_current_region(registry, resolved, layout_summary)
 
     def _materialize_region_instance(
-        self, members, topology: SingleOwner, layout_summary: RegionLayoutSpec
+        self, members, topology: SingleOwner, layout_summary: RegionLayoutSpec, *, worker_owned: bool = False
     ) -> RegionInstance:
         self._require_ready_for_region_planning("_materialize_region_instance")
         with (
@@ -8521,7 +8759,13 @@ class Worker:
             resolved = registry.resolve_region_spec(members, topology)
             plan = self._plan_current_region(registry, resolved, layout_summary)
             return materialize_region_instance(
-                MaterializationContext(worker=self, registry=registry, plan=plan, layout=layout_summary)
+                MaterializationContext(
+                    worker=self,
+                    registry=registry,
+                    plan=plan,
+                    layout=layout_summary,
+                    worker_owned=worker_owned,
+                )
             )
 
     def _admitted_worker_chip_region_context(
@@ -9878,13 +10122,14 @@ class Worker:
             raise ValueError(f"create_worker_chip_region: worker_id {worker_id} outside [0, {len(device_ids)})")
 
     def _poison_spsc_queue_from_endpoint_error(
-        self, exc: BaseException, resources: _RunResources | None = None
+        self, exc: BaseException, resources: _RunResources | None = None, *, seen: set[tuple[bytes, int]] | None = None
     ) -> bool:
         _, marker, detail = str(exc).partition(_SPSC_QUEUE_ERROR_MARKER)
         if not marker:
             return False
         match = _SPSC_QUEUE_IDENTITY_RE.match(detail)
         if match is None:
+            self._note_live_worker_owned_regions_run_failed()
             self._record_unreclaimable(
                 "spsc queue: endpoint error marker is malformed; no further work is admitted",
                 exc,
@@ -9893,20 +10138,29 @@ class Worker:
         session = struct.pack("<Q", int(match.group(1), 16))
         transaction_id = int(match.group(2))
         if transaction_id == 0:
+            self._note_live_worker_owned_regions_run_failed()
             self._record_unreclaimable(
                 "spsc queue: endpoint error transaction id is illegal; no further work is admitted",
                 exc,
             )
             return True
+        if seen is not None:
+            if (session, transaction_id) in seen:
+                return True
+            seen.add((session, transaction_id))
         try:
-            self._region_instance_registry.record_data_plane_failure_by_allocation_identity(
+            instance = self._region_instance_registry.record_data_plane_failure_by_allocation_identity(
                 resources, session, transaction_id, exc
             )
         except MaterializationError as routing:
+            self._note_live_worker_owned_regions_run_failed()
             self._record_unreclaimable(
                 "spsc queue: data-plane failure routing failed for allocation identity; no further work is admitted",
                 routing,
             )
+            return True
+        if self._region_instance_registry.is_worker_owned(instance):
+            instance.note_run_failed()
             return True
         self._record_unreclaimable(
             "spsc queue: issued local operation failed; no further work is admitted",
@@ -9914,36 +10168,76 @@ class Worker:
         )
         return True
 
-    def _poison_run_endpoint(self, error: BaseException | None, resources: _RunResources, l2_draining: bool) -> None:
-        if error is not None and not self._poison_spsc_queue_from_endpoint_error(error, resources):
-            self._poison_worker_chip_region_from_endpoint_error(error, resources, l2_draining=l2_draining)
+    def _poison_run_endpoint(
+        self, error: BaseException | None, resources: _RunResources, l2_draining: bool, run_id: int
+    ) -> None:
+        if error is None:
+            return
+        failures = self._orch._take_endpoint_failures(run_id) if self._orch is not None else []
+        # Failure attribution is independent of the first exception delivered to
+        # the caller. A graph failure can also arrive without any task report.
+        seen_regions: set[tuple[int, int]] = set()
+        seen_queues: set[tuple[bytes, int]] = set()
+        unknown = False
+        for identity, message in failures or [(None, str(error))]:
+            cause = error if message == str(error) else RuntimeError(message)
+            if self._poison_spsc_queue_from_endpoint_error(cause, resources, seen=seen_queues):
+                continue
+            if identity is not None:
+                key = (identity["device_id"], identity["provider_resource_id"])
+                if key in seen_regions:
+                    continue
+                seen_regions.add(key)
+                try:
+                    instance = self._region_instance_registry.worker_owned_instance_for_endpoint(*key)
+                except MaterializationError:
+                    # A Run-owned endpoint uses the original text route below.
+                    pass
+                else:
+                    instance.note_run_failed(cause)
+                    continue
+            if not self._poison_worker_chip_region_from_endpoint_error(cause, resources):
+                unknown = True
+        if unknown:
+            self._note_live_worker_owned_regions_run_failed()
+        if l2_draining:
+            self._record_unreclaimable("L2 is draining; no further work is admitted", error)
 
     def _poison_worker_chip_region_from_endpoint_error(
-        self, exc: BaseException, resources: _RunResources | None = None, *, l2_draining: bool = False
+        self,
+        exc: BaseException,
+        resources: _RunResources | None = None,
     ) -> bool:
-        match = _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE.search(str(exc))
+        text = str(exc)
+        match = _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE.search(text)
         region_id = int(match.group(1)) if match else 0
         if region_id == 0:
-            # A driver failure may leave no per-run endpoint record. Fence
-            # admission without guessing which region failed.
-            if not l2_draining:
-                return False
-            self._record_unreclaimable("L2 is draining; no further work is admitted", exc)
-            return True
+            return False
         try:
-            self._region_instance_registry.record_data_plane_failure(resources, region_id, exc)
+            instance = self._region_instance_registry.record_data_plane_failure(resources, region_id, exc)
         except MaterializationError as routing:
+            self._note_live_worker_owned_regions_run_failed()
             self._record_unreclaimable(
                 f"region instance: data-plane failure routing failed for resource {region_id}; "
                 "no further work is admitted",
                 routing,
             )
             return True
+        if self._region_instance_registry.is_worker_owned(instance):
+            return True
         self._record_unreclaimable(
             f"region instance: issued local operation failed for resource {region_id}; no further work is admitted",
             exc,
         )
         return True
+
+    def _note_live_worker_owned_regions_run_failed(self) -> None:
+        """A run failed and no narrower route claimed it. Every still-live worker-owned region is unusable.
+
+        The run fence still does not reclaim those regions.
+        """
+        for instance in self._region_instance_registry.live_worker_owned():
+            instance.note_run_failed()
 
     def _register_worker_chip_orch_comm_host_buffer(self, handle) -> None:
         if not isinstance(handle, Buffer):
@@ -9955,15 +10249,11 @@ class Worker:
         if base <= 0 or nbytes <= 0:
             return
         resources = self._building_run_resources
-        buffers = (
-            self._worker_chip_orch_comm_host_buffers
-            if resources is None
-            else resources.worker_chip_orch_comm_host_buffers
-        )
-        buffers[base] = max(
-            int(buffers.get(base, 0)),
-            nbytes,
-        )
+        if resources is None:
+            self._worker_chip_orch_comm_host_buffers[base] = (handle, nbytes)
+            return
+        buffers = resources.worker_chip_orch_comm_host_buffers
+        buffers[base] = max(buffers.get(base, 0), nbytes)
 
     def _validate_worker_chip_orch_comm_host_buffer(self, handle) -> None:
         if not isinstance(handle, Buffer):
@@ -9975,13 +10265,12 @@ class Worker:
         if base <= 0 or nbytes <= 0:
             raise ValueError("L3-L2 payload buffer must have a nonzero address and size")
         resources = self._building_run_resources
-        buffers = (
-            self._worker_chip_orch_comm_host_buffers
-            if resources is None
-            else resources.worker_chip_orch_comm_host_buffers
-        )
-        registered_nbytes = buffers.get(base)
-        if registered_nbytes is None:
+        registered_nbytes = resources.worker_chip_orch_comm_host_buffers.get(base, 0) if resources else 0
+        # Released storage can be mapped again at the same address by another allocation.
+        registration = self._worker_chip_orch_comm_host_buffers.get(base)
+        if registration is not None and registration[0] is handle and not handle.closed:
+            registered_nbytes = max(registered_nbytes, registration[1])
+        if not registered_nbytes:
             raise ValueError("L3-L2 payload buffer is not registered; use a handle returned by orch.alloc(...)")
         if nbytes > int(registered_nbytes):
             raise ValueError(
@@ -10120,13 +10409,158 @@ class Worker:
             import_owner=import_owner,
         )
 
-    def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
+    def _worker_owned_chip_slot(self, worker_id: int | WorkerTopology) -> int:
+        slot = self._next_level_slot(worker_id)
+        if self.level != 3 or self._is_remote_chip(slot):
+            raise RuntimeError("Worker-owned regions and queues require a local mailbox L2 target")
+        return slot
+
+    def _create_owned_worker_chip_region(
+        self, *, worker_id: int | WorkerTopology, payload_bytes: int, counter_bytes: int
+    ):
+        """Create a Worker-owned L3-L2 communication region on a local mailbox target.
+
+        The same region object ``Orchestrator.create_worker_chip_region`` hands
+        back, with one difference: it belongs to this Worker rather than to one
+        run, so a run's fence does not reclaim it. ``Worker.close()`` does.
+
+        Valid only between runs. A call from inside an orchestration callback is
+        refused: that caller already has ``Orchestrator.create_worker_chip_region``,
+        and a region created there belongs to that run. A call while any run is
+        still in flight is refused by the same reservation every other
+        run-less device command takes.
+
+        Release between runs with ``_release_owned_worker_chip_region`` or
+        let ``Worker.close()`` reclaim the region.
+        """
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError(
+                "Worker._create_owned_worker_chip_region: a region created inside an orchestration callback "
+                "belongs to that run; use Orchestrator.create_worker_chip_region there"
+            )
+        with (
+            self._operation_lease("_create_owned_worker_chip_region"),
+            self._control_admission("_create_owned_worker_chip_region"),
+        ):
+            return self._create_worker_chip_region(
+                self._worker_owned_chip_slot(worker_id), int(payload_bytes), int(counter_bytes), worker_owned=True
+            )
+
+    def _create_owned_worker_chip_queue(
+        self, *, worker_id: int | WorkerTopology, depth: int, input_arena_bytes: int, output_arena_bytes: int
+    ):
+        """Create a Worker-owned SPSC queue on a local mailbox target between runs."""
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("create a Worker-owned queue between runs, outside an orchestration callback")
+        return _bind_queue(
+            _RegionTemplateCoordinator(self, worker_owned=True),
+            slot=self._worker_owned_chip_slot(worker_id),
+            depth=depth,
+            input_arena_bytes=input_arena_bytes,
+            output_arena_bytes=output_arena_bytes,
+        )
+
+    def _release_owned_worker_chip_region(self, region) -> None:
+        """Release a region this Worker owns and return its device memory.
+
+        Valid only between runs. A region created by another Worker is refused.
+        A call inside an orchestration callback, or while any run is still in
+        flight, is refused. A region gets one release: once that chance has
+        been spent, this call hands the result to the instance, which returns
+        if the region is already closed and re-raises the recorded error if
+        that release failed.
+        """
+        if region._owner is not self:
+            raise RuntimeError(
+                f"Worker._release_owned_worker_chip_region: region {int(region.region_id)} belongs to another "
+                "Worker; release it on the Worker that created it"
+            )
+        instance = region._instance
+        if region._owned_release_attempted and instance.state in (
+            RegionInstanceState.CLOSED,
+            RegionInstanceState.CLOSE_FAILED,
+        ):
+            instance.close()
+            return
+        state = getattr(instance, "_state", None)
+        state_name = "unpublished" if state is None else getattr(state, "name", "unpublished")
+        region_id = int(region.region_id)
+        if not region._worker_owned:
+            raise RuntimeError(
+                f"Worker._release_owned_worker_chip_region: region {region_id} is not worker-owned and "
+                f"{state_name}; a region that belongs to a run is reclaimed by that run's fence"
+            )
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError(
+                f"Worker._release_owned_worker_chip_region: region {region_id} is worker-owned and {state_name}; "
+                "it cannot be released from inside an orchestration callback, where this run's tasks may still "
+                "hold its descriptor; release it between runs"
+            )
+        with (
+            self._operation_lease("_release_owned_worker_chip_region"),
+            self._control_reservation(
+                "Worker._release_owned_worker_chip_region",
+                exclusive=True,
+                in_flight_advice=(
+                    f"region {region_id} is worker-owned and {state_name}; wait for the outstanding run "
+                    "handles to finish, then release it between runs"
+                ),
+            ),
+        ):
+            region._owned_release_attempted = True
+            instance.close()
+
+    @contextlib.contextmanager
+    def _worker_chip_region_host_access(self) -> Iterator[None]:
+        """Admit host-side data-plane access to this Worker's regions between runs.
+
+        Inside the block this thread may ``payload_write`` / ``payload_read`` and
+        read or notify counters on regions this Worker owns; outside it, and
+        outside an orchestration callback, those calls are refused.
+
+        Entering reserves the Worker the same way every run-less device command
+        does, so it is admitted only when no run is in flight, and no run is
+        admitted while the block is open. A run submitted from *this* thread inside
+        the block is refused rather than waiting on a serializer this thread is
+        already holding; one submitted from another thread waits for the block to
+        end. Hold it only around the data-plane calls that need it: the block's
+        length is exactly how long other threads cannot start a run.
+
+        Refused inside an orchestration callback, where that access is already
+        permitted, and on a Worker below level three, which admits runs without
+        this serializer.
+
+        Access only: entering and leaving changes no region's lifetime and neither
+        creates nor releases anything.
+        """
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError(
+                "Worker._worker_chip_region_host_access: host access inside an orchestration callback "
+                "is already permitted; this scope is for the gap between runs"
+            )
+        if self.level < 3:
+            raise RuntimeError("Worker._worker_chip_region_host_access: requires a hierarchical Worker")
+        # Callback-frame entry is refused above, so direct_control's callback branch
+        # does not apply. The reservation is taken directly, which is what carries
+        # the run-in-flight advice.
+        with (
+            self._operation_lease("_worker_chip_region_host_access"),
+            self._control_reservation(
+                "Worker._worker_chip_region_host_access",
+                in_flight_advice="wait for the outstanding run handles to finish before entering this scope",
+            ),
+        ):
+            yield
+
+    def _create_worker_chip_region(
+        self, worker_id: int, payload_bytes: int, counter_bytes: int, *, worker_owned: bool = False
+    ):
         if payload_bytes <= 0:
             raise ValueError("create_worker_chip_region: payload_bytes must be positive")
         if counter_bytes <= 0 or counter_bytes % 4 != 0:
             raise ValueError("create_worker_chip_region: counter_bytes must be positive and a multiple of 4")
         self._validate_worker_chip_id(int(worker_id))
-        resources = self._building_run_resources
+        resources = None if worker_owned else self._building_run_resources
         instance: RegionInstance | None = None
         region = None
         required_ordered_cleanup_before = resources.requires_ordered_cleanup if resources is not None else False
@@ -10137,7 +10571,7 @@ class Worker:
             layout = RegionLayoutSpec(payload_bytes=int(payload_bytes), counter_bytes=int(counter_bytes))
             members = (at(root_path, HOST_CPU), provider)
             topology = SingleOwner(provider=provider)
-            instance = self._materialize_region_instance(members, topology, layout)
+            instance = self._materialize_region_instance(members, topology, layout, worker_owned=worker_owned)
             payload_view = instance.local_view(RegionPartKind.PAYLOAD)
             counter_view = instance.local_view(RegionPartKind.COUNTER)
             if payload_view is None or counter_view is None:
@@ -10174,8 +10608,47 @@ class Worker:
                 )
             raise
 
+    def _chip_peer_is_dead(self, worker_id: int) -> bool:
+        """Whether this chip child's ``/proc/<pid>/status`` says ``Z`` or the path is gone.
+
+        No recorded pid is not death: a caller that never started a chip child
+        still releases through the existing path.
+        """
+        if worker_id < 0 or worker_id >= len(self._chip_pids):
+            return False
+        pid = self._chip_pids[worker_id]
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return False
+        state = _proc_status_state(pid)
+        return state is None or state == "Z"
+
+    def _note_dead_peer_for_region(self, instance: RegionInstance) -> None:
+        if self._chip_peer_is_dead(int(instance.worker_id)):
+            instance.note_fate_unknown()
+
+    def _check_provider_before_release(self, instance: RegionInstance) -> None:
+        """Check a mailbox provider after Host unmap, including on cleanup retries."""
+        worker_id = int(instance.worker_id)
+        buf = self._chip_shms[worker_id].buf if 0 <= worker_id < len(self._chip_shms) else None
+
+        def released_both_parts() -> bool:
+            report = _read_provider_sweep_report(buf)
+            return report is not None and report.get(instance.provider_resource_id) == (
+                _SWEEP_PART_RELEASED,
+                _SWEEP_PART_RELEASED,
+            )
+
+        if released_both_parts():
+            instance.note_peer_released()
+        elif self._chip_peer_is_dead(worker_id):
+            # The child can publish its final report between the first read and exit.
+            if released_both_parts():
+                instance.note_peer_released()
+            else:
+                instance.note_fate_unknown()
+
     def _sweep_region_instances(self) -> None:
-        self._region_instance_registry.sweep()
+        self._close_worker_chip_orch_comm()
 
     def _unsafe_to_close_now(self) -> bool:
         tid = threading.get_ident()
@@ -11158,7 +11631,11 @@ class Worker:
                 raise errors[chip]
 
     def _domain_serialization(self):
-        return contextlib.nullcontext() if _callback_frame_for(self) is not None else self._submit_mu.exclusive()
+        return (
+            contextlib.nullcontext()
+            if _callback_frame_for(self) is not None
+            else self._submit_mu.exclusive(api="Worker domain command")
+        )
 
     def _retain_native_domains(self, resources: _RunResources) -> None:
         """Retain native context backing before entering a graph callback.
@@ -15124,7 +15601,7 @@ class Worker:
         if inside_own_callback:
             scan_hierarchical()
         else:
-            with self._submit_mu.exclusive():
+            with self._submit_mu.exclusive(api="Worker.free"):
                 scan_hierarchical()
         self._refuse_l2_free_while_in_flight(identity)
 
@@ -15723,7 +16200,7 @@ class Worker:
         teardown = self._host_group_teardown_thread == threading.get_ident()
         if teardown:
             # Child use proofs still gate cleanup after an unrelated run failure.
-            with self._submit_mu.shared():
+            with self._submit_mu.shared(holder="Worker host mapping teardown"):
                 yield
             return
         with self._operation_lease("Host mapping", allow_continuation=True), self._control_admission("Host mapping"):
@@ -16179,7 +16656,7 @@ class Worker:
             # satisfy the "never mid-callback" argument above, but this keeps the
             # ordering identical to the plain lock this used to be, and buffer release
             # is not on a hot path, so there is nothing to win by weakening it.
-            with self._submit_mu.exclusive(), self._hierarchical_start_cv:
+            with self._submit_mu.exclusive(api="Worker.release_buffer"), self._hierarchical_start_cv:
                 for handle in self._accepted_run_handles:
                     if not handle._cleanup_published and identity in handle._resources.touched_identities:
                         raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight run")
@@ -16194,6 +16671,9 @@ class Worker:
                     if identity in touched:
                         raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight L2 run")
         buffer.close()
+        entry = self._worker_chip_orch_comm_host_buffers.get(int(buffer.base))
+        if entry is not None and entry[0] is buffer:
+            del self._worker_chip_orch_comm_host_buffers[int(buffer.base)]
         self._release_import_recursive(identity)
         if registration is None:
             with self._registry_lock:
@@ -16530,7 +17010,7 @@ class Worker:
         failed_completion: list[BaseException | None] | None = [] if completion_callback is not None else None
         try:
             while True:
-                with self._submit_mu.exclusive():
+                with self._submit_mu.exclusive(api="Worker.submit"):
                     predecessor = self._cleanup_bearing_predecessor()
                     if predecessor is not None and threading.get_ident() in self._run_finalization_depth:
                         # A completion callback defers this run's ordered
@@ -16678,7 +17158,27 @@ class Worker:
                     "unreclaimed and no further work is admitted; close() it"
                 ) from self._ordered_cleanup_error
 
-    def _require_region_control_context(self, api: str) -> None:
+    def _worker_owned_region_refusal_detail(self, instance: Any) -> str:
+        if instance is None:
+            return ""
+        try:
+            registry = getattr(self, "_region_instance_registry", None)
+            is_owned = getattr(registry, "is_worker_owned", None)
+            if not callable(is_owned) or not is_owned(instance):
+                return ""
+            region_id = getattr(instance, "provider_resource_id", None)
+            state = getattr(instance, "_state", None)
+            state_name = "unpublished" if state is None else getattr(state, "name", None)
+            if region_id is None or not isinstance(state_name, str) or not state_name:
+                return ""
+            return (
+                f"; region {int(region_id)} is worker-owned and {state_name}, "
+                "so enter this Worker's region host-access scope between runs"
+            )
+        except (AttributeError, OverflowError, RuntimeError, TypeError, ValueError):
+            return ""
+
+    def _require_region_control_context(self, api: str, instance: Any = None) -> None:
         frame = _callback_frame_for(self)
         if frame is not None:
             self._require_no_ordered_cleanup_failure(api)
@@ -16686,12 +17186,15 @@ class Worker:
         if id(self) in _held_control_reservations():
             self._require_no_ordered_cleanup_failure(api)
             return
-        raise RuntimeError(f"Worker.{api}: RegionInstance access requires an active orchestration/control context")
+        raise _RegionControlContextError(
+            f"Worker.{api}: RegionInstance access requires an active orchestration/control context"
+            f"{self._worker_owned_region_refusal_detail(instance)}"
+        )
 
-    def _require_region_control_before_submit(self, api: str) -> None:
-        # A ready-queue task in the same run has no defined order against
-        # a Region control command on either transport.
-        self._require_region_control_context(api)
+    def _require_region_control_before_submit(self, api: str, instance: Any = None) -> None:
+        # close/release travels the mailbox; a ready-queue task already in the
+        # same run has no defined order against that command.
+        self._require_region_control_context(api, instance)
         frame = _callback_frame_for(self)
         if frame is not None and frame.has_submitted_task:
             raise RuntimeError(f"Worker.{api}: RegionInstance access cannot follow a task submission in the same run")
@@ -16719,7 +17222,14 @@ class Worker:
         return self._control_admission(api)
 
     @contextlib.contextmanager
-    def _control_reservation(self, api: str, *, retiring_export: bool = False):
+    def _control_reservation(
+        self,
+        api: str,
+        *,
+        retiring_export: bool = False,
+        exclusive: bool = False,
+        in_flight_advice: str = _RUN_IN_FLIGHT_ADVICE,
+    ):
         """Reserve this worker for one command that belongs to no run.
 
         A device memory, copy, or remote control operation outside a graph callback
@@ -16735,13 +17245,17 @@ class Worker:
         is admitted while it runs, which two commands on different chips can
         guarantee at the same time. Re-entrant per thread: one control call may be built out of
         others (a queue out of a region), and the second must join the
-        reservation rather than deadlock on it.
+        reservation rather than deadlock on it. Region release needs exclusive
+        access to wait for every Host access scope before unmapping storage.
         """
         held = _held_control_reservations()
         if id(self) in held:
+            if exclusive:
+                raise RuntimeError(f"{api}: leave the active control or Host access scope before releasing")
             yield
             return
-        with self._submit_mu.shared():
+        reservation = self._submit_mu.exclusive if exclusive else self._submit_mu.shared
+        with reservation(api):
             with self._hierarchical_start_cv:
                 if self._ordered_cleanup_error is not None and not retiring_export:
                     raise RuntimeError(
@@ -16756,8 +17270,7 @@ class Worker:
                 if live:
                     raise RuntimeError(
                         f"{api}: {len(live)} run(s) still in flight. Device control that belongs to no "
-                        "run is only ordered when nothing else is: wait on the outstanding handles first, "
-                        "or issue it from inside a run's orchestration callback"
+                        f"run is only ordered when nothing else is: {in_flight_advice}"
                     )
             held.add(id(self))
             try:
@@ -17632,7 +18145,10 @@ class Worker:
 
             cursor = _RunFinalizationCursor(
                 steps=(
-                    ("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, l2_draining)),
+                    (
+                        "endpoint_poison",
+                        lambda: self._poison_run_endpoint(native_error, resources, l2_draining, run_id),
+                    ),
                     ("remote_slot_refs", lambda: self._release_active_remote_slot_refs(resources)),
                     ("remote_frees", self._flush_pending_remote_frees),
                     ("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)),

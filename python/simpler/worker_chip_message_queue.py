@@ -123,10 +123,27 @@ def create_worker_chip_queue(
     input_arena_bytes: object,
     output_arena_bytes: object,
 ) -> WorkerChipQueue:
-    worker = orch._worker
-    slot: int = worker._next_level_slot(
+    slot: int = orch._worker._next_level_slot(
         worker_id if isinstance(worker_id, WorkerTopology) else _require_worker_chip_id(worker_id)
     )
+    return _bind_queue(
+        _RegionTemplateCoordinator(orch._worker),
+        slot=slot,
+        depth=depth,
+        input_arena_bytes=input_arena_bytes,
+        output_arena_bytes=output_arena_bytes,
+    )
+
+
+def _bind_queue(
+    coordinator: _RegionTemplateCoordinator,
+    *,
+    slot: int,
+    depth: object,
+    input_arena_bytes: object,
+    output_arena_bytes: object,
+) -> WorkerChipQueue:
+    worker: Any = coordinator.worker
     worker._validate_worker_chip_id(slot)
     root_path = _format_worker_path(int(worker.level))
     provider_path = _format_worker_path(2, parent_path=root_path, index=slot)
@@ -145,7 +162,7 @@ def create_worker_chip_queue(
         input_arena_bytes=input_arena_bytes,
         output_arena_bytes=output_arena_bytes,
     )
-    return _RegionTemplateCoordinator(worker).create(
+    return coordinator.create(
         template=_SpscQueueTemplate(),
         config=config,
         placement=placement,
@@ -163,6 +180,14 @@ def _project_worker_chip_queue(worker: Any, bound: object) -> WorkerChipQueue:
         raise RuntimeError("worker-chip queue projector requires PAYLOAD and COUNTER local views")
     desc = worker_chip_orch_region_desc_from_local_views(instance.provider_resource_id, payload_view, counter_view)
     region = WorkerChipOrchRegion(worker, instance, desc)
+    if region._worker_owned:
+
+        def guard_access() -> None:
+            region._cover_dead_peer()
+            region._ensure_live()
+            worker._require_region_control_context("worker_chip_queue", instance)
+
+        bound.bind_access_guard(guard_access)
     return WorkerChipQueue(worker, bound, region)
 
 
@@ -249,8 +274,19 @@ class WorkerChipQueue:
         return int(self._bound.endpoint_binding.magic_version)
 
     def chip_task_arg_scalars(self) -> list[int]:
-        self._bound._ensure_usable()
+        self._bound._ensure_usable(for_access=False)
+        if self._region._worker_owned:
+            self._region._ensure_live()
+            if self._bound._input_stop_published:
+                raise RuntimeError("SPSC queue input is stopped; reopen the queue between runs")
         return list(self._bound.endpoint_binding.to_scalars())
+
+    def _reopen(self) -> None:
+        """Start a new session on the same allocation after the previous run drained."""
+        if not self._region._worker_owned:
+            raise RuntimeError("SPSC queue reopening requires a worker-owned queue")
+        with self._region._owner._worker_chip_region_host_access():
+            self._bound._reopen_drained()
 
     def try_request_stop(self) -> bool:
         return self._bound.try_request_stop()
