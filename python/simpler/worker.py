@@ -17346,6 +17346,8 @@ class Worker:
                     completion_callback if failed_completion is None else failed_completion.append
                 )
                 if cancellation_error is None:
+                    # Native cancellation detaches every still-open scope of the serialized builder.
+                    self._orch._heap_scopes.clear()
                     handle._wait_for_serialization()
                 else:
                     self._abandon_unsettled_run(

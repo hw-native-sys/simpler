@@ -1633,6 +1633,9 @@ TEST_F(OrchestratorFixture, CancelKeepsProducerRefsHeldByARunningConsumer) {
 
     // The consumer is on the device when the graph callback throws.
     S(consumer.task_slot).state.store(TaskState::RUNNING, std::memory_order_release);
+    // Mirror Worker.submit closing its scope before it cancels the run.
+    // Count only releases made by cancellation.
+    orch.scope_end();
     const int32_t released_before = S(producer.task_slot).fanout_released.load(std::memory_order_acquire);
 
     orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("orchestration: boom")));
@@ -1650,7 +1653,6 @@ TEST_F(OrchestratorFixture, CancelKeepsProducerRefsHeldByARunningConsumer) {
     // release the last reference, and that path belongs to the scheduler.
     S(consumer.task_slot).state.store(TaskState::COMPLETED, std::memory_order_release);
     (void)orch.on_consumed(consumer.task_slot);
-    orch.scope_end();
 }
 
 // The converse: a consumer the cancel path *did* fail must release the producer
@@ -1660,14 +1662,16 @@ TEST_F(OrchestratorFixture, CancelReleasesProducerRefsHeldByAnUnstartedConsumer)
     auto producer = orch.submit_next_level(C(72), single_tensor_args(0x7200, TensorArgType::OUTPUT), cfg, 0);
     auto consumer = orch.submit_next_level(C(73), single_tensor_args(0x7200, TensorArgType::INPUT), cfg, 0);
     ASSERT_EQ(S(consumer.task_slot).state.load(std::memory_order_acquire), TaskState::PENDING);
+    // Mirror Worker.submit closing its scope before it cancels the run.
+    // Count only releases made by cancellation.
+    orch.scope_end();
     const int32_t released_before = S(producer.task_slot).fanout_released.load(std::memory_order_acquire);
 
     orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("orchestration: boom")));
 
-    EXPECT_GT(S(producer.task_slot).fanout_released.load(std::memory_order_acquire), released_before)
-        << "a cancelled consumer must release the producer it will never read";
-
-    orch.scope_end();
+    EXPECT_EQ(S(producer.task_slot).fanout_released.load(std::memory_order_acquire), released_before + 2)
+        << "the producer must receive both its own release and the cancelled consumer's";
+    EXPECT_EQ(S(producer.task_slot).state.load(), TaskState::CONSUMED);
 }
 
 // retire erases a run's ready-queue partitions. A late enqueue — a dependency
@@ -2141,7 +2145,7 @@ TEST(SubmitFailure, ASlotWhoseSubmitThrewIsFullyReclaimedByCancellation) {
 
     orch.set_test_hook({});
     orch.scope_end();
-    orch.close_run_submission(run);
+    EXPECT_THROW(orch.close_run_submission(run), std::bad_alloc);
 
     EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED)
         << "a slot charged a scope reference it never registered stalls the run fence";
@@ -2237,6 +2241,25 @@ TEST_F(OrchestratorFixture, AllocOutputPublicationFailureLeavesAReclaimableJourn
     EXPECT_EQ(tm.size(), 0);
     EXPECT_TRUE(orch.run_done(run_id));
     EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, CaughtAllocCompletionPostFailureStillFailsAndDrainsTheRun) {
+    orch.scope_begin();
+    orch.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_ALLOC_COMPLETION_POST) throw std::bad_alloc();
+    });
+    EXPECT_THROW((void)orch.alloc({16}, DataType::UINT8, identity_for(1)), std::bad_alloc);
+    orch.set_test_hook({});
+    ASSERT_EQ(tm.size(), 1);
+
+    // The callback caught the allocation error and returned normally.
+    orch.scope_end();
+    EXPECT_THROW(orch.close_run_submission(run_id), std::bad_alloc);
+    EXPECT_THROW((void)orch.wait_run_for(run_id, 0.0), std::bad_alloc);
+    EXPECT_EQ(allocator.active_count(), 0);
+    EXPECT_EQ(tm.size(), 0);
+    ASSERT_TRUE(orch.run_done(run_id));
     orch.release_run(run_id);
 }
 

@@ -125,12 +125,18 @@ Polling and bounded waits remain available.
 
 The run lifecycle and outer `scope_begin` / `scope_end` are invoked from Python
 `Worker.submit` through private bindings. They are not part of the user-facing
-orch-fn API. `Worker.submit` invokes the orchestration callback and closes DAG
-submission synchronously, then returns a `RunHandle` while L3 device work may
-still be running. Callback and argument validation errors surface during
-submission. The Scheduler records registration errors on the run and
-signals the affected task's completion. Device and endpoint errors reach
-the caller through `wait()` or `result()`.
+orch-fn API. `Worker.submit` runs the callback, checks arguments and posts task
+registrations, scope releases and a final close command in FIFO order.
+The close command owns the run's resource declaration. Once posted, the
+caller gets a `RunHandle` and can build another run if capacity allows.
+The Scheduler finishes registration, verifies the resource declaration
+and closes admission for that run without reading the next callback's scope.
+No Scheduler acknowledgement is required to return the handle. The usual
+lease, dependency and activation checks still apply to execution.
+
+A resident callback can submit many Groups before posting close. Each
+Group can deliver feedback while the callback is still running. Both
+submission patterns use the same queue and run fence.
 
 **Before submitting overlapping runs**, follow the
 [two caller obligations for asynchronous runs](comm-domain.md#caller-responsibilities-for-asynchronous-runs).
@@ -575,8 +581,11 @@ rules in §5.
 
 `Scope::scope_begin()` pushes a frame on the builder's stack.
 `register_task(slot)` adds the slot to that frame before the builder
-charges its scope reference. `Scope::scope_end()` moves the vector of
-slot IDs out of the frame in submission order.
+charges its scope reference. The frame retains the slot IDs in submission
+order until the Scheduler accepts the release command. If publication fails,
+submission cancellation detaches the remaining frames from that run and
+releases their scope references. A running consumer keeps its own reference
+until it finishes.
 
 The outer scope counts toward `MAX_SCOPE_DEPTH = 64`. The zero-based
 `current_depth()` selects the ring.
@@ -675,9 +684,17 @@ waits goes straight from BUILDING to READY.
 If slot registration with the run throws, the builder returns the unowned
 Ring reservation. Once the run owns the slot, cancellation can reclaim a
 partially built task using its scope record, producer references and output
-journal. A Scheduler registration error fails the task's completion and is
-recorded on the run. Submission close processes earlier registration errors
-before it can report success.
+journal. Callback, validation and command publication errors are
+synchronous. A failed publication that leaves an owned slot also fails
+submission if the callback caught the exception.
+
+The Scheduler records the first asynchronous failure on the run. A failed
+registration wakes the affected task's feedback immediately, including
+when a resident callback is waiting before it can close. Later tasks
+cannot register against partial edges. Close cancels unstarted work.
+An execution or registration error reaches `RunHandle.wait()` after
+running tasks return their resources. It cannot escape through an unrelated
+submission. `Worker.run()` waits for the same outcome.
 
 A failed producer prevents unstarted consumers from dispatching. A running
 consumer keeps its resources through terminal delivery and cannot report

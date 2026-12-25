@@ -16,6 +16,11 @@ void Scope::scope_begin() {
     stack_.push_back(ScopeFrame{});
 }
 
+const std::vector<TaskSlot> &Scope::current_tasks() const {
+    if (stack_.empty()) throw std::runtime_error("Scope: scope_end without scope_begin");
+    return stack_.back().tasks;
+}
+
 std::vector<TaskSlot> Scope::scope_end() {
     if (stack_.empty()) throw std::runtime_error("Scope: scope_end without scope_begin");
     auto tasks = std::move(stack_.back().tasks);

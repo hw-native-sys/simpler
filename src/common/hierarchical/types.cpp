@@ -98,8 +98,7 @@ bool TaskCompletion::wait(std::optional<double> timeout) const {
         // Success may require the caller to finish submission and resolve a
         // predecessor outside its submit lock. Polling and bounded waits work.
         if (auto run = gated_run_.lock()) {
-            const bool building = run->builder == std::this_thread::get_id() &&
-                                  run->phase.load(std::memory_order_acquire) == RunPhase::BUILDING;
+            const bool building = run->builder.load(std::memory_order_acquire) == std::this_thread::get_id();
             for (const auto &gate : run->success_fences) {
                 auto pending = gate.lock();
                 if (!pending || !pending->activation_held.load(std::memory_order_acquire)) continue;
@@ -169,7 +168,7 @@ std::optional<TaskState> claim_task_failure(TaskSlotState &s, const std::string 
         // Copy before the state transition. A failed string allocation must
         // leave the slot claimable rather than publish FAILED without a
         // durable reason or propagation owner.
-        std::string durable_message(message);
+        std::string durable_message(message.empty() ? "task failed" : message);
         if (s.state.compare_exchange_strong(
                 current, TaskState::FAILED, std::memory_order_acq_rel, std::memory_order_acquire
             )) {

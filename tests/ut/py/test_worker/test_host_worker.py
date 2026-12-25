@@ -3931,6 +3931,7 @@ class TestRunHandle:
 
             def __init__(self):
                 self.failures_left = failures
+                self._heap_scopes = []
 
             def _begin_run(self):
                 events.append("begin")

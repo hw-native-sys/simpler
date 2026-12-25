@@ -34,6 +34,9 @@ public:
     // Open a new scope level.
     void scope_begin();
 
+    // Keep the frame until the Scheduler has accepted the release command.
+    const std::vector<TaskSlot> &current_tasks() const;
+
     // Transfer all scope credits in submission order.
     std::vector<TaskSlot> scope_end();
 

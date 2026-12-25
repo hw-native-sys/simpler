@@ -206,6 +206,14 @@ struct RunState {
     // Direct MPI binds the same creator, domain and generation on each participating chip.
     using DomainIdentity = std::tuple<std::array<uint8_t, 8>, uint64_t, uint64_t>;
     std::optional<DomainIdentity> ordered_mpi_domain;
+    // L3 snapshots the declaration before handing off the run. The Scheduler
+    // validates it against the registered dependency graph at FIFO close.
+    struct ResourceDeclaration {
+        bool complete;
+        bool retained;
+        std::optional<DomainIdentity> mpi_domain;
+    };
+    std::optional<ResourceDeclaration> declaration;
     bool has_next_level_group{false};
     bool used_direct_control{false};
     // Exact L3 target of a sealed, single-call graph. Protected by runs_mu_.
@@ -213,7 +221,8 @@ struct RunState {
     std::atomic<bool> activation_held{false};
     std::shared_ptr<CompletionCallbackThread> predecessor_callback;
     // A gate can require progress from either the builder or its predecessor's callback.
-    std::thread::id builder;
+    // Close can still be queued after this thread has returned to the caller.
+    std::atomic<std::thread::id> builder{std::thread::id{}};
     std::vector<std::weak_ptr<RunState>> success_fences;
     bool enqueue_before_success{false};
     bool resource_sealed{false};
@@ -241,9 +250,10 @@ struct RunState {
     mutable std::mutex completion_mu;
     std::condition_variable completion_cv;
     std::exception_ptr first_error;
-    std::exception_ptr submit_build_error;
-    TaskIntervals issued;   // Builder only. Does not borrow producer storage.
-    TaskIntervals retired;  // Scheduler only. Also invalidates the whole-run resource proof.
+    std::exception_ptr submit_build_error;  // Synchronous builder failure, even if caught by the callback.
+    std::exception_ptr registration_error;  // Scheduler only. Later registrations cannot use partial edges.
+    TaskIntervals issued;                   // Builder only. Does not borrow producer storage.
+    TaskIntervals retired;                  // Scheduler only. Also invalidates the whole-run resource proof.
     size_t consumed_count{0};
     bool reclaim_queued{false};
     std::vector<TaskSlot> task_slots;

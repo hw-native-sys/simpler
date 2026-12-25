@@ -123,6 +123,9 @@ enum class OrchestratorTestPoint : int32_t {
     RUN_ACTIVATION_LEASE_ACQUIRED = 12,
     RUN_ACTIVATION_PUBLISHED = 13,
     BEFORE_COMPACTION = 14,
+    BEFORE_SCOPE_RELEASE_POST = 15,
+    BEFORE_ALLOC_COMPLETION_POST = 16,
+    BEFORE_RUN_CLOSE_POST = 17,
 };
 
 // ---------------------------------------------------------------------------
@@ -435,6 +438,8 @@ private:
     std::shared_ptr<RunState> find_run(RunId run_id) const;
     std::shared_ptr<RunState> get_run(RunId run_id) const;
     std::shared_ptr<RunState> current_building_run() const;
+    void finalize_resources(RunState &run);
+    void finish_submission(const std::shared_ptr<RunState> &run);
     void finish_run_if_ready(const std::shared_ptr<RunState> &run);
     static bool is_terminal(RunPhase phase);
     // Caller holds the run's completion_mu.
@@ -469,9 +474,9 @@ private:
      * One decrement of the acceptance count certifies that *that* dispatch
      * reached an outcome — an ACCEPTED progress, or a terminal that never saw
      * one — and not that it succeeded, which is the property a successor needs.
-     * The count is complete because the increment happens synchronously inside
-     * `submit_impl`, in the same step that publishes the slot, and
-     * `close_run_submission` runs afterwards on the same building thread.
+     * The Scheduler accounts for each registration before the FIFO close
+     * command publishes submission_closed. Returning to the caller after
+     * posting that command does not establish acceptance.
      *
      * Takes the run's `completion_mu` under `runs_mu_`, the order
      * `acquire_lease_locked` already establishes.

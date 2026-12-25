@@ -180,6 +180,8 @@ void Scheduler::worker_done(WorkerCompletion completion) {
 void Scheduler::finish_member(WorkerCompletion completion) {
     TaskSlotState &s = *cfg_.ring->slot_state(completion.task_slot);
     bool failure_reported = is_failure(completion.outcome);
+    // A consumed slot retains its failure reason for late dependency registration.
+    if (failure_reported && completion.error_message.empty()) completion.error_message = "worker task failed";
     if (failure_reported && cfg_.on_task_failed_cb) {
         cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
     }

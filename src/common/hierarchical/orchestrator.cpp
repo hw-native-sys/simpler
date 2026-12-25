@@ -52,6 +52,12 @@ bool Orchestrator::off_scheduler() const {
 namespace {
 constexpr size_t kReclaimBatch = 16;
 
+// Keep a synchronous publication failure even if the user callback catches it.
+void record_build_error(RunState &run, std::exception_ptr error) {
+    std::lock_guard<std::mutex> lk(run.completion_mu);
+    if (!run.submit_build_error) run.submit_build_error = std::move(error);
+}
+
 bool matches_mpi_member(
     const TaskSlotState &task, int32_t member, const RunState::DomainIdentity &domain, WorkerManager &manager
 ) {
@@ -139,7 +145,7 @@ std::shared_ptr<RunState> Orchestrator::current_building_run() const {
     if (building_run_id_ == INVALID_RUN_ID || it == runs_.end()) {
         throw std::logic_error("Orchestrator: task submission requires an active run");
     }
-    if (it->second->resource_sealed) {
+    if (it->second->declaration) {
         throw std::logic_error("Orchestrator: run resources are sealed");
     }
     return it->second;
@@ -149,25 +155,26 @@ void Orchestrator::seal_run_resources(
     RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete, bool runtime_resources_retained,
     std::optional<RunState::DomainIdentity> retained_mpi_domain
 ) {
-    if (off_scheduler())
-        return scheduler_->invoke([&] {
-            seal_run_resources(
-                run_id, domain_allocation_ids, complete, runtime_resources_retained, retained_mpi_domain
-            );
-        });
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto it = runs_.find(run_id);
-    if (it == runs_.end() || building_run_id_ != run_id || it->second->resource_sealed) {
+    if (it == runs_.end() || building_run_id_ != run_id || it->second->declaration) {
         throw std::logic_error("Orchestrator::seal_run_resources: requires an unsealed building run");
     }
     if (scope_->depth() != 0) {
         throw std::logic_error("Orchestrator::seal_run_resources: close scopes before sealing");
     }
-    auto domains = domain_allocation_ids;
+    auto &run = *it->second;
+    run.domain_resources = domain_allocation_ids;
+    run.declaration = RunState::ResourceDeclaration{complete, runtime_resources_retained, retained_mpi_domain};
+}
+
+void Orchestrator::finalize_resources(RunState &run) {
+    std::lock_guard<std::mutex> lk(runs_mu_);
+    if (!run.declaration) return;
+    const auto &[complete, runtime_resources_retained, retained_mpi_domain] = *run.declaration;
+    auto &domains = run.domain_resources;
     std::sort(domains.begin(), domains.end());
     domains.erase(std::unique(domains.begin(), domains.end()), domains.end());
-    auto &run = *it->second;
-    run.domain_resources = std::move(domains);
     run.resources_complete = complete && run.native_resources_complete && !retained_mpi_domain;
     // A retained suffix cannot prove that the entire run used a chip only once.
     if (runtime_resources_retained && run.retired.empty() && (run.native_resources_complete || retained_mpi_domain) &&
@@ -178,7 +185,7 @@ void Orchestrator::seal_run_resources(
         targets.reserve(chips.size());
         for (auto slot : run.task_slots) {
             const auto &task = slot_state(slot);
-            if (task.run_id != run_id || task.target_worker_ids.empty() ||
+            if (task.run_id != run.id || task.target_worker_ids.empty() ||
                 task.target_worker_ids.size() > chips.size() - targets.size() || task.config.diagnostics_any() ||
                 task.fanin_count.load(std::memory_order_acquire) != 0 ||
                 (retained_mpi_domain && !matches_retained_mpi_domain(task, *retained_mpi_domain, *manager_))) {
@@ -245,12 +252,13 @@ void Orchestrator::collect_run_resources(
     const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
 ) {
     std::lock_guard<std::mutex> lk(runs_mu_);
-    if (run->resource_sealed) throw std::logic_error("Orchestrator: run resources are sealed");
+    if (run->declaration) throw std::logic_error("Orchestrator: run resources are sealed");
+    // Group and transfer constraints apply even with an incomplete tensor footprint.
+    if (worker_type == WorkerType::NEXT_LEVEL && worker_ids.size() > 1) run->has_next_level_group = true;
+    if (!remote_sidecars.empty() && remote_sidecars.front().stage_bytes) run->has_chunked_transfer = true;
     // Once a resident prefix has retired, this run cannot prove whole-run
     // disjointness. Same-run dependencies still use the live TensorMap.
     if (!run->retired.empty()) return;
-    if (worker_type == WorkerType::NEXT_LEVEL && worker_ids.size() > 1) run->has_next_level_group = true;
-    if (!remote_sidecars.empty() && remote_sidecars.front().stage_bytes) run->has_chunked_transfer = true;
     if (worker_type != WorkerType::NEXT_LEVEL || callable.kind != CallableKind::CHIP_CALLABLE ||
         callable.target_namespace != TargetNamespace::LOCAL_CHIP || !remote_sidecars.empty()) {
         run->native_resources_complete = false;
@@ -635,28 +643,48 @@ void Orchestrator::resolve_held_run(RunId run_id, bool success) {
 }
 
 void Orchestrator::close_run_submission(RunId run_id) {
-    if (off_scheduler())
-        return scheduler_->invoke([&] {
-            close_run_submission(run_id);
-        });
     auto run = get_run(run_id);
-    std::exception_ptr submit_build_error;
-    {
-        std::lock_guard<std::mutex> lk(run->completion_mu);
-        if (!run->submission_closed) submit_build_error = run->submit_build_error;
+    // A queued registration may have failed already or may not have run yet.
+    // Only the builder's own publication errors belong to submit().
+    if (run->submit_build_error) {
+        fail_run_submission(run_id, run->submit_build_error);
+        std::rethrow_exception(run->submit_build_error);
     }
-    if (submit_build_error) {
-        fail_run_submission(run_id, submit_build_error);
-        return;
-    }
-    bool cancel_pending = false;
+    const bool enqueue = off_scheduler();
     {
         std::lock_guard<std::mutex> runs_lk(runs_mu_);
         if (building_run_id_ != run_id) {
             throw std::logic_error("Orchestrator::close_run_submission: run is not building");
         }
+        if (enqueue) {
+            // If posting fails, keep the builder for synchronous cancellation.
+            // The command owns this run and never reads the next builder's scope.
+            if (test_hook_) test_hook_(OrchestratorTestPoint::BEFORE_RUN_CLOSE_POST);
+            scheduler_->post([this, run] {
+                try {
+                    finish_submission(run);
+                } catch (...) {
+                    try {
+                        fail_run_submission(run->id, std::current_exception());
+                    } catch (...) {
+                        abandon_from_progress(run->id, std::current_exception());
+                    }
+                }
+            });
+        }
+        if (!run->success_fences.empty()) run->builder.store(std::thread::id{}, std::memory_order_release);
         building_run_id_ = INVALID_RUN_ID;
     }
+    if (!enqueue) finish_submission(run);
+}
+
+void Orchestrator::finish_submission(const std::shared_ptr<RunState> &run) {
+    if (run->registration_error) {
+        fail_run_submission(run->id, run->registration_error);
+        return;
+    }
+    finalize_resources(*run);
+    bool cancel_pending = false;
     if (test_hook_) test_hook_(OrchestratorTestPoint::RUN_CLOSE_BUILDER_RELEASED);
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
@@ -708,12 +736,23 @@ void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
         } catch (...) {}
     }
     if (error) record_run_error(run_id, std::move(error));
+    Scope abandoned_scopes;
     {
         std::lock_guard<std::mutex> runs_lk(runs_mu_);
         // Failing a run closes it out from whatever state submission reached,
         // so the fence always becomes reachable. Refusing a run that is no
         // longer building would leave its waiter blocked forever.
-        if (building_run_id_ == run_id) building_run_id_ = INVALID_RUN_ID;
+        if (building_run_id_ == run_id) {
+            // An unsuccessful scope-end publication leaves the credits in
+            // the builder. Detach them before another run can open a scope.
+            std::swap(abandoned_scopes, *scope_);
+            if (!run->success_fences.empty()) run->builder.store(std::thread::id{}, std::memory_order_release);
+            building_run_id_ = INVALID_RUN_ID;
+        }
+    }
+    while (abandoned_scopes.depth() != 0) {
+        for (TaskSlot slot : abandoned_scopes.scope_end())
+            release_ref(slot);
     }
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
@@ -1258,7 +1297,7 @@ void Orchestrator::release_run(RunId run_id) {
 void Orchestrator::reclaim_consumed(RunState &run) {
     run.reclaim_queued = false;
     std::lock_guard<std::mutex> registry(runs_mu_);
-    if (building_run_id_ != run.id || run.resource_sealed) return;
+    if (building_run_id_ != run.id || run.declaration) return;
     std::lock_guard<std::mutex> lk(run.completion_mu);
     if (run.first_error || run.submit_build_error || run.parent_cancel_requested) return;
     if (run.consumed_count < kReclaimBatch || run.consumed_count * 2 < run.task_slots.size()) return;
@@ -1647,47 +1686,55 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
         throw;
     }
 
-    // No fanin — alloc has no work to wait on.
-    s.fanin_count.store(0, std::memory_order_relaxed);
-    s.fanin_released.store(0, std::memory_order_relaxed);
+    try {
+        // No fanin — alloc has no work to wait on.
+        s.fanin_count.store(0, std::memory_order_relaxed);
+        s.fanin_released.store(0, std::memory_order_relaxed);
 
-    // Initial fanout_total = scope_ref. Tensor-derived consumers that retain
-    // this slot increment fanout_total during Scheduler registration.
-    const int32_t scope_ref = (scope_->depth() > 0) ? 1 : 0;
-    if (scope_ref > 0) {
-        // Register before charging fanout_total. If registration throws, scope
-        // teardown cannot release this slot, so charging first would leave a
-        // reference neither scope_end nor cancellation can satisfy.
-        scope_->register_task(ar.slot);
-        if (test_hook_) test_hook_(OrchestratorTestPoint::SCOPE_REGISTERED);
+        // Initial fanout_total = scope_ref. Tensor-derived consumers that retain
+        // this slot increment fanout_total during Scheduler registration.
+        const int32_t scope_ref = (scope_->depth() > 0) ? 1 : 0;
+        if (scope_ref > 0) {
+            // Register before charging fanout_total. If registration throws, scope
+            // teardown cannot release this slot, so charging first would leave a
+            // reference neither scope_end nor cancellation can satisfy.
+            scope_->register_task(ar.slot);
+            if (test_hook_) test_hook_(OrchestratorTestPoint::SCOPE_REGISTERED);
+        }
+        s.fanout_total = scope_ref;
+
+        uint64_t ptr = reinterpret_cast<uint64_t>(ar.heap_ptr);
+        // A 0-byte request has no buffer for anyone to depend on, so registering a
+        // mapping would only wire a consumer to a backing that does not exist.
+        if (ptr != 0) {
+            // A ChipTensor over this VA carries the same identity, so keying on the
+            // identity's canonical hash is what lets infer_deps resolve it here.
+            TensorKey key = TensorKey::local_host(CanonicalIdentityHash{}(identity));
+            // Prepare the cleanup journal before publishing the TensorMap entry.
+            // A failed insert then leaves either no mapping or a mapping cancellation
+            // can erase; the reverse order can leak an unjournaled producer entry.
+            s.output_keys.push_back(key);
+            if (test_hook_) test_hook_(OrchestratorTestPoint::ALLOC_OUTPUT_KEY_PREPARED);
+            // The allocation covers its whole backing, which is what a default TensorFootprint
+            // spans — so every view a consumer later takes of it resolves back to this slot.
+            tensormap_->insert(run->id, key, TensorFootprint{}, ar.slot);
+        }
+
+        auto publish = [this, id = ar.slot] {
+            auto &node = slot_state(id);
+            node.fanout_released.store(1, std::memory_order_relaxed);
+            node.state.store(TaskState::COMPLETED, std::memory_order_release);
+        };
+        if (test_hook_) test_hook_(OrchestratorTestPoint::BEFORE_ALLOC_COMPLETION_POST);
+        if (off_scheduler()) scheduler_->post(publish);
+        else publish();
+        return ptr;
+    } catch (...) {
+        // A caught allocation error leaves the run responsible for its BUILDING slot.
+        // Normal close must cancel the slot even if the callback returns successfully.
+        record_build_error(*run, std::current_exception());
+        throw;
     }
-    s.fanout_total = scope_ref;
-
-    uint64_t ptr = reinterpret_cast<uint64_t>(ar.heap_ptr);
-    // A 0-byte request has no buffer for anyone to depend on, so registering a
-    // mapping would only wire a consumer to a backing that does not exist.
-    if (ptr != 0) {
-        // A ChipTensor over this VA carries the same identity, so keying on the
-        // identity's canonical hash is what lets infer_deps resolve it here.
-        TensorKey key = TensorKey::local_host(CanonicalIdentityHash{}(identity));
-        // Prepare the cleanup journal before publishing the TensorMap entry.
-        // A failed insert then leaves either no mapping or a mapping cancellation
-        // can erase; the reverse order can leak an unjournaled producer entry.
-        s.output_keys.push_back(key);
-        if (test_hook_) test_hook_(OrchestratorTestPoint::ALLOC_OUTPUT_KEY_PREPARED);
-        // The allocation covers its whole backing, which is what a default TensorFootprint
-        // spans — so every view a consumer later takes of it resolves back to this slot.
-        tensormap_->insert(run->id, key, TensorFootprint{}, ar.slot);
-    }
-
-    auto publish = [this, id = ar.slot] {
-        auto &node = slot_state(id);
-        node.fanout_released.store(1, std::memory_order_relaxed);
-        node.state.store(TaskState::COMPLETED, std::memory_order_release);
-    };
-    if (off_scheduler()) scheduler_->post(publish);
-    else publish();
-    return ptr;
 }
 
 // =============================================================================
@@ -1819,22 +1866,24 @@ SubmitResult Orchestrator::submit_impl(
     validate_submit_access(args_list);
     if constexpr (TaskArgs::kFullValidation) validate_write_overlaps(args_list);
 
-    {
+    if (run->parent_cancel_requested.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(run->completion_mu);
-        if (run->first_error) std::rethrow_exception(run->first_error);
-        if (run->submit_build_error) std::rethrow_exception(run->submit_build_error);
+        check_cancel_cleanup(*run);
+        std::rethrow_exception(run->first_error);
     }
+    if (run->submit_build_error) std::rethrow_exception(run->submit_build_error);
     if (completion) {
         // A building run can only lose upstream gates. Record them once,
         // and keep active callbacks off the run-registry lock.
-        if (run->phase.load(std::memory_order_acquire) == RunPhase::BUILDING && run->builder == std::thread::id{}) {
+        if (run->phase.load(std::memory_order_acquire) == RunPhase::BUILDING &&
+            run->builder.load(std::memory_order_relaxed) == std::thread::id{}) {
             std::lock_guard<std::mutex> lk(runs_mu_);
             for (RunId id : run_fifo_) {
                 const auto &pending = runs_.at(id);
                 if (pending->activation_held) run->success_fences.emplace_back(pending);
                 if (id == run->id) break;
             }
-            run->builder = std::this_thread::get_id();
+            run->builder.store(std::this_thread::get_id(), std::memory_order_release);
         }
         completion->attach(run);
     }
@@ -1845,10 +1894,7 @@ SubmitResult Orchestrator::submit_impl(
         );
     } catch (...) {
         auto error = std::current_exception();
-        {
-            std::lock_guard<std::mutex> lk(run->completion_mu);
-            run->submit_build_error = error;
-        }
+        record_build_error(*run, error);
         if (completion) completion->fail(error);
         throw;
     }
@@ -2007,21 +2053,19 @@ SubmitResult Orchestrator::build_task_slot(
         // The reserved node owns all per-rank arguments. Only move edge ids
         // across the FIFO. The builder never looks up a producer node.
         scheduler_->post([this, run, slot, producers = std::move(producers)] {
-            try {
-                {
-                    std::lock_guard<std::mutex> lk(run->completion_mu);
-                    if (run->submit_build_error) std::rethrow_exception(run->submit_build_error);
+            if (!run->registration_error) {
+                try {
+                    register_dependencies(run, slot, producers);
+                    return;
+                } catch (...) {
+                    run->registration_error = std::current_exception();
+                    record_run_error(run, run->registration_error);
                 }
-                register_dependencies(run, slot, producers);
-            } catch (...) {
-                auto error = std::current_exception();
-                {
-                    std::lock_guard<std::mutex> lk(run->completion_mu);
-                    if (!run->submit_build_error) run->submit_build_error = error;
-                }
-                auto &node = slot_state(slot);
-                if (node.completion) node.completion->fail(error);
             }
+            // A resident callback can wait for feedback before posting close.
+            // Leave partially registered slots to the cancellation sweep.
+            auto &node = slot_state(slot);
+            if (node.completion) node.completion->fail(run->registration_error);
         });
     }
     return SubmitResult{run->id, slot};
@@ -2570,15 +2614,22 @@ void Orchestrator::scope_begin() {
 }
 
 void Orchestrator::scope_end() {
-    auto slots = scope_->scope_end();
-    if (slots.empty()) return;
     if (off_scheduler()) {
-        scheduler_->post([this, slots = std::move(slots)] {
-            for (auto slot : slots)
-                release_ref(slot);
-        });
+        const auto &tasks = scope_->current_tasks();
+        if (!tasks.empty()) {
+            // Keep the IDs in the builder until both command construction
+            // and enqueue succeed. Cancellation can then close any open frame.
+            if (test_hook_) test_hook_(OrchestratorTestPoint::BEFORE_SCOPE_RELEASE_POST);
+            scheduler_->post([this, slots = tasks] {
+                for (auto slot : slots)
+                    release_ref(slot);
+            });
+        }
+        scope_->scope_end();
         return;
     }
+    auto slots = scope_->scope_end();
+    if (slots.empty()) return;
     auto run = find_run(allocator_->slot_run_id(slots.front()));
     for (auto slot : slots)
         release_ref(slot);

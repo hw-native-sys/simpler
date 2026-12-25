@@ -1486,6 +1486,7 @@ struct SchedulerFixture : public ::testing::Test {
             if (before_claim_hook) before_claim_hook(slot);
         };
         sched.start(c);
+        orch.set_scheduler(&sched);
     }
 
     void TearDown() override {
@@ -3492,6 +3493,7 @@ struct MailboxPipelineSchedulerFixture : public ::testing::Test {
             orchestrator.report_task_error(task_slot, message);
         };
         scheduler.start(scheduler_config);
+        orchestrator.set_scheduler(&scheduler);
     }
 
     void TearDown() override {
@@ -3534,8 +3536,7 @@ TEST_F(MailboxPipelineSchedulerFixture, AStagedRequestParkedByFullTransportResum
 
     std::vector<RunId> runs;
     std::vector<SubmitResult> tasks;
-    {
-        std::scoped_lock lock(scheduler.loop_mutex());
+    scheduler.invoke([&] {
         for (int index = 0; index < 3; ++index) {
             runs.push_back(orchestrator.begin_run());
             tasks.push_back(orchestrator.submit_next_level(
@@ -3543,7 +3544,7 @@ TEST_F(MailboxPipelineSchedulerFixture, AStagedRequestParkedByFullTransportResum
             ));
             orchestrator.close_run_submission(runs.back());
         }
-    }
+    });
 
     // Both frames are out and the child is sitting on them, so the pool is empty.
     ASSERT_TRUE(child.wait_held_frames(MAILBOX_REQUEST_FRAMES))
@@ -4685,6 +4686,8 @@ TEST_F(ProgressSchedulerFixture, ReadySuccessorCannotExecuteBeforePendingPredece
     const auto tail = orchestrator.submit_next_level(C(82), tail_args, config, 0);
     orchestrator.close_run_submission(first_run);
     ASSERT_TRUE(endpoint0->wait_submitted(1));
+    // The first dispatch can precede registration of the tail.
+    scheduler.invoke([] {});
     EXPECT_EQ(allocator.slot_state(tail.task_slot)->state.load(), TaskState::PENDING);
 
     const RunId second_run = orchestrator.begin_run();
@@ -5330,23 +5333,22 @@ TEST(WorkerManagerTest, ControlPrepareUsesStableNextLevelWorkerId) {
 // can observe the window: everything else is either before the queue pop or
 // after the launch.
 TEST_F(SchedulerFixture, ACancellationThatWinsTheClaimStopsTheDispatch) {
-    std::atomic<int> hook_calls{0};
-    before_claim_hook = [this, &hook_calls](TaskSlot) {
-        if (hook_calls.fetch_add(1) != 0) return;
-        orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("cancelled mid-dispatch")));
-    };
+    int hook_calls = 0;
+    sched.invoke([&] {
+        before_claim_hook = [&](TaskSlot) {
+            if (++hook_calls != 1) return;
+            orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("cancelled mid-dispatch")));
+        };
+    });
 
     auto task = orch.submit_next_level(C(60), single_tensor_args(0x6000, TensorArgType::OUTPUT), cfg, 0);
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (hook_calls.load() == 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_GT(hook_calls.load(), 0) << "the Scheduler never reached a dispatch claim";
-
-    // Give the Scheduler its whole loop iteration; a lost claim must leave the
-    // slot alone rather than continue into the launch.
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // The second command runs after the dispatch pass that observed the submission.
+    sched.invoke([] {});
+    sched.invoke([&] {
+        before_claim_hook = {};
+    });
+    ASSERT_EQ(hook_calls, 1);
 
     EXPECT_NE(S(task.task_slot).state.load(std::memory_order_acquire), TaskState::RUNNING)
         << "the dispatch overwrote a slot the cancellation already owned";
@@ -5439,6 +5441,7 @@ TEST_F(SchedulerFixture, TerminalRecoveryDrainsTheActiveTaskWithoutDispatchingAn
     }
     fence.get();
     auto pending = orch.submit_next_level(C(43), single_tensor_args(0xBEEF, TensorArgType::OUTPUT), cfg, 0);
+    sched.invoke([] {});
     mock_worker.complete();
     wait_consumed(active.task_slot);
     std::lock_guard<std::mutex> round(sched.loop_mutex());
@@ -5468,6 +5471,7 @@ TEST_F(SchedulerFixture, DependentTaskDispatchedAfterProducerCompletes) {
 
     auto args_b = single_tensor_args(0xBEEF, TensorArgType::INPUT);
     auto b = orch.submit_next_level(C(11), args_b, cfg, 0);
+    sched.invoke([] {});
     EXPECT_EQ(S(b.task_slot).state.load(), TaskState::PENDING);
 
     mock_worker.wait_running();
@@ -5493,6 +5497,7 @@ TEST_F(SchedulerFixture, ExplicitTaskDependencyOrdersIndependentTaskWithoutRetai
     TaskArgs consumer_args = single_tensor_args(0xB200, TensorArgType::OUTPUT);
     consumer_args.add_dep_wait(producer);
     auto consumer = orch.submit_next_level(C(13), consumer_args, cfg, 0);
+    sched.invoke([] {});
 
     EXPECT_EQ(S(consumer.task_slot).state.load(std::memory_order_acquire), TaskState::PENDING);
     EXPECT_EQ(S(consumer.task_slot).fanin_count.load(std::memory_order_acquire), 1);
@@ -5524,6 +5529,7 @@ TEST_F(SchedulerFixture, ExplicitWaitAndRetainDependenciesDeduplicateAndKeepProd
     consumer_args.add_dep_wait(producer);
     consumer_args.add_dep(producer);
     auto consumer = orch.submit_next_level(C(23), consumer_args, cfg, 0);
+    sched.invoke([] {});
 
     EXPECT_EQ(S(consumer.task_slot).state.load(std::memory_order_acquire), TaskState::PENDING);
     EXPECT_EQ(S(consumer.task_slot).fanin_count.load(std::memory_order_acquire), 1);
@@ -5556,6 +5562,7 @@ TEST_F(SchedulerFixture, ExplicitTaskDependencyOnAnAlreadyConsumedProducerIsSati
     TaskArgs consumer_args = single_tensor_args(0xF700, TensorArgType::OUTPUT);
     consumer_args.add_dep_wait(producer);
     auto consumer = orch.submit_next_level(C(19), consumer_args, cfg, 0);
+    sched.invoke([] {});
 
     EXPECT_EQ(S(consumer.task_slot).fanin_count.load(std::memory_order_acquire), 0);
     EXPECT_NE(S(consumer.task_slot).state.load(std::memory_order_acquire), TaskState::PENDING);
@@ -5575,6 +5582,7 @@ TEST_F(SchedulerFixture, FailedExplicitTaskDependencyPoisonsConsumer) {
     TaskArgs consumer_args = single_tensor_args(0xF900, TensorArgType::OUTPUT);
     consumer_args.add_dep_wait(producer);
     auto consumer = orch.submit_next_level(C(21), consumer_args, cfg, 0);
+    sched.invoke([] {});
 
     EXPECT_EQ(S(consumer.task_slot).state.load(std::memory_order_acquire), TaskState::PENDING);
     mock_worker.wait_running();
@@ -5593,6 +5601,7 @@ TEST_F(SchedulerFixture, ExplicitTaskDependencyDeduplicatesAnInferredLifetimeEdg
     consumer_args.add_dep_wait(producer);
     consumer_args.add_dep_wait(producer);
     auto consumer = orch.submit_next_level(C(15), consumer_args, cfg, 0);
+    sched.invoke([] {});
 
     EXPECT_EQ(S(consumer.task_slot).fanin_count.load(std::memory_order_acquire), 1);
     EXPECT_EQ(S(consumer.task_slot).fanin_producers, (std::vector<TaskSlot>{producer.task_slot}));
@@ -5673,6 +5682,7 @@ TEST_F(SchedulerFixture, FailedProducerPoisonsDependentTask) {
 
     auto args_b = single_tensor_args(0xD00D, TensorArgType::INPUT);
     auto b = orch.submit_next_level(C(22), args_b, cfg, 0);
+    sched.invoke([] {});
     EXPECT_EQ(S(b.task_slot).state.load(), TaskState::PENDING);
 
     mock_worker.wait_running();
@@ -5777,6 +5787,7 @@ struct GroupSchedulerFixture : public ::testing::Test {
             if (after_group_phase_hook) after_group_phase_hook();
         };
         sched.start(c);
+        orch.set_scheduler(&sched);
     }
 
     void TearDown() override {
@@ -5850,19 +5861,17 @@ struct ReservationStallSchedulerFixture : public GroupSchedulerFixture {
 
 TEST_F(ReservationStallSchedulerFixture, BudgetWaitReportsIdleQueuedTargets) {
     TaskSlot holder, group, queued;
-    {
-        std::scoped_lock lock(sched.loop_mutex());
+    sched.invoke([&] {
         holder = orch.submit_next_level(C(1), TaskArgs{}, cfg, 2).task_slot;
         S(holder).remote_sidecar.stage_bytes = RemoteTaskArgsSidecar::STAGE_BUDGET;
-    }
+    });
     worker_c.wait_running();
-    {
-        std::scoped_lock lock(sched.loop_mutex());
+    sched.invoke([&] {
         group = orch.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}).task_slot;
         S(group).remote_sidecars.resize(2);
         S(group).remote_sidecars.front().stage_bytes = 4;
         queued = orch.submit_next_level(C(3), TaskArgs{}, cfg, 0).task_slot;
-    }
+    });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!stall_capture.report_count.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         sched.notify_ready();
@@ -6030,6 +6039,7 @@ TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
     const SpmdTaskArgs::Contexts contexts{{0x2000, 0x1000}};
     const auto group = orch.submit_next_level_group(C(41), pool.expand(plan, workers, contexts), cfg, workers);
     const auto consumer = orch.submit_next_level(C(42), single_tensor_args(0xB0, TensorArgType::INPUT), cfg, 2);
+    sched.invoke([] {});
     auto &slot = S(group.task_slot);
     EXPECT_EQ(slot.state.load(), TaskState::PENDING);
     EXPECT_EQ(S(consumer.task_slot).state.load(), TaskState::PENDING);
@@ -6070,7 +6080,6 @@ TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
 }
 
 TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroupConsumption) {
-    orch.set_scheduler(&sched);
     worker_a.hold_next_request_frames(1);
     worker_b.hold_next_request_frames(1);
     SpmdTaskArgs plan;
@@ -6353,8 +6362,7 @@ TEST_F(GroupSchedulerFixture, ConsecutiveGroupsReserveOnlyBlockedHeadTargets) {
     SubmitResult second_group;
     SubmitResult single_a;
     SubmitResult single_c;
-    {
-        std::lock_guard<std::mutex> scheduler_pause(sched.loop_mutex());
+    sched.invoke([&] {
         first_group = orch.submit_next_level_group(
             C(80), {single_tensor_args(0x100, TensorArgType::OUTPUT), single_tensor_args(0x101, TensorArgType::OUTPUT)},
             cfg, {0, 1}
@@ -6365,7 +6373,7 @@ TEST_F(GroupSchedulerFixture, ConsecutiveGroupsReserveOnlyBlockedHeadTargets) {
         );
         single_a = orch.submit_next_level(C(82), single_tensor_args(0x104, TensorArgType::OUTPUT), cfg, 0);
         single_c = orch.submit_next_level(C(83), single_tensor_args(0x105, TensorArgType::OUTPUT), cfg, 2);
-    }
+    });
 
     worker_a.wait_running();
     worker_b.wait_running();
@@ -6417,8 +6425,7 @@ TEST_F(GroupSchedulerFixture, TearDownDrainsCurrentAndQueuedDispatches) {
     // The verification is the teardown itself: work is left deliberately in
     // both states — running and queued-but-undispatched — across NEXT_LEVEL
     // and SUB workers, so every registered worker type must drain cleanly.
-    {
-        std::lock_guard<std::mutex> scheduler_pause(sched.loop_mutex());
+    sched.invoke([&] {
         (void)orch.submit_next_level_group(
             C(84), {single_tensor_args(0x106, TensorArgType::OUTPUT), single_tensor_args(0x107, TensorArgType::OUTPUT)},
             cfg, {0, 1}
@@ -6432,7 +6439,7 @@ TEST_F(GroupSchedulerFixture, TearDownDrainsCurrentAndQueuedDispatches) {
         (void)orch.submit_sub_group(
             C(88), {single_tensor_args(0x10C, TensorArgType::OUTPUT), single_tensor_args(0x10D, TensorArgType::OUTPUT)}
         );
-    }
+    });
 
     worker_a.wait_running();
     worker_b.wait_running();
@@ -6450,6 +6457,7 @@ TEST_F(GroupSchedulerFixture, QueuedSingleRunsAfterItsWorkerFreesUp) {
     EXPECT_EQ(worker_a.dispatched_count(), 1);
 
     auto queued = orch.submit_next_level(C(82), single_tensor_args(0x1B, TensorArgType::OUTPUT), cfg, 0);
+    sched.invoke([] {});
     EXPECT_EQ(worker_a.dispatched_count(), 1);
 
     worker_a.complete();
@@ -6472,7 +6480,7 @@ TEST_F(GroupSchedulerFixture, GroupPublishedBetweenGroupAndSinglePhasesStillOwns
     std::atomic<bool> published{false};
     std::promise<void> publication_done;
     std::future<void> publication_future = publication_done.get_future();
-    after_group_phase_hook = [&] {
+    auto publish = [&] {
         // The scheduler runs a group phase every dispatch pass, including an
         // empty one it may reach before this thread's first_group submission is
         // visible. Publishing then would place second_group while cores 0/1 are
@@ -6493,12 +6501,19 @@ TEST_F(GroupSchedulerFixture, GroupPublishedBetweenGroupAndSinglePhasesStillOwns
         single_c = orch.submit_next_level(C(93), single_tensor_args(0x205, TensorArgType::OUTPUT), cfg, 2);
         publication_done.set_value();
     };
+    sched.invoke([&] {
+        after_group_phase_hook = publish;
+    });
 
     SubmitResult first_group = orch.submit_next_level_group(
         C(90), {single_tensor_args(0x200, TensorArgType::OUTPUT), single_tensor_args(0x201, TensorArgType::OUTPUT)},
         cfg, {0, 1}
     );
-    ASSERT_EQ(publication_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    const auto status = publication_future.wait_for(std::chrono::seconds(3));
+    sched.invoke([&] {
+        after_group_phase_hook = {};
+    });
+    ASSERT_EQ(status, std::future_status::ready);
     worker_a.wait_running();
     worker_b.wait_running();
     EXPECT_EQ(worker_c.dispatched_count(), 0)
@@ -6550,6 +6565,7 @@ TEST_F(GroupSchedulerFixture, BlockedGroupRemainsReadyUntilWorkerCompletion) {
         C(79), {single_tensor_args(0xFB, TensorArgType::OUTPUT), single_tensor_args(0xFC, TensorArgType::OUTPUT)}, cfg,
         {0, 1}
     );
+    sched.invoke([] {});
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     while (sched.dispatch_round_count() == rounds_before_blocked_group && std::chrono::steady_clock::now() < deadline) {
@@ -6587,14 +6603,13 @@ TEST_F(GroupSchedulerFixture, LaunchableGroupPrecedesConflictingSingles) {
     SubmitResult group;
     SubmitResult single_a;
     SubmitResult single_b;
-    {
-        std::lock_guard<std::mutex> scheduler_pause(sched.loop_mutex());
+    sched.invoke([&] {
         group = orch.submit_next_level_group(C(75), {group_a, group_b}, cfg, {0, 1});
         single_a = orch.submit_next_level(C(76), single_tensor_args(0xF8, TensorArgType::OUTPUT), cfg, 0);
         single_b = orch.submit_next_level(C(77), single_tensor_args(0xF9, TensorArgType::OUTPUT), cfg, 1);
         worker_a.complete();
         worker_b.complete();
-    }
+    });
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     while ((worker_a.dispatched_count() < 2 || worker_b.dispatched_count() < 2) &&
@@ -6717,6 +6732,7 @@ TEST_F(GroupSchedulerFixture, InvalidGroupIndexFailsAndConsumesGroup) {
 
     auto single_a = orch.submit_next_level(C(43), single_tensor_args(0xD2, TensorArgType::OUTPUT), cfg, 0);
     auto single_b = orch.submit_next_level(C(44), single_tensor_args(0xD3, TensorArgType::OUTPUT), cfg, 1);
+    sched.invoke([] {});
 
     WorkerCompletion bad;
     bad.task_slot = slot;
@@ -6818,6 +6834,7 @@ TEST_F(GroupSchedulerFixture, DependencyReleaseUsesConsumerWorkerQueue) {
     auto producer = orch.submit_next_level(C(65), producer_args, cfg, 0);
     auto consumer_args = single_tensor_args(0xE7, TensorArgType::INPUT);
     auto consumer = orch.submit_next_level(C(66), consumer_args, cfg, 1);
+    sched.invoke([] {});
     EXPECT_EQ(S(consumer.task_slot).state.load(), TaskState::PENDING);
 
     worker_a.wait_running();
@@ -6932,6 +6949,7 @@ TEST(SchedulerWorkerTargetTest, NextLevelTargetUsesWorkerIdNotVectorIndex) {
         orch.report_task_error(s, message);
     };
     sched.start(c);
+    orch.set_scheduler(&sched);
 
     auto wait_consumed_slot = [&consumed_slots, &consumed_mu](TaskSlot slot) {
         bool consumed = false;
@@ -7069,6 +7087,7 @@ struct MixedTypeSchedulerFixture : public ::testing::Test {
             orch.report_task_error(s, message);
         };
         sched.start(c);
+        orch.set_scheduler(&sched);
     }
 
     void TearDown() override {
@@ -7156,6 +7175,7 @@ TEST_F(GroupSchedulerFixture, GroupDependencyChain) {
 
     auto args_b = single_tensor_args(0xCAFE, TensorArgType::INPUT);
     auto b = orch.submit_next_level(C(42), args_b, cfg, 0);
+    sched.invoke([] {});
     EXPECT_EQ(S(b.task_slot).state.load(), TaskState::PENDING);
 
     worker_a.wait_running();
@@ -8400,6 +8420,85 @@ struct ResidentFeedbackFixture : ProgressSchedulerFixture {
     }
 };
 
+TEST_F(ResidentFeedbackFixture, FeedbackWaitAfterCloseDoesNotRequireSchedulerAcknowledgement) {
+    std::unique_lock pause(scheduler.loop_mutex());
+    auto result = std::make_shared<TaskCompletion>();
+    std::promise<TaskHandle> closed;
+    auto posted = closed.get_future();
+    auto callback = std::async(std::launch::async, [&] {
+        const auto run = orchestrator.begin_run(true, true);
+        auto task = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0, {}, {}, result);
+        EXPECT_THROW((void)result->wait(std::nullopt), std::logic_error);
+        orchestrator.close_run_submission(run);
+        closed.set_value(task);
+        return result->wait(std::nullopt);
+    });
+    if (posted.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+        pause.unlock();
+        result->fail("close did not return");
+        FAIL() << "submission waited for the paused Scheduler";
+    }
+    const auto task = posted.get();
+    // The callback has returned but the Scheduler still sees BUILDING.
+    EXPECT_EQ(callback.wait_for(std::chrono::milliseconds(30)), std::future_status::timeout);
+    pause.unlock();
+    orchestrator.resolve_held_run(task.run_id, true);
+    ASSERT_NO_FATAL_FAILURE(complete(0, task));
+    EXPECT_TRUE(callback.get());
+    ASSERT_TRUE(orchestrator.wait_run_for(task.run_id, 3.0));
+    orchestrator.release_run(task.run_id);
+}
+
+TEST_F(ResidentFeedbackFixture, ClosePostFailureKeepsTheBuilderCancellable) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    orchestrator.alloc({16}, DataType::UINT8, {});
+    orchestrator.scope_end();
+    orchestrator.seal_run_resources(run, {71}, true);
+    orchestrator.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_RUN_CLOSE_POST) throw std::bad_alloc();
+    });
+    EXPECT_THROW(orchestrator.close_run_submission(run), std::bad_alloc);
+    orchestrator.fail_run_submission(run, std::make_exception_ptr(std::bad_alloc()));
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::bad_alloc);
+    EXPECT_EQ(allocator.active_count(), 0);
+    EXPECT_EQ(tensor_map.size(), 0);
+    orchestrator.release_run(run);
+    orchestrator.set_test_hook({});
+    const auto next = orchestrator.begin_run();
+    orchestrator.close_run_submission(next);
+    ASSERT_TRUE(orchestrator.wait_run_for(next, 3.0));
+    orchestrator.release_run(next);
+}
+
+TEST_F(ResidentFeedbackFixture, TwoOrdinaryRunsReturnBeforeSchedulerProcessesEitherClose) {
+    std::unique_lock pause(scheduler.loop_mutex());
+    auto builder = std::async(std::launch::async, [&] {
+        std::array<TaskHandle, 2> tasks;
+        for (auto &task : tasks) {
+            const auto run = orchestrator.begin_run();
+            orchestrator.scope_begin();
+            task = orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+            orchestrator.scope_end();
+            orchestrator.seal_run_resources(run, {run}, true, true);
+            orchestrator.close_run_submission(run);
+        }
+        return tasks;
+    });
+    const auto submitted = builder.wait_for(std::chrono::seconds(3));
+    EXPECT_TRUE(endpoint0->submitted().empty());
+    EXPECT_TRUE(endpoint1->submitted().empty());
+    pause.unlock();
+    const auto tasks = builder.get();
+    EXPECT_EQ(submitted, std::future_status::ready);
+    for (const auto &task : tasks) {
+        ASSERT_NO_FATAL_FAILURE(complete(0, task));
+        ASSERT_NO_FATAL_FAILURE(complete(1, task));
+        ASSERT_TRUE(orchestrator.wait_run_for(task.run_id, 3.0));
+        orchestrator.release_run(task.run_id);
+    }
+}
+
 TEST_F(ResidentFeedbackFixture, BuilderSubmitsFeedbackGroupsWhileSchedulerIsPaused) {
     const auto run = orchestrator.begin_run();
     std::unique_lock pause(scheduler.loop_mutex());
@@ -8525,13 +8624,49 @@ TEST_F(ResidentFeedbackFixture, RegistrationErrorReachesFeedbackAndCloseDrainsOn
     auto result = std::make_shared<TaskCompletion>();
     orchestrator.submit_next_level(C(2), input, config, 1, {}, {}, result);
     orchestrator.scope_end();
+    EXPECT_NO_THROW(orchestrator.close_run_submission(run));
     EXPECT_THROW((void)result->wait(3.0), std::runtime_error);
-    orchestrator.close_run_submission(run);
     EXPECT_FALSE(orchestrator.run_done(run));
     EXPECT_TRUE(endpoint1->submitted().empty());
     endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted().front());
-    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    try {
+        (void)orchestrator.wait_run_for(run, 3.0);
+        FAIL() << "missing registration failure";
+    } catch (const std::runtime_error &error) {
+        EXPECT_STREQ(error.what(), "registration failed");
+    }
     EXPECT_EQ(allocator.active_count(), 0);
+    orchestrator.release_run(run);
+    const auto next = orchestrator.begin_run();
+    const auto task = orchestrator.submit_next_level(C(3), TaskArgs{}, config, 1);
+    orchestrator.close_run_submission(next);
+    ASSERT_NO_FATAL_FAILURE(complete(1, task));
+    ASSERT_TRUE(orchestrator.wait_run_for(next, 3.0));
+    orchestrator.release_run(next);
+}
+
+TEST_F(ResidentFeedbackFixture, RegistrationFailureDoesNotEscapeThroughLaterSubmission) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    const auto producer = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    orchestrator.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::PRODUCER_FORWARD_EDGE_PUBLISHED)
+            throw std::runtime_error("registration failed");
+    });
+    TaskArgs input;
+    input.add_dep(producer);
+    auto result = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level(C(2), input, config, 1, {}, {}, result);
+    EXPECT_THROW((void)result->wait(3.0), std::runtime_error);
+    auto later = std::make_shared<TaskCompletion>();
+    EXPECT_NO_THROW(orchestrator.submit_next_level(C(3), input, config, 1, {}, {}, later));
+    EXPECT_THROW((void)later->wait(3.0), std::runtime_error);
+    orchestrator.scope_end();
+    EXPECT_NO_THROW(orchestrator.close_run_submission(run));
+    ASSERT_NO_FATAL_FAILURE(complete(0, producer));
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    EXPECT_TRUE(endpoint1->submitted().empty());
     orchestrator.release_run(run);
 }
 
@@ -8546,4 +8681,48 @@ TEST(TaskIntervals, MergesHolesOnlyWhenTheMissingTaskRetires) {
     for (auto slot = 9; slot <= 13; ++slot)
         EXPECT_TRUE(successes.contains(slot));
     EXPECT_FALSE(successes.contains(14));
+}
+
+TEST_F(ResidentFeedbackFixture, CancellationDrainsUnpublishedScopeCredits) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    const auto first = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+    orchestrator.scope_begin();
+    auto done = std::make_shared<TaskCompletion>();
+    const auto second = orchestrator.submit_next_level(C(2), TaskArgs{}, config, 1, {}, {}, done);
+    ASSERT_NO_FATAL_FAILURE(complete(0, first));
+    ASSERT_NO_FATAL_FAILURE(complete(1, second));
+    ASSERT_TRUE(done->wait(3.0));
+    scheduler.invoke([] {});
+    orchestrator.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_SCOPE_RELEASE_POST) throw std::bad_alloc();
+    });
+    EXPECT_THROW(orchestrator.scope_end(), std::bad_alloc);
+    EXPECT_EQ(scope.depth(), 2);
+    orchestrator.fail_run_submission(run, std::make_exception_ptr(std::bad_alloc()));
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::bad_alloc);
+    EXPECT_EQ(allocator.active_count(), 0);
+    EXPECT_EQ(scope.depth(), 0);
+    orchestrator.release_run(run);
+}
+
+TEST_F(ResidentFeedbackFixture, ConsumedFailureWithoutDiagnosticRejectsQueuedConsumer) {
+    const auto run = orchestrator.begin_run();
+    auto producer = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    auto result = std::make_shared<TaskCompletion>();
+    {
+        // The Scheduler polls endpoints before processing pending registrations.
+        std::scoped_lock pause(scheduler.loop_mutex());
+        TaskArgs input;
+        input.add_dep_wait(producer);
+        orchestrator.submit_next_level(C(2), input, config, 1, {}, {}, result);
+        endpoint0->emit_failure(endpoint0->submitted().front(), "");
+    }
+    EXPECT_THROW((void)result->wait(3.0), std::runtime_error);
+    EXPECT_TRUE(endpoint1->submitted().empty());
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    EXPECT_EQ(allocator.active_count(), 0);
+    orchestrator.release_run(run);
 }

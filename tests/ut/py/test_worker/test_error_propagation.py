@@ -13,7 +13,7 @@ channel has to carry:
 
 1. SubWorker callable raises   →  Worker.run(orch_handle) re-raises with original
                                   Python exception type + message in the text.
-2. Scope mid-failure           →  Nth submit sees its run error; the next
+2. Scope mid-failure           →  RunHandle reports the error; the next
                                   Worker.run uses an independent error state.
 3. L4 → L3 → SubWorker chain   →  Exception raised in bottom sub surfaces at
                                   L4 Worker.run() with an identifiable chain
@@ -174,15 +174,9 @@ class TestScopeMidFailure:
             counter_shm.close()
             counter_shm.unlink()
 
-    def test_subsequent_submit_raises_after_failure(self):
-        """A second submit_sub after a failed first one must not swallow the error.
-
-        With one sub worker we submit two tasks sequentially in the orch fn;
-        the first one fails, so the second submit sees the current run's error
-        and re-raises immediately (fail-fast). The exception reaching Worker.run is the
-        original child failure — not some generic "orchestrator poisoned"
-        wrapper.
-        """
+    @pytest.mark.parametrize("synchronous", [False, True])
+    def test_known_execution_error_reaches_run_wait_after_later_submission(self, synchronous):
+        """A child failure cannot turn the next valid submission into a builder error."""
 
         def boom(args):
             raise SentinelError("fail-fast")
@@ -191,21 +185,28 @@ class TestScopeMidFailure:
         handle = hw.register(boom, kind="sub")
         hw.init()
         try:
+            submitted = []
 
             def orch(o, args, cfg):
                 o.submit_sub(handle)
-                # The second submit specifically exercises the native
-                # fail-fast check. Wait for that state, rather than guessing
-                # how long this server needs to propagate the child failure.
+                # Force the child error to arrive before the next submission.
                 deadline = time.monotonic() + _TEST_WALL_BUDGET_S
                 while not o._o._current_run_failed_for_test():
                     if time.monotonic() >= deadline:
                         pytest.fail("child failure never reached the current orchestration run")
                     time.sleep(0.001)
                 o.submit_sub(handle)
+                submitted.append(True)
 
-            with pytest.raises(RuntimeError) as info:
-                hw.run(hw.register(orch, kind="orch"))
+            entry = hw.register(orch, kind="orch")
+            if synchronous:
+                with pytest.raises(RuntimeError) as info:
+                    hw.run(entry)
+            else:
+                run = hw.submit(entry)
+                with pytest.raises(RuntimeError) as info:
+                    run.wait()
+            assert submitted == [True]
             assert "SentinelError" in str(info.value)
             assert "fail-fast" in str(info.value)
         finally:
