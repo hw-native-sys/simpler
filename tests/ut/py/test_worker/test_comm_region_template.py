@@ -22,6 +22,7 @@ from enum import Enum
 from typing import Any
 
 import pytest
+from simpler import WorkerSpec
 from simpler.comm_endpoints import (
     DEVICE_AICPU,
     HOST_CPU,
@@ -1088,7 +1089,7 @@ class _FakeNativeWorker:
 @pytest.fixture
 def region_worker(monkeypatch):
     def build(*, fail_mapping_close: bool = False, fail_release: bool = False, device_ids=(8, 9)):
-        worker = Worker(level=3, device_ids=list(device_ids))
+        worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in device_ids]), transport="mailbox")
         worker._lifecycle = _Lifecycle.READY
         worker._worker = object()
         worker._next_level_worker_ids = list(range(len(device_ids)))

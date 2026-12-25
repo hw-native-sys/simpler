@@ -38,6 +38,7 @@ import sys
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler import WorkerSpec
 from simpler.callable_identity import CallableHandle
 from simpler.task_interface import (
     ArgDirection,
@@ -176,12 +177,7 @@ def _run(worker: Worker, chip_handle: CallableHandle):
 
 def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
-    worker = Worker(
-        level=2,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
-    )
+    worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="tensormap_and_ringbuffer")
 
     print(f"[vector_add] compiling kernels for {platform}...")
     chip_callable = build_chip_callable(platform)

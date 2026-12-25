@@ -81,9 +81,9 @@ and `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE` is off
 
 ### L3 with one or more chips
 
-An L3 schedules one L2 child for each `device_ids` entry. The local
+An L3 schedules its declared L2 children. The local
 mailbox backend maps the HeapRing before forking its children. Direct MPI
-launches one executor per chip and uses `device_ips` to place chips across
+launches one executor per chip and uses each child's `host` to place chips across
 hosts. See the [Python API reference](user/reference/python-api.md#worker)
 for platform defaults. Collectives are explicitly single-host: both backends state "Scope:
 L3 single-host multi-card only" (`src/a2a3/platform/onboard/host/comm_hccl.cpp:19`).

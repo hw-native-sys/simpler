@@ -10,7 +10,7 @@
 """Byte boundaries of four-PE region gathers."""
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
@@ -30,7 +30,9 @@ pytestmark = [
 def test_unaligned_segment_tails(request, tmp_path, st_device_ids, st_platform):
     program = native.build(platform=st_platform, build_dir=str(tmp_path / "exchange"))
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as worker:
         worker.init()
         memories = tuple(worker.device_memory(worker_id=child) for child in range(4))

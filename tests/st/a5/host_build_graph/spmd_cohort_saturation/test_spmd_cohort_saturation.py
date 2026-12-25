@@ -39,6 +39,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -232,7 +233,7 @@ def test_the_barrier_actually_fires(st_platform, st_device_ids, tmp_path, capfd)
     read against: the bound is in iterations, and an iteration costs a
     different amount in simulation than on silicon.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
@@ -277,7 +278,7 @@ def test_one_full_width_cohort_assembles(st_platform, st_device_ids, tmp_path, a
     one cohort are not co-resident, every multi-cohort assertion would fail for
     a reason that has nothing to do with handover between cohorts.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
@@ -317,7 +318,7 @@ def test_back_to_back_full_width_cohorts_all_assemble(
     inherits cores that never came free -- so the first failure tends to cascade,
     which is why the message names the cohort index and its kind.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()

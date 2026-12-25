@@ -159,6 +159,7 @@ def check_context(inputs):
 
 
 def _run(root, layer, context, standalone, devices, monkeypatch, chip_level):
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
     from simpler.wse import SramBinding  # noqa: PLC0415
 
@@ -174,7 +175,9 @@ def _run(root, layer, context, standalone, devices, monkeypatch, chip_level):
         evidence = runner.run_case(case, work, device_ids=devices, chip_level=chip_level)
     else:
         with Worker(
-            level=3, platform="wsesim", runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+            platform="wsesim",
+            runtime="host_build_graph",
         ) as worker:
             worker.init()
             baseline = set(worker._fixed_allocations)

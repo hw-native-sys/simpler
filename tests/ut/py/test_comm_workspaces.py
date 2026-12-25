@@ -117,9 +117,14 @@ def test_invalid_static_workspace_kind_is_rejected_by_compiler(tmp_path, kind):
     ],
 )
 def test_unsupported_urma_domains_are_rejected_before_control(platform, runtime, message):
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker = Worker(level=3, platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform=platform,
+        runtime=runtime,
+    )
     with pytest.raises(ValueError, match=message):
         worker._domain_config([0, 1], 4096, [], False, ("urma",))
 
@@ -129,10 +134,13 @@ def test_unsupported_urma_domains_are_rejected_before_control(platform, runtime,
     [("a2a3", "tensormap_and_ringbuffer"), ("a5", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")],
 )
 def test_device_sdma_selection_is_per_domain(platform, runtime):
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
     worker = Worker(
-        level=3, l2_transport="mailbox", platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform=platform,
+        runtime=runtime,
     )
     plain = worker._domain_config([0, 1], 4096, [], False)
     sdma = worker._domain_config([0, 1], 4096, [], False, ("sdma",))
@@ -152,10 +160,13 @@ def test_device_sdma_selection_is_per_domain(platform, runtime):
     ],
 )
 def test_unsupported_sdma_domains_are_rejected_before_control(platform, runtime, source, reason):
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
     worker = Worker(
-        level=3, l2_transport="mailbox", platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform=platform,
+        runtime=runtime,
     )
     with pytest.raises(ValueError, match=reason):
         worker._domain_config([0, 1], 4096, [], False, ("sdma",), source)
@@ -164,27 +175,42 @@ def test_unsupported_sdma_domains_are_rejected_before_control(platform, runtime,
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 @pytest.mark.parametrize("members", [(1, 2), (2, 1)])
 def test_device_urma_configuration_preserves_ordered_members(members, runtime):
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a5", runtime=runtime, device_ids=[1, 2, 3], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in [1, 2, 3]]),
+        transport="mailbox",
+        platform="a5",
+        runtime=runtime,
+    )
     config = worker._domain_config(members, 4096, [], False, ("urma",))
     assert config.members == members
     assert config.workspace_engines == ("urma",)
 
 
 def test_host_urma_configuration_keeps_dense_prefix_requirement():
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import AddressSpace  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+    )
     with pytest.raises(ValueError, match="dense prefix"):
         worker._domain_config([1, 0], 4096, [], False, ("urma",), AddressSpace.HOST)
 
 
 def test_single_rank_urma_configuration_is_delegated_to_provider():
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+    )
     config = worker._domain_config([0], 4096, [], False, ("urma",))
     assert config.members == (0,)
     assert config.workspace_engines == ("urma",)

@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import simpler.worker as worker_module
+from simpler import WorkerSpec
 from simpler.buffer import wrap_device_malloc
 from simpler.ccu import CcuRegistrationHandle, ChipCcuRunSet
 from simpler.orchestrator import Orchestrator, _callback_run
@@ -90,7 +91,11 @@ def test_rank_plan_can_use_a_subset_without_launching_other_members():
 @pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
 @pytest.mark.parametrize("failure", ["wrong_target", "operand_domain", "ccu_domain", None])
 def test_ccu_buffers_and_binding_only_domain_published_after_validation(group, failure):
-    owner = Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0, 1], num_sub_workers=0)
+    owner = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        platform="a5",
+        runtime="host_build_graph",
+    )
     target = owner.register(
         ChipCallable.build(
             signature=[ArgDirection.IN], func_name="read", binary=b"orch", children=[], ccu_modules=[b"m"]
@@ -177,7 +182,7 @@ def test_invalid_binding_is_rejected_before_encoding(failure):
 
 @pytest.mark.parametrize("group", [False, True])
 def test_missing_explicit_binding_is_not_guessed_from_scalars(group):
-    owner = Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0], num_sub_workers=0)
+    owner = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="a5", runtime="host_build_graph")
     handle = owner.register(
         ChipCallable.build(signature=[], func_name="orch", binary=b"orch", children=[], ccu_modules=[b"module"])
     )
@@ -426,8 +431,7 @@ def test_callable_only_needs_to_be_available_on_registration_target():
 
 
 def test_registration_holds_worker_until_reply_and_cache_publication(monkeypatch):
-    owner = Worker(level=3, num_sub_workers=0)
-    owner._config["platform"] = "a5"
+    owner = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(3)]), platform="a5")
     owner._lifecycle = worker_module._Lifecycle.READY
     dom = domain()
     target = cast(CallableHandle, SimpleNamespace(digest=b"a" * 32))

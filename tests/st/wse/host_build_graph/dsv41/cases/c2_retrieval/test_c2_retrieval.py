@@ -13,7 +13,7 @@ import json
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant, position_scores
@@ -69,7 +69,11 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
     assert st_platform == "wsesim" and len(devices) == 4
     program = build_program(tmp_path / "build", pto_isa_root=None)
     check_retrieval_registration(program)
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     views = {}
     try:
         worker.init()

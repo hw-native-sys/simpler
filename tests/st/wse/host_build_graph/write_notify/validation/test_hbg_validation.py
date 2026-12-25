@@ -14,7 +14,7 @@ from functools import cache
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, RunPreparationRefused, TaskArgs, TensorArgType
 from simpler.wse._arena import build_hbg_callable
@@ -90,7 +90,7 @@ def test_pool_boundary(st_platform, st_device_ids, tmp_path):
             children=[],
         )
 
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         valid = worker.register(build([D.IN, D.OUT, D.SCALAR], ((0, 2048), (36, 4))))
         invalid = worker.register(build([D.IN, D.OUT, D.INOUT, D.SCALAR], ((36, 4),)))
@@ -132,7 +132,7 @@ def test_pool_boundary(st_platform, st_device_ids, tmp_path):
 
 
 def test_managed_gm_boundary(st_platform, st_device_ids):
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         handle = worker.register(_program(st_platform))
         memory = worker.device_memory()
@@ -173,7 +173,7 @@ def test_managed_gm_boundary(st_platform, st_device_ids):
 
 
 def test_hbg_storage_and_communication(st_platform, st_device_ids, tmp_path):
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         memory = worker.device_memory()
 

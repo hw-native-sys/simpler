@@ -27,12 +27,13 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux 
 _SCENE_WITH_WORKER = """
 import os, signal, socket, sys
 from multiprocessing.shared_memory import SharedMemory
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.worker import _shm_name
 from simpler._host_exports import HostSharedMemory
 
 signal.alarm(10)
-worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+worker = Worker(spec, platform="a5", runtime="tensormap_and_ringbuffer", transport="mailbox")
 worker._assign_shm_namespace()
 mailbox = SharedMemory(name=_shm_name(worker._shm_token, "chip-0"), create=True, size=128)
 buffer = HostSharedMemory(create=True, size=128)

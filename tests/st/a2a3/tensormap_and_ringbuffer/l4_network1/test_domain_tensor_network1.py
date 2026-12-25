@@ -9,7 +9,7 @@
 """The same domain Tensor and context flow on local and Direct MPI L3s."""
 
 import pytest
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
 from examples.workers.l3.multi_chip_dispatch.main import build_chip_callable
 from examples.workers.l4.global_tload_mixed_l3.main import _build_tload_callable
@@ -29,21 +29,12 @@ pytestmark = [
 
 @scene_level(SceneTestLevel.NETWORK1)
 def test_domain_tensor_local(st_platform, st_device_ids, st_network1_logs):
-    with Worker(level=4, num_sub_workers=0) as worker:
-        child = Worker(
-            level=3,
-            platform=st_platform,
-            runtime="tensormap_and_ringbuffer",
-            device_ids=st_device_ids,
-            num_sub_workers=0,
-            comm_profile="a3-fabric-v1",
-            global_device_ranks=(0, 1),
-        )
-        chips = tuple(
-            child.register(obj) for obj in (build_chip_callable(st_platform), _build_tload_callable(st_platform))
-        )
-        node = worker.add_worker(child)
-        exercise_domain_tensors(worker, [(node, 0), (node, 1)], st_platform, local=(node, chips))
+    chips = [WorkerSpec(2, device_id=device) for device in st_device_ids]
+    spec = WorkerSpec(4, children=[WorkerSpec(3, children=chips)])
+    with Worker(
+        spec, platform=st_platform, runtime="tensormap_and_ringbuffer", transport="mailbox", comm_profile="a3-fabric-v1"
+    ) as worker:
+        exercise_domain_tensors(worker, [(0, 0), (0, 1)], st_platform)
 
 
 @scene_level(SceneTestLevel.NETWORK1)

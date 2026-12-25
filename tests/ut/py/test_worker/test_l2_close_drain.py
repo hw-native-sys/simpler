@@ -18,6 +18,7 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import Buffer
 from simpler.task_interface import (
     ArgDirection,
@@ -45,7 +46,7 @@ def chip(monkeypatch, request):
             get_binaries=lambda *_: SimpleNamespace(host_path="unused", aicpu_path="unused", aicore_path="unused")
         ),
     )
-    worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime=request.param)
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime=request.param)
     callable = worker.register(ChipCallable.build(signature=[], func_name="close_probe", binary=b"\x00", children=[]))
     worker.init()
     impl = worker._chip_worker

@@ -17,6 +17,7 @@ No NPU device — L3 uses a SubWorker.
 
 import pytest
 import torch
+from simpler import Worker, WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -25,100 +26,49 @@ from simpler.buffer import (
     CanonicalIdentity,
     TensorTransfer,
 )
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
-from simpler.worker import Worker
+from simpler.task_interface import TaskArgs, TensorArgType
 
 _F32 = 0  # DataType.FLOAT32 value
 
 
-def test_l4_l3_reexport_to_sub():
-    def l3_sub(args):
-        a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
-        a.add_(1.0)  # compute leaf writes through the mapped, re-exported backing
-
-    l3 = Worker(level=3, num_sub_workers=1)
-    l3_sub_handle = l3.register(l3_sub)
-
-    def l3_orch(orch, args, config):
-        # A TaskArgs whose tensors are re-exported onto L3 (each level sees only its own handles).
-        sa = TaskArgs()
-        sa.add_tensor(args.tensor(0), TensorArgType.INOUT)
-        orch.submit_sub(l3_sub_handle, sa)
-
-    w4 = Worker(level=4, num_sub_workers=1)
-    w4.register(lambda args: None)  # a sub child so create_buffer has a forked child to satisfy
-    l3_orch_handle = w4.register(l3_orch)
-    w4.add_worker(l3)
-    w4.init()
-
-    t = None
-    try:
-        buf_h = w4.create_buffer(16)  # L4-owned POSIX shm, allocated post-init
-        shm = buf_h.shm
-        assert shm is not None
-        t = torch.frombuffer(shm.buf, dtype=torch.float32, count=4)
-        t.fill_(5.0)
-
-        def l4_orch(orch, args, config):
-            ta = TaskArgs()
-            ta.add_tensor(buf_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT)
-            orch.submit_next_level(l3_orch_handle, ta, CallConfig(), worker=0)
-
-        w4.run(w4.register(l4_orch, kind="orch"))
-        assert torch.allclose(t, torch.full((4,), 6.0)), t.tolist()
-    finally:
-        t = None
-        w4.close()
+def _reexport_to_sub(orch, args, _config):
+    assert args.scalar_count() == 2
+    assert args.transfer(0) == (TensorTransfer.H2D if args.scalar(0) else TensorTransfer.NONE)
+    task = TaskArgs()
+    task.add_tensor(args.tensor(0), TensorArgType.INOUT, transfer=args.transfer(0))
+    task.add_scalar(args.scalar(1))
+    orch.submit_sub(args.handle(0), task)
 
 
 @pytest.mark.parametrize("transfer", [TensorTransfer.NONE, TensorTransfer.H2D])
 def test_l4_l3_reexport_carries_scalars(transfer):
-    # Re-export replaces each tensor's backing handle and nothing else: the container a nested
-    # next-level child's orch fn receives is the TaskArgs the submitter built, scalars included.
-    def l3_sub(args):
+    def increment(args):
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
-        a[0] = float(args.scalar(0))
-        a[1] = float(args.scalar(1))
+        a.add_(args.scalar(0))
 
-    l3 = Worker(level=3, num_sub_workers=1)
-    l3_sub_handle = l3.register(l3_sub)
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage])) as root:
+        sub = root.register(increment, kind="sub", level=2)
+        entry = root.register(_reexport_to_sub, kind="orch", level=3)
+        root.init()
+        buffer = root.create_buffer(16)
+        assert buffer.shm is not None
+        tensor = torch.frombuffer(buffer.shm.buf, dtype=torch.float32, count=4)
+        tensor.fill_(5)
 
-    def l3_orch(orch, args, config):
-        if args.scalar_count() != 2:
-            raise AssertionError(f"nested child lost scalars: scalar_count={args.scalar_count()}")
-        sa = TaskArgs()
-        assert args.transfer(0) == transfer
-        sa.add_tensor(args.tensor(0), TensorArgType.INOUT, transfer=args.transfer(0))
-        for i in range(args.scalar_count()):
-            sa.add_scalar(args.scalar(i))
-        orch.submit_sub(l3_sub_handle, sa)
+        def dispatch(orch, _args, config):
+            task = TaskArgs()
+            task.add_tensor(buffer.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT, transfer=transfer)
+            task.add_scalar(int(transfer == TensorTransfer.H2D))
+            task.add_scalar(7)
+            task.add_handle(sub)
+            orch.submit_next_level(entry, task, config, worker=0)
 
-    w4 = Worker(level=4, num_sub_workers=1)
-    w4.register(lambda args: None)
-    l3_orch_handle = w4.register(l3_orch)
-    w4.add_worker(l3)
-    w4.init()
-
-    t = None
-    try:
-        buf_h = w4.create_buffer(16)
-        shm = buf_h.shm
-        assert shm is not None
-        t = torch.frombuffer(shm.buf, dtype=torch.float32, count=4)
-        t.fill_(0.0)
-
-        def l4_orch(orch, args, config):
-            ta = TaskArgs()
-            ta.add_tensor(buf_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT, transfer=transfer)
-            ta.add_scalar(7)
-            ta.add_scalar(11)
-            orch.submit_next_level(l3_orch_handle, ta, CallConfig(), worker=0)
-
-        w4.run(w4.register(l4_orch, kind="orch"))
-        assert t.tolist() == [7.0, 11.0, 0.0, 0.0], t.tolist()
-    finally:
-        t = None
-        w4.close()
+        try:
+            root.run(root.register(dispatch, kind="orch"))
+            assert tensor.tolist() == [12.0] * 4
+        finally:
+            del tensor
 
 
 def test_reexport_preserves_canonical_identity():
@@ -135,7 +85,7 @@ def test_reexport_preserves_canonical_identity():
         nbytes=1024,
         body=(0xDEAD0000).to_bytes(8, "little"),
     )
-    w = Worker(level=3, num_sub_workers=0)
+    w = Worker(WorkerSpec(3))
     h_prime = w._reexport(source)
     assert h_prime.identity == src_identity  # identity invariant across the edge
     assert h_prime.base == 0 and h_prime.shm is None  # no map on the forwarding hop

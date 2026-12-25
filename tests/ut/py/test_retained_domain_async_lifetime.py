@@ -18,9 +18,9 @@ from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import Worker, WorkerSpec
 from simpler.comm_domain import DomainConfig, HostBufferMapping
 from simpler.task_interface import CommDomainHandle
-from simpler.worker import Worker
 
 
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
@@ -32,7 +32,12 @@ def test_retained_domain_release_preserves_later_registered_use(monkeypatch, run
     concurrent admission; both runs may register while the predecessor is active.
     No Worker is initialized and no native device operation is performed.
     """
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime=runtime,
+    )
     domain = CommDomainHandle(
         name="shared",
         workers=(0, 1),
@@ -76,7 +81,12 @@ def test_retained_domain_release_preserves_later_registered_use(monkeypatch, run
 
 @pytest.fixture(params=["host_build_graph", "tensormap_and_ringbuffer"])
 def retained_state(monkeypatch, request):
-    worker = Worker(level=3, platform="a2a3", runtime=request.param, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime=request.param,
+    )
     domain = CommDomainHandle(
         name="shared", workers=(0, 1), allocation_id=7, retain_after_run=True, _release_fn=lambda _handle: None
     )
@@ -332,7 +342,7 @@ def test_unknown_native_fence_retains_domain_until_confirmed_retry(retained_stat
 
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
 def test_close_waits_for_accepted_callback_before_domain_reclamation(monkeypatch, runtime):
-    worker = Worker(level=3, num_sub_workers=1, runtime=runtime)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), runtime=runtime)
     domain = CommDomainHandle(
         name="shared",
         workers=(),
@@ -429,7 +439,12 @@ def test_retained_reuse_does_not_erase_real_cleanup_debt(retained_state, reason)
 def test_domain_release_control_round_precedes_successor_allocation(monkeypatch, runtime, release_fails):
     """Different collective controls must occupy every chip in the same order."""
 
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime=runtime,
+    )
     entered = [threading.Event(), threading.Event()]
     resume = threading.Event()
     allocated = []
@@ -517,7 +532,12 @@ def test_domain_release_control_round_precedes_successor_allocation(monkeypatch,
 def test_domain_release_control_round_precedes_successor_control(monkeypatch, runtime, successor_op):
     """Different collective controls must occupy every chip in the same order."""
 
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime=runtime,
+    )
     entered = [threading.Event(), threading.Event()]
     resume = threading.Event()
     allocated = threading.Event()
@@ -628,7 +648,7 @@ def test_unconfirmed_ccu_stop_keeps_domain_use_unfenced(retained_state, monkeypa
 
 @pytest.mark.parametrize("outcome", ["success", "rejected", "partial", "unknown", "release_failed"])
 def test_multirank_execution_fence_tracks_backend_ownership(monkeypatch, outcome):
-    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]), transport="mailbox")
     resources = worker_mod._RunResources()
     worker._worker = object()
     worker._building_run_resources = resources
@@ -701,7 +721,12 @@ def test_multirank_execution_fence_tracks_backend_ownership(monkeypatch, outcome
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
 def test_native_context_retention_defers_unrelated_domain_release(monkeypatch, runtime):
     """Native preparation conservatively retains even scalar-only contexts."""
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime=runtime,
+    )
     domain = CommDomainHandle(
         name="retained",
         workers=(0, 1),

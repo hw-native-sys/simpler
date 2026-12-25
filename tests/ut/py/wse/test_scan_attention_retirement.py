@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 from simpler.worker import RunReclamationUnconfirmed
 from simpler.wse import SramBinding
@@ -209,7 +209,9 @@ def _predecessor(worker, tmp_path):
     ],
 )
 def test_edge_retirement(tmp_path, outcome):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="wsesim", runtime="host_build_graph"
+    ) as worker:
         worker.init()
         binding, front, source = _predecessor(worker, tmp_path)
         memory = worker.device_memory(worker_id=0)
@@ -303,7 +305,9 @@ def test_edge_retirement(tmp_path, outcome):
     "outcome", ["compile", "submit-confirmed", "wait-confirmed", "wait-unconfirmed", "timeout-success"]
 )
 def test_swa_public_retirement(tmp_path, outcome):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="wsesim", runtime="host_build_graph"
+    ) as worker:
         worker.init()
         memory = worker.device_memory(worker_id=0)
         registration = object()
@@ -363,7 +367,12 @@ def test_stage_prefix_is_local(tmp_path):
 
 
 def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="wsesim",
+        runtime="host_build_graph",
+    ) as worker:
         worker.init()
         binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
         inputs = dict(index=dict(history=([0], [0])), attention=dict(table=[0]), options=dict(index_ratio=2))
@@ -391,7 +400,12 @@ def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
 
 
 def test_bad_pool_keeps_previous_batch_live(tmp_path):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="wsesim",
+        runtime="host_build_graph",
+    ) as worker:
         worker.init()
         memory = worker.device_memory(worker_id=0)
         previous, _, source = _predecessor(worker, tmp_path)

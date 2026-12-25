@@ -74,14 +74,14 @@ def build_profile(config, build_root, *, cache_dir=None):
 
 def probe(config, lib_dir=None, device_id=0):
     import torch  # noqa: PLC0415
-    from simpler import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
     spec = json.loads(Path(config).read_text())
     count = spec["hardware"]["core_count"]
     previous = RuntimeBuilder._LIB_DIR
     if lib_dir is not None:
         RuntimeBuilder._LIB_DIR = Path(lib_dir)
-    worker = Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=device_id)
+    worker = Worker(WorkerSpec(2, device_id=device_id), platform="wsesim", runtime="host_build_graph")
     try:
         worker.init()
         memory = worker.device_memory()

@@ -61,6 +61,7 @@ def dsv41_compilation_cache(monkeypatch):
 
 
 def _prepare_predecessors(names, run_root, work, device_ids, monkeypatch, chip_level):
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     for name in names:
@@ -71,12 +72,10 @@ def _prepare_predecessors(names, run_root, work, device_ids, monkeypatch, chip_l
                 runner.run_case(name, work / name, device_ids=device_ids, chip_level=chip_level)
                 continue
             worker = Worker(
-                level=3,
+                WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
                 platform="wsesim",
                 runtime="host_build_graph",
-                transport="local",
-                device_ids=device_ids,
-                num_sub_workers=0,
+                transport="mailbox",
             )
             try:
                 worker.init()

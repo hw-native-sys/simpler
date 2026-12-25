@@ -107,7 +107,7 @@ the L2 leaf.
 
 ## HELLO Payload
 
-Before the HELLO exchange, a Worker-managed job bounds each rank's startup
+Before the HELLO exchange, the supervisor bounds each rank's startup
 time at the admission gate. The application sends its monotonic
 `startup_deadline` to the same-host supervisor in `joined`. The supervisor
 subtracts the time it received each rank's `ready` from the earlier of the
@@ -117,9 +117,18 @@ to the local time it **sent** `ready` and shortens its deadline if necessary.
 This charges the outbound delay conservatively and avoids comparing clocks
 across hosts.
 
-An executor sends `HELLO` on the lifecycle tag after reading its
-startup manifest, installing its initial registries and preparing its
-child routes. The manifest travels separately.
+The application resolves the Worker tree and root settings before launch.
+Its supervisor starts the executor ranks through MPICH. Each executor
+uses its assigned rank, subtree and settings. Before sending `ready` to
+the supervisor, non-root schedulers install any startup artifacts and
+invoke the configured process-local hook. The application joins as
+rank 0. The supervisor admits executors after the join.
+
+An executor sends `HELLO` on the lifecycle tag after local initialization
+and preparation of its child routes. The root publishes pending programs
+through the [registration controls](#control-payload) once the routes are
+ready. A successful `Worker.init()` confirms installation on all selected
+targets.
 
 ```text
 session_id
@@ -648,72 +657,74 @@ the same teardown.
 operations for a committed local window. They do not replace kernel data
 movement through `CommContext`.
 
-The register-family controls are registry-scope-aware.
-`PREPARE_REGISTER_CALLABLE` carries:
+The application registers a program on the root Worker or a child
+reference. A child reference selects the registration scope in the
+application process. The root routes the installation down the selected
+branches. Registration before `init()` and live registration after
+`init()` use the same commands.
+
+`PREPARE_REGISTER_CALLABLE` contains these fields in wire order.
 
 ```text
-target_registry:
-  REMOTE_TASK_DISPATCHER
-  INNER_L3_WORKER
-  REMOTE_CHIP_WORKER
-  WORKER_SUBTREE
-callable_kind:
-  PYTHON_IMPORT
-  CHIP_CALLABLE
-  PYTHON_SERIALIZED
+target_registry: uint32
+callable_kind: uint32
 callable_hash_digest: uint8[32]
-payload_version: uint32
-payload bytes
+payload_version: uint32 = 1
+payload_length: uint32
+payload: uint8[payload_length]
 ```
 
-Callable registration supports the following target and kind combinations.
+Each target registry accepts one wire kind. Other combinations fail
+during prepare, before a prepared entry becomes visible.
 
-| Target registry | Callable kind | Status |
-| --------------- | ------------- | ------ |
-| `REMOTE_TASK_DISPATCHER` | `PYTHON_IMPORT` | Required baseline. |
-| `REMOTE_TASK_DISPATCHER` | `PYTHON_SERIALIZED` | Invalid. |
-| `REMOTE_TASK_DISPATCHER` | `CHIP_CALLABLE` | Invalid. |
-| `INNER_L3_WORKER` | `PYTHON_IMPORT` | Required for inner Python callables. |
-| `INNER_L3_WORKER` | `PYTHON_SERIALIZED` | Optional negotiated extension. |
-| `INNER_L3_WORKER` | `CHIP_CALLABLE` | Required for inner chip callables. |
-| `REMOTE_CHIP_WORKER` | `CHIP_CALLABLE` | Used by the L2 executor. |
-| `WORKER_SUBTREE` (4) | `PYTHON_SERIALIZED` | Scoped registration below an L3 or higher scheduler. |
+| Target registry | Callable kind | Destination |
+| --------------- | ------------- | ----------- |
+| `REMOTE_TASK_DISPATCHER` (1) | `PYTHON_IMPORT` (3) | An orchestration run on the receiving scheduler. |
+| `REMOTE_CHIP_WORKER` (3) | `CHIP_CALLABLE` (1) | A chip program run on the receiving L2. |
+| `WORKER_SUBTREE` (4) | `PYTHON_SERIALIZED` (2) | An installation for selected descendants of the receiving scheduler. |
 
-Unsupported target/kind combinations are rejected during prepare and must not
-create a prepared hashid entry.
+A direct SubWorker receives its serialized callback through
+`MPI_SUB_CONTROL`. For example, an L4 registering an L3 orchestration
+targets that L3's dispatcher. Registering a chip or SubWorker program
+below that L3 sends a subtree request to the same scheduler. The L3
+then issues the appropriate direct control to its own L2 or SubWorker.
 
-Rules:
+```text
+L4 root                         L3 scheduler                  leaves
+kind="orch", level=3  --------> REMOTE_TASK_DISPATCHER
+kind="chip"           --------> WORKER_SUBTREE -------------> REMOTE_CHIP_WORKER
+kind="sub", level=2   --------> WORKER_SUBTREE -------------> MPI_SUB_CONTROL
+```
 
-- `REMOTE_TASK_DISPATCHER` registers callables that can be selected by future
-  parent TASK frames. The dispatcher accepts `PYTHON_IMPORT` targets.
-- `INNER_L3_WORKER` registers callables on the session runner's
-  `inner_worker = Worker(level=3)`. It is a remote-internal install target, not
-  a parent-facing `CallableHandle` resolver scope. Python callables become
-  valid targets for inner `submit_sub` / recursive orchestration;
-  `CHIP_CALLABLE` follows the existing prepare/register path for chip workers.
-  A successful inner registration never makes the hashid valid for parent TASK
-  frames.
-  For `CHIP_CALLABLE` and `PYTHON_SERIALIZED`, the PREPARE payload starts with
-  a one-byte startup flag followed by the original callable bytes. The flag
-  is outside the callable descriptor and digest. A value of 1 tells the L3
-  to enforce its admission deadline when forwarding to L2 or SubWorkers,
-  even after the L3 has announced READY. A value of 0 selects dynamic
-  registration. Other values are invalid.
-- `WORKER_SUBTREE` forwards a registration to selected descendants of
-  the receiving scheduler. Its version 1 payload carries a fresh token,
-  paths relative to that scheduler, the program to install and the remaining
-  startup time in seconds (`None` for dynamic registration). The receiver
-  measures that interval from prepare receipt and caps it at its local
-  startup deadline, so transport and queueing cannot extend startup. Prepare
-  checks `sha256(payload)` against `callable_hash_digest` and stages the
-  envelope. Commit installs the program recursively and records the handle
-  under the envelope digest. A parent can then pass that digest as a
-  `TaskArgs` reference. The receiver exposes the borrowed handle through
-  `args.handle(i)` for that invocation only. The envelope digest cannot
-  select the scheduler itself as a TASK target.
-- The session-local `simpler.remote_l3_session.get_inner_handle(hashid)`
-  helper resolves committed `INNER_L3_WORKER` programs by their callable
-  hashid. Scoped registrations are excluded from this lookup.
+`WORKER_SUBTREE` carries a registration envelope. Its wire kind describes
+the envelope, while the enclosed program may be a chip program, imported
+orchestration or [serialized SubWorker callback](../python-callable-serialization.md).
+
+```text
+acquisition_token: uint8[16]
+header_bytes: uint32
+header: UTF-8 JSON [kind, targeted, paths, remaining_seconds]
+program: remaining bytes
+```
+
+Each acquisition gets a fresh token. The header identifies the program
+kind (`chip`, `orch` or `sub`) and whether selection was explicit.
+Each path lists zero-based positions in the declared child sequences,
+relative to the receiver. The receiver verifies every path and the
+execution role at its end. The program bytes hold the chip image, UTF-8
+import path or serialized Python payload respectively.
+
+The sender includes its remaining startup budget, or JSON `null` for a
+live registration. The receiver measures the interval from prepare
+receipt and caps it at its own startup deadline. Prepare verifies
+`sha256(payload)` against `callable_hash_digest`. Commit installs the
+program recursively and records the handle under the envelope digest.
+A parent can pass this digest in `TaskArgs`. The receiver exposes the
+borrowed handle through `args.handle(i)` for that invocation. Only the
+dispatcher digest can select the scheduler's own TASK entry.
+
+Direct registration follows these validation rules.
+
 - `PYTHON_IMPORT` payloads carry a bounded UTF-8 `module:qualname` string.
   The payload parser trims surrounding ASCII whitespace, splits on exactly one
   colon, rejects empty parts, rejects relative module names, and rejects
@@ -736,30 +747,20 @@ Rules:
   The parent and endpoint rebuild the same descriptor, compute
   `sha256(descriptor)`, and compare it with `callable_hash_digest` before
   staging the import.
-- `INNER_L3_WORKER` payloads of kind `PYTHON_SERIALIZED` follow
-  [../python-callable-serialization.md](../python-callable-serialization.md).
-  The inner L3 registry rejects them unless the parent and session explicitly
-  negotiate serializer version, payload limits, Python ABI/runtime
-  compatibility, and dependency/runtime compatibility. Support is optional;
-  `PYTHON_IMPORT` remains the required baseline. Rejection happens before any
-  staged entry is published.
-- A session that does not advertise a requested callable kind rejects the
-  control request before installing the hashid.
 - For direct registrations the endpoint recomputes the canonical descriptor
   hashid from the staged descriptor or payload and rejects the control if it
   does not match `callable_hash_digest`.
-- `CHIP_CALLABLE` targets `INNER_L3_WORKER` or `REMOTE_CHIP_WORKER`. The frame never
-  embeds a local POSIX shm name from the parent process. The endpoint validates
-  the payload against the `CHIP_CALLABLE` canonical descriptor before
-  installing the hashid.
+- `REMOTE_CHIP_WORKER` checks that the receiver is an L2 and validates
+  the executable against the canonical `CHIP_CALLABLE` descriptor.
+  The parent sends the executable bytes directly.
 - `COMMIT_REGISTER_CALLABLE` and `ABORT_REGISTER_CALLABLE` carry
   `target_registry`, `callable_kind`, and `callable_hash_digest`.
 - `UNREGISTER_CALLABLE` carries the same `target_registry`, `callable_kind`,
   and `callable_hash_digest` so cleanup is scoped to the intended registry.
 
-`CHIP_CALLABLE` remote payload version 1 uses either inline bytes for the
-small-payload path or a session-local staged blob reference for
-large hardware payloads:
+Direct MPI uses `INLINE_BLOB` for a version 1 remote chip payload.
+The wire codec recognizes `STAGED_BLOB`, which the executor rejects at
+prepare time.
 
 ```text
 RemoteChipCallablePayloadWire v1:
@@ -782,42 +783,10 @@ Rules:
 - For `INLINE_BLOB`, `inline_blob` is present, `staged_blob_token` is empty,
   `inline_blob.size == blob_size`, and the full CONTROL payload fits within
   the endpoint's negotiated payload limit.
-- For `STAGED_BLOB`, `staged_blob_token` names bytes already staged in this
-  session by the selected data-plane adapter, `inline_blob` is empty, and the
-  staged byte length must equal `blob_size`.
 - The endpoint computes SHA-256 over the executable blob bytes before install
   and rejects the prepare if it does not match `blob_sha256`.
 - The descriptor's target architecture, platform, runtime, and signature hash
   are validated by the inner worker path before the hashid is committed.
-- Staged bytes are owned by the prepare transaction. They are released after
-  commit succeeds or after abort/cleanup confirms the hashid was not published.
-
-Direct MPI supports `INLINE_BLOB`. `STAGED_BLOB`
-is rejected unless a staged-blob adapter has been negotiated for the session.
-
-Bootstrap manifest entries use the same validation model as
-`PREPARE_REGISTER_CALLABLE`; the manifest only changes transport of the
-already-defined fields, not callable identity semantics:
-
-```text
-inner_l3_worker[]:
-  hashid: lowercase hex sha256 digest, with or without "sha256:" prefix
-  target_registry: "INNER_L3_WORKER"
-  kind: "PYTHON_IMPORT" | "CHIP_CALLABLE" | negotiated future kind
-  payload_version: uint32 = 1
-
-  # PYTHON_IMPORT
-  target: "module:qualname"
-
-  # CHIP_CALLABLE
-  payload_hex: hex(RemoteChipCallablePayloadWire v1)
-```
-
-The runner rebuilds the register command from each manifest entry, applies the
-same descriptor/hash/platform/runtime checks as post-bootstrap controls, and
-installs successful entries into `inner_worker` before `HELLO READY`.
-Unsupported negotiated extensions, including `PYTHON_SERIALIZED` and
-`STAGED_BLOB`, are rejected rather than partially installed.
 
 Each parent applies two-phase registration to the new MPI registry entries
 for one registration. An existing direct installation only acquires another
@@ -851,24 +820,17 @@ that failure on unregister even when it has no handle. The parent blocks
 the program digest and isolates that scheduler. Registrations of the same
 program in overlapping subtrees have independent release obligations.
 
-Chip rollback depends on which registry owns the reference.
+A direct L2 registration has one release per confirmed installation.
+The parent unregisters confirmed commits and aborts other attempted
+prepares. If a chip commit is unconfirmed, decrementing a reference could
+consume an earlier registration. The parent blocks the digest even if
+abort succeeds.
 
-- For `INNER_L3_WORKER`, the parent holds one reference per digest on each
-  device-bearing subtree. It sends unregister to every L3 where it attempted
-  commit, including one whose reply was lost. The L3 releases only the
-  parent's handle and reports whether its own cleanup succeeded. An L3
-  that only received prepare gets abort.
-- For a direct L2, each acquisition has a matching release. The parent
-  unregisters confirmed commits and aborts the other attempted prepares.
-  If a commit is unconfirmed, a decrement could consume an earlier
-  reference. The parent blocks the digest even if abort succeeds.
-
-When chip rollback or final release cannot be confirmed, the parent blocks
-that digest for the session. A dispatcher on an affected L3 could still
-look up the program, so the parent also rejects single and group submissions
-that include that L3. The control channel stays open for cleanup. Other
-live handles can still run on healthy children. Close and rebuild the
-session to recover.
+Unconfirmed rollback or final release blocks reuse of the affected
+program digest for the session. When the affected child is a scheduler,
+its parent rejects single and group submissions that include that child.
+The control channel stays open for cleanup. Other live handles can still
+run on healthy children. Close and rebuild the session to recover.
 
 ### Resident buffer controls
 

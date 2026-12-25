@@ -13,6 +13,7 @@ from array import array
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -32,7 +33,7 @@ def run_case(output, *, remote=False, early=False, repeat=False, platform="wsesi
         [D.INOUT] * 2 + [D.IN] * 3,
         [("exchange.cpp", [D.INOUT] * 2 + [D.IN] * 2)],
     )
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime="host_build_graph")
     worker.init()
     try:
         args = TaskArgs()

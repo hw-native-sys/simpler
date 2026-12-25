@@ -12,6 +12,7 @@ import json
 import shutil
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
@@ -24,7 +25,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 
 @pytest.fixture
 def worker(st_platform, st_device_ids):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     worker.init()
     try:
         yield worker

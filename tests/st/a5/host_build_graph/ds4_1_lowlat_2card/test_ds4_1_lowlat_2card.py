@@ -17,6 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
@@ -356,7 +357,12 @@ def replay(devices, options, output=None):
     if output is None and (options["enable_chip_swimlane"] or options["enable_dep_gen"]):
         output = build_output_prefix(CASE)
     chip = TestDS41Lowlat.load_callable()
-    worker = Worker(level=3, platform="a5", runtime=RUNTIME, device_ids=devices, num_sub_workers=0, disable_pgo=True)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform="a5",
+        runtime=RUNTIME,
+        disable_pgo=True,
+    )
     try:
         handle = worker.register(chip)
         worker.init()

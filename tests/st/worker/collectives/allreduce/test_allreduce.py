@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -613,12 +614,10 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
         output = request.getfixturevalue("tmp_path") / "collective-rejection"
     rank_logs, captured_logs, primary_error = {}, {}, None
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport="mailbox",
         platform=platform,
         runtime=case._st_runtime,
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     domains, release_calls = [], []
     allocate = worker._allocate_domain

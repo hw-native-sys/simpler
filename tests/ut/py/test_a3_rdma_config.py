@@ -11,8 +11,8 @@
 from dataclasses import FrozenInstanceError
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.comm_domain import DomainConfig
-from simpler.worker import Worker
 from simpler.workspace_config import RdmaConfig, normalize_workspace_configs
 
 
@@ -64,7 +64,12 @@ def test_roce_addresses_are_a_sequence_not_a_single_string():
 
 def test_ordered_device_configuration_is_part_of_domain_identity():
     rdma = RdmaConfig(qp_num=2, roce_ips=("192.0.2.2", "192.0.2.1"))
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     config = worker._domain_config([1, 0], 4096, [], True, {"rdma": rdma})
     assert config.members == (1, 0)
     assert config.rdma_config() == rdma
@@ -82,20 +87,35 @@ def test_ordered_device_configuration_is_part_of_domain_identity():
     ],
 )
 def test_in_die_configuration_does_not_leak_into_other_backends(platform, runtime, message):
-    worker = Worker(level=3, platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform=platform,
+        runtime=runtime,
+    )
     with pytest.raises(ValueError, match=message):
         worker._domain_config([0, 1], 4096, [], True, {"rdma": RdmaConfig(qp_num=2)})
 
 
 def test_partial_roce_address_list_is_rejected_before_control():
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     with pytest.raises(ValueError, match="one device address per domain member"):
         worker._domain_config([0, 1], 4096, [], True, {"rdma": RdmaConfig(roce_ips=("192.0.2.1",))})
 
 
 @pytest.mark.parametrize("address", ["fe80::1%" + "x" * 56, "fe80::1%\0", "fe80::1%\u7f51\u5361"])
 def test_invalid_wire_address_does_not_poison_worker_configuration(address):
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     with pytest.raises(ValueError, match="ASCII|64|NUL"):
         worker._domain_config([0, 1], 4096, [], True, {"rdma": RdmaConfig(roce_ips=(address, "192.0.2.2"))})
     valid = RdmaConfig(roce_ips=("192.0.2.1", "192.0.2.2"))
@@ -104,7 +124,12 @@ def test_invalid_wire_address_does_not_poison_worker_configuration(address):
 
 @pytest.mark.parametrize("addresses", [("192.0.2.1", "2001:db8::1"), ("fe80::1%eth0", "fe80::2%eth0")])
 def test_incompatible_address_family_or_scope_is_rejected_before_control(addresses):
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     with pytest.raises(ValueError, match="same IP family|scope"):
         worker._domain_config([0, 1], 4096, [], True, {"rdma": RdmaConfig(roce_ips=addresses)})
     valid = RdmaConfig(roce_ips=("192.0.2.1", "192.0.2.2"))

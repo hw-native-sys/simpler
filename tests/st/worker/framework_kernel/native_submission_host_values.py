@@ -23,6 +23,7 @@ def main():
 
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import CallConfig, DataType, Tensor  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
@@ -36,7 +37,7 @@ def main():
     bridge = helpers._reference()._load_bridge(args.bridge)
     torch.npu.set_device(args.device)
     stream = torch.npu.Stream(device=args.device)
-    worker = Worker(level=2, device_id=args.device, platform=args.platform, runtime="host_build_graph")
+    worker = Worker(WorkerSpec(2, device_id=args.device), platform=args.platform, runtime="host_build_graph")
     tickets = []
     try:
         callable = worker.register(helpers._compile("host_build_graph", args.platform, host_control=True))

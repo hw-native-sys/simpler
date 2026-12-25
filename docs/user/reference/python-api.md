@@ -44,32 +44,23 @@ execution settings at the root. See [starting a tree](../../worker-topology.md#s
 for transport selection, configuration inheritance and MPI preparation.
 Use `init()` to start the entire tree. Use `close()` or a `with` block for teardown.
 
-The level-based constructor takes placement arguments directly.
-
-```python
-Worker(level: int, *, device_ips=None, subworker_ids=None, subworker_ips=None, deployment=None, disable_pgo=False, **config)
-```
-
-The recognized placement and configuration keys are:
+The application root supplies these execution settings. All descendants
+inherit the same settings.
 
 | Key | Applies to | Meaning |
 | --- | ---------- | ------- |
 | `platform` | all | `a2a3`, `a2a3sim`, `a5`, `a5sim`, `a6`. A6 supports single-device L2 with `host_build_graph` only |
 | `runtime` | all | `tensormap_and_ringbuffer` or `host_build_graph` |
-| `device_id` | L2 | the single chip this worker drives |
-| `device_ids` | L3+ | one chip child process per entry |
-| `device_ips` | L3 | optional host address for each entry in `device_ids` |
+| `transport` | L3–L6 | `"auto"`, `"mailbox"` or `"mpi"`. Cross-host placement requires Direct MPI. |
+| `startup_timeout_s` | all | Time for initialization and pre-registered programs, in seconds. Defaults to 120. |
+| `health_timeout_s`, `heartbeat_interval_s` | Direct MPI | Peer health deadline and heartbeat interval. The interval must be shorter than the deadline. |
+| `py_control_timeout_s` | schedulers | Maximum wait for a SubWorker control reply, in seconds. Defaults to 30. |
 | `comm_profile` | A5 Direct MPI, standalone L3 and L4 | Omit for automatic selection. An explicit value must match the platform, `"a5-fabric-v1"` on A5 hardware or `"sim"` on A5Sim. |
-| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. On Linux, A2/A3 device workers default to MPI for both runtimes, and CPU-only workers default to MPI when an A2/A3 platform is explicit. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` or `host_build_graph` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
-| `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
-| `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
-| `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
-| `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
 | `disable_pgo` | A5 HBG L2/L3 (including simulation) and A6 HBG L2 | uses static calendars for temporary diagnostics and defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `mpi_python_executable` | Direct MPI | Absolute path to the rank interpreter or wrapper on every host |
-| `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). After a fatal L2 failure, the supervisor allows at least this long for cleanup reports. |
+| `session_timeout_s` | Direct MPI | Session timeout in seconds (default 30). After a fatal L2 failure, the supervisor allows at least this long for cleanup reports. |
 
 On physical A2/A3, local parents and the Direct MPI supervisor allow one
 stream sync timeout for the device drain and 30 seconds for reset, probe
@@ -78,15 +69,10 @@ and reporting. The default stream sync timeout is 50 seconds, giving an
 is invalid, the device and parent both use the default timeout.
 
 Local mailbox parents allow at least 60 seconds. Direct MPI uses the longer
-of the cleanup budget and `remote_session_timeout_s`. An A2/A3 rank that
+of the cleanup budget and `session_timeout_s`. An A2/A3 rank that
 must close immediately after a fatal command notifies the supervisor before
 starting device teardown. The supervisor stops waiting when all ranks have
 reported. The budget limits the wait for reports and cannot guarantee recovery.
-
-`level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
-else raises. Use [Direct MPI](../../direct-mpi.md) to place workers across hosts.
-To run one local L2 and one remote L2 under the same L3, pass
-`device_ips=[None, "192.0.2.20"]` alongside two device IDs.
 
 On A5 and A5Sim, each Direct MPI rank checks its own host when MPI first
 initializes. If the host has `ipourma*` interfaces and `UCX_NET_DEVICES` is
@@ -96,153 +82,45 @@ ports when present. Simpler leaves discovery to UCX if it cannot read the
 full list from sysfs, the list is empty or exceeds 64 entries, or an entry
 contains a comma or equals `all`.
 
-The controller shares one MPI initialization across Workers, even across
+The application shares one MPI initialization across Workers, even across
 platforms. If your hosts communicate over IPoURMA, set `UCX_NET_DEVICES`
 to a reachable interface on each host before starting the first MPI Worker.
 Setting `UCX_NET_DEVICES=all` restores UCX discovery. On hosts with many
 addresses, the port name can still exceed mpi4py's limit after filtering.
-If the controller's `MPI.Open_port()` fails, restart the application before
+If the application's `MPI.Open_port()` fails, restart the application before
 starting another MPI Worker. For an oversized port name, set `UCX_NET_DEVICES`
 to a reachable interface before restarting.
 See the [A5 Direct MPI example](../../../examples/workers/l3/multi_chip_dispatch/README.md#direct-mpi-across-one-or-more-hosts).
 
 ### SubWorker IDs and placement
 
-Use `num_sub_workers=N` for an automatically numbered local pool. For explicit
-placement, start with consecutive IDs such as `subworker_ids=[0, 1]` and
-omit `num_sub_workers` on that parent. Each parent has its own SubWorker IDs,
-independent of its compute children. IDs may also be sparse or out of order.
-Each ID pairs with the IP at the same list position. Adding a device or
-regrouping MPI ranks leaves explicit IDs unchanged.
-
-With no address list, SubWorkers run on their parent's host. For an automatic
-pool, set `num_sub_workers` and omit `workers` at registration and `worker` at
-submission to let the scheduler choose an available SubWorker.
-
-On Linux, a CPU-only L3 with either explicit `subworker_ids` or a positive
-`num_sub_workers` defaults to Direct MPI when `platform="a2a3"` or
-`"a2a3sim"` is explicitly selected. When transport and remote placement are omitted, both CPU-only forms
-without an explicit platform continue to use local mailbox SubWorkers.
-Direct MPI SubWorker Host staging and writeback each have a 1 MiB per-task
-limit. For larger local CPU-only arguments, select `l2_transport="mailbox"`
-when constructing the Worker. The MPI startup requirements and
-application-restart rules above also apply to CPU-only MPI pools.
-
-For explicit host placement, pair each ID with an entry in `subworker_ips`.
-A standalone L3 can do this with or without devices, including on `a5` and
-`a5sim` with `tensormap_and_ringbuffer` or `host_build_graph`. The address
-list selects Direct MPI and cannot be combined with `l2_transport="mailbox"`.
+Declare a CPU leaf with `WorkerSpec(kind="sub")`. Compute and CPU children
+have independent logical IDs under each parent. Use a unique sibling name
+to select a child. Read the resolved ID from `worker.topology` when needed.
+An omitted address inherits the parent's address. Use one IPv4 address per
+machine and install matching Linux MPICH, mpi4py and Simpler builds on both.
 
 ```python
-worker = Worker(
-    level=3, platform="a2a3sim", controller_host="192.0.2.10", device_ids=[0],
-    subworker_ids=[0, 1], subworker_ips=[None, "192.0.2.20"],
-)
-handle = worker.register(transfer, workers=[1])
+from simpler import Worker, WorkerSpec
+
+spec = WorkerSpec(3, host="192.0.2.10", children=[
+    WorkerSpec(2, name="chip", device_id=0),
+    WorkerSpec(kind="sub", name="local"),
+    WorkerSpec(kind="sub", name="peer", host="192.0.2.20"),
+])
+
+with Worker(spec, platform="a2a3sim") as worker:
+    transfer = worker.child("peer").register(copy_data, kind="sub")
+    worker.init()
+    # In the root orchestration, use orch.submit_sub(transfer, args).
 ```
 
-Here `orch.submit_sub(handle, args, worker=1)` targets the remote process.
-SubWorker 0 and L2 Worker 0 are distinct targets selected by `submit_sub` and
-`submit_next_level`, respectively. Set `controller_host`
-when routes to remote devices and SubWorkers need different local addresses.
-
-### L4 Direct MPI deployment
-
-In `deployment["children"]`, list L3 workers first, then any Host Subworkers.
-The child index is its logical Worker ID. Each child can specify an IPv4
-`host`, which defaults to the controller host.
-
-- An L3 declares `device_ids` and can use `device_ips` to place its L2s.
-  An L3 without devices must declare at least one SubWorker. It can set
-  `subworker_ids` and `subworker_ips` in its own child entry.
-  A `None` or loopback address selects that L3's host, even for a remote L3.
-- A Host child sets `role="subworker"` and has no devices or children.
-  This deployment requires at least one L3 with devices.
-
-For explicit IDs on the L4 itself, pass the lists to `Worker` alongside
-`deployment`. Omit `role="subworker"` children on that same parent. In this
-example each parent runs SubWorker 0 locally. L4 runs SubWorker 1 on the
-second host, while the L3 there runs its own SubWorker 1 on the first host.
-
-```python
-worker = Worker(
-    level=4, platform="a2a3sim",
-    subworker_ids=[0, 1], subworker_ips=[None, "192.0.2.20"],
-    deployment={
-        "controller_host": "192.0.2.10",
-        "children": [{
-            "host": "192.0.2.20", "device_ids": [0],
-            "subworker_ids": [0, 1], "subworker_ips": [None, "192.0.2.10"],
-        }],
-    },
-)
-```
-
-Construct the L4, register its callables, and call `init()` from the application. The initializer
-joins the application process to the MPI job and makes its declared children
-ready. Subsequent requests reuse that topology until the Worker closes.
-
-After `init()`, use `create_buffer()` to pass Host views to L3 or L2 through
-`TaskArgs`. Direct MPI selects the transfer for each parent-child pair.
-On the same Linux host, the child maps the original anonymous file on first
-use and reuses it until release. Writes are visible even if the task fails.
-Across hosts, use contiguous views. The scheduler copies `INPUT` and `INOUT`
-after dependencies complete and returns `OUTPUT` and `INOUT` on success.
-It sends up to 1 MiB inline and transfers larger payloads in chunks.
-See [Direct MPI buffers](../../direct-mpi/buffers.md) for child-owned Host storage, device allocations and communication domains.
-To run an L3 orchestration from L4, import `RemoteCallable` from `simpler.worker`.
-Register `RemoteCallable("package.module:function")` with `workers=[...]`
-set to the selected L3 child indices.
-
-Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
-support. Call the first MPI Worker's `init()` on the application main thread.
-Use a reachable controller address for a multi-host job.
-
-On `a5` and `a5sim`, Direct MPI supports L3 and L2 compute workers with
-`tensormap_and_ringbuffer` or `host_build_graph`. Set the platform on the L4 to
-apply it to every child, or specify the same platform on all children.
-An A5 L3 inherits the L4 runtime unless its deployment specifies one.
-L4 registers each `ChipCallable` across all device-owning children. These
-children must use the same runtime for registration. Use the same Simpler
-build on every host. A nested `deployment` uses the default Calendar PGO
-policy. With `WorkerSpec`, set the policy once at the root for the entire tree.
-Each chip chooses its Calendar bucket inside its C++ orchestration.
-
-Each L3 owns the L2s in its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
-L3's own host. Device numbers are local to a host, so two hosts can both
-use device 0. A5 hardware can run these tasks without a global communication
-domain. Both the L4 controller and each L3 can run local and remote Python
-SubWorkers. Set `subworker_ids` and `subworker_ips` on the parent that
-calls `submit_sub`. An incompatible `comm_profile` raises `ValueError` during
-Worker construction, including when L4 infers its platform from its children.
-See the [A5 HBG example](../../../examples/workers/l4/direct_mpi_tasks/README.md#a5-host-build-graph)
-for a nested deployment with Host control tensors.
-
-On real A5 devices in one superpod, Direct MPI maps [global Device
-windows](../../comm-domain.md) with Fabric V2. Local A5 mailbox domains
-use IPC for peer mappings. Global domain rollback and normal release first
-unmap peer views, then release owner windows after all unmaps are confirmed.
-An unconfirmed cleanup retains the affected resources and prevents reuse.
-
-```python
-deployment = {
-    "controller_host": "192.0.2.10",
-    "children": [
-        {"device_ids": [0]},
-        {"host": "192.0.2.20", "device_ids": [0]},
-    ],
-}
-worker = Worker(level=4, platform="a5", deployment=deployment)
-```
-
-To use one L3 on the controller host for the same two devices, set
-`children` to `[{"device_ids": [0, 0], "device_ips": [None, "192.0.2.20"]}]`.
-
-On `a2a3` or `a2a3sim`, declared children can use `tensormap_and_ringbuffer`
-or `host_build_graph`. On Linux, a standalone L3 with local devices starts Direct MPI
-in `init()` for either runtime. For example,
-`Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[0])`
-uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
+For an L4 tree, declare the L3 schedulers in `children`. Register their
+importable orchestration with `worker.register(stage, kind="orch", level=3)`.
+Register the L2 program once with `chip = worker.register(program)`. Pass the
+handle to the L3 through `TaskArgs.add_handle(chip)`. The L3 reads it with
+`args.handle(0)` and submits it to its own children. See
+[Direct MPI](../../direct-mpi.md) for the launch sequence and requirements.
 
 ### Lifecycle
 
@@ -250,9 +128,7 @@ uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 | ------ | ----- |
 | `child(name_or_node) -> WorkerRef` | Select a direct child of a declared tree. The reference can select children and manage its own registrations. |
 | `register(target, *, kind=None, level=None, children=None, disable_pgo=False) -> CallableHandle` | On [a declared Worker tree](../../callable-identity-registration.md#registration-on-a-worker-tree), select a whole level or a list of exact targets. The default is all L2s for chip programs, the current scheduler for orchestration and the direct CPU pool for SubWorkers. |
-| `register(target, *, kind=None, workers=None, disable_pgo=False) -> CallableHandle` | On a level-based Worker, use `kind="orch"` for a root orchestration. Omit `kind` for a chip program or a Python callable dispatched to children. A5 HBG L2/L3 and A6 HBG L2 workers can opt a chip callable out of Calendar PGO. |
 | `unregister(handle_or_slot)` | Releases one [registration](../../callable-identity-registration.md#registry-contract). Wait for runs that may use it and [retire L2 prepared submissions](#native-framework-queue-submission) first. |
-| `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
 
@@ -341,7 +217,7 @@ child with `worker.device_memory(worker_id=child)`. For a declared tree,
 `child` is a direct L2 topology node or its logical ID. A device Buffer's
 `owner_worker_id` selects that same child on the owning L3. See
 [resource selection](../../worker-topology.md#select-a-child-and-reuse-its-resources).
-With the level-based constructor and `device_ids=[3, 1]`, ID 0 selects device 3.
+For example, `WorkerSpec(2, worker_id=7, device_id=3)` maps logical ID 7 to device 3.
 The selected device determines which operations are available.
 
 | Selected memory | Obtaining storage | Lifetime |
@@ -644,20 +520,12 @@ A predecessor that already succeeded at submission adds no hold.
 
 ### Worker placement
 
-In an L4 `Worker(deployment=...)`, list compute children first, then Host
-children with `role: "subworker"` and an optional `host`. A Host child owns no
-devices or children. Set `platform` on the parent to share it across the deployment.
-The default is `a2a3` for both roles. Use `a2a3sim` for simulation.
-
-Without explicit `subworker_ids`, automatic IDs start with compute children,
-followed by declared Host children and then the parent's `num_sub_workers` pool.
-MPI rank placement does not change these IDs. For one compute child and two
-Host children, `worker.register(transfer)` installs `transfer(args)` on both
-Subworkers. Use `worker.register(transfer, workers=[1, 2])` to restrict registration.
-A restricted handle accepts only `submit_sub` with a selected ID (optional for a
-single target). With an unrestricted handle, omit `worker` for pool scheduling.
-Submit independent tasks before waiting to let each Subworker progress on its own.
-The application assigns card mappings and orders access to device resources.
+Use `worker.register(transfer, kind="sub")` to cover a scheduler's direct
+CPU pool. Omit `worker` in `orch.submit_sub(transfer, args)` to let the
+scheduler choose an idle child. To restrict a registration to specific
+children, pass `children=[worker.topology["peer"]]`. A directed submission
+must select an authorized child. The application orders access to shared
+device resources.
 
 For existing KV allocations, use `exportable=True` when allocating the pool.
 See [shared device buffers](#shared-device-buffers) for both transports.
@@ -750,7 +618,7 @@ its handles and Python registry are not used by `Worker` internally.
 
 The lower-level `ChipWorker.run(handle, args)` accepts the same `TaskArgs` for
 scalars and contiguous HOST/H2D tensors. DEVICE Buffer arguments use
-`Worker(level=2).submit`, which supplies live-source validation. Keep host backing
+`submit()` on an L2 Worker, which supplies live-source validation. Keep host backing
 storage alive until the synchronous call returns; after a native-call error,
 keep it alive until `finalize()` succeeds. ChipWorker retains imported mappings
 and refuses further public runs until that teardown. `ChipStorageTaskArgs`
@@ -976,10 +844,8 @@ be at least 1,024 bytes and a nonzero dependency pool must be from 4 through
 `INT32_MAX`. Backends may impose additional limits. Later edits to the Python
 object leave that worker unchanged. Create a new worker to change its settings.
 
-An automatically launched worker tree passes these settings to chip descendants.
-For independently launched Direct MPI executors, set `runtime_env` in each
-device-owning `executor_ranks` entry before launch. If the controller passes
-`runtime_env`, all ring values must match those entries.
+The root passes these settings to every chip in the tree, including remote
+L2 Workers launched by Direct MPI.
 
 | Runtime | Task window | Heap | Dependency pool |
 | ------- | ----------- | ---- | --------------- |

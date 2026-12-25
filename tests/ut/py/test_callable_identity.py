@@ -20,7 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import simpler.worker as worker_mod
-from simpler import callable_identity
+from simpler import WorkerSpec, callable_identity
 from simpler.buffer import ImportContext, ImportRegistry, mint_owner_instance_id, wrap_fork_inherited
 from simpler.callable_identity import (
     CallableHandle,
@@ -36,7 +36,6 @@ from simpler.callable_identity import (
 )
 from simpler.comm_endpoints import HOST_CPU
 from simpler.orchestrator import Orchestrator
-from simpler.remote_l3_limits import MAX_FRAME_BYTES
 from simpler.remote_l3_protocol import (
     CallableKind,
     ChipCallableBlobLocation,
@@ -46,11 +45,7 @@ from simpler.remote_l3_protocol import (
     encode_remote_chip_callable_payload,
 )
 from simpler.remote_l3_session import (
-    _install_manifest_dispatcher_registry,
-    _install_manifest_inner_registry,
     _prepare_register_callable,
-    _unpublish_inner_handle,
-    get_inner_handle,
 )
 from simpler.task_interface import (
     ChipCallable,
@@ -67,7 +62,6 @@ from simpler.worker import (
     _CTRL_OFF_ARG0,
     _CTRL_SHM_NAME_BYTES,
     _OFF_ARGS,
-    RemoteCallable,
     Worker,
     _ctrl_payload,
     _pack_py_callable_payload,
@@ -123,14 +117,6 @@ class _FakeRemoteControlResult:
         self.error_message = error_message
 
 
-def _remote_inner_sub_noop(args):
-    if args.scalar_count() != 1 or args.scalar(0) != 17:
-        raise RuntimeError("inner sub args mismatch")
-
-
-_INNER_SUB_HASHID = compute_callable_hashid(
-    build_python_import_descriptor("tests.ut.py.test_callable_identity", "_remote_inner_sub_noop")
-)
 _REMOTE_NOOP_ORCH_TARGET = "tests.ut.py.test_callable_identity:_remote_noop_orch"
 _REMOTE_NOOP_ORCH_HASHID = compute_callable_hashid(
     build_python_import_descriptor("tests.ut.py.test_callable_identity", "_remote_noop_orch")
@@ -158,13 +144,9 @@ def _remote_chip_register_payload(chip: ChipCallable, *, platform: str, runtime:
     return digest, payload
 
 
-def _configure_direct_workers(worker, count=1):
-    topology = worker_mod.build_l4_mpi_topology(
-        {"children": [{"num_sub_workers": 1} for _ in range(count)]}, platform="a2a3sim"
-    )
-    return worker._configure_mpi_direct(
-        worker_mod.MpiDirectTopology.from_dict(topology), 1, worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
-    )
+def _direct_worker(count=1):
+    stages = [WorkerSpec(3, children=[WorkerSpec(kind="sub")]) for _ in range(count)]
+    return Worker(WorkerSpec(4, children=stages), platform="a2a3sim", transport="mpi")
 
 
 def test_python_descriptor_hash_is_stable_for_same_serialized_payload():
@@ -186,7 +168,7 @@ def test_chip_descriptor_changes_when_callable_blob_changes():
     )
 
 
-def test_remote_inner_chip_callable_payload_validates_descriptor_and_context():
+def test_remote_chip_callable_payload_validates_descriptor_and_context():
     chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
     digest, payload = _remote_chip_register_payload(
         chip,
@@ -194,7 +176,7 @@ def test_remote_inner_chip_callable_payload_validates_descriptor_and_context():
         runtime="tensormap_and_ringbuffer",
     )
     command = encode_register_callable_command(
-        RemoteRegistryTarget.INNER_L3_WORKER,
+        RemoteRegistryTarget.REMOTE_CHIP_WORKER,
         CallableKind.CHIP_CALLABLE,
         digest,
         1,
@@ -203,19 +185,20 @@ def test_remote_inner_chip_callable_payload_validates_descriptor_and_context():
 
     prepared, got_target = _prepare_register_callable(
         command,
-        {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"},
+        {"remote_worker_level": 2, "platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"},
     )
 
     assert prepared.digest == digest
     assert prepared.callable_kind == CallableKind.CHIP_CALLABLE
-    assert prepared.target_registry == RemoteRegistryTarget.INNER_L3_WORKER
+    assert prepared.target_registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER
     assert isinstance(got_target, ChipCallable)
 
 
-def test_remote_dispatcher_rejects_chip_callable_target():
+@pytest.mark.parametrize("kind", [CallableKind.CHIP_CALLABLE, CallableKind.PYTHON_SERIALIZED])
+def test_remote_dispatcher_rejects_non_import_target(kind):
     command = encode_register_callable_command(
         RemoteRegistryTarget.REMOTE_TASK_DISPATCHER,
-        CallableKind.CHIP_CALLABLE,
+        kind,
         b"\x00" * 32,
         1,
         b"",
@@ -225,20 +208,7 @@ def test_remote_dispatcher_rejects_chip_callable_target():
         _prepare_register_callable(command, {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"})
 
 
-def test_remote_register_rejects_python_serialized_without_negotiation():
-    command = encode_register_callable_command(
-        RemoteRegistryTarget.REMOTE_TASK_DISPATCHER,
-        CallableKind.PYTHON_SERIALIZED,
-        b"\x00" * 32,
-        1,
-        b"serialized",
-    )
-
-    with pytest.raises(ValueError, match="PYTHON_SERIALIZED is not negotiated"):
-        _prepare_register_callable(command, {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"})
-
-
-def test_remote_dispatcher_dynamic_register_hashid_matches_manifest_path():
+def test_remote_dispatcher_validates_dynamic_import():
     digest = hashid_to_digest(_REMOTE_NOOP_ORCH_HASHID)
     command = encode_register_callable_command(
         RemoteRegistryTarget.REMOTE_TASK_DISPATCHER,
@@ -252,28 +222,13 @@ def test_remote_dispatcher_dynamic_register_hashid_matches_manifest_path():
         command,
         {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"},
     )
-    installed = _install_manifest_dispatcher_registry(
-        {
-            "platform": "a2a3sim",
-            "runtime": "tensormap_and_ringbuffer",
-            "remote_task_dispatcher": [
-                {
-                    "hashid": _REMOTE_NOOP_ORCH_HASHID,
-                    "kind": "PYTHON_IMPORT",
-                    "target_registry": "REMOTE_TASK_DISPATCHER",
-                    "target": _REMOTE_NOOP_ORCH_TARGET,
-                }
-            ],
-        }
-    )
-
     assert prepared.digest == digest
     assert prepared.callable_kind == CallableKind.PYTHON_IMPORT
     assert prepared.target_registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER
-    assert installed == {prepared.digest: got_target}
+    assert got_target is _remote_noop_orch
 
 
-def test_remote_inner_chip_callable_rejects_staged_blob_without_negotiation():
+def test_remote_chip_callable_rejects_staged_blob_without_negotiation():
     payload = encode_remote_chip_callable_payload(
         RemoteChipCallablePayload(
             descriptor_bytes=b"descriptor",
@@ -285,7 +240,7 @@ def test_remote_inner_chip_callable_rejects_staged_blob_without_negotiation():
         )
     )
     command = encode_register_callable_command(
-        RemoteRegistryTarget.INNER_L3_WORKER,
+        RemoteRegistryTarget.REMOTE_CHIP_WORKER,
         CallableKind.CHIP_CALLABLE,
         b"\x00" * 32,
         1,
@@ -293,89 +248,9 @@ def test_remote_inner_chip_callable_rejects_staged_blob_without_negotiation():
     )
 
     with pytest.raises(ValueError, match="STAGED_BLOB is unsupported"):
-        _prepare_register_callable(command, {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"})
-
-
-def test_remote_manifest_inner_python_import_installs_session_handle():
-    worker = Worker(
-        level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", num_sub_workers=1, l2_transport="mailbox"
-    )
-    digest = hashid_to_digest(_INNER_SUB_HASHID)
-    handles = {}
-    try:
-        worker.init()
-        handles = _install_manifest_inner_registry(
-            {
-                "platform": "a2a3sim",
-                "runtime": "tensormap_and_ringbuffer",
-                "inner_l3_worker": [
-                    {
-                        "hashid": digest.hex(),
-                        "kind": "PYTHON_IMPORT",
-                        "target_registry": "INNER_L3_WORKER",
-                        "target": "tests.ut.py.test_callable_identity:_remote_inner_sub_noop",
-                    }
-                ],
-            },
-            worker,
+        _prepare_register_callable(
+            command, {"remote_worker_level": 2, "platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"}
         )
-
-        handle = get_inner_handle(_INNER_SUB_HASHID)
-
-        assert handles[(CallableKind.PYTHON_IMPORT, digest)] is handle
-        assert handle.kind == "PYTHON_IMPORT"
-        assert handle.target_namespace == "LOCAL_PYTHON"
-    finally:
-        for handle in handles.values():
-            try:
-                worker.unregister(handle)
-            except Exception:
-                pass
-        _unpublish_inner_handle(digest)
-        worker.close()
-
-
-def test_remote_manifest_inner_chip_callable_installs_session_handle():
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    digest, payload = _remote_chip_register_payload(
-        chip,
-        platform="a2a3sim",
-        runtime="tensormap_and_ringbuffer",
-    )
-    worker = Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
-    handles = {}
-    try:
-        worker.init()
-        handles = _install_manifest_inner_registry(
-            {
-                "platform": "a2a3sim",
-                "runtime": "tensormap_and_ringbuffer",
-                "inner_l3_worker": [
-                    {
-                        "hashid": digest.hex(),
-                        "kind": "CHIP_CALLABLE",
-                        "target_registry": "INNER_L3_WORKER",
-                        "payload_version": 1,
-                        "payload_hex": payload.hex(),
-                    }
-                ],
-            },
-            worker,
-        )
-
-        handle = get_inner_handle(digest.hex())
-
-        assert handles[(CallableKind.CHIP_CALLABLE, digest)] is handle
-        assert handle.kind == "CHIP_CALLABLE"
-        assert handle.target_namespace == "LOCAL_CHIP"
-    finally:
-        for handle in handles.values():
-            try:
-                worker.unregister(handle)
-            except Exception:
-                pass
-        _unpublish_inner_handle(digest)
-        worker.close()
 
 
 def test_python_import_descriptor_hash_is_stable():
@@ -415,7 +290,7 @@ def test_raw_control_payload_uses_explicit_size():
 @pytest.mark.parametrize("target", ["pkg.mod.fn", ":fn", "pkg:", ".pkg:fn", "pkg.mod:<locals>.fn", "pkg.mod:bad-name"])
 def test_python_import_target_validation_rejects_invalid_targets(target):
     with pytest.raises((TypeError, ValueError)):
-        RemoteCallable(target)
+        _direct_worker().register(target, kind="orch", level=3)
 
 
 @pytest.mark.parametrize("hashid", ["", "sha256:ABC", "md5:" + "0" * 64, "sha256:" + "0" * 63])
@@ -430,10 +305,10 @@ def test_callable_identity_public_exports_do_not_include_worker_state():
 
 
 def test_worker_register_returns_opaque_handle_and_deduplicates_same_identity():
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     try:
-        first = worker.register(_py_target)
-        second = worker.register(_py_target)
+        first = worker.register(_py_target, kind="sub")
+        second = worker.register(_py_target, kind="sub")
 
         assert isinstance(first, CallableHandle)
         assert not isinstance(first, int)
@@ -443,27 +318,6 @@ def test_worker_register_returns_opaque_handle_and_deduplicates_same_identity():
         assert worker._identity_registry[first.digest].slot_id >= 0
         assert len(worker._callable_registry) == 1
         assert worker._identity_registry[first.digest].ref_count == 2
-    finally:
-        worker.close()
-
-
-def test_remote_callable_register_requires_explicit_remote_workers():
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
-        with pytest.raises(RuntimeError, match="Direct MPI deployment is required"):
-            worker.register(RemoteCallable("pkg.remote:orch"), workers=[0])
-
-        (worker_id,) = _configure_direct_workers(worker)
-        with pytest.raises(ValueError, match="workers must be an explicit non-empty list"):
-            worker.register(RemoteCallable("pkg.remote:orch"))
-
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
-        state = worker._resolve_handle(handle)
-        assert handle.kind == "PYTHON_IMPORT"
-        assert handle.target_namespace == "REMOTE_TASK_DISPATCHER"
-        assert state.eligible_worker_ids == (worker_id,)
-        assert state.slot_id == -1
-        assert worker._callable_registry == {}
     finally:
         worker.close()
 
@@ -558,10 +412,10 @@ def test_remote_callable_submit_passes_remote_sidecar_to_cpp_facade():
         def submit_next_level_group(self, *args):
             self.submit_next_level_group_args = args
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker()
     try:
-        (worker_id,) = _configure_direct_workers(worker)
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
+        (worker_id,) = worker._mpi_direct_worker_ids
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
 
@@ -639,9 +493,9 @@ def test_submit_sub_group_rejects_remote_tensor_ref_sidecar():
 
 @pytest.mark.parametrize("acquire_committed", [False, True])
 def test_remote_slot_ref_journal_cleans_both_sides_of_acquire_boundary(monkeypatch, acquire_committed):
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
-    target = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
+    worker = _direct_worker()
+    (worker_id,) = worker._mpi_direct_worker_ids
+    target = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
     remote_buf = _remote_allocation(worker, worker_id)
     args = TaskArgs()
     args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8))
@@ -681,12 +535,12 @@ def test_remote_submit_keeps_slot_ref_after_native_commit_boundary_interrupt():
             self.committed = True
             raise interrupt
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker()
     resources = worker_mod._RunResources()
     worker._building_run_resources = resources
     try:
-        (worker_id,) = _configure_direct_workers(worker)
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
+        (worker_id,) = worker._mpi_direct_worker_ids
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
         remote_buf = _remote_allocation(worker, worker_id)
@@ -720,12 +574,12 @@ def test_remote_group_submit_keeps_all_slot_refs_after_native_commit_boundary_in
             self.committed = True
             raise interrupt
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker(2)
     resources = worker_mod._RunResources()
     worker._building_run_resources = resources
     try:
-        worker_ids = list(_configure_direct_workers(worker, 2))
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=worker_ids)
+        worker_ids = list(worker._mpi_direct_worker_ids)
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
         remote_bufs = [_remote_allocation(worker, worker_id, buffer_id=i + 1) for i, worker_id in enumerate(worker_ids)]
@@ -767,10 +621,10 @@ def test_remote_callable_submit_rejects_tag_access_mismatch(tag, access_flags):
         def submit_next_level(self, *args):
             self.submit_next_level_args = args
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker()
     try:
-        (worker_id,) = _configure_direct_workers(worker)
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
+        (worker_id,) = worker._mpi_direct_worker_ids
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
         orch = Orchestrator(FakeCOrchestrator(), worker=worker)  # type: ignore[arg-type]
         remote_buf = RemoteBufferHandle._from_imported_mapping(
             worker_id=worker_id,
@@ -808,10 +662,10 @@ def test_remote_callable_submit_accepts_readwrite_handle_for_all_tags(tag):
         def submit_next_level(self, *args):
             self.submit_next_level_args = args
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker()
     try:
-        (worker_id,) = _configure_direct_workers(worker)
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
+        (worker_id,) = worker._mpi_direct_worker_ids
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
         remote_buf = RemoteBufferHandle._from_imported_mapping(
@@ -844,10 +698,10 @@ def test_remote_callable_submit_intersects_remote_buffer_owner_worker():
         def submit_next_level_group(self, *args):
             self.submit_next_level_group_args = args
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker(2)
     try:
-        worker_id0, worker_id1 = _configure_direct_workers(worker, 2)
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id0, worker_id1])
+        worker_id0, worker_id1 = worker._mpi_direct_worker_ids
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
 
@@ -869,10 +723,10 @@ def test_remote_callable_submit_rejects_remote_buffer_outside_callable_workers()
         def submit_next_level_group(self, *args):
             self.submit_next_level_group_args = args
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker(2)
     try:
-        worker_id0, worker_id1 = _configure_direct_workers(worker, 2)
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id0])
+        worker_id0, worker_id1 = worker._mpi_direct_worker_ids
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, children=[worker.topology.workers[worker_id0]])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
 
@@ -894,10 +748,10 @@ def test_remote_callable_group_submit_intersects_each_member_worker_set():
         def submit_next_level_group(self, *args):
             self.submit_next_level_group_args = args
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = _direct_worker(2)
     try:
-        worker_id0, worker_id1 = _configure_direct_workers(worker, 2)
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id0, worker_id1])
+        worker_id0, worker_id1 = worker._mpi_direct_worker_ids
+        handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
 
@@ -917,14 +771,12 @@ def test_remote_callable_group_submit_intersects_each_member_worker_set():
 @pytest.mark.direct_mpi
 def test_direct_mpi_imported_buffer_runs_on_peer_worker(require_mpi, capfd):
     require_mpi(native=True, default_mpich=True)
-    worker = Worker(
-        level=4, platform="a2a3sim", deployment={"children": [{"num_sub_workers": 1}, {"num_sub_workers": 1}]}
-    )
+    worker = _direct_worker(2)
     owner_worker_id, peer_worker_id = worker._mpi_direct_worker_ids
     try:
         handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_increment_u8_orch"),
-            workers=[peer_worker_id],
+            _remote_increment_u8_orch,
+            children=[worker.topology.workers[peer_worker_id]],
         )
         worker.init()
 
@@ -999,8 +851,8 @@ def _start_fake_remote_worker(worker, fake):
 
 
 def test_remote_owner_free_waits_for_import_release():
-    worker = Worker(level=4, num_sub_workers=0)
-    _, importer_worker_id = _configure_direct_workers(worker, 2)
+    worker = _direct_worker(2)
+    _, importer_worker_id = worker._mpi_direct_worker_ids
     owner, exported = _make_remote_import_test_values(worker)
 
     class FakeRemoteWorker:
@@ -1032,8 +884,8 @@ def test_remote_owner_free_waits_for_import_release():
 
 
 def test_remote_import_pins_owner_and_retains_it_after_ambiguous_transport_error():
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
+    worker = _direct_worker()
+    (worker_id,) = worker._mpi_direct_worker_ids
     owner, exported = _make_remote_import_test_values(worker)
 
     class FailingRemoteWorker:
@@ -1057,8 +909,7 @@ def test_remote_import_pins_owner_and_retains_it_after_ambiguous_transport_error
 
 
 def test_remote_import_owner_pin_token_recovers_an_acquire_error_after_mutation(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, exported = _make_remote_import_test_values(worker)
     interrupt = KeyboardInterrupt("owner acquire failed after mutation")
     real_acquire = RemoteBufferHandle._acquire_import_ref
@@ -1083,8 +934,8 @@ def test_remote_import_owner_pin_token_recovers_an_acquire_error_after_mutation(
 
 
 def test_remote_import_releases_remote_mapping_when_handle_build_fails(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
+    worker = _direct_worker()
+    (worker_id,) = worker._mpi_direct_worker_ids
     owner, exported = _make_remote_import_test_values(worker)
 
     class FakeRemoteWorker:
@@ -1113,8 +964,8 @@ def test_remote_import_releases_remote_mapping_when_handle_build_fails(monkeypat
 
 
 def test_remote_import_rolls_back_a_mapping_published_before_caller_interruption(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
+    worker = _direct_worker()
+    (worker_id,) = worker._mpi_direct_worker_ids
     owner, exported = _make_remote_import_test_values(worker)
 
     class FakeRemoteWorker:
@@ -1153,8 +1004,7 @@ def test_remote_import_rolls_back_a_mapping_published_before_caller_interruption
 
 
 def test_direct_import_release_publishes_completion_before_caller_interruption(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
     imported = _make_remote_import_test_handle(worker, owner)
 
@@ -1196,8 +1046,7 @@ def test_direct_import_release_publishes_completion_before_caller_interruption(m
 
 
 def test_concurrent_direct_import_releases_send_one_rpc(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
     imported = _make_remote_import_test_handle(worker, owner)
 
@@ -1241,8 +1090,7 @@ def test_concurrent_direct_import_releases_send_one_rpc(monkeypatch):
 
 
 def test_concurrent_direct_owner_frees_send_one_rpc(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
 
     class FakeRemoteWorker:
@@ -1284,8 +1132,7 @@ def test_concurrent_direct_owner_frees_send_one_rpc(monkeypatch):
 
 
 def test_owner_free_is_durably_published_before_rpc():
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
 
     class FakeRemoteWorker:
@@ -1307,8 +1154,7 @@ def test_owner_free_is_durably_published_before_rpc():
 
 
 def test_failed_owner_free_can_be_retried_explicitly():
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
 
     class FakeRemoteWorker:
@@ -1337,8 +1183,7 @@ def test_failed_owner_free_can_be_retried_explicitly():
 
 
 def test_owner_free_flush_cannot_miss_half_published_debt(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
     slot_ref_token = owner._acquire_slot_ref()
     mark_entered = threading.Event()
@@ -1410,8 +1255,7 @@ def test_owner_free_flush_cannot_miss_half_published_debt(monkeypatch):
 
 
 def test_import_release_flush_cannot_observe_half_published_state(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
     imported = _make_remote_import_test_handle(worker, owner)
     mark_entered = threading.Event()
@@ -1487,8 +1331,7 @@ def test_import_release_flush_cannot_observe_half_published_state(monkeypatch):
 
 
 def test_import_release_reply_loss_is_poisoned_and_never_replayed():
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner, _exported = _make_remote_import_test_values(worker)
     imported = _make_remote_import_test_handle(worker, owner)
 
@@ -1519,8 +1362,8 @@ def test_import_release_reply_loss_is_poisoned_and_never_replayed():
 
 
 def test_remote_import_rejects_cross_worker_or_stale_export():
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
+    worker = _direct_worker()
+    (worker_id,) = worker._mpi_direct_worker_ids
 
     owner = _remote_allocation(worker)
 
@@ -1561,8 +1404,7 @@ def test_remote_pending_free_is_retained_when_control_fails():
         def remote_free(self, *args):
             raise RuntimeError("free failed")
 
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
+    worker = _direct_worker()
     owner = _remote_allocation(worker)
     owner._mark_released()
     worker._worker = FailingRemoteWorker()  # type: ignore[assignment]
@@ -1576,51 +1418,6 @@ def test_remote_pending_free_is_retained_when_control_fails():
         worker._flush_pending_remote_frees()
 
     assert worker._pending_remote_buffer_frees == [owner]
-
-
-def test_remote_dispatcher_manifest_rejects_hashid_target_mismatch():
-    manifest = {
-        "remote_task_dispatcher": [
-            {
-                "hashid": "sha256:" + "0" * 64,
-                "kind": "PYTHON_IMPORT",
-                "target_registry": "REMOTE_TASK_DISPATCHER",
-                "target": _REMOTE_NOOP_ORCH_TARGET,
-            }
-        ]
-    }
-
-    with pytest.raises(ValueError, match="hashid"):
-        _install_manifest_dispatcher_registry(manifest)
-
-
-def test_remote_dispatcher_manifest_rejects_malformed_hashid():
-    manifest = {
-        "remote_task_dispatcher": [
-            {
-                "hashid": "sha256:ABC",
-                "kind": "PYTHON_IMPORT",
-                "target_registry": "REMOTE_TASK_DISPATCHER",
-                "target": "tests.ut.py.test_callable_identity:_remote_noop_orch",
-            }
-        ]
-    }
-
-    with pytest.raises(ValueError, match="HASHID_FORMAT_INVALID"):
-        _install_manifest_dispatcher_registry(manifest)
-
-
-def test_remote_dispatcher_manifest_rejects_duplicate_hashid():
-    entry = {
-        "hashid": _REMOTE_NOOP_ORCH_HASHID,
-        "kind": "PYTHON_IMPORT",
-        "target_registry": "REMOTE_TASK_DISPATCHER",
-        "target": _REMOTE_NOOP_ORCH_TARGET,
-    }
-    manifest = {"remote_task_dispatcher": [entry, dict(entry)]}
-
-    with pytest.raises(ValueError, match="duplicate hashid"):
-        _install_manifest_dispatcher_registry(manifest)
 
 
 def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
@@ -1647,8 +1444,8 @@ def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
         def close(self):
             self.calls.append(("close",))
 
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
+    worker = _direct_worker()
+    (worker_id,) = worker._mpi_direct_worker_ids
     fake = FakeRemoteCWorker()
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
@@ -1687,176 +1484,42 @@ def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
         worker.close()
 
 
-def _l3_with_mpi_chip():
-    worker = Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-    topology = worker_mod.MpiDirectTopology.from_dict(
-        {
-            "controller_level": 3,
-            "controller_host": "192.0.2.1",
-            "controller_platform": "a2a3sim",
-            "executor_ranks": [
-                {"rank": 1, "worker_id": 0, "host": "192.0.2.2", "level": 2, "platform": "a2a3sim", "device_ids": [0]}
-            ],
-        }
-    )
-    hub = worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
-    (remote_id,) = worker._configure_mpi_direct(topology, 1, hub, start_progress=lambda: None)
-    return worker, remote_id
-
-
-@pytest.mark.parametrize("operation", ["register", "unregister"])
-@pytest.mark.parametrize("kind", ["chip", "nested_python"])
-def test_remote_registry_serializes_same_digest(operation, kind, monkeypatch):
-    prepared_event = threading.Event()
-    allow_commit = threading.Event()
-    contender_reached = threading.Event()
-    contender_blocked = threading.Event()
-    contender_id = None
-    controls = []
-
-    def record_control(name):
-        controls.append(name)
-        if threading.get_ident() == contender_id:
-            contender_reached.set()
-
-    class FakeRemoteRegistry:
-        def __init__(self):
-            self.prepared = set()
-            self.ref_count = 0
-            self.pause_prepare = False
-
-        def remote_prepare_register(self, worker_id, _registry, _kind, _payload, digest):
-            record_control("prepare")
-            assert digest not in self.prepared, "overlapping prepares for the same digest"
-            self.prepared.add(digest)
-            if self.pause_prepare:
-                self.pause_prepare = False
-                prepared_event.set()
-                assert allow_commit.wait(5)
-            return _FakeRemoteControlResult(worker_id)
-
-        def remote_commit_register(self, worker_id, _registry, _kind, digest):
-            record_control("commit")
-            self.prepared.remove(digest)
-            self.ref_count += 1
-            return _FakeRemoteControlResult(worker_id)
-
-        def remote_unregister(self, worker_id, _registry, _kind, digest):
-            record_control("unregister")
-            self.prepared.discard(digest)
-            self.ref_count -= 1
-            return _FakeRemoteControlResult(worker_id)
-
-        def remote_abort_register(self, worker_id, _registry, _kind, digest):
-            self.prepared.discard(digest)
-            return _FakeRemoteControlResult(worker_id)
-
-        def broadcast_register_all(self, *_args):
-            raise AssertionError("Direct MPI must not broadcast mailbox registration")
-
-        def broadcast_unregister_all(self, *_args):
-            raise AssertionError("Direct MPI must not broadcast mailbox unregistration")
-
-    if kind == "chip":
-        worker, _ = _l3_with_mpi_chip()
-        target = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    else:
-        worker = Worker(level=4, deployment={"children": [{"num_sub_workers": 1}]})
-        assert worker._nested_mpi_subworker_parents() == (0,)
-        target = len
-    fake = FakeRemoteRegistry()
-    worker._worker = fake  # type: ignore[assignment]
+def _ready_chip_worker(transport):
+    devices = [WorkerSpec(2, device_id=i) for i in range(2)]
+    worker = Worker(WorkerSpec(3, children=devices), transport=transport, platform="a2a3sim")
+    native = MagicMock()
+    native.broadcast_control_all.return_value = [_FakeRemoteControlResult(0)]
+    worker._worker = native
     worker._lifecycle = worker_mod._Lifecycle.READY
-    previous = worker.register(target) if operation == "unregister" else None
-    controls.clear()
-    guard_for_digest = worker._callable_transaction_lock
-
-    @contextlib.contextmanager
-    def observe_guard(digest):
-        lock = guard_for_digest(digest)
-        if threading.get_ident() != contender_id:
-            with lock:
-                yield
-            return
-        if lock.acquire(blocking=False):
-            lock.release()
-        else:
-            contender_blocked.set()
-        contender_reached.set()
-        with lock:
-            yield
-
-    monkeypatch.setattr(worker, "_callable_transaction_lock", observe_guard)
-
-    def compete():
-        nonlocal contender_id
-        contender_id = threading.get_ident()
-        if previous is not None:
-            worker.unregister(previous)
-            return None
-        return worker.register(target)
-
-    fake.pause_prepare = True
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(worker.register, target)
-        try:
-            assert prepared_event.wait(5)
-            second = executor.submit(compete)
-            assert contender_reached.wait(5)
-        finally:
-            allow_commit.set()
-        registered = first.result(timeout=5)
-        other = second.result(timeout=5)
-
-    expected = (
-        ["prepare", "commit", "prepare", "commit"] if operation == "register" else ["prepare", "commit", "unregister"]
-    )
-    assert controls == expected
-    assert contender_blocked.is_set()
-    assert not fake.prepared
-    assert registered.digest not in worker._uncertain_hashids
-    assert fake.ref_count == (2 if operation == "register" else 1)
-    worker.unregister(registered)
-    if other is not None:
-        assert other.digest == registered.digest
-        worker.unregister(other)
-    assert fake.ref_count == 0
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    return worker, native, chip
 
 
 @pytest.mark.parametrize("failure", ["payload", "prepare", "commit"])
 def test_remote_chip_registration_failure_rolls_back_provisional_handle(failure, monkeypatch):
-    worker, remote_id = _l3_with_mpi_chip()
-    native = MagicMock()
-    result = _FakeRemoteControlResult(remote_id)
-    native.broadcast_register_all.return_value = []
-    native.remote_prepare_register.return_value = result
-    native.remote_commit_register.return_value = result
-    native.remote_abort_register.return_value = result
-    worker._worker = native
-    worker._lifecycle = worker_mod._Lifecycle.READY
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    existing = worker.register(chip)
+    worker, native, chip = _ready_chip_worker("mpi")
+    existing = worker.register(chip, children=[worker.topology.workers[0]])
     digest = existing.digest
     native.reset_mock()
-
     if failure == "payload":
         error = ValueError
         monkeypatch.setattr(worker, "_mpi_chip_payload", MagicMock(side_effect=ValueError("payload failed")))
     else:
         error = KeyboardInterrupt
-        transport = native.remote_prepare_register if failure == "prepare" else native.remote_commit_register
-        transport.side_effect = KeyboardInterrupt
+        control = native.remote_prepare_register if failure == "prepare" else native.remote_commit_register
+        control.side_effect = KeyboardInterrupt
 
     with pytest.raises(error):
         worker.register(chip)
 
     assert worker._live_handles == {existing._handle_id: digest}
     assert worker._identity_registry[digest].ref_count == 1
+    native.remote_unregister.assert_not_called()
     if failure == "payload":
         native.remote_prepare_register.assert_not_called()
         native.remote_abort_register.assert_not_called()
     else:
-        native.remote_abort_register.assert_called_once_with(remote_id, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
+        native.remote_abort_register.assert_called_once_with(1, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
     if failure == "commit":
         assert digest in worker._uncertain_hashids
     else:
@@ -1894,14 +1557,13 @@ def _race_registry_calls(worker, monkeypatch, first, second):
 
 
 def test_remote_orch_registration_during_final_release_reinstalls_dispatcher(monkeypatch):
-    worker = _attached_mpi_l4()
-    target = RemoteCallable(_REMOTE_NOOP_ORCH_TARGET)
-    old = worker.register(target, workers=[0])
+    worker = _direct_worker()
+    target = _REMOTE_NOOP_ORCH_TARGET
     native = MagicMock()
-    native.remote_prepare_register.return_value = _FakeRemoteControlResult(0)
-    native.remote_commit_register.return_value = _FakeRemoteControlResult(0)
     worker._worker = native
     worker._lifecycle = worker_mod._Lifecycle.READY
+    old = worker.register(target, kind="orch", level=3)
+    native.reset_mock()
 
     def release(pause):
         def unregister(*_args):
@@ -1911,7 +1573,7 @@ def test_remote_orch_registration_during_final_release_reinstalls_dispatcher(mon
         native.remote_unregister.side_effect = unregister
         worker.unregister(old)
 
-    new = _race_registry_calls(worker, monkeypatch, release, lambda: worker.register(target, workers=[0]))
+    new = _race_registry_calls(worker, monkeypatch, release, lambda: worker.register(target, kind="orch", level=3))
     native.remote_prepare_register.assert_called_once()
     native.remote_commit_register.assert_called_once()
     assert worker._resolve_handle(new).digest == old.digest
@@ -1923,25 +1585,22 @@ def test_remote_orch_registration_during_final_release_reinstalls_dispatcher(mon
 def test_pending_sub_registration_cannot_release_last_reference_of_a_queued_run(monkeypatch, transport, require_mpi):
     if transport == "mpi":
         require_mpi(native=True, default_mpich=True)
-    with Worker(level=3, num_sub_workers=1, platform="a2a3sim", l2_transport=transport) as worker:
-        handle = worker.register(_py_target)
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport=transport, platform="a2a3sim") as worker:
+        handle = worker.register(_py_target, kind="sub")
         worker.init()
         predecessor = worker.submit(worker.register(lambda *_: None, kind="orch"))
         queued = worker.submit(
             worker.register(lambda orch, *_: orch.submit_sub(handle), kind="orch"), success_predecessor=predecessor
         )
-        broadcast = worker._broadcast_py_control_results
 
         def duplicate(pause):
-            def fail_register(worker_types, sub_cmd, **kwargs):
-                if sub_cmd == worker_mod._CTRL_PY_REGISTER:
-                    pause()
-                    raise RuntimeError("child registration failed")
-                return broadcast(worker_types, sub_cmd, **kwargs)
+            def fail_register(registration, owner, *, deadline):
+                pause()
+                raise RuntimeError("child registration failed")
 
-            monkeypatch.setattr(worker, "_broadcast_py_control_results", fail_register)
+            monkeypatch.setattr(worker_mod.Registration, "publish", fail_register)
             with pytest.raises(RuntimeError, match="child registration failed"):
-                worker.register(_py_target)
+                worker.register(_py_target, kind="sub")
 
         try:
             with pytest.raises(RuntimeError, match="unretired run"):
@@ -1952,9 +1611,9 @@ def test_pending_sub_registration_cannot_release_last_reference_of_a_queued_run(
 
 
 def test_rejected_submission_does_not_hold_unused_callable_until_wait():
-    with Worker(level=3, num_sub_workers=2, l2_transport="mailbox") as worker:
-        rejected = worker.register(lambda args: None, workers=[0])
-        submitted = worker.register(lambda args: None, workers=[1])
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]), transport="mailbox") as worker:
+        rejected = worker.register(lambda args: None, children=[worker.topology.subworkers[0]])
+        submitted = worker.register(lambda args: None, children=[worker.topology.subworkers[1]])
         worker.init()
 
         def dispatch(orch, args, cfg):
@@ -1974,535 +1633,82 @@ def test_rejected_submission_does_not_hold_unused_callable_until_wait():
 
 @pytest.mark.parametrize("transport", ["mpi", "mailbox"])
 def test_interrupted_chip_unregister_blocks_reuse_and_finishes_other_targets(transport):
-    worker = Worker(level=3, device_ids=[0, 1], platform="a2a3sim", l2_transport=transport)
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    worker, native, chip = _ready_chip_worker(transport)
     handle = worker.register(chip)
-    native = MagicMock()
-    native.broadcast_unregister_all.side_effect = KeyboardInterrupt
+    native.reset_mock()
     native.remote_unregister.side_effect = [KeyboardInterrupt, _FakeRemoteControlResult(1)]
-    worker._worker = native
-    worker._lifecycle = worker_mod._Lifecycle.READY
-
+    native.broadcast_control_all.side_effect = [KeyboardInterrupt, [_FakeRemoteControlResult(1)]]
     with pytest.raises(KeyboardInterrupt):
         worker.unregister(handle)
     if transport == "mpi":
         assert [call.args[0] for call in native.remote_unregister.call_args_list] == [0, 1]
+    else:
+        assert [call.kwargs["workers"] for call in native.broadcast_control_all.call_args_list] == [[0], [1]]
     with pytest.raises(KeyError, match="not live"):
         worker.unregister(handle)
     with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
         worker.register(chip)
 
 
-@pytest.mark.parametrize("phase", ["duplicate", "rollback"])
-def test_interrupted_mailbox_chip_install_blocks_unconfirmed_reuse(phase):
-    worker = Worker(level=3, device_ids=[0, 1], platform="a2a3sim", l2_transport="mailbox")
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    native = MagicMock()
-    if phase == "duplicate":
-        worker.register(chip)
-        native.broadcast_register_all.side_effect = KeyboardInterrupt
-    else:
-        native.broadcast_register_all.return_value = [
-            _FakeRemoteControlResult(0),
-            _FakeRemoteControlResult(1, ok=False, error_message="registration failed"),
-        ]
-        native.control_digest_only.side_effect = KeyboardInterrupt
-    worker._worker = native
-    worker._lifecycle = worker_mod._Lifecycle.READY
-
-    with pytest.raises(KeyboardInterrupt):
-        worker.register(chip)
-    native.broadcast_unregister_all.assert_not_called()
-    native.broadcast_register_all.side_effect = None
-    native.broadcast_register_all.return_value = []
-    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker.register(chip)
-
-
-def test_mpi_chip_unregister_reports_each_unconfirmed_target(capsys):
-    worker = Worker(level=3, device_ids=[0, 1], platform="a2a3sim", l2_transport="mpi")
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+@pytest.mark.parametrize("transport", ["mailbox", "mpi"])
+def test_chip_unregister_reports_each_unconfirmed_target(transport, capsys):
+    worker, native, chip = _ready_chip_worker(transport)
     handle = worker.register(chip)
-    native = MagicMock()
-    native.remote_unregister.side_effect = [
-        _FakeRemoteControlResult(0, ok=False, error_message="release rejected"),
-        RuntimeError("reply lost"),
-    ]
-    worker._worker = native
-    worker._lifecycle = worker_mod._Lifecycle.READY
+    rejected = _FakeRemoteControlResult(0, False, "release rejected")
+    native.remote_unregister.side_effect = [rejected, RuntimeError("reply lost")]
+    native.broadcast_control_all.side_effect = [[rejected], RuntimeError("reply lost")]
     worker.unregister(handle)
     warning = capsys.readouterr().err
-    assert "NEXT_LEVEL[0]: release rejected" in warning
-    assert "NEXT_LEVEL[1]: RuntimeError: reply lost" in warning
+    assert "chip 0:" in warning and "release rejected" in warning
+    assert "chip 1: RuntimeError: reply lost" in warning
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
 
 
-def test_local_chip_unregister_error_blocks_reregistration(capsys):
-    worker = Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim")
+@pytest.mark.parametrize("failure", ["prepare", "commit"])
+def test_remote_orch_registration_rolls_back_after_lost_reply(failure):
+    worker = _direct_worker(2)
     native = MagicMock()
-    native.broadcast_register_all.return_value = []
-    native.broadcast_unregister_all.side_effect = RuntimeError("local chip unregister failed")
     worker._worker = native
     worker._lifecycle = worker_mod._Lifecycle.READY
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-
-    first = worker.register(chip)
-    worker.unregister(first)
-    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker.register(chip)
-
-    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker._unregister_inner_chip(first.digest, None)
-    assert native.broadcast_register_all.call_count == 1
-    assert "local chip unregister failed" in capsys.readouterr().err
-
-
-def test_remote_register_prepare_exception_marks_hash_uncertain():
-    class FailingPrepareWorker:
-        def remote_prepare_register(self, *args):
-            raise RuntimeError("prepare transport failed")
-
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
-    worker._lifecycle = worker_mod._Lifecycle.READY
-    worker._worker = FailingPrepareWorker()  # type: ignore[assignment]
-    digest = hashid_to_digest(_REMOTE_NOOP_ORCH_HASHID)
-
-    with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE.*prepare transport failed"):
-        worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[worker_id])
-
-    assert digest in worker._uncertain_hashids
-
-
-def test_remote_register_commit_exception_aborts_prepared_and_marks_uncertain():
-    class FailingCommitWorker:
-        def __init__(self):
-            self.aborted = []
-
-        def remote_prepare_register(self, worker_id, *args):
-            return _FakeRemoteControlResult(worker_id)
-
-        def remote_commit_register(self, *args):
-            raise RuntimeError("commit transport failed")
-
-        def remote_abort_register(self, worker_id, *args):
-            self.aborted.append(worker_id)
-            return _FakeRemoteControlResult(worker_id)
-
-    fake = FailingCommitWorker()
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
-    worker._lifecycle = worker_mod._Lifecycle.READY
-    worker._worker = fake  # type: ignore[assignment]
-    digest = hashid_to_digest(_REMOTE_NOOP_ORCH_HASHID)
-
-    with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE.*commit transport failed"):
-        worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[worker_id])
-
-    assert fake.aborted == [worker_id]
-    assert digest in worker._uncertain_hashids
-
-
-def _attached_mpi_l4():
-    worker = Worker(level=4, num_sub_workers=0)
-    topology = worker_mod.build_l4_mpi_topology(
-        {"children": [{"device_ids": [0]}, {"num_sub_workers": 1}, {"device_ids": [1]}]}, platform="a2a3sim"
-    )
-    worker._configure_mpi_direct(
-        worker_mod.MpiDirectTopology.from_dict(topology), 1, worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
-    )
-    return worker
-
-
-def _l4_with_failed_chip_cleanup(transport, *, rollback, failed_workers=(0,)):
-    native = MagicMock()
-    results = [
-        _FakeRemoteControlResult(worker_id, ok=worker_id not in failed_workers, error_message="cleanup failed")
-        for worker_id in (0, 2)
-    ]
-    if transport == "mpi":
-        worker = _attached_mpi_l4()
-        task = worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[0, 2])
-        native.remote_prepare_register.return_value = _FakeRemoteControlResult(0)
-        native.remote_commit_register.side_effect = [_FakeRemoteControlResult(0), RuntimeError("lost reply")]
-        native.remote_unregister.side_effect = results
-    else:
-        worker = Worker(level=4, num_sub_workers=0)
-        for devices in ([0], [], [1]):
-            worker.add_worker(Worker(level=3, device_ids=devices, platform="a2a3sim"))
-        task = worker.register(lambda orch, args, cfg: None)
-        worker._mailbox_chip_targets = (0, 2)
-        native.broadcast_control_all.side_effect = [RuntimeError("lost reply"), results] if rollback else [results]
-
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    registered = None if rollback else worker.register(chip)
-    worker._nested_chip_targets = frozenset((0, 2))
-    worker._worker = native
-    worker._lifecycle = worker_mod._Lifecycle.READY
-    scheduler = MagicMock()
-    scheduler._begin_run.return_value = 1
-    worker._orch = Orchestrator(scheduler, worker)
-
-    def isolate():
-        if registered is not None:
-            worker.unregister(registered)
-        else:
-            with pytest.raises(RuntimeError, match="lost reply"):
-                worker.register(chip)
-
-    return worker, scheduler, task, chip, isolate
-
-
-@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
-@pytest.mark.parametrize("rollback", [False, True], ids=["unregister", "rollback"])
-def test_l4_interrupted_isolation_finishes_chip_cleanup(monkeypatch, transport, rollback, caplog):
-    worker, scheduler, task, chip, isolate = _l4_with_failed_chip_cleanup(transport, rollback=rollback)
-    lock = worker._scheduler_admission_lock
-    assert isinstance(worker._worker, MagicMock)
-    cleanup = worker._worker.remote_unregister if transport == "mpi" else worker._worker.broadcast_control_all
-
-    class InterruptOnce:
-        interrupted = False
-
-        def __enter__(self):
-            if not self.interrupted:
-                cleanup.assert_called()
-                self.interrupted = True
-                raise KeyboardInterrupt
-            lock.acquire()
-
-        def __exit__(self, *_exc):
-            lock.release()
-
-    monkeypatch.setattr(worker, "_scheduler_admission_lock", InterruptOnce())
-    with caplog.at_level("ERROR", logger="simpler"), pytest.raises(KeyboardInterrupt):
-        isolate()
-    assert "NEXT_LEVEL[0]: cleanup failed" in caplog.text
-    if transport == "mpi":
-        assert [call.args[0] for call in cleanup.call_args_list] == [0, 2]
-    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker.register(chip)
-
-    def graph(orch, args, cfg):
-        with pytest.raises(RuntimeError, match="worker 0 is unavailable"):
-            orch.submit_next_level(task, TaskArgs(), worker=0)
-        orch.submit_next_level(task, TaskArgs(), worker=2)
-
-    worker.run(worker.register(graph, kind="orch"))
-    scheduler.submit_next_level.assert_called_once()
-
-
-@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
-def test_l4_rollback_reports_all_failed_chip_targets(transport, caplog):
-    _, _, _, _, isolate = _l4_with_failed_chip_cleanup(transport, rollback=True, failed_workers=(0, 2))
-    with caplog.at_level("ERROR", logger="simpler"):
-        isolate()
-    assert "NEXT_LEVEL[0]" in caplog.text
-    assert "NEXT_LEVEL[2]" in caplog.text
-
-
-def test_l3_mailbox_rollback_reports_cleanup_error(caplog):
-    worker = Worker(level=3, device_ids=[0], platform="a2a3sim", l2_transport="mailbox")
-    native = MagicMock()
-    native.broadcast_register_all.side_effect = RuntimeError("lost reply")
-    native.broadcast_unregister_all.return_value = ["NEXT_LEVEL[0]: cleanup timeout"]
-    worker._worker = native
-    worker._lifecycle = worker_mod._Lifecycle.READY
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    with caplog.at_level("ERROR", logger="simpler"), pytest.raises(RuntimeError, match="lost reply"):
-        worker.register(chip)
-    assert "NEXT_LEVEL[0]: cleanup timeout" in caplog.text
-    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker.register(chip)
-
-
-def test_l4_mailbox_rollback_exception_keeps_registration_error(caplog):
-    worker, _, _, chip, isolate = _l4_with_failed_chip_cleanup("mailbox", rollback=True)
-    assert isinstance(worker._worker, MagicMock)
-    worker._worker.broadcast_control_all.side_effect = [RuntimeError("lost reply"), RuntimeError("cleanup timeout")]
-    with caplog.at_level("ERROR", logger="simpler"):
-        isolate()
-    for worker_id in (0, 2):
-        assert f"NEXT_LEVEL[{worker_id}]: RuntimeError: cleanup timeout" in caplog.text
-    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker.register(chip)
-
-
-@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
-@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
-@pytest.mark.parametrize("rollback", [False, True], ids=["unregister", "rollback"])
-def test_l4_rejects_child_isolated_during_submission(monkeypatch, transport, group, rollback):
-    worker, scheduler, task, _, isolate = _l4_with_failed_chip_cleanup(transport, rollback=rollback)
-    prepare = worker._prepare_child_resources
-
-    def prepare_then_isolate(args, worker_id, local_mappings, **kwargs):
-        prepare(args, worker_id, local_mappings, **kwargs)
-        if worker_id == 0:
-            executor.submit(isolate).result(timeout=5)
-
-    def graph(orch, args, cfg):
-        with pytest.raises(RuntimeError, match="worker 0 is unavailable"):
-            if group:
-                orch.submit_next_level_group(task, [TaskArgs(), TaskArgs()], workers=[0, 2])
-            else:
-                orch.submit_next_level(task, TaskArgs(), worker=0)
-        scheduler.submit_next_level_group.assert_not_called()
-        scheduler.submit_next_level.assert_not_called()
-        orch.submit_next_level(task, TaskArgs(), worker=2)
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        monkeypatch.setattr(worker, "_prepare_child_resources", prepare_then_isolate)
-        worker.run(worker.register(graph, kind="orch"))
-    scheduler.submit_next_level.assert_called_once()
-
-
-@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
-@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
-def test_l4_rollback_waits_for_native_submission(monkeypatch, transport, group):
-    worker, scheduler, task, _, isolate = _l4_with_failed_chip_cleanup(transport, rollback=True)
-    lock = worker._scheduler_admission_lock
-    contended = threading.Event()
-
-    class ObservedLock:
-        def __enter__(self):
-            if not lock.acquire(blocking=False):
-                contended.set()
-                lock.acquire()
-
-        def __exit__(self, *_exc):
-            lock.release()
-
-    def submit(*_args):
-        start_rollback.set()
-        assert contended.wait(5), "rollback did not wait for native submission"
-        worker._require_child_available(0)
-
-    def graph(orch, args, cfg):
-        if group:
-            orch.submit_next_level_group(task, [TaskArgs(), TaskArgs()], workers=[0, 2])
-        else:
-            orch.submit_next_level(task, TaskArgs(), worker=0)
-
-    def rollback():
-        assert start_rollback.wait(5)
-        isolate()
-
-    start_rollback = threading.Event()
-    monkeypatch.setattr(worker, "_scheduler_admission_lock", ObservedLock())
-    scheduler.submit_next_level.side_effect = scheduler.submit_next_level_group.side_effect = submit
-    root_entry = worker.register(graph, kind="orch")
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(rollback)
-        worker.run(root_entry)
-        pending.result(timeout=5)
-    with pytest.raises(RuntimeError, match="worker 0 is unavailable"):
-        worker.run(root_entry)
-
-
-@pytest.mark.parametrize("failure", ["unregister", "rollback", "interrupt"])
-def test_attached_l4_isolates_unconfirmed_chip_cleanup(failure):
-    worker = _attached_mpi_l4()
-    native = MagicMock()
-    native.broadcast_register_all.side_effect = AssertionError("unexpected mailbox registration")
-    native.broadcast_unregister_all.side_effect = AssertionError("unexpected mailbox unregistration")
-    native.remote_prepare_register.return_value = _FakeRemoteControlResult(0)
-    native.remote_commit_register.return_value = _FakeRemoteControlResult(0)
-
-    def release(worker_id, _registry, _kind, digest):
-        if worker_id == 0 and failure == "interrupt":
-            raise KeyboardInterrupt
-        return _FakeRemoteControlResult(worker_id, ok=worker_id != 0, error_message="cleanup failed")
-
-    native.remote_unregister.side_effect = release
-    task = worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[0, 2])
-    worker._worker = native
-    worker._lifecycle = worker_mod._Lifecycle.READY
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    digest = worker_mod._build_callable_registration(worker, chip).digest
-    if failure == "rollback":
-        native.remote_commit_register.side_effect = [_FakeRemoteControlResult(0), RuntimeError("lost reply")]
-        with pytest.raises(RuntimeError, match="lost reply"):
-            worker.register(chip)
-    else:
-        handle = worker.register(chip)
-        if failure == "interrupt":
-            with pytest.raises(KeyboardInterrupt):
-                worker.unregister(handle)
-        else:
-            worker.unregister(handle)
-        with pytest.raises(KeyError, match="is not live"):
-            worker._resolve_handle(handle)
-
-    # The second COMMIT may have taken effect even if its reply was lost.
-    assert [call.args for call in native.remote_unregister.call_args_list] == [
-        (worker_id, "INNER_L3_WORKER", "CHIP_CALLABLE", digest) for worker_id in (0, 2)
-    ]
-    assert digest not in worker._identity_registry
-    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker.register(chip)
-    assert native.remote_prepare_register.call_count == 2
-
-    # The dispatcher may look up any chip digest inside the L3.
-    scheduler = MagicMock()
-    orch = Orchestrator(scheduler, worker=worker)
-    with pytest.raises(RuntimeError, match="worker 0"):
-        orch.submit_next_level(task, TaskArgs(), worker=0)
-    with pytest.raises(RuntimeError, match="worker 0"):
-        orch.submit_next_level_group(task, [TaskArgs(), TaskArgs()], workers=[2, 0])
-    scheduler.submit_next_level_group.assert_not_called()
-    orch.submit_next_level(task, TaskArgs(), worker=2)
-    scheduler.submit_next_level.assert_called_once()
-
-
-@pytest.mark.parametrize("startup", [True, False])
-def test_attached_l4_aborts_prepare_without_releasing_installed_chips(startup):
-    worker = _attached_mpi_l4()
-    native = MagicMock()
-
-    def prepare(worker_id, _registry, _kind, payload, digest):
-        assert payload[0] == int(startup)
-        if not startup:
-            assert worker._callable_transaction_lock(digest).locked()
-        if worker_id == 2:
-            raise RuntimeError("prepare failed")
-        return _FakeRemoteControlResult(worker_id)
-
-    native.remote_prepare_register.side_effect = prepare
-    native.remote_abort_register.return_value = _FakeRemoteControlResult(0)
-    worker._worker = native
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    if startup:
-        worker.register(chip)
-    else:
-        worker._lifecycle = worker_mod._Lifecycle.READY
-    with pytest.raises(RuntimeError, match="prepare failed"):
-        if startup:
-            worker._startup_deadline = worker_mod._monotonic() + 30
-            worker._publish_initial_mpi_direct_callables()
-        else:
-            worker.register(chip)
-    native.remote_commit_register.assert_not_called()
-    native.remote_unregister.assert_not_called()
-    assert [call.args[0] for call in native.remote_abort_register.call_args_list] == [0, 2]
+    failed = native.remote_prepare_register if failure == "prepare" else native.remote_commit_register
+    failed.side_effect = [_FakeRemoteControlResult(0), RuntimeError("reply lost")]
+    with pytest.raises(RuntimeError, match="reply lost"):
+        worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
+    # A dispatcher can safely release an attempted commit by key. A prepare
+    # interruption instead aborts all staged entries before any commit.
+    cleanup = native.remote_abort_register if failure == "prepare" else native.remote_unregister
+    assert [call.args[0] for call in cleanup.call_args_list] == [0, 1]
+    assert not worker._live_handles
+    assert not worker._direct_registrations
     assert not worker._uncertain_hashids
 
 
-def test_declared_l4_releases_chip_registry_on_last_handle():
-    worker = Worker(
-        level=4,
-        platform="a2a3sim",
-        deployment={"children": [{"device_ids": [0]}, {"num_sub_workers": 1}, {"role": "subworker"}]},
-    )
-    native = MagicMock()
-    active = set()
-    prepared = set()
-
-    def prepare(worker_id, registry, kind, _payload, digest):
-        assert worker_id == 0
-        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
-        assert digest not in active
-        prepared.add(digest)
-        return _FakeRemoteControlResult(worker_id)
-
-    def commit(worker_id, registry, kind, digest):
-        assert worker_id == 0
-        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
-        prepared.remove(digest)
-        active.add(digest)
-        return _FakeRemoteControlResult(worker_id)
-
-    def unregister(worker_id, registry, kind, digest):
-        assert worker_id == 0
-        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
-        active.remove(digest)
-        return _FakeRemoteControlResult(worker_id)
-
-    native.remote_prepare_register.side_effect = prepare
-    native.remote_commit_register.side_effect = commit
-    native.remote_unregister.side_effect = unregister
-    native.broadcast_register_all.side_effect = AssertionError("MPI L3 does not accept mailbox registration")
-    native.broadcast_unregister_all.side_effect = AssertionError("MPI L3 does not accept mailbox unregistration")
-    initial = ChipCallable.build(signature=[], func_name="initial", binary=b"\x01", children=[])
-    dynamic = ChipCallable.build(signature=[], func_name="dynamic", binary=b"\x02", children=[])
-    first = worker.register(initial)
-    duplicate = worker.register(initial)
-    worker._worker = native
-    worker._startup_deadline = worker_mod._monotonic() + 30
-    worker._publish_initial_mpi_direct_callables()
-    worker._lifecycle = worker_mod._Lifecycle.READY
-    worker.unregister(first)
-    assert active == {first.digest}
-    worker.unregister(duplicate)
-    assert not active
-
-    handle = worker.register(dynamic)
-    alias = worker.register(dynamic)
-    assert active == {handle.digest}
-    worker.unregister(handle)
-    assert active == {alias.digest}
-    worker.unregister(alias)
-    assert not active and not prepared
-
-
-def test_initial_mpi_direct_register_rollback_aborts_only_uncommitted_workers():
-    class FailingCommitWorker:
-        def __init__(self):
-            self.aborted = []
-            self.unregistered = []
-
-        def remote_prepare_register(self, worker_id, *args):
-            return _FakeRemoteControlResult(worker_id)
-
-        def remote_commit_register(self, worker_id, *args):
-            return _FakeRemoteControlResult(worker_id, ok=worker_id == 0, error_message="commit failed")
-
-        def remote_abort_register(self, worker_id, *args):
-            self.aborted.append(worker_id)
-            return _FakeRemoteControlResult(worker_id)
-
-        def remote_unregister(self, worker_id, *args):
-            self.unregistered.append(worker_id)
-            return _FakeRemoteControlResult(worker_id)
-
-    worker = Worker(level=4, num_sub_workers=0)
-    hub = worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
-    topology = worker_mod.MpiDirectTopology.from_dict(
-        {
-            "executor_ranks": [
-                {"rank": worker_id + 1, "worker_id": worker_id, "host": "localhost", "platform": "a2a3sim"}
-                for worker_id in range(2)
-            ]
-        }
-    )
-    worker._configure_mpi_direct(topology, 1, hub)
-    worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[0, 1])
-    fake = FailingCommitWorker()
-    worker._worker = fake  # type: ignore[assignment]
-
-    with pytest.raises(RuntimeError, match="commit failed"):
-        worker._startup_deadline = worker_mod._monotonic() + 30
-        worker._publish_initial_mpi_direct_callables()
-
-    assert fake.aborted == [1]
-    assert fake.unregistered == [0]
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_l3_mailbox_rollback_isolates_unconfirmed_registration(interrupted):
+    worker, native, chip = _ready_chip_worker("mailbox")
+    cleanup = KeyboardInterrupt() if interrupted else RuntimeError("cleanup timeout")
+    native.broadcast_control_all.side_effect = [RuntimeError("lost reply"), cleanup]
+    with pytest.raises(
+        KeyboardInterrupt if interrupted else RuntimeError, match=None if interrupted else "lost reply.*cleanup timeout"
+    ):
+        worker.register(chip)
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
 
 
 def test_remote_unregister_exception_is_best_effort_and_marks_uncertain():
-    class FailingUnregisterWorker:
-        def remote_unregister(self, *args):
-            raise RuntimeError("unregister transport failed")
-
-    worker = Worker(level=4, num_sub_workers=0)
-    (worker_id,) = _configure_direct_workers(worker)
-    handle = worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[worker_id])
+    worker = _direct_worker()
+    native = MagicMock()
+    native.remote_unregister.side_effect = RuntimeError("reply lost")
+    worker._worker = native
     worker._lifecycle = worker_mod._Lifecycle.READY
-    worker._worker = FailingUnregisterWorker()  # type: ignore[assignment]
-
+    handle = worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
     worker.unregister(handle)
-
     assert handle.digest in worker._uncertain_hashids
     assert handle.digest not in worker._identity_registry
     with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-        worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[worker_id])
+        worker.register(_REMOTE_NOOP_ORCH_TARGET, kind="orch", level=3)
 
 
 def test_callable_handle_public_constructor_returns_unbound_handle():
@@ -2520,8 +1726,8 @@ def test_callable_handle_public_constructor_returns_unbound_handle():
 
 
 def test_forged_public_handle_is_rejected_by_worker_apis():
-    worker = Worker(level=3, num_sub_workers=0)
-    real = worker.register(_py_target)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    real = worker.register(_py_target, kind="sub")
     forged = CallableHandle(
         real.hashid,
         cast(CallableKindName, real.kind),
@@ -2537,8 +1743,8 @@ def test_forged_public_handle_is_rejected_by_worker_apis():
 
 
 def test_mutated_handle_fields_are_rejected():
-    worker = Worker(level=3, num_sub_workers=0)
-    handle = worker.register(_py_target)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    handle = worker.register(_py_target, kind="sub")
     try:
         handle.kind = "CHIP_CALLABLE"
         with pytest.raises(RuntimeError, match="CALLABLE_HANDLE_MUTATED"):
@@ -2548,8 +1754,8 @@ def test_mutated_handle_fields_are_rejected():
 
 
 def test_uncertain_cleanup_hashid_blocks_live_handle_resolution():
-    worker = Worker(level=3, num_sub_workers=0)
-    handle = worker.register(_py_target)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    handle = worker.register(_py_target, kind="sub")
     try:
         worker._uncertain_hashids.add(handle.digest)
         with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):

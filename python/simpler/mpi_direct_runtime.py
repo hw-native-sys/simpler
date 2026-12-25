@@ -14,11 +14,9 @@ import argparse
 import base64
 import contextlib
 import ctypes
-import importlib
 import json
 import math
 import os
-import runpy
 import socket
 import struct
 import sys
@@ -26,7 +24,6 @@ import threading
 import time
 import traceback
 from collections import deque
-from ipaddress import IPv4Address
 from pathlib import Path
 from stat import S_ISDIR
 from typing import TYPE_CHECKING, Any, Callable, TypedDict, cast
@@ -34,7 +31,6 @@ from typing import TYPE_CHECKING, Any, Callable, TypedDict, cast
 from ._parent_cancel import SessionCancellation
 from ._runtime_env import unpack_runtime_env
 from ._worker_tree import WorkerPlan, local_worker_ips, validate_local_ips
-from .buffer_export import _ExternalExportsActive
 from .comm_provider import ProviderRegionDrainUnconfirmed
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import (
@@ -75,10 +71,6 @@ class _UnconfirmedExecutorDrain(RuntimeError):
     pass
 
 
-class _MpiDirectCleanupError(RuntimeError):
-    pass
-
-
 class _CommandLoopOptions(TypedDict, total=False):
     cancellation: SessionCancellation | None
     forward_mapped_host: bool
@@ -114,33 +106,8 @@ def _validate_rank_host(topology: MpiDirectTopology, rank: int) -> None:
     local = local_worker_ips(set(hosts))
     validate_local_ips(local)
     host = hosts[rank]
-    if host in local:
-        return
-    try:
-        IPv4Address(host)
-    except ValueError:
-        # Direct MPI also accepts hostnames resolved by the launcher.
-        return
-    raise ValueError(f"MPI rank {rank} host {host} is not assigned to this machine")
-
-
-def _open_fds() -> tuple[tuple[int, tuple[int, int, int]], ...]:
-    fd_dir = Path("/proc/self/fd")
-    if not fd_dir.is_dir():
-        fd_dir = Path("/dev/fd")
-    if not fd_dir.is_dir():
-        raise RuntimeError("direct MPI executor requires /proc/self/fd or /dev/fd for launcher FD isolation")
-    result = []
-    for path in fd_dir.iterdir():
-        if not path.name.isdigit() or int(path.name) < 3:
-            continue
-        fd = int(path.name)
-        try:
-            stat = os.fstat(fd)
-        except OSError:
-            continue
-        result.append((fd, (stat.st_dev, stat.st_ino, stat.st_mode)))
-    return tuple(sorted(result))
+    if host not in local:
+        raise ValueError(f"MPI rank {rank} host {host} is not assigned to this machine")
 
 
 def _import_mpi():
@@ -228,8 +195,8 @@ def _pre_mpi_gate(
     *,
     deadline: float | None = None,
     cleanup: Callable[[], bool] | None = None,
-    join: Callable[[str], None] | None = None,
-) -> float | None:
+    join: Callable[[str], None],
+) -> float:
     deadline = time.monotonic() + float(timeout_s) if deadline is None else deadline
     last_error: BaseException | None = None
     join_started = False
@@ -253,17 +220,15 @@ def _pre_mpi_gate(
                 response = _gate_recv(sock, deadline)
                 if response.get("token") != token:
                     raise RuntimeError("MPI startup gate token mismatch")
-                expected = "go_mpi"
-                if response.get("state") == "go_mpi" and join is not None:
+                if response.get("state") == "go_mpi":
                     join_started = True
                     mpi_port = response.get("mpi_port")
                     if not isinstance(mpi_port, str) or not mpi_port:
-                        raise RuntimeError("external MPI startup gate did not supply a join port")
+                        raise RuntimeError("MPI startup gate did not supply a join port")
                     join(mpi_port)
                     response = _gate_recv(sock, deadline)
                     if response.get("token") != token:
                         raise RuntimeError("MPI startup gate token mismatch")
-                    expected = "initialize_l2"
                 state = response.get("state")
                 if state == "failed" and isinstance(cleanup_timeout := response.get("cleanup_timeout_s"), (int, float)):
                     cleanup_deadline = time.monotonic() + cleanup_timeout
@@ -276,14 +241,12 @@ def _pre_mpi_gate(
                         # An early nonzero rank exit can make the launcher kill peers still cleaning up.
                         with contextlib.suppress(OSError):
                             _gate_recv(sock, cleanup_deadline)
-                if state != expected:
+                if not join_started or state != "initialize_l2":
                     raise RuntimeError(str(response.get("error") or "MPI startup gate rejected rank"))
-                if join_started:
-                    budget = response.get("startup_budget_s")
-                    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 <= budget < math.inf:
-                        raise ValueError("invalid MPI Worker startup budget")
-                    return ready_at + budget
-                return None
+                budget = response.get("startup_budget_s")
+                if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 <= budget < math.inf:
+                    raise ValueError("invalid MPI Worker startup budget")
+                return ready_at + budget
         except (OSError, TimeoutError, ConnectionError) as exc:
             if join_started:
                 raise
@@ -307,99 +270,6 @@ def _receive_frame(MPI, world, source: int, tag: int | None = None):
     return status, bytes(frame)
 
 
-class _ControllerProgress:
-    def __init__(
-        self, MPI, world, hub, health_timeout_s: float = 30.0, *, failure: _RankFailureDrain | None = None
-    ) -> None:
-        self._MPI = MPI
-        self._world = world
-        self._hub = hub
-        self._health_timeout_s = health_timeout_s
-        self._failure = failure
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="simpler-mpi-direct-progress", daemon=True)
-        self._error: BaseException | None = None
-        # An interrupted send's storage remains owned until the supervisor reaps the rank.
-        self._in_flight: list[tuple[Any, int, bytes]] = []
-
-    @property
-    def draining_failure(self) -> bool:
-        return self._failure is not None and self._failure.requested.is_set()
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def stop(self, timeout_s: float) -> None:
-        self._stop.set()
-        self._thread.join(timeout_s)
-        if self._thread.is_alive():
-            if self.draining_failure:
-                raise RuntimeError("MPI progress did not stop during coordinated failure")
-            self._hub.fail("MPI progress thread did not drain before shutdown deadline")
-            # The progress thread may still own MPI_THREAD_SERIALIZED calls.
-            # Rank exit delegates cleanup to the launcher without another MPI call.
-            os._exit(1)
-        if self._error is not None:
-            raise RuntimeError("MPI progress failed") from self._error
-
-    def _run(self) -> None:
-        in_flight = self._in_flight
-        shutdown_pending: dict[int, bytes] = {}
-        try:
-            while not self.draining_failure:
-                remaining: list[tuple[Any, int, bytes]] = []
-                for request, ticket, frame in in_flight:
-                    if request.Test():
-                        self._hub.complete_outbound(ticket)
-                    else:
-                        remaining.append((request, ticket, frame))
-                in_flight[:] = remaining
-
-                outbound = self._hub.poll_outbound(0.0)
-                if outbound is not None:
-                    ticket, target_rank, tag, frame = outbound
-                    frame = bytes(frame)
-                    if int(tag.value) == LIFECYCLE_TAG:
-                        shutdown_pending[int(target_rank)] = frame
-                    request = self._world.Isend(
-                        [frame, self._MPI.BYTE],
-                        dest=int(target_rank),
-                        tag=int(tag.value),
-                    )
-                    in_flight.append((request, int(ticket), frame))
-
-                received = _receive_frame(self._MPI, self._world, self._MPI.ANY_SOURCE)
-                if received is not None:
-                    status, frame = received
-                    source, tag = int(status.Get_source()), int(status.Get_tag())
-                    if tag == LIFECYCLE_TAG and shutdown_pending.get(source) == frame:
-                        # The exact shutdown echo is the last message from this rank,
-                        # after its serialized heartbeat sender has stopped.
-                        del shutdown_pending[source]
-                    else:
-                        self._hub.deliver(source, tag, frame)
-                self._hub.check_health(self._health_timeout_s)
-                if (
-                    self._stop.is_set()
-                    and not in_flight
-                    and not shutdown_pending
-                    and self._hub.pending_frame_bytes == 0
-                ):
-                    return
-        except BaseException as exc:  # noqa: BLE001
-            if self.draining_failure:
-                return
-            self._error = exc
-            with contextlib.suppress(BaseException):
-                self._hub.fail(f"MPI progress failure: {type(exc).__name__}: {exc}")
-            try:
-                traceback.print_exc(file=sys.stderr)
-                sys.stderr.flush()
-                self._world.Abort(1)
-            finally:
-                os._exit(1)
-
-
 def _native_progress_type():
     import _task_interface as native  # noqa: PLC0415
 
@@ -418,7 +288,6 @@ class _SchedulerProgress:
         topology: MpiDirectTopology,
         *,
         failure: _RankFailureDrain | None = None,
-        external_controller: bool = False,
         owner_rank: int = 0,
     ) -> None:
         progress_type = _native_progress_type()
@@ -429,10 +298,6 @@ class _SchedulerProgress:
         )
         if owner_rank:
             self._native.bind_parent(topology.executor_for_rank(owner_rank).parent_rank)
-        if external_controller:
-            self._native.disable_job_abort()
-        self._hub = hub
-        self.external_controller = external_controller
         self.failure = failure
         if failure is not None:
             native_progress = self._native
@@ -451,11 +316,6 @@ class _SchedulerProgress:
     @property
     def draining_failure(self) -> bool:
         return self.failure is not None and self.failure.requested.is_set()
-
-    def abort_if_owned(self, timeout_s: float) -> None:
-        if self._native.request_scheduler_abort():
-            threading.Event().wait(timeout_s)
-            os._exit(1)
 
     def stop(self, timeout_s: float) -> None:
         if not self.draining_failure:
@@ -510,151 +370,24 @@ def _cluster_id(session_id: int, owner_rank: int = 0) -> str:
     return f"{job}-{owner_rank}" if owner_rank else job
 
 
-def _rank_settings(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec | None) -> dict[str, Any]:
+def _rank_settings(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec) -> dict[str, Any]:
     settings: dict[str, Any] = {
+        "platform": spec.platform,
+        "runtime": spec.runtime,
+        "comm_profile": spec.comm_profile,
+        "collect_across_runs": spec.collect_across_runs,
         "startup_timeout_s": topology.startup_timeout_s,
-        "remote_session_timeout_s": topology.session_timeout_s,
-        "collect_across_runs": spec.collect_across_runs if spec else topology.collect_across_runs,
+        "session_timeout_s": topology.session_timeout_s,
+        "disable_pgo": topology.controller_disable_pgo,
     }
-    if (spec.level if spec else topology.controller_level) in (2, 3):
-        settings["disable_pgo"] = topology.controller_disable_pgo
-    if spec or topology.controller_platform:
-        settings.update(
-            platform=spec.platform if spec else topology.controller_platform,
-            runtime=spec.runtime if spec else topology.controller_runtime,
-            comm_profile=spec.comm_profile if spec else topology.controller_comm_profile,
-        )
-    if spec is None or spec.level >= 3:
+    if spec.level == 2:
+        settings["device_id"] = spec.device_ids[0]
+    else:
         if topology.heap_ring_size is not None:
             settings["heap_ring_size"] = topology.heap_ring_size
         if topology.py_control_timeout_s is not None:
             settings["py_control_timeout_s"] = topology.py_control_timeout_s
     return settings
-
-
-def _attach_worker_plan(worker, topology: MpiDirectTopology, rank: int = 0) -> None:
-    settings = worker._config.copy()  # noqa: SLF001
-    settings["session_timeout_s"] = settings.pop("remote_session_timeout_s", topology.session_timeout_s)
-    worker._set_worker_plan(WorkerPlan.from_topology(topology.worker_topology(rank), settings))  # noqa: SLF001
-
-
-class MpiDirectControllerContext:
-    def __init__(
-        self,
-        MPI,
-        world,
-        topology: MpiDirectTopology,
-        session_id: int,
-        reporter: _RankCleanupReporter | None = None,
-        startup_record: dict | None = None,
-        *,
-        prepared_worker=None,
-        progress: _SchedulerProgress | None = None,
-        failure: _RankFailureDrain | None = None,
-    ) -> None:
-        self._startup_record = startup_record or {}
-        self.startup_parameters = self._startup_record.get("parameters", {})
-        self.startup_registry = {}
-        self.topology = topology
-        self.session_id = int(session_id)
-        self.cluster_id = _cluster_id(self.session_id)
-        self._hub = progress._hub if progress is not None else _make_hub(topology, 0, self.session_id)
-        self._progress: _SchedulerProgress | _ControllerProgress
-        self._failure = failure
-        if progress is None:
-            self._progress = _ControllerProgress(
-                MPI, world, self._hub, topology.effective_health_timeout_s, failure=failure
-            )
-            if failure is not None:
-                failure.notify_progress_on_failure(lambda: self._hub.fail(_RUNTIME_FAILURE))
-            self._progress.start()
-        else:
-            self._progress = progress
-        self._workers: list[Any] = [] if prepared_worker is None else [prepared_worker]
-        self._closed = False
-        self._cleanup_reporter = reporter
-
-    def attach(self, worker) -> tuple[int, ...]:
-        if self._closed:
-            raise RuntimeError("MPI direct controller context is closed")
-        if worker.level != 4 or self.topology.controller_level != 4:
-            raise TypeError("MPI direct controller requires a matching L4 Worker")
-        if self._workers:
-            raise RuntimeError("MPI direct controller context supports exactly one attached Worker")
-        worker._global_cluster_id = self.cluster_id  # noqa: SLF001 -- context owns the direct-MPI topology
-        progress = self._progress if isinstance(self._progress, _SchedulerProgress) else None
-        failure = self._failure
-        worker_ids = worker._configure_mpi_direct(  # noqa: SLF001
-            self.topology,
-            self.session_id,
-            self._hub,
-            start_progress=(lambda: progress) if progress is not None else None,
-            job_failed=failure.requested.is_set if failure is not None else None,
-        )
-        self._workers.append(worker)
-        return worker_ids
-
-    def create_worker(self, **config):
-        """Return the prepared L3 or attach an L4 Worker for the application."""
-        if self.topology.controller_level == 3:
-            if config:
-                raise ValueError("an MPI L3 uses its launch topology for device configuration")
-            return self._workers[0]
-        from .worker import Worker  # noqa: PLC0415
-
-        worker = Worker(level=4, **config)
-        self.attach(worker)
-        from .remote_l3_session import _install_manifest_inner_registry  # noqa: PLC0415
-
-        manifest = {
-            **self._startup_record,
-            "platform": str(config.get("platform", "")),
-            "runtime": str(config.get("runtime", "")),
-        }
-        self.startup_registry = _install_manifest_inner_registry(manifest, worker)
-        return worker
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._cleanup_reporter is not None:
-            self._cleanup_reporter.begin(command="not_observed")
-        close_errors: list[BaseException] = []
-        transport_failed = False
-        for worker in reversed(self._workers):
-            try:
-                worker.close()
-            except _ExternalExportsActive:
-                self._closed = False
-                raise
-            except BaseException as exc:  # noqa: BLE001
-                close_errors.append(exc)
-        if not self._progress.draining_failure and not self._hub.all_routes_shutdown:
-            transport_failed = True
-            error = RuntimeError("MPI executors were not sent lifecycle shutdown")
-            close_errors.append(error)
-            self._hub.fail(str(error))
-        try:
-            self._progress.stop(self.topology.session_timeout_s)
-        except BaseException as exc:  # noqa: BLE001
-            transport_failed = True
-            close_errors.append(exc)
-        finally:
-            try:
-                self._hub.close()
-            except BaseException as exc:  # noqa: BLE001
-                transport_failed = True
-                close_errors.append(exc)
-            if self._cleanup_reporter is not None:
-                self._cleanup_reporter.finish(
-                    [cleanup_failure(f"L{self.topology.controller_level} close", exc) for exc in close_errors]
-                )
-        if close_errors:
-            error_type = RuntimeError if transport_failed else _MpiDirectCleanupError
-            raise error_type(
-                f"L{self.topology.controller_level} close encountered {len(close_errors)} failure(s)"
-            ) from close_errors[0]
 
 
 class _ExecutorChannel:
@@ -1021,59 +754,6 @@ class _ExecutorChannel:
             self._shutdown_frame = None
 
 
-def _load_controller(target: str) -> Callable[[MpiDirectControllerContext], Any]:
-    path = Path(target)
-    if path.is_file():
-        namespace = runpy.run_path(str(path.resolve()), run_name="simpler_mpi_direct_controller")
-        callback = namespace.get("main")
-    else:
-        if ":" not in target:
-            raise ValueError("controller must be a Python file or module:callable")
-        module_name, qualname = target.split(":", 1)
-        callback = importlib.import_module(module_name)
-        for part in qualname.split("."):
-            callback = getattr(callback, part)
-    if not callable(callback):
-        raise TypeError("controller target must resolve to a callable main(context)")
-    return callback
-
-
-def _run_controller(
-    MPI,
-    world,
-    topology: MpiDirectTopology,
-    session_id: int,
-    target: str,
-    reporter: _RankCleanupReporter | None = None,
-    startup_record: dict | None = None,
-    *,
-    prepared_worker=None,
-    progress: _SchedulerProgress | None = None,
-    failure: _RankFailureDrain | None = None,
-) -> None:
-    context = MpiDirectControllerContext(
-        MPI,
-        world,
-        topology,
-        session_id,
-        reporter,
-        startup_record,
-        prepared_worker=prepared_worker,
-        progress=progress,
-        failure=failure,
-    )
-    try:
-        _load_controller(target)(context)
-    except BaseException:
-        traceback.print_exc(file=sys.stderr)
-        sys.stderr.flush()
-        with contextlib.suppress(BaseException):
-            context.close()
-        raise
-    else:
-        context.close()
-
-
 def _execute_subworker_task(function, args) -> bytes:
     from ._registration_scope import check_callback_result  # noqa: PLC0415
     from .buffer import AddressSpace, ImportedBuffer, MappedArg, MappedArgs  # noqa: PLC0415
@@ -1232,7 +912,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     worker,
     reporter: _RankCleanupReporter | None = None,
     *,
-    startup_state=None,
+    hook_state=None,
     failure: _RankFailureDrain | None = None,
     parent_progress: _SchedulerProgress | None = None,
 ) -> int:
@@ -1263,27 +943,24 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         "nested_mpi_chip": spec.level == 2 and spec.parent_rank != topology.controller_rank,
         "local_mpi_chip": spec.level == 2
         and topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank),
-        "mpi_nested_python_subworkers": any(child.level == 0 for child in topology.children_of(spec.rank)),
         "mpi_worker_path": topology.worker_path(spec.rank),
         "mpi_local_stage": topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank),
         "mpi_local_host_map": topology.supports_host_map(spec),
     }
-    dispatch_registry, inner_handles, hook_state = startup_state or ({}, {}, None)
     cleanup_errors: list[BaseException] = []
     fatal_error: BaseException | None = None
 
     def request_failure(exc: BaseException) -> None:
         # A scheduler transport error can reach a nested scheduler's heartbeat
-        # reader first. External jobs still need to notify the supervisor.
+        # reader first. The supervisor still needs the failure notification.
         health_error = channel._health_error
-        external_nested = parent_progress is not None and parent_progress.external_controller
         if (
             failure is not None
             and (spec.level == 2 or parent_progress is not None)
             and not failure.requested.is_set()
             and isinstance(exc, Exception)
             and not isinstance(exc, MPI.Exception)
-            and (health_error is None or external_nested)
+            and (health_error is None or parent_progress is not None)
         ):
             failure.request(health_error if health_error is not None else exc)
 
@@ -1318,7 +995,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["poll_staging"] = True
                 kwargs["defer_early_launch"] = channel.defer_early_launch
             kwargs["run_task"] = channel.run_l2_task
-        _run_command_loop(channel, manifest, worker, inner_handles, dispatch_registry, **kwargs)
+        _run_command_loop(channel, manifest, worker, **kwargs)
     except BaseException as exc:  # noqa: BLE001
         fatal_error = exc
         request_failure(exc)
@@ -1353,13 +1030,10 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     return 1 if failures else 0
 
 
-def _close_executor_resources(worker, hook_state, *, prefork=False):
+def _close_executor_resources(worker, hook_state):
     error = None
     try:
-        if prefork:
-            worker._cleanup_partial_init()  # noqa: SLF001 -- the init owner is inside the startup gate
-        else:
-            worker.close()
+        worker.close()
     except BaseException as exc:
         error = exc
     if hook_state is not None:
@@ -1384,12 +1058,7 @@ def _init_executor(worker, spec: MpiDirectExecutorSpec, deadline) -> None:
     worker.init(runtime_env=unpack_runtime_env(spec.runtime_env), _startup_deadline=deadline)
 
 
-def _prepare_executor(worker, spec, record, deadline, state=None):
-    from .remote_l3_protocol import CallableKind  # noqa: PLC0415
-    from .remote_l3_session import (  # noqa: PLC0415
-        _install_manifest_dispatcher_registry,
-        _install_manifest_inner_registry,
-    )
+def _prepare_executor(worker, spec, record, state) -> None:
     from .startup_preparation import (  # noqa: PLC0415
         NodeStartupContext,
         _install_node_artifacts,
@@ -1397,28 +1066,18 @@ def _prepare_executor(worker, spec, record, deadline, state=None):
         _validate_node_hook_completion,
     )
 
-    state = state if state is not None else [None]
     roots = _install_node_artifacts(record.get("startup_artifacts", []))
-    manifest = {**record, **spec.to_dict(), "remote_worker_level": spec.level}
-    inner = _install_manifest_inner_registry(manifest, worker)
-    dispatch = _install_manifest_dispatcher_registry(manifest)
     hook = _invoke_node_hook(
         record.get("startup_hook"),
         NodeStartupContext(
             rank=spec.public_worker_id,
             artifact_roots=roots,
             inner_worker=worker,
-            chip_handles={
-                digest.hex(): handle for (kind, digest), handle in inner.items() if kind == CallableKind.CHIP_CALLABLE
-            },
             parameters={},
         ),
     )
     state[0] = hook
     _validate_node_hook_completion(hook)
-    if deadline is not None:
-        _init_executor(worker, spec, deadline)
-    return dispatch, inner, hook
 
 
 def _receive_rank_startup(host, port, token, rank, deadline):
@@ -1436,35 +1095,21 @@ def _receive_rank_startup(host, port, token, rank, deadline):
         return receive_startup(sock, deadline), deadline
 
 
-def _create_rank_worker(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec | None):
+def _create_rank_worker(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec):
     from .worker import Worker  # noqa: PLC0415
 
-    config = _rank_settings(topology, spec)
-    if spec is None or spec.level >= 3:
-        config["fork_child_close_fds"] = _open_fds()
-        if spec is not None:
-            config.update(
-                device_ids=spec.device_ids,
-                num_sub_workers=spec.num_sub_workers,
-                global_device_ranks=spec.global_device_ranks,
-            )
-    else:
-        config["device_id"] = spec.device_ids[0]
-    worker = Worker(level=spec.level if spec else topology.controller_level, **config)
-    _attach_worker_plan(worker, topology, spec.rank if spec else 0)
-    if spec is not None:
-        worker._topology_worker_id = spec.public_worker_id  # noqa: SLF001
-        if _supports_l2_staging(topology, spec):
-            local_ranks = sum(child.level == 2 and child.host == spec.host for child in topology.executors)
-            worker._mpi_staging_grant = mpi_staging_limit(  # noqa: SLF001
-                local_ranks, topology.max_pending_frame_bytes, executor=True
-            )
+    plan = WorkerPlan.from_topology(topology.worker_topology(spec.rank), _rank_settings(topology, spec))
+    worker = Worker._from_mpi_rank(plan)  # noqa: SLF001
+    if _supports_l2_staging(topology, spec):
+        local_ranks = sum(child.level == 2 and child.host == spec.host for child in topology.executors)
+        worker._mpi_staging_grant = mpi_staging_limit(  # noqa: SLF001
+            local_ranks, topology.max_pending_frame_bytes, executor=True
+        )
     return worker
 
 
-def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the prefork resource owner
+def run_runtime(  # noqa: PLR0912, PLR0915 -- rank admission and cleanup share the same resources
     manifest_json: str,
-    controller: str,
     *,
     startup_host: str,
     startup_port: int,
@@ -1477,25 +1122,15 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     startup_token = os.environ.get(MPI_DIRECT_STARTUP_TOKEN_ENV)
     if not (startup_host and startup_port and startup_token):
         raise ValueError(f"startup gate requires host, port, and {MPI_DIRECT_STARTUP_TOKEN_ENV} environment variable")
-    external_controller = data.get("external_controller") is True
-    if external_controller and not topology.uses_native_progress:
-        raise ValueError("external MPI controllers require a native Direct MPI topology")
-    rank_offset = int(external_controller)
-    rank = _launcher_rank() + rank_offset
-    if rank < rank_offset or rank >= topology.world_size:
-        raise ValueError("launcher rank is outside the topology world")
+    # The application joins as rank zero after MPICH starts the executors.
+    rank = _launcher_rank() + 1
+    spec = topology.executor_for_rank(rank)
     deadline = time.monotonic() + topology.startup_timeout_s
     worker = None
-    startup_record = {}
-    startup_state = None
     hook_state = [None]
     startup_error: BaseException | None = None
-    spec = topology.executor_for_rank(rank) if rank else None
-    l3_controller = spec is None and topology.controller_level == 3
-    nested_scheduler = spec is not None and spec.level >= 3 and bool(topology.children_of(rank))
-    cpu_subworker = spec is not None and spec.level == 0
     MPI = world = progress = intercomm = None
-    gate_started = cleanup_started = False
+    cleanup_started = False
     report_settings = data.get("cleanup_report")
     reporter = (
         _RankCleanupReporter(
@@ -1506,31 +1141,27 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 str(report_settings["job_id"]),
                 session_id,
                 rank,
-                None if spec is None else spec.public_worker_id,
-                f"L{topology.controller_level}" if spec is None else spec.role,
+                spec.public_worker_id,
+                spec.role,
             ),
         )
         if report_settings is not None
         else None
     )
-    failure = None
-    if reporter is not None and report_settings is not None and report_settings.get("coordinate_failure"):
-        failure = _RankFailureDrain(reporter)
-
-    startup_reporter = reporter if topology.uses_native_progress else None
+    failure = _RankFailureDrain(reporter) if reporter is not None else None
 
     def cleanup_startup() -> bool:
         if worker is None:
             return True
         _close_executor_resources(worker, hook_state[0])
-        return not topology.uses_native_progress or not worker._has_live_resources()  # noqa: SLF001
+        return not worker._has_live_resources()  # noqa: SLF001
 
-    def report_startup_cleanup(action: Callable[[], bool]) -> bool:
+    def report_startup_cleanup() -> bool:
         nonlocal cleanup_started
         cleanup_started = True
         failures = []
         try:
-            if not action():
+            if not cleanup_startup():
                 failures.append("startup rollback retained live Worker resources")
         except BaseException as exc:
             failures.append(cleanup_failure("startup rollback", exc))
@@ -1538,59 +1169,26 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 raise
             traceback.print_exc(file=sys.stderr)
         finally:
-            if startup_reporter is not None:
-                startup_reporter.finish(failures)
+            if reporter is not None:
+                reporter.finish(failures)
         return not failures
 
     def join_executor(mpi_port: str) -> None:
         nonlocal MPI, world, intercomm
         MPI = _import_mpi()
-        executor_world = _init_mpi(
-            MPI, rank - rank_offset, topology.world_size - rank_offset, platform=topology.controller_platform
-        )
+        executor_world = _init_mpi(MPI, rank - 1, topology.world_size - 1, platform=topology.controller_platform)
         intercomm = executor_world.Connect(mpi_port, root=0)
         world = intercomm.Merge(high=True)
         world.Set_errhandler(MPI.ERRORS_RETURN)
         if world.Get_rank() != rank or world.Get_size() != topology.world_size:
             raise RuntimeError("joined MPI executor rank does not match the topology")
 
-    def gate(error=None, *, cleanup=cleanup_startup):
-        nonlocal gate_started, deadline
-        gate_started = True
-        gate_options = {"join": join_executor} if external_controller else {}
-        root_deadline = _pre_mpi_gate(
-            startup_host,
-            startup_port,
-            startup_token,
-            rank,
-            topology.startup_timeout_s,
-            error,
-            deadline=deadline + topology.session_timeout_s,
-            cleanup=lambda: report_startup_cleanup(cleanup),
-            **gate_options,
-        )
-        if root_deadline is not None:
-            deadline = min(deadline, root_deadline)
-
     def configure_direct_worker(candidate):
         hub = _make_hub(topology, rank, session_id)
 
-        def cleanup_prefork() -> bool:
-            _close_executor_resources(candidate, hook_state[0], prefork=True)
-            return not candidate._has_live_resources()  # noqa: SLF001
-
         def start_progress():
-            nonlocal MPI, world, progress
-            if not gate_started:
-                gate(cleanup=cleanup_prefork)
-            if world is None:
-                MPI = _import_mpi()
-                world = _init_mpi(MPI, rank, topology.world_size, platform=topology.controller_platform)
-                if failure is not None:
-                    failure.start()
-            progress = _SchedulerProgress(
-                MPI, world, hub, topology, failure=failure, external_controller=external_controller, owner_rank=rank
-            )
+            nonlocal progress
+            progress = _SchedulerProgress(MPI, world, hub, topology, failure=failure, owner_rank=rank)
             return progress
 
         candidate._global_cluster_id = _cluster_id(session_id, rank)  # noqa: SLF001
@@ -1604,121 +1202,74 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
         )
 
     try:
-        if data.get("bootstrap"):
-            startup_record, deadline = _receive_rank_startup(startup_host, startup_port, startup_token, rank, deadline)
         _validate_rank_host(topology, rank)
         _assert_native_wire_constants()
-        if l3_controller or nested_scheduler or (rank == 0 and topology.uses_native_progress):
+        if spec.level >= 3:
             _native_progress_type()
-        if rank == 0:
-            from .startup_preparation import _install_node_artifacts  # noqa: PLC0415
-
-            _install_node_artifacts(startup_record.get("startup_artifacts", []))
-            if l3_controller:
-                from .remote_l3_session import _install_manifest_inner_registry  # noqa: PLC0415
-
-                worker = _create_rank_worker(topology, None)
-                configure_direct_worker(worker)
-                _install_manifest_inner_registry(
-                    {
-                        **startup_record,
-                        "platform": topology.controller_platform,
-                        "runtime": topology.controller_runtime,
-                    },
-                    worker,
-                )
-                worker.init(_startup_deadline=deadline)
-        elif not cpu_subworker:
-            assert spec is not None
+        if spec.level != 0:
             worker = _create_rank_worker(topology, spec)
-            if nested_scheduler:
+            if spec.level >= 3:
                 configure_direct_worker(worker)
-            if data.get("bootstrap"):
-                # Application-owned jobs admit device initialization only after the MPI join.
-                startup_state = _prepare_executor(
-                    worker, spec, startup_record, None if external_controller else deadline, hook_state
-                )
-            elif not external_controller:
-                _init_executor(worker, spec, deadline)
+                if data.get("bootstrap"):
+                    record, deadline = _receive_rank_startup(startup_host, startup_port, startup_token, rank, deadline)
+                    _prepare_executor(worker, spec, record, hook_state)
     except BaseException as exc:
         startup_error = exc
 
     try:
-        if not gate_started:
-            gate(startup_error)
-        if startup_error is not None and MPI is None:
+        root_deadline = _pre_mpi_gate(
+            startup_host,
+            startup_port,
+            startup_token,
+            rank,
+            topology.startup_timeout_s,
+            startup_error,
+            deadline=deadline + topology.session_timeout_s,
+            cleanup=report_startup_cleanup,
+            join=join_executor,
+        )
+        deadline = min(deadline, root_deadline)
+        if startup_error is not None:
             raise startup_error
     except _UnconfirmedExecutorDrain:
         os._exit(124)
     except BaseException as gate_error:
         if not cleanup_started:
             try:
-                report_startup_cleanup(cleanup_startup)
+                report_startup_cleanup()
             except _UnconfirmedExecutorDrain:
                 os._exit(124)
         if startup_error is not None and startup_error is not gate_error:
             raise startup_error from gate_error
         raise
 
-    if MPI is None:
-        MPI = _import_mpi()
     try:
-        if startup_error is not None:
-            report_startup_cleanup(cleanup_startup)
-            raise startup_error
-        if world is None:
-            world = _init_mpi(MPI, rank, topology.world_size, platform=topology.controller_platform)
-            if failure is not None:
-                failure.start()
-        if external_controller and failure is not None:
+        if failure is not None:
             failure.start()
-        if external_controller and not cpu_subworker:
-            assert worker is not None and spec is not None
-            try:
-                if failure is not None and failure.requested.is_set():
-                    raise RuntimeError(_RUNTIME_FAILURE)
-                _init_executor(worker, spec, deadline)
-            except BaseException as exc:
-                if failure is not None:
-                    failure.request(exc)
-                report_startup_cleanup(cleanup_startup)
-                raise
-        if rank == 0:
-            if progress is None and topology.uses_native_progress:
-                hub = _make_hub(topology, rank, session_id)
-                progress = _SchedulerProgress(MPI, world, hub, topology, failure=failure)
-            _run_controller(
-                MPI,
-                world,
-                topology,
-                session_id,
-                controller,
-                reporter,
-                startup_record,
-                prepared_worker=worker,
-                progress=progress,
-                failure=failure,
-            )
-        else:
-            assert spec is not None
-            if cpu_subworker:
-                return _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, failure)
-            assert worker is not None
-            return _run_executor(
-                MPI,
-                world,
-                topology,
-                session_id,
-                spec,
-                worker,
-                reporter,
-                startup_state=startup_state,
-                failure=failure,
-                parent_progress=progress,
-            )
-        return 0
-    except _MpiDirectCleanupError:
-        return 1
+        if spec.level == 0:
+            return _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, failure)
+        assert worker is not None
+        try:
+            if failure is not None and failure.requested.is_set():
+                raise RuntimeError(_RUNTIME_FAILURE)
+            _init_executor(worker, spec, deadline)
+        except BaseException as exc:
+            if failure is not None:
+                failure.request(exc)
+            report_startup_cleanup()
+            raise
+        return _run_executor(
+            MPI,
+            world,
+            topology,
+            session_id,
+            spec,
+            worker,
+            reporter,
+            hook_state=hook_state[0],
+            failure=failure,
+            parent_progress=progress,
+        )
     except BaseException:
         print(
             f"[mpi-direct rank={rank} host={socket.gethostname()}] fatal error after MPI initialization",
@@ -1729,13 +1280,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
         sys.stderr.flush()
         if failure is not None and failure.requested.is_set():
             return 1
-        if external_controller:
-            os._exit(1)
-        if progress is not None:
-            progress.abort_if_owned(topology.session_timeout_s)
-        with contextlib.suppress(BaseException):
-            (world if world is not None else MPI.COMM_WORLD).Abort(1)
-        raise
+        os._exit(1)
     finally:
         if failure is not None:
             if failure.requested.is_set():
@@ -1747,14 +1292,13 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             assert world is not None
             world.Free()
             intercomm.Disconnect()
-        if MPI.Is_initialized() and not MPI.Is_finalized():
+        if MPI is not None and MPI.Is_initialized() and not MPI.Is_finalized():
             MPI.Finalize()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest-json", required=True)
-    parser.add_argument("--controller", required=True)
     parser.add_argument("--startup-host", required=True)
     parser.add_argument("--startup-port", type=int, required=True)
     return run_runtime(**vars(parser.parse_args(argv)))

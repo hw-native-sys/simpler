@@ -179,23 +179,11 @@ def test_rejected_collective_reads_the_inherited_native_process_sink(
 
 @contextmanager
 def _domain_worker(level):
-    child = Worker(
-        level=3,
-        l2_transport="mailbox",
-        platform="a2a3sim",
-        runtime="tensormap_and_ringbuffer",
-        device_ids=[0, 1],
-        num_sub_workers=0,
-        comm_profile="sim",
-        global_device_ranks=[10, 20],
-    )
-    worker = child
-    members = [1, 0]
+    stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+    spec = WorkerSpec(4, children=[stage]) if level == 4 else stage
+    worker = Worker(spec, transport="mailbox", platform="a2a3sim")
+    members = [(0, 1), (0, 0)] if level == 4 else [1, 0]
     try:
-        if level == 4:
-            worker = Worker(level=4, num_sub_workers=0)
-            node = worker.add_worker(child)
-            members = [(node, 1), (node, 0)]
         deadline = time.monotonic() + 10 if level == "external-l3" else None
         worker.init(_startup_deadline=deadline)
         yield worker, members
@@ -453,7 +441,7 @@ def test_reuse_snapshot_data_and_second_run_release(domain_worker):
         assert handle.buffers[0].dtype == "uint8" and handle.buffers[0].count == 32
         assert handle.requested_window_size == 4096
         assert handle.member(0).local_worker_id == 1
-        assert [handle.member(rank).global_device_rank for rank in range(2)] == [20, 10]
+        assert [handle.member(rank).global_device_rank for rank in range(2)] == [1, 0]
         orch.copy_to_domain(handle, 0, b"retained", buffer="payload", offset=3)
         saved.append((handle, orch))
 
@@ -595,12 +583,10 @@ def test_missing_lookup(domain_worker):
 
 def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypatch):
     worker = Worker(
-        l2_transport="mailbox",
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
     )
     try:
         worker.init()
@@ -628,7 +614,7 @@ def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypat
 
 
 def test_failed_creation_stays_cleanup_owned_without_becoming_public(monkeypatch):
-    worker = Worker(level=3, device_ids=[0], num_sub_workers=0)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), transport="mailbox")
     worker._worker = SimpleNamespace()
     worker._lifecycle = worker_mod._Lifecycle.READY
     resources = worker_mod._RunResources()
@@ -713,13 +699,14 @@ def test_nonretained_and_failed_retained_runs_are_closed(domain_worker):
     assert worker.live_domains == {}
 
 
+def _noop_stage(_orch, _args, _cfg):
+    pass
+
+
 def test_legacy_entrypoints_share_reuse_and_release(domain_worker):
     worker, members = domain_worker
 
-    def noop(_orch, _args, _cfg):
-        pass
-
-    task = worker.register(noop) if worker.level >= 4 else None
+    task = worker.register(_noop_stage, kind="orch", level=3) if worker.level >= 4 else None
 
     def build(orch, _args, _cfg):
         request = _request(members)
@@ -1218,7 +1205,7 @@ def test_release_admission_and_worker_ownership(domain_worker):
 
     worker, members = domain_worker
     domain = _retained(worker, members)
-    other = Worker(level=4, num_sub_workers=0)
+    other = Worker(WorkerSpec(4))
     with pytest.raises(ValueError, match="creating Worker"):
         Orchestrator(worker._orch._o, other).release_domain(domain)
     scope = domain._release_scope
@@ -1633,7 +1620,8 @@ def test_logical_buffer_registration_and_automatic_sidecar(mutation):
         _remote_sidecar_for,
     )
 
-    worker = Worker(level=4, num_sub_workers=0)
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    worker = Worker(WorkerSpec(4, children=[stage] * 5), platform="a2a3sim", transport="mpi")
     actual = wrap_vmm_window(4096, 64, b"node-own", 7, "L3")
     reference = buffer_reference(actual, owner_worker_id=3, remote_ref=(41, 2))
     assert reference.identity == actual.identity and reference.nbytes == actual.nbytes
@@ -3011,14 +2999,11 @@ def test_l3_domain_request_body_error_beats_interrupted_exit_drain(monkeypatch):
 
 def test_l3_close_surfaces_deferred_run_interrupt_when_teardown_retry_succeeds(monkeypatch):
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0, 1],
-        num_sub_workers=0,
         comm_profile="sim",
-        global_device_ranks=[10, 20],
     )
     members = [1, 0]
     interrupt = KeyboardInterrupt("ctrl-c during draining join before retry succeeds")

@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     MAILBOX_RUN_ENTRY_STRIDE,
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
@@ -312,7 +313,10 @@ def test_direct_mpi_prepares_successors_and_executes_in_order(
     outputs = []
     tasks = []
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, l2_transport="mpi"
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
+        transport="mpi",
     ) as worker:
         handle = worker.register(callables["long_vector"])
         worker.init()

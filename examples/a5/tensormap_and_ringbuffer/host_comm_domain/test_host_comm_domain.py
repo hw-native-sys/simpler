@@ -52,4 +52,4 @@ def run_mpi_host_urma(scene, st_platform, st_device_ids):
 
     devices = tuple(map(int, st_device_ids))
     compiled = scene._compile_l3_callables(st_platform)["gather"]
-    run_gathers(devices, compiled=compiled, staged=False, aiv_blocks=1, runtime=scene._st_runtime, l2_transport="mpi")
+    run_gathers(devices, compiled=compiled, staged=False, aiv_blocks=1, runtime=scene._st_runtime, transport="mpi")

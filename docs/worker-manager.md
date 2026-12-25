@@ -72,10 +72,8 @@ private:
 };
 ```
 
-For a local tree, `add_next_level_at(...)` binds each child mailbox to the
-stable NEXT_LEVEL ID returned by Python's `add_worker()`. An L4 with
-`deployment` gets all its children from the Direct MPI topology, including
-those running on the controller host.
+The root assigns logical NEXT_LEVEL IDs. Both local mailboxes and Direct MPI
+route each ID to the matching child endpoint.
 
 ### Responsibilities
 
@@ -523,16 +521,16 @@ request's worst-case latency.
 
 ### 4.1 Nested fork ordering (L4+ Worker children)
 
-When a local L4 adds L3 children with `add_worker()`, `init()` is eager and the fork
+When a local L4 declares L3 children, `init()` is eager and the fork
 sequence nests recursively — the whole tree is READY when `L4.init()` returns:
 
 ```text
 L4 parent process
-  ├─ _init_hierarchical(): Worker(4) + HeapRing mmap (before fork)
+  ├─ _init_hierarchical(): L4 Worker + HeapRing mmap (before fork)
   └─ _start_hierarchical() (inside init()):
        ├─ fork L3 child  ────────►  L3 child process:
        │                              inner_worker.init()  ← eager, recursive
-       │                                ├─ Worker(3) + L3 HeapRing
+       │                                ├─ L3 Worker + L3 HeapRing
        │                                └─ _start_hierarchical() forks L3's
        │                                   sub/chip children and blocks on their
        │                                   INIT_READY, THEN publishes INIT_READY

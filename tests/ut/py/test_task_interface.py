@@ -37,6 +37,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     get_dtype_name,
     get_element_size,
 )
+from simpler import Worker, WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -69,7 +70,6 @@ from simpler.task_interface import (
     TensorTransfer,
     _remote_sidecar_for,
 )
-from simpler.worker import Worker
 
 _REF_BID = itertools.count(1)
 
@@ -363,7 +363,7 @@ class TestTorchInterop:
             def __int__(self) -> int:
                 return self._v
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         t = torch.zeros(2, 3, 4, dtype=torch.bfloat16)
         assert isinstance(t.shape, torch.Size)
         arg = make_tensor_arg(worker, t)
@@ -1153,22 +1153,20 @@ class TestSpmdTaskArgs:
         assert len(sink.groups) == 2
 
     def _mpi_group(self, monkeypatch, *, nested):
-        from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology, build_l4_mpi_topology
+        from simpler.mpi_direct_runtime import _create_rank_worker
         from simpler.worker import _Lifecycle
 
-        worker = Worker(level=3, platform="a2a3sim", num_sub_workers=0)
+        devices = [WorkerSpec(2, device_id=i) for i in (5, 7, 8)]
         if nested:
-            children = [
-                {"device_ids": [5, 7, 8], "global_device_ranks": [5, 7, 8], "num_sub_workers": 1},
-                {"device_ids": [0, 1, 2, 3], "global_device_ranks": [0, 1, 2, 3]},
-            ]
-            data = build_l4_mpi_topology({"children": children}, platform="a2a3sim")
+            stage = WorkerSpec(3, children=[*devices, WorkerSpec(kind="sub")])
+            other = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(4)])
+            root = Worker(WorkerSpec(4, children=[stage, other]), platform="a2a3sim", transport="mpi")
+            topology = root._mpi_direct_session.topology
+            node = topology.children_of(0)[0]
+            worker = _create_rank_worker(topology, node)
+            worker._configure_mpi_direct(topology, 1, None, parent_rank=node.rank, start_progress=lambda: None)
         else:
-            host = "127.0.0.1"
-            data = build_l3_mpi_topology(host, [(host, i) for i in (5, 7, 8)], platform="a2a3sim", comm_profile="sim")
-        topology = MpiDirectTopology.from_dict(data)
-        parent = topology.children_of(0)[0].rank if nested else 0
-        worker._configure_mpi_direct(topology, 1, None, parent_rank=parent, start_progress=lambda: None)
+            worker = Worker(WorkerSpec(3, children=devices), platform="a2a3sim", transport="mpi")
         monkeypatch.setattr(worker, "_lifecycle", _Lifecycle.READY)
         state = SimpleNamespace(
             target_namespace="LOCAL_CHIP",
@@ -1271,7 +1269,7 @@ class TestSpmdTaskArgs:
                     assert binding.generation == 3
         with pytest.raises(ValueError, match="rank 1, worker 1"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 1])
-        with pytest.raises(ValueError, match="CHIP"):
+        with pytest.raises(ValueError, match="unknown NEXT_LEVEL Worker ID 3"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 3])
         with domain.request():
             pass
@@ -1300,14 +1298,10 @@ class TestSpmdTaskArgs:
         template.add_scalar([17, 23])
         targets, members = orch.submit_next_level_group(self.handle, template, workers=[2, 0])
         assert targets == [2, 0] and [member.scalar(0) for member in members] == [17, 23]
-        # ID 3 is a CPU child here and an L2 under the other L3.
-        with pytest.raises(ValueError, match="CHIP"):
-            orch.submit_next_level_group(self.handle, template, workers=[3])
-        with pytest.raises(ValueError, match="CHIP"):
-            orch.submit_next_level_group(self.handle, template, workers=[0, 8])
-        worker._mpi_direct_worker_ids.append(3)
-        with pytest.raises(ValueError, match="CHIP"):
-            orch.submit_next_level_group(self.handle, template, workers=[0, 3])
+        # A SubWorker slot and a chip owned by another L3 are both outside this scope.
+        for targets in ([3], [0, 8]):
+            with pytest.raises(ValueError, match="unknown NEXT_LEVEL Worker ID"):
+                orch.submit_next_level_group(self.handle, template, workers=targets)
         assert len(sink.groups) == 1
 
     def test_template_rejects_remote_dispatcher(self):
@@ -1491,6 +1485,15 @@ class TestSpmdTaskArgs:
         assert not sink.groups
 
 
+def _replay_consume(_orch, args, config):
+    from pathlib import Path
+
+    assert args.tensor(0).byte_offset == 4
+    assert args.transfer(0) == TensorTransfer.NONE
+    with (Path(config.output_prefix).parent / "observed").open("ab") as stream:
+        stream.write(bytes((args.scalar(0),)))
+
+
 class TestTaskArgs:
     def test_empty(self):
         args = TaskArgs()
@@ -1654,16 +1657,10 @@ class TestTaskArgs:
     def test_replay_snapshot_submits_across_runs(self, tmp_path, worker_count):
         output = tmp_path / "observed"
 
-        def consume(_orch, args, _config):
-            assert args.tensor(0).byte_offset == 4
-            assert args.transfer(0) == TensorTransfer.NONE
-            with output.open("ab") as stream:
-                stream.write(bytes((args.scalar(0),)))
-
-        worker = Worker(level=4, num_sub_workers=0)
+        worker = Worker(WorkerSpec(4, children=[WorkerSpec(3) for _ in range(worker_count)]))
         try:
-            handle = worker.register(consume)
-            targets = [worker.add_worker(Worker(level=3, num_sub_workers=0)) for _ in range(worker_count)]
+            handle = worker.register(_replay_consume, kind="orch", level=3)
+            targets = list(range(worker_count))
             worker.init()
             backing = worker.create_buffer(8)
             args = TaskArgs()
@@ -1674,6 +1671,7 @@ class TestTaskArgs:
             args.clear()
 
             def replay(orch, _args, config):
+                config.output_prefix = str(tmp_path)
                 if worker_count == 1:
                     task = orch.submit_next_level(handle, snapshot, config, worker=targets[0])
                 else:
@@ -2458,7 +2456,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         from simpler.remote_l3_session import _HostStage, _materialize_task_args
         from simpler.worker import _RunResources
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         monkeypatch.setattr(worker, "create_buffer", lambda n: worker._new_mpi_host_buffer(n, AccessMode.READWRITE))
         assert _HostStage(worker, False, forward=True).pool is None
         monkeypatch.setattr(worker, "_mpi_host_links", {0: object()})
@@ -2513,7 +2511,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         from simpler.remote_l3_protocol import ControlName
         from simpler.remote_l3_session import _HostStage
 
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         monkeypatch.setattr(worker, "create_buffer", lambda n: worker._new_mpi_host_buffer(n, AccessMode.READWRITE))
         monkeypatch.setattr(worker, "_mpi_host_links", {0: object()})
         stage = _HostStage(worker, False, forward=True)
@@ -2880,7 +2878,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         try:
             with pytest.raises(ValueError, match="same-host"):
                 _materialize_task_args(payload, {}, 0, mint_inline_buffer=mint)
-            with Worker(level=2, platform="a2a3sim", device_id=0) as chip:
+            with Worker(WorkerSpec(2, device_id=0), platform="a2a3sim") as chip:
                 stage = _HostStage(chip, True)
                 stage.fd.link = receiver
                 fd = int.from_bytes(parent.body[4:8], "little")
@@ -3108,7 +3106,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         )
         from simpler.remote_l3_session import _materialize_task_args, _RemoteBufferEntry
 
-        with Worker(level=3, num_sub_workers=1) as worker:
+        with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as worker:
             worker.init()
             backing = worker._create_exportable_host_buffer(8)
             entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_DEVICE, owner=worker)

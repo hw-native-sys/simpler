@@ -312,7 +312,10 @@ def test_local_children_apply_their_masks_before_runtime_init(monkeypatch, tmp_p
 
     monkeypatch.setattr(worker_module, "_initialize_chip_runtime", observed_init)
     worker = worker_module.Worker(
-        level=3, platform="a5", runtime="host_build_graph", device_ids=[5, 1], l2_transport="mailbox", num_sub_workers=0
+        worker_module.WorkerSpec(3, children=[worker_module.WorkerSpec(2, device_id=i) for i in [5, 1]]),
+        transport="mailbox",
+        platform="a5",
+        runtime="host_build_graph",
     )
     try:
         worker.init()

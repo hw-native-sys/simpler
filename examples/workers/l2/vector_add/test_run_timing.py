@@ -26,6 +26,7 @@ Markers reach the unified host logger's active sink.
 import re
 
 import pytest
+from simpler import WorkerSpec
 from simpler._log import get_current_config
 from simpler.task_interface import CallConfig, DataType, TaskArgs, Tensor, TensorArgType
 from simpler.worker import Worker
@@ -51,12 +52,7 @@ def _strace_durs(captured: str, name: str) -> list:
 def _drive_one_run(platform: str, device_id: int, *, enable_chip_swimlane: bool = False):
     import torch  # noqa: PLC0415
 
-    worker = Worker(
-        level=2,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
-    )
+    worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="tensormap_and_ringbuffer")
     chip_callable = build_chip_callable(platform)
     chip_handle = worker.register(chip_callable)
     worker.init()

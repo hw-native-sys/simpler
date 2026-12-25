@@ -35,7 +35,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 @pytest.fixture
 def worker():
-    with Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0) as instance:
+    with Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph") as instance:
         instance.init()
         yield instance
 

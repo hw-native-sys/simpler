@@ -17,6 +17,7 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -141,11 +142,7 @@ def main() -> int:
     host_values["next_hidden"] = torch.zeros((BATCH, HIDDEN), dtype=torch.bfloat16)
 
     worker = Worker(
-        level=3,
-        platform="a2a3",
-        runtime="host_build_graph",
-        device_ids=[args.device],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=args.device)]), platform="a2a3", runtime="host_build_graph"
     )
     chip_handle = worker.register(chip)
     worker.init()

@@ -12,6 +12,7 @@ from array import array
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -125,7 +126,7 @@ def test_collective(st_platform, st_device_ids):
     entry = build_callable(
         st_platform, Path(__file__).parent, "orchestration.cpp", [D.INOUT] * 8, [("kernel.cpp", [D.INOUT])]
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         memory = worker.device_memory()
@@ -155,7 +156,11 @@ def test_collective(st_platform, st_device_ids):
 def test_domain_collectives(st_platform, st_device_ids, kernel, capfd):
     """Interleave physical Devices with identical Core IDs and asymmetric offsets."""
     devices = list(reversed(st_device_ids))
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         entry = worker.register(
             build_callable(

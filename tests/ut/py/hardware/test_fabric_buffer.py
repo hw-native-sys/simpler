@@ -14,8 +14,8 @@ from contextlib import ExitStack, closing
 
 import _task_interface as native
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.buffer_export import BufferImportError, BufferMapping
-from simpler.worker import Worker
 
 
 def _consumer(device, exported):
@@ -55,7 +55,7 @@ def test_fabric_buffer_owner(request):
 
 
 def _run_owner(device):
-    worker = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform="a5", runtime="host_build_graph")
     worker.init()
     with ExitStack() as cleanup:
         cleanup.callback(worker.close)
@@ -121,7 +121,12 @@ def _retire_imports(worker, mappings):
 
 def _run_transport(device, transport, platform):
     runtime = "tensormap_and_ringbuffer" if platform == "a5" and transport == "mpi" else "host_build_graph"
-    worker = Worker(level=3, platform=platform, runtime=runtime, device_ids=[device], l2_transport=transport)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]),
+        transport=transport,
+        platform=platform,
+        runtime=runtime,
+    )
     worker.init()
     cleanup = ExitStack()
     mappings = []

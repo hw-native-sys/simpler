@@ -325,9 +325,12 @@ timing, dependency graphs and chip swimlanes for Calendar tuning.
 ### Multi-machine network1 jobs
 
 `st-network1-onboard-a2a3` runs in Daily and on PRs through
-`/run a3-network1`. The runner hosts the controller and drives its peer
-over SSH. The controller can be an L4 parent or a standalone L3 with one
-local and one remote L2. Everything that identifies either machine —
+`/run a3-network1`. The runner stages the checkout and reserves the peer's
+devices over SSH. Pytest creates the root Worker on the runner. Each
+two-host case declares the hosts and devices in a `WorkerSpec` tree.
+`Worker.init()` starts the Direct MPI ranks for that tree. The root can be
+an L4 parent or a standalone L3 with one local and one remote L2.
+Everything that identifies either machine —
 addresses, the device split, ports, the staging root, proxies — comes from a
 `.env` the runner carries, so `_st-network1.yml` holds no machine-specific value.
 Adding or re-addressing a machine is an edit to that file. Only a machine
@@ -357,12 +360,13 @@ If preflight or target checkout fails, Network1 skips staging, teardown,
 diagnostic setup and log upload. After checkout, a failed or cancelled
 job uploads logs only if diagnostic setup succeeded.
 
-Staging and the peer-side build are the job's whole cost, and every network1 test
-runs against that same tree and venv, so they happen once. The pytest command
-owns selection through the scene-test level axis: adding an L4 network1 example
-means adding a `test_*.py` wrapper with `@scene_level(SceneTestLevel.NETWORK1)`, not
-editing `_st-network1.yml`. `network1_remote_device_count` stays as the peer-resource
-declaration; `network1` is the runner topology, not a pytest selection marker.
+Staging and the peer-side build happen once. All tests reuse that tree and
+venv. Pytest selects the Network1 suite with `--level 4`. Mark two-host cases
+with `@scene_level(SceneTestLevel.NETWORK1)` and `@pytest.mark.direct_mpi`.
+Declare the number of peer devices with `network1_remote_device_count`.
+The `network1_mpi` fixture provides the local IP and an absolute Python
+wrapper path shared by both hosts. Pass the path as `mpi_python_executable`
+to the root Worker and use `st_network1_peer.host` for the peer address.
 
 Network1 logs go to `output/network1-ci-<run>-<attempt>/pytest/` while the job is running.
 Parent-side `ASCEND_PROCESS_LOG_PATH` is split per pytest nodeid by
@@ -379,10 +383,11 @@ basis: artifact-service failures are ignored so they cannot override the
 `network1` test result. Preserve relevant diagnostics in the inline job log as
 well when investigating a failure.
 
-Both hosts need `task-submit` and matching MPICH, mpi4py and native MPI builds.
+Both hosts need Linux, `task-submit` and matching MPICH, mpi4py and native MPI builds.
 Both virtual environments install the same [pinned MPI packages](../tools/ci/direct-mpi-requirements.txt)
-before building Simpler. Each host verifies its installation with a local
-three-rank job before requesting devices. Set `NETWORK1_LOCAL_IP` and `NETWORK1_REMOTE_HOST`
+before building Simpler. Each host independently runs a three-rank
+`mpirun -launcher fork` installation check before requesting devices.
+Only the Worker launches ranks across hosts. Set `NETWORK1_LOCAL_IP` and `NETWORK1_REMOTE_HOST`
 to reachable IPv4 addresses. Hydra uses the same peer SSH settings as staging.
 The peer task atomically publishes its task ID and device allocation. Once
 the runner confirms the ID, it submits local pytest. The peer holds its
@@ -403,9 +408,8 @@ to clean up ranks that have detached from the task's original process group.
 `npu-smi` and process snapshots are captured inside the allocated tasks; raw
 work logs and task IDs are kept under `output/network1-ci-<run>-<attempt>/`.
 
-Writing an example — the files, the entry module, the `run(...)` entry point,
-the `test_*.py` network1 wrapper, and the manual `run_parent.sh` — is covered in
-[`examples/workers/README.md`](../examples/workers/README.md).
+See the [two-host examples](../examples/workers/README.md#examples-that-span-two-machines)
+for Worker declarations and manual commands.
 
 ### Daily full scene-test sweep
 
@@ -1017,8 +1021,7 @@ A2/A3 and A5 install the pinned mpi4py and MPICH wheels before building
 Simpler. The same MPICH installation supplies the compiler wrapper, the
 launcher, and the runtime library. Setup
 checks the native extension and mpi4py in a three-rank job using the venv's
-`mpirun`. Tests discover `mpirun` on `PATH`. Calls that accept `mpirun_path`
-can still select a launcher explicitly.
+`mpirun`. Worker launches use the MPICH installation on `PATH`.
 
 Tests that start a Direct MPI job use the `direct_mpi` marker. The Linux UT
 Direct MPI lane, the regular Linux simulation lanes, Network1 and the main

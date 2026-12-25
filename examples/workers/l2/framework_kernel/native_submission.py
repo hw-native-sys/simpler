@@ -85,13 +85,14 @@ def _check_refusals(worker, bridge, callable, stream, args, tensors, tickets, qu
 def run(runtime, device, bridge_path, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     helpers = _helpers()
     bridge = helpers._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     tickets, queued = [], []
     queue = os.environ.get("TASK_QUEUE_ENABLE", "1")
     try:

@@ -151,7 +151,6 @@ enum class ReadyState : uint32_t {
 
 enum class RemoteRegistryTarget : uint32_t {
     REMOTE_TASK_DISPATCHER = 1,
-    INNER_L3_WORKER = 2,
     REMOTE_CHIP_WORKER = 3,
     WORKER_SUBTREE = 4,
 };

@@ -14,6 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -30,7 +31,7 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
     output.mkdir(parents=True, exist_ok=True)
     signature = [D.IN, D.INOUT, D.OUT, D.IN]
     callable_ = build_callable(platform, KERNELS, "mixed_orch.cpp", signature, [("mixed.cpp", signature)])
-    worker = Worker(level=2, runtime="host_build_graph", platform=platform, device_id=device_id)
+    worker = Worker(WorkerSpec(2, device_id=device_id), runtime="host_build_graph", platform=platform)
     worker.init()
     try:
         memory = worker.device_memory()

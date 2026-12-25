@@ -192,10 +192,11 @@ def test_global_comm_capability_rejects_unimplemented_backends(platform, profile
 
 
 def test_local_l3_comm_init_rejects_unsupported_capability_without_caching_topology():
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
     from simpler.worker import Worker, _GlobalNodeRuntime, _run_local_global_domain_control  # noqa: PLC0415
 
-    inner_worker = Worker(level=3, num_sub_workers=0)
+    inner_worker = Worker(WorkerSpec(3))
     runtime = _GlobalNodeRuntime(
         worker_id=0,
         device_ids=(0,),
@@ -438,9 +439,14 @@ def _failure_injection_worker(*, platform: str = "a2a3sim", hosts=None):
     """
     from simpler.worker import Worker, _Lifecycle, _RunResources  # noqa: PLC0415
 
-    hosts = ("127.0.0.1", "127.0.0.1") if hosts is None else tuple(hosts)
-    children = [{"host": host, "device_ids": [index]} for index, host in enumerate(hosts)]
-    worker = Worker(level=4, platform=platform, deployment={"controller_host": hosts[0], "children": children})
+    hosts = ("192.0.2.100", "192.0.2.100") if hosts is None else tuple(hosts)
+    from simpler import WorkerSpec  # noqa: PLC0415
+
+    children = [WorkerSpec(3, host=host, children=[WorkerSpec(2, device_id=i)]) for i, host in enumerate(hosts)]
+    from unittest.mock import patch  # noqa: PLC0415
+
+    with patch("simpler._worker_tree.local_worker_ips", return_value={"192.0.2.100"}):
+        worker = Worker(WorkerSpec(4, host="192.0.2.100", children=children), platform=platform, transport="mpi")
     node_ids = tuple(worker._mpi_direct_worker_ids)
     assert worker._mpi_direct_session is not None
     worker._mpi_direct_session.active = True
@@ -741,7 +747,7 @@ def test_attachment_adapters_come_from_the_endpoint_planner_per_pair(monkeypatch
     # The matrix is per (receiver node, rank) because the answer differs per pair, which is the
     # whole reason a row cannot collapse to one entry per host. Two nodes on one machine reach
     # every rank window the same way; two nodes on different machines reach only their own.
-    same_ids, same_host = _attachment_matrix_for_hosts(monkeypatch, ("127.0.0.1", "127.0.0.1"))
+    same_ids, same_host = _attachment_matrix_for_hosts(monkeypatch, ("192.0.2.100", "192.0.2.100"))
     cross_ids, cross_host = _attachment_matrix_for_hosts(monkeypatch, ("10.0.0.1", "10.0.0.2"))
 
     assert len(same_host) == 4
@@ -831,6 +837,7 @@ def test_global_domain_abort_failure_preserves_primary_error_and_poisons_admissi
 
 
 def test_peer_import_failure_rolls_back_local_node(monkeypatch):
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
     from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
     from simpler.worker import (  # noqa: PLC0415
@@ -899,26 +906,10 @@ def test_peer_import_failure_rolls_back_local_node(monkeypatch):
             released_local_workers.append(worker_id)
             return b""
 
-    parent = Worker(level=4, num_sub_workers=0)
-    local = Worker(
-        level=3,
-        device_ids=(0,),
-        num_sub_workers=0,
-        platform="a2a3sim",
-        comm_profile="sim",
-        global_device_ranks=(0,),
-    )
-    local_node_id = parent.add_worker(local)
-    remote_node_id = parent.add_worker(
-        Worker(
-            level=3,
-            device_ids=(1,),
-            num_sub_workers=0,
-            platform="a2a3sim",
-            comm_profile="sim",
-            global_device_ranks=(1,),
-        )
-    )
+    children = [WorkerSpec(3, children=[WorkerSpec(2, device_id=i)]) for i in range(2)]
+    parent = Worker(WorkerSpec(4, children=children), platform="a2a3sim", transport="mailbox")
+    local = parent._next_level_workers[0]
+    local_node_id, remote_node_id = parent._next_level_worker_ids
     resources = _RunResources()
     parent._worker = object()
     parent._building_run_resources = resources
@@ -1001,11 +992,11 @@ def test_peer_import_failure_rolls_back_local_node(monkeypatch):
 
 
 def test_global_domain_unmap_failure_on_remote_node(monkeypatch):
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.global_comm_domain import GlobalDomainReleaseCommand  # noqa: PLC0415
     from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=3, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3))
     calls = []
 
     def control(worker_id, control_name, _payload):
@@ -1024,9 +1015,10 @@ def test_global_domain_unmap_failure_on_remote_node(monkeypatch):
 
 
 def test_l2_global_domain_unmap_refuses_unsettled_run():
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import RunHandle, Worker, _GlobalNodeDomainState  # noqa: PLC0415
 
-    worker = Worker(level=2, platform="a2a3sim", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim")
     _, imported = _local_node_domain_commands()
     command = GlobalDomainReleaseCommand(imported.domain_id, imported.generation)
     state = _GlobalNodeDomainState(command=imported, phase=GlobalDomainPhase.COMMIT)
@@ -1112,10 +1104,11 @@ def test_global_domain_release_stays_released_after_callback_failure():
 
 
 def test_old_global_domain_release_does_not_remove_same_name_replacement():
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import GlobalCommDomainHandle  # noqa: PLC0415
     from simpler.worker import Worker, _RunResources  # noqa: PLC0415
 
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = Worker(WorkerSpec(4))
     resources = _RunResources()
 
     def make_handle(domain_id: int) -> GlobalCommDomainHandle:
@@ -1155,11 +1148,12 @@ def test_old_global_domain_release_does_not_remove_same_name_replacement():
 
 
 def test_global_domain_backend_release_failure_is_terminal(monkeypatch):
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import GlobalCommDomainHandle  # noqa: PLC0415
     from simpler.worker import Worker, _RunResources  # noqa: PLC0415
 
     attempts = 0
-    worker = Worker(level=4, num_sub_workers=0)
+    worker = Worker(WorkerSpec(4))
     worker._worker = object()
     resources = _RunResources()
 
@@ -1272,9 +1266,9 @@ def _local_node_domain_commands():
 
 
 def test_local_global_domain_public_buffer_does_not_mutate_registered_owner(monkeypatch):
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker = Worker(level=3, device_ids=(0, 1))
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]), transport="mailbox")
     _, imported = _local_node_domain_commands()
     backings = tuple(
         wrap_vmm_window(0x1000 + rank * 0x1000, 64, b"localbuf", rank + 1, owner_worker_id=rank) for rank in (0, 1)
@@ -1298,6 +1292,7 @@ def test_local_global_domain_public_buffer_does_not_mutate_registered_owner(monk
 
 
 def test_node_import_failure_retains_partial_local_ranks_for_coordinator_rollback():
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import (  # noqa: PLC0415
         CTRL_GLOBAL_DOMAIN_IMPORT,
         CTRL_GLOBAL_DOMAIN_RELEASE,
@@ -1330,7 +1325,11 @@ def test_node_import_failure_retains_partial_local_ranks_for_coordinator_rollbac
             release_workers.append(worker_id)
             return b""
 
-    worker = Worker(level=3, device_ids=(0, 1), py_control_timeout_s=7.25)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        py_control_timeout_s=7.25,
+    )
     worker._worker = FakeNativeWorker()
     state = _GlobalNodeDomainState(command=prepare)
     state.prepared_domain_ranks.update((0, 1))
@@ -1351,6 +1350,7 @@ def test_node_import_failure_retains_partial_local_ranks_for_coordinator_rollbac
 
 @pytest.mark.parametrize("corruption", [None, "missing", "wrong_chip", "descriptor"])
 def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import (  # noqa: PLC0415
         CTRL_GLOBAL_DOMAIN_IMPORT,
         CTRL_GLOBAL_DOMAIN_RELEASE,
@@ -1379,7 +1379,7 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
             assert control == CTRL_GLOBAL_DOMAIN_RELEASE
             return b""
 
-    worker = Worker(level=3, device_ids=(0, 1))
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]), transport="mailbox")
     worker._worker = FakeNativeWorker()
     worker._global_node_domains[prepare.domain_id] = _GlobalNodeDomainState(command=prepare)
     commit = GlobalDomainCommand(
@@ -1440,6 +1440,7 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
 
 
 def test_node_release_invalidates_committed_view_before_partial_fanout_failure():
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         ChipDomainContext,
         CommDomainHandle,
@@ -1468,7 +1469,11 @@ def test_node_release_invalidates_committed_view_before_partial_fanout_failure()
             return b""
 
     native = FakeNativeWorker()
-    worker = Worker(level=3, device_ids=(0, 1), py_control_timeout_s=6.5)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        py_control_timeout_s=6.5,
+    )
     worker._worker = native
     worker._lifecycle = _Lifecycle.READY
     view = GlobalCommDomainView(

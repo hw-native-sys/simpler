@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from _task_interface import DataType, TensorArgType
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     BackendKind,
@@ -47,7 +48,8 @@ _OID = mint_owner_instance_id()
 
 
 def _l3() -> Worker:
-    return Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+    return Worker(spec, platform="a2a3sim", transport="mailbox")
 
 
 def _buffer_args(buf) -> TaskArgs:
@@ -338,9 +340,16 @@ class TestTouchedIdentityTracking:
 
     @pytest.mark.parametrize("template", [True, False], ids=["spmd", "explicit"])
     def test_group_file_backed_heap_slices_follow_the_allocating_scope(self, monkeypatch, template):
-        w = Worker(level=3, num_sub_workers=0, heap_ring_size=65536)
+        import os  # noqa: PLC0415
+
+        from ._harness import install_fake_chip  # noqa: PLC0415
+
+        install_fake_chip(monkeypatch)
+        spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+        w = Worker(spec, platform="a2a3sim", transport="mailbox", heap_ring_size=65536)
+        # Exercise the exec backend's file-backed heap but fork the fake chip.
         monkeypatch.setattr(w, "_uses_exec_chip", lambda: True)
-        monkeypatch.setattr(w, "_has_chip_target", lambda: True)
+        monkeypatch.setattr(w, "_launch_chip_process", lambda *_args: os.fork())
         reader = w.register(ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[]))
         saved = None
 
@@ -383,7 +392,6 @@ class TestTouchedIdentityTracking:
                 orch._o.submit_next_level_group = dispatch
             with monkeypatch.context() as scoped:
                 scoped.setattr(w, "_orch", orch)
-                scoped.setattr(w, "_chip_shms", [object(), object()])
                 w.run(w.register(graph, kind="orch"))
                 w.run(w.register(successor, kind="orch"))
         finally:
@@ -817,7 +825,7 @@ class TestReleaseBuffer:
 
 @pytest.fixture
 def l2_buffer():
-    w = Worker(level=2)
+    w = Worker(WorkerSpec(2, device_id=0))
     w._chip_worker = _FakeChipImpl()
     buf = w._create_buffer_locked(64)
     yield w, buf

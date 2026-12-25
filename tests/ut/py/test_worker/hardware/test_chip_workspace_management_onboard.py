@@ -26,17 +26,15 @@ _RUNTIME = "tensormap_and_ringbuffer"
 
 def _configured_l3_entry(platform: str, runtime: str, device_id: int, result_queue) -> None:
     """Keep ACL init/reset out of pytest's process, as the other onboard cases do."""
+    from simpler import Worker, WorkerSpec
     from simpler.task_interface import RuntimeEnv
-    from simpler.worker import Worker
 
     result: dict[str, object] = {}
     worker = None
     try:
         worker = Worker(
-            level=3,
-            l2_transport="mailbox",
-            device_ids=[device_id],
-            num_sub_workers=0,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]),
+            transport="mailbox",
             platform=platform,
             runtime=runtime,
         )
@@ -90,13 +88,13 @@ def test_onboard_managed_chip_child_closes_with_configured_capacities(st_platfor
 
 def _default_install_entry(platform: str, runtime: str, device_id: int, result_queue) -> None:
     """Report what a context that asked for nothing ended up with."""
-    from simpler.worker import Worker
+    from simpler import Worker, WorkerSpec
 
     result: dict[str, object] = {}
     worker = None
     try:
         # No budget, no keyword, nothing staged: the plain construction.
-        worker = Worker(level=2, device_id=device_id, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime=runtime)
         worker.init()
         assert worker._chip_worker is not None
         status, report = worker._chip_worker.workspace_report()

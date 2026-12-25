@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.buffer import Buffer, create_host_shared_buffer, mint_owner_instance_id
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipWorker, DataType, TaskArgs, Tensor, TensorArgType, TensorTransfer
@@ -75,7 +76,7 @@ def _args(worker, source, control, output, host_control, mode, offset=0.0):
 )
 def test_completed_producer_supplies_native_host_access(st_platform, st_device_ids, storage, write_control):
     with ExitStack() as cleanup:
-        worker = Worker(level=2, platform=st_platform, runtime=_RUNTIME, device_id=int(st_device_ids[0]))
+        worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=_RUNTIME)
         cleanup.callback(worker.close)
         handle = worker.register(_build_callable(st_platform))
         worker.init()

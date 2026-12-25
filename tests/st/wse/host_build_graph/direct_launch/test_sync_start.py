@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -124,7 +125,7 @@ def test_direct_spmd_start(tmp_path, st_platform, sync):
     # The ordinary launch must enter B1 on the free Core before the host releases the busy Core.
     # For sync_start the host itself releases T0 after acknowledgement, independently of B1.
     gate = load_gate(tmp_path, "wse_sync_start_probe" if sync else "wse_independent_start_probe", 0 if sync else 1 << 3)
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build(st_platform))
@@ -168,7 +169,7 @@ def competing_kernel_entry(tmp_path):
     "sync", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True], ids=["independent", "sync_start"]
 )
 def test_linx_group_uses_physical_pe(tmp_path, st_platform, sync):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build(st_platform, "linx_member.cpp"))
@@ -194,7 +195,7 @@ def test_linx_group_uses_physical_pe(tmp_path, st_platform, sync):
 
 @pytest.mark.manual(["wsesim"])
 def test_sync_start_rejects_single_and_duplicate_cores(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build(st_platform))
@@ -222,7 +223,7 @@ def test_sync_start_rejects_single_and_duplicate_cores(tmp_path, st_platform):
 
 def test_busy_core_failure_wakes_sync_waiters(tmp_path, st_platform):
     gate = load_gate(tmp_path, "wse_sync_failure_probe", 0)
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build(st_platform))
@@ -242,7 +243,7 @@ def test_busy_core_failure_wakes_sync_waiters(tmp_path, st_platform):
         worker.close()
 
     # A device execution fault poisons the chip run lane. Closing it drains all PEs.
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build(st_platform))
@@ -259,7 +260,7 @@ def test_busy_core_failure_wakes_sync_waiters(tmp_path, st_platform):
 
 @pytest.mark.manual(["wsesim"])
 def test_task_state_follows_explicit_core_placement(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build(st_platform))

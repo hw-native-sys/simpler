@@ -27,7 +27,6 @@ from .startup_artifacts import (
 )
 
 if TYPE_CHECKING:
-    from .callable_identity import CallableHandle
     from .worker import Worker
 
 _DEFAULT_PARAMETERS = object()
@@ -92,12 +91,11 @@ class NodeStartupHook:
 
 @dataclass(frozen=True)
 class NodeStartupContext:
-    """Process-local resources available before the inner worker forks its children."""
+    """Process-local resources available before the scheduler joins the MPI session."""
 
     rank: int
     artifact_roots: dict[str, Path]
     inner_worker: Worker
-    chip_handles: dict[str, CallableHandle]
     parameters: dict[str, Any]
 
 

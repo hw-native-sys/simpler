@@ -30,6 +30,7 @@ from device_feedback_worker_submit import (
 from real_worker_submit import BATCH, PADDED_VOCAB, _bind, _view
 from reference_fixture import ReferenceFixture
 from reference_worker_submit import allocate_resident, load_kv_reference, validate_kv
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 
@@ -234,11 +235,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
         }
         directions["out"] = TensorArgType.INOUT
         worker = Worker(
-            level=3,
-            platform="a2a3",
-            runtime="host_build_graph",
-            device_ids=[args.device],
-            num_sub_workers=0,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=args.device)]), platform="a2a3", runtime="host_build_graph"
         )
         chip_handle = worker.register(chip)
         worker.init()

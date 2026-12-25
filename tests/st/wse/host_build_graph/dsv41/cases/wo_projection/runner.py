@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
@@ -97,12 +97,10 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     previous = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
         platform=platform,
         runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        transport="mailbox",
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)

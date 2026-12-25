@@ -21,6 +21,7 @@ import sys
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -146,12 +147,7 @@ def run(platform: str, device_id: int) -> int:
     """Core logic — callable from both CLI and pytest."""
     chip_callable = build_chip_callable(platform)
     for label, ring in RING_CONFIGS:
-        worker = Worker(
-            level=2,
-            platform=platform,
-            runtime="tensormap_and_ringbuffer",
-            device_id=device_id,
-        )
+        worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="tensormap_and_ringbuffer")
         try:
             chip_handle = worker.register(chip_callable)
             worker.init(runtime_env=RuntimeEnv(**ring))

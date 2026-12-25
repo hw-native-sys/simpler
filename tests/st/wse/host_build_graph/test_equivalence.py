@@ -14,6 +14,7 @@ Native WSE Graph equivalence is covered in direct_launch/test_direct_launch.py.
 import json
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
@@ -25,7 +26,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 
 @pytest.mark.manual(["wsesim"])
 def test_vector_dependencies_and_rebinding(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     worker.init()
     try:
         handle = worker.register(build_vector(st_platform))

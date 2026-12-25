@@ -13,7 +13,7 @@ import os
 from unittest.mock import patch
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
@@ -48,12 +48,10 @@ def test_reuse_registration(request, tmp_path, st_device_ids, st_platform):
     """A second submission must not retain TaskHandles from the previous run."""
     built = program.build(st_platform, build_dir=tmp_path / "build")
     with Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
         platform=st_platform,
         runtime="host_build_graph",
-        transport="local",
-        device_ids=st_device_ids,
-        num_sub_workers=0,
+        transport="mailbox",
     ) as worker:
         worker.init()
         inputs = application.make_inputs("li_chain")

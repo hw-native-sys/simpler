@@ -16,6 +16,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from simpler import WorkerSpec
 from simpler import worker as worker_mod
 from simpler.worker import RunHandle, Worker
 
@@ -295,10 +296,19 @@ def test_l2_verifies_each_block_role(kind, lanes):
         lowlat.check_block_roles(row, events)
 
 
+def _mock_replay_worker(monkeypatch, worker):
+    def create(spec, *, platform, runtime, disable_pgo):
+        assert spec == WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in (0, 1)])
+        assert (platform, runtime, disable_pgo) == ("a5", lowlat.RUNTIME, True)
+        return worker
+
+    monkeypatch.setattr(lowlat, "Worker", create)
+
+
 @pytest.mark.parametrize("close_fails", [False, True])
 def test_timed_out_replay_drains_before_model_cleanup(monkeypatch, close_fails):
     worker = Mock()
-    monkeypatch.setattr(lowlat, "Worker", lambda **kw: worker)
+    _mock_replay_worker(monkeypatch, worker)
     monkeypatch.setattr(lowlat.TestDS41Lowlat, "load_callable", lambda: None)
     monkeypatch.setattr(lowlat.model, "STORAGE_BYTES", 16)
     monkeypatch.setattr(lowlat.model, "initialize", lambda *_: None)
@@ -374,7 +384,7 @@ def test_partial_cache_row_at_upload_boundary():
 @pytest.mark.parametrize("fault", ["accepted_id", "missing_bf16"])
 def test_validation_traceback_allows_worker_teardown(monkeypatch, fault):
     # Use real Worker-owned shared buffers and a Host child. Only device execution is simulated.
-    host = Worker(level=3, num_sub_workers=1)
+    host = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     worker = Mock()
     worker.init = host.init
     worker.close = host.close
@@ -402,7 +412,7 @@ def test_validation_traceback_allows_worker_teardown(monkeypatch, fault):
     worker.create_buffer = create_buffer
     worker.copy_from = copy_from
     worker.live_domains = {"lowlat": [SimpleNamespace(buffers={"packets": object()})]}
-    monkeypatch.setattr(lowlat, "Worker", lambda **kw: worker)
+    _mock_replay_worker(monkeypatch, worker)
     monkeypatch.setattr(lowlat.TestDS41Lowlat, "load_callable", lambda: None)
     monkeypatch.setattr(lowlat.model, "stage_model", lambda *a, **kw: nullcontext([None, None]))
     monkeypatch.setattr(lowlat.model, "initial_state", lambda: state)
@@ -423,7 +433,7 @@ def test_validation_traceback_allows_worker_teardown(monkeypatch, fault):
 @pytest.mark.parametrize("completes_on_retry", [True, False])
 def test_replay_retries_a_timed_out_close_once(monkeypatch, completes_on_retry):
     # Exercise the real close and RunHandle logic with deterministic native fence results.
-    host = Worker(level=3, num_sub_workers=0)
+    host = Worker(WorkerSpec(3))
     native = host._worker = Mock()
     orch = host._orch = Mock()
     launch = RunHandle(host, run_id=1, keepalive=())
@@ -440,7 +450,7 @@ def test_replay_retries_a_timed_out_close_once(monkeypatch, completes_on_retry):
     orch._wait_run_for.side_effect = wait
     worker = Mock()
     worker.close = host.close
-    monkeypatch.setattr(lowlat, "Worker", lambda **kw: worker)
+    _mock_replay_worker(monkeypatch, worker)
     monkeypatch.setattr(lowlat.TestDS41Lowlat, "load_callable", lambda: None)
     monkeypatch.setattr(lowlat.model, "stage_model", lambda *a, **kw: nullcontext([None, None]))
     monkeypatch.setattr(lowlat, "run", lambda *_: launch.wait(timeout=30))

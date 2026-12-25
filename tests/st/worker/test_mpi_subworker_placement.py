@@ -14,10 +14,9 @@ import struct
 from contextlib import ExitStack
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.mpi_direct_topology import _is_loopback_host
-from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
 
@@ -32,11 +31,9 @@ def test_resident_buffers_on_cpu_l3s(st_platform, st_network1_peer, network1_mpi
     require_mpi(native=True, default_mpich=True)
     local, rank_python = network1_mpi
     assert st_network1_peer.host != local and not _is_loopback_host(st_network1_peer.host), "expected two hosts"
-    deployment = {
-        "controller_host": local,
-        "children": [{"host": host, "num_sub_workers": 1} for host in (local, st_network1_peer.host)],
-    }
-    with Worker(level=4, platform=st_platform, deployment=deployment, mpi_python_executable=rank_python) as worker:
+    stages = [WorkerSpec(3, host=host, children=[WorkerSpec(kind="sub")]) for host in (local, st_network1_peer.host)]
+    spec = WorkerSpec(4, host=local, children=stages)
+    with Worker(spec, platform=st_platform, transport="mpi", mpi_python_executable=rank_python) as worker:
         worker.init()
         with ExitStack() as allocations:
             buffers = []
@@ -65,11 +62,10 @@ def _stamp_host(args):
 
 
 def _forward(orch, args, _config):
-    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4)).hex()
     child = TaskArgs()
     child.add_tensor(args.tensor(0), TensorArgType.INOUT)
-    child.add_scalar(args.scalar(5))
-    orch.submit_sub(get_inner_handle(digest), child, worker=args.scalar(4))
+    child.add_scalar(args.scalar(1))
+    orch.submit_sub(args.handle(0), child, worker=args.scalar(0))
 
 
 @scene_level(SceneTestLevel.NETWORK1)
@@ -82,18 +78,17 @@ def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_ne
     local, rank_python = network1_mpi
     remote = st_network1_peer.host
     nested = parent == "nested"
-    subworkers = {"subworker_ids": [0, 1], "subworker_ips": [None, local if nested else remote]}
+    pool = [WorkerSpec(kind="sub"), WorkerSpec(kind="sub", host=local if nested else remote)]
     if parent == "standalone":
-        placement = {"level": 3, "controller_host": local, **subworkers}
+        spec = WorkerSpec(3, host=local, children=pool)
     else:
-        child = {"host": remote, **subworkers} if nested else {"host": remote, "subworker_ids": [0]}
-        placement = {"level": 4, "deployment": {"controller_host": local, "children": [child]}}
-        if not nested:
-            placement.update(subworkers)
-    with Worker(platform=st_platform, mpi_python_executable=rank_python, **placement) as worker:
-        stamp = worker.register(_stamp_host) if nested else worker.register(_stamp_host, workers=[0, 1])
+        stage = WorkerSpec(3, name="stage", host=remote, children=pool if nested else [WorkerSpec(kind="sub")])
+        spec = WorkerSpec(4, host=local, children=[stage] if nested else [stage, *pool])
+    with Worker(spec, platform=st_platform, transport="mpi", mpi_python_executable=rank_python) as worker:
+        scope = worker.child("stage") if nested else worker
+        stamp = scope.register(_stamp_host, children=scope.topology.subworkers)
         if nested:
-            forward = worker.register(RemoteCallable(f"{__name__}:_forward"), workers=[0])
+            forward = scope.register(_forward, kind="orch")
         worker.init()
         host = worker.create_buffer(_RESULT.size)
 
@@ -101,8 +96,7 @@ def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_ne
             args = TaskArgs()
             args.add_tensor(host.tensor((_RESULT.size,), DataType.UINT8), TensorArgType.INOUT)
             if nested:
-                for i in range(0, len(stamp.digest), 8):
-                    args.add_scalar(int.from_bytes(stamp.digest[i : i + 8], "little"))
+                args.add_handle(stamp)
                 args.add_scalar(target)
                 args.add_scalar(fail)
                 worker.run(

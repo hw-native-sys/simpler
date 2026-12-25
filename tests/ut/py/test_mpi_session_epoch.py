@@ -16,23 +16,20 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
+import simpler.mpi_direct_worker_launch as launch
 import simpler.worker as worker_mod
-from _task_interface import _MpiDirectTransportHub
+from simpler import WorkerSpec
 from simpler import comm_endpoints as ce
 from simpler.comm_region import MaterializationContext, MaterializationRefusal, _validate_registry_matches_worker
-from simpler.mpi_direct_topology import MpiDirectTopology
-from test_mpi_direct import _topology_dict
 
 
 @pytest.fixture
-def session():
-    worker = worker_mod.Worker(level=4)
-    topology = MpiDirectTopology.from_dict(_topology_dict())
-    hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
-    session_id = (1 << 64) - 1
-    for spec in topology.executors:
-        hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile)
-    worker._configure_mpi_direct(topology, session_id, hub)
+def session(monkeypatch):
+    tree = WorkerSpec(4, children=[WorkerSpec(3, children=[WorkerSpec(2, device_id=i)]) for i in range(2)])
+    monkeypatch.setattr(launch.secrets, "randbits", lambda n: (1 << n) - 1)
+    worker = worker_mod.Worker(tree, platform="a2a3sim", transport="mpi")
+    assert worker._owned_mpi_launch is not None
+    hub = worker._owned_mpi_launch.hub
     worker._worker = cast(Any, Mock())
     worker._activate_mpi_direct_workers(time.monotonic() + 5)
     worker._lifecycle = worker_mod._Lifecycle.READY
@@ -41,7 +38,6 @@ def session():
     finally:
         worker._worker = None
         worker.close()
-        hub.close()
 
 
 def test_shared_uint64_session_binds_host_and_device_views(session):
@@ -50,7 +46,7 @@ def test_shared_uint64_session_binds_host_and_device_views(session):
     views = [registry.mpi_session_for_endpoint(record) for record in registry.records]
     views = [view for view in views if view is not None]
     assert {view.session_id for view in views} == {(1 << 64) - 1}
-    assert {view.rank for view in views} == {1, 2}
+    assert {view.rank for view in views} == {1, 3}
     assert len(views) == 6
     worker._validate_endpoint_registry(registry, registry.records)
     with pytest.raises(ValueError, match="registry identity"):

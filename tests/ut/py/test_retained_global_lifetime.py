@@ -15,8 +15,8 @@ from threading import Event
 from unittest.mock import Mock
 
 import pytest
+from simpler import WorkerSpec
 from simpler.global_comm_domain import GlobalDomainPhase
-from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
 from simpler.orchestrator import Orchestrator, _callback_run
 from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
@@ -27,20 +27,10 @@ from tests.ut.py.test_global_comm_domain import _install_global_domain_failure_i
 
 @contextmanager
 def _l4(*, unconfirmed_release=False):
-    worker = Worker(level=4, num_sub_workers=0)
+    stages = [WorkerSpec(3, children=[WorkerSpec(2, device_id=i)]) for i in range(2)]
+    worker = Worker(WorkerSpec(4, children=stages), transport="mailbox", platform="a2a3sim")
     try:
-        members = []
-        for rank in range(2):
-            child = Worker(
-                level=3,
-                l2_transport="mailbox",
-                platform="a2a3sim",
-                runtime="tensormap_and_ringbuffer",
-                device_ids=[rank],
-                num_sub_workers=0,
-                comm_profile="sim",
-            )
-            members.append((worker.add_worker(child), 0))
+        members = [(0, 0), (1, 0)]
         worker.init()
         yield worker, members
     finally:
@@ -68,9 +58,8 @@ def _retained(worker, members, name, *, buffers=()):
 @pytest.mark.parametrize("workspace", [(), ("rdma",)], ids=["native-failed-first", "global-failed-first"])
 def test_direct_mpi_allocation_rechecks_other_backend_failure_under_lock(monkeypatch, workspace):
     # On one A3 host, the same L3 creates native RDMA domains and global Device domains.
-    data = build_l3_mpi_topology("host", [("host", 0), ("host", 1)], platform="a2a3", comm_profile="a3-fabric-v1")
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
-    worker._configure_mpi_direct(MpiDirectTopology.from_dict(data), 27, Mock(), start_progress=Mock())
+    devices = [WorkerSpec(2, device_id=i) for i in range(2)]
+    worker = Worker(WorkerSpec(3, children=devices), platform="a2a3", transport="mpi")
     orch = Orchestrator(Mock(), worker)
     resources = _RunResources()
     control = Mock(return_value=b"")
@@ -137,16 +126,17 @@ def test_global_release_waits_for_both_accepted_runs(l4, monkeypatch, wait_secon
         assert not run._resources.retained_domain_uses
 
 
+def _consume(_orch, args, _cfg):
+    assert args.tensor(0).shapes == (8,)
+
+
 def test_cached_global_tensor_keeps_window_alive_without_lookup(l4):
     worker, members = l4
     domain = _retained(worker, members, "tp", buffers=[CommBufferSpec("payload", "uint8", 64, 64)])
     cached = TaskArgs()
     cached.add_tensor(domain.member(0).buffers["payload"].tensor([8], DataType.UINT8), TensorArgType.INPUT)
 
-    def consume(_orch, args, _cfg):
-        assert args.tensor(0).shapes == (8,)
-
-    task = worker.register(consume)
+    task = worker.register(_consume, kind="orch", level=3)
 
     def build(orch, _args, _cfg):
         orch.submit_next_level(task, cached, worker=members[0][0])

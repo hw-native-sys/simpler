@@ -12,50 +12,34 @@ for data-flow end to end.
 
 ## Minimum Worker lifecycle
 
-L3 adds two steps before `init()`:
+An L3 Worker coordinates its direct children. Each L2 child owns a device.
+A SubWorker runs Python functions at the same level as its L2 siblings.
 
 ```python
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import TaskArgs
 
-worker = Worker(
-    level=3,
-    platform="a2a3sim",
-    runtime="tensormap_and_ringbuffer",
-    device_ids=[0, 1],        # two chips
-    num_sub_workers=1,        # one Python post-processing callable
-)
 
-# 1. Register sub-worker callables BEFORE init (level >= 3 only).
-#    Returns an opaque handle you pass to orchestrator.submit_sub(...) later.
-postprocess_handle = worker.register(
-    lambda args: print("post-process received", args)
-)
+def report(args):
+    print("post-processing")
 
-worker.init()                 # starts the selected chip and SubWorker transport,
-                              # then starts the C++ scheduler
 
-def my_orch(orch, args, cfg):
-    # orch is the Orchestrator. Submit one task per chip + any sub work.
-    # orch.submit_next_level(..., worker=chip_id) targets one chip.
-    # orch.submit_sub(postprocess_handle, sub_args) schedules a Python callable.
-    ...
+spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub")])
+with Worker(spec, platform="a2a3sim") as worker:
+    postprocess = worker.register(report, kind="sub")
 
-try:
-    entry = worker.register(my_orch, kind="orch")
-    worker.run(entry, my_args, my_config)
-finally:
-    worker.close()            # shuts down child processes and releases shm
+    def graph(orch, args, cfg):
+        orch.submit_sub(postprocess, TaskArgs())
+
+    entry = worker.register(graph, kind="orch")
+    worker.init()
+    worker.run(entry)
 ```
 
-Two things to know before reading the example:
-
-1. **This example registers child programs before `init()`**. That keeps startup
-   simple and lets chip children pre-warm their callable state before the
-   first DAG dispatch.
-2. **The orchestration function is a *plain Python function*, not a C++
-   kernel.** It runs in the host process and calls `orch.submit_*(...)` to
-   hand work to chip children through Direct MPI by default on Linux A2/A3. Local
-   mailbox execution remains available for workloads that depend on it.
+`worker.register(chip_callable)` targets L2 children. Submit its handle with
+`orch.submit_next_level(...)` in the graph. Registering before `init()` lets
+the children prepare their programs at startup. The context manager closes
+the Worker after the graph completes.
 
 ## What each example demonstrates
 
@@ -103,7 +87,7 @@ installation. Make its shared libraries discoverable by the dynamic loader
 before importing Simpler, and initialize the first MPI Worker on the
 application main thread. See [Building with MPI](../../../docs/developer-guide.md#building-with-mpi).
 
-Local mailbox execution remains available with `l2_transport="mailbox"`.
+Local mailbox execution remains available with `transport="mailbox"`.
 The Device-domain CLIs select mailbox on A2 and Direct MPI on Linux A3.
 macOS simulation retains mailbox support. CPU-only L3 pools default to Direct MPI on Linux only when an
 A2/A3 platform is explicitly selected. Direct MPI SubWorker Host staging

@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 import pytest
 import simpler.orchestrator as orch_mod
 from _task_interface import DataType, TensorArgType
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -56,15 +57,16 @@ def _release_module_host_buffer():
     _HOSTSRC.close()
 
 
-def _l3() -> Worker:
-    return Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+def _l3(chips: int = 2) -> Worker:
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(chips)])
+    return Worker(spec, transport="mailbox", platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 
 
 def _l3_ready(malloc_ret: int = 0x1000, *, chips: int = 2) -> tuple[Worker, MagicMock]:
     """An uninitialized L3 Worker forced READY with a mocked native worker, so the leased device-mem
     ops run in isolation. Returns ``(worker, native_worker_mock)``; the mock's ``malloc`` returns
     ``malloc_ret`` (the fabricated device ptr)."""
-    w = _l3()
+    w = _l3(chips)
     w._lifecycle = _Lifecycle.READY
     w._chip_shms = [None] * chips  # type: ignore[list-item]
     nw = MagicMock()
@@ -657,7 +659,8 @@ class TestSubmitDispatchGuard:
 
     def test_local_callable_rejects_remote_worker_target(self, _fake_handle):
         fake = MagicMock()
-        with Worker(level=4, platform="a2a3sim", deployment={"children": [{"device_ids": [0]}]}) as worker:
+        stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+        with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport="mpi") as worker:
             with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
                 Orchestrator(fake, worker).submit_next_level(object(), TaskArgs(), None, worker=0)
         fake.submit_next_level.assert_not_called()
@@ -666,8 +669,8 @@ class TestSubmitDispatchGuard:
 
     def test_local_group_rejects_remote_worker_target(self, _fake_handle):
         fake = MagicMock()
-        deployment = {"children": [{"device_ids": [0]}, {"device_ids": [1]}]}
-        with Worker(level=4, platform="a2a3sim", deployment=deployment) as worker:
+        stages = [WorkerSpec(3, children=[WorkerSpec(2, device_id=i)]) for i in range(2)]
+        with Worker(WorkerSpec(4, children=stages), platform="a2a3sim", transport="mpi") as worker:
             with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
                 Orchestrator(fake, worker).submit_next_level_group(
                     object(), [TaskArgs(), TaskArgs()], None, workers=[0, 1]
@@ -702,7 +705,7 @@ class TestSubmitDispatchGuard:
 
 class TestL2WorkerPath:
     def _l2(self) -> tuple[Worker, MagicMock]:
-        w = Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0)
+        w = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         chip = MagicMock()
         chip.malloc.return_value = 0x2000
         w._chip_worker = chip
@@ -878,7 +881,7 @@ class TestProvenanceTransactions:
         adopt.assert_not_called()
 
     def test_l2_malloc_native_error_records_nothing(self):
-        w = Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0)
+        w = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         chip = MagicMock()
         chip.malloc.side_effect = RuntimeError("device OOM")
         w._chip_worker = chip

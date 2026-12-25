@@ -109,4 +109,4 @@ dual_domain_overlap/
 copy.
 
 On Linux the CLI selects mailbox on A2 and Direct MPI on A3 and A2/A3
-simulation. Explicit `--l2-transport mpi` fails on A2.
+simulation. Explicit `--transport mpi` fails on A2.

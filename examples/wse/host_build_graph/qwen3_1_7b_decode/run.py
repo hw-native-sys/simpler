@@ -20,6 +20,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskArgs
 from simpler.worker import Worker
@@ -400,7 +401,7 @@ def run(options):
     if options.stages is not None and options.layer is None:
         raise ValueError("--stages requires --layer")
     binary = build(out)
-    worker = Worker(level=2, runtime="host_build_graph", platform="wsesim", device_id=options.device)
+    worker = Worker(WorkerSpec(2, device_id=options.device), runtime="host_build_graph", platform="wsesim")
     worker.init()
     try:
         memory = worker.device_memory()

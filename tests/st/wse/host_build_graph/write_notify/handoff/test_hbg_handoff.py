@@ -14,7 +14,7 @@ import selectors
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
@@ -85,7 +85,7 @@ def _run(worker, handle, args, external, output):
 def test_hbg_handoff(tmp_path, st_device_ids, st_platform):
     producer = _build(st_platform, "produce.cpp", [D.IN, D.IN, D.OUT], (0, 36, 72))
     consumer = _build(st_platform, "consume.cpp", [D.IN, D.OUT], (72,))
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         memory = worker.device_memory()
         produce = worker.register(producer)

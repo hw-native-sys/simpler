@@ -10,7 +10,7 @@
 
 import pytest
 import torch
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import AddressSpace, CommBufferSpec, DataType, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestLevel, scene_level
@@ -35,7 +35,11 @@ def test_mpi_host_sdma(st_platform, st_device_ids, require_mpi):
     count = 128 * 128
     nbytes = count * 4
     members = [1, 0]
-    with Worker(level=3, platform=st_platform, runtime=_RUNTIME, device_ids=devices) as w:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime=_RUNTIME,
+    ) as w:
         chip = w.register(_build_sdma_callable(st_platform))
         w.init()
         verify_l2_transport(w, None, 2)
@@ -93,7 +97,11 @@ def test_mpi_device_sdma_scene(st_platform, st_device_ids, require_mpi):
 
     require_mpi(native=True, default_mpich=True)
     case = scene.TestSdmaAsyncCompletionDemo()
-    with Worker(level=3, platform=st_platform, runtime=_RUNTIME, device_ids=list(st_device_ids)) as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime=_RUNTIME,
+    ) as worker:
         handles = {
             name: chip if name.endswith("_sig") else worker.register(chip)
             for name, chip in case._compile_l3_callables(st_platform).items()

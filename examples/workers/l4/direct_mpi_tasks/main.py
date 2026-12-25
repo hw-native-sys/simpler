@@ -20,8 +20,8 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic, sleep
 
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import TaskArgs, TaskCompletion
-from simpler.worker import RemoteCallable, Worker
 
 _MODULE = "examples.workers.l4.direct_mpi_tasks.main"
 _IDENTITY = ("request_id", "task_id", "task_type", "target_instance")
@@ -89,8 +89,8 @@ def observe(done, identity, submission_error, claim, publish, job_failed=lambda:
 def controller(worker, path):
     targets = {"compute": [0], "transfer": [1, 2]}
     handles = {
-        "compute": worker.register(RemoteCallable(f"{_MODULE}:compute"), workers=targets["compute"]),
-        "transfer": worker.register(transfer, workers=targets["transfer"]),
+        "compute": worker.register(f"{_MODULE}:compute", kind="orch", level=3),
+        "transfer": worker.register(transfer, children=worker.topology.subworkers),
     }
     worker.init()
     job_failed = worker._mpi_direct_session.job_failed or (lambda: False)
@@ -228,9 +228,9 @@ def client(address, directory):
                         receive()
                     assert select.select([entered], [], [], 20)[0] and entered.read(1) == b"x"
                     send("A", "following", "transfer", rank=0, value=9, after=str(directory / "slow"))
-                    send("A", "next-P", "compute", values=[2, 3])
+                    send("A", "next-compute", "compute", values=[2, 3])
                     send("B", "fast", "transfer", rank=1, value=7)
-                    while not {"next-P", "fast"}.issubset(completed):
+                    while not {"next-compute", "fast"}.issubset(completed):
                         receive()
                     assert not {"slow", "following"}.intersection(completed)
                     print("INDEPENDENT_TASKS_COMPLETED_WHILE_RANK0_BLOCKED", flush=True)
@@ -238,7 +238,7 @@ def client(address, directory):
                     release.write(b"x")
                 while len(completed) != len(commands):
                     receive()
-                expected = {"slow": 3, "following": 9, "fast": 7, "next-P": 5}
+                expected = {"slow": 3, "following": 9, "fast": 7, "next-compute": 5}
                 assert all(json.loads((directory / task).read_text()) == value for task, value in expected.items())
 
 
@@ -251,14 +251,15 @@ def main():
     if args.command == "client":
         client(args.socket, args.directory)
         return
-    deployment = {
-        "children": [
-            {"device_ids": [0, 1], "platform": "a2a3sim"},
-            {"role": "subworker", "platform": "a2a3sim"},
-            {"role": "subworker", "platform": "a2a3sim"},
-        ]
-    }
-    with Worker(level=4, deployment=deployment) as worker:
+    spec = WorkerSpec(
+        4,
+        children=[
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in (0, 1)]),
+            WorkerSpec(kind="sub", worker_id=1),
+            WorkerSpec(kind="sub", worker_id=2),
+        ],
+    )
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
         controller(worker, Path(args.socket))
 
 

@@ -31,6 +31,7 @@ import sys
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler import WorkerSpec
 from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
@@ -122,7 +123,7 @@ def check_outputs(outputs: list[torch.Tensor]) -> bool:
     return ok
 
 
-def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str | None = None, **placement) -> int:
+def run(device_ids: list[int], platform: str = "a2a3", *, transport: str = "auto") -> int:
     """Core logic — callable from both CLI and pytest."""
     nranks = len(device_ids)
     if not (2 <= nranks <= K_MAX_SUPPORTED_RANKS):
@@ -145,22 +146,17 @@ def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str | No
     chip_callable = build_chip_callable(platform)
 
     worker = Worker(
-        level=3,
-        l2_transport=l2_transport,
-        **placement,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport=transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     chip_handle = worker.register(chip_callable)
 
     try:
         print("[allreduce] init worker...")
-        # Explicit placement creates an MPI session before init, even on default-mailbox platforms.
-        expected = "mpi" if worker._mpi_direct_session is not None else l2_transport
         worker.init()
-        verify_l2_transport(worker, expected, len(device_ids), platform=platform)
+        verify_l2_transport(worker, transport, len(device_ids), platform=platform)
 
         domains = []
 
@@ -213,12 +209,15 @@ def main() -> int:
         "-d", "--device", default="0-1", help="Device range, e.g. '0-1' or '0-3'. 2 to 16 chips required."
     )
     parser.add_argument(
-        "--l2-transport", choices=["mailbox", "mpi"], help="Override automatic A2 mailbox / A3 MPI selection."
+        "--transport",
+        choices=["auto", "mailbox", "mpi"],
+        default="auto",
+        help="Override automatic A2 mailbox / A3 MPI selection.",
     )
     cli = parser.parse_args()
     devices = parse_device_range(cli.device)
-    transport = fabric_transport(cli.platform, devices, cli.l2_transport)
-    return run(devices, platform=cli.platform, l2_transport=transport)
+    transport = fabric_transport(cli.platform, devices, cli.transport)
+    return run(devices, platform=cli.platform, transport=transport)
 
 
 if __name__ == "__main__":

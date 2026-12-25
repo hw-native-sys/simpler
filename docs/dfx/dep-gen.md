@@ -164,7 +164,7 @@ The standard SceneTest path
 
 ## 3.1 Background output (`collect_across_runs=True`)
 
-With `Worker(collect_across_runs=True)` on a level-3 worker, a
+With `Worker(spec, collect_across_runs=True)` on a level-3 worker, a
 `tensormap_and_ringbuffer` run keeps every step that touches the device on its
 own boundary — the receive drain and the terminal read — and hands the replay,
 the serialization and the file write to one background writer, so the host

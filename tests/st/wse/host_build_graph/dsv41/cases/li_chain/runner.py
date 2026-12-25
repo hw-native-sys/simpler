@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
@@ -148,12 +148,10 @@ def run_case(
     evidence = []
     try:
         with Worker(
-            level=3,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
             platform="wsesim",
             runtime="host_build_graph",
-            transport="local",
-            device_ids=device_ids,
-            num_sub_workers=0,
+            transport="mailbox",
         ) as worker:
             worker.init()
 

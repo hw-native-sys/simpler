@@ -18,8 +18,6 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler._worker_tree import WorkerPlan
-from simpler.mpi_direct_runtime import _create_rank_worker
-from simpler.mpi_direct_supervisor import run_supervisor
 from simpler.mpi_direct_topology import MpiDirectTopology, load_runtime_manifest_data, mpi_deployment
 from simpler.startup_artifacts import StartupArtifactSpec
 from simpler.startup_preparation import NodeStartupHook
@@ -70,44 +68,6 @@ def test_recursive_runtime_manifest_preserves_names_and_logical_ids():
     assert (cpu.kind, cpu.level, cpu.worker_id) == ("sub", 4, 7)
 
 
-@pytest.mark.parametrize("first, second", [(25, 7), (1, 0)])
-def test_compact_l3_subworker_ids_follow_local_devices(first, second):
-    topology = MpiDirectTopology.from_dict(
-        {
-            "executor_ranks": [
-                {
-                    "rank": 1,
-                    "worker_id": 0,
-                    "host": "localhost",
-                    "platform": "a2a3sim",
-                    "device_ids": [3, 1],
-                    "num_sub_workers": 2,
-                    "logical_id": first,
-                    "declaration_index": 1,
-                },
-                {
-                    "rank": 2,
-                    "worker_id": 1,
-                    "host": "localhost",
-                    "platform": "a2a3sim",
-                    "device_ids": [2],
-                    "logical_id": second,
-                    "declaration_index": 0,
-                },
-            ]
-        }
-    )
-    tree = topology.worker_topology()
-    assert [child.worker_id for child in tree.workers] == [second, first]
-    plan = WorkerPlan.from_topology(tree, {})
-    assert [child.child_id for child in plan.workers] == [first, second]
-    with Worker(level=4) as worker:
-        worker._set_worker_plan(plan)
-        assert worker._next_level_slot(second) == worker._next_level_slot(tree.workers[0]) == 1
-        assert worker._next_level_slot(first) == worker._next_level_slot(tree.workers[1]) == 0
-    assert [child.worker_id for child in topology.worker_topology(1).subworkers] == [2, 3]
-
-
 def test_host_grouping_preserves_declaration_order_and_parent(monkeypatch):
     root, peer = "192.0.2.10", "192.0.2.20"
     monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [root])
@@ -116,11 +76,11 @@ def test_host_grouping_preserves_declaration_order_and_parent(monkeypatch):
         name="pod",
         host=root,
         children=[
-            WorkerSpec(3, name="local", worker_id=25, children=[WorkerSpec(2, device_id=1, host=peer)]),
+            WorkerSpec(3, name="l3_a", worker_id=25, children=[WorkerSpec(2, device_id=1, host=peer)]),
             WorkerSpec(kind="sub", worker_id=7, name="notify", host=peer),
             WorkerSpec(
                 3,
-                name="decode",
+                name="l3_b",
                 host=peer,
                 worker_id=7,
                 children=[
@@ -150,18 +110,8 @@ def test_host_grouping_preserves_declaration_order_and_parent(monkeypatch):
     )
     tree = topology.worker_topology()
     assert str(tree) == str(plan.topology)
-    assert tree["decode"]["chip"].global_device_rank == 0
-    assert tree["local"].workers[0].global_device_rank == 1
-
-
-def test_l4_deployment_passes_control_timeout_to_nested_scheduler():
-    deployment = {"children": [{"num_sub_workers": 1}]}
-    with Worker(level=4, platform="a2a3sim", deployment=deployment, py_control_timeout_s=7.25) as root:
-        assert root._owned_mpi_launch is not None
-        topology = root._owned_mpi_launch.topology
-        (stage,) = topology.children_of(0)
-        with _create_rank_worker(topology, stage) as scheduler:
-            assert scheduler._py_control_timeout_s == 7.25
+    assert tree["l3_b"]["chip"].global_device_rank == 0
+    assert tree["l3_a"].workers[0].global_device_rank == 1
 
 
 def _site():
@@ -196,7 +146,7 @@ class Prepare:
         assert self.worker._config["heap_ring_size"] == 1 << 20
         assert self.worker._config["runtime"] == "tensormap_and_ringbuffer"
         assert self.worker._config["collect_across_runs"]
-        assert self.worker._config["remote_session_timeout_s"] == 10
+        assert self.worker._config["session_timeout_s"] == 10
         assert self.worker._py_control_timeout_s == 7.25
         node = self.worker.topology
         assert node.worker_id == context.rank
@@ -239,7 +189,7 @@ def _check_root(worker):
     assert worker._config["heap_ring_size"] == 1 << 20
     assert worker._config["platform"] == "a2a3sim"
     assert worker._config["collect_across_runs"]
-    assert worker._config["remote_session_timeout_s"] == 10
+    assert worker._config["session_timeout_s"] == 10
     worker.init()
 
 
@@ -257,13 +207,6 @@ def test_recursive_mpi_launch(tmp_path, monkeypatch, require_mpi):
         node = node[name]
         assert (tmp_path / name).read_text() == str(node)
         assert (tmp_path / f"{name}.closed").is_file()
-
-
-def test_supervisor_rejects_standalone_l6_controller(tmp_path):
-    path = tmp_path / "deployment.json"
-    path.write_text(json.dumps(mpi_deployment(WorkerPlan.resolve(_site(), _hook_settings(tmp_path)))))
-    with pytest.raises(ValueError, match="automatic MPI launch"):
-        run_supervisor(str(path), __file__, mpirun_path="unavailable")
 
 
 def _cpu_tree():
@@ -316,17 +259,3 @@ def test_close_drains_mpi_task_before_scheduler_hook(tmp_path, monkeypatch, requ
         run.wait()
         assert (tmp_path / "node.closed").is_file()
         assert worker._owned_mpi_launch.supervisor_exited
-
-
-@pytest.mark.parametrize("rank", [0, 1, 2])
-def test_scheduler_hook_rejects_controller_and_leaf_ranks(tmp_path, rank):
-    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub")])
-    settings = _hook_settings(tmp_path)
-    hook = settings.pop("startup_hook")
-    del settings["startup_artifacts"]
-    path = tmp_path / "deployment.json"
-    path.write_text(json.dumps(mpi_deployment(WorkerPlan.resolve(spec, settings))))
-    with pytest.raises(ValueError, match="non-root scheduler"):
-        run_supervisor(
-            str(path), __file__, mpirun_path="unavailable", startup_by_rank={rank: {"startup_hook": hook.to_manifest()}}
-        )

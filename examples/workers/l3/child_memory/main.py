@@ -30,6 +30,7 @@ import sys
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -99,18 +100,16 @@ def build_chip_callable(platform: str) -> ChipCallable:
     )
 
 
-def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> int:
+def run(platform: str, device_id: int, *, transport: str = "auto") -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[child_memory] platform={platform} device={device_id}")
 
     # L3 owns the child allocation and binds it to both chip tasks.
     worker = Worker(
-        level=3,
-        l2_transport=l2_transport,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]),
+        transport=transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
     )
 
     print(f"[child_memory] compiling kernels for {platform}...")

@@ -14,6 +14,7 @@ import os
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -151,7 +152,7 @@ def run_counts(worker, handle, mask, blocks, counts, config_for_count, before_ru
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.parametrize("mask,blocks", list(_shape_params()))
 def test_predicated_cooperative_task_retires(st_platform, st_device_ids, mask, blocks):
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()

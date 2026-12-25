@@ -19,6 +19,7 @@ import os
 import struct
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArgs
 from simpler.worker import Worker
@@ -106,20 +107,18 @@ def _assert_output_matches(output_tensor, expected: list[float]) -> None:
         assert abs(got - want) <= 1e-5, f"output[{i}] expected {want}, got {got}"
 
 
-def run_closed_loop_stream(platform: str, device_id: int, *, l2_transport: str | None = "mailbox") -> None:
+def run_closed_loop_stream(platform: str, device_id: int, *, transport: str = "mailbox") -> None:
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
-        level=3,
-        l2_transport=l2_transport,
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device_id))]),
+        transport=transport,
         platform=platform,
         runtime=_RUNTIME,
     )
     handle = worker.register(chip_callable)
     worker.init()
     try:
-        if l2_transport == "mpi" or (l2_transport is None and platform in ("a2a3", "a2a3sim")):
+        if transport == "mpi" or (transport == "auto" and platform in ("a2a3", "a2a3sim")):
             assert worker._mpi_direct_worker_ids == [0]
 
         def orch(orch_handle, _args, cfg):
@@ -184,5 +183,5 @@ def test_worker_chip_orch_comm_stream(st_platform, st_device_ids):
 @pytest.mark.manual(["a2a3", "a5"])
 def test_worker_chip_orch_comm_stream_mpi(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    transport = "mpi" if st_platform.startswith("a5") else None
-    run_closed_loop_stream(st_platform, int(st_device_ids[0]), l2_transport=transport)
+    transport = "mpi" if st_platform.startswith("a5") else "auto"
+    run_closed_loop_stream(st_platform, int(st_device_ids[0]), transport=transport)

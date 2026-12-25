@@ -231,6 +231,7 @@ def _check_dump_contract(root):
 def run(runtime, device, bridge_path, root, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
@@ -240,7 +241,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
     bridge = _helpers()._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handle = worker.register(_compile(runtime, platform=platform))
     frames, queued, runs = [], [], []
     retired = False

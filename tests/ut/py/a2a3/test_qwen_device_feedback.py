@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from simpler import WorkerSpec
 
 CASE = Path(__file__).resolve().parents[4] / "examples/a2a3/host_build_graph/qwen3_14b_serving_effective"
 sys.path.insert(0, str(CASE))
@@ -437,7 +438,13 @@ def chain_runtime(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(feedback, "_parse_args", lambda: arguments)
     monkeypatch.setattr(feedback, "ReferenceFixture", lambda _: fixture)
-    monkeypatch.setattr(feedback, "Worker", lambda **_: worker)
+
+    def create_worker(spec, *, platform, runtime):
+        assert spec == WorkerSpec(3, children=[WorkerSpec(2, device_id=arguments.device)])
+        assert (platform, runtime) == ("a2a3", "host_build_graph")
+        return worker
+
+    monkeypatch.setattr(feedback, "Worker", create_worker)
     monkeypatch.setattr(feedback, "_host_buffer", host_buffer)
     monkeypatch.setattr(feedback, "allocate_resident", resident)
     monkeypatch.setattr(feedback, "load_kv_reference", lambda *_: {})

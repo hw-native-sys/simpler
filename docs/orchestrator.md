@@ -192,7 +192,7 @@ run cleanup additionally retains its ordered-cleanup barrier until published.
 
 Remote L3 submit adds two hidden pieces of metadata: final eligible worker-id
 sets and optional `RemoteTaskArgsSidecar` entries aligned by tensor index.
-A Python `RemoteCallable` handle supplies callable eligibility. Direct MPI
+The orchestration registration defines the eligible children. Direct MPI
 binds ordinary Host tensors and registered device references to the target.
 A `RemoteTensorRef` selects the owning child or, for an imported window,
 its importer. Explicit `RemoteTensorRef.host_inline(...)` values require an
@@ -200,7 +200,7 @@ its importer. Explicit `RemoteTensorRef.host_inline(...)` values require an
 access](direct-mpi/buffers.md#resident-remote-buffers) for every member
 before committing the slot.
 For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker IDs.
-For SUB tasks, `register(fn, workers=[...])` and `submit_sub(..., worker=id)`
+For SUB tasks, `register(fn, children=[...])` and `submit_sub(..., worker=id)`
 use the parent's SubWorker IDs. Explicit IDs must be unique among that
 parent's SubWorkers and may overlap its NEXT_LEVEL IDs. Python maps each
 explicit ID to a dense native slot in declaration order after the compute

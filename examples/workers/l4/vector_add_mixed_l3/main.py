@@ -14,6 +14,7 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+from simpler import Worker
 from simpler.buffer import Buffer
 from simpler.callable_identity import CallableHandle
 from simpler.task_interface import (
@@ -25,7 +26,6 @@ from simpler.task_interface import (
     Tensor,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l4.two_host import make_worker, parse_args
 from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
@@ -140,7 +140,7 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
     local_worker, remote_worker = 0, 1
     try:
         chip_handle = worker.register(chip_callable)
-        dispatcher = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[local_worker, remote_worker])
+        dispatcher = worker.register(REMOTE_ORCH_TARGET, kind="orch", level=3)
         worker.init()
 
         local_args, local_outputs = _make_group(worker, ((2.0, 3.0), (4.0, 5.0)), chip_handle)

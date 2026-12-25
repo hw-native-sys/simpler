@@ -21,6 +21,7 @@ from pathlib import Path
 from statistics import median
 from time import monotonic, perf_counter_ns, sleep
 
+from simpler import WorkerSpec
 from simpler.buffer_export import BufferExport, BufferMapping
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
@@ -181,7 +182,12 @@ def transfer(src, dst, compute_task, acl):
 
 def run(options, channel):
     devices = options.devices
-    worker = Worker(level=3, platform="a5", runtime=RUNTIME, device_ids=devices, l2_transport="mailbox")
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform="a5",
+        runtime=RUNTIME,
+        transport="mailbox",
+    )
     entry = worker.register(vector_kernel(False))
     worker.init()
     scratch = worker.create_buffer(SIZE)

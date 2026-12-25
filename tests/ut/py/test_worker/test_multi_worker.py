@@ -16,9 +16,10 @@ No NPU device required; SubWorker (fork/shm) is used as the execution backend.
 """
 
 import struct
+from contextlib import closing
 from multiprocessing.shared_memory import SharedMemory
 
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -37,9 +38,10 @@ def _read(shm: SharedMemory) -> int:
     return struct.unpack_from("i", shm.buf, 0)[0]
 
 
-def _inc(buf) -> None:
-    v = struct.unpack_from("i", buf, 0)[0]
-    struct.pack_into("i", buf, 0, v + 1)
+def _inc(name: str) -> None:
+    with closing(SharedMemory(name=name)) as counter:
+        assert counter.buf is not None
+        struct.pack_into("i", counter.buf, 0, _read(counter) + 1)
 
 
 # ---------------------------------------------------------------------------
@@ -61,11 +63,9 @@ class TestTwoWorkersParallel:
         workers = []
 
         try:
-            for i in range(2):
-                buf = counters[i].buf
-                assert buf is not None
-                hw = Worker(level=3, num_sub_workers=1)
-                handle = hw.register(lambda args, b=buf, _i=i: _inc(b))
+            for counter in counters:
+                hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+                handle = hw.register(lambda args, name=counter.name: _inc(name), kind="sub")
                 hw.init()
                 workers.append((hw, handle))
 
@@ -107,10 +107,8 @@ class TestManyTasksNoLeak:
 
         try:
             # Single SubWorker: tasks run sequentially, no counter race
-            hw = Worker(level=3, num_sub_workers=1)
-            buf = counter.buf
-            assert buf is not None
-            handle = hw.register(lambda args: _inc(buf))
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+            handle = hw.register(lambda args, name=counter.name: _inc(name), kind="sub")
             hw.init()
 
             def orch(o, args, cfg):
@@ -132,11 +130,10 @@ class TestManyTasksNoLeak:
         counters = [_alloc_counter() for _ in range(n_tasks)]
 
         try:
-            hw = Worker(level=3, num_sub_workers=2)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]))
             handles = []
-            for i in range(n_tasks):
-                buf = counters[i].buf
-                handles.append(hw.register(lambda args, b=buf, _i=i: _inc(b)))
+            for counter in counters:
+                handles.append(hw.register(lambda args, name=counter.name: _inc(name), kind="sub"))
             hw.init()
 
             def orch(o, args, cfg):

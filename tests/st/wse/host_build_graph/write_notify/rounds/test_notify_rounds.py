@@ -13,7 +13,7 @@ from enum import IntEnum
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
@@ -91,7 +91,7 @@ def test_notify_rounds(tmp_path, st_platform, st_device_ids, request):
         [],
         pools=((72, 3080), (108, 8)),
     )
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         handle = worker.register(program)
         memory = worker.device_memory()

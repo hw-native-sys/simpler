@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
@@ -56,16 +57,13 @@ def build_callable(runtime="tensormap_and_ringbuffer"):
     return compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_gather", "a5", runtime))
 
 
-def make_worker(devices, *, num_sub_workers=0):
+def make_worker(devices, *, staged=False):
     if len(devices) < 2 or len(set(devices)) != len(devices):
         raise ValueError("at least two distinct A5 devices are required")
-    return Worker(
-        level=3,
-        platform="a5",
-        runtime=RUNTIME,
-        device_ids=list(devices),
-        num_sub_workers=num_sub_workers,
-    )
+    children = [WorkerSpec(2, device_id=device) for device in devices]
+    if staged:
+        children.append(WorkerSpec(kind="sub"))
+    return Worker(WorkerSpec(3, children=children), platform="a5", runtime=RUNTIME)
 
 
 def host_array(worker, value):
@@ -145,9 +143,9 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
         listener.bind(str(Path(gate_dir) / "gate"))
         listener.listen(1)
         listener.settimeout(60)
-        worker = make_worker(devices, num_sub_workers=int(staged))
+        worker = make_worker(devices, staged=staged)
         entry = worker.register(compiled)
-        gate = worker.register(hold_run_at_gate(listener.getsockname())) if staged else None
+        gate = worker.register(hold_run_at_gate(listener.getsockname()), kind="sub") if staged else None
         try:
             worker.init()
             tables = [worker.create_buffer((ROWS + 1) * WIDTH * 2) for _ in range(2)]

@@ -10,7 +10,7 @@
 | -------- | ------- |
 | `level` | Required for Workers. L2 owns one chip. L3 through L6 schedule children one level below. Omit for a SubWorker, which takes its parent's level minus one. |
 | `kind` | `"worker"` by default. `"sub"` declares a CPU leaf for Python tasks. Only a Worker can be the root. |
-| `name` | Optional nonempty string unique among all direct siblings, across both kinds. |
+| `name` | Optional nonempty name chosen by the application to select a child. Unique among all direct siblings of either kind. |
 | `worker_id` | Optional non-negative int32 logical ID, unique within a parent and kind. Omit at the root. |
 | `host` | Unicast IPv4 address in dotted decimal notation without leading zeros. A child inherits its direct parent's address only when `host` is omitted. |
 | `device_id` | Non-negative int32 device number, required only on L2 Workers. Each host and device pair has one owner. |
@@ -32,7 +32,7 @@ Workers and SubWorkers have separate ID spaces. Within each, explicit IDs are re
 ```python
 A, B = "192.0.2.10", "192.0.2.20"
 
-def stage(name, home, peer, device, worker_id=None):
+def make_l3(name, home, peer, device, worker_id=None):
     return WorkerSpec(3, name=name, host=home, worker_id=worker_id, children=[
         WorkerSpec(2, name="chip", device_id=device),
         WorkerSpec(kind="sub", name="cpu"),
@@ -40,7 +40,7 @@ def stage(name, home, peer, device, worker_id=None):
         WorkerSpec(kind="sub", name="peer_cpu", host=peer, worker_id=0),
     ])
 
-standalone = stage("prefill", A, B, 0).resolve()
+standalone = make_l3("l3_a", A, B, 0).resolve()
 assert [node.worker_id for node in standalone.children] == [1, 1, 0, 0]
 assert standalone["cpu"].level == standalone["chip"].level == 2
 ```
@@ -64,7 +64,7 @@ core, and keeps each rank within one NUMA node. The initial plan maximizes the
 minimum number of physical cores per rank. It reserves local slots for
 all ranks first, then places displaced ranks on the nearest available
 nodes. Ranks without hints share the remaining capacity in local
-`device_ids` order. A node's ranks share its cores as evenly as possible.
+L2 slot order. A node's ranks share its cores as evenly as possible.
 
 To keep submission and recording threads on the same L3 cache, the planner
 then checks the unified L3 sharing lists in Linux sysfs only for CPUs
@@ -90,26 +90,28 @@ that child on its inherited mask.
 
 ## Inspect an L4 tree
 
+This L4 has two sibling L3 schedulers. The application names them `l3_a` and `l3_b`. It can register the same orchestration on both or choose a different one for each.
+
 `children`, `workers` and `subworkers` are tuples in declaration order. An index selects a position. Use `tree["name"]` for a direct child. `global_device_rank` counts only L2 Workers, starting at zero in depth-first order by ascending logical ID at each parent. All other nodes report `None`.
 
 ```python
 pod = WorkerSpec(4, name="pod", host=A, children=[
-    stage("prefill", A, B, 0, worker_id=25),
-    stage("decode", B, A, 2, worker_id=7),
+    make_l3("l3_a", A, B, 0, worker_id=25),
+    make_l3("l3_b", B, A, 2, worker_id=7),
     WorkerSpec(kind="sub", name="notify"),
     WorkerSpec(kind="sub", name="peer_notify", host=B),
 ])
 tree = pod.resolve()
 print(tree)
 assert [node.worker_id for node in tree.workers] == [25, 7]
-assert tree["notify"].level == tree["decode"].level == 3
-assert tree["decode"]["chip"].host == B
-assert tree["decode"]["peer_chip"].host == A
-assert tree["decode"]["peer_chip"].global_device_rank == 0
-assert tree["prefill"]["chip"].global_device_rank == 3
+assert tree["notify"].level == tree["l3_b"].level == 3
+assert tree["l3_b"]["chip"].host == B
+assert tree["l3_b"]["peer_chip"].host == A
+assert tree["l3_b"]["peer_chip"].global_device_rank == 0
+assert tree["l3_a"]["chip"].global_device_rank == 3
 ```
 
-Decode runs on B, so its local chip is on B and its peer on A. Decode (7) precedes prefill (25) in device order. Within each stage the peer (0) precedes the local chip (1).
+`l3_b` runs on host B, with a local chip on B and a peer chip on A. Global device numbering visits `l3_b` (ID 7) before `l3_a` (ID 25). Under each L3, the peer chip (ID 0) precedes the local chip (ID 1).
 
 ## Reuse the declaration at L5 and L6
 
@@ -120,7 +122,7 @@ cluster = WorkerSpec(5, name="cluster", host=A, children=[pod])
 site = WorkerSpec(6, host=A, children=[cluster])
 nested = site.resolve()["cluster"]["pod"]
 assert nested.worker_id == 0 and tree.worker_id is None
-assert nested["decode"] is not tree["decode"]
+assert nested["l3_b"] is not tree["l3_b"]
 ```
 
 ## Start and close a tree
@@ -130,15 +132,15 @@ assert nested["decode"] is not tree["decode"]
 ```python
 from simpler import Worker, WorkerSpec
 
-stage = WorkerSpec(3, name="decode", children=[
+l3_spec = WorkerSpec(3, name="l3", children=[
     WorkerSpec(2, name="chip", device_id=0),
     WorkerSpec(kind="sub", name="cpu"),
 ])
-pod = WorkerSpec(4, children=[stage])
+pod = WorkerSpec(4, children=[l3_spec])
 
 with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
     assert worker.spec is pod
-    assert worker.topology["decode"]["chip"].global_device_rank == 0
+    assert worker.topology["l3"]["chip"].global_device_rank == 0
     worker.init()
 ```
 
@@ -155,8 +157,9 @@ Set options once on the root. The defaults are `platform="a2a3"`, `runtime="tens
 
 For Direct MPI, `health_timeout_s` limits how long a peer may go without a heartbeat. It defaults to `session_timeout_s`. The default `heartbeat_interval_s` is the smaller of one second and half the health timeout. Both values must be positive and finite, and the interval must be shorter than the health timeout. For example, `Worker(pod, transport="mpi", session_timeout_s=120, health_timeout_s=10, heartbeat_interval_s=0.25)` allows a 120-second session operation while detecting a lost heartbeat after 10 seconds.
 
-The startup deadline covers L2 uploads and programs registered before `init()` or
-by a scheduler's startup hook. Direct MPI bounds each rank's local deadline during
+The application registers programs on the root or a reference returned by
+`worker.child(name)`. The startup deadline covers L2 uploads and all programs
+registered before `init()`. Direct MPI bounds each rank's local deadline during
 the startup handshake. The bound can expire early by the time it takes the rank's
 ready message to reach the supervisor. Each scheduler also forwards the remaining
 time to its children. Transport, queueing and the wait between prepare and commit
@@ -174,7 +177,30 @@ MPI channel needed for rollback.
 
 For Direct MPI, pass a sequence of `StartupArtifactSpec` objects from `simpler.startup_artifacts` as `startup_artifacts` and an optional `NodeStartupHook` from `simpler.startup_preparation` as `startup_hook`. Each non-root scheduler installs the archives before calling its hook once. The root, chips and SubWorkers skip preparation. A hook may return an object with a `close()` method to release its resources.
 
-With Direct MPI, `worker.init()` starts an internal supervisor that launches all non-root ranks. The application keeps the root Worker and joins the merged communicator as rank 0. The supervisor coordinates startup and cleanup.
+With Direct MPI, `worker.init()` starts an internal supervisor that launches all non-root ranks. The application keeps the root Worker and joins the merged communicator as rank 0. The supervisor coordinates startup and cleanup. The root resolves IDs, hosts, global device ranks, settings and routes once. Each rank receives its assigned subtree and prepares local resources within that session. Every non-root scheduler, chip and SubWorker occupies one rank.
+
+### Register a program for a subtree
+
+The application can target all schedulers at a level or select individual
+nodes. `level` and `children` are mutually exclusive. Each registration owns a
+separate handle. Release it through the same scope after all uses retire.
+
+Inside the L4 `with` block above, register these programs before `worker.init()`.
+
+```python
+l3 = worker.child("l3")
+chip = worker.register(program)
+entry_l3 = l3.register(l3_orch, kind="orch")
+cpu = worker.register(postprocess, kind="sub", level=2)
+```
+
+In the L4 orchestration, add `chip` and `cpu` to a `TaskArgs` with
+`add_handle()` and submit `entry_l3` to the selected L3. Its importable
+`l3_orch` reads the handles with `args.handle(0)` and `args.handle(1)`
+and dispatches tasks to its own L2 and SubWorker. The startup hook prepares
+local resources. Its `task_scope` can expose them to the dispatched graph,
+and `close()` releases them. The orchestration keeps ownership of
+`orch.allocate_domain()` and can reuse a domain across runs.
 
 ## Queue two requests on one L3
 
@@ -201,11 +227,11 @@ A logical ID belongs to one parent and one kind of child. Use the direct child f
 
 ### Independent L4 requests
 
-Suppose an L4 root submits Prefill for one request and Decode for another whose KV data is ready. With Local Mailbox or Direct MPI, Decode can finish and return its execution capacity while Prefill is still running. `root.wait_any([prefill, decode])` can return the Decode handle first. Call its `result()` before reading the output.
+The L4 submits `first` to `l3_a`, then an independent request `second` to `l3_b`. With either Local Mailbox or Direct MPI, `second` can finish and release its execution capacity while `first` is still running. In that case, `root.wait_any([first, second])` returns `second`. Call `second.result()` before reading its output.
 
 The root still builds one graph at a time. For independent dispatch, the candidate and all earlier outstanding runs must have closed their graphs, each with one ordinary L3 call. The candidate must target a different child from every earlier run and have capacity to execute. Groups, direct control, implicit or explicit communication domain use, diagnostics and unresolved success dependencies exclude this optimization. Calls to the same child stay ordered.
 
-Use independent buffers or [order conflicting accesses across runs](execution-model.md#who-establishes-ordering). If Decode needs Prefill to succeed, pass `success_predecessor=prefill` for device execution. If the Host callback reads Prefill's output, wait for Prefill to succeed before submitting Decode.
+Use independent buffers or [order conflicting accesses across runs](execution-model.md#who-establishes-ordering). If the second request needs the first to succeed on the device, pass `success_predecessor=first`. If its Host callback reads the first result, wait for `first.result()` to succeed before submitting the second request.
 
 ### Select a device by its Buffer owner
 

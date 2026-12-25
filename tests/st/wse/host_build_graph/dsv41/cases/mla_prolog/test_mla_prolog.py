@@ -14,7 +14,7 @@ from graphlib import TopologicalSorter
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.memory_capture import dispatch_files
@@ -255,7 +255,11 @@ def test_mla_prolog(request, case, tmp_path, native_profile, st_platform, st_dev
         qa_cores[0][0], qa_cores[0][12] = qa_cores[0][12], qa_cores[0][0]
         kv_cores[0][0], kv_cores[0][7] = kv_cores[0][7], kv_cores[0][0]
     device_ids = tuple(st_device_ids[i] for i in (3, 1, 0, 2)) if swapped else tuple(st_device_ids)
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     try:
         worker.init()
         views = {}
@@ -334,7 +338,8 @@ def test_changed_input_rebind(request, tmp_path, native_profile, st_platform, st
     original = golden.make_inputs("component_chain")
     (x, pre, *weights), gamma = original["front"]
     changed = dict(original, front=((np.roll(x, 1, axis=0), np.roll(pre, 1, axis=0), *weights), gamma))
-    options = dict(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices])
+    options = dict(platform=st_platform, runtime="host_build_graph")
 
     def execute(worker, binding, handle, path):
         return _run(worker, handle, binding, path, devices, qa, kv, chip_level, repetitions=1)
@@ -352,7 +357,7 @@ def test_changed_input_rebind(request, tmp_path, native_profile, st_platform, st
             observed = execute(worker, binding, handle, path)
         return observed, check_upload(path)
 
-    worker = Worker(**options)
+    worker = Worker(spec, **options)
     try:
         worker.init()
         initial = tmp_path / "initial"
@@ -369,7 +374,7 @@ def test_changed_input_rebind(request, tmp_path, native_profile, st_platform, st
             assert any(not np.array_equal(value, first[name][rank]) for rank, value in rebound[name].items()), name
     finally:
         worker.close()
-    fresh_worker = Worker(**options)
+    fresh_worker = Worker(spec, **options)
     try:
         fresh_worker.init()
         fresh_handle = program.register(fresh_worker, compiled)

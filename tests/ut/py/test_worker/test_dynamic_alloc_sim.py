@@ -48,7 +48,7 @@ def _make_worker(nranks: int):
     """Build an L3 sim Worker.  No static `comm_plan` — base communicator is
     established lazily on the first ``orch.allocate_domain`` call.
     """
-    from simpler.worker import Worker
+    from simpler import Worker, WorkerSpec
 
     bins = _sim_binaries()
     # Sim binaries reuse the same RuntimeBinaries object; the Worker pulls
@@ -56,12 +56,10 @@ def _make_worker(nranks: int):
     # to trigger the skip on absence.
     _ = bins
     return Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in list(range(nranks))]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=list(range(nranks)),
-        num_sub_workers=0,
     )
 
 

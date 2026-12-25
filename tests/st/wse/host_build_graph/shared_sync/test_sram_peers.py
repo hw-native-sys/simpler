@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TaskCompletion, TensorArgType
 from simpler.wse import SramBinding
@@ -49,7 +49,9 @@ def view(binding, child, core, address, size):
 def test_all_64_sources_on_80_cores(st_device_ids, st_platform, arena):
     devices = [st_device_ids[i] for i in (3, 0, 2, 1)]
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as worker:
         worker.init()
         sources, targets, expected, frames = [], [], [], []
@@ -82,7 +84,9 @@ def test_all_64_sources_on_80_cores(st_device_ids, st_platform, arena):
 @pytest.fixture
 def worker(st_device_ids, st_platform):
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as instance:
         instance.init()
         yield instance
@@ -155,7 +159,9 @@ def test_directory_shares_preflight_and_failure_with_inputs(worker, st_device_id
 def test_invisible_source_rejects_batch_before_upload(st_device_ids, st_platform):
     devices = [st_device_ids[i] for i in (3, 0, 4)]
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as worker:
         worker.init()
         target = allocate(worker, 1, 6, 80)
@@ -199,7 +205,9 @@ def test_invalid_directory_members_and_targets(worker):
 
 def test_source_from_another_worker(st_device_ids, st_platform):
     def instance(device):
-        return Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=[device], num_sub_workers=0)
+        return Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]), platform=st_platform, runtime="host_build_graph"
+        )
 
     with instance(st_device_ids[0]) as worker, instance(st_device_ids[1]) as other:
         worker.init()
@@ -260,7 +268,9 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
         report, arrival = pipe(), pipe()
         gates = [pipe() for _ in range(5)]
         worker = Worker(
-            level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+            platform=st_platform,
+            runtime="host_build_graph",
         )
         stack.callback(worker.close)
         _, consume = register(worker, st_platform)
@@ -357,7 +367,9 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
 @pytest.mark.usefixtures("shared_domain_profile")
 def test_directory_invalidated_on_source_or_target_reallocation(st_device_ids, st_platform):
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as worker:
         _, consume = register(worker, st_platform)
         worker.init()

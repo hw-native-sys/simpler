@@ -19,7 +19,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from simpler import mpi_direct_supervisor
+from simpler import WorkerSpec, mpi_direct_supervisor
+from simpler._worker_tree import resolve_launch_plan
 from simpler.mpi_direct_cleanup import (
     CLEANUP_SCHEMA,
     MAX_FAILURE_BYTES,
@@ -34,26 +35,20 @@ from simpler.mpi_direct_cleanup import (
     cleanup_failure,
 )
 from simpler.mpi_direct_protocol import _gate_recv, _gate_send
-from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.mpi_direct_topology import MpiDirectTopology, mpi_deployment
 
 
 @pytest.fixture
 def ledger():
-    topology = MpiDirectTopology.from_dict(
-        {
-            "controller_host": "127.0.0.1",
-            "executor_ranks": [
-                {"rank": rank, "worker_id": rank - 1, "host": "127.0.0.1", "device_ids": [], "platform": "a2a3sim"}
-                for rank in (1, 2)
-            ],
-        }
-    )
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+    plan, _ = resolve_launch_plan(spec, {"platform": "a2a3sim", "transport": "mpi"})
+    topology = MpiDirectTopology.from_dict(mpi_deployment(plan))
     return MpiDirectCleanupLedger(topology, "job", 91)
 
 
 def _record(rank=1, **changes):
     return replace(
-        MpiDirectCleanupReport("job", 91, rank, rank - 1 if rank else None, "L3" if rank else "L4"),
+        MpiDirectCleanupReport("job", 91, rank, rank - 1 if rank else None, "L2" if rank else "L3"),
         **{
             "sequence": 2,
             "command": "observed" if rank else "not_observed",
@@ -188,7 +183,7 @@ def test_worker_shutdown_requires_confirmation_after_launcher_success(ledger, fi
         ledger.accept(final)
     proc: Any = SimpleNamespace(poll=lambda: 0, wait=lambda: 0)
     with (
-        _CleanupReceiver("127.0.0.1", "token", ledger, coordinate_failure=True) as receiver,
+        _CleanupReceiver("127.0.0.1", "token", ledger) as receiver,
         socket.socket() as control,
     ):
         status = mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 1, control)
@@ -202,7 +197,7 @@ def test_worker_shutdown_requires_confirmation_after_launcher_success(ledger, fi
 
 @pytest.mark.parametrize("missing_peer", [False, True])
 def test_runtime_failure_notifies_peers_and_waits_for_cleanup(ledger, monkeypatch, missing_peer):
-    with _CleanupReceiver("127.0.0.1", "token", ledger, coordinate_failure=True) as receiver:
+    with _CleanupReceiver("127.0.0.1", "token", ledger) as receiver, socket.socket() as control:
         reporters = [
             _RankCleanupReporter("127.0.0.1", receiver.port, "token", identity)
             for identity in ledger.snapshot().values()
@@ -225,7 +220,9 @@ def test_runtime_failure_notifies_peers_and_waits_for_cleanup(ledger, monkeypatc
             started = time.monotonic()
             proc: Any = SimpleNamespace(poll=lambda: None)
             assert (
-                mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 0.01, failure_timeout_s=0.1)
+                mpi_direct_supervisor._wait_for_runtime_failure(
+                    proc, receiver, ledger, 0.01, control, failure_timeout_s=0.1
+                )
                 == 1
             )
             if missing_peer:
@@ -236,7 +233,7 @@ def test_runtime_failure_notifies_peers_and_waits_for_cleanup(ledger, monkeypatc
 
 
 def test_root_transport_failure_starts_the_supervisor_drain(ledger, monkeypatch):
-    with _CleanupReceiver("127.0.0.1", "token", ledger, coordinate_failure=True) as receiver:
+    with _CleanupReceiver("127.0.0.1", "token", ledger) as receiver, socket.socket() as control:
         reporters = [
             _RankCleanupReporter("127.0.0.1", receiver.port, "token", identity)
             for identity in ledger.snapshot().values()
@@ -257,7 +254,7 @@ def test_root_transport_failure_starts_the_supervisor_drain(ledger, monkeypatch)
             terminated = []
             monkeypatch.setattr(mpi_direct_supervisor, "_terminate_job", terminated.append)
             proc: Any = SimpleNamespace(poll=lambda: None)
-            assert mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 0.1) == 1
+            assert mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 0.1, control) == 1
             assert terminated == [proc]
         finally:
             root.close()

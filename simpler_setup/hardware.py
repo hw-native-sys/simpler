@@ -139,7 +139,11 @@ def fabric_transport(platform, devices, requested=None):
 def verify_l2_transport(worker, transport, device_count, *, platform=None):
     """Validate the initialized chip endpoints before reporting a backend."""
     mpi_ids = worker._mpi_direct_worker_ids
-    if platform is not None and transport is None and (platform not in ("a2a3", "a2a3sim") or sys.platform != "linux"):
+    if (
+        platform is not None
+        and transport in (None, "auto")
+        and (platform not in ("a2a3", "a2a3sim") or sys.platform != "linux")
+    ):
         transport = "mailbox"
     expected = [] if transport == "mailbox" else list(range(device_count))
     if mpi_ids != expected:

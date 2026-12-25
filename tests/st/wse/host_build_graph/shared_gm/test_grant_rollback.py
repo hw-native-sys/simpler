@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -28,7 +28,9 @@ def mappings(pid):
 
 def verify_rollback(platform, devices):
     with Worker(
-        level=3, platform=platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=platform,
+        runtime="host_build_graph",
     ) as worker:
         worker.init()
         source = worker.device_memory(worker_id=1).get_base_addr(memory="global") + 8192

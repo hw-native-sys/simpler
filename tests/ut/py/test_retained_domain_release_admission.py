@@ -13,14 +13,16 @@ import threading
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CommDomainHandle
-from simpler.worker import Worker
 
 
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
 def test_released_domain_retains_a_later_native_context_user(monkeypatch, runtime):
     """A's release outlives A; C can prepare while B still holds the backing."""
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]), platform="a2a3", runtime=runtime
+    )
     first = worker_mod._RunResources()
     second = worker_mod._RunResources()
     third = worker_mod._RunResources()
@@ -69,7 +71,9 @@ def test_released_domain_retains_a_later_native_context_user(monkeypatch, runtim
 
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
 def test_admission_after_inflight_free_does_not_retain_freed_backing(monkeypatch, runtime):
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]), platform="a2a3", runtime=runtime
+    )
     domain = CommDomainHandle(
         name="retiring",
         workers=(0, 1),

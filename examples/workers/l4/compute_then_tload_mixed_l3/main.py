@@ -25,7 +25,6 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable
 
 from examples.workers.l4.global_tload_mixed_l3.main import (
     COUNT,
@@ -108,8 +107,8 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
         nodes = [0, 1]
         compute_handle = worker.register(compute)
         tload_handle = worker.register(tload)
-        compute_task = worker.register(RemoteCallable(REMOTE_COMPUTE_TARGET), workers=nodes)
-        tload_task = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=nodes)
+        compute_task = worker.register(REMOTE_COMPUTE_TARGET, kind="orch", level=3)
+        tload_task = worker.register(REMOTE_ORCH_TARGET, kind="orch", level=3)
         worker.init()
 
         def dispatch(orch, cfg, domain, target, handle):

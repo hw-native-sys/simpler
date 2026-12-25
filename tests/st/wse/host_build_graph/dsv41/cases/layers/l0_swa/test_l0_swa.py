@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import CallConfig
 
@@ -128,7 +128,9 @@ def _check_reuse(tmp_path, st_platform, st_device_ids, monkeypatch):
     changed_x = bf16(operands[0] * np.float32(0.875) + np.float32(0.0625))
     changed = replace(inputs, front=((changed_x, *operands[1:]), gamma))
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     submissions = []
     submit = worker.submit
@@ -193,7 +195,9 @@ def _check_reuse(tmp_path, st_platform, st_device_ids, monkeypatch):
     finally:
         worker.close()
     baseline = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         baseline.init()

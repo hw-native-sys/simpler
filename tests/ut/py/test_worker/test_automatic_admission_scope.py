@@ -13,6 +13,7 @@ import time
 from multiprocessing.shared_memory import SharedMemory
 
 import pytest
+from simpler import WorkerSpec
 from simpler.worker import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     _BOOTSTRAP_SETS,
@@ -28,9 +29,14 @@ from ._harness import fake_chip_l3
 
 
 def _default_worker(**overrides):
-    config = {"level": 3, "platform": "a2a3", "runtime": "host_build_graph", "device_ids": [0]}
-    config.update(overrides)
-    return Worker(**config)
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+    return Worker(
+        spec,
+        platform=overrides.pop("platform", "a2a3"),
+        runtime=overrides.pop("runtime", "host_build_graph"),
+        transport="mailbox",
+        **overrides,
+    )
 
 
 def test_the_directory_is_a_64_kib_entry_table_not_a_device_budget():
@@ -47,7 +53,7 @@ def test_the_directory_is_a_64_kib_entry_table_not_a_device_budget():
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
 def test_a_local_l3_worker_sizes_itself(platform, runtime):
-    worker = _default_worker(platform=platform, runtime=runtime, l2_transport="mailbox")
+    worker = _default_worker(platform=platform, runtime=runtime)
     assert worker._automatic_admission_requested is True
     assert worker._chip_directory_size() == _AUTOMATIC_IDENTITY_DIRECTORY_SETS
 
@@ -67,9 +73,9 @@ def test_a_simulated_platform_is_excluded_here_and_not_inside_the_endpoint(platf
 
 
 def test_a_nested_worker_does_not_own_the_admission_it_would_report_to():
-    parent = Worker(level=4, platform="a2a3", runtime="host_build_graph")
-    child = _default_worker(device_ids=[1])
-    parent.add_worker(child)
+    child_spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=1)])
+    parent = Worker(WorkerSpec(4, children=[child_spec]), platform="a2a3", runtime="host_build_graph")
+    child = parent._next_level_workers[0]
     assert child._automatic_admission_requested is False
     assert child._chip_directory_size() == _BOOTSTRAP_SETS
 
@@ -85,13 +91,14 @@ def test_a_worker_another_startup_initializes_does_not_size_itself():
 
 
 def test_a_parent_holding_a_remote_endpoint_does_not_size_itself():
-    parent = Worker(level=4, platform="a2a3", deployment={"children": [{"device_ids": [0]}]})
+    stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+    parent = Worker(WorkerSpec(4, children=[stage]), platform="a2a3", transport="mpi")
     assert parent._automatic_admission_requested is False
 
 
 @pytest.mark.parametrize("level", [2, 4])
 def test_only_level_three_has_chip_endpoints_of_its_own_to_measure(level):
-    worker = Worker(level=level, platform="a2a3", runtime="host_build_graph")
+    worker = Worker(WorkerSpec(level, device_id=0 if level == 2 else None), platform="a2a3", runtime="host_build_graph")
     assert worker._automatic_admission_requested is False
 
 
@@ -118,7 +125,7 @@ def test_external_startup_uses_the_native_grant(monkeypatch):
 @pytest.mark.parametrize("value", [0, 1, 4, None, False])
 def test_removed_controls_are_rejected_before_startup(level, key, value):
     with pytest.raises(TypeError, match=rf"Worker.{key} was removed.*resource-based admission"):
-        Worker(level=level, **{key: value})
+        Worker(WorkerSpec(level, device_id=0 if level == 2 else None), **{key: value})
 
 
 @pytest.mark.parametrize("grant", [0, _AUTOMATIC_IDENTITY_DIRECTORY_SETS + 1])

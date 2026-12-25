@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler.worker import CleanupJournal, Worker, _journal_child_survivors, _Lifecycle, _shm_name
 
 from ._harness import TEST_WALL_BUDGET_S, TickingClock, hard_timeout
@@ -46,17 +47,10 @@ def _init_raises(*_a, **_k):
     raise RuntimeError("injected inner init failure")
 
 
-def _l3_child(sub_fn=None, num_sub_workers=1):
-    l3 = Worker(level=3, num_sub_workers=num_sub_workers)
-    l3.register(sub_fn if sub_fn is not None else (lambda args: None))
-    return l3
-
-
 def _comm_marker_owner(monkeypatch, tmp_path, nested):
-    l3 = Worker(level=3, num_sub_workers=0)
-    owner = Worker(level=4, num_sub_workers=0) if nested else l3
-    if nested:
-        owner.add_worker(l3)
+    stage = WorkerSpec(3)
+    owner = Worker(WorkerSpec(4, children=[stage]) if nested else stage, platform="a2a3sim")
+    l3 = owner._next_level_workers[0] if nested else owner
     owner._assign_shm_namespace()
     monkeypatch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(tmp_path))
     group = os.getpgrp() + int(nested)
@@ -64,10 +58,6 @@ def _comm_marker_owner(monkeypatch, tmp_path, nested):
         patch.setattr(os, "getpgrp", lambda: group)
         rootinfo = Path(l3._comm_plan_rootinfo_path())
     return owner, rootinfo, group
-
-
-def _trivial_orch(orch, args, config):
-    return None
 
 
 def _publish_spmd_group(mailboxes, token):
@@ -170,8 +160,8 @@ class TestCloseDuringInitializing:
             return orig(self)
 
         monkeypatch.setattr(Worker, "_start_hierarchical", paused_start)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w.register(lambda args: None)
+        w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w.register(lambda args: None, kind="sub")
         real_monotonic = worker_mod._monotonic
 
         def observe_cancel():
@@ -218,8 +208,8 @@ class TestCloseDuringInitializing:
         monkeypatch.setattr(worker_mod, "_CLOSE_CANCEL_UNWIND_TIMEOUT_S", 0.5)
         clock = TickingClock()
         monkeypatch.setattr(worker_mod, "_monotonic", clock.monotonic)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w.register(lambda args: None)
+        w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w.register(lambda args: None, kind="sub")
 
         def owner_body():
             _run_catch(w.init)
@@ -251,8 +241,8 @@ class TestCloseDuringInitializing:
             return orig(self)
 
         monkeypatch.setattr(Worker, "_start_hierarchical", paused_start)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w.register(lambda args: None)
+        w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w.register(lambda args: None, kind="sub")
         try:
             with _hard_timeout(_TEST_WALL_BUDGET_S):
                 release.set()
@@ -264,8 +254,8 @@ class TestCloseDuringInitializing:
 
 class TestClosedAbsorption:
     def test_closed_absorbing(self):
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
+        w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+        w.register(lambda args: None, kind="sub")
         with w._hierarchical_start_cv:
             w._lifecycle = _Lifecycle.INITIALIZING
         with w._hierarchical_start_cv:
@@ -292,7 +282,7 @@ class TestJournalInAbortHierarchical:
 
     def test_unreaped_sigkill_survivor_is_journaled_with_live_shm(self, monkeypatch):
         """Signal delivery is not reap: abort must retain the pid/shm pair."""
-        w = Worker(level=3, num_sub_workers=0)
+        w = Worker(WorkerSpec(3))
         shm = self._FakeShm()
         w._chip_pids = [12345]
         w._chip_shms = [shm]
@@ -321,8 +311,8 @@ class TestJournalInAbortHierarchical:
     def test_journal_persists_after_close_failure(self):
         """A journal entry added before close() persists through a failed
         close() and is retried by a second close()."""
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
+        w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+        w.register(lambda args: None, kind="sub")
         attempts = []
 
         def fail_then_ok():
@@ -348,11 +338,9 @@ class TestJournalInAbortHierarchical:
         assert attempts == [1, 1]
 
     def test_fully_reaped_abort_leaves_empty_journal(self, monkeypatch):
-        l3 = _l3_child()
-        l3.init = _init_raises
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
+        stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+        w4 = Worker(WorkerSpec(4, children=[stage]), startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w4._next_level_workers[0].init = _init_raises
         try:
             with _hard_timeout(_TEST_WALL_BUDGET_S):
                 with pytest.raises(RuntimeError, match="injected inner init failure"):
@@ -365,7 +353,7 @@ class TestJournalInAbortHierarchical:
 
 class TestJournalRetryOnClose:
     def test_domain_retirement_error_survives_failed_child_exit(self, monkeypatch):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         domain = worker_mod.CommDomainHandle(
             name="rejected", workers=(), contexts={}, allocation_id=7, _release_fn=lambda _handle: None
         )
@@ -398,8 +386,8 @@ class TestJournalRetryOnClose:
 
     def test_child_journal_driven_after_shutdown_phase(self, monkeypatch):
         """A retained child cannot fence the SHUTDOWN that lets it converge."""
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
+        w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+        w.register(lambda args: None, kind="sub")
         events = []
         w._cleanup_journal.add("child", "test", lambda: events.append("journal"))
         monkeypatch.setattr(w, "_broadcast_child_shutdown", lambda _shms: events.append("shutdown"))
@@ -409,11 +397,9 @@ class TestJournalRetryOnClose:
         assert w._cleanup_journal.empty
 
     def test_comm_marker_cleanup_retries_after_child_exit(self, monkeypatch, tmp_path):
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
-        monkeypatch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(tmp_path))
-        w._assign_shm_namespace()
-        namespace = Path(w._comm_plan_rootinfo_path()).parent.parent
+        w, rootinfo, _ = _comm_marker_owner(monkeypatch, tmp_path, nested=False)
+        namespace = rootinfo.parent.parent
+        assert namespace.parent == tmp_path
         attempts = []
 
         def fail_then_ok():
@@ -447,7 +433,7 @@ class TestJournalRetryOnClose:
         ],
     )
     def test_both_teardown_paths_retry_each_resource_class(self, monkeypatch, startup_abort, method_name, kind):
-        w = Worker(level=3, num_sub_workers=0)
+        w = Worker(WorkerSpec(3))
         attempts = []
 
         def fail_then_ok():
@@ -473,14 +459,10 @@ class TestShmNames:
         assert _shm_name("", "sub-0") is None
 
     def test_root_assigns_unique_tokens_to_the_whole_nested_tree(self):
-        l3a = Worker(level=3, num_sub_workers=0)
-        l3b = Worker(level=3, num_sub_workers=0)
-        l4 = Worker(level=4, num_sub_workers=0)
-        l4.add_worker(l3a)
-        l4.add_worker(l3b)
-        l5 = Worker(level=5, num_sub_workers=0)
-        l5.add_worker(l4)
-
+        middle = WorkerSpec(4, children=[WorkerSpec(3), WorkerSpec(3)])
+        l5 = Worker(WorkerSpec(5, children=[middle]))
+        l4 = l5._next_level_workers[0]
+        l3a, l3b = l4._next_level_workers
         l5._assign_shm_namespace()
 
         tokens = {l5._shm_token, l4._shm_token, l3a._shm_token, l3b._shm_token}
@@ -491,9 +473,8 @@ class TestShmNames:
     def test_root_namespace_scan_reclaims_nested_only(self):
         if not os.path.isdir("/dev/shm"):
             pytest.skip("namespace scanning requires Linux /dev/shm")
-        nested = Worker(level=3, num_sub_workers=0)
-        root = Worker(level=4, num_sub_workers=0)
-        root.add_worker(nested)
+        root = Worker(WorkerSpec(4, children=[WorkerSpec(3)]))
+        nested = root._next_level_workers[0]
         root._assign_shm_namespace()
         nested_name = _shm_name(nested._shm_token, "sub-99")
         foreign_name = _shm_name(uuid.uuid4().hex, "sub-99")
@@ -517,9 +498,8 @@ class TestShmNames:
         if not os.path.isdir("/dev/shm"):
             pytest.skip("namespace scanning requires Linux /dev/shm")
         posixshmem = pytest.importorskip("_posixshmem")
-        nested = Worker(level=3, num_sub_workers=0)
-        root = Worker(level=4, num_sub_workers=0)
-        root.add_worker(nested)
+        root = Worker(WorkerSpec(4, children=[WorkerSpec(3)]))
+        nested = root._next_level_workers[0]
         root._assign_shm_namespace()
         with mmap.mmap(-1, 2 * worker_mod.mailbox_size(1)) as mailboxes:
             child = multiprocessing.get_context("fork").Process(
@@ -565,9 +545,8 @@ class TestShmNames:
     @pytest.mark.parametrize("kind", ["a3", "h", "g"])
     def test_backing_sweep_waits_for_the_creator_group(self, monkeypatch, kind):
         posixshmem = pytest.importorskip("_posixshmem")
-        nested = Worker(level=3, num_sub_workers=0)
-        root = Worker(level=4, num_sub_workers=0)
-        root.add_worker(nested)
+        root = Worker(WorkerSpec(4, children=[WorkerSpec(3)]))
+        nested = root._next_level_workers[0]
         root._assign_shm_namespace()
         own_group = os.getpgrp()
         child_group = own_group + 1
@@ -610,7 +589,7 @@ class TestShmNames:
     @pytest.mark.parametrize("kind", ["a3", "h", "g"])
     def test_local_backing_sweep_waits_for_l2_and_retries_unlink(self, monkeypatch, kind):
         posixshmem = pytest.importorskip("_posixshmem")
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._assign_shm_namespace()
         backing = _shm_name(worker._shm_token, f"{kind}-{os.getpgrp():x}-backing")
         calls = []
@@ -732,7 +711,7 @@ class TestShmNames:
         )
         for name in names:
             (rootinfo.parent / name).touch()
-        sibling = Worker(level=3, num_sub_workers=0)
+        sibling = Worker(WorkerSpec(3), platform="a2a3sim")
         sibling._assign_shm_namespace()
         sibling_rootinfo = Path(sibling._comm_plan_rootinfo_path())
         sibling_rootinfo.touch()
@@ -753,7 +732,7 @@ class TestShmNames:
         assert sibling_rootinfo.is_file() and sibling_marker.is_file()
 
     def test_missing_comm_marker_namespace_has_no_cleanup_debt(self, monkeypatch, tmp_path):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker._assign_shm_namespace()
         monkeypatch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(tmp_path))
         worker._cleanup_journal.add("child", "unreaped startup child", lambda: None)
@@ -796,7 +775,7 @@ class TestShmNames:
 
 class TestNewWorkerClose:
     def test_new_worker_close_journal_empty(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         w.close()
         assert w._cleanup_journal.empty
         assert w._lifecycle is worker_mod._Lifecycle.CLOSED

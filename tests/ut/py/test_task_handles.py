@@ -8,12 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Program arguments across scheduler and compute boundaries."""
 
-from contextlib import contextmanager
-
 import pytest
 from _task_interface import MAX_REGISTERED_CALLABLE_IDS
 from simpler import Worker, WorkerSpec
-from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import TaskArgs
 
 from tests.ut.py.test_worker._harness import chip_callable
@@ -93,16 +90,18 @@ def test_relay_through_l6_and_expire_borrowed_programs(transport, require_mpi):
 
 
 def test_group_validates_every_member_and_rejects_foreign_or_stale_handles():
-    with Worker(level=4, num_sub_workers=0) as root:
-        children = [Worker(level=3, num_sub_workers=1) for _ in range(2)]
-        handles = [child.register(_cpu) for child in children]
-        ids = [root.add_worker(child) for child in children]
-        dispatch = root.register(_dispatch)
-        stale = root.register(_dispatch)
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage, stage])) as root:
+        children = [root.child(node) for node in root.topology.workers]
+        handles = [child.register(_cpu, kind="sub") for child in children]
+        ids = [0, 1]
+        dispatch = root.register(_dispatch, kind="orch", level=3)
+        stale = root.register(_dispatch, kind="orch", level=3)
         root.unregister(stale)
         root.init()
 
-        late = children[0].register(_cpu)
+        late = children[0].register(_cpu, kind="sub")
+        children[0].unregister(late)
 
         def group(orch, _args_unused, cfg):
             members = [_args(h) for h in handles]
@@ -115,9 +114,9 @@ def test_group_validates_every_member_and_rejects_foreign_or_stale_handles():
         group_entry = root.register(group, kind="orch")
         with pytest.raises(KeyError, match="not live"):
             root.run(group_entry, _args(stale))
-        with Worker(level=3, num_sub_workers=1) as foreign:
+        with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as foreign:
             with pytest.raises(KeyError, match="does not belong"):
-                root.run(group_entry, _args(foreign.register(_cpu)))
+                root.run(group_entry, _args(foreign.register(_cpu, kind="sub")))
         root.run(group_entry, TaskArgs())
 
 
@@ -234,51 +233,28 @@ def test_registration_capacity_is_local_to_the_dispatching_scheduler(transport, 
         first.register(program(-1), kind="sub")
 
 
-class _LocalRegistration:
-    def __init__(self, context):
-        self.worker = context.inner_worker
-        self.handle = self.worker.register(_cpu)
-        self.child_first = context.parameters["child_first"]
-
-    @contextmanager
-    def task_scope(self, args):
-        assert self.handle is not None
-        if args.scalar_count():
-            assert self.handle.digest == args.handle(0).digest
-            if self.child_first:
-                self.worker.unregister(self.handle)
-            yield
-        else:
-            args.add_handle(self.handle)
-            yield
-            self.worker.unregister(self.handle)
-
-    def close(self):
-        self.handle = None
-
-
-def _run_shared_cpu(orch, args, _config):
-    orch.submit_sub(args.handle(0), _args())
-
-
 @pytest.mark.direct_mpi
 @pytest.mark.parametrize("child_first", [False, True])
-def test_mpi_hook_and_parent_release_same_program_independently(require_mpi, child_first):
+def test_mpi_subtree_and_root_release_same_program_independently(require_mpi, child_first):
     require_mpi(native=True, default_mpich=True)
-    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
-    hook = NodeStartupHook(f"{__name__}:_LocalRegistration", {"child_first": child_first})
-    with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport="mpi", startup_hook=hook) as root:
-        dispatch = root.register(_run_shared_cpu, kind="orch", level=3)
+    stage = WorkerSpec(3, name="l3", children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport="mpi") as root:
+        l3 = root.child("l3")
+        dispatch = l3.register(_dispatch, kind="orch")
         entry = root.register(
             lambda orch, args, cfg: orch.submit_next_level(dispatch, args, cfg, worker=0), kind="orch"
         )
         root.init()
         shared = root.register(_cpu, kind="sub", level=2)
-        root.run(entry, _args(shared))
-        root.unregister(shared)
-        if not child_first:
-            # Only the hook's original handle remains on the second invocation.
-            root.run(entry, TaskArgs())
+        selected = l3.register(_cpu, kind="sub")
+        if child_first:
+            l3.unregister(selected)
+            root.run(entry, _args(shared))
+            root.unregister(shared)
+        else:
+            root.unregister(shared)
+            root.run(entry, _args(selected))
+            l3.unregister(selected)
         for i in range(MAX_REGISTERED_CALLABLE_IDS):
             root.register(lambda args, value=i: value, kind="sub", level=2)
 

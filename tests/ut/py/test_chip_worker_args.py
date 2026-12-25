@@ -45,27 +45,25 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 @pytest.mark.parametrize("disable_pgo", [None, 1, "true"])
 def test_worker_rejects_non_boolean_disable_pgo(disable_pgo):
     with pytest.raises(TypeError, match="disable_pgo must be a bool"):
-        Worker(level=2, platform="a5sim", runtime="host_build_graph", disable_pgo=disable_pgo)
+        Worker(WorkerSpec(2, device_id=0), platform="a5sim", runtime="host_build_graph", disable_pgo=disable_pgo)
     with pytest.raises(TypeError, match="disable_pgo must be a bool"):
         ChipWorker().init(device_id=0, bins=None, disable_pgo=disable_pgo)
 
 
 @pytest.mark.parametrize(
-    ("level", "platform", "runtime"),
+    ("spec", "platform", "runtime"),
     [
-        (1, "a5sim", "host_build_graph"),
-        (2, "a2a3sim", "host_build_graph"),
-        (3, "a5sim", "tensormap_and_ringbuffer"),
+        (WorkerSpec(2, device_id=0), "a2a3sim", "host_build_graph"),
+        (WorkerSpec(3), "a5sim", "tensormap_and_ringbuffer"),
     ],
 )
-def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
-    with pytest.raises(ValueError, match="requires an A5 host_build_graph Worker at level 2 or 3"):
-        Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
+def test_worker_rejects_disabling_pgo_outside_a5_hbg(spec, platform, runtime):
+    with pytest.raises(ValueError, match="requires an A5 host_build_graph"):
+        Worker(spec, platform=platform, runtime=runtime, disable_pgo=True)
 
 
 @pytest.mark.parametrize("profile", [{}, {"comm_profile": None}], ids=["omitted", "none"])
-def test_a6_single_device_worker_constructors(profile):
-    Worker(level=2, device_id=0, platform="a6", runtime="host_build_graph", **profile).close()
+def test_a6_single_device_worker_constructor(profile):
     Worker(WorkerSpec(2, device_id=0), platform="a6", runtime="host_build_graph", **profile).close()
 
 
@@ -78,19 +76,13 @@ def test_a6_worker_requires_single_device_hbg():
         Worker(chip, platform="a6", runtime="host_build_graph", comm_profile="sim")
     with pytest.raises(ValueError, match="host_build_graph"):
         Worker(chip, platform="a6", runtime="tensormap_and_ringbuffer")
-    with pytest.raises(ValueError, match="single-device"):
-        Worker(level=3, platform="a6", runtime="host_build_graph", device_ids=[0, 1])
-    with pytest.raises(ValueError, match="single-device"):
-        Worker(level=2, platform="a6", runtime="host_build_graph", comm_profile="sim")
-    with pytest.raises(ValueError, match="host_build_graph"):
-        Worker(level=2, platform="a6", runtime="tensormap_and_ringbuffer")
 
 
 def test_a6_worker_release_does_not_require_cyclic_gc():
     was_enabled = gc.isenabled()
     gc.disable()
     try:
-        worker = Worker(level=2, platform="a6", runtime="host_build_graph", device_id=0)
+        worker = Worker(WorkerSpec(2, device_id=0), platform="a6", runtime="host_build_graph")
         ref = weakref.ref(worker)
         worker.close()
         del worker
@@ -102,7 +94,7 @@ def test_a6_worker_release_does_not_require_cyclic_gc():
 
 def test_a6_calendar_submission_contract():
     target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
-    worker = Worker(level=2, platform="a6", runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a6", runtime="host_build_graph")
     try:
         with pytest.raises(NotImplementedError, match="VMM"):
             worker._vmm_request(0, buffer_export._ControlOp.ALLOCATE, 64)
@@ -123,7 +115,7 @@ def test_a6_calendar_submission_contract():
 
 def test_register_validates_callable_pgo_option():
     target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
-    worker = Worker(level=2, platform="a2a3sim", runtime="host_build_graph")
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="host_build_graph")
     try:
         with pytest.raises(TypeError, match="disable_pgo must be a bool"):
             worker.register(target, disable_pgo=1)  # pyright: ignore[reportArgumentType] -- exercise runtime validation

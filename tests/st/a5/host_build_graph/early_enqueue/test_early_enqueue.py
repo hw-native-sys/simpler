@@ -827,7 +827,7 @@ class _GatedCapacityCase(_A5EarlyEnqueueBase):
                 (
                     type(self).__name__,
                     payload,
-                    worker._config["device_ids"][0],  # noqa: SLF001
+                    worker.topology.workers[0].device_id,
                     root,
                     str(library),
                     count,

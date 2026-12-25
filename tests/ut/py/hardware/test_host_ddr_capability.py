@@ -17,13 +17,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection, CallConfig, DataType, TaskArgs, TensorTransfer
 from simpler.worker import Worker, _Lifecycle
 
 
 @pytest.fixture
 def worker():
-    worker = Worker(level=2, platform="a5", runtime="tensormap_and_ringbuffer")
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a5", runtime="tensormap_and_ringbuffer")
     worker._lifecycle = _Lifecycle.READY
     worker._chip_worker = SimpleNamespace(
         _validate_execution_context=lambda: None,
@@ -103,7 +104,7 @@ def test_borrowed_context_refuses_map_before_registration(worker, snapshot_only)
 @pytest.mark.parametrize("level", [3, 4])
 def test_host_ddr_refuses_unsupported_hierarchical_workers(level, worker):
     tensor = worker.create_buffer(64).tensor((4,), DataType.INT32)
-    hierarchical = Worker(level=level)
+    hierarchical = Worker(WorkerSpec(level), platform="a2a3sim")
     try:
         with pytest.raises(RuntimeError, match="L3 MAP requires local onboard A3 or A5"):
             hierarchical._submit_l3_locked(None, map_args(tensor), CallConfig())
@@ -124,7 +125,7 @@ def test_allocation_policy_option_is_removed(worker, option):
 
 def _run_creation_with_real_loaded_runtime(platform: str, runtime: str, device: int) -> None:
     previous_urma = os.environ.get("SIMPLER_ENABLE_PTO_URMA_WORKSPACE")
-    worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     try:
         worker.init()
         root = Path(__file__).resolve().parents[4]

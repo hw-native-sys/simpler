@@ -19,12 +19,18 @@ from unittest.mock import Mock
 
 import pytest
 from _task_interface import _ChipRunCancelledBeforeLaunch
-from simpler import mpi_direct_runtime, remote_l3_session
+from simpler import Worker, WorkerSpec, mpi_direct_runtime, remote_l3_session
 from simpler._parent_cancel import SessionCancellation, bind_parent_run
 from simpler.callable_identity import CallableHandle
-from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
+from simpler.remote_l3_protocol import Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
 from simpler.task_interface import CallConfig, TaskArgs
-from simpler.worker import Worker
+
+
+def _mock_chip_registration(monkeypatch):
+    digest = bytes.fromhex("ab" * 32)
+    handle = Mock(spec=CallableHandle)
+    monkeypatch.setattr(remote_l3_session, "_resolve_chip_handle", lambda _, key: handle if key == digest else None)
+    return digest
 
 
 def _channel(commands, replies):
@@ -177,7 +183,7 @@ def test_mpi_nested_child_owns_each_run_until_ordered_reply(monkeypatch, outcome
         conn,
         {"session_id": 1, "worker_id": 3, "staging_grant": 2},
         worker,
-        manifest_dispatch_registry={digest: lambda *args: None},
+        dispatch_registry={digest: lambda *args: None},
         cancellation=session,
         cleanup_errors=cleanup_errors,
         poll_staging=True,
@@ -280,7 +286,7 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
         cast(mpi_direct_runtime._ExecutorChannel, Connection()),
         {"session_id": 1, "worker_id": 3},
         cast(Worker, InnerWorker()),
-        manifest_dispatch_registry={digest: lambda *args: None},
+        dispatch_registry={digest: lambda *args: None},
         task_completed=completed,
     )
     task_replies = [reply for reply in replies if reply.header.frame_type == FrameType.COMPLETION]
@@ -295,7 +301,7 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
 
 @pytest.mark.parametrize("fatal, protected", [(False, None), (True, None), (True, "export"), (True, "native")])
 def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
-    digest = bytes.fromhex("ab" * 32)
+    digest = _mock_chip_registration(monkeypatch)
     frames = iter(
         (
             Frame(FrameHeader(FrameType.TASK, 1, 3, 1), b"reject" if not fatal else b"run"),
@@ -338,7 +344,6 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
             conn,
             {"session_id": 1, "worker_id": 3, "mpi_worker_path": "L4/L3[1]/L2[3]", "device_ids": [5]},
             worker,
-            {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
         )
 
     if fatal and not protected:
@@ -366,7 +371,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
 def test_l2_prepares_successor_during_execution_and_waits_for_activation(
     monkeypatch, native_prepare, early_launch, cancel
 ):
-    digest = bytes.fromhex("ab" * 32)
+    digest = _mock_chip_registration(monkeypatch)
     commands = iter(
         (
             Frame(FrameHeader(FrameType.TASK, 1, 3, 1), b"first"),
@@ -449,7 +454,6 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
         conn,
         {"session_id": 1, "worker_id": 3, "staging_grant": 2},
         worker,
-        {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
         run_task=run_task,
         poll_staging=True,
     )
@@ -513,7 +517,6 @@ def test_staging_import_rejection_rolls_back_and_drains_before_retry(monkeypatch
             _channel(commands, replies),
             {"session_id": 1, "worker_id": 3, "staging_grant": 2, "mpi_local_stage": True},
             worker,
-            {},
             poll_staging=True,
         )
     assert [frame.payload for frame in replies[1:]] == [b"\x06", b"\x05"]
@@ -537,7 +540,7 @@ def test_early_launch_preserves_control_order_and_rejects_wrong_activation(monke
 
 
 def _l2_executor_setup(monkeypatch):
-    digest = bytes.fromhex("ab" * 32)
+    digest = _mock_chip_registration(monkeypatch)
     worker = Mock(
         level=2,
         _global_node_domains={},
@@ -558,7 +561,7 @@ def _l2_executor_setup(monkeypatch):
         lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
     )
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
-    return worker, spec, topology, digest
+    return worker, spec, topology
 
 
 def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
@@ -620,7 +623,7 @@ def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
     ],
 )
 def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
-    worker, spec, topology, digest = _l2_executor_setup(monkeypatch)
+    worker, spec, topology = _l2_executor_setup(monkeypatch)
     if fault == "peer_cancel_domain":
         worker._global_node_domains = {1: Mock()}
     cancelled = fault.startswith("peer_cancel")
@@ -683,10 +686,7 @@ def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
     front.wait.side_effect = wait
 
     def execute():
-        handles = {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)}
-        return mpi_direct_runtime._run_executor(
-            None, None, topology, 1, spec, worker, startup_state=({}, handles, None), failure=failure
-        )
+        return mpi_direct_runtime._run_executor(None, None, topology, 1, spec, worker, failure=failure)
 
     if fault in ("peer_cancel_unconfirmed", "peer_cancel_job_failure"):
         with pytest.raises(RuntimeError, match="retirement unconfirmed" if failure is None else "MPI job is closing"):
@@ -738,7 +738,7 @@ def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
     "fault", ["wrong_token", "out_of_order", "duplicate", "unnegotiated", "extra", "short", "truncated_stage"]
 )
 def test_mpi_bad_stage_command_never_confirms_execution(monkeypatch, fault):
-    digest = bytes.fromhex("ab" * 32)
+    digest = _mock_chip_registration(monkeypatch)
     stage = Frame(FrameHeader(FrameType.TASK_STAGE, 1, 3, 7), digest)
     activate = Frame(FrameHeader(FrameType.TASK_ACTIVATE, 1, 3, 1), struct.pack("<Q", 7))
     frames = [stage]
@@ -771,7 +771,6 @@ def test_mpi_bad_stage_command_never_confirms_execution(monkeypatch, fault):
             _channel(commands, replies),
             {"session_id": 1, "worker_id": 3, "staging_grant": 3},
             worker,
-            {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
             run_task=Mock(),
             poll_staging=fault != "unnegotiated",
         )
@@ -784,7 +783,7 @@ def test_mpi_bad_stage_command_never_confirms_execution(monkeypatch, fault):
 @pytest.mark.parametrize("cancel_middle", [False, True])
 @pytest.mark.parametrize("native", [False, True])
 def test_l2_deep_queue_keeps_fifo_and_releases_each_slot(monkeypatch, depth, cancel_middle, native):
-    digest = bytes.fromhex("ab" * 32)
+    digest = _mock_chip_registration(monkeypatch)
     tokens = list(range(10, 10 + depth - 1))
     frames = [Frame(FrameHeader(FrameType.TASK, 1, 3, 1), b"front")]
     cancelled = tokens[len(tokens) // 2] if cancel_middle else None
@@ -838,7 +837,6 @@ def test_l2_deep_queue_keeps_fifo_and_releases_each_slot(monkeypatch, depth, can
         conn,
         {"session_id": 1, "worker_id": 3, "staging_grant": depth},
         worker,
-        {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
         run_task=run_task,
         poll_staging=True,
     )
@@ -861,8 +859,8 @@ def test_l2_activation_refusal_retires_published_handle_and_reports_identity(mon
     from simpler.task_interface import RunPreparationRefused  # noqa: PLC0415
     from simpler.worker import RunHandle  # noqa: PLC0415
 
-    digest = bytes.fromhex("ab" * 32)
-    worker = Worker(level=2, platform="a2a3sim", device_id=0)
+    digest = _mock_chip_registration(monkeypatch)
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim")
     run = RunHandle(worker, 42, ())
     native = Mock(preparation_disposition=SimpleNamespace(name="VALIDATED_ONLY"))
     native.activate.side_effect = RunPreparationRefused("activation refused")
@@ -893,7 +891,6 @@ def test_l2_activation_refusal_retires_published_handle_and_reports_identity(mon
         _channel(commands, replies),
         {"session_id": 1, "worker_id": 3, "staging_grant": 2},
         worker,
-        {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
         run_task=channel.run_l2_task,
         poll_staging=True,
     )
@@ -923,7 +920,7 @@ def test_l2_activation_refusal_retires_published_handle_and_reports_identity(mon
 def test_failed_front_retires_native_successor_before_closing_worker(
     monkeypatch, launched, timeout, retirement, protected
 ):
-    digest = bytes.fromhex("ab" * 32)
+    digest = _mock_chip_registration(monkeypatch)
     worker = Mock(
         level=2,
         _global_node_domains={1: Mock()} if protected else {},
@@ -1006,7 +1003,6 @@ def test_failed_front_retires_native_successor_before_closing_worker(
             _channel(frames, replies),
             {"session_id": 1, "worker_id": 3, "staging_grant": 3},
             worker,
-            {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
             run_task=run_task,
             poll_staging=True,
             cleanup_errors=cleanup_errors,

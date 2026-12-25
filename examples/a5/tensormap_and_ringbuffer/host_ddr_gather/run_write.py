@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
@@ -40,7 +41,7 @@ def build_callable(runtime):
 
 def run(device=0, runtime="tensormap_and_ringbuffer"):
     compiled = build_callable(runtime)
-    worker = Worker(level=2, platform="a5", runtime=runtime, device_id=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform="a5", runtime=runtime)
     try:
         worker.init()
         handle = worker.register(compiled)

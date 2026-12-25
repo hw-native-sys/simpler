@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 
 import numpy as np
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
@@ -266,12 +266,10 @@ def run_resident(work, *, placement=None, chip_level=0, platform="wsesim", devic
         hc_callable = hc_program.build(platform, build_dir=work / "hc-build", pto_isa_root=pto)
         compiled = program.build(platform, build_dir=work / "weights-build", pto_isa_root=pto)
         worker = Worker(
-            level=3,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
             platform=platform,
             runtime="host_build_graph",
-            transport="local",
-            device_ids=device_ids,
-            num_sub_workers=0,
+            transport="mailbox",
         )
         hc_handle = worker.register(hc_callable)
         worker.init()

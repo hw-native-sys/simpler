@@ -25,7 +25,7 @@ _HERE = Path(__file__).resolve().parent
 _RUNTIME = "host_build_graph"
 _TILE = struct.Struct("<4096i")
 _TIMEOUT = 12
-_PREFILL, _DECODE = 25, 7
+_L3_A, _L3_B = 25, 7
 
 
 def _program(platform):
@@ -64,7 +64,7 @@ def test_independent_subtrees(st_platform, st_device_ids, require_mpi, tmp_path,
         4,
         children=[
             WorkerSpec(3, worker_id=target, children=[WorkerSpec(2, device_id=int(device))])
-            for target, device in zip((_PREFILL, _DECODE), st_device_ids)
+            for target, device in zip((_L3_A, _L3_B), st_device_ids)
         ],
     )
     program = _program(st_platform)
@@ -88,15 +88,15 @@ def test_independent_subtrees(st_platform, st_device_ids, require_mpi, tmp_path,
             args.add_tensor(dst.tensor((4096,), DataType.INT32), TensorArgType.OUTPUT_EXISTING)
             orch.submit_next_level(child, args, cfg, worker=target, completion=completion)
 
-        def await_prefill():
+        def wait_for_gate():
             assert select.select([entered], [], [], _TIMEOUT)[0] and entered.read(1) == b"E"
 
         def same_run(orch, _args, cfg):
             slow, fast = TaskCompletion(), TaskCompletion()
-            dispatch(orch, cfg, _PREFILL, slow)
+            dispatch(orch, cfg, _L3_A, slow)
             try:
-                await_prefill()
-                dispatch(orch, cfg, _DECODE, fast)
+                wait_for_gate()
+                dispatch(orch, cfg, _L3_B, fast)
                 assert fast.wait(_TIMEOUT)
                 assert not slow.done
             finally:
@@ -108,7 +108,7 @@ def test_independent_subtrees(st_platform, st_device_ids, require_mpi, tmp_path,
         control = root.register(same_run, kind="orch")
         entry = root.register(single, kind="orch")
         root.init()
-        for target, directory in ((_PREFILL, os.fsencode(tmp_path)), (_DECODE, b"")):
+        for target, directory in ((_L3_A, os.fsencode(tmp_path)), (_L3_B, b"")):
             gate = root.create_buffer(len(directory) + 1)
             with gate.host_view() as view:
                 view[:] = directory + b"\0"
@@ -127,27 +127,27 @@ def test_independent_subtrees(st_platform, st_device_ids, require_mpi, tmp_path,
             args.add_scalar(target)
             return root.submit(entry, args)
 
-        fill(_PREFILL, 10)
-        fill(_DECODE, 12)
+        fill(_L3_A, 10)
+        fill(_L3_B, 12)
         root.run(control)
-        check(_PREFILL, 11)
-        check(_DECODE, 13)
+        check(_L3_A, 11)
+        check(_L3_B, 13)
 
-        fill(_PREFILL, 33)
-        prefill = submit(_PREFILL)
+        fill(_L3_A, 33)
+        first = submit(_L3_A)
         try:
-            await_prefill()
+            wait_for_gate()
             for step in range(4 * root.run_identity_capacity + 1):
-                fill(_DECODE, 27 + step)
-                decode = submit(_DECODE)
-                assert root.wait_any([prefill, decode], timeout=_TIMEOUT) is decode
-                decode.result(timeout=_TIMEOUT)
-                check(_DECODE, 28 + step)
-                assert not prefill.done
+                fill(_L3_B, 27 + step)
+                second = submit(_L3_B)
+                assert root.wait_any([first, second], timeout=_TIMEOUT) is second
+                second.result(timeout=_TIMEOUT)
+                check(_L3_B, 28 + step)
+                assert not first.done
         finally:
             release.write(b"R")
-        prefill.result(timeout=_TIMEOUT)
-        check(_PREFILL, 34)
+        first.result(timeout=_TIMEOUT)
+        check(_L3_A, 34)
         for frame in frames.values():
             for buffer in frame:
                 root.release_buffer(buffer)

@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
@@ -86,12 +86,10 @@ def run_case(case, work, *, chip_level=0, device_ids, remap=False):
     work.mkdir(parents=True, exist_ok=True)
     built = indexer_build.build(build_dir=work / "build")
     with Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
         platform="wsesim",
         runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        transport="mailbox",
     ) as worker:
         worker.init()
         application.example(
@@ -136,14 +134,13 @@ def replay_and_rebind(work, device_ids, chip_level):
         op.batch.close()
         return addresses
 
-    options = dict(
-        level=3, platform="wsesim", runtime="host_build_graph", transport="local", device_ids=devices, num_sub_workers=0
-    )
-    with Worker(**options) as worker:
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices])
+    options = dict(platform="wsesim", runtime="host_build_graph", transport="mailbox")
+    with Worker(spec, **options) as worker:
         worker.init()
         addresses = run(worker, "fixed_batch", "original", 2)
         assert addresses == run(worker, "query_midpoints", "changed", 1)
-    with Worker(**options) as worker:
+    with Worker(spec, **options) as worker:
         worker.init()
         assert addresses == run(worker, "query_midpoints", "fresh", 1)
     first, replay, changed, fresh = observed

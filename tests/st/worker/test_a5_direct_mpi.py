@@ -18,22 +18,28 @@ from examples.workers.l4.direct_mpi_tasks.hbg import run
 from simpler_setup import SceneTestLevel, scene_level
 
 
-def _check_tree(capfd, platform, devices, *, nested, controller="127.0.0.1", peer=None, peer_devices=None, python=None):
+def _prepare(platform):
+    return _compile("host_build_graph", platform, host_control=True)
+
+
+def _check_tree(
+    capfd, platform, devices, *, nested, local_host="127.0.0.1", remote_host=None, remote_devices=None, python=None
+):
     options = Namespace(
         platform=platform,
         devices=devices,
         nested=nested,
-        controller=controller,
-        peer=peer,
-        peer_devices=peer_devices,
+        local_host=local_host,
+        remote_host=remote_host,
+        remote_devices=remote_devices,
         rounds=3,
     )
-    chip = _compile("host_build_graph", platform, host_control=True)
+    chip = _prepare(platform)
     run(options, chip, mpi_python=python)
     output = capfd.readouterr().out
     if nested:
         identities = set()
-        groups = (devices, peer_devices) if peer else (devices[::2], devices[1::2])
+        groups = (devices, remote_devices) if remote_host else (devices[::2], devices[1::2])
         for target, assigned in enumerate(groups):
             prefix = f"L3 target={target} "
             seen = [line.removeprefix(prefix) for line in output.splitlines() if line.startswith(prefix)]
@@ -45,7 +51,7 @@ def _check_tree(capfd, platform, devices, *, nested, controller="127.0.0.1", pee
         for line in output.splitlines()
         if line.startswith('{"mpi_direct_cleanup":')
     ]
-    chips = len(devices) + len(peer_devices or ())
+    chips = len(devices) + len(remote_devices or ())
     expected = ["L4", "L3", "L3"] + ["SUB"] * chips if nested else ["L3"]
     expected.extend(["L2"] * chips)
     assert sorted(r["role"] for r in reports) == sorted(expected), output
@@ -60,6 +66,7 @@ def _check_tree(capfd, platform, devices, *, nested, controller="127.0.0.1", pee
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=_prepare)
 @pytest.mark.parametrize("nested", [False, True], ids=["resident_l3", "nested_l4"])
 def test_a5_hbg_mpi(st_platform, st_device_ids, capfd, require_mpi, nested):
     require_mpi(native=True, default_mpich=True)
@@ -72,6 +79,7 @@ def test_a5_hbg_mpi(st_platform, st_device_ids, capfd, require_mpi, nested):
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=_prepare)
 def test_a5_hbg_mpi_remote(
     st_platform,
     st_device_ids,
@@ -83,14 +91,14 @@ def test_a5_hbg_mpi_remote(
     network1_mpi,
 ):
     require_mpi(native=True, default_mpich=True)
-    controller, python = network1_mpi
+    local_host, python = network1_mpi
     _check_tree(
         capfd,
         st_platform,
         st_device_ids,
         nested=True,
-        controller=controller,
-        peer=st_network1_peer.host,
-        peer_devices=st_network1_remote_device_ids,
+        local_host=local_host,
+        remote_host=st_network1_peer.host,
+        remote_devices=st_network1_remote_device_ids,
         python=python,
     )

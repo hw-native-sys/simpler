@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, RuntimeEnv, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -266,7 +267,7 @@ def _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error):
     callable_obj = compile_chip_callable_spec(
         spec, platform, "host_build_graph", (__name__, "lane_error_retire", platform)
     )
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=int(device))
+    worker = Worker(WorkerSpec(2, device_id=int(device)), platform=platform, runtime="host_build_graph")
     bufs, raised = [], False
     try:
         handle = worker.register(callable_obj)

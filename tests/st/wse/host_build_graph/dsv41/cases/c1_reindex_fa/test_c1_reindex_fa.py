@@ -15,7 +15,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant
@@ -385,7 +385,9 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
     assert len(devices) == 4
     program = build_reindex(tmp_path / "build")
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     views = {}
     try:

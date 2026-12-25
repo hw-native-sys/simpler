@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import os
 import pickle
 import sys
@@ -49,86 +48,15 @@ def _spawn_file_actions(pass_fds: set[int], cleanup: contextlib.ExitStack) -> li
     return actions
 
 
-def launch_subworker(worker, index, snapshots, deadline: float) -> None:
-    """Start a CPU mailbox worker without inheriting active MPI threads."""
-    import cloudpickle  # noqa: PLC0415
-
-    entries = [entry for entry in snapshots if entry[4] == "LOCAL_PYTHON"]
-    tracker_fd = resource_tracker.getfd()
-    assert tracker_fd is not None
-    with tempfile.TemporaryFile() as bootstrap, contextlib.ExitStack() as cleanup:
-        cloudpickle.dump(
-            (
-                worker._sub_shms[index].name,
-                entries,
-                worker._shared_heap_files,
-                (worker._owner_instance_id, os.getpid()),
-                deadline,
-            ),
-            bootstrap,
-        )
-        bootstrap.seek(0)
-        bootstrap_fd = bootstrap.fileno()
-        heap_fds = {fd for _owner, _pid, fds in worker._shared_heap_files for fd in fds}
-        actions = _spawn_file_actions(heap_fds | {bootstrap_fd, tracker_fd}, cleanup)
-        command = [
-            sys.executable,
-            "-c",
-            "import sys\n"
-            "sys.path[:] = sys.argv[3:]\n"
-            "from simpler.chip_process import _subworker_main\n"
-            "_subworker_main(int(sys.argv[1]), int(sys.argv[2]))",
-            str(bootstrap_fd),
-            str(tracker_fd),
-            *(entry for entry in sys.path if isinstance(entry, str)),
-        ]
-        pid = os.posix_spawn(sys.executable, command, os.environ, file_actions=actions, setpgroup=0)
-        worker._sub_pids.append(pid)
-        worker._startup_group_leader_pids.add(pid)
-
-
-def _subworker_main(bootstrap_fd: int, tracker_fd: int) -> None:
-    import cloudpickle  # noqa: PLC0415
-
-    from .worker import _forked_child_main, _make_local_identity_tables, _sub_worker_loop  # noqa: PLC0415
-
-    resource_tracker._resource_tracker._fd = tracker_fd
-    with os.fdopen(bootstrap_fd, "rb") as bootstrap:
-        name, snapshots, heap_files, exec_parent, deadline = cloudpickle.load(bootstrap)
-    if os.getppid() != exec_parent[1] or monotonic() >= deadline:
-        raise RuntimeError("SubWorker bootstrap: parent exited or startup deadline exceeded")
-    mailbox = SharedMemory(name=name)
-    buf = mailbox.buf
-    assert buf is not None
-
-    def setup():
-        return _make_local_identity_tables(
-            snapshots, callable_kind=("PYTHON_SERIALIZED", "PYTHON_IMPORT"), target_namespace="LOCAL_PYTHON"
-        )
-
-    _forked_child_main(
-        buf,
-        "sub worker",
-        setup,
-        lambda tables: _sub_worker_loop(buf, *tables, shared_heap_files=heap_files, exec_parent=exec_parent),
-    )
-
-
-def launch_chip(worker, index, device_id, snapshots, log_level, deadline) -> int:
+def launch_chip(worker, index, device_id, log_level, deadline) -> int:
     """Pass owned bootstrap data and heap fds; never create a second child reaper."""
     from .comm_endpoints import DEVICE_AICORE, DEVICE_AICPU  # noqa: PLC0415
     from .task_interface import _bind_host_log_session_directory  # noqa: PLC0415
 
-    entries = [
-        (digest, ctypes.string_at(target.buffer_ptr(), target.buffer_size()), count)
-        for digest, target, count, kind, namespace in snapshots
-        if kind == "CHIP_CALLABLE" and namespace == "LOCAL_CHIP"
-    ]
     data = dict(
         mailbox=worker._chip_shms[index].name,
         bins=asdict(worker._l3_bins),
         device_id=device_id,
-        registry=entries,
         owner=worker._owner_instance_id,
         aicpu=worker._device_endpoint_identities[(index, DEVICE_AICPU)][0],
         aicore=worker._device_endpoint_identities[(index, DEVICE_AICORE)][0],
@@ -192,7 +120,7 @@ def _main(bootstrap_fd: int, tracker_fd: int, startup_fd: int) -> None:
     from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
 
     from . import worker as module  # noqa: PLC0415
-    from .task_interface import ChipCallable, _native_set_host_log_directory  # noqa: PLC0415
+    from .task_interface import _native_set_host_log_directory  # noqa: PLC0415
 
     mailbox = SharedMemory(name=data["mailbox"])
     buf = mailbox.buf
@@ -202,27 +130,10 @@ def _main(bootstrap_fd: int, tracker_fd: int, startup_fd: int) -> None:
             raise RuntimeError("chip bootstrap: cannot bind parent host log directory")
         if os.getppid() != data["parent_pid"] or monotonic() >= data["deadline"]:
             raise RuntimeError("chip bootstrap: parent exited or startup deadline exceeded")
-        entries = []
-        for digest, payload, count in data["registry"]:
-            target = ChipCallable.from_bytes(payload)
-            module._validate_chip_payload_digest(
-                target,
-                digest,
-                platform=data["platform"],
-                runtime=data["runtime"],
-                context="chip bootstrap",
-            )
-            entries.append((digest, target, count, "CHIP_CALLABLE", "LOCAL_CHIP"))
-        tables = module._make_local_identity_tables(
-            entries,
-            callable_kind="CHIP_CALLABLE",
-            target_namespace="LOCAL_CHIP",
-        )
         module._chip_process_loop(
             buf,
             RuntimeBinaries(**data["bins"]),
             data["device_id"],
-            *tables,
             data["owner"],
             data["aicpu"],
             data["aicore"],

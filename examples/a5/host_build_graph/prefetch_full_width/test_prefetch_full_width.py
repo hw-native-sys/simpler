@@ -16,9 +16,9 @@ from time import perf_counter_ns
 
 import numpy as np
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, TensorArgType
-from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
 
@@ -87,7 +87,7 @@ pytestmark = [
 def demo(platform, device, frames=1, tiles=1, runtime=HBG):
     chip = compile_demo(platform, runtime, cache_only=True)
     source = np.load(_input_path(frames, tiles), mmap_mode="c")
-    worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     try:
         handle = worker.register(chip)
         worker.init()

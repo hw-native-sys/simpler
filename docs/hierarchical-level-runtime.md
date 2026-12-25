@@ -66,9 +66,9 @@ processor" and "which level".
 | Level | Workers it contains | Status |
 | ----- | ------------------- | ------ |
 | L3 (`node`) | `ChipWorker` ×N + `SubWorker` ×M | Implemented |
-| L4 (`network1`) | `Worker(level=3)` ×N + `SubWorker` ×M | Local mailbox and Direct MPI |
-| L5 (`network2`) | `Worker(level=4)` ×N | Local L4 code path, untested; remote proposed |
-| L6 (`network3`) | `Worker(level=5)` ×N | Local L4 code path, untested; remote proposed |
+| L4 (`network1`) | `WorkerSpec(3, children=...)` ×N + `SubWorker` ×M | Local mailbox and Direct MPI |
+| L5 (`network2`) | `WorkerSpec(4, children=...)` ×N | Local L4 code path, untested; remote proposed |
+| L6 (`network3`) | `WorkerSpec(5, children=...)` ×N | Local L4 code path, untested; remote proposed |
 
 **This table is the one place the level words are mapped to physical entities.**
 Every word names a **topology position**, never a processor and never a
@@ -208,38 +208,11 @@ Communication channels:
 
 ## 4. Recursive Composition
 
-A higher-level `Worker` can register a lower-level `Worker` as a
-NEXT_LEVEL child through the same mailbox protocol L3 uses for chip
-children. The Python `Worker.add_worker(child)` stores an un-init'd child
-Worker; `init()` then eagerly forks a child process that recursively inits the
-inner Worker (bringing up its whole subtree before publishing `INIT_READY`)
-and enters a mailbox-polling loop (`_child_worker_loop`).
-
-```python
-# L3 child: sub-only (or with chips via device_ids)
-l3 = Worker(level=3, num_sub_workers=1)
-l3_sub_handle = l3.register(lambda args: verify_result())
-
-def my_l3_orch(orch, args, config):
-    orch.submit_sub(l3_sub_handle)
-
-# L4 parent
-w4 = Worker(level=4, num_sub_workers=0)
-l3_handle = w4.register(my_l3_orch)
-l3_worker_id = w4.add_worker(l3)
-w4.init()
-
-def my_l4_orch(orch, args, config):
-    orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-entry = w4.register(my_l4_orch, kind="orch")
-w4.run(entry)
-w4.close()
-```
-
-`l3_worker_id` is the local child worker id returned by `add_worker(...)`.
-It is a public worker id, not necessarily the child's C++ worker-thread
-vector index.
+The root resolves a [WorkerSpec tree](worker-topology.md) once. Every
+scheduler receives the plan for its own children. The application registers
+programs on the root or a child reference and passes handles in `TaskArgs`.
+See [the L4 example](task-flow.md#9-recursive-composition-l4) for a complete
+Mailbox walkthrough.
 
 When L4's `WorkerThread` writes a task frame to the L3 child's mailbox, the
 frame carries the callable hash digest plus `config` and `args_blob`. The child
@@ -253,13 +226,8 @@ the L4 child process, in L3's eager `init()` (which the L4 child runs before it
 publishes `INIT_READY`). This keeps the process tree clean: L4 parent → L3 child
 → L3's sub/chip grandchildren.
 
-**Mode per level is independent**: L3 can use PROCESS (chip children), while
-L4 also uses PROCESS (L3 Worker children). Each `Worker` picks its children's
-mode independently. Nested forks are safe because L3 init happens inside the
-already-forked L3 child process.
-
-See [task-flow.md](task-flow.md) §9 for the full recursive data-flow
-walk-through.
+The root chooses a single transport for the tree. With Direct MPI, the
+application joins as rank 0 and every child has a rank in the same job.
 
 ---
 

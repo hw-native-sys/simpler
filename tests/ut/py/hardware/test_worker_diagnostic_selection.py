@@ -114,6 +114,7 @@ def _diagnostic_directory(folder, diagnostic, level):
 
 
 def _run(arch, runtime, device, borrowed, root, diagnostic):
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         CallConfig,
         DataType,
@@ -121,7 +122,6 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
         Tensor,
         TensorArgType,
     )
-    from simpler.worker import Worker  # noqa: PLC0415
 
     lib = _load(arch, "onboard", runtime)
     contexts = None
@@ -141,7 +141,7 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             device_acquired = True
             contexts = _CallerContexts(lib, device)
             contexts.open_alternate()
-        worker = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime)
         handle = worker.register(_callable(arch, runtime))
         worker.init(borrowed_context_generation=77 if borrowed else None)
         assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0

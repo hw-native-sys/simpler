@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -53,7 +54,9 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
     for name in actual.tensor_names():
         getattr(actual, name).share_memory_()
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:ranks], num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids[:ranks]]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     callable_handle = worker.register(compile_close_case(st_platform))
     closed = False

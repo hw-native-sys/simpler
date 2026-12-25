@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -47,7 +48,7 @@ def build_callable(platform):
 
 
 def test_overwide_cohort_rejection_leaves_ordinary_run_usable(st_platform, st_device_ids, capfd, drain_host_log):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime="host_build_graph")
     buffer = None
     try:
         handle = worker.register(build_callable(st_platform))

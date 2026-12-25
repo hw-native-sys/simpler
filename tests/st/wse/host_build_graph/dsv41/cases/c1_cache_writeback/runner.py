@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback.verification import check_run, records
@@ -79,7 +79,9 @@ def run_case(case, work, *, profile=None, pto_isa_root=None, chip_level=0, devic
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
     try:
         with Worker(
-            level=3, platform="wsesim", runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+            platform="wsesim",
+            runtime="host_build_graph",
         ) as worker:
             worker.init()
             for child in range(4):

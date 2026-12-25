@@ -126,7 +126,6 @@ inline TargetNamespace parse_target_namespace(const std::string &target_namespac
 
 inline remote_l3::RemoteRegistryTarget parse_remote_registry_target(const std::string &target_registry) {
     if (target_registry == "REMOTE_TASK_DISPATCHER") return remote_l3::RemoteRegistryTarget::REMOTE_TASK_DISPATCHER;
-    if (target_registry == "INNER_L3_WORKER") return remote_l3::RemoteRegistryTarget::INNER_L3_WORKER;
     if (target_registry == "REMOTE_CHIP_WORKER") return remote_l3::RemoteRegistryTarget::REMOTE_CHIP_WORKER;
     if (target_registry == "WORKER_SUBTREE") return remote_l3::RemoteRegistryTarget::WORKER_SUBTREE;
     throw std::invalid_argument("unsupported remote registry target: " + target_registry);
@@ -414,7 +413,6 @@ inline void bind_worker(nb::module_ &m) {
     nb::class_<MpiDirectProgress>(m, "_MpiDirectProgress")
         .def(nb::init<std::shared_ptr<MpiDirectTransportHub>, int, size_t, double>())
         .def_static("library_version", &MpiDirectProgress::library_version)
-        .def("disable_job_abort", &MpiDirectProgress::disable_job_abort)
         .def("bootstrap", &MpiDirectProgress::bootstrap, nb::call_guard<nb::gil_scoped_release>())
         .def("drain", &MpiDirectProgress::drain, nb::call_guard<nb::gil_scoped_release>())
         .def("fail", &MpiDirectProgress::fail, nb::call_guard<nb::gil_scoped_release>())
@@ -428,20 +426,16 @@ inline void bind_worker(nb::module_ &m) {
                 progress.send_to_parent(tag, std::move(bytes), timeout_s);
             }
         )
-        .def(
-            "receive_from_parent",
-            [](MpiDirectProgress &progress, double timeout_s, bool health) -> nb::object {
-                std::optional<std::pair<int, std::vector<uint8_t>>> received;
-                {
-                    nb::gil_scoped_release release;
-                    received = progress.receive_from_parent(timeout_s, health);
-                }
-                if (!received) return nb::none();
-                const auto &[tag, frame] = *received;
-                return nb::make_tuple(tag, nb::bytes(reinterpret_cast<const char *>(frame.data()), frame.size()));
+        .def("receive_from_parent", [](MpiDirectProgress &progress, double timeout_s, bool health) -> nb::object {
+            std::optional<std::pair<int, std::vector<uint8_t>>> received;
+            {
+                nb::gil_scoped_release release;
+                received = progress.receive_from_parent(timeout_s, health);
             }
-        )
-        .def("request_scheduler_abort", &MpiDirectProgress::request_scheduler_abort);
+            if (!received) return nb::none();
+            const auto &[tag, frame] = *received;
+            return nb::make_tuple(tag, nb::bytes(reinterpret_cast<const char *>(frame.data()), frame.size()));
+        });
 #endif
 
     // --- WorkerType ---

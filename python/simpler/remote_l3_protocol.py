@@ -152,7 +152,6 @@ class ControlName(enum.IntEnum):
 
 class RemoteRegistryTarget(enum.IntEnum):
     REMOTE_TASK_DISPATCHER = 1
-    INNER_L3_WORKER = 2
     REMOTE_CHIP_WORKER = 3
     WORKER_SUBTREE = 4
 
@@ -266,7 +265,6 @@ class RegisterCallableCommand:
     digest: bytes
     payload_version: int
     payload: bytes
-    startup: bool
 
 
 @dataclass(frozen=True)
@@ -728,18 +726,6 @@ def decode_control(data: bytes) -> ControlPayload:
     return ControlPayload(control_name, control_version, command_bytes)
 
 
-def _forwards_registration(registry: RemoteRegistryTarget, kind: CallableKind) -> bool:
-    return registry == RemoteRegistryTarget.INNER_L3_WORKER and kind in (
-        CallableKind.CHIP_CALLABLE,
-        CallableKind.PYTHON_SERIALIZED,
-    )
-
-
-def encode_inner_registration(payload: bytes, *, startup: bool) -> bytes:
-    """A forwarding L3 is already READY when its parent publishes startup hooks."""
-    return bytes([startup]) + payload
-
-
 def decode_register_callable_command(data: bytes) -> RegisterCallableCommand:
     reader = _Reader(data)
     target_registry = RemoteRegistryTarget(reader.u32())
@@ -753,13 +739,7 @@ def decode_register_callable_command(data: bytes) -> RegisterCallableCommand:
         raise ValueError("remote_wire: callable payload too large")
     payload = reader.raw(payload_len, "callable payload")
     reader.done("register callable command")
-    startup = False
-    if _forwards_registration(target_registry, callable_kind):
-        if not payload or payload[0] not in (0, 1):
-            raise ValueError("remote_wire: invalid inner registration startup flag")
-        startup = bool(payload[0])
-        payload = payload[1:]
-    return RegisterCallableCommand(target_registry, callable_kind, digest, payload_version, payload, startup)
+    return RegisterCallableCommand(target_registry, callable_kind, digest, payload_version, payload)
 
 
 def encode_register_callable_command(
@@ -768,18 +748,12 @@ def encode_register_callable_command(
     digest: bytes,
     payload_version: int,
     payload: bytes,
-    *,
-    startup: bool = False,
 ) -> bytes:
     if len(digest) != CALLABLE_HASH_DIGEST_BYTES:
         raise ValueError("remote_wire: callable digest must be 32 bytes")
     if int(payload_version) == 0:
         raise ValueError("remote_wire: callable payload version must be non-zero")
     payload_bytes = bytes(payload)
-    if _forwards_registration(target_registry, callable_kind):
-        payload_bytes = encode_inner_registration(payload_bytes, startup=startup)
-    elif startup:
-        raise ValueError("remote_wire: startup flag requires a forwarding inner registration")
     if len(payload_bytes) > MAX_FRAME_PAYLOAD_BYTES:
         raise ValueError("remote_wire: callable payload too large")
     out = bytearray()

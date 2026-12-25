@@ -32,7 +32,7 @@ def root():
         )
 
     pod = WorkerSpec(
-        4, name="pod", children=[stage("prefill", 25, 0), stage("decode", 7, 1), WorkerSpec(kind="sub", name="notify")]
+        4, name="pod", children=[stage("l3_a", 25, 0), stage("l3_b", 7, 1), WorkerSpec(kind="sub", name="notify")]
     )
     with Worker(WorkerSpec(5, children=[pod]), transport="mailbox") as worker:
         yield worker
@@ -249,54 +249,54 @@ def test_scope_defaults_and_absolute_levels(root):
     # The local entry can capture the live Worker and retire before startup.
     entry = root.register(lambda orch, args, config: root.topology, kind="orch")
     root.unregister(entry)
-    prefill, decode = pod.workers
+    l3_a, l3_b = pod.workers
     chip = ChipCallable.build(signature=[], func_name="kernel", binary=b"x", children=[])
-    assert select_targets(root, decode, chip) == ("chip", decode.workers)
+    assert select_targets(root, l3_b, chip) == ("chip", l3_b.workers)
     assert select_targets(root, pod, _program, kind="orch") == ("orch", (pod,))
     assert select_targets(root, pod, _program, kind="sub") == ("sub", (pod["notify"],))
     assert select_targets(root, pod["notify"], _program, kind="sub") == ("sub", (pod["notify"],))
     assert select_targets(root, root.topology, _program, kind="sub", level=2) == (
         "sub",
-        (prefill["cpu"], decode["cpu"]),
+        (l3_a["cpu"], l3_b["cpu"]),
     )
     assert select_targets(root, pod, "tasks:stage", level=3, kind="orch") == ("orch", pod.workers)
     with pytest.raises(TypeError, match="ChipCallable"):
-        select_targets(root, pod, chip, children=[decode])
+        select_targets(root, pod, chip, children=[l3_b])
 
 
 def test_child_and_topology_select_the_same_node_across_levels(root):
     pod = root.child("pod")
-    decode = pod.child("decode")
-    chip = decode.topology.workers[0]
-    assert decode.child(chip).topology is chip
-    for first, second, kind in ((pod, decode, "orch"), (decode.child("cpu"), pod.child("notify"), "sub")):
+    l3_b = pod.child("l3_b")
+    chip = l3_b.topology.workers[0]
+    assert l3_b.child(chip).topology is chip
+    for first, second, kind in ((pod, l3_b, "orch"), (l3_b.child("cpu"), pod.child("notify"), "sub")):
         assert select_targets(root, root.topology, _program, children=[second.topology, first]) == (
             kind,
             (first.topology, second.topology),
         )
     with pytest.raises(ValueError, match="duplicate"):
-        select_targets(root, pod.topology, _program, children=[decode, decode.topology])
+        select_targets(root, pod.topology, _program, children=[l3_b, l3_b.topology])
     with pytest.raises(ValueError, match="direct"):
         root.child(chip)
     root.close()
     with pytest.raises(RuntimeError, match="closed"):
-        decode.child("cpu")
+        l3_b.child("cpu")
 
 
 def test_reject_invalid_targets_and_signatures_before_installation(root):
     pod = root.topology["pod"]
-    decode = pod["decode"]
-    chip, cpu = decode.children
-    for pair in ((chip, cpu), (decode, chip), (decode, cpu)):
+    l3_b = pod["l3_b"]
+    chip, cpu = l3_b.children
+    for pair in ((chip, cpu), (l3_b, chip), (l3_b, cpu)):
         with pytest.raises(ValueError, match="kind"):
             select_targets(root, pod, _program, children=pair)
-    for invalid in (pod, pod["prefill"]["cpu"], root.spec.resolve()["pod"]["decode"]["cpu"]):
+    for invalid in (pod, pod["l3_a"]["cpu"], root.spec.resolve()["pod"]["l3_b"]["cpu"]):
         with pytest.raises(ValueError, match="scope"):
-            select_targets(root, decode, _program, children=[cpu, invalid])
+            select_targets(root, l3_b, _program, children=[cpu, invalid])
     with pytest.raises(ValueError, match="kind"):
         select_targets(root, pod, _program, children=[cpu], kind="orch")
     with pytest.raises(ValueError, match="level"):
-        select_targets(root, pod, _program, children=[decode], level=3)
+        select_targets(root, pod, _program, children=[l3_b], level=3)
     with pytest.raises(ValueError, match="empty"):
         select_targets(root, pod, _program, children=[])
     with pytest.raises(ValueError, match="level"):
@@ -306,6 +306,6 @@ def test_reject_invalid_targets_and_signatures_before_installation(root):
     with pytest.raises(TypeError, match="kind"):
         select_targets(root, pod, _program)
     with pytest.raises(TypeError, match="orch"):
-        select_targets(root, pod, lambda args: None, children=[decode])
+        select_targets(root, pod, lambda args: None, children=[l3_b])
     with pytest.raises(TypeError, match="sub"):
         select_targets(root, pod, lambda orch, args, config: None, children=[cpu])

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
 from simpler.worker import Worker
@@ -94,7 +95,7 @@ def test_complex_validation(st_platform, st_device_ids, tmp_path, capfd, monkeyp
         binary=compiler.compile_orchestration(RUNTIME, str(orch)),
         children=children,
     )
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(callable_)
         args = TaskArgsBuilder(TensorArg("output", torch.zeros(4096, dtype=torch.float32)))

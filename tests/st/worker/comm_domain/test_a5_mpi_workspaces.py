@@ -10,7 +10,7 @@
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import AddressSpace, DataType, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestLevel, scene_level
@@ -26,7 +26,12 @@ pytestmark = [
 
 
 def _worker(platform, devices, runtime):
-    return Worker(level=3, platform=platform, runtime=runtime, device_ids=list(devices[:2]), l2_transport="mpi")
+    return Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices[:2]]),
+        platform=platform,
+        runtime=runtime,
+        transport="mpi",
+    )
 
 
 @scene_level(SceneTestLevel.NODE)

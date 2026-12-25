@@ -15,7 +15,7 @@ from contextlib import ExitStack
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import invoke, measure_initialization
@@ -56,7 +56,9 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
     assert sparse_attn_profile["hardware"]["pe_per_core"] == 4
     device_ids = tuple(st_device_ids)
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     with ExitStack() as cleanup:
         cleanup.callback(worker.close)

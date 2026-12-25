@@ -18,25 +18,21 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.comm_domain import CommDomainRef
 from simpler.global_comm_domain import GlobalDomainPhase, decode_domain_command
 from simpler.mpi_direct_cleanup import _decode_cleanup_report
-from simpler.mpi_direct_supervisor import run_supervisor
-from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
 from simpler.remote_l3_protocol import ControlName
-from simpler.remote_l3_session import get_inner_handle
 from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import CallConfig, CommBufferSpec, CommDomainHandle, DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable, Worker
-from simpler.worker_spec import WorkerSpec
 
 from examples.workers.l4.global_tload_mixed_l3.main import (
     COUNT,
-    _add_digest_scalars,
     _build_tload_callable,
     _expected_values,
     _input_values,
 )
+from examples.workers.l4.two_host import make_worker
 from simpler_setup import SceneTestLevel, scene_level
 
 from .main import (
@@ -55,27 +51,11 @@ _SCENE_MODULE = "examples.workers.l4.vector_add_mpi_direct_l3.test_vector_add_mp
 
 
 class _CoexistingDomains:
-    def __init__(self, worker):
-        self.worker = worker
-        self.owned: CommDomainHandle | None = None
+    owned: CommDomainHandle | None = None
 
     @contextmanager
     def task_scope(self, args):
-        # Only the first L3 owns a second domain during this test.
         action = args.scalar(4)
-        if action == 1:
-
-            def allocate(orch, _args, _cfg):
-                self.owned = orch.allocate_domain(
-                    name="owned-l3",
-                    members=(0,),
-                    window_size=1024 * 1024,
-                    buffers=_tload_buffers(),
-                    retain_after_run=True,
-                )
-
-            self.worker.run(self.worker.register(allocate, kind="orch"))
-            assert self.owned is not None and self.owned.domain_id == args.scalar(0)
         if action == 2:
             assert self.owned is not None
             self.owned.release()
@@ -94,8 +74,12 @@ class _CoexistingDomains:
             self.owned = None
 
 
+# Each MPI executor imports its own module. Only the first L3 owns a second domain.
+_domains = _CoexistingDomains()
+
+
 def _coexisting_domain_hook(context):
-    return _CoexistingDomains(context.inner_worker)
+    return _domains if context.rank == 0 else None
 
 
 def _tload_buffers():
@@ -105,7 +89,17 @@ def _tload_buffers():
 def _cross_l3_bound_tload(orch, args, cfg):
     ref = CommDomainRef(args.scalar(2).to_bytes(8, "little"), args.scalar(0), args.scalar(3))
     action = args.scalar(4)
-    if action in (1, 2):
+    if action == 1:
+        _domains.owned = orch.allocate_domain(
+            name="owned-l3",
+            members=(0,),
+            window_size=1024 * 1024,
+            buffers=_tload_buffers(),
+            retain_after_run=True,
+        )
+        assert _domains.owned is not None and _domains.owned.domain_id == ref.domain_id
+        return
+    if action == 2:
         return
     domain = orch.get_domain("owned-l3" if action in (3, 4) else ref)
     if args.scalar_count() > 5:
@@ -249,17 +243,13 @@ def _check_retained_reuse(worker, domain, dispatch):
     worker.run(worker.register(verify, kind="orch"))
 
 
-def _cross_l3_domain_controller(context):
-    from _task_interface import _MpiDirectProgress  # noqa: PLC0415 -- imported only in the MPI executor
+def _exercise_cross_l3_domain(worker, platform):
+    from _task_interface import _MpiDirectProgress  # noqa: PLC0415
 
-    assert isinstance(context._progress._native, _MpiDirectProgress)
-    worker = context.create_worker()
-    platform = context.topology.children_of(0)[0].platform
-    chip = worker.register(_build_tload_callable(platform, "tensormap_and_ringbuffer"))
-    target = worker.register(
-        RemoteCallable(f"{_cross_l3_bound_tload.__module__}:{_cross_l3_bound_tload.__name__}"), workers=[0, 1]
-    )
+    chip = worker.register(_build_tload_callable(platform, RUNTIME))
+    target = worker.register(f"{_SCENE_MODULE}:_cross_l3_bound_tload", kind="orch", level=3)
     worker.init()
+    assert isinstance(worker._owned_mpi_launch._progress._native, _MpiDirectProgress)
     control = worker._global_domain_control
     nbytes = COUNT * 4
     payload_format = f"<{COUNT}f"
@@ -371,175 +361,103 @@ def _cross_l3_domain_controller(context):
     print("GLOBAL_DOMAIN_REVIEW_PASS coexistence=both_orders tload=golden rollback=unmap_before_release", flush=True)
 
 
-def _sim_topology(st_platform, st_device_ids, tmp_path):
-    topology = {
-        "controller_host": "127.0.0.1",
-        "startup_timeout_s": 50,
-        "session_timeout_s": 20,
-        "executor_ranks": [
-            {
-                "rank": worker + 1,
-                "worker_id": worker,
-                "host": "127.0.0.1",
-                "platform": st_platform,
-                "comm_profile": "sim",
-                "device_ids": [device],
-            }
-            for worker, device in enumerate(st_device_ids)
-        ],
-    }
-    topology_path = tmp_path / "topology.json"
-    topology_path.write_text(json.dumps(topology), encoding="utf-8")
-    return topology_path
+def _one_chip_per_stage(devices):
+    return WorkerSpec(4, children=[WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]) for device in devices])
 
 
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
-def test_direct_mpi_cross_l3_global_domain(st_platform, st_device_ids, tmp_path, require_mpi):
-    launcher = require_mpi(native=True)
-    topology_path = _sim_topology(st_platform, st_device_ids, tmp_path)
-    _run_cross_l3_topology(topology_path, sys.executable, mpirun_path=launcher)
+def test_direct_mpi_cross_l3_global_domain(st_platform, st_device_ids, require_mpi, capfd):
+    require_mpi(native=True, default_mpich=True)
+    with Worker(
+        _one_chip_per_stage(st_device_ids),
+        platform=st_platform,
+        transport="mpi",
+        startup_timeout_s=50,
+        session_timeout_s=20,
+        startup_hook=NodeStartupHook(f"{_SCENE_MODULE}:_coexisting_domain_hook"),
+    ) as worker:
+        launch = worker._owned_mpi_launch
+        _exercise_cross_l3_domain(worker, st_platform)
+    _check_clean_shutdown(launch, capfd)
 
 
-# Only the retirement probe names a digest. The sender no longer owns a live handle.
-def _digest_from_args(args: TaskArgs) -> bytes:
-    return b"".join(int(args.scalar(index)).to_bytes(8, "little", signed=False) for index in range(4))
-
-
-def _check_retired_chip(_orch, args, _cfg):
-    with pytest.raises(KeyError, match="is not installed"):
-        get_inner_handle(_digest_from_args(args).hex())
-
-
-class _LocalChipRegistration:
-    def __init__(self, context):
-        self.worker = context.inner_worker
-        self.handle = self.worker.register(_build_chip_callable(context.parameters["platform"], RUNTIME))
-        self.child_first = context.rank == 0
-
-    @contextmanager
-    def task_scope(self, args):
-        if self.handle is not None:
-            assert self.handle.digest == (
-                _digest_from_args(args) if args.scalar_count() == 4 else args.handle(0).digest
-            )
-            if self.child_first:
-                self.worker.unregister(self.handle)
-                self.handle = None
-        yield
-        # The retirement probe has no L2 worker ID and runs after the parent drops its last handle.
-        if self.handle is not None and args.scalar_count() == 4:
-            task = TaskArgs()
-            task.add_tensor(args.tensor(0), TensorArgType.INPUT)
-            task.add_tensor(args.tensor(1), TensorArgType.INPUT)
-            task.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
-            self.worker.run(
-                self.worker.register(
-                    lambda orch, _, cfg: orch.submit_next_level(self.handle, task, cfg, worker=0), kind="orch"
-                )
-            )
-            self.worker.unregister(self.handle)
-            self.handle = None
-
-    def close(self):
-        self.handle = None
-
-
-def _exercise_chip_registration(worker, platform, *, local_chips=False):
+def _exercise_chip_registration(worker, platform):
     kernel = _build_chip_callable(platform, RUNTIME)
     first = worker.register(kernel)
     chip = worker.register(kernel)
-    vector_add = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[0, 1])
-    probe = worker.register(RemoteCallable(f"{_SCENE_MODULE}:_check_retired_chip"), workers=[0, 1])
+    stages = [worker.child(node) for node in worker.topology.workers]
+    local = [stage.register(kernel) for stage in stages]
+    vector_add = worker.register(REMOTE_ORCH_TARGET, kind="orch", level=3)
+
+    def dispatch(orch, task, cfg):
+        orch.submit_next_level(vector_add, task, cfg, worker=task.scalar(1))
+
+    entry = worker.register(dispatch, kind="orch")
     worker.init()
     worker.unregister(first)
     buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
 
-    def vector_args(handle, lhs, *, retired=False):
+    def check_registration(handle, node, lhs, *, pending=False):
         args = TaskArgs()
         for index, value in enumerate((lhs, 3, -1)):
             with buffers[index].host_view() as view:
                 view[:] = bytes(_array(value))
             direction = TensorArgType.OUTPUT if index == 2 else TensorArgType.INPUT
             args.add_tensor(buffers[index].tensor((ELEMENTS,), DataType.FLOAT32), direction)
-        if retired:
-            _add_digest_scalars(args, bytes(handle.digest))
-        else:
-            args.add_handle(handle)
-        return args
-
-    def check_registration(handle, lhs):
-        dispatch_entry = worker.register(
-            lambda orch, task, cfg: orch.submit_next_level(vector_add, task, cfg, worker=node), kind="orch"
-        )
-        for node in (0, 1):
-            args = vector_args(handle, lhs + node)
-            args.add_scalar(0)
-            run = worker.submit(dispatch_entry, args=args)
-            try:
+        args.add_handle(handle)
+        args.add_scalar(0)
+        args.add_scalar(node)
+        run = worker.submit(entry, args=args)
+        try:
+            if pending:
                 with pytest.raises(RuntimeError, match="unretired run"):
                     worker.unregister(handle)
-            finally:
-                run.wait()
-            with buffers[2].host_view() as view:
-                assert bytes(view) == bytes(_array(lhs + node + 3))
+        finally:
+            run.wait()
+        with buffers[2].host_view() as view:
+            assert bytes(view) == bytes(_array(lhs + 3))
+        return args
 
-        worker.unregister(handle)
+    # Release the targeted registration first on one L3, the tree-wide one first on the other.
+    stages[0].unregister(local[0])
+    check_registration(chip, 0, 1, pending=True)
+    stale = check_registration(chip, 1, 2)
+    worker.unregister(chip)
+    with pytest.raises(KeyError, match="is not live"):
+        worker.run(entry, stale)
+    check_registration(local[1], 1, 17)
+    stages[1].unregister(local[1])
 
-        local = vector_args(handle, 17, retired=True) if local_chips and handle is chip else None
-
-        def check_children(orch, args, cfg):
-            orch.submit_next_level(probe, args, cfg, worker=0)
-            orch.submit_next_level(probe, local if local is not None else args, cfg, worker=1)
-
-        args = TaskArgs()
-        _add_digest_scalars(args, bytes(handle.digest))
-        worker.run(worker.register(check_children, kind="orch"), args=args)
-        if local is not None:
-            with buffers[2].host_view() as view:
-                assert bytes(view) == bytes(_array(20))
-
-    check_registration(chip, 1)
     replacement = worker.register(kernel)
     assert replacement.digest == chip.digest
     with pytest.raises(KeyError, match="is not live"):
         worker.unregister(chip)
-    check_registration(replacement, 11)
+    for node in (0, 1):
+        check_registration(replacement, node, 11 + node)
+    worker.unregister(replacement)
     for buffer in buffers:
         worker.release_buffer(buffer)
-
-
-def _chip_registration_controller(context):
-    _exercise_chip_registration(context.create_worker(), context.topology.children_of(0)[0].platform, local_chips=True)
 
 
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
-@pytest.mark.parametrize("entry", ["supervisor", "deployment"])
-def test_direct_mpi_chip_registration(st_platform, st_device_ids, tmp_path, require_mpi, capfd, entry):
-    launcher = require_mpi(native=True, default_mpich=entry == "deployment")
-    if entry == "supervisor":
-        path = _sim_topology(st_platform, st_device_ids, tmp_path)
-        reports = {}
-        controller = f"{_SCENE_MODULE}:_chip_registration_controller"
-        hook = NodeStartupHook(f"{_SCENE_MODULE}:_LocalChipRegistration", {"platform": st_platform})
-        startup = {rank: {"startup_hook": hook.to_manifest()} for rank in (1, 2)}
-        rc = run_supervisor(
-            str(path), controller, mpirun_path=launcher, cleanup_reports=reports, startup_by_rank=startup
-        )
-        assert rc == 0
-        topology = json.loads(path.read_text(encoding="utf-8"))
-        _check_cleanup_reports(MpiDirectTopology.from_dict(expand_l4_mpi_topology(topology)[0]), reports)
-    else:
-        children = [{"device_ids": [device]} for device in st_device_ids]
-        with Worker(level=4, platform=st_platform, deployment={"children": children}) as worker:
-            launch = worker._owned_mpi_launch
-            _exercise_chip_registration(worker, st_platform)
-        _check_clean_shutdown(launch, capfd)
+def test_direct_mpi_chip_registration(st_platform, st_device_ids, require_mpi, capfd):
+    require_mpi(native=True, default_mpich=True)
+    with Worker(
+        _one_chip_per_stage(st_device_ids),
+        platform=st_platform,
+        transport="mpi",
+        startup_timeout_s=50,
+        session_timeout_s=20,
+    ) as worker:
+        launch = worker._owned_mpi_launch
+        _exercise_chip_registration(worker, st_platform)
+    _check_clean_shutdown(launch, capfd)
 
 
 @pytest.mark.platforms(["a2a3sim"])
@@ -555,7 +473,7 @@ def test_declarative_l4_starts_mpi_tree_and_writes_host_output(st_platform, st_d
     _check_clean_shutdown(launch, capfd)
 
 
-# Each L3 owns its intermediate until the controller has observed the run fence.
+# Each L3 owns its intermediate until the root has observed the run fence.
 _intermediates = {}
 
 
@@ -646,7 +564,7 @@ def _check_l4_compute(
     devices,
     *,
     split_l3,
-    controller_host="127.0.0.1",
+    local_host="127.0.0.1",
     remote_host="127.0.0.1",
     mpi_python_executable=None,
     startup_timeout_s=120,
@@ -661,7 +579,7 @@ def _check_l4_compute(
         children = [WorkerSpec(3, children=[local, peer])]
         routes = [(0, 0), (0, 1)]
     with Worker(
-        WorkerSpec(4, host=controller_host, children=children),
+        WorkerSpec(4, host=local_host, children=children),
         platform=platform,
         transport="mpi",
         mpi_python_executable=mpi_python_executable,
@@ -670,12 +588,12 @@ def _check_l4_compute(
         launch = worker._owned_mpi_launch
         assert launch is not None
         nodes = launch.topology.children_of(0)
-        assert [node.host for node in nodes] == ([controller_host, remote_host] if split_l3 else [controller_host])
+        assert [node.host for node in nodes] == ([local_host, remote_host] if split_l3 else [local_host])
         assert [
             (node.worker_id, chip.worker_id, chip.host, chip.device_ids[0])
             for node in nodes
             for chip in launch.topology.children_of(node.rank)
-        ] == [(*routes[0], controller_host, local_device), (*routes[1], remote_host, remote_device)]
+        ] == [(*routes[0], local_host, local_device), (*routes[1], remote_host, remote_device)]
         _run_l4_host_tasks(worker, program, routes, cases)
     _check_clean_shutdown(launch, capfd)
 
@@ -711,7 +629,7 @@ def test_network1_declarative_l4_compute(
     capfd,
 ):
     require_mpi(native=True, default_mpich=True)
-    controller_host, mpi_python = network1_mpi
+    local_host, mpi_python = network1_mpi
     _check_l4_compute(
         st_platform,
         _build_chip_callable(st_platform, RUNTIME, cache_only=True),
@@ -719,7 +637,7 @@ def test_network1_declarative_l4_compute(
         capfd,
         (st_device_ids[0], st_network1_remote_device_ids[0]),
         split_l3=split_l3,
-        controller_host=controller_host,
+        local_host=local_host,
         remote_host=st_network1_peer.host,
         mpi_python_executable=mpi_python,
         startup_timeout_s=st_network1_peer.session_timeout_s,
@@ -740,12 +658,12 @@ def _cleanup_rows(output):
 @pytest.mark.direct_mpi
 def test_l4_mpi_remote_registration_failure_closes_every_rank(st_platform, st_device_ids, require_mpi, capfd):
     require_mpi(native=True, default_mpich=True)
-    children = [{"device_ids": [device]} for device in st_device_ids]
-    with Worker(level=4, platform=st_platform, deployment={"children": children}) as worker:
+    with Worker(_one_chip_per_stage(st_device_ids), platform=st_platform, transport="mpi") as worker:
         launch = worker._owned_mpi_launch
         assert launch is not None
-        worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[0])
-        worker.register(RemoteCallable(f"{_SCENE_MODULE}:missing_dispatcher"), workers=[1])
+        first, second = worker.topology.workers
+        worker.register(REMOTE_ORCH_TARGET, children=[first])
+        worker.register(f"{_SCENE_MODULE}:missing_dispatcher", children=[second])
         with pytest.raises(RuntimeError, match="missing_dispatcher"):
             worker.init()
     _check_clean_shutdown(launch, capfd)
@@ -757,12 +675,10 @@ def _exit_l3(_orch, _args, _cfg):
 
 
 def _run_l4_executor_exit(device):
-    worker = Worker(
-        level=4, platform="a5sim", deployment={"children": [{"device_ids": [device]}]}, remote_session_timeout_s=5
-    )
+    worker = Worker(_one_chip_per_stage([device]), platform="a5sim", transport="mpi", session_timeout_s=5)
     launch = worker._owned_mpi_launch
     assert launch is not None
-    target = worker.register(RemoteCallable(f"{_SCENE_MODULE}:_exit_l3"), workers=[0])
+    target = worker.register(f"{_SCENE_MODULE}:_exit_l3", kind="orch", level=3)
 
     def graph(orch, _args, cfg):
         orch.submit_next_level(target, TaskArgs(), cfg, worker=0)
@@ -794,25 +710,6 @@ def test_l4_mpi_executor_exit_fails_run_without_claiming_cleanup(st_device_ids, 
     assert l3["cleanup"] == "unknown"
 
 
-def _run_cross_l3_topology(topology_path, python_executable, *, mpirun_path="mpirun"):
-    topology = json.loads(topology_path.read_text(encoding="utf-8"))
-    reports = {}
-    assert (
-        run_supervisor(
-            str(topology_path),
-            f"{_SCENE_MODULE}:_cross_l3_domain_controller",
-            mpirun_path=mpirun_path,
-            python_executable=python_executable,
-            startup_by_rank={
-                1: {"startup_hook": NodeStartupHook(f"{_SCENE_MODULE}:_coexisting_domain_hook").to_manifest()}
-            },
-            cleanup_reports=reports,
-        )
-        == 0
-    )
-    _check_cleanup_reports(MpiDirectTopology.from_dict(expand_l4_mpi_topology(topology)[0]), reports)
-
-
 def _device_spec(device_ids) -> str:
     return ",".join(str(device_id) for device_id in device_ids)
 
@@ -832,18 +729,23 @@ def test_vector_add_mpi_direct_l3(
     st_network1_logs,
     require_mpi,
     network1_mpi,
+    capfd,
 ):
-    mpirun = require_mpi(native=True)
+    require_mpi(native=True, default_mpich=True)
     local_ip, mpi_python = network1_mpi
-    rc = run(
+    program = _build_chip_callable(st_platform, RUNTIME, cache_only=True)
+    worker, members = make_worker(
         local_host=local_ip,
         remote_host=st_network1_peer.host,
         python_executable=mpi_python,
         local_devices=_device_spec(st_device_ids),
         remote_devices=_device_spec(st_network1_remote_device_ids),
         platform=st_platform,
+        runtime=RUNTIME,
         startup_timeout=st_network1_peer.session_timeout_s,
         session_timeout=st_network1_peer.session_timeout_s,
-        mpirun_path=mpirun,
     )
-    assert rc == 0
+    with worker:
+        launch = worker._owned_mpi_launch
+        run(worker, members, program)
+    _check_clean_shutdown(launch, capfd)

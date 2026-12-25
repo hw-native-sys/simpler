@@ -17,8 +17,6 @@ is missing, so that behavior is covered by the chip-loop tests, not here.
 from unittest.mock import MagicMock
 
 import pytest
-from simpler import worker as worker_module
-from simpler.task_interface import ChipCallable, CoreCallable
 from simpler.worker import _ensure_prepared
 
 
@@ -48,31 +46,3 @@ class TestEnsurePrepared:
     def test_missing_cid_raises(self):
         with pytest.raises(RuntimeError, match="cid 9 not in registry"):
             _ensure_prepared(MagicMock(), {}, set(), 9, device_id=0)
-
-
-def test_chip_startup_uploads_every_callable(monkeypatch):
-    child = CoreCallable.build(signature=[], binary=bytes.fromhex("00f06140"))
-    target = ChipCallable.build(signature=[], func_name="entry", binary=b"host", children=[(2, child)])
-
-    cw = MagicMock()
-    cw._run_slot_grant = 1
-    monkeypatch.setattr(worker_module, "_ChipWorker", lambda: cw)
-    monkeypatch.setattr(worker_module, "_initialize_chip_runtime", lambda *args, **kwargs: None)
-    monkeypatch.setattr(worker_module, "_run_chip_main_loop", lambda *args, **kwargs: None)
-    buf = memoryview(bytearray(worker_module.mailbox_size(1)))
-    worker_module._chip_process_loop(
-        buf,
-        None,
-        0,
-        dict.fromkeys((0, 1, 2), target),
-        {},
-        {},
-        worker_module.mint_owner_instance_id(),
-        worker_module.mint_owner_instance_id(),
-        worker_module.mint_owner_instance_id(),
-        platform="a5",
-        runtime="host_build_graph",
-    )
-    uploads = [call.args for call in cw.register_callable.call_args_list]
-    assert [cid for cid, _ in uploads] == [0, 1, 2]
-    assert all(upload is target for _, upload in uploads)

@@ -49,6 +49,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -213,7 +214,7 @@ _SIM_COHORTS = (1,)
 def test_cohorts_assemble_against_competing_ordinary_work(
     st_platform, st_device_ids, tmp_path, cohort_count, assert_cohorts_were_coresident
 ):
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()

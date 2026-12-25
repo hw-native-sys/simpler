@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """L3 ChipTask → SubTask dependency via TensorMap.
 
-Worker(level=3) submits a ChipTask then a SubTask that depends on it.
+An L3 Worker submits a ChipTask then a SubTask that depends on it.
 Verifies: TensorMap dependency inference, cross-fork data visibility,
 SubWorker reads result produced by ChipWorker.
 """

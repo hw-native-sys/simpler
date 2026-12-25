@@ -14,7 +14,7 @@ from array import array
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -28,7 +28,11 @@ def run_case(output, st_platform, mode=0, reverse=False, repeats=1, diagnostics=
     devices = list(range(4 if mode == 4 else 2))
     if reverse:
         devices.reverse()
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     entry = worker.register(
         build_callable(
             st_platform,
@@ -142,7 +146,7 @@ def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mo
         [D.INOUT, D.SCALAR],
         [("incore/capacity.cpp", [D.INOUT, D.SCALAR, D.SCALAR])],
     )
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         handle = worker.register(built)
         worker.init()
         markers = worker.device_memory().get_base_addr(memory="global")
@@ -196,7 +200,7 @@ def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mo
 
 @pytest.mark.manual(["wsesim"])
 def test_block_group_selected_pes(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     handle = worker.register(
         build_callable(
             st_platform, Path(__file__).parent / "kernels", "block_orch.cpp", [D.INOUT], [("block.cpp", [D.INOUT])]
@@ -221,9 +225,13 @@ def test_block_group_selected_pes(tmp_path, st_platform):
 
 def run_lanes(tmp_path, devices, st_platform, chip_level=2):
     worker = (
-        Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=devices[0])
+        Worker(WorkerSpec(2, device_id=devices[0]), platform=st_platform, runtime="host_build_graph")
         if len(devices) == 1
-        else Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+        else Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+            platform=st_platform,
+            runtime="host_build_graph",
+        )
     )
     entry = worker.register(
         build_callable(

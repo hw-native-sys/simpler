@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ChipCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -193,7 +193,7 @@ def test_wse_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drai
     def chip(image):
         return ChipCallable.build(signature=[], func_name="probe", binary=image, children=[])
 
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         with pytest.raises(RuntimeError):
             worker.register(chip(stale.read_bytes()))

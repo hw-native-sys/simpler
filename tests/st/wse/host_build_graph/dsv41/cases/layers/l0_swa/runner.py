@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from simpler import WorkerSpec
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
     CallConfig,
@@ -114,12 +115,10 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
     previous = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
         platform="wsesim",
         runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        transport="mailbox",
     )
     try:
         inputs = context.make_inputs(0, case)

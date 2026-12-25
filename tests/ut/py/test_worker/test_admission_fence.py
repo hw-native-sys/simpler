@@ -38,7 +38,8 @@ from multiprocessing.shared_memory import SharedMemory
 import pytest
 import simpler.worker as worker_mod
 from _task_interface import ChipCallable  # pyright: ignore[reportMissingImports]
-from simpler.worker import RemoteCallable, Worker
+from simpler import WorkerSpec
+from simpler.worker import Worker
 
 from ._harness import SIM_PLATFORM, SIM_RUNTIME, TEST_WALL_BUDGET_S, ObservedCondition, install_fake_chip
 
@@ -78,12 +79,10 @@ def ready_worker(monkeypatch):
     """A READY L3 worker with one SUB child and a fake chip — no NPU required."""
     install_fake_chip(monkeypatch)
     w = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=[0],
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub")]),
+        transport="mailbox",
         platform=SIM_PLATFORM,
         runtime=SIM_RUNTIME,
-        num_sub_workers=1,
         startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
     )
     w.init()
@@ -109,7 +108,8 @@ class _ParkedTransaction:
         self.lease_held: bool | None = None
         self._obj = obj
         self._name = name
-        self._original = getattr(obj, name)
+        self._target = worker_mod.Registration if name in {"publish", "release"} else obj
+        self._original = getattr(self._target, name)
 
     def __enter__(self):
         def patched(*args, **kwargs):
@@ -120,13 +120,16 @@ class _ParkedTransaction:
             self.completed.set()
             return result
 
-        setattr(self._obj, self._name, patched)
+        setattr(self._target, self._name, patched)
         return self
 
     def __exit__(self, *exc_info):
         self.release.set()
         try:
-            delattr(self._obj, self._name)
+            if self._target is self._obj:
+                delattr(self._target, self._name)
+            else:
+                setattr(self._target, self._name, self._original)
         except AttributeError:
             pass
         return False
@@ -189,7 +192,7 @@ class TestRegisterAdmissionFence:
         # Parks at the broadcast, not at publication: publication runs under
         # ``_registry_lock``, which close()'s registry detach also takes, so a
         # park there would delay close() even with no lease at all.
-        with _ParkedTransaction(ready_worker, "_post_init_register") as parked:
+        with _ParkedTransaction(ready_worker, "publish") as parked:
             register_thread, register_box = _run_in_thread(lambda: ready_worker.register(_chip_callable()))
             assert parked.entered.wait(timeout=_TEST_WALL_BUDGET_S), "register never reached its broadcast"
             _close_while_parked(ready_worker, parked, monkeypatch)
@@ -204,7 +207,7 @@ class TestRegisterAdmissionFence:
         assert ready_worker._live_handles == {}
 
     def test_l2_ready_registration_cannot_fall_back_to_new_after_close(self, monkeypatch):
-        worker = Worker(level=2)
+        worker = Worker(WorkerSpec(2, device_id=0))
         worker._lifecycle = worker_mod._Lifecycle.READY
         original_wait = worker._wait_out_init_locked
 
@@ -222,7 +225,7 @@ class TestRegisterAdmissionFence:
             worker.close()
 
     def test_l2_pre_start_register_unregister_stays_registry_only(self):
-        worker = Worker(level=2)
+        worker = Worker(WorkerSpec(2, device_id=0))
         try:
             handle = worker.register(_chip_callable("l2_pre_start"))
             worker.unregister(handle)
@@ -232,19 +235,23 @@ class TestRegisterAdmissionFence:
             worker.close()
 
 
+def _stage_entry(_orch, _args, _cfg):
+    pass
+
+
 class TestUnregisterAdmissionFence:
     """Every READY unregister path holds one lease across mutation and cleanup."""
 
     def test_broadcast_holds_the_lease(self, ready_worker):
         handle = ready_worker.register(_chip_callable())
-        with _ParkedTransaction(ready_worker, "_broadcast_unregister") as parked:
+        with _ParkedTransaction(ready_worker, "release") as parked:
             parked.release.set()
             ready_worker.unregister(handle)
         assert parked.lease_held is True
 
     def test_close_cannot_slip_into_the_unregister_broadcast(self, ready_worker, monkeypatch):
         handle = ready_worker.register(_chip_callable())
-        with _ParkedTransaction(ready_worker, "_broadcast_unregister") as parked:
+        with _ParkedTransaction(ready_worker, "release") as parked:
             unregister_thread, unregister_box = _run_in_thread(lambda: ready_worker.unregister(handle))
             assert parked.entered.wait(timeout=_TEST_WALL_BUDGET_S), "unregister never reached its broadcast"
             _close_while_parked(ready_worker, parked, monkeypatch)
@@ -256,7 +263,9 @@ class TestUnregisterAdmissionFence:
         assert ready_worker._live_handles == {}
 
     def test_ready_unregister_cannot_fall_back_to_registry_only_after_close(self, monkeypatch):
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform=SIM_PLATFORM, transport="mailbox"
+        )
         handle = worker.register(_chip_callable("unregister_close_crossover"))
         worker._lifecycle = worker_mod._Lifecycle.READY
         original_wait = worker._wait_out_init_locked
@@ -275,29 +284,29 @@ class TestUnregisterAdmissionFence:
             worker.close()
 
     def test_remote_unregister_holds_the_lease(self):
-        class RemoteWorker:
-            def remote_unregister(self, worker_id, *_args):
-                return type("RemoteResult", (), {"ok": True, "worker_id": worker_id})()
+        from unittest.mock import Mock  # noqa: PLC0415
 
-        worker = Worker(level=4, platform="a2a3sim", deployment={"children": [{"num_sub_workers": 1}]})
-        (worker_id,) = worker._mpi_direct_worker_ids
-        handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
+        stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+        worker = Worker(WorkerSpec(4, children=[stage]), platform=SIM_PLATFORM, transport="mpi")
         worker._lifecycle = worker_mod._Lifecycle.READY
-        worker._worker = RemoteWorker()  # type: ignore[assignment]
+        native = Mock()
+        worker._worker = native
+        handle = worker.register(_stage_entry, kind="orch", level=3)
         try:
-            with _ParkedTransaction(worker, "_unregister_remote_handle") as parked:
+            with _ParkedTransaction(worker, "release") as parked:
                 parked.release.set()
                 worker.unregister(handle)
+            native.remote_unregister.assert_called_once()
             assert parked.lease_held is True
         finally:
             worker._worker = None
             worker.close()
 
     def test_remote_pre_start_unregister_stays_registry_only(self):
-        worker = Worker(level=4, platform="a2a3sim", deployment={"children": [{"num_sub_workers": 1}]})
-        (worker_id,) = worker._mpi_direct_worker_ids
+        stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+        worker = Worker(WorkerSpec(4, children=[stage]), platform=SIM_PLATFORM, transport="mpi")
         try:
-            handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
+            handle = worker.register(_stage_entry, kind="orch", level=3)
             worker.unregister(handle)
             assert worker._identity_registry == {}
             assert worker._live_handles == {}

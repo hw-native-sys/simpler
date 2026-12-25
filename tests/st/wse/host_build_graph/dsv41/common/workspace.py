@@ -15,7 +15,7 @@ from .deployment import allocate_frames
 def require_device_order(worker, device_ids):
     """Validate the mapping from child indices to physical Devices before allocation."""
     devices = tuple(device_ids)
-    if tuple(worker._config["device_ids"]) != devices:
+    if tuple(chip.device_id for chip in worker.topology.workers) != devices:
         raise ValueError("device_ids must match Worker device order")
     return devices
 

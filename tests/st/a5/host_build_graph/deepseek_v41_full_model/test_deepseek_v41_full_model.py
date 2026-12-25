@@ -105,7 +105,7 @@ class TestDeepSeekV41K5(SceneTestCase):
                 logger.setLevel(previous_level)
 
     def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
-        devices = list(worker._config["device_ids"])
+        devices = [chip.device_id for chip in worker.topology.workers]
         allocation = {int(value) for value in os.environ["TASK_DEVICE"].split(",")}
         if len(devices) != CASE["device_count"] or len(set(devices)) != len(devices) or not set(devices) <= allocation:
             raise ValueError("K5 requires two distinct A5 devices from the TaskQueue allocation")

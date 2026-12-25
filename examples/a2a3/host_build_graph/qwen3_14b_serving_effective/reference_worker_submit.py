@@ -33,6 +33,7 @@ from real_worker_submit import (
 )
 from reference_fixture import ReferenceFixture
 from safetensors.torch import load_file, save_file
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
@@ -231,11 +232,7 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
     if args.kv_reference is not None:
         kv_reference = load_kv_reference(args.kv_reference, report["reference_sums_sha256"])
     worker = Worker(
-        level=3,
-        platform="a2a3",
-        runtime="host_build_graph",
-        device_ids=[args.device],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=args.device)]), platform="a2a3", runtime="host_build_graph"
     )
     devices, hosts = {}, {}
     failure = None

@@ -22,10 +22,10 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.buffer import AddressSpace, buffer_reference, wrap_vmm_window
 from simpler.comm_domain import DomainConfig, HostBufferMapping
 from simpler.task_interface import CommDomainHandle
-from simpler.worker import Worker
 
 
 @pytest.mark.ut_arches("a5")
@@ -162,7 +162,12 @@ def test_memory_source_is_part_of_reuse_identity():
     ],
 )
 def test_host_domain_capability_before_backend(platform, runtime, engines, accepted):
-    owner = Worker(level=3, platform=platform, runtime=runtime, device_ids=[0, 1])
+    owner = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform=platform,
+        runtime=runtime,
+    )
 
     def call():
         return owner._domain_config([0, 1], 4096, [], True, engines, AddressSpace.HOST)

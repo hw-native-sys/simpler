@@ -19,22 +19,20 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import simpler.worker as worker_mod
+from simpler import Worker, WorkerSpec
 from simpler.buffer import AddressSpace
 from simpler.orchestrator import _admit_task_submission
 from simpler.task_interface import ChipCallable, CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
 
 
 @pytest.fixture(params=["a5", "a2a3"])
 def host_domain_worker(request, monkeypatch, native_host_memory):
     platform = request.param
     worker = Worker(
-        l2_transport="mailbox",
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0, 1],
-        num_sub_workers=0,
     )
     try:
         worker.init()
@@ -502,7 +500,9 @@ def test_initializer_returned_export_does_not_block_rollback(host_domain_worker,
 def test_initializer_submits_domain_tensor_in_same_orchestration(host_domain_worker, monkeypatch):
     env = host_domain_worker
     # The host registry is real; intercept device installation and the final native submit.
-    monkeypatch.setattr(env.worker, "_post_init_register", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        type(env.worker._worker), "broadcast_control_all", lambda *args, **kwargs: [SimpleNamespace(ok=True)]
+    )
     entry = env.worker.register(ChipCallable.build(signature=[], func_name="consume_table", binary=b"x", children=[]))
     calls, initialized = [], []
 

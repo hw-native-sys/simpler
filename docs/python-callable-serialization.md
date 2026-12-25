@@ -61,32 +61,18 @@ serialized callable payload registered on that Worker.
 
 ## Registration Flow
 
-Before children are started, Python callables are installed into the parent
-identity registry and inherited by forked children through the startup
-snapshot.
+The root serializes the Python function into an `SPYC` payload, computes the
+descriptor digest and records one acquisition for the selected targets.
+Programs registered before `init()` are installed after the child endpoints
+are ready. Live registration waits for all selected targets to acknowledge
+installation before returning a handle.
 
-After children have started, the parent:
-
-1. serializes the callable into the `SPYC` payload;
-2. computes the `PYTHON_SERIALIZED` descriptor and hash digest;
-3. creates an unpublished parent-side registration entry and handle id;
-4. stages the `SPYC` payload in POSIX shared memory;
-5. broadcasts a Python register control with the staged shm name and digest to
-   Python-capable children.
-
-The parent returns the handle only after every target reports success. If any
-target fails, the unpublished entry is removed and confirmed installs are
-cleaned up by digest-owned unregister control.
-
-The child:
-
-1. reads the digest from the control frame;
-2. opens the staged shm payload;
-3. validates the envelope and recomputes the descriptor digest;
-4. rejects the request with `HASHID_DESCRIPTOR_MISMATCH` if the payload digest
-   does not match the requested digest;
-5. increments the target-local refcount for an existing matching digest, or
-   unpickles and installs the callable into a new private local slot.
+Each scheduler forwards the program only along selected paths. For a local
+SubWorker it stages the payload in POSIX shared memory. For a Direct MPI
+SubWorker it sends the payload through MPI control. The receiver checks
+the payload envelope and the descriptor digest, rejects a mismatch and
+installs the callable in a private local slot. Repeated acquisitions share
+the installed program until the last reference is released.
 
 ## Unregister
 
@@ -101,9 +87,7 @@ hashid are rejected until the Worker is restarted.
 
 ## Supported Targets
 
-SubWorkers run serialized callables through `orch.submit_sub`. A level-based
-Worker assembled with `add_worker()` also uses this payload for its local
-Python child dispatch loops.
-
-It does not populate an inner Worker's own registry for callables that are
-owned by that inner Worker. Those must be registered on the inner Worker.
+SubWorkers run serialized callables through `orch.submit_sub`. Child
+schedulers import their orchestration by module and qualified name. The
+application registers programs for each subtree and passes the required
+handles with `TaskArgs.add_handle()`.

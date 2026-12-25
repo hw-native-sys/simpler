@@ -66,6 +66,7 @@ def _hold_caller(lib, stream, context):
 
 
 def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PLR0912, PLR0915 -- one subprocess owns caller resources through retirement
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         DataType,
@@ -74,7 +75,6 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
         Tensor,
         TensorArgType,
     )
-    from simpler.worker import Worker  # noqa: PLC0415
 
     lib = _load(arch, "onboard", runtime)
     lib.rtSetDevice.argtypes = [ctypes.c_int]
@@ -113,7 +113,7 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
             device_acquired = True
             contexts = _CallerContexts(lib, device)
             contexts.open_alternate()
-        owner = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
+        owner = Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime)
         handle = owner.register(_callable(arch, runtime) if image is None else image)
         worker_init_attempted = True
         owner.init(borrowed_context_generation=77 if borrowed else None)
@@ -250,8 +250,8 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
 
 def _run_owned(arch, runtime, device, image):
     """Hold the caller-stream predecessor while a direct successor reads its result."""
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
 
     lib = _load(arch, "onboard", runtime)
     lib.aclrtGetCurrentContext.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
@@ -263,7 +263,7 @@ def _run_owned(arch, runtime, device, image):
     count = 128 * 128
     vector = ctypes.c_float * count
     buffers, runs = [], []
-    with Worker(level=2, device_id=device, platform=arch, runtime=runtime) as worker:
+    with Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime) as worker:
         handle = worker.register(image)
         worker.init()
         memory = worker.device_memory()
@@ -429,8 +429,8 @@ def _mock_borrowed_env(monkeypatch, *, init_error=None, close_error=None, compil
     fake_lib.aclrtDestroyContext.side_effect = destroy_context
 
     class FakeWorker:
-        def __init__(self, **_kwargs):
-            pass
+        def __init__(self, spec, *, platform, runtime):
+            assert spec == worker_mod.WorkerSpec(2, device_id=0)
 
         def register(self, _callable_obj):
             return object()

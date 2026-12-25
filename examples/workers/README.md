@@ -9,7 +9,7 @@ the examples under `examples/a2a3/` and `examples/a5/`.
 
 If you want to **understand exactly what the framework does for you** — how a
 `ChipCallable` is built from source `.cpp` files, how `TaskArgs` map to device
-memory, how `Worker(level=N)` composes chips and sub-workers into a DAG — the
+memory, how `WorkerSpec` organizes chips and SubWorkers into a tree — the
 examples here show the full lifecycle step by step.
 
 ## Audience
@@ -27,11 +27,11 @@ is the smallest possible correct program.
 ```text
 workers/
   l2/                       # Single-chip examples (one NPU device)
-    hello_worker/           # Worker(level=2).init().close(), no kernels
+    hello_worker/           # L2 init and close without kernels
     worker_malloc/          # malloc/copy_to/copy_from/free round-trip, no run()
     vector_add/             # One AIV kernel, TaskArgs, golden check
   l3/                       # Multi-chip examples (host-level DAG)
-    multi_chip_dispatch/    # Worker(level=3) + orchestration + SubWorker
+    multi_chip_dispatch/    # L3 + orchestration + SubWorker
     child_memory/           # one rank-local device allocation reused across tasks
     device_copy_offset/     # copy_to/copy_from with offsets across the fork, no kernels
   l4/                       # Direct MPI on one or two hosts
@@ -42,10 +42,9 @@ workers/
     direct_mpi_tasks/           # compute and Python SubWorker tasks
 ```
 
-Why no `tensormap_and_ringbuffer/` layer? Because every example here hard-codes
-`runtime="tensormap_and_ringbuffer"` in its `Worker(...)` call — that is the
-default user-facing runtime. The other runtime (`host_build_graph`) is
-covered by scene tests under `tests/st/`, not here.
+`WorkerSpec` describes the topology. `Worker(spec, platform=..., runtime=...)`
+selects the execution settings for the tree. The default runtime is
+`tensormap_and_ringbuffer`.
 
 ## Examples that span two machines
 
@@ -53,7 +52,7 @@ The [L3 Direct MPI example](l3/multi_chip_dispatch/README.md#direct-mpi-across-o
 uses one L3 Worker to drive a local L2 and a remote L2 on A2/A3 or A5.
 
 The three `mixed_l3` examples share [two_host.py](l4/two_host.py). The application
-constructs `Worker(level=4, deployment=...)`. A single `init()` places
+passes an L4 `WorkerSpec` with two L3 children to `Worker`. A single `init()` places
 one L3 on each host with one L2 child per listed device.
 
 ```text

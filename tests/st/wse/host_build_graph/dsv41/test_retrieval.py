@@ -12,7 +12,7 @@ import json
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig
 
@@ -128,7 +128,7 @@ def test_retrieval(request, tmp_path, monkeypatch, st_platform, st_device_ids, m
         chip_args=[D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15,
         core_args=[D.INOUT, D.IN, D.IN, D.SCALAR],
     )
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=device) as worker:
+    with Worker(WorkerSpec(2, device_id=device), platform=st_platform, runtime="host_build_graph") as worker:
         handle = worker.register(program)
         worker.init()
         for invalid in (cores[0], 144):

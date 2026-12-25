@@ -258,21 +258,20 @@ def make_l3_submit(chip_handle) -> Callable[[Any, Any, CallConfig], None]:
     return _submit
 
 
-def make_l3_forward(chip_handle):
-    def l3_forward(orch, args, cfg):
-        chip_args = TaskArgs()
-        for index in range(args.scalar_count()):
-            chip_args.add_scalar(int(args.scalar(index)))
-        orch.submit_next_level(chip_handle, chip_args, cfg, worker=0)
-
-    return l3_forward
+def l3_forward(orch, args, cfg):
+    chip_args = TaskArgs()
+    for index in range(args.scalar_count()):
+        chip_args.add_scalar(int(args.scalar(index)))
+    orch.submit_next_level(args.handle(0), chip_args, cfg, worker=0)
 
 
-def make_l4_submit(l3_handle, l3_worker_id: int) -> Callable[[Any, Any, CallConfig], None]:
-    def _submit(orch_handle, region, cfg):
-        orch_handle.submit_next_level(l3_handle, _chip_task_args(region), cfg, worker=int(l3_worker_id))
+def make_l4_submit(l3_handle, chip_handle) -> Callable[[Any, Any, CallConfig], None]:
+    def submit(orch, region, cfg):
+        args = _chip_task_args(region)
+        args.add_handle(chip_handle)
+        orch.submit_next_level(l3_handle, args, cfg, worker=0)
 
-    return _submit
+    return submit
 
 
 class _LifecycleEventKind(IntEnum):

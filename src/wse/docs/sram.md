@@ -61,10 +61,10 @@ physical Device selectors, allocation, input binding and lifetime rules.
 
 ```python
 import torch
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType
 
-worker = Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0)
+worker = Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph")
 worker.init()
 try:
     memory = worker.device_memory()

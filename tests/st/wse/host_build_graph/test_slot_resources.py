@@ -12,6 +12,7 @@ import time
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
@@ -22,7 +23,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 
 
 def test_two_slots_keep_distinct_carriers_and_fixed_outputs(st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     pending = []
     try:
         worker.init()

@@ -15,6 +15,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import (
     AccessMode,
     BackendKind,
@@ -39,7 +40,7 @@ from simpler.worker import Worker, _Lifecycle
 
 @pytest.fixture
 def l2():
-    worker = Worker(level=2)
+    worker = Worker(WorkerSpec(2, device_id=0))
     calls = []
     frees = []
     impl = SimpleNamespace(
@@ -76,12 +77,17 @@ def arguments(buffer, *, tag=TensorArgType.INPUT):
     return args
 
 
-@pytest.mark.parametrize(
-    "case", ["revoked", "cached_revoked", "generation", "wrong_chip", "foreign_owner", "changed_extent"]
-)
+def test_wrong_chip_owner_is_rejected_before_publication(l2):
+    worker, calls, _ = l2
+    with pytest.raises(ValueError, match="unknown NEXT_LEVEL Worker ID 1"):
+        register_buffer(worker, owner_worker_id=1)
+    assert not calls and not worker._chip_run_touched_identities
+
+
+@pytest.mark.parametrize("case", ["revoked", "cached_revoked", "generation", "foreign_owner", "changed_extent"])
 def test_invalid_device_identity_is_rejected_before_mapping_or_launch(l2, monkeypatch, case):
     worker, calls, _ = l2
-    buffer = register_buffer(worker, owner_worker_id=1 if case == "wrong_chip" else 0)
+    buffer = register_buffer(worker)
     if case == "cached_revoked":
         worker._materialize_l2_args(arguments(buffer))
     if case in ("revoked", "cached_revoked"):
@@ -376,7 +382,7 @@ def test_source_wrap_rejects_other_context_and_closed_incarnation(l2):
     worker, calls, _ = l2
     location = worker.device_location
     backing = Buffer.wrap(address=0x8000, nbytes=64, location=location)
-    other = Worker(level=2)
+    other = Worker(WorkerSpec(2, device_id=0))
     other._lifecycle = _Lifecycle.READY
     other._chip_worker = worker._chip_worker
     try:

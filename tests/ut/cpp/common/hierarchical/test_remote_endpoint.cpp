@@ -1880,13 +1880,13 @@ TEST(RemoteEndpoint, RemoteRegisterPrepareCarriesRequestedRegistryTarget) {
     std::vector<uint8_t> payload{'x'};
 
     endpoint.control_remote_prepare_register(
-        remote_l3::RemoteRegistryTarget::INNER_L3_WORKER, CallableKind::CHIP_CALLABLE, digest.data(), payload.data(),
+        remote_l3::RemoteRegistryTarget::WORKER_SUBTREE, CallableKind::PYTHON_SERIALIZED, digest.data(), payload.data(),
         payload.size()
     );
 
     EXPECT_EQ(transport->last_control_name, remote_l3::ControlName::PREPARE_REGISTER_CALLABLE);
-    EXPECT_EQ(transport->last_target_registry, remote_l3::RemoteRegistryTarget::INNER_L3_WORKER);
-    EXPECT_EQ(transport->last_callable_kind, CallableKind::CHIP_CALLABLE);
+    EXPECT_EQ(transport->last_target_registry, remote_l3::RemoteRegistryTarget::WORKER_SUBTREE);
+    EXPECT_EQ(transport->last_callable_kind, CallableKind::PYTHON_SERIALIZED);
 }
 
 TEST(RemoteEndpoint, RemoteMallocAcceptsValidOwnerHandle) {

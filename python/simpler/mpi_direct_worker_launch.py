@@ -20,13 +20,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import replace
-from ipaddress import IPv4Address
 from typing import Any, TypeVar
 
 from ._runtime_env import RuntimeEnvFields
-from ._worker_tree import resolve_hosts
 from .mpi_direct_cleanup import (
     SUPERVISOR_EXIT_GRACE_S,
     MpiDirectCleanupReport,
@@ -43,13 +41,7 @@ from .mpi_direct_runtime import (
     _native_progress_type,
     _SchedulerProgress,
 )
-from .mpi_direct_topology import (
-    MpiDirectTopology,
-    _normalize_device_ips,
-    build_l3_mpi_topology,
-    direct_mpi_comm_profile,
-    supports_direct_mpi,
-)
+from .mpi_direct_topology import MpiDirectTopology
 
 _T = TypeVar("_T")
 _mpi: Any = None
@@ -59,28 +51,6 @@ _mpi_rendezvous_lock = threading.Lock()
 _active_sessions: set[int] = set()
 _restart_required = False
 _retained_progress: list[_SchedulerProgress] = []
-
-
-def _resolve_placement(
-    device_ids: Sequence[int],
-    device_ips: Sequence[str | None] | None,
-    controller_host: str | None,
-    subworkers: Sequence[tuple[int, str | None]],
-) -> tuple[str, list[tuple[str, int]], tuple[tuple[int, str], ...]]:
-    devices = tuple(device_ids)
-    if any(type(device) is not int or not 0 <= device < 2**31 for device in devices):
-        raise ValueError("device_ids must contain non-negative int32 values")
-    controller = str(IPv4Address(controller_host)) if controller_host is not None else None
-    addresses = _normalize_device_ips(device_ips, len(devices))
-    controller, local = resolve_hosts(
-        addresses + tuple(ip for _, ip in subworkers), controller, field="controller_host"
-    )
-
-    def host(ip: str | None) -> str:
-        return controller if ip is None or ip in local else ip
-
-    placement = [(host(ip), device) for device, ip in zip(devices, addresses)]
-    return controller, placement, tuple((sub_id, host(ip)) for sub_id, ip in subworkers)
 
 
 def _timed_mpi_call(operation: str, deadline: float, call: Callable[[], _T]) -> _T:
@@ -148,31 +118,17 @@ def _check_mpi_launch():
 class _WorkerMpiLaunch:
     def __init__(
         self,
-        config: dict[str, Any],
-        controller_host: str | None,
-        device_ips: Sequence[str | None] | None = None,
+        deployment: dict[str, Any],
         *,
-        subworkers: Sequence[tuple[int, str | None]] = (),
         python_executable: str | None = None,
-        deployment: dict[str, Any] | None = None,
     ) -> None:
         if python_executable is not None and (
             not isinstance(python_executable, str) or not os.path.isabs(python_executable)
         ):
             raise ValueError("mpi_python_executable must be an absolute path on every MPI host")
         self._python_executable = python_executable
-        deployment = (
-            self._build_l3_deployment(config, controller_host, device_ips, subworkers)
-            if deployment is None
-            else dict(deployment)
-        )
-        for name in ("startup_timeout_s", "py_control_timeout_s"):
-            if name in config:
-                deployment[name] = config[name]
-        if "remote_session_timeout_s" in config:
-            deployment["session_timeout_s"] = config["remote_session_timeout_s"]
         self.topology = MpiDirectTopology.from_dict(deployment)
-        self._deployment = deployment
+        self._deployment = dict(deployment)
         self.session_id = secrets.randbits(64) or 1
         self.hub = _make_hub(self.topology, 0, self.session_id)
         self.cluster_id = _cluster_id(self.session_id)
@@ -187,38 +143,6 @@ class _WorkerMpiLaunch:
         self._admission_started = False
         self._failure_timeout_s = self.topology.session_timeout_s
         self._closed = False
-
-    @staticmethod
-    def _build_l3_deployment(
-        config: dict[str, Any],
-        controller_host: str | None,
-        device_ips: Sequence[str | None] | None,
-        subworkers: Sequence[tuple[int, str | None]],
-    ) -> dict[str, Any]:
-        host, placement, resolved_subworkers = _resolve_placement(
-            config.get("device_ids", ()), device_ips, controller_host, subworkers
-        )
-        platform = config.get("platform", "a2a3")
-        runtime = config.get("runtime", "tensormap_and_ringbuffer")
-        if not supports_direct_mpi(platform, runtime):
-            raise ValueError(f"unsupported Direct MPI platform {platform!r} with runtime {runtime!r}")
-        profile = direct_mpi_comm_profile(platform, config)
-        deployment = build_l3_mpi_topology(
-            host,
-            placement,
-            platform=platform,
-            runtime=runtime,
-            comm_profile=profile,
-            global_device_ranks=tuple(config.get("global_device_ranks", ())),
-            num_sub_workers=0 if subworkers else config.get("num_sub_workers", 0),
-            subworkers=resolved_subworkers,
-        )
-        deployment["controller_disable_pgo"] = config.get("disable_pgo", False)
-        if config.get("collect_across_runs", False):
-            for executor in deployment["executor_ranks"]:
-                executor["collect_across_runs"] = True
-        config.update(platform=platform, runtime=runtime, comm_profile=profile, device_ids=(), global_device_ranks=())
-        return deployment
 
     def set_runtime_env(self, runtime_env) -> MpiDirectTopology:
         capacities = RuntimeEnvFields.from_env(runtime_env) if runtime_env is not None else None
@@ -250,7 +174,6 @@ class _WorkerMpiLaunch:
                     sys.executable,
                     "-m",
                     "simpler.mpi_direct_supervisor",
-                    "--external-controller",
                     str(child.fileno()),
                     f"/proc/self/fd/{deployment.fileno()}",
                     str(self.session_id),
@@ -317,9 +240,7 @@ class _WorkerMpiLaunch:
             self._admission_started = True
             # Only the local supervisor shares the application's monotonic clock.
             _gate_send(control, {"state": "joined", "startup_deadline": deadline})
-            self._progress = _SchedulerProgress(
-                mpi, self._world, self.hub, self.topology, failure=self._failure, external_controller=True
-            )
+            self._progress = _SchedulerProgress(mpi, self._world, self.hub, self.topology, failure=self._failure)
             return self._progress
         except BaseException:
             with _mpi_lock:

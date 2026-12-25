@@ -6,9 +6,10 @@ domain rank `r` starts at `100 * r + i`. A peer TLOAD kernel reads and sums
 that element over all members. The application checks the entire output of
 each chip before closing the tree.
 
-Each L3 resolves its chip registration with `get_inner_handle()`.
+L4 passes its chip registration via `args.add_handle(chip)`. Each L3 borrows
+the handle for its own subtree with `args.handle(0)`.
 The domain reference identifies the shared allocation and the local
-device index selects the target chip.
+L2 worker ID selects the target chip.
 The first chip under each L3 participates in a group submission. Additional
 chips receive individually directed tasks. The Network1 test uses two devices
 per host for TMR to exercise both forms of submission. The A5 HBG case uses

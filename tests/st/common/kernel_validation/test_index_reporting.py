@@ -12,6 +12,7 @@ import re
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
@@ -45,7 +46,7 @@ pytestmark = [
 def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index, runtime):
     configure_logging("error")
     call = compile_index_case(runtime, st_platform)
-    worker = Worker(level=2, platform=st_platform, runtime=runtime, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=runtime)
     try:
         handle = worker.register(call)
         args = TaskArgsBuilder(

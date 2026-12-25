@@ -76,16 +76,15 @@ against its own registry after it has reported `HELLO READY`.
 
 ### Lifetime — materialize before dispatch
 
-Pre-start registration is captured in the startup snapshot inherited by child
-processes. Post-start registration uses the local control plane and completes
-only after every active target in scope has installed the digest or reported
-failure. A task is dispatched only after registration succeeds.
+The application registers programs at the root. Startup installs each
+program on its selected targets before the tree reports READY. Later
+registrations wait for the selected targets to confirm installation.
 
-For [Direct MPI L4](direct-mpi.md), register a parent-facing
-`RemoteCallable("module:qualname")` with an explicit `workers=[...]` list
-of L3 indices in the deployment. The selected ranks import that function
-and resolve its digest in their dispatcher registries. Inner chip
-registrations use the L3 Worker's own registry.
+For [Direct MPI L4](direct-mpi.md), use
+`worker.register(stage, kind="orch", level=3)` for all L3 schedulers or
+`worker.child("l3_b").register(stage, kind="orch")` for one. Pass chip
+and CPU handles to the L3 in `TaskArgs`. The receiving scheduler can use
+each handle only in its authorized subtree during that invocation.
 
 ---
 
@@ -622,8 +621,8 @@ fn(args)    # args: MappedArgs with mapped tensors and scalars
 ```
 
 The submitted tensor descriptors and scalars cross the mailbox; dependency
-tags stay parent-side. Pre-start registrations enter the fork snapshot;
-post-start registrations reach the live child through the control plane.
+tags stay parent-side. The control plane installs programs when the child
+is ready, both during startup and for later registrations.
 
 ### L4+ recursion — no extra leaf type
 
@@ -644,8 +643,7 @@ opaque, run-scoped `TaskHandle`; SUB submits return `None`.
 
 ```python
 class Orchestrator:
-    # NEXT_LEVEL uses the local add_worker() ID, Direct MPI deployment
-    # child index or L3 chip index, depending on the parent.
+    # NEXT_LEVEL selects a direct compute child by logical ID.
     def submit_next_level(self, handle, args, config=None, *, worker) -> TaskHandle: ...
     def submit_next_level_group(self, handle, args_list, config=None, *, workers, ccu_bindings=None) -> TaskHandle: ...
     def submit_sub(self, handle, args=None) -> None: ...
@@ -729,7 +727,7 @@ runs `_child_worker_loop` instead, which re-exports rather than maps
 | per-WT mailbox | shm MAP_SHARED | parent WorkerThread writes, child reads | lifetime of WorkerThread |
 | **HeapRing[0..3]** (user OUTPUT auto-alloc + `orch.alloc`) | **4 separate shm MAP_SHARED mmaps**, one per scope-layer ring | output to user code; inherited by forked children | per-ring FIFO via `rings_[r].last_alive`; scope depth picks the ring |
 | tensor data bytes (user-provided) | torch shm (`share_memory_()` or equiv) | kernel reads/writes | user-managed |
-| Registered callables (ChipCallable / orch fn / Python fn) | parent heap | child via fork COW or `CTRL_REGISTER` IPC | pre-fork or dynamically registered |
+| Registered callables (ChipCallable / orch fn / Python fn) | root registry | selected targets via registration control messages | installed once routes are ready or during dynamic registration |
 
 `ring.slot_state(id)` returns a stable pointer while the slot is live.
 Inserting or retiring other ids preserves that pointer. Between submissions
@@ -795,34 +793,34 @@ starts a run on the embedded L3 Worker.
 ### Setup
 
 ```python
-# L3 child: sub-only (no chips for this example)
-l3 = Worker(level=3, num_sub_workers=1)
-l3_sub_handle = l3.register(lambda args: verify_result())
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import TaskArgs
+from stages import my_l3_orch  # importable function defined below
 
-def my_l3_orch(orch, args, config):
-    orch.submit_sub(l3_sub_handle)
+spec = WorkerSpec(4, children=[
+    WorkerSpec(3, name="stage", children=[WorkerSpec(kind="sub")]),
+])
 
-# L4 parent
-w4 = Worker(level=4, num_sub_workers=0)
-l3_handle = w4.register(my_l3_orch) # register L3 orch fn in Python dict
-l3_worker_id = w4.add_worker(l3)    # add un-init'd L3 Worker as child
-w4.init()
+with Worker(spec, transport="mailbox") as w4:
+    l3_sub_handle = w4.register(verify_result, kind="sub", level=2)
+    l3_handle = w4.child("stage").register(my_l3_orch, kind="orch")
 
-def my_l4_orch(orch, args, config):
-    orch.submit_next_level(
-        l3_handle,
-        TaskArgs(),
-        CallConfig(),
-        worker=l3_worker_id,
-    )
+    def my_l4_orch(orch, args, config):
+        child_args = TaskArgs()
+        child_args.add_handle(l3_sub_handle)
+        orch.submit_next_level(l3_handle, child_args, config, worker=w4.topology["stage"])
 
-entry = w4.register(my_l4_orch, kind="orch")
-w4.run(entry)
-w4.close()
+    entry = w4.register(my_l4_orch, kind="orch")
+    w4.init()
+    w4.run(entry)
 ```
 
-At L4 the handle passed to `submit_next_level` is a `LOCAL_PYTHON` handle
-that maps to a Python orchestration function, not a `ChipCallable`.
+In `stages.py`, use the CPU handle borrowed for this invocation.
+
+```python
+def my_l3_orch(orch, args, config):
+    orch.submit_sub(args.handle(0))
+```
 
 ### Fork sequence
 
@@ -831,20 +829,17 @@ runs `_start_hierarchical()` — `init()` is the single startup point, and it
 returns only once the whole tree is READY:
 
 1. Forks one child process per L3 Worker child
-2. Inside each chip-backed child, acquire one [parent-owned handle](callable-identity-registration.md#registry-contract)
-   per registered chip digest. Then `inner_worker.init()` starts all L3
-   sub/chip children and waits for their `INIT_READY`.
-3. Child publishes `INIT_READY` (whole L3 subtree ready), then enters
-   `_child_worker_loop()` for dispatch and registration control
-4. **Parent**: awaits each child's `INIT_READY`, then registers each mailbox
-   with L4's Worker via `add_next_level_worker_at(worker_id, mailbox_addr, mailbox_bytes)`
+2. Each L3 initializes its subtree and waits for its children's `INIT_READY`.
+3. Each L3 publishes `INIT_READY` and enters `_child_worker_loop()`.
+4. The root attaches the mailboxes and installs the scoped registrations
+   before returning from `init()`.
 
 ```text
 L4 parent process
-  ├─ Worker(4) + HeapRing (MAP_SHARED, inherited by L3 child)
+  ├─ L4 Worker + HeapRing (MAP_SHARED, inherited by L3 child)
   └─ fork ──────────────────► L3 child process
                                  ├─ inner_worker.init()   (eager, recursive)
-                                 │    ├─ Worker(3) + L3's own HeapRing
+                                 │    ├─ L3 Worker + L3's own HeapRing
                                  │    └─ forks L3's sub/chip children, awaits
                                  │       their INIT_READY
                                  ├─ publish INIT_READY (subtree ready)
@@ -882,10 +877,10 @@ three float32 tensors of shape `(N,)`:
 
 ```python
 import torch
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
-w3 = Worker(level=3, device_ids=[0], platform="a2a3sim",
+w3 = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="a2a3sim",
             runtime="tensormap_and_ringbuffer")
 chip_handle = w3.register(chip_callable)
 w3.init()

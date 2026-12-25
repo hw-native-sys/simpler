@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     ChipCallable,
@@ -73,7 +74,7 @@ def _task_args(buffers, mode):
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("host_build_graph")
 def test_resident_entry_resets_prior_store_mode(st_platform, st_device_ids, tmp_path):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime="host_build_graph")
     buffers = []
     evidence = {"device": int(st_device_ids[0]), "runs": []}
     try:

@@ -16,11 +16,11 @@ from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import Worker, WorkerSpec
 from simpler.ccu import ChipCcuBinding
 from simpler.comm_domain import DomainConfig
 from simpler.orchestrator import _callback_run
 from simpler.task_interface import CommDomainHandle
-from simpler.worker import Worker
 
 
 def test_registration_collective_carries_full_context_without_a_domain():
@@ -126,7 +126,11 @@ def test_ccu_collective_drains_all_ranks_after_start_interruption(monkeypatch):
 
 
 def test_use_domain_only_records_keepalive_without_launch():
-    worker = Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0, 1], num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        platform="a5",
+        runtime="host_build_graph",
+    )
     worker._building_run_resources = worker_mod._RunResources()
     domain = _domain()
     with _callback_run(1, worker):
@@ -179,7 +183,7 @@ def test_ccu_terminal_cleanup_joins_all_peers_and_retries_only_unfinished_phases
 
 
 def test_close_resumes_ccu_barrier_after_failed_run_and_failed_first_close():
-    parent = Worker(level=3, num_sub_workers=0)
+    parent = Worker(WorkerSpec(3))
     parent._config["device_ids"] = [0, 1]
     native = Mock()
     parent._worker = native

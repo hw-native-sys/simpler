@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -59,7 +60,7 @@ def build_callable(platform):
 
 
 def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
-    worker = Worker(level=2, platform=st_platform, runtime=HBG_RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=HBG_RUNTIME)
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()
@@ -164,7 +165,7 @@ def _check_task_milestones(milestones, blocks, level):
 )
 def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
     blocks = 17
-    worker = Worker(level=2, platform=st_platform, runtime=HBG_RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=HBG_RUNTIME)
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()

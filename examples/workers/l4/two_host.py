@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
 
 def parse_args(description, default_devices: str) -> argparse.Namespace:
@@ -31,7 +31,7 @@ def parse_args(description, default_devices: str) -> argparse.Namespace:
     return parser.parse_args()
 
 
-def make_worker(
+def make_worker(  # noqa: PLR0913 -- shared two-host CLI options
     *,
     platform: str,
     runtime: str,
@@ -43,22 +43,29 @@ def make_worker(
     startup_timeout: float = 180.0,
     session_timeout: float = 120.0,
     devices_per_host: int | None = None,
+    comm_profile: str | None = None,
+    health_timeout: float | None = None,
 ) -> tuple[Worker, list[tuple[int, int]]]:
-    """Return the L4 Worker and its (L3 worker ID, chip slot) domain members."""
+    """Return the L4 Worker and its (L3 worker ID, L2 worker ID) domain members."""
     children = []
-    members = []
     for node, (host, devices) in enumerate(((local_host, local_devices), (remote_host, remote_devices))):
-        ids = [int(device) for device in devices.split(",")]
+        ids = [int(device) for device in devices.split(",") if device.strip()]
+        if not ids or len(ids) != len(set(ids)):
+            raise ValueError(f"L3 worker {node} requires a non-empty list of distinct devices")
         if devices_per_host is not None and len(ids) != devices_per_host:
             raise ValueError(f"L3 worker {node} requires {devices_per_host} devices")
-        children.append({"host": host, "device_ids": ids, "runtime": runtime})
-        members.extend((node, slot) for slot in range(len(ids)))
+        children.append(WorkerSpec(3, host=host, children=[WorkerSpec(2, device_id=device) for device in ids]))
+    options = {} if health_timeout is None else {"health_timeout_s": health_timeout}
     worker = Worker(
-        level=4,
+        WorkerSpec(4, host=local_host, children=children),
         platform=platform,
-        deployment={"controller_host": local_host, "children": children},
+        runtime=runtime,
+        comm_profile=comm_profile,
+        transport="mpi",
         mpi_python_executable=python_executable,
         startup_timeout_s=startup_timeout,
-        remote_session_timeout_s=session_timeout,
+        session_timeout_s=session_timeout,
+        **options,
     )
+    members = [(stage.worker_id, chip.worker_id) for stage in worker.topology.workers for chip in stage.workers]
     return worker, members

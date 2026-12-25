@@ -601,9 +601,9 @@ Online Calendar PGO is enabled by default. For temporary DFX investigation of
 cache growth, construct an A5 HBG Worker with `disable_pgo=True`.
 
 ```python
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 
-worker = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=0, disable_pgo=True)
+worker = Worker(WorkerSpec(2, device_id=0), platform="a5", runtime="host_build_graph", disable_pgo=True)
 worker.init()
 ```
 
@@ -619,9 +619,9 @@ registration. Leave Worker-level PGO enabled to use PGO for Decode and static
 calendars for Prefill in the same Worker.
 
 ```python
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 
-mixed_worker = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=0)
+mixed_worker = Worker(WorkerSpec(2, device_id=0), platform="a5", runtime="host_build_graph")
 prefill = mixed_worker.register(prefill_callable, disable_pgo=True)
 decode = mixed_worker.register(decode_callable)
 mixed_worker.init()

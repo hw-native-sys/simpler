@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType
 from simpler.wse import SramBinding
 
@@ -103,7 +103,12 @@ def test_serialized_candidate_root_alias():
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_workspace_respects_resident_cache(ratio):
     inputs = dict(index=dict(history=([0], [0])), attention=dict(table=[0]), options=dict(index_ratio=ratio))
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="wsesim",
+        runtime="host_build_graph",
+    ) as worker:
         worker.init()
         memory = worker.device_memory(worker_id=0)
         with ExitStack() as stack, ExitStack() as reader:

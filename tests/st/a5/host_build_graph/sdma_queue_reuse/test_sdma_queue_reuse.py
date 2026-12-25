@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -96,7 +97,9 @@ class QueueReuseRunner:
         self.metadata = [initial_metadata().share_memory_() for _ in devices]
         self.outputs = [torch.full((ALLOCATED,), POISON, dtype=torch.float32).share_memory_() for _ in devices]
         self.worker = Worker(
-            level=3, platform=platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+            platform=platform,
+            runtime="host_build_graph",
         )
         try:
             self.callable = self.worker.register(compile_reuse(platform))

@@ -13,7 +13,7 @@ from array import array
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -91,14 +91,14 @@ def test_paired_read(tmp_path, st_platform, st_device_ids, capfd, fault, request
     invalid = tmp_path / "invalid"
     if fault == "exit":
         # A failure after launch invalidates the execution lane. Recreate the Worker on the same Device.
-        with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=device) as worker:
+        with Worker(WorkerSpec(2, device_id=device), platform=st_platform, runtime="host_build_graph") as worker:
             handle = worker.register(entry)
             worker.init()
             with pytest.raises(RuntimeError):
                 execute(worker, handle, invalid, level, fault)
             assert f"group=0 epoch=2 task=0 device={device} core=2 pe=3" in capfd.readouterr().err
 
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=device) as worker:
+    with Worker(WorkerSpec(2, device_id=device), platform=st_platform, runtime="host_build_graph") as worker:
         handle = worker.register(entry)
         worker.init()
         if fault == "dependency":

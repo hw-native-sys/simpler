@@ -8,13 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Fetch peer Device-domain data with SDMA through two local L3 workers."""
 
-from contextlib import ExitStack
-
 import pytest
 import torch
-from simpler.remote_l3_session import get_inner_handle
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import AddressSpace, CommBufferSpec, CommDomainRef, DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable, Worker
 
 from examples.a2a3.tensormap_and_ringbuffer.sdma_async_completion_demo import test_sdma_async_completion_demo as scene
 from simpler_setup import SceneTestLevel, scene_level
@@ -31,31 +28,7 @@ _BUFFERS = ("input", "out", "result")
 @pytest.mark.usefixtures("drain_host_log")
 @pytest.mark.requires_capability("fabric_export")
 def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
-    chip = scene.TestSdmaAsyncCompletionDemo()._compile_l3_callables(st_platform)["sdma_async_completion"]  # noqa: SLF001
-    with ExitStack() as cleanup:
-        children = []
-        for rank, device in enumerate(st_device_ids):
-            child = Worker(
-                level=3,
-                platform=st_platform,
-                runtime=_RUNTIME,
-                device_ids=[int(device)],
-                num_sub_workers=0,
-                comm_profile="a3-fabric-v1",
-                global_device_ranks=(rank,),
-            )
-            cleanup.callback(child.close)
-            children.append((child, child.register(chip)))
-
-        worker = Worker(level=4, num_sub_workers=0, platform=st_platform, runtime=_RUNTIME)
-        cleanup.callback(worker.close)
-        nodes, forwards = [], []
-        for rank, (child, handle) in enumerate(children):
-            nodes.append(worker.add_worker(child))
-            forwards.append(worker.register(_forward_peer_fetch(handle, rank)))
-        worker.register(chip)
-        worker.init()
-        _run_peer_fetch(worker, nodes, forwards)
+    _run_sdma_tree(st_platform, st_device_ids, "mailbox")
 
 
 @scene_level(SceneTestLevel.NODE)
@@ -68,41 +41,28 @@ def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
 @pytest.mark.requires_capability("a3_fabric")
 def test_sdma_between_mpi_l3_workers(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    chip = scene.TestSdmaAsyncCompletionDemo()._compile_l3_callables(st_platform)["sdma_async_completion"]  # noqa: SLF001
-    deployment = {
-        "children": [
-            {
-                "platform": st_platform,
-                "runtime": _RUNTIME,
-                "device_ids": [int(device)],
-                "global_device_ranks": [rank],
-            }
-            for rank, device in enumerate(st_device_ids)
-        ]
-    }
-    with ExitStack() as cleanup:
-        worker = Worker(level=4, deployment=deployment)
-        cleanup.callback(worker.close)
+    _run_sdma_tree(st_platform, st_device_ids, "mpi")
+
+
+def _run_sdma_tree(platform, devices, transport):
+    chip = scene.TestSdmaAsyncCompletionDemo()._compile_l3_callables(platform)["sdma_async_completion"]  # noqa: SLF001
+    stages = [WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device))]) for device in devices]
+    with Worker(
+        WorkerSpec(4, children=stages),
+        platform=platform,
+        runtime=_RUNTIME,
+        transport=transport,
+        comm_profile="a3-fabric-v1",
+    ) as worker:
         handle = worker.register(chip)
-        nodes = list(range(scene.NRANKS))
-        forward = worker.register(RemoteCallable(f"{__name__}:_forward_mpi_peer_fetch"), workers=nodes)
+        forward = worker.register(_forward_peer_fetch, kind="orch", level=3)
         worker.init()
-        _run_peer_fetch(worker, nodes, [forward] * scene.NRANKS, digest=bytes(handle.digest))
+        _run_peer_fetch(worker, [node.worker_id for node in worker.topology.workers], forward, handle)
 
 
-def _forward_mpi_peer_fetch(orch, args, cfg):
-    digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(4, 8))
-    _submit_peer_fetch(orch, args, cfg, get_inner_handle(digest.hex()), int(args.scalar(3)))
-
-
-def _forward_peer_fetch(chip, rank):
-    def forward(orch, args, cfg):
-        _submit_peer_fetch(orch, args, cfg, chip, rank)
-
-    return forward
-
-
-def _submit_peer_fetch(orch, args, cfg, chip, rank):
+def _forward_peer_fetch(orch, args, cfg):
+    chip = args.handle(0)
+    rank = int(args.scalar(3))
     ref = CommDomainRef(int(args.scalar(0)).to_bytes(8, "little"), int(args.scalar(1)), int(args.scalar(2)))
     domain = orch.get_domain(ref)
     assert domain.borrowed
@@ -116,7 +76,7 @@ def _submit_peer_fetch(orch, args, cfg, chip, rank):
     orch.submit_next_level(chip, chip_args, cfg, worker=0)
 
 
-def _run_peer_fetch(worker, nodes, forwards, *, digest=None):
+def _run_peer_fetch(worker, nodes, forward, chip):
     nbytes = scene.N * scene.DTYPE_NBYTES
     inputs = [torch.arange(scene.N, dtype=torch.float32) + rank * 100000 for rank in range(scene.NRANKS)]
     sentinel = torch.full((scene.N,), -77.0, dtype=torch.float32).numpy().tobytes()
@@ -150,11 +110,9 @@ def _run_peer_fetch(worker, nodes, forwards, *, digest=None):
                 domain.ref.generation,
             ):
                 args.add_scalar(value)
-            if digest is not None:
-                args.add_scalar(rank)
-                for offset in range(0, len(digest), 8):
-                    args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little"))
-            orch.submit_next_level(forwards[rank], args, cfg, worker=node)
+            args.add_scalar(rank)
+            args.add_handle(chip)
+            orch.submit_next_level(forward, args, cfg, worker=node)
 
     def verify(orch, _args, _cfg):
         for rank in range(scene.NRANKS):

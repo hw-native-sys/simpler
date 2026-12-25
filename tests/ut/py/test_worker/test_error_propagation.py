@@ -24,11 +24,12 @@ All cases run on sub-workers only — no NPU required.
 
 import struct
 import time
+from contextlib import closing
 from multiprocessing.shared_memory import SharedMemory
 
 import pytest
-from simpler.task_interface import CallConfig, TaskArgs
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import TaskArgs
 
 _TEST_WALL_BUDGET_S = 30.0
 
@@ -49,9 +50,10 @@ def _read_counter(buf) -> int:
     return struct.unpack_from("i", buf, 0)[0]
 
 
-def _increment_counter(buf) -> None:
-    v = struct.unpack_from("i", buf, 0)[0]
-    struct.pack_into("i", buf, 0, v + 1)
+def _increment_counter(name: str) -> None:
+    with closing(SharedMemory(name=name)) as counter:
+        assert counter.buf is not None
+        struct.pack_into("i", counter.buf, 0, _read_counter(counter.buf) + 1)
 
 
 class SentinelError(ValueError):
@@ -63,13 +65,17 @@ class SentinelError(ValueError):
 # ---------------------------------------------------------------------------
 
 
+def _dispatch_error(orch, args, _config):
+    orch.submit_sub(args.handle(0))
+
+
 class TestSubWorkerException:
     def test_sub_callable_raises_surfaces_at_run(self):
         def boom(args):
             raise SentinelError("boom-from-sub")
 
-        hw = Worker(level=3, num_sub_workers=1)
-        handle = hw.register(boom)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+        handle = hw.register(boom, kind="sub")
         hw.init()
         try:
 
@@ -87,7 +93,7 @@ class TestSubWorkerException:
             hw.close()
 
     def test_sub_callable_missing_id_surfaces(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         try:
 
@@ -108,7 +114,7 @@ class TestSubWorkerException:
 
 class TestScopeMidFailure:
     def test_orchestration_exception_is_synchronous(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
         hw.init()
         try:
 
@@ -141,9 +147,9 @@ class TestScopeMidFailure:
             def boom(args):
                 raise RuntimeError("unexpected text: [L2 draining]")
 
-            hw = Worker(level=3, num_sub_workers=1)
-            fail_handle = hw.register(boom)
-            ok_handle = hw.register(lambda args: _increment_counter(counter_buf))
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+            fail_handle = hw.register(boom, kind="sub")
+            ok_handle = hw.register(lambda args, name=counter_shm.name: _increment_counter(name), kind="sub")
             hw.init()
             try:
 
@@ -181,8 +187,8 @@ class TestScopeMidFailure:
         def boom(args):
             raise SentinelError("fail-fast")
 
-        hw = Worker(level=3, num_sub_workers=1)
-        handle = hw.register(boom)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+        handle = hw.register(boom, kind="sub")
         hw.init()
         try:
 
@@ -228,20 +234,17 @@ class TestL4ChainedFailure:
         def boom_sub(args):
             raise SentinelError("l3-sub-boom")
 
-        l3 = Worker(level=3, num_sub_workers=1)
-        l3_sub_handle = l3.register(boom_sub)
-
-        def l3_orch(orch, args, config):
-            orch.submit_sub(l3_sub_handle)
-
-        w4 = Worker(level=4, num_sub_workers=0)
-        l3_handle = w4.register(l3_orch)
-        l3_worker_id = w4.add_worker(l3)
+        stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+        w4 = Worker(WorkerSpec(4, children=[stage]))
+        sub = w4.register(boom_sub, kind="sub", level=2)
+        entry = w4.register(_dispatch_error, kind="orch", level=3)
         w4.init()
         try:
 
             def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
+                task = TaskArgs()
+                task.add_handle(sub)
+                orch.submit_next_level(entry, task, config, worker=0)
 
             with pytest.raises(RuntimeError) as info:
                 w4.run(w4.register(l4_orch, kind="orch"))
