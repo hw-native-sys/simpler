@@ -319,10 +319,26 @@ including the byte offset and strides. L3 looks up the producers of every
 member's inputs before registering any of the group's writes. A bad member
 fails submission before any member can run.
 
+For a local shared template, the builder visits every rank and Tensor column
+once to validate the current view and target. It produces three records from
+that visit, each with a different lifetime.
+
+| Record | Owner and use |
+| ------ | ------------- |
+| Buffer references | The Run retains each distinct allocation through release. Repeated uses still require a live grant for the current worker and descriptor. |
+| Read and write views | The builder queries only the current Run's writers. When none exist it can skip read records. It still registers writes including INOUT. `NO_DEP` skips dependency inference and keeps its authorization and resource checks. |
+| Admission ranges | The builder merges each backing's ranges and write intent. Device ranges include strides. Host ranges cover the backing. Once the Run has retired any tasks, a suffix cannot prove whole-Run independence. |
+
+The same checks apply to successive Groups in a long-lived callback and
+Groups in separate Runs. Every submission encodes the current columns and
+scalar values. The Scheduler attaches the resolved edges after the builder
+posts the registration command.
+
 For an eligible local CHIP group, `submit_local_spmd` stages one immutable
 template for all targets. Device-only and scalar-only groups can use this
 path on TMR even when the Worker manages Host mappings. The L3 task slot
-owns the segment until it reaches `CONSUMED`, including cancellation.
+leases a [pool block](worker-manager.md#shared-template-lifetime) until
+`CONSUMED`, including cancellation.
 Reordering targets changes which rank each worker executes. Domain contexts
 follow worker IDs. The user callable receives only the arguments specified
 by its signature.
@@ -385,8 +401,8 @@ Both [local request forms](worker-manager.md#34-frame-layout) dispatch
 member `i` to `workers[i]`. For an explicit multi-member group the endpoint
 encodes `task_args_list[i]`. For a shared group the list is empty. Each L2
 uses `group_index` and `group_size` from its run-state entry to construct its
-own `TaskArgs` from `slot.spmd_payload`. It closes the mapping before
-acknowledging its frame.
+own `TaskArgs` from `slot.spmd_payload`. It acknowledges the frame once
+the copy completes and can reuse its mapping on later submissions.
 
 ### Group ordering within a run
 

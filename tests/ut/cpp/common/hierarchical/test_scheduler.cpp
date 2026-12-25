@@ -4988,7 +4988,7 @@ TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, PendingConsumerRequestsGrou
 }
 
 struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixture {
-    void check_failure(bool staged, int rejected, bool endpoint_owned) {
+    void check_failure(bool staged, int rejected, bool endpoint_owned, bool spmd = false) {
         if (staged) {
             first = orchestrator.begin_run();
             orchestrator.submit_next_level(C(5), TaskArgs{}, config, 0);
@@ -5000,9 +5000,21 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
         else failed->throw_before_next_submit_publication();
         RunId run;
         SubmitResult group;
+        std::weak_ptr<PosixShmHolder> lease;
         scheduler.invoke([&] {
             run = orchestrator.begin_run();
-            group = orchestrator.submit_next_level_group(C(6), {TaskArgs{}, TaskArgs{}, TaskArgs{}}, config, {0, 1, 2});
+            if (spmd) {
+                SpmdTaskArgs plan;
+                plan.scalars.emplace_back(uint64_t{17});
+                auto prepared = LocalSpmdGroup::prepare(plan, {0, 1, 2}, {}, "a87ff512");
+                ASSERT_TRUE(prepared);
+                group = orchestrator.submit_local_spmd(C(6), *prepared, config, {});
+                lease = allocator.slot_state(group.task_slot)->spmd_payload;
+                ASSERT_FALSE(lease.expired());
+            } else {
+                group =
+                    orchestrator.submit_next_level_group(C(6), {TaskArgs{}, TaskArgs{}, TaskArgs{}}, config, {0, 1, 2});
+            }
             orchestrator.close_run_submission(run);
         });
         const bool reported = failed->wait_progress_error();
@@ -5028,6 +5040,7 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
             }
             if (handed_off) {
                 EXPECT_FALSE(orchestrator.run_done(run));
+                if (spmd) EXPECT_FALSE(lease.expired());
                 EXPECT_EQ(consumed.load(), 0);
                 const auto *slot = allocator.slot_state(group.task_slot);
                 EXPECT_EQ(slot->state.load(), TaskState::RUNNING);
@@ -5060,9 +5073,14 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
         EXPECT_EQ(terminals.load(), 3 + staged);
         EXPECT_EQ(consumed.load(), 1 + staged);
         EXPECT_FALSE(manager.has_staged_run(run));
+        if (spmd) EXPECT_TRUE(lease.expired());
         if (orchestrator.run_done(run)) orchestrator.release_run(run);
     }
 };
+
+TEST_F(GroupPublicationFailureTest, TemplateSurvivesPartialPublicationUntilPeerTerminates) {
+    check_failure(/*staged=*/false, /*rejected=*/1, /*endpoint_owned=*/false, /*spmd=*/true);
+}
 
 struct DirectMpiGroupPublicationFailureTest : GroupPublicationFailureTest {
     WorkerEndpointKind endpoint_kind() const override { return WorkerEndpointKind::REMOTE_L2; }
@@ -6110,6 +6128,102 @@ TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
     wait_consumed(producer.task_slot);
 }
 
+TEST(SpmdTemplatePool, ReusesOnlyReturnedBlocksAndGrowsOnDemand) {
+    SpmdTemplatePool pool;
+    SpmdTaskArgs plan;
+    plan.scalars.emplace_back(uint64_t{4});
+    const auto stage = [&]() {
+        return pool.stage(plan, 2, {}, "1a23f678", spmd_wire_size(plan, 2));
+    };
+    const size_t bytes = spmd_wire_size(plan, 2);
+    auto first = stage();
+    auto alias = first;
+    first.reset();
+    auto second = stage();
+    auto third = stage();
+    EXPECT_NE(second.get(), alias.get());
+    EXPECT_NE(third.get(), alias.get());
+    EXPECT_NE(third.get(), second.get());
+    EXPECT_EQ(pool.stats().blocks, 3u);
+    EXPECT_EQ(pool.stats().bytes, bytes * 3);
+    const auto *original = alias.get();
+    std::weak_ptr<PosixShmHolder> released = alias;
+    alias.reset();
+    EXPECT_TRUE(released.expired());
+    EXPECT_THROW(pool.stage(plan, 2, {}, "1a23f678", bytes - 1), std::invalid_argument);
+    auto reused = stage();
+    EXPECT_EQ(reused.get(), original);
+    EXPECT_FALSE(pool.stats().created);
+    reused.reset();
+    plan.scalars.emplace_back(uint64_t{6});
+    auto grown = stage();
+    EXPECT_TRUE(pool.stats().created);
+    EXPECT_EQ(pool.stats().blocks, 3u);
+    EXPECT_EQ(pool.stats().bytes, bytes * 2 + spmd_wire_size(plan, 2));
+}
+
+TEST(SpmdTemplatePool, ReusesMatchingBlockBehindSmallerAndForeignBlocks) {
+    SpmdTemplatePool pool;
+    SpmdTaskArgs small;
+    small.scalars.emplace_back(uint64_t{1});
+    SpmdTaskArgs large;
+    large.scalars.emplace_back(std::vector<uint64_t>{2, 3});
+    ASSERT_LT(spmd_wire_size(small, 2), spmd_wire_size(large, 2));
+    const auto stage = [&](const SpmdTaskArgs &plan, const std::string &token) {
+        return pool.stage(plan, 2, {}, token, spmd_wire_size(plan, 2));
+    };
+    auto a = stage(large, "1a23f678");
+    auto b = stage(small, "1a23f678");
+    auto c = stage(large, "bbbbbbbb");
+    const auto *large_block = a.get();
+    const auto *small_block = b.get();
+    const auto *foreign_block = c.get();
+    const auto bytes = pool.stats().bytes;
+    a.reset();
+    c.reset();
+    b.reset();
+
+    auto reused = stage(large, "1a23f678");
+    EXPECT_EQ(reused.get(), large_block);
+    EXPECT_FALSE(pool.stats().created);
+    EXPECT_EQ(pool.stats().bytes, bytes);
+    auto next = stage(small, "1a23f678");
+    EXPECT_EQ(next.get(), small_block);
+    auto foreign = stage(large, "bbbbbbbb");
+    EXPECT_EQ(foreign.get(), foreign_block);
+    EXPECT_EQ(pool.stats().blocks, 3u);
+    EXPECT_EQ(pool.stats().bytes, bytes);
+}
+
+TEST(SpmdTemplatePool, SmallestFitKeepsTheLargerBlockAvailableForConcurrentUse) {
+    // A page of scalar values plus the wire header occupies two pages.
+    const size_t large_members = ::getpagesize() / sizeof(uint64_t);
+    for (size_t members : {4u, 2u}) {
+        SCOPED_TRACE(members);
+        SpmdTemplatePool pool;
+        const auto stage = [&](size_t count) {
+            SpmdTaskArgs plan;
+            plan.scalars.emplace_back(std::vector<uint64_t>(count, 1));
+            return pool.stage(plan, count, {}, "1a23f678", spmd_wire_size(plan, count));
+        };
+        auto large = stage(large_members);
+        auto small = stage(4);
+        const auto *large_block = large.get();
+        const auto *small_block = small.get();
+        const auto bytes = pool.stats().bytes;
+        small.reset();
+        large.reset();
+        small = stage(members);
+        EXPECT_EQ(small.get(), small_block);
+        EXPECT_FALSE(pool.stats().created);
+        EXPECT_EQ(pool.stats().bytes, bytes);
+        large = stage(large_members);
+        EXPECT_EQ(large.get(), large_block);
+        EXPECT_FALSE(pool.stats().created);
+        EXPECT_EQ(pool.stats().bytes, bytes);
+    }
+}
+
 TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroupConsumption) {
     worker_a.hold_next_request_frames(1);
     worker_b.hold_next_request_frames(1);
@@ -6122,7 +6236,7 @@ TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroup
     ASSERT_TRUE(worker_a.wait_held_frames(1));
     ASSERT_TRUE(worker_b.wait_held_frames(1));
 
-    // Each child must open by name independently. No mapping or descriptor survives an ACK.
+    // A late reader can still attach after a peer acknowledges its own frame.
     std::string name;
     auto read_member = [&](MockMailboxWorker &worker, uint64_t expected) {
         const auto record = worker.dispatched_records().front();
@@ -6132,6 +6246,8 @@ TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroup
         std::memcpy(&bytes, frame + MAILBOX_OFF_CALLABLE, sizeof(bytes));
         ASSERT_EQ(bytes, spmd_wire_size(plan, 2));
         const char *blob = frame + MAILBOX_OFF_TASK_ARGS_BLOB;
+        uint64_t generation;
+        std::memcpy(&generation, blob + CTRL_SHM_NAME_BYTES + sizeof(uint64_t), sizeof(generation));
         const auto path = "/" + std::string(blob, strnlen(blob, CTRL_SHM_NAME_BYTES));
         if (name.empty()) name = path;
         ASSERT_EQ(path, name);
@@ -6142,7 +6258,9 @@ TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroup
         ASSERT_NE(mapping, MAP_FAILED);
         TaskArgs args;
         EXPECT_NO_THROW(
-            args = read_spmd_member(static_cast<const uint8_t *>(mapping), bytes, entry->group_index, entry->group_size)
+            args = read_spmd_member(
+                static_cast<const uint8_t *>(mapping), bytes, entry->group_index, entry->group_size, generation
+            )
         );
         munmap(mapping, bytes);
         ASSERT_EQ(args.scalar_count(), 1);
@@ -6170,6 +6288,10 @@ TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroup
     close(live);
     worker_b.complete_with_error("parent cancelled");
     ASSERT_NO_FATAL_FAILURE(wait_consumed(slot));
+    const int idle = shm_open(name.c_str(), O_RDONLY, 0);
+    ASSERT_GE(idle, 0);
+    close(idle);
+    orch.spmd_pool().clear();
     const int stale = shm_open(name.c_str(), O_RDONLY, 0);
     const int error = errno;
     if (stale >= 0) close(stale);

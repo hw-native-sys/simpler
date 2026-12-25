@@ -19,6 +19,7 @@
 #include <new>
 #include <utility>
 #ifdef __linux__
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -31,15 +32,34 @@
 #include "task_args.h"
 
 #ifdef __linux__
-// Fail only the reservation made by this test on the calling thread.
-static thread_local std::string *failed_reservation_path = nullptr;
+// Observe or fail reservations only in this scope on the calling thread.
+struct ReservationProbe {
+    explicit ReservationProbe(int failures) :
+        failures(failures) {
+        active = this;
+    }
+    ~ReservationProbe() {
+        active = nullptr;
+        if (saved_fd >= 0) ::close(saved_fd);
+    }
+    inline static thread_local ReservationProbe *active = nullptr;
+    int failures;
+    int attempts{0};
+    int saved_fd{-1};
+    std::string path;
+};
 extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t len);
 extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t len) {
-    if (!failed_reservation_path) return __real_posix_fallocate(fd, offset, len);
+    auto *probe = ReservationProbe::active;
+    if (!probe) return __real_posix_fallocate(fd, offset, len);
+    if (++probe->attempts > probe->failures) {
+        if (probe->attempts == 1) probe->saved_fd = ::dup(fd);
+        return __real_posix_fallocate(fd, offset, len);
+    }
     char path[256];
     const auto link = "/proc/self/fd/" + std::to_string(fd);
     const ssize_t size = ::readlink(link.c_str(), path, sizeof(path));
-    if (size > 0) failed_reservation_path->assign(path, static_cast<size_t>(size));
+    if (size > 0) probe->path.assign(path, static_cast<size_t>(size));
     return ENOSPC;
 }
 #endif
@@ -109,14 +129,14 @@ struct OrchestratorFixture : public ::testing::Test {
 
     // All members accepted and the terminal self-release. The caller still
     // holds the scope reference, so normal scope_end drives consumption.
-    void finish_feedback_group(TaskSlot slot) {
+    void finish_group(TaskSlot slot) {
         TaskSlot ready;
         ASSERT_TRUE(S(slot).is_group() ? rq_next_level.try_pop_group(run_id, ready) : rq.try_pop(run_id, ready));
         ASSERT_EQ(ready, slot);
         for (int i = 0; i < S(slot).group_size(); ++i)
             orch.mark_task_accepted(slot);
         S(slot).state.store(TaskState::COMPLETED, std::memory_order_release);
-        S(slot).completion->succeed();
+        if (S(slot).completion) S(slot).completion->succeed();
         S(slot).fanout_released.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -351,14 +371,165 @@ TEST_F(OrchestratorFixture, FailedTemplateReservationUnlinksBeforeSlotAllocation
     const auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "9a805ff1");
     ASSERT_TRUE(prepared);
     const auto before = allocator.next_task_id();
-    std::string path;
-    failed_reservation_path = &path;
+    ReservationProbe probe(1);
     EXPECT_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}), std::runtime_error);
-    failed_reservation_path = nullptr;
-    ASSERT_NE(path.find("sp-9a805ff1-g-"), std::string::npos);
-    EXPECT_EQ(::access(path.c_str(), F_OK), -1);
+    EXPECT_EQ(probe.attempts, 1);
+    ASSERT_NE(probe.path.find("sp-9a805ff1-g-"), std::string::npos);
+    EXPECT_EQ(::access(probe.path.c_str(), F_OK), -1);
     EXPECT_EQ(errno, ENOENT);
     EXPECT_EQ(allocator.next_task_id(), before);
+}
+
+struct SpmdTemplatePoolTest : ::testing::Test {
+    SpmdTemplatePool pool;
+    SpmdTaskArgs plan;
+    void SetUp() override { plan.scalars.emplace_back(uint64_t{7}); }
+    auto stage() { return pool.stage(plan, 2, {}, "9a805ff1", spmd_wire_size(plan, 2)); }
+};
+
+TEST_F(SpmdTemplatePoolTest, ReplacementReleasesPagesDespiteAnOpenChildReference) {
+    ReservationProbe probe(0);
+    stage().reset();
+    ASSERT_GE(probe.saved_fd, 0);
+    struct stat before{}, after{};
+    EXPECT_EQ(::fstat(probe.saved_fd, &before), 0);
+    EXPECT_GT(before.st_blocks, 0);
+    plan.scalars.emplace_back(uint64_t{8});
+    auto grown = stage();
+    EXPECT_EQ(::fstat(probe.saved_fd, &after), 0);
+    EXPECT_EQ(after.st_nlink, 0u);
+    EXPECT_EQ(after.st_blocks, 0);
+    EXPECT_EQ(pool.stats().blocks, 1u);
+}
+
+TEST_F(SpmdTemplatePoolTest, ReservationPressureTrimsOnlyIdleBlocksAndRetriesOnce) {
+    auto active = stage();
+    const auto active_bytes = pool.stats().bytes;
+    auto a = stage();
+    auto b = stage();
+    a.reset();
+    b.reset();
+
+    plan.scalars.emplace_back(uint64_t{8});
+    ReservationProbe probe(1);
+    auto grown = stage();
+    EXPECT_EQ(probe.attempts, 2);
+    EXPECT_EQ(pool.stats().blocks, 2u);
+    EXPECT_EQ(pool.stats().bytes, active_bytes + spmd_wire_size(plan, 2));
+    const auto *original = active.get();
+    active.reset();
+    plan.scalars.pop_back();
+    auto next = stage();
+    EXPECT_EQ(next.get(), original);
+    EXPECT_FALSE(pool.stats().created);
+}
+
+TEST_F(SpmdTemplatePoolTest, ExhaustedRetryLeavesTheSlotAvailableForLaterSubmissions) {
+    stage().reset();
+    plan.scalars.emplace_back(uint64_t{8});
+    {
+        ReservationProbe probe(2);
+        EXPECT_THROW(stage(), std::runtime_error);
+        EXPECT_EQ(probe.attempts, 2);
+        ASSERT_FALSE(probe.path.empty());
+        EXPECT_EQ(::access(probe.path.c_str(), F_OK), -1);
+        EXPECT_EQ(errno, ENOENT);
+    }
+    EXPECT_EQ(pool.stats().blocks, 0u);
+    EXPECT_EQ(pool.stats().bytes, 0u);
+    auto next = stage();
+    EXPECT_EQ(pool.stats().blocks, 1u);
+    EXPECT_EQ(pool.stats().bytes, spmd_wire_size(plan, 2));
+}
+
+struct ControlReservationTest : SpmdTemplatePoolTest {
+    struct Target : WorkerEndpoint {
+        WorkerEndpointCaps capabilities;
+        int published{0};
+        const WorkerEndpointCaps &caps() const override { return capabilities; }
+        void control_generic(uint64_t, const char *, size_t, double, const uint8_t *) override { ++published; }
+        void control_register(const char *, size_t, const uint8_t *) override { ++published; }
+    };
+    Ring ring;
+    WorkerManager manager{&pool};
+    Target *target{};
+    uint8_t digest[CALLABLE_HASH_DIGEST_SIZE]{};
+    uint64_t payload{42};
+
+    void SetUp() override {
+        SpmdTemplatePoolTest::SetUp();
+        ring.init(1ULL << 20);
+        auto endpoint = std::make_unique<Target>();
+        target = endpoint.get();
+        target->capabilities.worker_id = 0;
+        manager.add_next_level_endpoint(std::move(endpoint));
+        manager.start(&ring, [](WorkerCompletion) {}, [](WorkerDispatch) {});
+    }
+    void TearDown() override { manager.stop(); }
+    auto submit() {
+        return manager.broadcast_control_all(
+            WorkerType::NEXT_LEVEL, CTRL_REGISTER, &payload, sizeof(payload), digest, 1
+        );
+    }
+};
+
+TEST_F(ControlReservationTest, RegisterAfterDrainReclaimsIdleTemplatesBeforePublication) {
+    stage().reset();
+    ReservationProbe probe(1);
+    auto results = submit();
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_TRUE(results[0].ok);
+    EXPECT_EQ(probe.attempts, 2);
+    EXPECT_EQ(target->published, 1);
+    EXPECT_EQ(pool.stats().bytes, 0u);
+}
+
+TEST_F(ControlReservationTest, ExhaustionKeepsLeasedTemplatesAndPublishesNothing) {
+    auto live = stage();
+    const auto bytes = pool.stats().bytes;
+    stage().reset();
+    {
+        ReservationProbe probe(2);
+        EXPECT_THROW(submit(), std::runtime_error);
+        EXPECT_EQ(probe.attempts, 2);
+        ASSERT_FALSE(probe.path.empty());
+        EXPECT_EQ(::access(probe.path.c_str(), F_OK), -1);
+        EXPECT_EQ(errno, ENOENT);
+    }
+    EXPECT_EQ(pool.stats().bytes, bytes);
+    {
+        ReservationProbe probe(1);
+        EXPECT_THROW(manager.broadcast_register_all(&payload, sizeof(payload), digest), std::runtime_error);
+        EXPECT_EQ(probe.attempts, 1);
+    }
+    EXPECT_EQ(target->published, 0);
+    const auto *original = live.get();
+    live.reset();
+    auto reused = stage();
+    EXPECT_EQ(reused.get(), original);
+    EXPECT_FALSE(pool.stats().created);
+}
+
+TEST_F(SpmdTemplatePoolTest, FailedPayloadReservationLeavesTheMailboxUntouched) {
+    stage().reset();
+    Ring ring;
+    ring.init(1ULL << 20);
+    std::vector<char> mailbox(mailbox_size(1));
+    WorkerManager manager{&pool};
+    manager.add_next_level(mailbox.data(), mailbox.size());
+    manager.start(&ring, [](WorkerCompletion) {}, [](WorkerDispatch) {});
+    const auto before = mailbox;
+    const uint64_t payload = 42;
+    ReservationProbe probe(2);
+    EXPECT_THROW(
+        manager.control_payload(WorkerType::NEXT_LEVEL, 0, CTRL_REGISTER, &payload, sizeof(payload), 0.1),
+        std::runtime_error
+    );
+    EXPECT_EQ(probe.attempts, 2);
+    EXPECT_EQ(pool.stats().bytes, 0u);
+    EXPECT_EQ(mailbox, before);
+    EXPECT_NO_THROW(manager.check_control_payloads_retired());
+    manager.stop();
 }
 #endif
 
@@ -385,6 +556,72 @@ TEST_F(OrchestratorFixture, PreparedTemplateOwnsItsValidatedColumns) {
     EXPECT_EQ(prepared->snapshot().tensors[0].sources[1].buffer.access, static_cast<uint8_t>(AccessMode::READWRITE));
     EXPECT_EQ(std::get<uint64_t>(prepared->snapshot().scalars[0]), 7u);
     EXPECT_NO_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}));
+}
+
+TEST(BufferIndex, GrowsAndComparesWholeIdentitiesWithoutPadding) {
+    BufferIndex<uint64_t> ids;
+    CanonicalIdentity id{};
+    id.generation = 1;
+    for (uint64_t i = 1; i <= 2048; ++i) {
+        id.buffer_id = i;
+        ASSERT_TRUE(ids.insert(id, i).second);
+    }
+    id._pad[0] = 42;
+    for (uint64_t i = 1; i <= 2048; ++i) {
+        id.buffer_id = i;
+        const auto *entry = ids.find(id);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(*entry, i);
+        EXPECT_FALSE(ids.insert(id, 13).second);
+    }
+    ++id.generation;
+    EXPECT_EQ(ids.find(id), nullptr);
+    EXPECT_TRUE(ids.insert(id).second);
+    ++id.owner_instance_id[0];
+    EXPECT_EQ(ids.find(id), nullptr);
+    ids.clear();
+    EXPECT_TRUE(ids.empty());
+    EXPECT_TRUE(ids.insert(id).second);
+}
+
+TEST_F(OrchestratorFixture, GroupAccessSeparatesExactViewsFromAdmissionAndLifetime) {
+    auto row = row_view_args(21, 3, 12, TensorArgType::INPUT).tensor(0);
+    row.buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+    row.buffer.identity.generation = 1;
+    GroupAccess group;
+    group.add(row, TensorArgType::INPUT, 3);
+    row.byte_offset = 8;
+    group.add(row, TensorArgType::INOUT, 4);
+    row.byte_offset = 0;
+    group.add(row, TensorArgType::NO_DEP, 4);
+    ASSERT_EQ(group.resources.size(), 1u);
+    const auto *envelope = group.resources.find(row.buffer.identity);
+    ASSERT_NE(envelope, nullptr);
+    EXPECT_EQ(envelope->bytes.begin, 0u);
+    EXPECT_EQ(envelope->bytes.end, 9u);
+    EXPECT_TRUE(envelope->write);
+    EXPECT_EQ(envelope->rank, -1);
+    ASSERT_EQ(group.dependencies.reads.size(), 2u);
+    ASSERT_EQ(group.dependencies.writes.size(), 1u);
+    EXPECT_EQ(group.dependencies.reads[0].view.byte_offset, 3u);
+    EXPECT_EQ(group.dependencies.writes[0].view.byte_offset, 8u);
+    EXPECT_FALSE(group.dependencies.reads[0].key == group.dependencies.reads[1].key);
+
+    GroupAccess first;
+    first.reads_collected = false;
+    first.add(row, TensorArgType::INOUT, 4);
+    EXPECT_TRUE(first.dependencies.reads.empty());
+    EXPECT_EQ(first.dependencies.writes.size(), 1u);
+
+    GroupAccess host;
+    row.buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    row.byte_offset = 5;
+    host.add(row, TensorArgType::INPUT, 4);
+    envelope = host.resources.find(row.buffer.identity);
+    ASSERT_NE(envelope, nullptr);
+    EXPECT_EQ(envelope->bytes.begin, 0u);
+    EXPECT_EQ(envelope->bytes.end, 12u);
+    EXPECT_FALSE(envelope->write);
 }
 
 TEST_F(OrchestratorFixture, SharedTemplateTracksNonzeroRankAndReleasesOnCancellation) {
@@ -866,6 +1103,57 @@ TEST_F(OrchestratorFixture, ScopeRegistersAndReleasesRef) {
     EXPECT_EQ(S(slot).state.load(), TaskState::CONSUMED);
 }
 
+// Two logical workers, one Group in flight. Only submission 33 changes.
+enum class FeedbackCase { ALL, SKIP_SINGLE, SKIP_GROUP };
+
+struct ResidentSpmdFeedback : OrchestratorFixture,
+                              ::testing::WithParamInterface<FeedbackCase> {};
+
+TEST_P(ResidentSpmdFeedback, ReleasesEachTemplateWhenItsScopeEnds) {
+    orch.scope_begin();
+    std::vector<TaskSlot> slots;
+    PosixShmHolder *first_block = nullptr;
+    for (int step = 1; step <= 512; ++step) {
+        orch.scope_begin();
+        std::weak_ptr<PosixShmHolder> lease;
+        const auto mode = step == 33 ? GetParam() : FeedbackCase::ALL;
+        TaskSlot slot;
+        if (mode == FeedbackCase::SKIP_SINGLE) {
+            slot = orch.submit_next_level(C(1), TaskArgs{}, cfg, 0).task_slot;
+        } else {
+            SpmdTaskArgs plan;
+            plan.scalars.emplace_back(static_cast<uint64_t>(step));
+            auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "9a805ff1");
+            ASSERT_TRUE(prepared);
+            auto feedback = mode == FeedbackCase::ALL ? std::make_shared<TaskCompletion>() : nullptr;
+            slot = orch.submit_local_spmd(C(3), *prepared, cfg, {}, feedback).task_slot;
+            auto &payload = S(slot).spmd_payload;
+            ASSERT_TRUE(payload);
+            lease = payload;
+            if (!first_block) first_block = payload.get();
+            ASSERT_EQ(payload.get(), first_block);
+        }
+        slots.push_back(slot);
+        finish_group(slot);
+        orch.scope_end();
+        ASSERT_TRUE(lease.expired()) << step;
+        // Mixed submissions cannot pin completed records across batches.
+        if (slots.size() > 32) EXPECT_EQ(allocator.slot_state(slots[slots.size() - 33]), nullptr) << step;
+        ASSERT_EQ(allocator.active_count(), 0) << step;
+    }
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+    ASSERT_TRUE(orch.run_done(run_id));
+    orch.release_run(run_id);
+    for (auto slot : slots)
+        EXPECT_EQ(allocator.slot_state(slot), nullptr);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Feedback, ResidentSpmdFeedback,
+    ::testing::Values(FeedbackCase::ALL, FeedbackCase::SKIP_SINGLE, FeedbackCase::SKIP_GROUP)
+);
+
 TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAndKeepsOldHandlesSatisfied) {
     orch.scope_begin();
     TaskHandle first, last;
@@ -883,7 +1171,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAndKeepsOldHandlesSatisfie
             first = last;
             old_result = done;
         }
-        finish_feedback_group(last.task_slot);
+        finish_group(last.task_slot);
         orch.scope_end();
         EXPECT_EQ(allocator.active_count(), 0);
         EXPECT_TRUE(tm.empty());
@@ -922,7 +1210,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopRetiresSingleMemberGroupsAndTheirSuccess
         if (step == 0) first = group;
         if (step == 32) single = group;
         if (step == 33) successor = group;
-        finish_feedback_group(group.task_slot);
+        finish_group(group.task_slot);
         orch.scope_end();
     }
     EXPECT_EQ(allocator.active_count(), 0);
@@ -951,7 +1239,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAfterSetupAndKeepsTheOuter
     auto initialized = std::make_shared<TaskCompletion>();
     const auto setup_group =
         orch.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, initialized);
-    finish_feedback_group(setup_group.task_slot);
+    finish_group(setup_group.task_slot);
     ASSERT_TRUE(initialized->wait(1.0));
 
     TaskHandle first;
@@ -965,7 +1253,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAfterSetupAndKeepsTheOuter
         );
         if (step == 0) first = group;
         ASSERT_EQ(S(group.task_slot).fanin_producers, std::vector<TaskSlot>{allocation});
-        finish_feedback_group(group.task_slot);
+        finish_group(group.task_slot);
         S(allocation).fanout_released.fetch_add(1);
         orch.scope_end();
     }
@@ -993,7 +1281,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopKeepsProducerUntilDependentGroupCancella
         auto group = orch.submit_next_level_group(
             C(40), {args, TaskArgs{}}, cfg, {0, 1}, {}, {}, std::make_shared<TaskCompletion>()
         );
-        finish_feedback_group(group.task_slot);
+        finish_group(group.task_slot);
         if (step == 24) {
             producer = group;
             auto input = single_tensor_args(0x888, TensorArgType::INPUT);
@@ -1035,7 +1323,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopRetiredPrefixCannotAuthorizeAnotherRun) 
         auto done = std::make_shared<TaskCompletion>();
         if (step == 0) first_done = done;
         last = orch.submit_next_level_group(C(40), {output, TaskArgs{}}, cfg, {0, 1}, {}, {}, done);
-        if (step < 32) finish_feedback_group(last.task_slot);
+        if (step < 32) finish_group(last.task_slot);
         orch.scope_end();
     }
     ASSERT_EQ(allocator.slot_state(0), nullptr);
@@ -1466,7 +1754,7 @@ TEST_F(OrchestratorFixture, FeedbackCannotBlockItsOwnOrAnEarlierSuccessFence) {
         const auto group = callback.get();
         orch.resolve_held_run(held, true);
         EXPECT_EQ(orch.dispatchable_run_id(), run_id);
-        finish_feedback_group(group.task_slot);
+        finish_group(group.task_slot);
         ASSERT_TRUE(orch.on_consumed(group.task_slot));
         EXPECT_TRUE(done->wait(std::nullopt));
         EXPECT_TRUE(orch.run_done(run_id));
@@ -1833,7 +2121,7 @@ TEST_F(OrchestratorFixture, AbandonBeforeCancelRecordsErrorFailsUndeliveredGroup
     auto delivered = std::make_shared<TaskCompletion>();
     orch.scope_begin();
     auto first = orch.submit_next_level_group(C(76), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, delivered);
-    finish_feedback_group(first.task_slot);
+    finish_group(first.task_slot);
     orch.scope_end();
     ASSERT_TRUE(delivered->wait(0.0));
     auto feedback = std::make_shared<TaskCompletion>();

@@ -26,12 +26,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -216,6 +218,13 @@ void WorkerEndpoint::control_remote_release_import(const RemoteBufferHandle &) {
 std::vector<uint8_t> WorkerEndpoint::control_remote_domain(remote_l3::ControlName, const std::vector<uint8_t> &) {
     throw_unsupported_control("control_remote_domain");
 }
+struct SpmdReference {
+    uint64_t block;
+    uint64_t generation;
+};
+static_assert(sizeof(SpmdReference) == 16);
+static_assert(std::is_trivially_copyable_v<SpmdReference> && std::is_standard_layout_v<SpmdReference>);
+
 // RAII guard for a POSIX shm segment: create on construction, unlink on
 // destruction. mmaps the region so the staged blob can be memcpy'd in
 // place; the mmap is released in the destructor as well. The shm is only
@@ -256,17 +265,37 @@ public:
     PosixShmHolder(const PosixShmHolder &) = delete;
     PosixShmHolder &operator=(const PosixShmHolder &) = delete;
 
-    void reserve_pages() {
+    template <typename Reclaim>
+    void reserve_pages(const char *operation, Reclaim reclaim) {
 #ifdef __linux__
         // A sparse tmpfs mapping can SIGBUS on the first store after ftruncate.
         int error = posix_fallocate(fd_, 0, static_cast<off_t>(size_));
-        if (error) throw std::runtime_error(std::string("SPMD staging: ") + std::strerror(error));
+        if (error == ENOSPC && reclaim()) error = posix_fallocate(fd_, 0, static_cast<off_t>(size_));
+        if (error) throw std::runtime_error(std::string(operation) + ": " + std::strerror(error));
 #endif
         ::close(fd_);
         fd_ = -1;
     }
 
+    void write_control(const void *payload, SpmdTemplatePool *templates) {
+        reserve_pages("control staging", [templates] {
+            return templates && templates->trim_idle();
+        });
+        std::memcpy(addr_, payload, size_);
+    }
+
+    void discard_template_pages() {
+#ifdef __linux__
+        // A child's cached mmap can outlive shm_unlink. Punch out the tmpfs
+        // pages while the old name is retired, even if that child stays idle.
+        // Filesystems without hole punching still use normal unlink cleanup.
+        (void)::madvise(addr_, size_, MADV_REMOVE);
+#endif
+    }
+
     size_t size() const { return size_; }
+    SpmdReference image{};
+    size_t image_bytes{0};
     void *addr() { return addr_; }
     const std::string &name() const { return name_; }
 
@@ -277,27 +306,123 @@ private:
     void *addr_{nullptr};
 };
 
-std::shared_ptr<PosixShmHolder> stage_spmd_template(
-    const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts, const std::string &token
+// Slot addresses in the deque stay stable when the sole builder grows
+// the pool. The final reader only returns its slot to the free list.
+struct SpmdTemplatePool::Storage {
+    struct Slot {
+        size_t index;
+        std::unique_ptr<PosixShmHolder> block;
+        Slot *next;
+    };
+    std::mutex mutex;
+    std::deque<Slot> slots;
+    Slot *free{nullptr};
+    uint64_t generation{0};
+    Stats stats;
+
+    std::pair<Slot *, bool> take(const std::string &token, size_t bytes) {
+        std::lock_guard<std::mutex> lk(mutex);
+        stats.created = false;
+        // Leave larger mappings available for other in-flight Groups.
+        Slot **best = nullptr;
+        for (auto **link = &free; *link; link = &(*link)->next) {
+            const auto &block = (*link)->block;
+            if (!block || block->size() < bytes || block->name().compare(3, 8, token, 0, 8) != 0) continue;
+            if (!best || block->size() < (*best)->block->size()) best = link;
+            if (block->size() == bytes) break;
+        }
+        if (best) {
+            auto *slot = *best;
+            *best = slot->next;
+            return {slot, true};
+        }
+        if (free) return {std::exchange(free, free->next), false};
+        return {&slots.emplace_back(Slot{slots.size(), nullptr, nullptr}), false};
+    }
+
+    void discard_locked(Slot &slot) {
+        if (!slot.block) return;
+        slot.block->discard_template_pages();
+        stats.bytes -= slot.block->size();
+        --stats.blocks;
+        slot.block.reset();
+    }
+
+    bool trim_idle(Slot *selected = nullptr) {
+        // A control thread can reclaim idle blocks concurrently with take().
+        // Only the builder can also discard the block it selected for growth.
+        std::lock_guard<std::mutex> lk(mutex);
+        const auto before = stats.blocks;
+        if (selected) discard_locked(*selected);
+        for (auto *idle = free; idle; idle = idle->next)
+            discard_locked(*idle);
+        return stats.blocks < before;
+    }
+
+    void install(Slot &slot, std::unique_ptr<PosixShmHolder> replacement) {
+        std::lock_guard<std::mutex> lk(mutex);
+        discard_locked(slot);
+        ++stats.blocks;
+        stats.bytes += replacement->size();
+        stats.created = true;
+        slot.block = std::move(replacement);
+    }
+};
+
+SpmdTemplatePool::Stats SpmdTemplatePool::stats() const {
+    const auto storage = std::atomic_load(&storage_);
+    if (!storage) return {};
+    std::lock_guard<std::mutex> lk(storage->mutex);
+    return storage->stats;
+}
+
+bool SpmdTemplatePool::trim_idle() {
+    const auto storage = std::atomic_load(&storage_);
+    return storage && storage->trim_idle();
+}
+
+std::shared_ptr<PosixShmHolder> SpmdTemplatePool::stage(
+    const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts, const std::string &token,
+    size_t bytes
 ) {
     // A killed nested L3 cannot unlink its templates. The root knows the
     // tree token and waits for this entire process group before cleanup.
     if (token.size() < 8 || token.find_first_not_of("0123456789abcdef") < 8) {
         throw std::invalid_argument("SPMD staging: missing or invalid worker namespace");
     }
-    static std::atomic<uint32_t> next{0};
-    char name[CTRL_SHM_NAME_BYTES];
-    const int n = std::snprintf(
-        name, sizeof(name), "sp-%.8s-g-%x-%x", token.c_str(), static_cast<unsigned>(::getpgrp()),
-        next.fetch_add(1, std::memory_order_relaxed)
-    );
-    if (n < 0 || static_cast<size_t>(n) >= sizeof(name)) {
-        throw std::runtime_error("SPMD staging: shm name overflow");
+    // Control calls can encounter memory pressure during the first submission.
+    if (!storage_) std::atomic_store(&storage_, std::make_shared<Storage>());
+    auto [slot, reuse] = storage_->take(token, bytes);
+    std::shared_ptr<Storage::Slot> lease(slot, [owner = storage_](Storage::Slot *s) mutable {
+        auto pool = std::move(owner);
+        std::lock_guard<std::mutex> lk(pool->mutex);
+        s->next = pool->free;
+        pool->free = s;
+    });
+
+    auto &block = slot->block;
+    // The unique name identifies a mapping across replacements of the same
+    // slot. A separate generation distinguishes rewrites of one mapping.
+    if (!reuse) {
+        static std::atomic<uint64_t> next{0};
+        char name[CTRL_SHM_NAME_BYTES];
+        const int n = std::snprintf(
+            name, sizeof(name), "sp-%.8s-g-%x-%llx", token.c_str(), static_cast<unsigned>(::getpgrp()),
+            static_cast<unsigned long long>(next.fetch_add(1, std::memory_order_relaxed))
+        );
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(name)) {
+            throw std::runtime_error("SPMD staging: shm name overflow");
+        }
+        auto replacement = std::make_unique<PosixShmHolder>(name, bytes, "SPMD staging");
+        replacement->reserve_pages("SPMD staging", [&] {
+            return storage_->trim_idle(slot);
+        });
+        storage_->install(*slot, std::move(replacement));
     }
-    auto payload = std::make_shared<PosixShmHolder>(name, spmd_wire_size(plan, count), "SPMD staging");
-    payload->reserve_pages();
-    write_spmd_wire(static_cast<uint8_t *>(payload->addr()), payload->size(), plan, count, contexts);
-    return payload;
+    block->image = {slot->index, ++storage_->generation};
+    block->image_bytes = bytes;
+    write_spmd_wire(static_cast<uint8_t *>(block->addr()), bytes, plan, count, contexts, block->image.generation);
+    return std::shared_ptr<PosixShmHolder>(lease, block.get());
 }
 
 std::vector<uint8_t> WorkerEndpoint::control_payload(uint64_t, const void *, size_t, double, bool) {
@@ -367,9 +492,10 @@ void validate_mailbox_region(const char *who, const void *mailbox, size_t mailbo
 
 LocalMailboxEndpoint::LocalMailboxEndpoint(
     int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-    bool supports_cohort_prepare
+    bool supports_cohort_prepare, SpmdTemplatePool *templates
 ) :
     mailbox_(mailbox),
+    templates_(templates),
     granted_sets_(granted_sets),
     child_pid_(child_pid) {
     // Before the resize, and before the memset below reaches the last entry:
@@ -1347,7 +1473,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         (granted_sets_ > 1 && state.pipeline_lease.slot_id >= granted_sets_)) {
         throw std::runtime_error("task frame has an invalid pipeline lease identity");
     }
-    const size_t blob_bytes = payload ? CTRL_SHM_NAME_BYTES : task_args_blob_size(state.args(dispatch.group_index));
+    const size_t blob_bytes =
+        payload ? CTRL_SHM_NAME_BYTES + sizeof(SpmdReference) : task_args_blob_size(state.args(dispatch.group_index));
     if (blob_bytes > MAILBOX_ARGS_CAPACITY) {
         throw std::runtime_error(
             "args blob exceeds mailbox capacity: need " + std::to_string(blob_bytes) + ", capacity " +
@@ -1443,7 +1570,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     store_entry_i32(&entry->state, static_cast<int32_t>(MailboxState::IDLE));
 
     // The frame carries the payload and the header that binds it to the entry.
-    const uint64_t template_bytes = payload ? payload->size() : 0;
+    const uint64_t template_bytes = payload ? payload->image_bytes : 0;
     std::memcpy(frame + MAILBOX_OFF_CALLABLE, &template_bytes, sizeof(template_bytes));
     std::memcpy(frame + MAILBOX_OFF_CONFIG, &state.config, sizeof(CallConfig));
     std::memcpy(frame + MAILBOX_OFF_PIPELINE_LEASE, &state.pipeline_lease, sizeof(PipelineSlotLease));
@@ -1456,6 +1583,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     if (payload) {
         std::memset(blob, 0, CTRL_SHM_NAME_BYTES);
         std::memcpy(blob, payload->name().data(), payload->name().size());
+        std::memcpy(blob + CTRL_SHM_NAME_BYTES, &payload->image, sizeof(payload->image));
     } else {
         write_blob(blob, state.args(dispatch.group_index));
     }
@@ -2070,7 +2198,7 @@ void WorkerManager::start(
             auto wt = std::make_unique<WorkerThread>();
             auto endpoint = std::make_unique<LocalMailboxEndpoint>(
                 entry.worker_id, entry.mailbox, entry.mailbox_bytes, entry.child_pid, entry.granted_sets,
-                entry.supports_cohort_prepare
+                entry.supports_cohort_prepare, templates_
             );
             wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
             wt->set_on_ended(on_ended);
@@ -2085,7 +2213,7 @@ void WorkerManager::start(
             auto wt = std::make_unique<WorkerThread>();
             auto endpoint = std::make_unique<LocalMailboxEndpoint>(
                 static_cast<int32_t>(next_level_threads_.size() + i), entries[i].mailbox, entries[i].mailbox_bytes,
-                entries[i].child_pid
+                entries[i].child_pid, 1, false, templates_
             );
             wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
             wt->set_on_ended(on_ended);
@@ -2526,7 +2654,7 @@ std::vector<uint8_t> LocalMailboxEndpoint::control_payload(
     } else {
         require_control_admission(retiring);
         auto staging = std::make_shared<PosixShmHolder>(make_shm_name(), payload_size);
-        std::memcpy(staging->addr(), payload, payload_size);
+        staging->write_control(payload, templates_);
         // Build the record before publication. It owns both the request identity and shm name.
         pending_payload_.emplace(PendingPayload{sub_cmd, {begin, begin + payload_size}, staging});
         std::memcpy(mbox() + MAILBOX_OFF_CALLABLE, &sub_cmd, sizeof(sub_cmd));
@@ -3199,7 +3327,7 @@ WorkerManager::broadcast_register_all(const void *blob_ptr, size_t blob_size, co
 
     std::string shm_name = make_shm_name();
     PosixShmHolder shm(shm_name, blob_size);
-    std::memcpy(shm.addr(), blob_ptr, blob_size);
+    shm.write_control(blob_ptr, templates_);
 
     // Fan out to every endpoint lane in parallel. Per-endpoint mailbox_mu_
     // is independent, so N control_register calls run concurrently — latency
@@ -3295,7 +3423,7 @@ std::vector<ControlResult> WorkerManager::broadcast_control_all(
         }
         shm_name = make_shm_name();
         shm = std::make_unique<PosixShmHolder>(shm_name, payload_size);
-        std::memcpy(shm->addr(), payload, payload_size);
+        shm->write_control(payload, templates_);
     }
 
     std::vector<std::thread> workers;

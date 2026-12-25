@@ -56,8 +56,22 @@
 class WorkerManager;
 class Scheduler;
 
-// The only way to obtain a shared group is to check the complete snapshot
-// before resource admission. Bindings can collect Host sources in the same pass.
+// Standalone snapshots collect both kinds of evidence because their Run is not known.
+struct GroupRequirements {
+    bool reads{true};
+    bool envelope{true};
+};
+
+// Admission covers every backing, including operands without DAG edges.
+struct GroupAccess {
+    TensorMap::Accesses dependencies;
+    BufferIndex<RunState::TensorResource> resources;
+    bool complete{true};
+    bool reads_collected{true};
+
+    void add(const Tensor &view, TensorArgType tag, int32_t target);
+};
+
 class LocalSpmdGroup {
 public:
     static std::optional<LocalSpmdGroup> prepare(
@@ -72,25 +86,31 @@ private:
     friend class Orchestrator;
     friend struct SpmdTaskArgsBuilder;
 
-    using HostVisitor = std::function<void(size_t, size_t, const BufferDescriptor &)>;
+    using BufferVisitor = std::function<void(size_t, size_t, int32_t, const BufferDescriptor &)>;
     static std::optional<LocalSpmdGroup> prepare_snapshot(
         std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
-        std::string token, const ChipCallable *chip, const HostVisitor &visit_host
+        std::string token, const ChipCallable *chip, const BufferVisitor &visit_buffer, GroupRequirements needs = {}
     );
 
     LocalSpmdGroup(
         std::shared_ptr<const SpmdTaskArgs> snapshot, std::vector<int32_t> targets, SpmdTaskArgs::Contexts rows,
-        std::string token
+        std::string token, size_t bytes
     ) :
         plan(std::move(snapshot)),
         workers(std::move(targets)),
         contexts(std::move(rows)),
-        shm_token(std::move(token)) {}
+        shm_token(std::move(token)),
+        wire_bytes(bytes) {}
 
     std::shared_ptr<const SpmdTaskArgs> plan;
     std::vector<int32_t> workers;
     SpmdTaskArgs::Contexts contexts;
     std::string shm_token;
+    size_t wire_bytes;
+    size_t descriptors{};
+    int64_t check_start{};
+    int64_t check_ns{};
+    GroupAccess access;
 };
 
 // ---------------------------------------------------------------------------
@@ -194,6 +214,8 @@ public:
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
     );
+
+    GroupRequirements group_requirements() const;
 
     SubmitResult submit_local_spmd(
         const CallableIdentity &callable, const LocalSpmdGroup &group, const CallConfig &config,
@@ -382,6 +404,8 @@ public:
     // Scheduler uses the same path after releasing the final dependency.
     void enqueue_ready(TaskSlot slot);
 
+    SpmdTemplatePool &spmd_pool() { return spmd_pool_; }
+
     void set_test_hook(std::function<void(OrchestratorTestPoint)> hook) { test_hook_ = std::move(hook); }
 
     // Deterministic observation seam for tests that must issue another submit
@@ -392,6 +416,7 @@ public:
 private:
     bool apply_admissible_depth_locked(uint32_t sets);
 
+    SpmdTemplatePool spmd_pool_;
     TensorMap *tensormap_ = nullptr;
     Ring *allocator_ = nullptr;
     Scope *scope_ = nullptr;

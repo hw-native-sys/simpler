@@ -46,6 +46,7 @@
 #include "../task_interface/call_config.h"
 #include "../task_interface/task_args_wire.h"
 #include "../worker/runtime_c_api.h"
+#include "buffer_index.h"
 
 // =============================================================================
 // TensorKey — compound key for TensorMap dependency tracking
@@ -196,10 +197,17 @@ struct RunState {
         TensorByteRange bytes{};
         int32_t rank{-1};
         bool write{true};
+
+        void include(const TensorResource &other) {
+            bytes.begin = std::min(bytes.begin, other.bytes.begin);
+            bytes.end = std::max(bytes.end, other.bytes.end);
+            write |= other.write;
+            if (rank != other.rank) rank = -1;
+        }
     };
     // Per-backing envelope bounds repeated authorization checks linearly in
     // the number of backings, not the number of submitted argument pairs.
-    std::unordered_map<CanonicalIdentity, TensorResource, CanonicalIdentityHash> tensor_resources;
+    BufferIndex<TensorResource> tensor_resources;
     std::vector<uint64_t> domain_resources;
     // Nonempty only for retained runs with one eligible callable per participating chip.
     std::vector<int32_t> ordered_chips;

@@ -56,6 +56,8 @@ ALLOWED = frozenset(
         "src/common/task_interface/task_args_wire.h",
         # L3 parent expansion produces ordinary wire TaskArgs before Group DAG insertion.
         "src/common/task_interface/spmd_task_args.h",
+        # Host Group and Run ledgers index the wire Buffer's CanonicalIdentity.
+        "src/common/hierarchical/buffer_index.h",
         # The host orchestrator — L3+ is where a Tensor is built and validated.
         "src/common/hierarchical/types.h",
         "src/common/hierarchical/orchestrator.h",

@@ -328,5 +328,6 @@ void Worker::close() {
     scheduler_.stop();
     manager_.stop();
     allocator_.shutdown();
+    orchestrator_.spmd_pool().clear();
     initialized_ = false;
 }

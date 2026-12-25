@@ -73,6 +73,7 @@ struct SpmdHeader {
     uint32_t members;
     uint32_t tensors;
     uint32_t scalars;
+    uint64_t generation;
 };
 static_assert(std::is_trivially_copyable_v<SpmdHeader> && std::is_standard_layout_v<SpmdHeader>);
 
@@ -239,11 +240,12 @@ SpmdExpander::~SpmdExpander() {
         thread.join();
 }
 
-size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count) {
+size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count, size_t *descriptors) {
     if (!count || count > INT32_MAX || plan.tensors.size() > INT32_MAX || plan.scalars.size() > INT32_MAX) {
         throw std::invalid_argument("invalid SPMD group or argument count");
     }
     size_t bytes = sizeof(SpmdHeader);
+    size_t tensors = 0;
     auto add = [&](size_t header, size_t width, size_t element) {
         if (header > SIZE_MAX - bytes || width > (SIZE_MAX - bytes - header) / element) {
             throw std::invalid_argument("SPMD template exceeds addressable size");
@@ -255,6 +257,7 @@ size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count) {
             throw std::invalid_argument("SPMD tensor count does not match group");
         }
         add(sizeof(TensorColumn), slot.sources.size(), sizeof(Tensor));
+        tensors += slot.sources.size();
     }
     for (size_t i = 0; i < plan.scalars.size(); ++i) {
         const auto &slot = plan.scalars[i];
@@ -263,23 +266,31 @@ size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count) {
         }
         add(sizeof(uint32_t), std::holds_alternative<uint64_t>(slot) ? 1 : count, sizeof(uint64_t));
     }
+    if (descriptors) *descriptors = tensors;
     return bytes;
 }
 
 void write_spmd_wire(
-    uint8_t *dst, size_t capacity, const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts
+    uint8_t *dst, size_t capacity, const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts,
+    uint64_t generation
 ) {
-    if (!dst || spmd_wire_size(plan, count) > capacity) throw std::invalid_argument("SPMD template does not fit");
-    auto put = [&dst](const auto *data, size_t n = 1) {
+    if (!dst || !count || count > INT32_MAX || plan.tensors.size() > INT32_MAX || plan.scalars.size() > INT32_MAX)
+        throw std::invalid_argument("invalid SPMD template or group size");
+    auto put = [&dst, &capacity](const auto *data, size_t n = 1) {
+        if (n > capacity / sizeof(*data)) throw std::invalid_argument("SPMD template does not fit");
+        capacity -= n * sizeof(*data);
         std::memcpy(dst, data, n * sizeof(*data));
         dst += n * sizeof(*data);
     };
     const auto members = static_cast<uint32_t>(count);
     const SpmdHeader header{
-        kSpmdMagic, members, static_cast<uint32_t>(plan.tensors.size()), static_cast<uint32_t>(plan.scalars.size())
+        kSpmdMagic, members, static_cast<uint32_t>(plan.tensors.size()), static_cast<uint32_t>(plan.scalars.size()),
+        generation
     };
     put(&header);
     for (const auto &slot : plan.tensors) {
+        if (slot.sources.size() != (slot.per_rank ? count : 1))
+            throw std::invalid_argument("SPMD tensor count does not match group");
         const TensorColumn column{
             slot.offset_bytes, slot.rank_stride_bytes, static_cast<uint32_t>(slot.sources.size()),
             slot.transfer ? static_cast<uint32_t>(*slot.transfer) : kDefaultTransfer
@@ -302,9 +313,10 @@ void write_spmd_wire(
     }
 }
 
-TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t count) {
+TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t count, uint64_t generation) {
     if (!src || rank >= count) throw std::invalid_argument("invalid SPMD rank or template");
     const auto header = consume<SpmdHeader>(src, size);
+    if (header.generation != generation) throw std::invalid_argument("stale SPMD template generation");
     if (header.magic != kSpmdMagic || header.members != count || header.tensors > INT32_MAX ||
         header.scalars > INT32_MAX || header.tensors > size / (sizeof(TensorColumn) + sizeof(Tensor)) ||
         header.scalars > size / (sizeof(uint32_t) + sizeof(uint64_t))) {

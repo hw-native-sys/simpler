@@ -24,8 +24,10 @@ void TensorMap::lookup_overlapping(
 void TensorMap::lookup_locked(
     RunId run_id, const TensorKey &key, const TensorFootprint &view, std::vector<TaskSlot> &out
 ) const {
-    auto it = map_.find(RunTensorKey{run_id, key});
-    if (it == map_.end()) return;
+    auto run = writers_.find(run_id);
+    if (run == writers_.end()) return;
+    auto it = run->second.find(key);
+    if (it == run->second.end()) return;
     for (const Entry &entry : it->second) {
         if (tensor_overlap(view, entry.view) != TensorOverlap::NONE) out.push_back(entry.producer);
     }
@@ -38,7 +40,7 @@ void TensorMap::insert(RunId run_id, TensorKey key, const TensorFootprint &view,
 }
 
 void TensorMap::insert_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, TaskSlot producer) {
-    std::vector<Entry> &entries = map_[RunTensorKey{run_id, key}];
+    std::vector<Entry> &entries = writers_[run_id][key];
     // A write leaves an earlier producer standing only for the bytes it does not reach, so an
     // entry it covers whole is dead and one it only reaches into is not. Dropping the latter too
     // would lose the dependency a consumer of those outside bytes must still take.
@@ -81,9 +83,12 @@ void TensorMap::drain_retirements() const {
 }
 
 void TensorMap::erase_owned(RunId run_id, TaskSlot owner, const std::vector<TensorKey> &keys) const {
+    auto run = writers_.find(run_id);
+    if (run == writers_.end()) return;
+    auto &writers = run->second;
     for (const auto &key : keys) {
-        auto it = map_.find(RunTensorKey{run_id, key});
-        if (it == map_.end()) continue;
+        auto it = writers.find(key);
+        if (it == writers.end()) continue;
         std::vector<Entry> &entries = it->second;
         size_t kept = 0;
         for (size_t i = 0; i < entries.size(); ++i) {
@@ -91,22 +96,30 @@ void TensorMap::erase_owned(RunId run_id, TaskSlot owner, const std::vector<Tens
             entries[kept++] = entries[i];
         }
         entries.resize(kept);
-        if (entries.empty()) map_.erase(it);
+        if (entries.empty()) writers.erase(it);
     }
+    if (writers.empty()) writers_.erase(run);
 }
 
 bool TensorMap::empty() const {
     std::lock_guard<std::mutex> lk(mu_);
     drain_retirements();
-    return map_.empty();
+    return writers_.empty();
+}
+
+bool TensorMap::empty(RunId run_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    drain_retirements();
+    return writers_.find(run_id) == writers_.end();
 }
 
 int32_t TensorMap::size() const {
     std::lock_guard<std::mutex> lk(mu_);
     drain_retirements();
     size_t total = 0;
-    for (const auto &bucket : map_) {
-        total += bucket.second.size();
+    for (const auto &run : writers_) {
+        for (const auto &bucket : run.second)
+            total += bucket.second.size();
     }
     return static_cast<int32_t>(total);
 }

@@ -49,14 +49,27 @@ enum class HostSpan : size_t {
     Complete,
     PostFenceRetirement,
     SchedulerLoop,
+    SpmdCheck,
+    SpmdStage,
+    SpmdDependencies,
     kCount,
 };
 
 namespace detail {
 
 inline constexpr std::array<const char *, static_cast<size_t>(HostSpan::kCount)> kHostSpanSuffixes = {
-    ".graph_build", ".submit",   ".register_dependencies", ".dispatch",       ".frame_submit",
-    ".activate",    ".complete", ".post_fence_retirement", ".scheduler_loop",
+    ".graph_build",
+    ".submit",
+    ".register_dependencies",
+    ".dispatch",
+    ".frame_submit",
+    ".activate",
+    ".complete",
+    ".post_fence_retirement",
+    ".scheduler_loop",
+    ".spmd_check",
+    ".spmd_stage",
+    ".spmd_dependencies",
 };
 
 /// The bound level word. Defaults to `node`: L3 is the only level that has ever

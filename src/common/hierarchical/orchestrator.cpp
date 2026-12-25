@@ -218,32 +218,59 @@ void Orchestrator::finalize_resources(RunState &run) {
     run.resource_sealed = true;
 }
 
-// L3 needs the exact footprint of each access but never the per-rank scalar
-// list. The shared form has one dependency list and selects views on demand.
+namespace {
+
+void merge_envelope(
+    BufferIndex<RunState::TensorResource> &resources, const CanonicalIdentity &id, const RunState::TensorResource &value
+) {
+    auto [entry, inserted] = resources.insert(id, value);
+    if (!inserted) entry->include(value);
+}
+
+bool record_resource(
+    BufferIndex<RunState::TensorResource> &resources, const Tensor &view, TensorArgType tag, int32_t target
+) {
+    const auto &d = view.buffer;
+    if (!d.nbytes || !d.identity.generation || d.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR))
+        return false;
+    // Host helpers can observe the entire backing, including bytes outside the view.
+    const auto origin = host_window_origin(d);
+    const auto bytes = d.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
+                           tensor_byte_range(view) :
+                           TensorByteRange{origin, origin + d.nbytes};
+    const bool write =
+        tag == TensorArgType::NO_DEP ? d.access != static_cast<uint8_t>(AccessMode::READ) : tag != TensorArgType::INPUT;
+    merge_envelope(resources, d.identity, {bytes, target, write});
+    return true;
+}
+
+TensorKey local_tensor_key(const BufferDescriptor &d, int32_t target) {
+    const auto hash = CanonicalIdentityHash{}(d.identity);
+    return d.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ? TensorKey::local_child(hash, target) :
+                                                                           TensorKey::local_host(hash);
+}
+
+}  // namespace
+
+void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target) {
+    if (complete && !record_resource(resources, view, tag, target)) complete = false;
+    if (tag == TensorArgType::NO_DEP || !view.buffer.nbytes) return;
+    if (!reads_collected && tag == TensorArgType::INPUT) return;
+    dependencies.add(local_tensor_key(view.buffer, target), tensor_footprint(view), tag, reads_collected);
+}
+
 struct Orchestrator::Inputs {
     const std::vector<TaskArgs> &args;
     const LocalSpmdGroup *spmd;
+    mutable int64_t merge_ns{};
 
     size_t size() const { return spmd ? spmd->workers.size() : args.size(); }
-    const TaskArgs &metadata(size_t rank) const { return args[spmd ? 0 : rank]; }
     size_t tensor_count() const {
         if (spmd) return spmd->plan->tensors.size() * size();
         size_t count = 0;
         for (const auto &member : args)
             count += member.tensor_count();
         return count;
-    }
-    int32_t tensor_count(size_t rank) const {
-        return spmd ? static_cast<int32_t>(spmd->plan->tensors.size()) : args[rank].tensor_count();
-    }
-    TensorArgType tag(size_t rank, int32_t i) const { return spmd ? spmd->plan->tensors[i].tag : args[rank].tag(i); }
-    const Tensor &tensor(size_t rank, int32_t i, Tensor &scratch) const {
-        if (!spmd) return args[rank].tensor(i);
-        const auto &column = spmd->plan->tensors[i];
-        const Tensor &src = column.sources[column.per_rank ? rank : 0];
-        if (!column.offset_bytes && !column.rank_stride_bytes) return src;
-        scratch = column.view(rank, size());
-        return scratch;
     }
 };
 
@@ -264,40 +291,29 @@ void Orchestrator::collect_run_resources(
         callable.target_namespace != TargetNamespace::LOCAL_CHIP || !remote_sidecars.empty()) {
         run->native_resources_complete = false;
     }
-    if (run->tensor_resources.empty() && inputs.size() > 1) run->tensor_resources.reserve(inputs.tensor_count());
+    auto &resources = run->tensor_resources;
+    if (inputs.spmd) {
+        const auto start = inputs.spmd->check_start ? simpler::host_trace::now_ns() : 0;
+        const auto &group = inputs.spmd->access;
+        if (!group.complete || !inputs.args.front().ccu_bindings().empty()) run->native_resources_complete = false;
+        if (resources.empty()) {
+            resources = group.resources;
+        } else {
+            for (const auto &[id, value] : group.resources)
+                merge_envelope(resources, id, value);
+        }
+        if (start) inputs.merge_ns = simpler::host_trace::now_ns() - start;
+        return;
+    }
+    if (resources.empty() && inputs.size() > 1) resources.reserve(inputs.tensor_count());
     for (size_t member = 0; member < inputs.size(); ++member) {
-        const auto &args = inputs.metadata(member);
+        const auto &args = inputs.args[member];
+        const int32_t target = member < worker_ids.size() ? worker_ids[member] : -1;
         if (!args.ccu_bindings().empty()) run->native_resources_complete = false;
-        for (int32_t i = 0; i < inputs.tensor_count(member); ++i) {
-            Tensor scratch;
-            const auto &tensor = inputs.tensor(member, i, scratch);
-            if (!inputs.spmd && args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
-            if (tensor.buffer.nbytes == 0 || tensor.buffer.identity.generation == 0 ||
-                tensor.buffer.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR)) {
+        for (int32_t i = 0; i < args.tensor_count(); ++i) {
+            if (args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
+            if (!record_resource(resources, args.tensor(i), args.tag(i), target))
                 run->native_resources_complete = false;
-                continue;
-            }
-            // Host descriptors can expose their backing to host-side helpers.
-            // Conservatively cover all of it; device tensors use stride-aware bounds.
-            const auto origin = host_window_origin(tensor.buffer);
-            auto bytes = tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
-                             tensor_byte_range(tensor) :
-                             TensorByteRange{origin, origin + tensor.buffer.nbytes};
-            const auto tag = inputs.tag(member, i);
-            bool write = tag != TensorArgType::INPUT;
-            if (tag == TensorArgType::NO_DEP) {
-                write = tensor.buffer.access != static_cast<uint8_t>(AccessMode::READ);
-            }
-            const int32_t rank = member < worker_ids.size() ? worker_ids[member] : -1;
-            auto [resource, inserted] =
-                run->tensor_resources.try_emplace(tensor.buffer.identity, RunState::TensorResource{bytes, rank, write});
-            if (!inserted) {
-                auto &existing = resource->second;
-                existing.bytes.begin = std::min(existing.bytes.begin, bytes.begin);
-                existing.bytes.end = std::max(existing.bytes.end, bytes.end);
-                existing.write = existing.write || write;
-                if (existing.rank != rank) existing.rank = -1;
-            }
         }
     }
 }
@@ -1240,11 +1256,8 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
                 }
             }
             for (const auto &[identity, left] : successor.tensor_resources) {
-                auto found = prior.tensor_resources.find(identity);
-                if (found != prior.tensor_resources.end()) {
-                    const auto &right = found->second;
-                    if ((left.write || right.write) && left.bytes.overlaps(right.bytes)) return false;
-                }
+                const auto *right = prior.tensor_resources.find(identity);
+                if (right && (left.write || right->write) && left.bytes.overlaps(right->bytes)) return false;
             }
         }
     }
@@ -1800,10 +1813,16 @@ std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare(
 
 std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
     std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
-    std::string token, const ChipCallable *chip, const HostVisitor &visit_host
+    std::string token, const ChipCallable *chip, const BufferVisitor &visit_buffer, GroupRequirements needs
 ) {
     const size_t count = workers.size();
     if (!plan || !count) throw std::invalid_argument("SpmdTaskArgs requires a plan and at least one worker");
+    const auto check_start = simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
+    GroupAccess access;
+    access.complete = needs.envelope;
+    access.reads_collected = needs.reads;
+    if (needs.envelope) access.resources.reserve(plan->tensors.size() * count);
+    if (needs.reads) access.dependencies.reads.reserve(plan->tensors.size() * count);
     for (size_t rank = 0; rank < count; ++rank) {
         for (size_t i = 0; i < plan->tensors.size(); ++i) {
             TensorTransfer request;
@@ -1823,15 +1842,30 @@ std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
                     );
                 }
             }
-            if (visit_host && (kind == BackendKind::POSIX_SHM || kind == BackendKind::SHARED_FD_SLICE))
-                visit_host(rank, i, view.buffer);
+            if (visit_buffer) visit_buffer(rank, i, workers[rank], view.buffer);
+            access.add(view, plan->tensors[i].tag, workers[rank]);
         }
     }
-    (void)spmd_wire_size(*plan, count);
+    size_t descriptors = 0;
+    const size_t bytes = spmd_wire_size(*plan, count, &descriptors);
     if (TASK_ARGS_BLOB_HEADER_SIZE + plan->tensors.size() * sizeof(Tensor) + plan->scalars.size() * sizeof(uint64_t) >
         MAILBOX_ARGS_CAPACITY)
         throw std::invalid_argument("args blob exceeds mailbox capacity");
-    return LocalSpmdGroup(std::move(plan), std::move(workers), std::move(contexts), std::move(token));
+    LocalSpmdGroup group(std::move(plan), std::move(workers), std::move(contexts), std::move(token), bytes);
+    group.descriptors = descriptors;
+    group.check_start = check_start;
+    group.check_ns = check_start ? simpler::host_trace::now_ns() - check_start : 0;
+    group.access = std::move(access);
+    return group;
+}
+
+GroupRequirements Orchestrator::group_requirements() const {
+    // The callback is the only producer. Concurrent consumption can remove
+    // writers but cannot add one or restore coverage after prefix retirement.
+    const auto run = current_building_run();
+    const bool reads = !tensormap_->empty(run->id);
+    std::lock_guard<std::mutex> registry(runs_mu_);
+    return {reads, run->retired.empty()};
 }
 
 SubmitResult Orchestrator::submit_local_spmd(
@@ -1976,7 +2010,8 @@ SubmitResult Orchestrator::build_task_slot(
 #if SIMPLER_HOST_STRACE
     const auto stage_start = spmd && simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
 #endif
-    auto payload = spmd ? stage_spmd_template(*spmd->plan, count, spmd->contexts, spmd->shm_token) : nullptr;
+    auto payload =
+        spmd ? spmd_pool_.stage(*spmd->plan, count, spmd->contexts, spmd->shm_token, spmd->wire_bytes) : nullptr;
 #if SIMPLER_HOST_STRACE
     const auto stage_ns = stage_start ? simpler::host_trace::now_ns() - stage_start : 0;
 #endif
@@ -1990,15 +2025,38 @@ SubmitResult Orchestrator::build_task_slot(
 
 #if SIMPLER_HOST_STRACE
     std::optional<simpler::host_trace::SpanScope> submit_trace;
+    uint64_t trace_callable_hash = 0;
     if (worker_type == WorkerType::NEXT_LEVEL && simpler::host_trace::enabled()) {
-        uint64_t trace_callable_hash = 0;
         std::memcpy(&trace_callable_hash, callable.digest.data(), sizeof(trace_callable_hash));
         std::ostringstream trace_attrs;
         trace_attrs << "run_id=" << run->id << " task_slot=" << slot << " group_index=" << (count == 1 ? 0 : -1)
                     << " group_size=" << count;
         if (spmd) {
-            trace_attrs << " spmd_template=1 spmd_stage_ns=" << stage_ns
-                        << " spmd_bytes=" << spmd_wire_size(*spmd->plan, count);
+            using namespace simpler::host_trace;
+            trace_attrs << " spmd_template=1 spmd_stage_ns=" << stage_ns << " spmd_bytes=" << spmd->wire_bytes;
+            // Each interval owns its attributes so the fixed Host Span record fits even for large Groups.
+            if (spmd->check_start) {
+                std::ostringstream attrs;
+                attrs << "task_slot=" << slot << " operands=" << inputs.tensor_count()
+                      << " descriptors=" << spmd->descriptors << " domains=" << spmd->contexts.size()
+                      << " envelopes=" << spmd->access.resources.size()
+                      << " reads=" << spmd->access.dependencies.reads.size()
+                      << " writes=" << spmd->access.dependencies.writes.size();
+                emit(
+                    host_span_name(HostSpan::SpmdCheck), run->id, trace_callable_hash, 0, spmd->check_start,
+                    spmd->check_ns, attrs.str().c_str()
+                );
+            }
+            if (stage_start) {
+                const auto stats = spmd_pool_.stats();
+                std::ostringstream attrs;
+                attrs << "task_slot=" << slot << " spmd_blocks=" << stats.blocks << " spmd_pool_bytes=" << stats.bytes
+                      << " spmd_created=" << stats.created;
+                emit(
+                    host_span_name(HostSpan::SpmdStage), run->id, trace_callable_hash, 0, stage_start, stage_ns,
+                    attrs.str().c_str()
+                );
+            }
         }
         if (target_worker_ids.size() == 1) trace_attrs << " worker_id=" << target_worker_ids.front();
         trace_attrs << " role=facade";
@@ -2041,7 +2099,22 @@ SubmitResult Orchestrator::build_task_slot(
     s.config = config;
     // Resolve the submitted views before moving their storage.
     std::vector<ProducerDependency> producers;
+#if SIMPLER_HOST_STRACE
+    const auto dep_start = stage_start ? simpler::host_trace::now_ns() : 0;
+#endif
     infer_deps(slot, inputs, target_worker_ids, remote_sidecars, producers, s.output_keys);
+#if SIMPLER_HOST_STRACE
+    if (dep_start) {
+        using namespace simpler::host_trace;
+        const auto duration = now_ns() - dep_start;
+        std::ostringstream attrs;
+        attrs << "task_slot=" << slot << " producers=" << producers.size() << " merge_locked_ns=" << inputs.merge_ns;
+        emit(
+            host_span_name(HostSpan::SpmdDependencies), run->id, trace_callable_hash, 1, dep_start, duration,
+            attrs.str().c_str()
+        );
+    }
+#endif
 
     // The slot owns either the explicit arguments or the shared template.
     std::vector<GroupMemberState> group_member_states;
@@ -2537,8 +2610,12 @@ void Orchestrator::infer_deps(
         explicit_dep_count_hint += static_cast<size_t>(args.explicit_dep_count());
     }
     // The callback is the only producer. A group's own writes are published after all reads.
-    const bool has_producers = tensor_count_hint && !tensormap_->empty();
-    const size_t hint = (has_producers ? tensor_count_hint : 0) + explicit_dep_count_hint;
+    const bool has_producers = tensor_count_hint && !tensormap_->empty(run_id);
+    // Never publish a snapshot without reads against an intervening writer.
+    if (has_producers && inputs.spmd && !inputs.spmd->access.reads_collected)
+        throw std::logic_error("SPMD preparation no longer matches the live writers");
+    const size_t reads = inputs.spmd ? inputs.spmd->access.dependencies.reads.size() : tensor_count_hint;
+    const size_t hint = (has_producers ? reads : 0) + explicit_dep_count_hint;
     if (hint) producer_indices.reserve(hint);
 
     auto add_unique_producer = [&](TaskSlot p, bool retain, bool device_only = false) {
@@ -2559,9 +2636,23 @@ void Orchestrator::infer_deps(
         }
     }
 
-    std::vector<TensorMap::Access> accesses;
-    accesses.reserve(tensor_count_hint);
-    size_t writes = 0;
+    auto resolve = [&](const TensorMap::Accesses &accesses) {
+        output_keys.reserve(output_keys.size() + accesses.writes.size());
+        tensormap_->resolve_task(
+            run_id, slot, accesses,
+            [&](TaskSlot producer, TensorAddressKind kind) {
+                add_unique_producer(producer, true, kind == TensorAddressKind::LOCAL_CHILD);
+            },
+            [&](const TensorKey &key) {
+                output_keys.push_back(key);
+                if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_OUTPUT_KEY_PREPARED);
+            }
+        );
+    };
+    if (inputs.spmd) return resolve(inputs.spmd->access.dependencies);
+
+    TensorMap::Accesses accesses;
+    if (has_producers) accesses.reads.reserve(tensor_count_hint);
 
     // Tag-driven dependency inference — mirrors L2
     // (src/a2a3/runtime/tensormap_and_ringbuffer/runtime/orchestrator.cpp
@@ -2574,12 +2665,11 @@ void Orchestrator::infer_deps(
     //   NO_DEP           → skip
     for (size_t g = 0; g < inputs.size(); ++g) {
         int32_t worker_id = (g < target_worker_ids.size()) ? target_worker_ids[g] : -1;
-        const TaskArgs &a = inputs.metadata(g);
-        for (int32_t i = 0; i < inputs.tensor_count(g); ++i) {
-            const TensorArgType tag = inputs.tag(g, i);
+        const TaskArgs &a = inputs.args[g];
+        for (int32_t i = 0; i < a.tensor_count(); ++i) {
+            const TensorArgType tag = a.tag(i);
             if (tag == TensorArgType::NO_DEP || (!has_producers && tag == TensorArgType::INPUT)) continue;
-            Tensor scratch;
-            const Tensor &r = inputs.tensor(g, i, scratch);
+            const Tensor &r = a.tensor(i);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one
             // key conflict only where their views intersect, which is what keeps two disjoint
@@ -2587,7 +2677,7 @@ void Orchestrator::infer_deps(
             // blocks whose bounding boxes interleave — independent.
             TensorFootprint view{};
             bool has_key = false;
-            if (const auto *storage = inputs.spmd ? nullptr : a.storage_reference(static_cast<size_t>(i))) {
+            if (const auto *storage = a.storage_reference(static_cast<size_t>(i))) {
                 CanonicalIdentityHash idh;
                 const auto identity = static_cast<uint64_t>(idh(storage->identity));
                 key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
@@ -2620,32 +2710,13 @@ void Orchestrator::infer_deps(
             }
             if (!has_key) {
                 if (r.buffer.nbytes == 0) continue;  // placeholder / null ref — nothing to track
-                // Key a local Tensor by its canonical identity alone, so every view of one backing
-                // lands on one key and no real dependency can hide behind a differing offset. The
-                // view geometry decides which of those candidates actually conflict.
-                CanonicalIdentityHash idh;
-                uint64_t k = idh(r.buffer.identity);
-                key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
-                          TensorKey::local_child(k, worker_id) :
-                          TensorKey::local_host(k);
+                key = local_tensor_key(r.buffer, worker_id);
                 view = tensor_footprint(r);
-                has_key = true;
             }
-            accesses.push_back({key, view, tag});
-            writes += tag_writes(tag);
+            accesses.add(key, view, tag);
         }
     }
-    output_keys.reserve(output_keys.size() + writes);
-    tensormap_->resolve_task(
-        run_id, slot, accesses,
-        [&](TaskSlot producer, TensorAddressKind kind) {
-            add_unique_producer(producer, true, kind == TensorAddressKind::LOCAL_CHILD);
-        },
-        [&](const TensorKey &key) {
-            output_keys.push_back(key);
-            if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_OUTPUT_KEY_PREPARED);
-        }
-    );
+    resolve(accesses);
 }
 
 // =============================================================================

@@ -44,8 +44,8 @@ TEST(SpmdWire, LogicalRankSelectsItsOwnSourcesAndContext) {
     const size_t bytes = spmd_wire_size(plan, 3);
     std::vector<uint8_t> storage(bytes + 1);
     auto *wire = storage.data() + 1;
-    write_spmd_wire(wire, bytes, plan, 3, {{1, 2, 3}, {50, 20, 10}});
-    const auto args = read_spmd_member(wire, bytes, 1, 3);
+    write_spmd_wire(wire, bytes, plan, 3, {{1, 2, 3}, {50, 20, 10}}, 99);
+    const auto args = read_spmd_member(wire, bytes, 1, 3, 99);
     ASSERT_EQ(args.tensor_count(), 2);
     EXPECT_EQ(args.tensor(0).buffer.identity.buffer_id, 4u);
     EXPECT_EQ(args.tensor(0).byte_offset, 24u);
@@ -58,31 +58,32 @@ TEST(SpmdWire, LogicalRankSelectsItsOwnSourcesAndContext) {
     EXPECT_EQ(args.scalar(0), 123u);
     EXPECT_EQ(args.scalar(1), 2u);
     EXPECT_EQ(args.scalar(2), 20u);
-    EXPECT_EQ(read_spmd_member(wire, bytes, 2, 3).tensor(0).byte_offset, 16u);
+    EXPECT_EQ(read_spmd_member(wire, bytes, 2, 3, 99).tensor(0).byte_offset, 16u);
 }
 
 TEST(SpmdWire, ValidatesOnlyTheSelectedTensorInEachColumn) {
     SpmdTaskArgs plan;
     plan.tensors.push_back({{host_view(0), host_view(1)}, true, TensorArgType::INPUT, std::nullopt, 0, 0, "in"});
     std::vector<uint8_t> wire(spmd_wire_size(plan, 2));
-    write_spmd_wire(wire.data(), wire.size(), plan, 2, {});
+    write_spmd_wire(wire.data(), wire.size(), plan, 2, {}, 9);
     // The final source descriptor belongs to rank 1.
     wire[wire.size() - sizeof(Tensor)] ^= 0xFF;
-    EXPECT_NO_THROW(read_spmd_member(wire.data(), wire.size(), 0, 2));
-    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 1, 2), std::invalid_argument);
+    EXPECT_NO_THROW(read_spmd_member(wire.data(), wire.size(), 0, 2, 9));
+    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 1, 2, 9), std::invalid_argument);
 }
 
 TEST(SpmdWire, RejectsInvalidEnvelopes) {
     SpmdTaskArgs plan;
     plan.scalars.emplace_back(std::vector<uint64_t>{7, 8});
     std::vector<uint8_t> wire(spmd_wire_size(plan, 2));
-    EXPECT_THROW(write_spmd_wire(wire.data(), wire.size() - 1, plan, 2, {}), std::invalid_argument);
-    write_spmd_wire(wire.data(), wire.size(), plan, 2, {});
-    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 2, 2), std::invalid_argument);
-    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 0, 1), std::invalid_argument);
-    EXPECT_THROW(read_spmd_member(wire.data(), wire.size() - 1, 0, 2), std::invalid_argument);
+    EXPECT_THROW(write_spmd_wire(wire.data(), wire.size() - 1, plan, 2, {}, 9), std::invalid_argument);
+    write_spmd_wire(wire.data(), wire.size(), plan, 2, {}, 9);
+    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 2, 2, 9), std::invalid_argument);
+    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 0, 1, 9), std::invalid_argument);
+    EXPECT_THROW(read_spmd_member(wire.data(), wire.size() - 1, 0, 2, 9), std::invalid_argument);
+    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 0, 2, 8), std::invalid_argument);
     wire[0] ^= 0xFF;
-    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 0, 2), std::invalid_argument);
+    EXPECT_THROW(read_spmd_member(wire.data(), wire.size(), 0, 2, 9), std::invalid_argument);
 }
 
 }  // namespace

@@ -1479,11 +1479,125 @@ class _TwoFrameLoopHarness:
                 payload.unlink()
 
 
+def _publish_template(harness, index, name, size, *, block=0, step=None):
+    step = index if step is None else step
+    harness.publish(
+        index,
+        step + 1,
+        run_id=5 + step,
+        generation=11 + step,
+        frame_index=0,
+        state=_IDLE,
+        group_index=index,
+        group_size=2,
+    )
+    offset = harness._frame_offset(0)
+    struct.pack_into("=Q", harness.buf, offset + worker_mod._OFF_CALLABLE, size)
+    start = offset + worker_mod._OFF_TASK_ARGS_BLOB
+    harness.buf[start : start + worker_mod._CTRL_SHM_NAME_BYTES] = name.encode().ljust(
+        worker_mod._CTRL_SHM_NAME_BYTES, b"\0"
+    )
+    struct.pack_into("=QQ", harness.buf, start + worker_mod._CTRL_SHM_NAME_BYTES, block, step + 1)
+    _mailbox_store_i32(harness.frame_state_addr(0), worker_mod._TASK_READY)
+
+
+@pytest.mark.parametrize("grow", [False, True])
+def test_chip_child_reuses_template_mapping_for_new_arguments(monkeypatch, grow):
+    harness = _TwoFrameLoopHarness()
+    template = SharedMemory(create=True, size=4096)
+    opened = []
+    attach = worker_mod.SharedMemoryAttachment.from_name
+
+    def track(name):
+        mapping = attach(name)
+        opened.append(mapping)
+        return mapping
+
+    monkeypatch.setattr(worker_mod.SharedMemoryAttachment, "from_name", track)
+    try:
+        harness.start()
+        for index in range(2):
+            if index and grow:
+                replacement = SharedMemory(create=True, size=8192)
+                template.close()
+                template.unlink()
+                template = replacement
+            wire = struct.pack("=4IQI2Q", 0x53504D44, 2, 0, 1, index + 1, 2, 17 + index, 41 + index)
+            assert template.buf is not None
+            template.buf[: len(wire)] = wire
+            _publish_template(harness, index, template.name, len(wire))
+            assert harness.cw.launched[index].wait(5.0)
+            assert harness.cw._runs[0].submission.args.scalar(0) == (17 if index == 0 else 42)
+            harness.cw.completed[index].set()
+            harness.wait_state(index, worker_mod._TASK_DONE)
+        assert len(opened) == (2 if grow else 1)
+        if grow:
+            assert opened[0].buf is None
+        assert opened[-1].buf is not None
+    finally:
+        harness.close()
+        template.close()
+        template.unlink()
+    assert opened[-1].buf is None
+
+
+@pytest.mark.parametrize("fail_first_open", [False, True])
+def test_chip_child_limits_template_mappings_and_remaps_evicted_blocks(monkeypatch, fail_first_open):
+    harness = _TwoFrameLoopHarness()
+    limit = 2 + worker_mod.MAILBOX_REQUEST_FRAMES  # The harness grants two run slots.
+    opened = []
+    counts = []
+    attach = worker_mod.SharedMemoryAttachment.from_name
+
+    def track(name):
+        counts.append(sum(mapping.buf is not None for mapping in opened))
+        mapping = attach(name)
+        opened.append(mapping)
+        return mapping
+
+    monkeypatch.setattr(worker_mod.SharedMemoryAttachment, "from_name", track)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(harness.close)
+        templates = []
+        for _ in range(limit + 1):
+            template = SharedMemory(create=True, size=64)
+            cleanup.callback(template.unlink)
+            cleanup.callback(template.close)
+            templates.append(template)
+        harness.start()
+        # Touch 0 again, so the next new block evicts 1. Reading 1 must reopen it.
+        blocks = [*range(limit), 0, limit, 1]
+        if fail_first_open:
+            blocks.insert(limit + 1, limit)
+        for step, block in enumerate(blocks):
+            template = templates[block]
+            if fail_first_open and step == limit + 1:
+                _publish_template(harness, 0, template.name + "_missing", 64, block=block, step=step)
+                harness.wait_state(0, worker_mod._TASK_FAILED)
+                assert opened[1].buf is None
+                continue
+            wire = struct.pack("=4IQI2Q", 0x53504D44, 2, 0, 1, step + 1, 2, step, 99)
+            assert template.buf is not None
+            template.buf[: len(wire)] = wire
+            harness.cw.launched[0].clear()
+            harness.cw.completed[0].clear()
+            _publish_template(harness, 0, template.name, len(wire), block=block, step=step)
+            assert harness.cw.launched[0].wait(5.0)
+            assert harness.cw._runs[0].submission.args.scalar(0) == step
+            harness.cw.completed[0].set()
+            harness.wait_state(0, worker_mod._TASK_DONE)
+        assert max(counts) < limit
+        assert [item.name for item in opened] == [item.name for item in templates] + [templates[1].name]
+        assert opened[0].buf is not None
+        assert opened[1].buf is None
+    assert all(item.buf is None for item in opened)
+
+
 @pytest.mark.parametrize("padded", [False, True], ids=["exact", "16KiB"])
-@pytest.mark.parametrize("fault", ["missing", "length", "decode"])
+@pytest.mark.parametrize("fault", ["missing", "length", "decode", "generation"])
 def test_chip_child_returns_failed_spmd_frame_before_reuse(monkeypatch, fault, padded):
     # One scalar column with distinct values for the two logical ranks.
-    wire = struct.pack("=5I2Q", 0x53504D44, 2, 0, 1, 2, 17, 41)
+    wire = struct.pack("=4IQI2Q", 0x53504D44, 2, 0, 1, 1, 2, 17, 41)
     template = SharedMemory(create=True, size=16 * 1024 if padded else len(wire))
     harness = _TwoFrameLoopHarness()
     ack_at_failure = []
@@ -1498,38 +1612,23 @@ def test_chip_child_returns_failed_spmd_frame_before_reuse(monkeypatch, fault, p
             ack_at_failure.append((ack(0), _mailbox_load_i32(harness.frame_state_addr(0))))
         _mailbox_store_i32(address, value)
 
-    def publish(index, name, size):
-        harness.publish(
-            index,
-            index + 1,
-            run_id=5 + index,
-            generation=11 + index,
-            frame_index=0,
-            state=_IDLE,
-            group_index=index,
-            group_size=2,
-        )
-        offset = harness._frame_offset(0)
-        struct.pack_into("=Q", harness.buf, offset + worker_mod._OFF_CALLABLE, size)
-        start = offset + worker_mod._OFF_TASK_ARGS_BLOB
-        harness.buf[start : start + worker_mod._CTRL_SHM_NAME_BYTES] = name.encode().ljust(
-            worker_mod._CTRL_SHM_NAME_BYTES, b"\0"
-        )
-        _mailbox_store_i32(harness.frame_state_addr(0), worker_mod._TASK_READY)
-
     try:
         assert template.buf is not None
         template.buf[: len(wire)] = wire
         monkeypatch.setattr(worker_mod, "_mailbox_store_i32", record_terminal)
         if fault == "missing":
-            publish(0, template.name + "_missing", len(wire))
+            _publish_template(harness, 0, template.name + "_missing", len(wire))
             reason = b"FileNotFoundError"
         elif fault == "length":
-            publish(0, template.name, template.size + 1)
+            _publish_template(harness, 0, template.name, template.size + 1)
             reason = b"Group template length exceeds shared memory capacity"
+        elif fault == "generation":
+            struct.pack_into("=Q", template.buf, 16, 77)
+            _publish_template(harness, 0, template.name, len(wire))
+            reason = b"stale SPMD template generation"
         else:
             template.buf[0] ^= 1
-            publish(0, template.name, len(wire))
+            _publish_template(harness, 0, template.name, len(wire))
             reason = b"invalid SPMD template header"
         harness.start()
         harness.wait_state(0, worker_mod._TASK_FAILED)
@@ -1539,7 +1638,8 @@ def test_chip_child_returns_failed_spmd_frame_before_reuse(monkeypatch, fault, p
         assert not harness.cw.prepare_identities
 
         template.buf[: len(wire)] = wire
-        publish(1, template.name, len(wire))
+        struct.pack_into("=Q", template.buf, 16, 2)
+        _publish_template(harness, 1, template.name, len(wire))
         assert harness.cw.launched[1].wait(5.0)
         assert (ack(0), ack(1)) == (1, 2)
         assert harness.cw._runs[0].submission.args.scalar(0) == 41
@@ -10389,7 +10489,9 @@ def test_open_callback_receives_group_completion_after_both_chips(spmd):
         if spmd:
             plan = SpmdTaskArgs()
             plan.add_scalar([17, 41])
-            group, _ = plan._local_group([0, 1], [], uuid4().hex, None)
+            group, _, _ = plan._local_group(
+                [0, 1], [], uuid4().hex, None, worker_mod.ProvenanceTable(), worker_mod._RunBufferUses(), None
+            )
             orch.submit_local_spmd(*chip, group, CallConfig(), [], completion=completion)
         else:
             members = [TaskArgs(), TaskArgs()]
