@@ -13495,6 +13495,9 @@ class Worker:
         self._fixed_memory_lock = threading.RLock()
         self._fixed_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
         self._fixed_allocations: dict[CanonicalIdentity, tuple[Buffer, CanonicalIdentity, int, int]] = {}
+        # First-fit only needs reservations from the same physical window.
+        # Its aliases share one identity, even across L3 device mappings.
+        self._fixed_by_window: dict[CanonicalIdentity, set[CanonicalIdentity]] = {}
         self._run_local_allocations: dict[CanonicalIdentity, _FixedPlacement] = {}
         self._fixed_memory_chips: set[int] = set()
         self._gm_source_references: dict = {}
@@ -14271,6 +14274,7 @@ class Worker:
             for allocation, *_ in self._fixed_allocations.values():
                 allocation.closed = True
             self._fixed_allocations.clear()
+            self._fixed_by_window.clear()
             self._run_local_allocations.clear()
             self._fixed_input_ranges.clear()
             self._gm_source_references.clear()
@@ -14539,11 +14543,15 @@ class Worker:
 
     def _fixed_intervals(self, window: FixedMemoryAddress, *, owner: _RunLocalMemory | None = None):
         """Return occupied [begin, end) pairs while holding _fixed_memory_lock."""
-        intervals = [
-            (offset, offset + size)
-            for _, origin, offset, size in self._fixed_allocations.values()
-            if origin == window.identity
-        ]
+        intervals = []
+        for identity in tuple(self._fixed_by_window.get(window.identity, ())):
+            allocation = self._fixed_allocations.get(identity)
+            if allocation is None:
+                # An interrupted release can leave a revoked identity in the index.
+                self._fixed_by_window[window.identity].discard(identity)
+                continue
+            _, _, offset, size = allocation
+            intervals.append((offset, offset + size))
         intervals.extend(
             (offset, offset + size) for origin, offset, size in self._fixed_input_ranges if origin == window.identity
         )
@@ -14614,6 +14622,7 @@ class Worker:
                         plan.offset,
                         plan.reserved,
                     )
+                    self._fixed_by_window.setdefault(plan.window.identity, set()).add(buffer.identity)
                     if owner is not None:
                         self._run_local_allocations[buffer.identity] = plan
             addresses = tuple(FixedMemoryAddress(buffer) for buffer in created)
@@ -14623,10 +14632,7 @@ class Worker:
         except BaseException:
             with self._child_prov_lock:
                 for buffer in created:
-                    self._drop_device_alloc(buffer.identity)
-                    self._fixed_allocations.pop(buffer.identity, None)
-                    self._run_local_allocations.pop(buffer.identity, None)
-                    buffer.closed = True
+                    self._drop_fixed_allocation_locked(buffer)
             raise
 
     def _free_fixed_local(self, worker_id: int, addresses) -> None:
@@ -14674,13 +14680,25 @@ class Worker:
                 self._require_fixed_memory_live()
                 self._revoke_fixed_locked(addresses)
 
+    def _drop_fixed_allocation_locked(self, buffer: Buffer) -> None:
+        """Revoke under the fixed-memory and provenance locks, including partial publications."""
+        identity = buffer.identity
+        self._drop_device_alloc(identity)
+        buffer.closed = True
+        self._run_local_allocations.pop(identity, None)
+        allocation = self._fixed_allocations.pop(identity, None)
+        if allocation is None:
+            return
+        origin = allocation[1]
+        identities = self._fixed_by_window.get(origin)
+        if identities is not None:
+            identities.discard(identity)
+            if not identities:
+                del self._fixed_by_window[origin]
+
     def _revoke_fixed_locked(self, addresses) -> None:
         for address in addresses:
-            buffer = address._window
-            self._drop_device_alloc(buffer.identity)
-            self._fixed_allocations.pop(buffer.identity)
-            self._run_local_allocations.pop(buffer.identity, None)
-            buffer.closed = True
+            self._drop_fixed_allocation_locked(address._window)
 
     def _release_run_locals(self, local: _RunLocalMemory, *, success: bool = False) -> None:
         # The completion hook runs before storage is reusable, including when
