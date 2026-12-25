@@ -28,6 +28,7 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
+from simpler.wse import SramBinding
 from simpler.wse._arena import build_hbg_callable
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -542,8 +543,15 @@ def test_hbg_partial_binding_rollback(worker, pool_program, failure):
     (block,) = memory.alloc_local([36], shape=(128,), dtype=DataType.UINT8)
     last = {"duplicate": (72, 512), "size": (36, 5), "capacity": (36, root.nbytes)}
     handle = _hbg_handle(worker, pool_program, ((72, 4096), last[failure]))
+    events = []
+    with SramBinding(worker) as batch:
+        batch.callback(events.append, "release")
     with pytest.raises(MemoryError if failure == "capacity" else ValueError):
-        worker.submit(handle, TaskArgs())
+        batch.launch(handle, TaskArgs(), before_submit=lambda: events.append("write"))
+    assert events == ["release"]
+    with SramBinding(worker) as retry:
+        pass
+    retry.close()
     reused = memory.alloc_local([72], shape=(4096,), dtype=DataType.UINT8)
     assert reused[0].base == memory.get_base_addr(coreid=72).base
     memory.free_local([block, *reused])
