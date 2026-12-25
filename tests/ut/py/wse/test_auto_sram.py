@@ -61,6 +61,65 @@ def test_local_allocation_contract(worker):
     memory.free_local([first, last, replacement])
 
 
+def test_local_intervals_track_cores_and_bound_input(worker):
+    memory = worker.device_memory()
+    a, b = (memory.get_base_addr(coreid=i) for i in (0, 72))
+    memory.bind_input((a + 128).tensor((64,), DataType.UINT8), shape=(64,), dtype=DataType.UINT8)
+    first = memory.alloc_local([0, 72], shape=(1,), dtype=DataType.UINT8)
+    second = memory.alloc_local([0, 72], shape=(129,), dtype=DataType.UINT8)
+    assert second[0].base == a.base + 256
+    assert second[1].base == b.base + 128
+    memory.free_local(first)
+    replacement = _allocate(memory, 72, 1)
+    assert replacement.base == b.base
+    memory.free_local([replacement, *second])
+    assert worker._fixed_intervals(a) == [(128, 192)]
+    assert not worker._fixed_intervals(b)
+    assert not worker._fixed_by_window
+
+
+def test_local_index_rolls_back_partial_publication(worker, monkeypatch):
+    memory = worker.device_memory()
+    roots = [memory.get_base_addr(coreid=i) for i in (0, 72)]
+
+    class Interrupted(dict):
+        def __setitem__(self, key, value):
+            if self:
+                raise RuntimeError("second allocation failed")
+            super().__setitem__(key, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_fixed_allocations", Interrupted())
+        with pytest.raises(RuntimeError, match="second allocation failed"):
+            memory.alloc_local([0, 72], shape=(33,), dtype=DataType.UINT8)
+        assert not worker._fixed_allocations
+        assert not worker._fixed_by_window
+    blocks = memory.alloc_local([0, 72], shape=(33,), dtype=DataType.UINT8)
+    assert [block.base for block in blocks] == [root.base for root in roots]
+    memory.free_local(blocks)
+
+
+def test_local_index_recovers_after_interrupted_release(worker, monkeypatch):
+    memory = worker.device_memory()
+
+    class Interrupted(dict):
+        def pop(self, key, *default):
+            record = super().pop(key, *default)
+            if key == block.identity:
+                raise KeyboardInterrupt
+            return record
+
+    monkeypatch.setattr(worker, "_fixed_allocations", Interrupted())
+    block = _allocate(memory, 72, 128)
+    base = block.base
+    with pytest.raises(KeyboardInterrupt):
+        memory.free_local([block])
+    replacement = _allocate(memory, 72, 128)
+    assert replacement.base == base
+    memory.free_local([replacement])
+    assert not worker._fixed_by_window
+
+
 def test_local_batch_rolls_back(worker):
     memory = worker.device_memory()
     root = memory.get_base_addr(coreid=36)
@@ -451,12 +510,14 @@ def test_run_local_submission_rollback(worker, pool_program, monkeypatch, failur
         worker.submit(handle, TaskArgs()).wait(timeout=30)
     if failure in ("unknown", "wait"):
         assert seen[0].identity in worker._fixed_allocations
+        assert worker._fixed_by_window
         with pytest.raises(RuntimeError, match="unconfirmed"):
             worker.device_memory().free_local(seen)
     else:
         with pytest.raises(ValueError, match="closed"):
             _ = seen[0].base
         assert not worker._fixed_allocations
+        assert not worker._fixed_by_window
 
 
 @pytest.mark.parametrize("refused", [False, True])
