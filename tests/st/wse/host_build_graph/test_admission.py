@@ -209,6 +209,9 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
         "explicit_core_0 accepted",
+        "truncated_urma_table rejected",
+        "missing_urma_port rejected",
+        "incomplete_urma_port rejected",
         "truncated_descriptor rejected",
         "truncated_calendar_rows rejected",
         "wrong_calendar_core rejected",
@@ -234,6 +237,9 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
         "single_thread_sync_start rejected",
         "premature_after_control rejected",
     ], result.stderr
+    assert "invalid WSE descriptor table" in result.stderr
+    assert "missing WSE URMA port" in result.stderr
+    assert "incomplete WSE URMA port" in result.stderr
     assert "core=0 section=block_queue" in result.stderr
     assert "invalid WSE calendar Block task=0 block=1 core=0 tick=0" in result.stderr
     assert "duplicate WSE calendar Block task=0 block=0 core=0 tick=1" in result.stderr

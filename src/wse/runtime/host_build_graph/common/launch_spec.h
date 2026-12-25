@@ -16,6 +16,7 @@
 #include "wse/chip_arg_limits.h"
 #include "wse/collective_group.h"
 #include "wse/group_types.h"
+#include "wse/urma_types.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "kernel_mode.h"
 
@@ -67,6 +68,7 @@ struct WseOrchOps : OrchOps {
     simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
     const std::vector<wse::SramAllocation> *sram{};  // Borrowed for the Host orchestration call.
     void (*bind_sram)(OrchContext *, int32_t);
+    void (*register_urma_window)(OrchContext *, const wse::UrmaRegistration &);
     simpler::hbg::Tensor (*tensor)(OrchContext *, uint32_t, const TensorCreateInfo &, DepMode);
     TaskOutputTensors (*submit_comm)(OrchContext *, const CoreTaskArgs &, const WseCommSpec &);
 };

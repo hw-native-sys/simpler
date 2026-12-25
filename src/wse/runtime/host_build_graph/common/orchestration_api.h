@@ -27,6 +27,12 @@ static inline void rt_wse_bind_sram(int32_t external_tensors) {
     if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->bind_sram(ctx, external_tensors);
 }
 
+// Declare a run-scoped range of this Device's application SRAM or home GM for URMA.
+static inline void rt_wse_register_urma_window(const wse::UrmaRegistration &region) {
+    auto *ctx = current_orch_context();
+    if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->register_urma_window(ctx, region);
+}
+
 // Views derived from the returned logical root retain its identity until binding.
 static inline simpler::hbg::Tensor
 rt_wse_tensor(uint32_t core, const TensorCreateInfo &info, DepMode mode = DepMode::AUTO) {

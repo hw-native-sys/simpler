@@ -374,8 +374,8 @@ for independent invocations and asymmetric offsets.
 
 Rebuild and deploy the Runtime, orchestration libraries, PE Executor and kernels
 together. Start a fresh Worker with the new binaries and replace any cached
-callables. The launch descriptor includes the kernel thread mode and remote
-collective members.
+callables. The launch descriptor includes the kernel thread mode, remote
+collective members and the optional URMA window table.
 Each counter slot needs eight bytes for the arrival and target words.
 
 WSE registration checks the orchestration entry, context binding and cleanup
