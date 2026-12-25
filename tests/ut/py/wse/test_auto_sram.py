@@ -608,3 +608,46 @@ def test_hbg_completion_report(worker, pool_program, tmp_path, monkeypatch, corr
     recycled = _allocate(memory, 72, 4096)
     assert recycled.base == root.base + 384
     memory.free_local([late, fixed, scratch, recycled])
+
+
+@pytest.mark.parametrize(
+    "start, size, stride, expected",
+    [
+        (0, 1, 1, 128),
+        (0, 511, 1, 512),
+        (0, 512, 1, 512),
+        (0, 513, 1, 640),
+        (384, 2, 128, 640),  # Protect both endpoints and the stride gap.
+        (512, 1, 1, 0),  # The entire pool fits before this view.
+    ],
+)
+def test_run_local_excludes_own_window_view(worker, pool_program, start, size, stride, expected):
+    memory = worker.device_memory()
+    root = memory.get_base_addr(coreid=72)
+    offsets = []
+
+    def bind(run, snapshot, _config):
+        (block,) = run.alloc_local([72], shape=(512,), dtype=DataType.UINT8)
+        offsets.append(block.base - root.base)
+        snapshot.add_tensor(block.tensor((512,), DataType.UINT8), TensorArgType.INOUT)
+        return snapshot
+
+    binary, child = pool_program
+    program = ChipCallable.build(
+        signature=[ArgDirection.INOUT, ArgDirection.INOUT],
+        func_name="aicpu_orchestration_entry",
+        binary=binary,
+        children=[(0, child)],
+    )
+    handle = worker.register(_LocalProgram(program, bind))
+    view = (root + start).tensor((size,), DataType.UINT8, strides=(stride,))
+    for tensor in (view, root.tensor((root.nbytes,), DataType.UINT8), root.tensor((128,), DataType.UINT8)):
+        args = TaskArgs()
+        args.add_tensor(tensor, TensorArgType.INOUT)
+        if tensor.shapes[0] == root.nbytes:
+            with pytest.raises(MemoryError, match="Core 72"):
+                worker.submit(handle, args)
+        else:
+            worker.submit(handle, args).wait(timeout=30)
+        assert not worker._run_local_allocations
+    assert offsets == [expected, 128]

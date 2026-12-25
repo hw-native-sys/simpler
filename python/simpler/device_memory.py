@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .buffer import Buffer, FixedMemoryAddress
+    from .buffer import Buffer, CanonicalIdentity, FixedMemoryAddress
     from .task_interface import CallConfig, ChipCallable, TaskArgs
     from .worker import Worker
 
@@ -37,6 +37,8 @@ class _RunLocalMemory:
     worker: Worker
     blocks: list[FixedMemoryAddress] = field(default_factory=list)
     on_success: Callable[[], None] | None = None
+    # Spans of unallocated window views already in this submission's arguments.
+    external_ranges: dict[CanonicalIdentity, list[tuple[int, int]]] = field(default_factory=dict)
 
     def alloc_local(self, cores, *, shape, dtype):
         return self.worker._alloc_fixed_local(0, cores, None, shape, dtype, owner=self)
