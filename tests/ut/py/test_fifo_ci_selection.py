@@ -23,9 +23,9 @@ _ROOT = Path(__file__).resolve().parents[3]
 _FIFO = "tests/st/a2a3/host_build_graph/worker_async_fifo"
 
 
-def _collect_fifo_nodes(*selection):
+def _collect_fifo_nodes(*selection, platform="a2a3"):
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", _FIFO, "--collect-only", "--platform", "a2a3", "-q", *selection],
+        [sys.executable, "-m", "pytest", _FIFO, "--collect-only", "--platform", platform, "-q", *selection],
         cwd=_ROOT,
         capture_output=True,
         text=True,
@@ -114,3 +114,18 @@ def test_default_subtask_callable_preserves_signals_in_fresh_process(tmp_path):
     finally:
         fifo._SUB_ENTERED.clear()
         fifo._SUB_RELEASE.clear()
+
+
+def test_a5_peer_reads_require_local_fabric_only_for_local_allocations():
+    forms = ("group", "single", "spmd")
+    prefix = f"{_FIFO}/test_mpi_retained_peer.py"
+    local = _collect_fifo_nodes("--manual", "only", "-m", "direct_mpi and requires_capability", platform="a5")
+    assert local == [
+        f"{prefix}::{name}[a5-{form}]"
+        for name in ("test_mpi_same_domain_peer_enqueue_and_result", "test_mpi_two_root_requests_one_subtree")
+        for form in forms
+    ]
+    remote = _collect_fifo_nodes("--manual", "only", "--level", "4", "-m", "not requires_capability", platform="a5")
+    assert remote == [
+        f"{prefix}::test_mpi_same_domain_peer_network1[{first}-{second}]" for first in forms for second in forms
+    ]

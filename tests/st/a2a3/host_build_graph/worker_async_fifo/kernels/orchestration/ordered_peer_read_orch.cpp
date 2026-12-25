@@ -19,6 +19,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     // The L2 observer replaces its control marker with 1 (A) or 2 (B).
     // Without the observer the marker is invalid. Never forward it to the AIV.
     const auto phase = args.scalar(1);

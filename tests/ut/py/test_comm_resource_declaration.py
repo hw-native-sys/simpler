@@ -187,13 +187,16 @@ def test_ordered_activation_requires_retained_resources_without_a_declaration(pl
         "dispatched",
         "unbound",
         "mixed",
+        "borrowed",
+        "foreign-owner",
         "outside-request",
         "tm",
     ],
 )
-def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case):
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case, platform):
     runtime = "tensormap_and_ringbuffer" if case == "tm" else "host_build_graph"
-    worker = Worker(WorkerSpec(3), platform="a2a3", runtime=runtime)
+    worker = Worker(WorkerSpec(3), platform=platform, runtime=runtime)
     topology = SimpleNamespace(controller_level=4 if case in {"nested", "dispatched"} else 3)
     worker._mpi_direct_session = SimpleNamespace(topology=topology)
     worker._mpi_direct_worker_ids = [0, 1]
@@ -202,14 +205,15 @@ def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case
     resources = _RunResources()
     resources.requires_ordered_cleanup = case == "cleanup"
     source = AddressSpace.HOST if case == "host" else AddressSpace.DEVICE
+    owner = b"other-id" if case == "foreign-owner" else worker._owner_instance_id
     domain = CommDomainHandle(
         name="tp",
         workers=(0, 1),
         domain_id=71,
         generation=2,
-        ref=CommDomainRef(worker._owner_instance_id, 71, 2),
+        ref=CommDomainRef(owner, 71, 2),
         retain_after_run=True,
-        _release_fn=lambda _h: None,
+        _release_fn=None if case == "borrowed" else lambda _h: None,
         memory_source=source,
     )
     domain._config = DomainConfig.capture(

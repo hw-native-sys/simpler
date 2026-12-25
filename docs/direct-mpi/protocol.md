@@ -508,7 +508,7 @@ launch. A deferred launch consumes its authorization, so a second
 LAUNCH for the same token is invalid. The executor consumes commands
 and acknowledges retirement in order.
 
-For [ordered A3 Direct MPI domain activation](../comm-domain.md#declaring-domains-for-early-enqueue),
+For [ordered A3 and A5 Direct MPI domain activation](../comm-domain.md#declaring-domains-for-early-enqueue),
 the controller checks that both adjacent runs pin the same domain generation
 and target the same chips. It waits for all predecessor acceptances and
 all successor native preparations before sending `TASK_LAUNCH`. A receipt

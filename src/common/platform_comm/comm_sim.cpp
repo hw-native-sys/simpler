@@ -842,12 +842,16 @@ extern "C" int comm_global_domain_prepare(
 
     std::string identity =
         std::to_string(static_cast<unsigned long long>(domain_id)) + ":" + std::to_string(domain_rank);
-    std::string shm_name = make_shm_name(static_cast<uint32_t>(getpid()), hash_id(identity.c_str()));
-    if (shm_name.empty() || shm_name.size() > COMM_GLOBAL_DOMAIN_HANDLE_BYTES) {
-        return -1;
+    std::string shm_name;
+    int fd = -1;
+    for (uint32_t attempt = 0; attempt < 64; ++attempt) {
+        const auto candidate = attempt == 0 ? identity : identity + ":" + std::to_string(attempt);
+        shm_name = make_shm_name(static_cast<uint32_t>(getpid()), hash_id(candidate.c_str()));
+        if (shm_name.empty() || shm_name.size() > COMM_GLOBAL_DOMAIN_HANDLE_BYTES) return -1;
+        fd = shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+        // A name held by an earlier process with a reused PID is not ours to remove.
+        if (fd >= 0 || errno != EEXIST) break;
     }
-
-    int fd = shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) {
         const int error = errno;
         std::fprintf(

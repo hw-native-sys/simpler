@@ -53,10 +53,10 @@ def _fabric(devices):
     return families, "A2" not in families
 
 
-def _probe_devices(script, label, devices):
+def _probe_devices(script, label, devices, *args):
     probe = Path(__file__).with_name(script)
     result = subprocess.run(
-        [sys.executable, str(probe), *map(str, devices)], capture_output=True, text=True, timeout=30, check=False
+        [sys.executable, str(probe), *args, *map(str, devices)], capture_output=True, text=True, timeout=30, check=False
     )
     if result.returncode:
         raise RuntimeError(f"{label} probe failed for {devices}: {result.stderr}")
@@ -68,6 +68,14 @@ def _probe_devices(script, label, devices):
     if not isinstance(values, list) or len(values) != len(devices):
         raise RuntimeError(f"Invalid {label} results for {devices}: {values!r}")
     return values
+
+
+def _a5_fabric(devices):
+    pods = _probe_devices("probe_host_link.py", "A5 SuperPoD", devices, "--superpod")
+    if any(type(pod) is not int or not -1 <= pod <= 0xFFFFFFFF for pod in pods):
+        raise RuntimeError(f"Invalid A5 SuperPoD IDs for {devices}: {pods!r}")
+    _record_probe("superpod_id", devices, pods)
+    return pods, len(set(pods)) == 1 and 0 <= pods[0] < 0xFFFFFFFF
 
 
 def host_sdma_capabilities(devices):
@@ -100,6 +108,7 @@ def _host_urma_read(devices):
 # Exact coverage exceptions. Runtime diagnostics belong in the test output.
 REQUIREMENTS = {
     "a3_fabric": Requirement("a2a3", "Direct MPI device domains require A3 Fabric on all allocated devices", _fabric),
+    "a5_fabric": Requirement("a5", "Direct MPI device domains require a shared valid A5 SuperPoD", _a5_fabric),
     "fabric_export": Requirement(
         "a2a3", "L4 Device domains require Fabric V2 handle export (ACL_ERROR_RT_FEATURE_NOT_SUPPORT)", _fabric
     ),
