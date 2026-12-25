@@ -465,9 +465,36 @@ private:
 // write_blob; the child decodes with read_blob. There is no separate
 // dispatch carrier struct — the slot itself is the dispatch state.
 
-struct TaskSlotState {
-    std::atomic<TaskState> state{TaskState::FREE};
+// Filled once in the reserved ring node, then transferred by id. Dispatch
+// borrows these arguments until every published endpoint has drained.
+struct TaskSubmission {
     RunId run_id{INVALID_RUN_ID};
+    // Exact worker id for each member, or empty for an untargeted SUB task.
+    std::vector<int32_t> target_worker_ids;
+
+    int32_t target_worker_id(int32_t i) const { return target_worker_ids.at(static_cast<size_t>(i)); }
+
+    std::shared_ptr<TaskCompletion> completion;
+
+    // --- Task data (stored on parent heap, lives until slot CONSUMED) ---
+    WorkerType worker_type{WorkerType::NEXT_LEVEL};
+    // Stable callable identity submitted by the parent. Child-local integer
+    // execution slots stay private to the target process.
+    CallableIdentity callable{};
+    CallConfig config{};  // NEXT_LEVEL diagnostics and calendar PGO mode
+
+    // Local CHIP templates share one immutable payload. Other submissions
+    // carry a single TaskArgs or one explicit TaskArgs per group member.
+    std::shared_ptr<PosixShmHolder> spmd_payload;
+    TaskArgs task_args;
+    std::vector<TaskArgs> task_args_list;
+    bool is_group_{false};
+    RemoteTaskArgsSidecar remote_sidecar;
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars;
+};
+
+struct TaskSlotState : TaskSubmission {
+    std::atomic<TaskState> state{TaskState::FREE};
     PipelineSlotLease pipeline_lease{};
     // The preceding Group on these chips. Only a real Device edge retains it.
     TaskSlot queued_after{INVALID_SLOT};
@@ -505,11 +532,6 @@ struct TaskSlotState {
     // --- TensorMap keys registered by this task (for cleanup on CONSUMED) ---
     std::vector<TensorKey> output_keys;
 
-    // Exact worker id for each member, or empty for an untargeted SUB task.
-    std::vector<int32_t> target_worker_ids;
-
-    int32_t target_worker_id(int32_t i) const { return target_worker_ids.at(static_cast<size_t>(i)); }
-
     // --- Producer tasks this task depends on (for deferred release) ---
     // When this task reaches COMPLETED, the Scheduler releases one fanout ref
     // on each producer — mirroring L2's "deferred release: walk fanin" step.
@@ -524,24 +546,6 @@ struct TaskSlotState {
     // and reads the consumer list under one acquisition, so a consumer that
     // sees FAILED while wiring itself in also sees the reason.
     std::string failure_message;
-    std::shared_ptr<TaskCompletion> completion;
-
-    // --- Task data (stored on parent heap, lives until slot CONSUMED) ---
-    WorkerType worker_type{WorkerType::NEXT_LEVEL};
-    // Stable callable identity submitted by the parent. Child-local integer
-    // execution slots stay private to the target process.
-    CallableIdentity callable{};
-    CallConfig config{};  // NEXT_LEVEL diagnostics and calendar PGO mode
-
-    // Local CHIP templates share one immutable payload. Other submissions
-    // carry a single TaskArgs or one explicit TaskArgs per group member.
-    std::shared_ptr<PosixShmHolder> spmd_payload;
-    TaskArgs task_args;
-    std::vector<TaskArgs> task_args_list;
-    bool is_group_{false};
-    RemoteTaskArgsSidecar remote_sidecar;
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars;
-
     // Runtime-owned OUTPUT slabs live in the Worker's HeapRing and are
     // reclaimed implicitly by Ring::release(slot) — no per-slot
     // munmap is needed. See docs/orchestrator.md §8b.

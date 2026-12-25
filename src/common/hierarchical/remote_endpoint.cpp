@@ -631,19 +631,15 @@ bool RemoteL3Endpoint::stage_command(
 
 bool RemoteL3Endpoint::group_prepared() {
     auto &p = pending_task_;
-    if (!p.group) return true;
-    std::lock_guard<std::mutex> lock(p.group->group_mu);
-    if (p.group->group_failed) {
+    if (!p.preparation.attached()) return true;
+    if (p.group_failed->load(std::memory_order_acquire)) {
         // This member has not published a TASK. A peer's rejection does not poison its command lane.
         p.stage.error = "peer failed during Host preparation";
         p.stage.phase = p.stage.ownership == StageOwnership::ADOPTED ? StagePhase::RELEASE : StagePhase::FINISHED;
         return false;
     }
-    if (!p.arrived && p.group->pending_host_prepares > 0) {
-        --p.group->pending_host_prepares;
-        p.arrived = true;
-    }
-    return p.group->pending_host_prepares == 0;
+    p.preparation.arrive();
+    return !p.preparation.waiting();
 }
 
 namespace {
@@ -830,8 +826,12 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
         pending_task_.host_writebacks = std::move(host_writebacks);
         if (!stage.imports.empty()) stage.phase = StagePhase::IMPORT;
         pending_task_.stage = std::move(stage);
-        if (slot->is_group() && slot->remote_sidecar_for(0).prepare_host) pending_task_.group = slot;
-        if (!pending_task_.group && pending_task_.stage.phase == StagePhase::TASK) (void)try_post_pending_task();
+        if (slot->is_group() && slot->remote_sidecar_for(0).prepare_host) {
+            pending_task_.preparation.attach(slot->pending_host_prepares);
+            pending_task_.group_failed = &slot->group_failed;
+        } else if (pending_task_.stage.phase == StagePhase::TASK) {
+            (void)try_post_pending_task();
+        }
         return;
     }
     if (pending_task_.occupied || command_lane_.in_flight()) {

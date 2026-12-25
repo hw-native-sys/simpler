@@ -25,6 +25,8 @@
 
 namespace {
 
+thread_local const Scheduler *current_scheduler = nullptr;
+
 bool is_failure(EndpointOutcome outcome) {
     return outcome == EndpointOutcome::TASK_FAILURE || outcome == EndpointOutcome::ENDPOINT_FAILURE;
 }
@@ -163,7 +165,18 @@ void Scheduler::stop() {
 // Endpoint completion callback
 // =============================================================================
 
+bool Scheduler::on_scheduler_thread() const noexcept { return current_scheduler == this; }
+
 void Scheduler::worker_done(WorkerCompletion completion) {
+    if (!on_scheduler_thread() && running()) {
+        post_completion(std::move(completion), CompletionKind::MEMBER);
+        return;
+    }
+    // A synchronous rejection must stop publication of the remaining members.
+    finish_member(std::move(completion));
+}
+
+void Scheduler::finish_member(WorkerCompletion completion) {
     TaskSlotState &s = *cfg_.ring->slot_state(completion.task_slot);
     bool failure_reported = is_failure(completion.outcome);
     if (failure_reported && cfg_.on_task_failed_cb) {
@@ -223,7 +236,7 @@ void Scheduler::worker_done(WorkerCompletion completion) {
 
             if (s.group_terminal_count.load(std::memory_order_acquire) < group_size) {
                 if (failure_reported && index == s.group_first_failure_index) {
-                    post_completion(std::move(completion), /*terminal=*/false);
+                    post_completion(std::move(completion), CompletionKind::FAILURE);
                     return;
                 }
                 lk.unlock();
@@ -260,13 +273,13 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         cfg_.manager->request_peer_cancel(s.run_id);
     }
 
-    post_completion(std::move(completion), /*terminal=*/true);
+    post_completion(std::move(completion), CompletionKind::TERMINAL);
 }
 
-void Scheduler::post_completion(WorkerCompletion result, bool terminal) {
+void Scheduler::post_completion(WorkerCompletion result, CompletionKind kind) {
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
-        completion_queue_.push({std::move(result), terminal});
+        completion_queue_.push({std::move(result), kind});
     }
     completion_cv_.notify_one();
 }
@@ -281,10 +294,16 @@ uint64_t Scheduler::drain_completions() {
             event = std::move(completion_queue_.front());
             completion_queue_.pop();
         }
-        if (event.terminal) {
-            on_task_complete(event.result);
-        } else {
+        switch (event.kind) {
+        case CompletionKind::MEMBER:
+            finish_member(std::move(event.result));
+            break;
+        case CompletionKind::FAILURE:
             poison_task(event.result.task_slot, event.result.error_message);
+            break;
+        case CompletionKind::TERMINAL:
+            on_task_complete(event.result);
+            break;
         }
         ++drained;
     }
@@ -303,6 +322,7 @@ void Scheduler::notify_ready() {
 // =============================================================================
 
 void Scheduler::run() {
+    current_scheduler = this;
     if (cfg_.transport_progress) cfg_.transport_progress->scheduler_started();
     uint64_t observed_wake_generation = 0;
 #if SIMPLER_HOST_STRACE
@@ -406,6 +426,7 @@ void Scheduler::run() {
         if (cfg_.transport_progress) cfg_.transport_progress->post();
     }
     if (cfg_.transport_progress) cfg_.transport_progress->scheduler_stopped();
+    current_scheduler = nullptr;
 }
 
 // =============================================================================
@@ -470,7 +491,7 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
     }
 
     if (s.delivered_consumer != INVALID_SLOT) {
-        post_completion({s.delivered_consumer, 0, EndpointOutcome::SUCCESS, {}}, /*terminal=*/true);
+        post_completion({s.delivered_consumer, 0, EndpointOutcome::SUCCESS, {}}, CompletionKind::TERMINAL);
     }
     try_consume(slot);
 
@@ -654,12 +675,19 @@ void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, 
     // Retrying here after that callback starts can duplicate a partially
     // published completion. The callback contract is the same non-throwing
     // contract used by ordinary endpoint completions.
+    std::string owned_error;
     if (prepared) {
-        worker->dispatch_prepared(dispatch);
+        worker->dispatch_prepared(dispatch, &owned_error);
     } else if (active_prepare) {
-        worker->dispatch_active_prepared(dispatch);
+        worker->dispatch_active_prepared(dispatch, &owned_error);
     } else {
-        worker->dispatch(dispatch);
+        worker->dispatch(dispatch, &owned_error);
+    }
+    if (owned_error.empty() || (!prepared && worker->caps().kind != WorkerEndpointKind::LOCAL_MAILBOX)) return;
+    auto &task = *cfg_.ring->slot_state(dispatch.task_slot);
+    if (task.is_group() && task.worker_type == WorkerType::NEXT_LEVEL) {
+        std::lock_guard<std::mutex> lk(task.group_mu);
+        task.record_group_failure_locked(dispatch.group_index, std::move(owned_error));
     }
 }
 
