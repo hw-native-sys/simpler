@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from typing import Literal
 
-from ._worker_tree import resolve_hosts
+from ._worker_tree import resolve_hosts, validate_local_ips
 from .worker_level import WorkerLevel
 
 _Kind = Literal["worker", "sub"]
@@ -94,26 +94,18 @@ class WorkerSpec:
         if self.worker_id is not None:
             raise ValueError("a root Worker has no parent to assign a worker_id")
         # An explicit offline root can describe a machine other than this one.
-        if self.host is None or local_root:
-            root_host, hosts = resolve_hosts(_declared_hosts(self), self.host)
+        if self.host is not None and not local_root:
+            root_host = self.host
         else:
-            root_host, hosts = self.host, {}
-        if local_root:
-            local_ips = {ip for ip, host in hosts.items() if host == root_host}
-            # The loopback fallback for a purely local tree is not a declared interface.
-            if self.host is not None or not IPv4Address(root_host).is_loopback:
-                local_ips.add(root_host)
-            if len(local_ips) > 1:
-                raise ValueError(
-                    f"Worker tree uses multiple local IP addresses ({', '.join(sorted(local_ips))}). "
-                    "Use one IP address per physical host and omit host on same-host children."
-                )
+            root_host, local = resolve_hosts(_declared_hosts(self), self.host)
+            if local_root:
+                if self.host is not None and self.host not in local:
+                    raise ValueError(f"root host {self.host} must be a local address of the application process")
+                validate_local_ips(local | {root_host})
         devices: set[tuple[str, int]] = set()
 
         def visit(spec: WorkerSpec, level: int, parent_host: str, worker_id: int | None) -> WorkerTopology:
-            host = parent_host
-            if spec.host is not None and not IPv4Address(spec.host).is_loopback:
-                host = hosts.get(spec.host, spec.host)
+            host = parent_host if spec.host is None else spec.host
             rank = None
             if spec.device_id is not None:
                 if (host, spec.device_id) in devices:

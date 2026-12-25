@@ -12,7 +12,7 @@
 | `kind` | `"worker"` by default. `"sub"` declares a CPU leaf for Python tasks. Only a Worker can be the root. |
 | `name` | Optional nonempty string unique among all direct siblings, across both kinds. |
 | `worker_id` | Optional non-negative int32 logical ID, unique within a parent and kind. Omit at the root. |
-| `host` | Unicast IPv4 address in dotted decimal notation without leading zeros. An omitted or loopback child address inherits its direct parent's address. |
+| `host` | Unicast IPv4 address in dotted decimal notation without leading zeros. A child inherits its direct parent's address only when `host` is omitted. |
 | `device_id` | Non-negative int32 device number, required only on L2 Workers. Each host and device pair has one owner. |
 | `children` | Ordered sequence of declarations. Schedulers can mix both kinds or have only SubWorkers. L2 Workers and SubWorkers are leaves. |
 
@@ -45,11 +45,15 @@ assert [node.worker_id for node in standalone.children] == [1, 1, 0, 0]
 assert standalone["cpu"].level == standalone["chip"].level == 2
 ```
 
-With an explicit root address, resolution accepts example addresses without checking local network interfaces. With no root address, a local tree uses `127.0.0.1`. For a cross-host tree the OS routing table supplies the local source address without sending packets. Specify the root address if a route is missing or routes disagree.
+`spec.resolve()` preserves every explicit address. With an explicit root address, it skips local interface checks so you can resolve a tree offline.
+
+If you omit the root address, a local tree uses its single declared address. It defaults to `127.0.0.1` only when the entire tree omits `host`. For a cross-host tree, the OS routing table supplies the source address for the remote hosts without sending packets. Specify the root address if a route is missing or routes disagree.
 
 Use one IPv4 address per physical host throughout a Worker tree. Omit `host` on a child that runs on its parent's machine. For a child on another machine, specify that machine's address. Each `(host, device_id)` pair must be unique, so different machines can use the same device number.
 
-`Worker(spec)` rejects multiple addresses for the local machine before checking device ownership or choosing a transport, even for different devices. The runtime cannot tell whether two remote addresses belong to the same machine. Keep each remote host's address consistent across subtrees.
+`Worker(spec)` checks the tree against the IPv4 addresses assigned to the application host before checking device ownership or choosing a transport. Any one of the host's addresses can serve as the root, including a secondary address. Using two addresses for that host is an error even if the device numbers differ.
+
+During startup, each Direct MPI rank checks that its declared IPv4 address is assigned to its machine and that the entire tree uses only one address for that machine. A misplaced rank reports its rank number and the declared address. If two subtrees use different addresses for the same remote host, the rank reports both addresses. Either error stops startup before the MPI join. Each process can check only the network interfaces visible to it.
 
 ## Host CPUs for local A5 chip processes
 

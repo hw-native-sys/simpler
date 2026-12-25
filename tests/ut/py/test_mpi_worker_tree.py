@@ -108,8 +108,9 @@ def test_compact_l3_subworker_ids_follow_local_devices(first, second):
     assert [child.worker_id for child in topology.worker_topology(1).subworkers] == [2, 3]
 
 
-def test_host_grouping_preserves_declaration_order_and_parent():
+def test_host_grouping_preserves_declaration_order_and_parent(monkeypatch):
     root, peer = "192.0.2.10", "192.0.2.20"
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [root])
     spec = WorkerSpec(
         4,
         name="pod",

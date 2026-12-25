@@ -9,9 +9,11 @@
 
 import base64
 import json
+import socket
 import struct
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,7 +28,7 @@ from simpler.mpi_direct_cleanup import (
     _RankCleanupReporter,
     _RankFailureDrain,
 )
-from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV
+from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, _gate_recv, _gate_send
 from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
 
 
@@ -96,6 +98,64 @@ def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
         worker._close_framework.assert_called_once()
         assert receiver.failure and "fatal device error" in receiver.failure
         assert ledger.snapshot()[1].cleanup == "succeeded"
+
+
+_ROOT, _OWN, _OTHER = "192.0.2.10", "192.0.2.20", "192.0.2.21"
+
+
+@pytest.mark.parametrize("launcher_rank", [0, 1], ids=["chip", "cpu"])
+@pytest.mark.parametrize(
+    ("hosts", "local", "expected_error"),
+    [
+        pytest.param((_ROOT, _OWN, _OTHER), [_OWN, _OTHER], "one IP address per physical host", id="aliases"),
+        pytest.param((_ROOT, _OWN, _OTHER), ["192.0.2.30"], "not assigned", id="no-match"),
+        pytest.param((_ROOT, _OWN, _OTHER), [_ROOT], "not assigned", id="controller-only"),
+        pytest.param((_ROOT, _OWN, _OTHER), [_OTHER], "not assigned", id="other-rank-only"),
+        pytest.param((_ROOT, _OWN, _OTHER), [_OWN], None, id="own-address"),
+        pytest.param((_ROOT, "127.0.0.2", _OTHER), [_ROOT], "not assigned", id="unassigned-child"),
+        pytest.param((_OWN, _OWN, _OWN), [_OTHER], "not assigned", id="single-host"),
+        pytest.param(("host-a", "host-b", "host-c"), [_OWN], None, id="hostnames"),
+    ],
+)
+def test_executor_checks_all_hosts_before_mpi_join(monkeypatch, launcher_rank, hosts, local, expected_error):
+    root, own, other = hosts
+    chip, cpu = (own, other) if launcher_rank == 0 else (other, own)
+    topology = MpiDirectTopology.from_dict(
+        build_l3_mpi_topology(root, [(chip, 0)], subworkers=[(7, cpu)], platform="a2a3sim", comm_profile="sim")
+    )
+    manifest = topology.runtime_manifest(42)
+    manifest.update(external_controller=True, startup_timeout_s=5, session_timeout_s=5)
+    data = base64.urlsafe_b64encode(json.dumps(manifest).encode()).decode()
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: local)
+    monkeypatch.setenv(MPI_DIRECT_STARTUP_TOKEN_ENV, "token")
+    monkeypatch.setattr(runtime_mod, "_launcher_rank", lambda: launcher_rank)
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        host, port = listener.getsockname()
+        rank = pool.submit(runtime_mod.run_runtime, data, "", startup_host=host, startup_port=port)
+        with listener.accept()[0] as peer:
+            deadline = time.monotonic() + 5
+            report = _gate_recv(peer, deadline)
+            # Stop at the gate before admitting any device.
+            _gate_send(peer, {"token": "token", "state": "failed", "error": "stop at gate", "cleanup_timeout_s": 5})
+            assert _gate_recv(peer, deadline)["state"] == "cleaned"
+        if expected_error:
+            assert report["state"] == "failed"
+            error = str(report["error"])
+            assert own in error
+            if expected_error == "one IP address per physical host":
+                assert other in error and root not in error
+            else:
+                assert f"rank {launcher_rank + 1}" in error
+            with pytest.raises(ValueError, match=expected_error):
+                rank.result(timeout=5)
+        else:
+            assert report["state"] == "ready"
+            with pytest.raises(RuntimeError, match="stop at gate"):
+                rank.result(timeout=5)
 
 
 @pytest.mark.parametrize("resources_remain", [False, True])

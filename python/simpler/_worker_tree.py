@@ -15,7 +15,6 @@ import socket
 import sys
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from ipaddress import IPv4Address
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -199,8 +198,6 @@ def resolve_launch_plan(spec: WorkerSpec, config: dict[str, Any]) -> tuple[Worke
     health_timeout = config.get("health_timeout_s") or config["session_timeout_s"]
     if config.get("heartbeat_interval_s", 0) >= health_timeout:
         raise ValueError("heartbeat_interval_s must be shorter than the effective health_timeout_s")
-    if spec.host is not None and not IPv4Address(spec.host).is_loopback and _source_address(spec.host) != spec.host:
-        raise ValueError(f"root host {spec.host} must be a local address of the application process")
     plan = WorkerPlan.resolve(spec, config)
     mode = _select_launch_mode(plan, config.get("transport", "auto"), platform_declared)
     if mode != "local":
@@ -211,30 +208,46 @@ def resolve_launch_plan(spec: WorkerSpec, config: dict[str, Any]) -> tuple[Worke
     return plan, mode
 
 
-def _source_address(peer: str) -> str | None:
+def _source_address(peer: str, field: str) -> str:
     """Ask the kernel for the route's source address without sending a packet."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
             probe.connect((peer, 9))
-        except OSError:
-            return None
+        except OSError as exc:
+            raise ValueError(f"cannot select a route to {peer}. Set {field} explicitly") from exc
         return str(probe.getsockname()[0])
+
+
+def local_worker_ips(hosts: set[str]) -> set[str]:
+    """A route to a local secondary address may use the primary address as its source."""
+    if not hosts:
+        return set()
+    from _task_interface import _local_ipv4_addresses  # noqa: PLC0415
+
+    return hosts.intersection(_local_ipv4_addresses())
+
+
+def validate_local_ips(ips: set[str]) -> None:
+    if len(ips) > 1:
+        raise ValueError(
+            f"Worker tree uses multiple local IP addresses ({', '.join(sorted(ips))}). "
+            "Use one IP address per physical host and omit host on same-host children."
+        )
 
 
 def resolve_hosts(
     addresses: Iterable[str | None], root: str | None = None, *, field: str = "host"
-) -> tuple[str, dict[str, str]]:
-    """Select a single local source and map local interface aliases to it."""
-    routes = {
-        ip: _source_address(ip)
-        for ip in dict.fromkeys(addresses)
-        if ip is not None and ip != root and not IPv4Address(ip).is_loopback
-    }
-    if root is None:
-        sources = {source for ip, source in routes.items() if ip != source}
-        if None in sources:
-            raise ValueError(f"cannot select a route to every remote host. Set {field} explicitly")
-        if len(sources) > 1:
-            raise ValueError(f"remote hosts use different local addresses. Set {field} explicitly")
-        root = next(iter(sources), None) or "127.0.0.1"
-    return root, {ip: root if source == ip else ip for ip, source in routes.items()}
+) -> tuple[str, set[str]]:
+    """Return the root address and the declared addresses assigned to this machine."""
+    declared = {ip for ip in addresses if ip is not None}
+    local = local_worker_ips(declared)
+    if root is not None:
+        return root, local
+    remote = declared - local
+    if not remote:
+        validate_local_ips(local)
+        return next(iter(local), "127.0.0.1"), local
+    sources = {_source_address(ip, field) for ip in remote}
+    if len(sources) > 1:
+        raise ValueError(f"remote hosts use different local addresses. Set {field} explicitly")
+    return sources.pop(), local

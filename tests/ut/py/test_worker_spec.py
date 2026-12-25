@@ -15,7 +15,8 @@ from ipaddress import IPv4Address
 from unittest.mock import Mock
 
 import pytest
-from simpler import WorkerSpec, WorkerTopology, _worker_tree
+from _task_interface import _local_ipv4_addresses
+from simpler import Worker, WorkerSpec, WorkerTopology, _worker_tree
 from simpler.startup_artifacts import StartupArtifactSpec
 
 
@@ -42,7 +43,7 @@ def test_mixed_tree_keeps_declaration_order_and_ranks_by_logical_id():
             worker_id=key,
             host=host,
             children=[
-                WorkerSpec(2, name="chip", device_id=device, host="127.0.0.1"),
+                WorkerSpec(2, name="chip", device_id=device),
                 WorkerSpec(kind="sub", name="cpu"),
                 WorkerSpec(2, name="peer_chip", device_id=device + 1, host=peer, worker_id=0),
                 WorkerSpec(kind="sub", name="peer_cpu", host=peer, worker_id=0),
@@ -132,61 +133,81 @@ def test_reject_noncanonical_host_even_with_a_permissive_ipv4_parser(monkeypatch
         WorkerSpec(2, host="192.0.2.01", device_id=0)
 
 
+def test_native_local_ipv4_addresses():
+    addresses = _local_ipv4_addresses()
+    assert "127.0.0.1" in addresses
+    assert all(str(IPv4Address(ip)) == ip for ip in addresses)
+
+
 def test_omitted_root_host_uses_routes_to_nested_nodes(monkeypatch):
     home, peer, alias = "192.0.2.10", "192.0.2.20", "192.0.2.11"
     children = [WorkerSpec(kind="sub", host=alias), WorkerSpec(kind="sub", host=peer)]
     spec = WorkerSpec(4, children=[WorkerSpec(3, children=children)])
     probe = Mock()
     monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
-    probe.getsockname.side_effect = [(alias, 0), (home, 0)]
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [home, alias])
+    probe.getsockname.return_value = (home, 0)
     tree = spec.resolve()
     assert tree.host == home
-    assert [c.host for c in tree.workers[0].subworkers] == [home, peer]
+    assert [c.host for c in tree.workers[0].subworkers] == [alias, peer]
 
-    probe.getsockname.side_effect = [(alias, 0), (home, 0)]
+    probe.connect.assert_called_once_with((peer, 9))
     with pytest.raises(ValueError, match="one IP address per physical host"):
-        _worker_tree.resolve_launch_plan(spec, {})
+        Worker(spec)
 
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub", host=ip) for ip in (peer, "192.0.2.30")])
     probe.getsockname.side_effect = [(home, 0), (alias, 0)]
     with pytest.raises(ValueError, match="different local addresses"):
         spec.resolve()
 
 
-def test_implicit_loopback_default_is_not_a_second_local_address(monkeypatch):
+def test_omitted_root_uses_the_only_declared_local_address(monkeypatch):
     home, alias = "192.0.2.10", "192.0.2.11"
-    probe = Mock()
-    monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [home, alias])
     local = WorkerSpec(kind="sub", host=home)
-    probe.getsockname.return_value = (home, 0)
     plan, mode = _worker_tree.resolve_launch_plan(WorkerSpec(3, children=[local]), {"transport": "mailbox"})
     assert mode == "local"
-    assert plan.topology.subworkers[0].host == plan.topology.host
+    assert plan.topology.subworkers[0].host == plan.topology.host == home
 
-    probe.getsockname.side_effect = [(home, 0), (alias, 0)]
     spec = WorkerSpec(3, children=[local, WorkerSpec(kind="sub", host=alias)])
     with pytest.raises(ValueError, match="one IP address per physical host"):
-        _worker_tree.resolve_launch_plan(spec, {})
+        Worker(spec)
 
 
 @pytest.mark.parametrize("device", [0, 1])
-def test_explicit_root_rejects_multiple_local_addresses_only_at_launch(monkeypatch, device):
-    home, alias = "192.0.2.10", "192.0.2.11"
+@pytest.mark.parametrize("alias", ["192.0.2.11", "127.0.0.1"])
+def test_explicit_root_rejects_multiple_local_addresses_only_at_launch(monkeypatch, device, alias):
+    home = "192.0.2.10"
     local = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
     other = WorkerSpec(3, host=alias, children=[WorkerSpec(2, device_id=device)])
     spec = WorkerSpec(4, host=home, children=[local, other])
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [home, alias])
     probe = Mock()
+    probe.getsockname.return_value = (home, 0)
     monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
     assert spec.resolve().workers[1].host == alias
     probe.connect.assert_not_called()
 
-    probe.getsockname.side_effect = [(home, 0), (alias, 0)]
     with pytest.raises(ValueError, match="one IP address per physical host") as error:
-        _worker_tree.resolve_launch_plan(spec, {})
+        Worker(spec, transport="mailbox")
     assert home in str(error.value) and alias in str(error.value)
+
+
+def test_secondary_address_can_be_the_only_address_of_the_host(monkeypatch):
+    home, alias = "192.0.2.10", "192.0.2.11"
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [home, alias])
+    probe = Mock()
+    probe.getsockname.return_value = (home, 0)
+    monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
+    spec = WorkerSpec(3, host=alias, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, transport="mailbox") as worker:
+        assert worker.topology.subworkers[0].host == alias
+    probe.connect.assert_not_called()
 
 
 def test_explicit_root_checks_devices_per_host(monkeypatch):
     home, peer = "192.0.2.10", "192.0.2.20"
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [home, "192.0.2.11"])
     probe = Mock()
     probe.getsockname.return_value = (home, 0)
     monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
@@ -205,6 +226,7 @@ def test_explicit_root_checks_devices_per_host(monkeypatch):
     plan, mode = _worker_tree.resolve_launch_plan(pod(peer, 0), {})
     assert mode == "mpi"
     assert plan.topology.workers[1].workers[0].host == peer
+    probe.connect.assert_not_called()
 
 
 def test_reusable_declarations_are_independent_of_the_parent():
