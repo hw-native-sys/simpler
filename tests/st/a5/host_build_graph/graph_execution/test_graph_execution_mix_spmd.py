@@ -9,8 +9,11 @@
 # -----------------------------------------------------------------------------------------------------------
 """Graph Execution preserves MIX active slots and multi-block SPMD metadata."""
 
+import json
 from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
@@ -106,25 +109,48 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
         assert torch.equal(cache_line_heads, expected)
 
     def _run_and_validate_l2(self, worker, callable_obj, case, **kwargs):
-        """Check Graph instance membership and execution coverage in L4 captures."""
-        super()._run_and_validate_l2(worker, callable_obj, case, **kwargs)
-        if kwargs.get("enable_chip_swimlane", 0) < 4:
-            return
-        captures = list(Path(kwargs["output_prefix"]).rglob("chip_swimlane_records.json"))
+        """Check per-lane kernel IDs on Graph replays and execution coverage in L4 captures."""
+        # Exercise the exporter and decoder on the existing two-block case in the default ST run.
+        capture = case["params"].get("blocks") and not kwargs.get("output_prefix") and kwargs.get("rounds", 1) == 1
+        with TemporaryDirectory() if capture else nullcontext() as temp:
+            if temp:
+                kwargs.update(enable_chip_swimlane=2, output_prefix=temp)
+            super()._run_and_validate_l2(worker, callable_obj, case, **kwargs)
+            level = kwargs.get("enable_chip_swimlane", 0)
+            if level in (1, 2, 4):
+                if getattr(worker, "_config", {}).get("collect_across_runs"):
+                    worker.flush_diagnostics()
+                self._check_graph_capture(Path(kwargs["output_prefix"]), case, level)
+
+    @staticmethod
+    def _check_graph_capture(prefix, case, level):
+        captures = list(prefix.rglob("chip_swimlane_records.json"))
         assert len(captures) == 1, captures
         data = read_perf_data(captures[0])
         assert data["scheduler_model"] == CALENDAR_MODEL
-        boundaries = data["calendar_task_events"]["boundary_records"]
-        receipts = {event["boundary"] for event in boundaries if event["kind"] == "sync_all_received"}
-        assert receipts == {1, 2, 3, 4}
+        raw = json.loads(captures[0].read_text())
+        if level in (1, 2):
+            assert raw["graph_kernel_ids"] == [[[0, 1, 2]]]
+            instances = [(row["shell"], row["template_index"]) for row in data["graph_instances"]]
+            assert instances == [(0, 0), (1, 0), (2, 0)]
+        else:
+            # Three adjacent Graphs share two boundaries, including on idle lanes.
+            sync_by_worker = defaultdict(list)
+            for event in data["calendar_task_events"]["boundary_records"]:
+                if event["kind"] in ("sync_all_issued", "sync_all_received"):
+                    sync_by_worker[event["worker_id"]].append((event["boundary"], event["kind"]))
+            expected_sync = [(i, kind) for i in (1, 2) for kind in ("sync_all_issued", "sync_all_received")]
+            assert sync_by_worker == {worker: expected_sync for worker in range(raw["metadata"]["num_cores"])}
         cohorts = defaultdict(list)
         for row in data["tasks"]:
+            if level in (1, 2):
+                assert row["func_id"] == row["subtask_slot"] == row["cluster_lane"]
             cohorts[row["task_id"]].append(row)
-        assert len(cohorts) == 3, "each Graph instance must execute its own MIX sync cohort"
+        assert len(cohorts) == 3, "each Graph invocation must execute its own MIX sync cohort"
+        if level in (1, 2):
+            assert {cohort[0]["parent_task_id"] for cohort in cohorts.values()} == {0, 1, 2}
         for cohort in cohorts.values():
-            blocks = {row["block_num"] for row in cohort}
-            assert len(blocks) == 1
-            (count,) = blocks
+            (count,) = {row["block_num"] for row in cohort}
             assert count == case["params"].get("blocks", count)
             expected = {(block, lane) for block in range(count) for lane in range(SLOTS_PER_BLOCK)}
             assert len(cohort) == len(expected)

@@ -1293,7 +1293,7 @@ inline int publish_calendar_state(
     }
     retain_profile_state(
         runtime, api, device_profiling, device_state, layout, outer->fold.removed, inline_completed_task_ids,
-        calendar_hints, calendar
+        calendar_hints, calendar, graph.templates
     );
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, device_base + layout.control_offset, lifecycle_notify,

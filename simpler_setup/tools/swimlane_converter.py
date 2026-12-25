@@ -92,9 +92,7 @@ def _task_display_name(func_id, func_id_to_name, tdisp, *, spmd=False):
     """Build the swimlane event label for a task.
 
     Naming, in priority order:
-      - ``func_id < 0`` (unresolved): ``task(<task-id>)``. This is the no-deps.json
-        case — without a dep_gen capture the host never carries func_id, so
-        every lane is an anonymous ``task(...)`` distinguished only by id.
+      - ``func_id < 0`` (unresolved): ``task(<task-id>)``.
       - a name mapping exists for the func_id: ``<name>(<task-id>)``.
       - otherwise: ``func_<letter>(<task-id>)`` (resolved id, but no name map entry).
 
@@ -1498,8 +1496,13 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         out["orchestrator_source"] = "aicpu"
     if aicpu_lifecycle_records:
         out["aicpu_lifecycle_records"] = aicpu_lifecycle_records
-    if level in (1, 2) and calendar_capture and data.get("graph_instances"):
-        out["graph_instances"] = [dict(row, execution_sequence=sequence) for row in data["graph_instances"]]
+    if level in (1, 2) and calendar_capture and ("graph_instances" in data or "graph_kernel_ids" in data):
+        instances = calendar_scheduler_view.parse_graph_instances(data.get("graph_instances", []), sequence)
+        if "graph_kernel_ids" in data:
+            calendar_scheduler_view.resolve_graph_kernels(tasks, instances, data["graph_kernel_ids"])
+        elif instances and metadata.get("collection", {}).get("metadata_complete") is not False:
+            raise ValueError("missing graph_kernel_ids in a complete Graph capture, recapture the trace")
+        out["graph_instances"] = instances
     if calendar_events_raw is not None:
         out["calendar_task_events"] = calendar_scheduler_view.decode_capture(
             calendar_events_raw, _to_us, sequence=sequence
@@ -2523,13 +2526,8 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     # runtime produced it.
     task_display = runtime.display
 
-    # Recover func_id for TASK_TIMING (level=1) records, which the host
-    # emits as func_id=-1. Resolve once here against dep_gen's per-task
-    # kernel_ids[3] (picking the subslot by core_type) and write it back onto
-    # the task, so every downstream consumer — Worker View, Scheduler View, and
-    # event-hints — sees the same real func_id. See
-    # resolve_func_id_from_kernel_map() for the AIV0-vs-AIV1 tie-break and the
-    # host-side contract.
+    # Calendar Graph members already have their per-slot IDs from graph_kernel_ids.
+    # Resolve remaining tasks from dep_gen once for all views and event hints.
     if deps_kernel_map is not None:
         for task in tasks:
             if int(task["func_id"]) < 0:
@@ -2841,12 +2839,13 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         ts = _task_slice_start_us(task)
         dur = task["end_time_us"] - ts
 
-        # func_id is already resolved (level=1 records recovered from
-        # dep_gen's kernel_ids up front; see the pre-pass above). Without a
-        # deps.json the id stays -1 and the lane is named task(<task-id>).
         func_id = task["func_id"]
         tdisp = task_display(task["task_id"])
-        task_name = _task_display_name(func_id, func_id_to_name, tdisp, spmd=task["task_id"] in spmd_task_ids)
+        spmd = task["task_id"] in spmd_task_ids
+        # Graph members have no dep_gen entry. MIX rows span core types even for a single block.
+        if graph_instances and "parent_task_id" in task and task.get("block_num") is not None:
+            spmd = task["block_num"] > 1
+        task_name = _task_display_name(func_id, func_id_to_name, tdisp, spmd=spmd)
 
         if scalar_profiles and runtime_name == HBG_RUNTIME and task.get("reg_task_id") is not None:
             key = (task["execution_sequence"], task["core_id"], task["reg_task_id"])
@@ -2983,8 +2982,6 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             tid = task_to_scheduler_tid.get(_execution_key(task), core_to_tid[task["core_id"]])
             scheduler_duration_us = finish_us - dispatch_us
 
-            # Get function name if available (task(<task-id>) when no deps.json
-            # resolved the func_id; see _task_display_name).
             func_id = task["func_id"]
             tdisp = task_display(task["task_id"])
             task_name = _task_display_name(func_id, func_id_to_name, tdisp, spmd=task["task_id"] in spmd_task_ids)
@@ -5788,10 +5785,9 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
     from .hbg.graph_colors import instance_palette  # noqa: PLC0415
 
     rank_graphs = {
-        rank: [
-            dict(row, execution_sequence=execution_sequence(raw["metadata"])) for row in raw.get("graph_instances", ())
-        ]
+        rank: calendar_scheduler_view.parse_graph_instances(raw["graph_instances"], execution_sequence(raw["metadata"]))
         for rank, raw in raw_inputs.items()
+        if "graph_instances" in raw
     }
     graph_definitions = {row["definition"] for rows in rank_graphs.values() for row in rows}
     palette = instance_palette(rank_graphs) if args.graph_color_by == "instance" else None
@@ -6054,10 +6050,7 @@ def main():
         deps_path = Path(args.deps_json) if args.deps_json else capture_dependencies(input_path, companion_dir)
         sources_by_consumer = {}
         deps_edges = load_deps_json(deps_path, sources_by_consumer=sources_by_consumer)
-        # Load the per-task kernel_ids map separately so the trace generator
-        # can resolve func_id=-1 records (TASK_TIMING / level=1) back to
-        # the real kernel name. Optional — pre-schema deps.json without
-        # kernel_ids and SCHEDULE_TIMING+ runs both leave this at None.
+        # Resolve remaining function IDs independently of dependency arrows.
         deps_kernel_map = load_deps_kernel_map(deps_path)
         deps_block_map = load_deps_block_map(deps_path)
         if deps_edges is not None:

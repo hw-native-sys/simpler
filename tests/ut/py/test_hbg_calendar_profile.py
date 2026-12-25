@@ -236,6 +236,81 @@ def test_same_runtime_calendar_tag_controls_current_aicore_wire(tmp_path):
         read_perf_data(source)
 
 
+def test_calendar_graph_replays_resolve_local_slots_and_keep_identity_without_names(tmp_path):
+    source = tmp_path / "aicore.json"
+    capture = Capture(runtime=HBG_RUNTIME, scheduler_model=CALENDAR_MODEL, level=1, core_types=["aic", "aiv", "aiv"])
+    raw = capture.aicore_task(task_id=7, core_id=2, start=40, end=60).build()
+    raw["aicore_tasks"][0][-2:] = [4, 16]
+    raw["calendar_task_id_ranges"] = [
+        [6, 9, TaskId.make_sub_task(4, 0).raw],
+        [9, 12, TaskId.make_sub_task(5, 0).raw],
+    ]
+    raw["aicore_tasks"].append([2, 11, 2, 70, 90, 0, 0, 1])
+    source.write_text(json.dumps(raw))
+    assert all(task["func_id"] == -1 for task in read_perf_data(source)["tasks"])
+
+    raw["graph_instances"] = [[4, "body/1", 0], [5, "body/1", 0]]
+    # One control row and two different kernels in the template shared by both shells.
+    raw["graph_kernel_ids"] = [[[-1, -1, -1], [-1, 12, -1], [19, 20, 21]]]
+    source.write_text(json.dumps(raw))
+    complete = read_perf_data(source)
+    tasks = complete["tasks"]
+    assert [(task["task_id"], task["subtask_slot"], task["func_id"]) for task in tasks] == [
+        (TaskId.make_sub_task(4, 1).raw, 1, 12),
+        (TaskId.make_sub_task(5, 2).raw, 2, 21),
+    ]
+    assert all(task["execution_sequence"] == 1 for task in tasks)
+
+    for bad_slots in (None, [19, 20], [19, -1, -1]):
+        template = [*raw["graph_kernel_ids"][0][:2], bad_slots]
+        source.write_text(json.dumps({**raw, "graph_kernel_ids": [template]}))
+        with pytest.raises(ValueError, match="shell 5.*local task 2.*recapture"):
+            read_perf_data(source)
+
+    for bad_row in (
+        {"shell": 5, "definition": "body/1"},
+        [5, "body/1"],
+        [6, "body/1", 0],
+        [5, "body/1", -1],
+        [5, "body/1", False],
+        [5, "body/1", 1],
+    ):
+        instances = [raw["graph_instances"][0], bad_row]
+        source.write_text(json.dumps({**raw, "graph_instances": instances}))
+        with pytest.raises(ValueError, match="shell 5.*recapture"):
+            read_perf_data(source)
+
+    del raw["graph_kernel_ids"]
+    source.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="missing graph_kernel_ids.*recapture"):
+        read_perf_data(source)
+    raw["metadata"]["collection"].update(metadata_complete=False, verdict="partial_safe")
+    source.write_text(json.dumps(raw))
+    decoded = read_perf_data(source)
+    assert [row["shell"] for row in decoded["graph_instances"]] == [4, 5]
+    assert all(task["func_id"] == -1 for task in decoded["tasks"])
+
+    def worker_slices(data):
+        trace = generate_chrome_trace_json(
+            data["tasks"],
+            None,
+            runtime_name=HBG_RUNTIME,
+            scheduler_model=CALENDAR_MODEL,
+            chip_swimlane_level=1,
+            graph_instances=data["graph_instances"],
+            func_id_to_name={"12": "pack", "21": "lookup"},
+        )
+        return [event for event in trace["traceEvents"] if event["pid"] == 4 and event["ph"] == "X"]
+
+    named, partial = worker_slices(complete), worker_slices(decoded)
+    assert [row["name"] for row in named] == ["G0#0/t1 · pack_spmd", "G0#1/t2 · lookup"]
+    assert [row["name"] for row in partial] == ["G0#0/t1 · task_spmd", "G0#1/t2 · task"]
+    for before, after in zip(named, partial):
+        assert (before["ts"], before["dur"]) == (after["ts"], after["dur"])
+        for field in ("correlation_id", "graph_hue", "graph_lightness"):
+            assert before["args"][field] == after["args"][field]
+
+
 @pytest.mark.parametrize("level", [None, 0, 1, 5])
 def test_calendar_events_require_a_supported_capture_level(level):
     with pytest.raises(ValueError, match="calendar_task_events requires chip_swimlane_level"):

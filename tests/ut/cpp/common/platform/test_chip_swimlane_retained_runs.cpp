@@ -326,11 +326,12 @@ struct RetainedRunsFixture {
      * re-attempts outside both locks. This is that caller. A refusal naming
      * anything other than capacity is final and is returned as one.
      */
-    bool admit(uint64_t epoch) {
+    bool admit(uint64_t epoch, const CoreType *types = nullptr) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (true) {
             auto why = simpler::dfx::runs::AdmissionRefusal::None;
-            if (collector.run_begin(epoch, dir.str(), level, nullptr, 0, false, nullptr, &why)) return true;
+            if (collector.run_begin(epoch, dir.str(), level, types, types ? num_aicore : 0, false, nullptr, &why))
+                return true;
             if (why != simpler::dfx::runs::AdmissionRefusal::Capacity) return false;
             if (std::chrono::steady_clock::now() >= deadline) return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -338,9 +339,9 @@ struct RetainedRunsFixture {
     }
 
     /** Open a run: arm its bank, admit the epoch, bring the device side up. */
-    void begin(uint64_t epoch) {
+    void begin(uint64_t epoch, const CoreType *types = nullptr) {
         ASSERT_NE(shm(), nullptr);
-        EXPECT_TRUE(admit(epoch)) << "epoch " << epoch << " was never admitted";
+        EXPECT_TRUE(admit(epoch, types)) << "epoch " << epoch << " was never admitted";
         simpler::dfx::device_execution::current.recording_key = epoch;
         set_chip_swimlane_enabled(true);
         set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm()));
@@ -2764,6 +2765,152 @@ static void check_program_execution_output(bool retain) {
 
 TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) {
     check_program_execution_output(true);
+}
+
+static void occupy_graph_budget(RetainedRunsFixture &fx, uint64_t key, size_t bytes) {
+    ASSERT_GT(bytes, sizeof(std::string) + 3);
+    std::string pad(bytes - sizeof(std::string) - 1, ' ');
+    pad.front() = '[';
+    pad.back() = ']';
+    ASSERT_TRUE(
+        fx.collector.set_json_extension(key, ChipSwimlaneExtensionSection::AicoreTasks, pad.data(), pad.size())
+    );
+}
+
+static void check_graph_timing_budget(bool exact_fit) {
+    constexpr size_t budget = 18ull * 1024 * 1024;
+    RetainedRunsFixture fx("program-late-graph-timing", 3, 1, budget);
+    const auto charged = [&] {
+        return fx.collector.retained_run_stats_for_test().host_charged;
+    };
+    simpler::dfx::ExecutionService keys;
+    const auto predecessor = keys.allocate_recording_key();
+    ASSERT_TRUE(fx.admit(predecessor));
+    const auto key = keys.allocate_recording_key();
+    const CoreType types[] = {CoreType::AIC, CoreType::AIV, CoreType::AIV};
+    fx.begin(key, types);
+    const auto deliver = [&](int core) {
+        ChipSwimlaneAicoreTaskBuffer buf{};
+        buf.recording_key = key;
+        buf.execution_sequence = 1;
+        buf.count = 1;
+        buf.records[0].start_time = 110 + core;
+        buf.records[0].end_time = 130 + core;
+        buf.records[0].percounter_block_shape = 1u << 16;
+        ReadyBufferInfo info{};
+        info.type = ProfBufferType::AICORE_TASK;
+        info.index = core;
+        info.dev_buffer_ptr = &buf;
+        info.host_buffer_ptr = &buf;
+        info.recording_key = key;
+        info.execution_sequence = 1;
+        info.record_count = 1;
+        fx.collector.on_buffer_collected(info, 0);
+    };
+    deliver(0);
+    deliver(1);
+    using Section = ChipSwimlaneExtensionSection;
+    const auto publish = [&](Section section, const std::string &json) {
+        return fx.collector.set_json_extension(key, section, json.data(), json.size());
+    };
+    // Leave exactly enough for the last lane's first timing row, or one byte less.
+    const std::string instances = R"([[0,"body/0",0]])";
+    const std::string kernels = "[[[11,12,13]]]";
+    const size_t remaining = 2 * sizeof(ChipSwimlaneAicoreTaskRecord) - (exact_fit ? 0 : 1);
+    const size_t reserved = remaining + instances.size() + kernels.size() + 3 * (sizeof(std::string) + 1);
+    const std::string ranges = "[[0,1,4611686018427387904]]";
+    ASSERT_GT(budget - charged(), reserved + ranges.size());
+    occupy_graph_budget(fx, predecessor, budget - charged() - reserved - ranges.size());
+    ASSERT_TRUE(publish(Section::CalendarTaskIdRanges, ranges));
+    ASSERT_TRUE(publish(Section::GraphInstances, instances));
+    ASSERT_TRUE(publish(Section::GraphKernelIds, kernels));
+    ASSERT_EQ(budget - charged(), remaining);
+    deliver(2);
+    ASSERT_TRUE(fx.collector.abandon_run(predecessor));
+    // The reclaimed section stays closed even when the predecessor releases its space.
+    EXPECT_FALSE(publish(Section::GraphKernelIds, kernels));
+    const int cores[] = {0, 1, 2};
+    chip_swimlane_aicpu_flush(0, cores, 3);
+    DfxExecutionEndRecord end{1, key, 100, 200, 0, dfx_feature_bit(DfxExecutionFeature::ChipSwimlane), {}};
+    dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).published_buffers = 3;
+    ASSERT_TRUE(fx.collector.accept_execution_end(end));
+    fx.collector.run_close(key, true);
+    std::string error;
+    ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
+    const auto body = read_file(execution_file(fx.dir.path(), 1));
+    EXPECT_EQ(task_rows(body), 3u);
+    EXPECT_NE(body.find(R"("core_types": ["aic", "aiv", "aiv"])"), std::string::npos);
+    EXPECT_NE(body.find("\"graph_instances\": " + instances), std::string::npos);
+    EXPECT_NE(body.find("\"calendar_task_id_ranges\": " + ranges), std::string::npos);
+    EXPECT_EQ(body.find("\"graph_kernel_ids\": " + kernels) != std::string::npos, exact_fit);
+    EXPECT_NE(body.find(exact_fit ? "\"metadata_complete\": true" : "\"metadata_complete\": false"), std::string::npos);
+    EXPECT_EQ(charged(), fx.collector.retained_fixed_overhead_for_test());
+}
+
+TEST(ChipSwimlaneRetainedRunsTest, ProgramEndSurvivesGraphKernelTableBudgetRefusal) {
+    check_graph_timing_budget(true);
+    check_graph_timing_budget(false);
+
+    // With runtime-only timing there is no buffer to create the receipt before END.
+    constexpr size_t kBudget = 18ull * 1024 * 1024;
+    RetainedRunsFixture fx("program-graph-budget", 3, 1, kBudget, ChipSwimlaneLevel::SCHEDULE_TIMING);
+    simpler::dfx::ExecutionService keys;
+    const uint64_t predecessor = keys.allocate_recording_key();
+    ASSERT_TRUE(fx.admit(predecessor));
+    const auto fixed = fx.collector.retained_fixed_overhead_for_test();
+    const size_t held_by_first = fx.collector.retained_run_stats_for_test().host_charged;
+    const size_t receipt = held_by_first - fixed;
+    ASSERT_GT(receipt, 0u);
+    // Leave the successor one byte short of its receipt and core types.
+    const CoreType types[] = {CoreType::AIC, CoreType::AIV, CoreType::AIV};
+    const size_t leave = receipt + sizeof(types) - 1;
+    ASSERT_GT(kBudget - held_by_first, leave);
+    occupy_graph_budget(fx, predecessor, kBudget - held_by_first - leave);
+    const uint64_t key = keys.allocate_recording_key();
+    auto why = simpler::dfx::runs::AdmissionRefusal::None;
+    ASSERT_FALSE(fx.collector.run_begin(key, fx.dir.str(), fx.level, types, 3, false, nullptr, &why));
+    EXPECT_EQ(why, simpler::dfx::runs::AdmissionRefusal::Capacity);
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, kBudget - leave);
+    ASSERT_TRUE(fx.collector.abandon_run(predecessor));
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fixed);
+
+    fx.begin(key, types);
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fixed + receipt + sizeof(types));
+    const int cores[] = {0, 1, 2};
+    chip_swimlane_aicpu_flush(0, cores, 3);
+    using Section = ChipSwimlaneExtensionSection;
+    const auto publish = [&](Section section, const std::string &json) {
+        return fx.collector.set_json_extension(key, section, json.data(), json.size());
+    };
+
+    // Leave one byte less than the kernel table needs after the timing and invocation sections.
+    const std::string instances = "[[7,\"body/1\",0]]";
+    const std::string kernels = "[[[0,-1,-1]]]";
+    const size_t remaining = kBudget - fx.collector.retained_run_stats_for_test().host_charged;
+    const size_t overhead = 3 * (sizeof(std::string) + 1) + instances.size() + kernels.size();
+    ASSERT_GT(remaining, overhead + 2);
+    std::string timing(remaining - overhead + 1, ' ');
+    timing.front() = '[';
+    timing.back() = ']';
+    ASSERT_TRUE(publish(Section::AicoreTasks, timing));
+    ASSERT_TRUE(publish(Section::GraphInstances, instances));
+    EXPECT_FALSE(publish(Section::GraphKernelIds, kernels));
+    const size_t held = fx.collector.retained_run_stats_for_test().host_charged;
+    DfxExecutionEndRecord end{1, key, 100, 200, 0, dfx_feature_bit(DfxExecutionFeature::ChipSwimlane), {}};
+    ASSERT_TRUE(fx.collector.accept_execution_end(end));
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, held);
+    fx.collector.run_close(key, true);
+    std::string error;
+    ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
+    const auto body = read_file(execution_file(fx.dir.path(), 1));
+    EXPECT_NE(body.find(R"("core_types": ["aic", "aiv", "aiv"])"), std::string::npos);
+    EXPECT_NE(body.find("partial_safe"), std::string::npos);
+    EXPECT_NE(body.find("\"graph_instances\": " + instances), std::string::npos);
+    EXPECT_EQ(body.find("\"graph_kernel_ids\""), std::string::npos);
+    EXPECT_NE(body.find("\"execution_end\": {\"sequence\": 1"), std::string::npos);
+    EXPECT_NE(body.find("\"metadata_complete\": false"), std::string::npos);
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().open_slots, 0u);
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fixed);
 }
 
 TEST(ChipSwimlaneRetainedRunsTest, ProgramWithoutRetentionUsesTheSameExecutionLayout) {

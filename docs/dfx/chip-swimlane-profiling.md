@@ -150,6 +150,12 @@ A5 HBG calendar captures with native Graphs include a Host-side `graph_instances
 table. `G0#1/t2` means local task 2 in the second invocation of Graph definition
 G0 (labels start at zero). A definition is scoped to the registered callable
 content. Within one execution, the rank and Graph shell identify an invocation.
+At L1 and L2 each row is `[shell, definition, template_index]`. The index
+must be a nonnegative integer. The separate `graph_kernel_ids` array stores
+one table per template within this execution and rank. Look up the template
+by index, then the local task ID, then the logical slot (AIC, AIV0, AIV1).
+Control tasks keep their local indices. Replays use the same table.
+
 Choose the colour grouping when exporting the same capture to a native Perfetto file:
 
 | Converter option | Worker slices | L2 handoff bars |
@@ -602,6 +608,15 @@ a successor. The collector charges the publication against that entry's
 budget before copying the payload. It refuses unknown keys and closed
 entries. Once the entry closes, the writer owns its data.
 
+For a Program, the collector reserves space for its execution END receipt
+and any supplied core types together at admission. Insufficient space
+returns a capacity refusal so the caller can retry with the correct lane types.
+A5 Calendar publishes the L1 task ID ranges or the L2 timing records before
+Graph instances, then offers the optional kernel tables. A late L1 timing
+buffer can reclaim its own recording's kernel table if that makes the rows fit.
+Whether the table was refused or reclaimed, the file keeps the Graph instance
+labels and colours and sets `metadata.collection.metadata_complete` to `false`.
+
 Use the converter from the same checkout as the runtime. It expects six
 columns in each AICore task row (eight for A5 HBG) and four in each scheduler
 task row. Phase records inherit the execution identity from the file.
@@ -615,7 +630,7 @@ microseconds, downstream code sees:
 | ----- | ------- |
 | `execution_sequence` | Device sequence from the capture's execution END. Standalone collections without that record carry `None`. |
 | `task_id` | Runtime task id, as the handle's encoded word (`TaskId::to_uint64`). The fields above its low 32 bits are also exposed split off, under names that differ by runtime because the layouts do — see the table below |
-| `func_id` | Kernel function id. Always `-1` on disk; resolved post-process from `deps.json::tasks[].kernel_ids[3]` (see `swimlane_converter.resolve_func_id_from_kernel_map`) |
+| `func_id` | Kernel function ID. A5 HBG Calendar L1/L2 Graph members use the template's slot table in `graph_kernel_ids`. Other tasks use `deps.json::tasks[].kernel_ids`. |
 | `core_id` / `core_type` | Runtime worker index into `metadata.core_types` and `"aic"` / `"aiv"` string. A5 HBG uses `worker_id`; the physical core ID is a separate Scheduler stream field. |
 | `start_time_us` / `end_time_us` / `duration_us` | AICore execution window in microseconds |
 | `dispatch_time_us` | Scheduler timestamp when dispatch publication completed (filled at level >= 2) |
@@ -1187,14 +1202,21 @@ and ends at `end_time_us`; the kernel-only duration remains available as
 available as `local_setup_us` in the task's hover args.
 
 **Task labels in the AICore and AICPU views** use the kernel name when
-`deps.json` identifies it (see
-[§3.5](#35-dependency-arrows-from-dep_gen)). Here `<task-id>` is the
+the converter can resolve its function ID and find it in the name map.
+Here `<task-id>` is the
 runtime-specific display label: HBG uses `tY`, `gXtY`, or `pY`; TMR
 uses `rXtY` for every ring, including `r0tY`.
 
-For A5 HBG L1/L2 Graph members with a captured definition, the Worker label
-adds the invocation and local task, for example `G0#0/t2 · task` when the
-kernel name is unavailable. Other tasks follow these rules.
+For A5 HBG Calendar L1/L2 Graph members, the Worker label includes the
+invocation, local task and kernel, for example `G0#0/t2 · QK`. The converter
+uses the Graph template's kernel IDs even without `deps.json`. A missing
+name map entry gives a label such as `G0#0/t2 · func_0_a`. If the collector
+omits the kernel tables under budget pressure, the label falls back to
+`G0#0/t2 · task` or `G0#0/t2 · task_spmd`. The converter rejects malformed
+instance rows and references outside a captured table. Graph metadata adds
+no dependency arrows.
+
+Other tasks follow these rules.
 
 - **With `deps.json`** — each task shows `func_name(<task-id>)` (or
   `func_<id>(<task-id>)` when no name map), and dependency arrows are
@@ -1281,7 +1303,7 @@ task and scalar detail described above.
 
 ### 3.4 Adding human-readable names
 
-Lane labels degrade in two steps:
+For tasks outside A5 HBG Calendar L1/L2 Graphs, lane labels depend on these files.
 
 | What's available | Label | Distinguishable? |
 | ---------------- | ----- | ---------------- |
@@ -1289,9 +1311,8 @@ Lane labels degrade in two steps:
 | `deps.json`, no name map | `func_<id>(<task-id>)` | By function id |
 | `deps.json` + name map | `QK(<task-id>)` | By human name |
 
-So a readable trace needs **both** a `deps.json` (to resolve
-`func_id`; see [§3.5](#35-dependency-arrows-from-dep_gen)) **and** a
-name map. To get readable lane labels, add a `name` field to your
+For Graph members with captured kernel IDs, only the name map is needed.
+To get readable lane labels, add a `name` field to your
 CALLABLE spec:
 
 ```python
@@ -1377,8 +1398,8 @@ Use this when:
 offline):** When you want the least possible perturbation — skip the
 `dep_gen` replay overhead on the measured run, and/or use a low
 swimlane perf_level (e.g. level 1, AICore timing only) — run the perf
-capture *without* `--enable-dep-gen`. The resulting trace labels every
-task `task(<task-id>)` (no `func_id`, no arrows). To recover names and
+capture *without* `--enable-dep-gen`. The resulting trace has no arrows.
+Tasks without captured kernel IDs show `task(<task-id>)`. To recover names and
 arrows afterward, take a `deps.json` from a separate `dep_gen` capture
 of the same topology, drop it next to your `chip_swimlane_records.json`
 (or point `--deps-json` at it), and re-run the converter:
@@ -1451,7 +1472,9 @@ Kernel tasks anchor on AIC/AIV task rows; dummy and alloc DAG nodes
 anchor on the AICPU worker slices that represent those activities.
 If a predecessor has no visible row, it can still appear in `fanin-hint`.
 
-**SPMD lane labels.** Logical SPMD tasks append `_spmd` before the
+**SPMD lane labels.** A5 HBG Calendar L1/L2 Graph members use the captured
+block count to identify multi-block kernels, including MIX tasks with both
+AIC and AIV lanes. Logical SPMD tasks append `_spmd` before the
 `(rXtY)` suffix unless the function name already contains `spmd`
 (case-insensitive), e.g. `v_proj_spmd(r2t10)` vs `SPMD_WRITE_AIV(r0t0)`.
 Display names ending in `_aic_spmd` or `_aiv_spmd` use the shared suffix
@@ -1561,9 +1584,9 @@ Task records are identical across architectures:
   finish_time, reg_task_id); 20 B logical, `aligned(32)` so two records share
   a cache line. `reg_task_id` is the join key against the matching AICore
   record. `core_type` comes from the static per-core table
-  `ChipSwimlaneCollector::set_core_types` publishes, and `func_id` is resolved
-  post-process by `swimlane_converter.py` from deps.json's `kernel_ids[]` —
-  neither is carried in the record.
+  `ChipSwimlaneCollector::set_core_types` publishes. The converter resolves
+  `func_id` from `graph_kernel_ids` for A5 Calendar L1/L2 Graph members and
+  from `deps.json` for ordinary tasks.
 - `ChipSwimlaneAicoreTaskRecord` — slim AICore-only record (start_time,
   end_time, task_token, reg_task_id, receive_to_start_cycles), 32 bytes;
   AICore writes one per task into its currently-active per-core buffer.
@@ -1982,15 +2005,19 @@ did not, run it manually:
 python -m simpler_setup.tools.swimlane_converter outputs/<case>_<ts>/recording_0/execution_1/chip_swimlane_records.json
 ```
 
-**All tasks show as `task(<task-id>)` (undistinguished).** No `deps.json`
-was available, so the converter could not resolve `func_id` (it's
-`-1` on disk) and every lane falls back to the anonymous `task(<task-id>)`
-label with no dependency arrows. Re-run with `--enable-dep-gen`, or
+**Tasks show as `task(<task-id>)`.** The converter lacks kernel IDs.
+For A5 HBG Calendar L1/L2 Graph members, check `graph_instances` and
+`graph_kernel_ids` in the raw capture. If `metadata_complete` is false and
+the entire instance section is missing, a name map alone cannot restore
+Graph numbering or colours. Recapture with sufficient Host budget. If an
+instance row lacks its template index, recapture with the runtime from
+the converter's checkout. For other tasks,
+re-run with `--enable-dep-gen`, or
 drop a `deps.json` from a prior `dep_gen` capture next to the records
 and re-run the converter — see
 [§3.5](#35-dependency-arrows-from-dep_gen).
 
-**Tasks show as `func_<id>` instead of human names.** `deps.json`
+**Tasks show as `func_<id>` instead of human names.** The converter
 resolved the `func_id`, but the CALLABLE spec lacks `"name"` fields
 or `name_map_<case>.json` was not produced. See [profiling-name-map.md](profiling-name-map.md).
 
