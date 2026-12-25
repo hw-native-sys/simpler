@@ -2545,7 +2545,7 @@ class ChipWorker:
         return self._impl.has_fixed_memory_windows
 
     def get_fixed_memory_window(self, core_id: int) -> tuple[int, int]:
-        """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
+        """Return (device address, size in bytes) for SRAM, GM (-1) or Batcher GM (-3)."""
         return self._impl.get_fixed_memory_window(core_id)
 
     def malloc(self, size):

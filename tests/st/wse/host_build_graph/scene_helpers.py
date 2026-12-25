@@ -30,7 +30,9 @@ DEFAULT_PES_PER_CORE = _HARDWARE["pe_per_core"]
 DEFAULT_TOTAL_PES = DEFAULT_CORES * DEFAULT_PES_PER_CORE
 
 
-def build_callable(platform, directory, orchestration, signature, kernels, extra_include_dirs=(), *, pools=()):
+def build_callable(
+    platform, directory, orchestration, signature, kernels, extra_include_dirs=(), *, pools=(), entry_prefix=None
+):
     compiler = KernelCompiler(platform)
     includes = compiler.get_orchestration_include_dirs("host_build_graph") + list(extra_include_dirs)
     children = []
@@ -43,6 +45,8 @@ def build_callable(platform, directory, orchestration, signature, kernels, extra
         binary=compiler.compile_orchestration("host_build_graph", str(directory / orchestration)),
         children=children,
     )
+    if entry_prefix is not None:
+        program.update(func_name=f"{entry_prefix}_entry", config_name=f"{entry_prefix}_config")
     if pools:
         return build_hbg_callable(**program, pools=pools)
     return ChipCallable.build(**program, platform=platform)

@@ -60,6 +60,8 @@ def _competing_publication(capture, store, load):
 def _data_window(stream, row):
     if row["memory"] == "global":
         return "global", row.get("gm_domain_id", stream["gm_domain_id"])
+    if row["memory"] == "batcher_gm":
+        return "batcher_gm", stream["device_id"]
     return "local", stream["device_id"], row["core_id"]
 
 

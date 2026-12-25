@@ -680,11 +680,14 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
 
 /**
  * Optional for platforms whose caller memory is fixed for the device context's lifetime.
- * A nonnegative core_id selects its application window; -1 selects device-global storage.
+ * A nonnegative core_id selects its application window; -1 selects GM and -3 selects WSE Batcher GM.
  * On success publish a device address and extent in bytes. A configured device without the
  * selected memory kind returns PTO_RUNTIME_ERR_UNSUPPORTED.
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
+
+// Offset in local WSE Batcher GM. A zero length unregisters the window at this offset.
+int update_urma_window_ctx(DeviceContextHandle ctx, uint64_t offset, uint64_t bytes);
 
 // Optional fixed-GM grant operations; supported by the WSE simulation backend.
 int import_gm_range_ctx(

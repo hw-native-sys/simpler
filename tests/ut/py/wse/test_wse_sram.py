@@ -15,6 +15,7 @@ import sys
 import textwrap
 
 import pytest
+from simpler import Worker, WorkerSpec
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -38,6 +39,20 @@ def test_fixed_window_reply_leaves_no_child_cleanup():
     result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert "resource_tracker" not in result.stderr, result.stderr
+
+
+def test_urma_registration_on_l2():
+    with Worker(WorkerSpec(2, device_id=17), platform="wsesim", runtime="host_build_graph") as chip:
+        chip.init()
+        mem = chip.device_memory()
+        with pytest.raises(ValueError):
+            chip.urma_register([mem.get_base_addr("global")], 128)
+        win = mem.get_base_addr("batcher_gm") + 128
+        chip.urma_register([win], 128)
+        with pytest.raises(ValueError):
+            chip.urma_register([win], 128)
+        chip.urma_unregister([win])
+        chip.urma_register([win + 128], 256)
 
 
 def test_sram_tensor_span_rejects_overflow(tmp_path):
@@ -108,7 +123,7 @@ def test_sram_native_contracts(tmp_path, global_bytes):
         "constexpr unsigned DEFAULT_PES = 4;\n"
         f"constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = {mmap.PAGESIZE};\n"
         f"constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = {mmap.PAGESIZE};\n"
-        f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL;\n"
+        f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL, DEFAULT_BATCHER_GM_BYTES = 0;\n"
         f"constexpr uint64_t DEFAULT_CAPACITIES[] = {{{capacities}}};\n"
         f"constexpr uint64_t DEFAULT_RESERVES[] = {{{reserves}}};\n}}\n"
     )
@@ -310,13 +325,16 @@ def test_sram_default_config_generation(tmp_path):
     header = (tmp_path / "build/generated/hardware_defaults.h").read_text()
     assert "4096ULL,8192ULL," in header and "1024ULL,1024ULL," in header
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 0ULL" in header
+    assert "DEFAULT_BATCHER_GM_BYTES = 0ULL" in header
     assert "DEFAULT_NOTIFY_COUNTERS[] = {4096ULL,4096ULL," in header
     config["hardware"]["notify_counters_per_core"] = [0, 1, 8] + [4096] * 37
     config["hardware"]["global_memory_bytes"] = 4096
+    config["hardware"]["batcher_gm_bytes"] = 8192
     path.write_text(json.dumps(config))
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
     header = (tmp_path / "build/generated/hardware_defaults.h").read_text()
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 4096ULL" in header
+    assert "DEFAULT_BATCHER_GM_BYTES = 8192ULL" in header
     assert "DEFAULT_KERNEL_SYNC_BYTES = 96ULL" in header
     assert "DEFAULT_CALENDAR_SYNC_BYTES = 32ULL" in header
     assert "DEFAULT_NOTIFY_COUNTERS[] = {0ULL,1ULL,8ULL,4096ULL," in header

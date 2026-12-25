@@ -265,6 +265,7 @@ from .comm_region import (
     validate_single_owner_region_shape,
 )
 from .device_memory import (
+    _BATCHER_GM,
     DynamicDeviceMemory,
     FixedDeviceMemory,
     _fixed_window_request,
@@ -5035,6 +5036,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     device_group: tuple[str, Sequence[int]] | None = None,
     input_pool: mmap.mmap | None = None,
+    wse_setup: tuple[WorkerPlan, Callable[[Worker], None]] | None = None,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 
@@ -5080,7 +5082,9 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
         pinned_inputs = input_pool is not None and cw._register_program_input_pool(
             _buffer_field_addr(input_pool, 0), len(input_pool)
         )
-    except Exception as e:
+        if wse_setup is not None:
+            Worker._setup_wse_memory(cw, *wse_setup)
+    except BaseException as e:  # noqa: BLE001
         _tb.print_exc()
         _write_error(buf, 1, _format_exc(f"chip_process dev={device_id} prepare", e))
         _mailbox_store_i32(_buffer_field_addr(buf, _OFF_STATE), _INIT_FAILED)
@@ -9302,6 +9306,7 @@ class Worker:
         runtime_env: RuntimeEnv | None = None,
         *,
         _startup_deadline: float | None = None,
+        wse_setup: Callable[[Worker], None] | None = None,
         borrowed_context_generation: int | None = None,
     ) -> None:
         """Initialize the worker and bring its whole subtree to READY.
@@ -9322,6 +9327,9 @@ class Worker:
                 and its chip descendants.
                 For independent MPI launches, match all supplied settings in
                 each device-owning executor rank before launch.
+            wse_setup: Local WSESim L3 only. Each L2 process calls this function
+                with a local Worker valid only during setup. Allocations and
+                registrations remain live until the chip shuts down.
             borrowed_context_generation: Direct onboard L2 only. Nonzero caller-managed
                 generation for the current RTS context. The caller keeps that context alive;
                 close releases runtime resources without resetting the caller's device.
@@ -9331,6 +9339,12 @@ class Worker:
                 timeout. ``None`` starts a fresh epoch.
         """
         init_options = {}
+        if wse_setup is not None:
+            if self.level != 3 or self._config["platform"] != "wsesim" or not self._config.get("device_ids"):
+                raise ValueError("wse_setup requires a local WSESim L3 Worker")
+            if not callable(wse_setup):
+                raise TypeError("wse_setup must be callable")
+            init_options["wse_setup"] = wse_setup
         if borrowed_context_generation is not None:
             if self.level != 2:
                 raise ValueError("borrowed_context_generation requires a direct L2 Worker")
@@ -9400,7 +9414,7 @@ class Worker:
                 if group_directory is None:
                     self._start_hierarchical()
                 else:
-                    self._start_hierarchical(group_directory.name)
+                    self._start_hierarchical(group_directory.name, **init_options)
             else:
                 raise ValueError(f"Worker: level {self.level} not supported")
             # Atomic READY commit inside the exception boundary: publish the
@@ -9566,6 +9580,20 @@ class Worker:
                 self._registration_remaining(self._startup_deadline)
                 self._chip_worker.register_callable(cid, target)
 
+    @classmethod
+    def _setup_wse_memory(cls, cw: _ChipWorker, plan: WorkerPlan, setup: Callable[[Worker], None]) -> None:
+        """Run local deployment before READY. Only the chip loop owns native teardown."""
+        l2 = cls.__new__(cls)
+        l2._initialize(plan, local=True)
+        l2._chip_worker = cw
+        l2._lifecycle = _Lifecycle.READY
+        try:
+            with l2._operation_lease("wse_setup"):
+                setup(l2)
+        finally:
+            l2._lifecycle = _Lifecycle.CLOSED
+            l2._chip_worker = None
+
     def _uses_exec_chip(self) -> bool:
         return (
             _a5_l2_initialized
@@ -9699,7 +9727,9 @@ class Worker:
                 self._chip_input_pools[idx] = mmap.mmap(-1, _CHIP_INPUT_POOL_BYTES, flags=mmap.MAP_SHARED)
         return os.fork()
 
-    def _start_hierarchical(self, group_directory: str | None = None) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
+    def _start_hierarchical(  # noqa: PLR0912, PLR0915
+        self, group_directory: str | None = None, *, wse_setup: Callable[[Worker], None] | None = None
+    ) -> None:
         """Start every local child, await the subtree, register endpoints, start the scheduler.
 
         Called by init(), which owns the lifecycle state. Repeated calls after
@@ -9811,6 +9841,7 @@ class Worker:
                             runtime=str(self._config["runtime"]),
                             runtime_env=self._runtime_env,
                             device_group=device_group,
+                            wse_setup=(self._worker_plan.workers[idx], wse_setup) if wse_setup is not None else None,
                             chip_rank=idx,
                             chip_count=len(device_ids),
                             shared_heap_files=self._shared_heap_files,
@@ -14949,6 +14980,30 @@ class Worker:
             ranges = self._bound_input_ranges if owner is None else self._fixed_input_leases.setdefault(owner, set())
             ranges.add((identity, offset, extent))
         return tensor
+
+    def urma_register(self, buffers: Sequence[FixedMemoryAddress], nbytes: int) -> None:
+        """Register one window in this L2 Worker's Batcher GM."""
+        self._update_urma_window(buffers, _nonzero_uint64(nbytes, "nbytes"))
+
+    def urma_unregister(self, buffers: Sequence[FixedMemoryAddress]) -> None:
+        """Unregister the window at its original address without freeing Batcher GM."""
+        self._update_urma_window(buffers, 0)
+
+    def _update_urma_window(self, buffers: Sequence[FixedMemoryAddress], nbytes: int) -> None:
+        if self.level != 2 or self._config["platform"] != "wsesim":
+            raise NotImplementedError("URMA registration requires a local WSE L2 Worker")
+        if len(buffers) != 1:
+            raise ValueError("URMA requires one Batcher GM window")
+        address = buffers[0]
+        if not isinstance(address, FixedMemoryAddress):
+            raise TypeError("URMA requires a fixed memory address")
+        api = "urma_register" if nbytes else "urma_unregister"
+        with self._operation_lease(api), self._fixed_memory_lock:
+            self._require_fixed_memory_live()
+            if address._window is not self._fixed_windows.get((0, _BATCHER_GM)):
+                raise ValueError("URMA requires this Worker's Batcher GM")
+            assert self._chip_worker is not None
+            self._chip_worker.update_urma_window(address._relative_offset(0), nbytes)
 
     def _alloc_fixed_local(
         self,

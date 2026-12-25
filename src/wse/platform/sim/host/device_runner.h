@@ -15,6 +15,7 @@
 #include "sram_storage.h"
 #include "dma_engine.h"
 #include "group_service.h"
+#include "urma_engine.h"
 
 class DeviceRunner : public WseHostRunner {
 public:
@@ -29,6 +30,7 @@ public:
     std::vector<wse::SramAllocation> sram_allocations() const override { return sram_.allocations(); }
     wse::MemoryWindow kernel_sync_window() const override { return sram_.kernel_sync_window(); }
     wse::MemoryWindow fixed_memory_window(int32_t core) const { return sram_.window(core); }
+    void update_urma_window(uint64_t offset, uint64_t bytes);
     void *allocate_graph_storage(size_t bytes) override;
     void free_graph_storage(void *ptr) override;
     size_t committed_device_memory() const override;
@@ -40,10 +42,7 @@ public:
     ~DeviceRunner() override;
     const char *cpu_sim_target_family() const override { return "wsesim"; }
     int prepare_launch_shape(Runtime &, const CallConfig &) override;
-    std::unique_ptr<wse::GroupRun> begin_submission(const NativeRunDescriptor &native) override {
-        if (!group_service_) throw std::logic_error("WSE Device has no initialized group service");
-        return group_service_->begin_submission(native);
-    }
+    std::unique_ptr<wse::GroupRun> begin_submission(const NativeRunDescriptor &native) override;
     int prepare_execution(
         Runtime &, const CallConfig &, const NativeRunIdentity &, const NativeRunDescriptor &,
         std::unique_ptr<wse::GroupRun>, std::unique_ptr<PreparedExecution> *
@@ -66,6 +65,8 @@ private:
     wse::SramStorage sram_;
     std::unique_ptr<wse::GroupService> group_service_;
     std::vector<std::unique_ptr<wse::DmaEngine>> dma_engines_;
+    std::unique_ptr<wse::UrmaEngine> urma_engine_;
+    wse::MemoryWindow urma_window_{};
     MemoryAllocator host_graph_storage_;
     struct ActiveRun;
     std::unique_ptr<ActiveRun> active_run_;

@@ -33,6 +33,8 @@ def _window(row, home_domain=None):
     if row["memory"] == "global" and row.get("core_id") is None:
         domain = _integer(row, "gm_domain_id") if "gm_domain_id" in row else home_domain
         return f"GM {domain}" if domain is not None else "global"
+    if row["memory"] == "batcher_gm":
+        return "Batcher GM"
     if row["memory"] == "sync" and row.get("core_id") is None:
         return row["memory"]
     if row["memory"] == "local":

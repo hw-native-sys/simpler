@@ -35,8 +35,8 @@ struct DmaEvent {
 struct DmaDescriptor {
     DmaTransfer transfer;
     uint64_t id, row, byte_in_row;
-    bool prefetch;       // Home GM to local SRAM. All other requests push from local SRAM.
-    int32_t dst_window;  // Always an application SRAM window.
+    bool prefetch;       // PE DMA from home GM to local SRAM.
+    int32_t dst_window;  // Application SRAM for PE DMA. Unused by URMA.
 };
 using DmaCompletionWord = uint64_t;
 

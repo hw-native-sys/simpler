@@ -34,12 +34,6 @@ uint64_t monotonic_ns() {
     return static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec;
 }
 
-bool fits(MemoryWindow window, uint64_t address, uint64_t rows, uint64_t row_bytes, uint64_t stride) {
-    if (!window.base || !rows || !row_bytes || address < window.base) return false;
-    const uint64_t offset = address - window.base;
-    if (offset >= window.bytes || row_bytes > window.bytes - offset) return false;
-    return rows == 1 || stride <= (window.bytes - offset - row_bytes) / (rows - 1);
-}
 }  // namespace
 
 DmaEngine::DmaEngine(
@@ -125,6 +119,8 @@ void DmaEngine::unbind() noexcept {
     changed_.wait(lock, [&] {
         return pending_ == 0;
     });
+    runtime_.clear();
+    next_slot_ = 0;
     slots_ = nullptr;
     words_ = nullptr;
     observer_ = {};
@@ -134,7 +130,7 @@ void DmaEngine::unbind() noexcept {
 // The kernel sync window stays fixed until all accepted requests have drained.
 // Classify the key without expanding each SRAM descriptor.
 bool DmaEngine::is_sa_key(uint64_t address) const {
-    return sa_ && address && fits(app_sync_, address, 1, sizeof(uint64_t), 0);
+    return sa_ && address && fits_dma_window(app_sync_, address, 1, sizeof(uint64_t), 0);
 }
 
 DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
@@ -146,12 +142,12 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
     // Only the issuing Core may read its SRAM. A peer's data must be pushed by its producer.
     const auto &local = windows_[core_];
-    const bool prefetch = fits(home_gm_, t.src, t.rows, t.row_bytes, t.src_stride_bytes);
-    if (!prefetch && !fits({local.base, local.bytes}, t.src, t.rows, t.row_bytes, t.src_stride_bytes))
+    const bool prefetch = fits_dma_window(home_gm_, t.src, t.rows, t.row_bytes, t.src_stride_bytes);
+    if (!prefetch && !fits_dma_window({local.base, local.bytes}, t.src, t.rows, t.row_bytes, t.src_stride_bytes))
         throw std::out_of_range("WSE DMA source must fit in home GM or the issuing Core's application SRAM");
 
     const auto destination = [&](const SramAllocation &window) {
-        return fits({window.base, window.bytes}, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes);
+        return fits_dma_window({window.base, window.bytes}, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes);
     };
     int32_t dst_window = static_cast<int32_t>(core_);
     if (prefetch) {
@@ -168,7 +164,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     if (t.notify_address && !sa_notify) {
         const auto &dst = windows_[dst_window];
         if (t.notify_address % alignof(uint32_t) ||
-            !fits({dst.base, dst.bytes}, t.notify_address, 1, sizeof(uint32_t), 0))
+            !fits_dma_window({dst.base, dst.bytes}, t.notify_address, 1, sizeof(uint32_t), 0))
             throw std::out_of_range("WSE DMA counter requires aligned destination application SRAM");
         // Only the last row starting at or before the counter's final byte can overlap it.
         const auto last = t.notify_address + sizeof(uint32_t) - 1;
@@ -185,23 +181,53 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     while (slot < end && slots_[slot].id)
         ++slot;
     if (slot == end) throw std::runtime_error("WSE DMA PE has no free submission slots");
+    return enqueue(slot, t, prefetch, dst_window, sa_notify);
+}
+
+DmaEvent DmaEngine::submit_urma(uint32_t slot, const DmaTransfer &t, std::function<void()> wake) {
+    std::lock_guard lock(mutex_);
+    if (!accepting_) throw std::logic_error("WSE DMA port is unavailable");
+    if (runtime_.empty()) runtime_.resize(RuntimeSlots);
+    runtime_[slot].wake = std::move(wake);
+    return enqueue(DmaSlotsPerCore + slot, t, false, GLOBAL_MEMORY, false);
+}
+
+DmaEvent DmaEngine::enqueue(uint32_t slot, const DmaTransfer &t, bool prefetch, int32_t dst_window, bool sa_notify) {
     if (last_id_ == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("WSE DMA event ID exhausted");
     if (sa_notify) sa_->reserve_dma(windows_[dst_window].owner, t.notify_address, t.row_bytes * t.rows);
     const DmaEvent event{slot, ++last_id_, reinterpret_cast<uintptr_t>(this)};
-    slots_[slot] = {t, event.id, 0, 0, prefetch, dst_window};
-    __atomic_store_n(words_ + slot, DmaCompletionWord{}, __ATOMIC_RELAXED);
-    if (observer_) observer_(record(DmaPhase::Submit, slot));
+    descriptor(slot) = {t, event.id, 0, 0, prefetch, dst_window};
+    __atomic_store_n(word(slot), DmaCompletionWord{}, __ATOMIC_RELAXED);
+    if (slot < DmaSlotsPerCore && observer_) observer_(record(DmaPhase::Submit, slot));
     ++pending_;
     changed_.notify_all();
     return event;
 }
 
-bool DmaEngine::completed(DmaEvent event) const {
-    check_run();
-    if (!slots_ || event.engine != reinterpret_cast<uintptr_t>(this) || event.slot >= DmaSlotsPerCore || !event.id ||
-        slots_[event.slot].id != event.id)
+bool DmaEngine::try_reap(DmaEvent event) {
+    std::lock_guard lock(mutex_);
+    if (!completed(event, true)) return false;
+    runtime_[event.slot - DmaSlotsPerCore] = {};
+    return true;
+}
+
+void DmaEngine::drain_runtime() noexcept {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] {
+        return std::all_of(runtime_.begin(), runtime_.end(), [](const auto &slot) {
+            return slot.word == slot.descriptor.id;
+        });
+    });
+}
+
+bool DmaEngine::completed(DmaEvent event, bool runtime) {
+    if (!runtime) check_run();
+    const bool in_range = runtime ? event.slot >= DmaSlotsPerCore && event.slot < DmaSlotsPerCore + runtime_.size() :
+                                    event.slot < DmaSlotsPerCore;
+    if (!slots_ || event.engine != reinterpret_cast<uintptr_t>(this) || !in_range || !event.id ||
+        descriptor(event.slot).id != event.id)
         throw std::invalid_argument("invalid or released WSE DMA event");
-    return __atomic_load_n(words_ + event.slot, __ATOMIC_ACQUIRE) == event.id;
+    return __atomic_load_n(word(event.slot), __ATOMIC_ACQUIRE) == event.id;
 }
 
 void DmaEngine::wait_source(DmaEvent event) {
@@ -249,12 +275,15 @@ void DmaEngine::run() {
             return stopping_ || pending_;
         });
         if (!pending_) return;
+        const auto count = DmaSlotsPerCore + runtime_.size();
         uint32_t slot = next_slot_;
-        while (!slots_[slot].id || __atomic_load_n(words_ + slot, __ATOMIC_RELAXED) == slots_[slot].id)
-            slot = (slot + 1) % DmaSlotsPerCore;
-        next_slot_ = (slot + 1) % DmaSlotsPerCore;
-        auto &d = slots_[slot];
+        while (!descriptor(slot).id || __atomic_load_n(word(slot), __ATOMIC_RELAXED) == descriptor(slot).id)
+            slot = (slot + 1) % count;
+        next_slot_ = (slot + 1) % count;
+        auto &d = descriptor(slot);
         const auto &t = d.transfer;
+        auto *runtime = slot < DmaSlotsPerCore ? nullptr : &runtime_[slot - DmaSlotsPerCore];
+        const bool capture = !runtime && observer_;
         // Rotate between runnable slots after a partial row too. The quantum controls
         // functional progress only and has no hardware bandwidth/timing significance.
         constexpr uint64_t quantum = 4096;
@@ -263,12 +292,12 @@ void DmaEngine::run() {
         const auto dst = t.dst + d.row * t.dst_stride_bytes + d.byte_in_row;
         const bool first = !d.row && !d.byte_in_row;
         lock.unlock();
-        if (first && observer_) observer_(record(DmaPhase::Begin, slot));
+        if (first && capture) observer_(record(DmaPhase::Begin, slot));
         std::memcpy(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), bytes);
         // Publish only the payload just written, including a short final copy and excluding stride gaps.
         // A receiver can observe the counter before the source ticket completes.
         const bool last = d.row + 1 == t.rows && d.byte_in_row + bytes == t.row_bytes;
-        const auto last_write_ns = observer_ && t.notify_address && last ? monotonic_ns() : 0;
+        const auto last_write_ns = capture && t.notify_address && last ? monotonic_ns() : 0;
         if (is_sa_key(t.notify_address)) sa_->arrive_dma(t.notify_address, static_cast<uint32_t>(bytes));
         else if (t.notify_address)
             detail::add_counter_bytes(reinterpret_cast<uint32_t *>(t.notify_address), static_cast<uint32_t>(bytes));
@@ -280,13 +309,14 @@ void DmaEngine::run() {
         }
         if (d.row == t.rows) {
             DmaTraceEntry entry{};
-            if (observer_) {
+            if (capture) {
                 entry = record(DmaPhase::Complete, slot);
                 entry.last_write_ns = last_write_ns;
             }
-            __atomic_store_n(words_ + slot, d.id, __ATOMIC_RELEASE);
+            __atomic_store_n(word(slot), d.id, __ATOMIC_RELEASE);
+            if (runtime && runtime->wake) runtime->wake();
             changed_.notify_all();
-            if (observer_) {
+            if (capture) {
                 lock.unlock();
                 observer_(entry);
                 lock.lock();
@@ -296,4 +326,5 @@ void DmaEngine::run() {
         }
     }
 }
+
 }  // namespace wse

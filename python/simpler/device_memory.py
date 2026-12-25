@@ -21,6 +21,9 @@ if TYPE_CHECKING:
     from .worker import Worker
 
 
+_BATCHER_GM = -3
+
+
 @dataclass(frozen=True)
 class _FixedPlacement:
     core: int
@@ -79,7 +82,7 @@ class FixedDeviceMemory:
     _worker_id: int
 
     def get_base_addr(self, memory: str | None = None, *, coreid: int | None = None) -> FixedMemoryAddress:
-        """Return the global window or the local application window for coreid."""
+        """Return the global, batcher_gm or per-Core local application window."""
         return self._worker._get_fixed_memory_address(self._worker_id, memory, coreid)
 
     def alloc_local(self, cores, *, shape, dtype) -> tuple[FixedMemoryAddress, ...]:
@@ -114,8 +117,8 @@ def _fixed_window_request(memory: str | None, coreid: int | None) -> tuple[str, 
         core = operator.index(coreid)
         if isinstance(coreid, bool) or not 0 <= core < 1 << 31:
             raise ValueError("local memory requires a non-negative Core ID")
-    elif memory == "global" and coreid is None:
-        core = -1
+    elif memory in ("global", "batcher_gm") and coreid is None:
+        core = -1 if memory == "global" else _BATCHER_GM
     else:
-        raise ValueError('specify memory="local" with coreid, or memory="global" without coreid')
+        raise ValueError('specify "local" with coreid, or "global" or "batcher_gm" without coreid')
     return memory, core

@@ -18,6 +18,8 @@ def test_windows_keep_core_and_sync_word_identity():
     windows.add(dict(owner=7, base=1000, bytes=128, core_id=2))
     windows.add(dict(owner=7, base=2000, bytes=128, core_id=6))
     windows.add(dict(owner=7, base=3000, bytes=64, core_id=-2, app_bytes=32))
+    windows.add(dict(owner=7, base=5000, bytes=128, core_id=-3))
+    assert windows.location(5008, 8) == dict(memory="batcher_gm", offset=8, bytes=8)
     local, peer = windows.location(1008, 8), windows.location(2008, 8)
     assert local == dict(memory="local", core_id=2, offset=8, bytes=8)
     assert peer == dict(memory="local", core_id=6, offset=8, bytes=8)

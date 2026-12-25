@@ -49,6 +49,21 @@ int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64
     }
 }
 
+int update_urma_window_ctx(DeviceContextHandle ctx, uint64_t offset, uint64_t bytes) {
+    if (!ctx) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto &runner = *static_cast<DeviceRunner *>(ctx);
+    try {
+        std::lock_guard lock(runner.callable_registration_mutex());
+        if (!runner.program_initialized() || runner.native_run_active()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        runner.update_urma_window(offset, bytes);
+        return 0;
+    } catch (const std::invalid_argument &) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 int import_gm_range_ctx(
     DeviceContextHandle ctx, uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes, uint64_t *base
 ) {

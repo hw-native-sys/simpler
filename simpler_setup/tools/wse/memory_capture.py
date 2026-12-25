@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import PTO_MEMORY_INSTRUCTIONS, selected_tasks, traffic_bytes
 
+_CHIP_WINDOWS = {-1: "global", -2: "sync", -3: "batcher_gm"}
 RAW = "memory_access_records.jsonl"
 RESOLVED = "memory_accesses.json"
 SUMMARY = "memory_summary.json"
@@ -133,10 +134,10 @@ class _Windows:
         core = row["core_id"]
         if self.closed or self.owner not in (None, owner):
             raise ValueError("capture requires one Worker memory context")
-        if type(core) is not int or core < -2 or not length:
+        if type(core) is not int or (core < 0 and core not in _CHIP_WINDOWS) or not length:
             raise ValueError(f"invalid or duplicate window for core {core}")
         region: dict[str, str | int] = (
-            {"memory": "global" if core == -1 else "sync"} if core < 0 else {"memory": "local", "core_id": core}
+            {"memory": _CHIP_WINDOWS[core]} if core < 0 else {"memory": "local", "core_id": core}
         )
         if "runtime_bytes" in row:
             if core < 0:
@@ -741,7 +742,7 @@ class _KernelRecords:
 def _access_locality(access, home_domain):
     if access["actor"] == "host":
         return "host"
-    if access["memory"] == "global":
+    if access["memory"] in ("global", "batcher_gm"):
         return "remote" if access.get("gm_domain_id", home_domain) != home_domain else "global"
     return "local" if access["core_id"] == access["issuer_core_id"] else "remote"
 

@@ -14,6 +14,7 @@
 #include "wse/host/notification_state.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <cassert>
 #include <future>
@@ -442,4 +443,27 @@ int main() {
     std::memcpy(&bytes, peer.data() + 16, sizeof(bytes));
     assert(bytes == 8 && peer[0] == 0 && peer[11] == 11);
     producer.unbind();
+
+    // A pending URMA ticket leaves the PE's DMA slots available.
+    engine.bind(slots, done, {});
+    std::array<uint8_t, 8> batcher{};
+    const auto window = reinterpret_cast<uint64_t>(batcher.data());
+    std::atomic<bool> woke{false};
+    const auto packed = engine.submit_urma(0, {window, home_gm.base, 2, 4, 8, 4}, [&] {
+        woke = true;
+    });
+    dst.fill(0xff);
+    const auto copy = port.submit(port.engine, 0, {from, to, 1, 8, 0, 0});
+    assert(copy.slot == 0);
+    port.wait_source(port.engine, copy);
+    assert(std::equal(src.begin(), src.begin() + 8, dst.begin()));
+    engine.drain_runtime();
+    assert(woke && engine.try_reap(packed));
+
+    const auto unpacked = engine.submit_urma(0, {to, window, 2, 4, 4, 8});
+    engine.drain_runtime();
+    assert(engine.try_reap(unpacked));
+    for (size_t i = 0; i < 16; ++i)
+        assert(dst[i] == (i % 8 < 4 ? gm[i] : 0xff));
+    engine.unbind();
 }

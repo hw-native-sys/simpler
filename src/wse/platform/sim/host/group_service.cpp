@@ -225,7 +225,7 @@ struct GroupService::Invocation {
     static_assert(std::is_trivially_copyable_v<State> && std::is_standard_layout_v<State>);
     static_assert(std::is_trivially_copyable_v<Peer> && std::is_standard_layout_v<Peer>);
     State *state = nullptr;
-    size_t bytes = 0;
+    size_t bytes = 0, shared_offset = 0;
     std::string path;
     int fd = -1;
     uint32_t participant = 0;
@@ -281,7 +281,7 @@ struct GroupService::Invocation {
     void finish_locked() noexcept {
         if (owned) finish_peer_locked(participant);
     }
-    Invocation(GroupService &service, const Key &key, const NativeRunDescriptor &native) {
+    Invocation(GroupService &service, const Key &key, const NativeRunDescriptor &native, size_t shared_bytes) {
         const bool grouped = key.owner && native.provenance.group_size;
         const uint32_t count = grouped ? native.provenance.group_size : 1;
         participant = grouped ? native.provenance.group_index : 0;
@@ -298,7 +298,12 @@ struct GroupService::Invocation {
         const size_t prefix = topology_offset(count);
         if (service.devices_.size() > UINT32_MAX || service.devices_.size() > (SIZE_MAX - prefix) / sizeof(int32_t))
             throw std::overflow_error("WSE admission topology size overflow");
-        const size_t requested = prefix + service.devices_.size() * sizeof(int32_t);
+        // The optional zero-filled tail belongs to this invocation and stays mapped after unlink.
+        const size_t end = prefix + service.devices_.size() * sizeof(int32_t);
+        shared_offset = shared_bytes ? (end + 63) & ~size_t{63} : end;
+        if (shared_offset < end || shared_bytes > SIZE_MAX - shared_offset)
+            throw std::overflow_error("WSE submission storage size overflow");
+        const size_t requested = shared_offset + shared_bytes;
         bytes = requested;
         try {
             if (!path.empty()) {
@@ -475,14 +480,15 @@ struct GroupService::Invocation {
 GroupRun::GroupRun(GroupService &service) :
     service_(service) {}
 
-std::unique_ptr<GroupRun> GroupService::begin_submission(const NativeRunDescriptor &native, bool required) {
+std::unique_ptr<GroupRun>
+GroupService::begin_submission(const NativeRunDescriptor &native, bool required, size_t shared_bytes) {
     uint64_t owner = 0;
     static_assert(sizeof(owner) == sizeof(native.provenance.owner_instance_id));
     std::memcpy(&owner, native.provenance.owner_instance_id, sizeof(owner));
     if (!required && !(owner && native.provenance.group_size > 1)) return {};
     auto run = std::unique_ptr<GroupRun>(new GroupRun(*this));
     run->key_ = {owner, native.run_id, native.provenance.task_slot};
-    run->invocation_ = std::make_unique<Invocation>(*this, run->key_, native);
+    run->invocation_ = std::make_unique<Invocation>(*this, run->key_, native, shared_bytes);
     return run;
 }
 
@@ -743,6 +749,18 @@ void GroupRun::prepared() {
     prepared_ = true;
 }
 
+uint32_t GroupRun::participant_rank() const { return invocation_->participant; }
+uint32_t GroupRun::participant_count() const { return invocation_->state->count; }
+uint32_t GroupRun::participant_device(uint32_t rank) const { return invocation_->peers()[rank].device; }
+bool GroupRun::participant_exited(uint32_t rank) const { return process_exited(invocation_->peers()[rank].pid); }
+
+void *GroupRun::shared_storage(size_t bytes) const {
+    const auto &run = *invocation_;
+    if (bytes != run.bytes - run.shared_offset || !bytes || participant_count() < 2)
+        throw std::invalid_argument("missing WSE grouped submission storage");
+    return reinterpret_cast<char *>(run.state) + run.shared_offset;
+}
+
 void GroupRun::await_ready(const int32_t *cancel_request) {
     try {
         invocation_->await_ready(cancel_request);
@@ -871,6 +889,8 @@ void GroupRun::depart(uint64_t task, uint32_t core, uint32_t pe) {
 }
 
 void GroupRun::abort(const char *reason) noexcept {
+    // Worker failure, launch rollback and teardown can all report the same abort.
+    if (aborted_.exchange(true)) return;
     try {
         auto &s = service_;
         uint64_t stamp;
