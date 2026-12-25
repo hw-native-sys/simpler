@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <stdexcept>
+#include <string>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,13 +55,13 @@ int main(int argc, char **argv) {
     target.bind_group_memory(4);
     target.initialize(4);
     assert(source.global_memory_windows().size() == 1 && target.global_memory_windows().size() == 1);
+    wse::SramStorage peer({argv[1], ids, 3});
+    peer.bind_group_memory(3);
+    peer.initialize(3);
     if (!wse::DEFAULT_GLOBAL_MEMORY_BYTES) {
         assert(!source.window(wse::GLOBAL_MEMORY).bytes && !target.window(wse::GLOBAL_MEMORY).bytes);
         const auto local = source.window(0);
         *reinterpret_cast<uint32_t *>(local.base) = 42;
-        wse::SramStorage peer({argv[1], ids, 3});
-        peer.bind_group_memory(3);
-        peer.initialize(3);
         assert(peer.window(0, 0).base == local.base);
         assert(*reinterpret_cast<uint32_t *>(peer.window(0, 0).base) == 42);
         refused([&] {

@@ -16,6 +16,10 @@
 #include "dma_engine.h"
 #include "group_service.h"
 
+namespace wse {
+class UrmaService;
+}  // namespace wse
+
 class DeviceRunner : public WseHostRunner {
 public:
     DeviceRunner();
@@ -31,6 +35,9 @@ public:
     wse::MemoryWindow fixed_memory_window(int32_t core, int32_t device = -1) const {
         return sram_.window(core, device);
     }
+    wse::MemoryWindow fixed_logical_window(int32_t core) const { return sram_.logical_window(core); }
+    uint32_t fixed_logical_core_count() const { return sram_.core_count(); }
+    void prepare_batcher_peers() { sram_.prepare_peer_batchers(); }
     void *allocate_graph_storage(size_t bytes) override;
     void free_graph_storage(void *ptr) override;
     size_t committed_device_memory() const override;
@@ -42,10 +49,7 @@ public:
     ~DeviceRunner() override;
     const char *cpu_sim_target_family() const override { return "wsesim"; }
     int prepare_launch_shape(Runtime &, const CallConfig &) override;
-    std::unique_ptr<wse::GroupRun> begin_submission(const NativeRunDescriptor &native) override {
-        if (!group_service_) throw std::logic_error("WSE Device has no initialized group service");
-        return group_service_->begin_submission(native);
-    }
+    std::unique_ptr<wse::GroupRun> begin_submission(const NativeRunDescriptor &native) override;
     int prepare_execution(
         Runtime &, const CallConfig &, const NativeRunIdentity &, const NativeRunDescriptor &,
         std::unique_ptr<wse::GroupRun>, std::unique_ptr<PreparedExecution> *
@@ -68,6 +72,7 @@ private:
     wse::SramStorage sram_;
     std::unique_ptr<wse::GroupService> group_service_;
     std::vector<std::unique_ptr<wse::DmaEngine>> dma_engines_;
+    std::unique_ptr<wse::UrmaService> urma_service_;
     MemoryAllocator host_graph_storage_;
     struct ActiveRun;
     std::unique_ptr<ActiveRun> active_run_;

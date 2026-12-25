@@ -287,9 +287,10 @@ void ChipWorker::RuntimeStorage::abandon() noexcept {
     size_ = 0;
 }
 
-std::shared_ptr<ChipWorker> ChipWorker::for_device_group(std::string directory, std::vector<int32_t> device_ids) {
+std::shared_ptr<ChipWorker>
+ChipWorker::for_device_group(std::string directory, std::vector<int32_t> device_ids, bool owner) {
     auto worker = std::make_shared<ChipWorker>();
-    worker->device_group_ = DeviceGroup{std::move(directory), std::move(device_ids)};
+    worker->device_group_ = DeviceGroup{std::move(directory), std::move(device_ids), owner};
     return worker;
 }
 
@@ -366,7 +367,13 @@ void ChipWorker::init(
     decltype(&create_device_context_for_group) create_group_context = nullptr;
     try {
         if (device_group_) {
-            create_group_context = module->required<decltype(create_group_context)>("create_device_context_for_group");
+            if (device_group_->owner) {
+                create_group_context =
+                    module->optional<decltype(create_group_context)>("create_device_context_for_group_owner");
+            }
+            if (!create_group_context)
+                create_group_context =
+                    module->required<decltype(create_group_context)>("create_device_context_for_group");
         } else {
             create_context = module->required<decltype(create_context)>("create_device_context");
         }
@@ -384,6 +391,8 @@ void ChipWorker::init(
         device_committed_memory_fn_ = module->required<GetCommittedDeviceMemoryFn>("committed_device_memory_ctx");
         device_memory_info_fn_ = module->required<GetDeviceMemoryInfoFn>("device_memory_info_ctx");
         get_fixed_memory_window_fn_ = module->optional<GetFixedMemoryWindowFn>("get_fixed_memory_window_ctx");
+        get_fixed_logical_windows_fn_ = module->optional<GetFixedLogicalWindowsFn>("get_fixed_logical_windows_ctx");
+        prepare_batcher_peers_fn_ = module->optional<PrepareBatcherPeersFn>("prepare_batcher_peers_ctx");
         get_domain_memory_window_fn_ = module->optional<GetDomainMemoryWindowFn>("get_domain_memory_window_ctx");
         import_gm_range_fn_ = module->optional<ImportGmRangeFn>("import_gm_range_ctx");
         release_gm_range_fn_ = module->optional<ReleaseGmRangeFn>("release_gm_range_ctx");
@@ -1054,6 +1063,8 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     device_committed_memory_fn_ = nullptr;
     device_memory_info_fn_ = nullptr;
     get_fixed_memory_window_fn_ = nullptr;
+    get_fixed_logical_windows_fn_ = nullptr;
+    prepare_batcher_peers_fn_ = nullptr;
     get_domain_memory_window_fn_ = nullptr;
     import_gm_range_fn_ = nullptr;
     release_gm_range_fn_ = nullptr;
@@ -2588,6 +2599,37 @@ std::pair<uint64_t, uint64_t> ChipWorker::get_fixed_memory_window(int32_t core_i
     if (rc != 0 || bytes == 0)
         throw std::runtime_error("get_fixed_memory_window failed with code " + std::to_string(rc));
     return {base, bytes};
+}
+
+std::vector<std::tuple<int32_t, uint64_t, uint64_t>> ChipWorker::fixed_logical_windows() const {
+    if (!initialized_) throw std::runtime_error("ChipWorker is not initialized");
+    validate_execution_context();
+    std::vector<std::tuple<int32_t, uint64_t, uint64_t>> windows;
+    if (!get_fixed_logical_windows_fn_) return windows;
+    uint32_t count = 0;
+    auto rc = get_fixed_logical_windows_fn_(device_ctx_, nullptr, 0, &count);
+    if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) return windows;
+    if (rc) throw std::runtime_error("get_fixed_logical_windows count failed with code " + std::to_string(rc));
+    if (!count) return windows;
+    std::vector<FixedLogicalWindow> records(count);
+    uint32_t copied = 0;
+    rc = get_fixed_logical_windows_fn_(device_ctx_, records.data(), count, &copied);
+    if (rc || copied != count)
+        throw std::runtime_error("get_fixed_logical_windows changed or failed with code " + std::to_string(rc));
+    windows.reserve(count);
+    for (const auto &region : records) {
+        if (!region.base || !region.bytes) throw std::runtime_error("invalid fixed logical region");
+        windows.emplace_back(region.core, region.base, region.bytes);
+    }
+    return windows;
+}
+
+void ChipWorker::prepare_batcher_peers() const {
+    if (!initialized_) throw std::runtime_error("ChipWorker is not initialized");
+    validate_execution_context();
+    if (!prepare_batcher_peers_fn_) return;
+    const int rc = prepare_batcher_peers_fn_(device_ctx_);
+    if (rc) throw std::runtime_error("prepare_batcher_peers failed with code " + std::to_string(rc));
 }
 
 std::pair<uint64_t, uint64_t>

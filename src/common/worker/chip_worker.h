@@ -111,7 +111,8 @@ public:
     };
 
     ChipWorker() = default;
-    static std::shared_ptr<ChipWorker> for_device_group(std::string directory, std::vector<int32_t> device_ids);
+    static std::shared_ptr<ChipWorker>
+    for_device_group(std::string directory, std::vector<int32_t> device_ids, bool owner = false);
     ~ChipWorker();
 
     ChipWorker(const ChipWorker &) = delete;
@@ -633,6 +634,8 @@ public:
     DeviceMemoryInfo device_memory_info() const;
     bool has_fixed_memory_windows() const noexcept { return initialized_ && get_fixed_memory_window_fn_ != nullptr; }
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id, int32_t device_id = -1) const;
+    std::vector<std::tuple<int32_t, uint64_t, uint64_t>> fixed_logical_windows() const;
+    void prepare_batcher_peers() const;
     std::pair<uint64_t, uint64_t>
     import_gm_range(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes);
     void release_gm_range(uint64_t token);
@@ -643,6 +646,7 @@ private:
     struct DeviceGroup {
         std::string directory;
         std::vector<int32_t> device_ids;
+        bool owner;
     };
     std::optional<DeviceGroup> device_group_;
     using DestroyDeviceContextFn = void (*)(void *);
@@ -666,6 +670,8 @@ private:
     using GetCommittedDeviceMemoryFn = size_t (*)(void *);
     using GetDeviceMemoryInfoFn = decltype(&device_memory_info_ctx);
     using GetFixedMemoryWindowFn = decltype(&get_fixed_memory_window_ctx);
+    using GetFixedLogicalWindowsFn = decltype(&get_fixed_logical_windows_ctx);
+    using PrepareBatcherPeersFn = decltype(&prepare_batcher_peers_ctx);
     using GetDomainMemoryWindowFn = decltype(&get_domain_memory_window_ctx);
     using ImportGmRangeFn = decltype(&import_gm_range_ctx);
     using ReleaseGmRangeFn = decltype(&release_gm_range_ctx);
@@ -807,6 +813,8 @@ private:
     GetCommittedDeviceMemoryFn device_committed_memory_fn_ = nullptr;
     GetDeviceMemoryInfoFn device_memory_info_fn_ = nullptr;
     GetFixedMemoryWindowFn get_fixed_memory_window_fn_ = nullptr;
+    GetFixedLogicalWindowsFn get_fixed_logical_windows_fn_ = nullptr;
+    PrepareBatcherPeersFn prepare_batcher_peers_fn_ = nullptr;
     GetDomainMemoryWindowFn get_domain_memory_window_fn_ = nullptr;
     ImportGmRangeFn import_gm_range_fn_ = nullptr;
     ReleaseGmRangeFn release_gm_range_fn_ = nullptr;

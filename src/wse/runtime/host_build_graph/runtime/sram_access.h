@@ -12,6 +12,8 @@
 #include "common/hardware_spec.h"
 #include "tensor.h"
 #include "wse/dma_types.h"
+#include "wse/tensor_byte_layout.h"
+#include <array>
 #include <cstdint>
 
 namespace wse {
@@ -43,6 +45,39 @@ inline bool tensor_span(const Tensor &tensor, uint64_t &address, uint64_t &bytes
     bytes = (last - tensor.start_offset + 1) * width;
     return true;
 }
+
+// The union of overlapping or adjacent dense inner intervals is itself dense.
+// Access validation can use that union; callers enumerating writable runs must
+// preserve self-overlap so the normal dependency checker can reject aliases.
+// Keep the remaining physical axes in descending stride order.
+inline void tensor_byte_layout(const Tensor &tensor, TensorByteLayout &layout, bool coalesce_overlaps = true) {
+    std::array<unsigned, MAX_TENSOR_DIMS> order{};
+    unsigned dims = 0;
+    for (unsigned i = 0; i < tensor.ndims; ++i) {
+        if (tensor.shapes[i] <= 1) continue;
+        auto pos = dims++;
+        while (pos && tensor.strides[order[pos - 1]] < tensor.strides[i]) {
+            order[pos] = order[pos - 1];
+            --pos;
+        }
+        order[pos] = i;
+    }
+    const uint64_t unit = get_element_size(tensor.dtype);
+    layout.dense_bytes = unit;
+    while (dims) {
+        const auto axis = order[dims - 1];
+        const uint64_t pitch = uint64_t(tensor.strides[axis]) * unit;
+        if (pitch > layout.dense_bytes || (!coalesce_overlaps && pitch != layout.dense_bytes)) break;
+        layout.dense_bytes += uint64_t(tensor.shapes[axis] - 1) * pitch;
+        --dims;
+    }
+    layout.dims = dims;
+    for (unsigned i = 0; i < dims; ++i) {
+        layout.strides[i] = uint64_t(tensor.strides[order[i]]) * unit;
+        layout.shapes[i] = tensor.shapes[order[i]];
+    }
+}
+
 // Both callers have checked that each pitched extent fits its Tensor.
 // Advance the earlier row until the two sorted sets intersect or one is exhausted.
 inline bool local_copy_overlaps(uint64_t src, uint64_t dst, const DmaTransfer &t) {

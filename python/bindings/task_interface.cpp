@@ -5042,7 +5042,10 @@ NB_MODULE(_task_interface, m) {
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();
         }))
-        .def_static("_for_device_group", &ChipWorker::for_device_group, nb::arg("directory"), nb::arg("device_ids"))
+        .def_static(
+            "_for_device_group", &ChipWorker::for_device_group, nb::arg("directory"), nb::arg("device_ids"),
+            nb::arg("owner") = false
+        )
         .def(
             "init",
             [](ChipWorker &self, const std::string &host_lib_path, const std::string &aicpu_path,
@@ -5568,6 +5571,8 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("core_id"), nb::arg("device_id") = -1
         )
+        .def("fixed_logical_windows", &ChipWorker::fixed_logical_windows)
+        .def("prepare_batcher_peers", &ChipWorker::prepare_batcher_peers)
         .def("import_gm_range", &ChipWorker::import_gm_range)
         .def("release_gm_range", &ChipWorker::release_gm_range)
         .def("_adopt_device_storage", &adopt_device_storage)

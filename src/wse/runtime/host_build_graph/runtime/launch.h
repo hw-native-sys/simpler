@@ -15,10 +15,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
+#include <stdexcept>
 #include <type_traits>
 #include "calendar_sync.h"
 #include "../common/kernel_mode.h"
 #include "wse/dma_types.h"
+#include "wse/urma_types.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
 
@@ -205,6 +207,24 @@ struct WseGraphDescriptor {
 };
 static_assert(std::is_trivially_copyable_v<WseGraphDescriptor> && std::is_standard_layout_v<WseGraphDescriptor>);
 
+namespace wse {
+// A reserved empty table may have a nonzero offset, which still must be valid.
+inline const std::byte *descriptor_region(
+    const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count, uint64_t stride, uint64_t alignment
+) {
+    if (count == 0 && offset == 0) return nullptr;
+    if (!stride || !alignment || offset < sizeof(WseGraphDescriptor) || offset > descriptor.descriptor_bytes ||
+        offset % alignment || count > (descriptor.descriptor_bytes - offset) / stride)
+        throw std::invalid_argument("invalid WSE descriptor table");
+    return reinterpret_cast<const std::byte *>(&descriptor) + offset;
+}
+
+template <class T>
+const T *descriptor_table(const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count) {
+    return reinterpret_cast<const T *>(descriptor_region(descriptor, offset, count, sizeof(T), alignof(T)));
+}
+}  // namespace wse
+
 enum class WseEventKind : uint32_t {
     CONFIG_READY,
     CORE_INIT,
@@ -312,7 +332,7 @@ WseRun *wse_create_run_with_gm_windows(
     const WseCalendarBinding *sync, uint32_t swimlane_level, char *error, size_t error_size,
     const wse::DmaPort *dma_ports = nullptr, const wse::GlobalMemoryWindow *global_windows = nullptr,
     size_t global_window_count = 0, const wse::GroupPort *groups = nullptr,
-    const wse::BarrierTracePort *trace = nullptr, const wse::SaPort *sa = nullptr
+    const wse::BarrierTracePort *trace = nullptr, const wse::SaPort *sa = nullptr, const wse::UrmaPort *urma = nullptr
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);

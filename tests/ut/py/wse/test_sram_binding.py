@@ -48,6 +48,12 @@ def test_sram_view_keeps_original_allocation_and_strides():
         window = memory.get_base_addr(coreid=2)
         allocate(memory, 512)
         allocation = allocate(memory, 64)
+        offset = (allocation + 12).base - window.base
+        assert (allocation + 12).global_addr == memory.get_global_addr(coreid=2) + offset
+        assert (allocation + 12).l2_addr == window.l2_addr + offset
+        with patch.object(worker, "_query_fixed_memory_window", side_effect=AssertionError("native mapping")):
+            assert memory.get_global_addr(coreid=2, deviceid=1) == (1 << 48) | window.l2_addr
+            assert memory.get_l2_addr(coreid=2, deviceid=1) == window.l2_addr
         tensor = (allocation + 12).tensor((2, 3), DataType.BFLOAT16, strides=(8, 1), byte_offset=4)
         with SramBinding(worker) as binding:
             view = binding.input(tensor, child=25, core=2)

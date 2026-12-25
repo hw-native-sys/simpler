@@ -16,6 +16,9 @@ namespace wse {
 inline constexpr uint32_t DmaSlotsPerPe = 2;
 inline constexpr uint32_t DmaSlotsPerCore = PE_PER_CORE * DmaSlotsPerPe;
 
+// Only runtime submissions carry a Batcher window.
+inline constexpr int32_t BATCHER_MEMORY = -2;
+
 // Strides measure bytes between the starts of successive rows.
 struct DmaTransfer {
     uint64_t dst, src, rows, row_bytes, src_stride_bytes, dst_stride_bytes;
@@ -34,8 +37,8 @@ struct DmaEvent {
 struct DmaDescriptor {
     DmaTransfer transfer;
     uint64_t id, row, byte_in_row;
-    int32_t src_window;  // GLOBAL_MEMORY or an index in the admitted application SRAM table.
-    int32_t dst_window;  // Always an application SRAM window.
+    // Application SRAM table index, GLOBAL_MEMORY, or a runtime BATCHER_MEMORY grant.
+    int32_t src_window, dst_window;
 };
 using DmaCompletionWord = uint64_t;
 

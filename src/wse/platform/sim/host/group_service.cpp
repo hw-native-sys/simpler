@@ -482,7 +482,7 @@ struct GroupService::Invocation {
     static_assert(std::is_trivially_copyable_v<State> && std::is_standard_layout_v<State>);
     static_assert(std::is_trivially_copyable_v<Peer> && std::is_standard_layout_v<Peer>);
     State *state = nullptr;
-    size_t bytes = 0;
+    size_t bytes = 0, shared_offset = 0;
     std::string path;
     int fd = -1;
     uint32_t participant = 0;
@@ -524,8 +524,8 @@ struct GroupService::Invocation {
         Lock(const Lock &) = delete;
         Lock &operator=(const Lock &) = delete;
     };
-    void unlink_complete_locked() noexcept {
-        if (state->done != state->count || fd < 0) return;
+    void unlink_backing() noexcept {
+        if (fd < 0) return;
         struct stat current{}, opened{};
         if (!fstat(fd, &opened) && !lstat(path.c_str(), &current) && current.st_ino == opened.st_ino &&
             current.st_dev == opened.st_dev)
@@ -536,12 +536,12 @@ struct GroupService::Invocation {
         if (peer.done) return;
         peer.done = 1;
         ++state->done;
-        unlink_complete_locked();
+        if (state->done == state->count) unlink_backing();
     }
     void finish_locked() noexcept {
         if (owned) finish_peer_locked(participant);
     }
-    Invocation(GroupService &service, const Key &key, const NativeRunDescriptor &native) {
+    Invocation(GroupService &service, const Key &key, const NativeRunDescriptor &native, size_t shared_bytes) {
         const bool grouped = key.owner && native.provenance.group_size;
         const uint32_t count = grouped ? native.provenance.group_size : 1;
         participant = grouped ? native.provenance.group_index : 0;
@@ -561,17 +561,24 @@ struct GroupService::Invocation {
         const size_t prefix = contract_offset(count) + size_t(count) * WSE_GROUP_COUNT * sizeof(Contract);
         if (service.devices_.size() > UINT32_MAX || service.devices_.size() > (SIZE_MAX - prefix) / sizeof(int32_t))
             throw std::overflow_error("WSE admission topology size overflow");
-        const size_t requested = prefix + service.devices_.size() * sizeof(int32_t);
+        // The optional zero-filled tail belongs to this invocation and stays mapped after unlink.
+        const size_t end = prefix + service.devices_.size() * sizeof(int32_t);
+        shared_offset = shared_bytes ? (end + 63) & ~size_t{63} : end;
+        if (shared_offset < end || shared_bytes > SIZE_MAX - shared_offset)
+            throw std::overflow_error("WSE submission storage size overflow");
+        const size_t requested = shared_offset + shared_bytes;
         bytes = requested;
+        bool initializing = false;
         try {
             if (!path.empty()) {
                 fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
                 if (fd < 0 || flock(fd, LOCK_EX))
                     throw std::system_error(errno, std::generic_category(), "open WSE submission admission");
                 struct stat info{};
-                if (fstat(fd, &info) || (info.st_size && uint64_t(info.st_size) < sizeof(State)))
+                if (fstat(fd, &info) || !info.st_nlink || (info.st_size && uint64_t(info.st_size) < sizeof(State)))
                     throw std::runtime_error("invalid WSE submission storage");
                 if (!info.st_size) {
+                    initializing = true;
                     if (ftruncate(fd, requested))
                         throw std::system_error(errno, std::generic_category(), "size WSE admission");
                 } else bytes = info.st_size;
@@ -647,6 +654,7 @@ struct GroupService::Invocation {
             }
             if (fd >= 0) flock(fd, LOCK_UN);
         } catch (...) {
+            if (initializing && !owned) unlink_backing();
             if (state) munmap(state, bytes);
             state = nullptr;
             if (fd >= 0) close(fd);
@@ -769,14 +777,15 @@ struct GroupService::Invocation {
 GroupRun::GroupRun(GroupService &service) :
     service_(service) {}
 
-std::unique_ptr<GroupRun> GroupService::begin_submission(const NativeRunDescriptor &native, bool required) {
+std::unique_ptr<GroupRun>
+GroupService::begin_submission(const NativeRunDescriptor &native, bool required, size_t shared_bytes) {
     uint64_t owner = 0;
     static_assert(sizeof(owner) == sizeof(native.provenance.owner_instance_id));
     std::memcpy(&owner, native.provenance.owner_instance_id, sizeof(owner));
     if (!required && !(owner && native.provenance.group_size > 1)) return {};
     auto run = std::unique_ptr<GroupRun>(new GroupRun(*this));
     run->key_ = {owner, native.run_id, native.provenance.task_slot};
-    run->invocation_ = std::make_unique<Invocation>(*this, run->key_, native);
+    run->invocation_ = std::make_unique<Invocation>(*this, run->key_, native, shared_bytes);
     return run;
 }
 
@@ -1089,6 +1098,18 @@ void GroupRun::prepared() {
     invocation_->prepared();
     prepared_ = true;
 }
+uint32_t GroupRun::participant_rank() const { return invocation_->participant; }
+uint32_t GroupRun::participant_count() const { return invocation_->state->count; }
+uint32_t GroupRun::participant_device(uint32_t rank) const { return invocation_->peers()[rank].device; }
+bool GroupRun::participant_exited(uint32_t rank) const { return process_exited(invocation_->peers()[rank].pid); }
+
+void *GroupRun::shared_storage(size_t bytes) const {
+    const auto &run = *invocation_;
+    if (bytes != run.bytes - run.shared_offset || !bytes || participant_count() < 2)
+        throw std::invalid_argument("missing WSE grouped submission storage");
+    return reinterpret_cast<char *>(run.state) + run.shared_offset;
+}
+
 void GroupRun::await_ready(const int32_t *cancel_request) {
     try {
         invocation_->await_ready(cancel_request);
