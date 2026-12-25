@@ -35,21 +35,27 @@ inline __aicore__ bool span_valid(const AsyncWriter &writer, uint64_t offset, ui
            offset <= writer.image_bytes && bytes <= writer.image_bytes - offset;
 }
 
+// The address is in the writer's image. Its owner can change on reuse.
+inline __aicore__ __gm__ AsyncGroupData *matching_group(const AsyncWriter &writer, __gm__ AsyncGroupData *data) {
+    if (!data || data->generation != writer.generation || data->group_index != writer.group_index) return nullptr;
+    return data;
+}
+
 inline __aicore__ __gm__ AsyncGroupData *group(const AsyncWriter &writer) {
     if (writer.generation == 0 || writer.group_index == ASYNC_INVALID_INDEX ||
         !span_valid(writer, writer.group_offset, sizeof(AsyncGroupData), ASYNC_RECORD_ALIGNMENT))
         return nullptr;
     auto *data = reinterpret_cast<__gm__ AsyncGroupData *>(writer.image + writer.group_offset);
-    if (data->generation != writer.generation || data->group_index != writer.group_index) return nullptr;
-    return data;
+    return matching_group(writer, data);
 }
 
-inline __aicore__ bool fail(const AsyncWriter &writer, int32_t error) {
-    auto *data = group(writer);
+inline __aicore__ bool fail_group(__gm__ AsyncGroupData *data, int32_t error) {
     if (data != nullptr && data->state == AsyncPublicationState::OPEN && data->error_code == SIMPLER_ERROR_NONE)
         data->error_code = error;
     return false;
 }
+
+inline __aicore__ bool fail(const AsyncWriter &writer, int32_t error) { return fail_group(group(writer), error); }
 
 inline __aicore__ bool layout_valid(const AsyncWriter &writer, __gm__ const AsyncGroupData &data) {
     const uint32_t bytes = async_group_entry_bytes(data.capacity);

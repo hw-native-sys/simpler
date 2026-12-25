@@ -268,6 +268,26 @@ int main(int argc, char **argv) {
             assert(!pto2::resident::seal_conditions(writer));
             assert(data->error_code == SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
         }
+    } else if (scenario == 35 || scenario == 36) {
+        auto ctx = get_async_ctx(args);
+        simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+        if (scenario == 35) ++data->generation;
+        else ++data->group_index;
+        data->error_code = SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
+        assert(writer.error_code() == SIMPLER_ERROR_NONE);
+        data->error_code = SIMPLER_ERROR_NONE;
+        writer.fail(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        assert(writer.error_code() == SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        assert(data->error_code == SIMPLER_ERROR_NONE);
+    } else if (scenario == 37) {
+        auto ctx = get_async_ctx(args);
+        simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+        auto other = get_async_ctx(args);
+        pto2::detail::defer_error(other, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+        assert(writer.error_code() == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+        writer.fail(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        assert(data->error_code == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+        assert(writer.error_code() == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
     } else return 2;
     return 0;
 }
