@@ -398,6 +398,47 @@ class _DeviceBufferSource:
             del self._records[identity]
 
 
+class _HostBufferRegistry:
+    """Local Host DDR owners share the Worker's live table and lock without retaining the Worker."""
+
+    def __init__(self, lock, live: dict[CanonicalIdentity, Buffer]):
+        self._lock = lock
+        self._live = live
+
+    def register(self, buffer: Buffer) -> None:
+        with self._lock:
+            buffer._host_registration = _HostRegistration(weakref.ref(self), buffer.identity, weakref.ref(buffer))
+            self._live[buffer.identity] = buffer
+
+    def owns(self, host: _HostRegistration, buffer: Buffer, identity: CanonicalIdentity) -> bool:
+        if host.registry() is not self or not host.is_original(buffer) or host.identity != identity:
+            return False
+        # After direct close the original handle may still owe import cleanup.
+        with self._lock:
+            return self._live.get(identity) is buffer or (buffer.closed and buffer.shm is None)
+
+    def retire(self, buffer: Buffer, identity: CanonicalIdentity) -> None:
+        with self._lock:
+            if self._live.get(identity) is buffer:
+                del self._live[identity]
+
+
+@dataclass(eq=False)
+class _HostRegistration:
+    registry: weakref.ReferenceType[_HostBufferRegistry]
+    identity: CanonicalIdentity
+    handle: weakref.ReferenceType[Buffer]
+    pid: int = field(default_factory=os.getpid, init=False)
+    closed_directly: bool = False
+    imports_released: bool = False
+
+    def is_original(self, buffer: Buffer) -> bool:
+        # A closed handle has dropped both the mapping and its shared memory.
+        if self.pid != os.getpid():
+            raise ValueError("Host Buffer belongs to another process")
+        return self.handle() is buffer
+
+
 @dataclass
 class Buffer:
     """A backing handle: owns shared host memory or names registered device storage."""
@@ -432,6 +473,7 @@ class Buffer:
         default=None, init=False, compare=False, repr=False
     )
 
+    _host_registration: _HostRegistration | None = field(default=None, init=False, compare=False, repr=False)
     _release_mpi_imports: Any = field(default=None, init=False, compare=False, repr=False)
     _host_lock: Any = field(default_factory=threading.RLock, init=False, compare=False, repr=False)
 
@@ -544,6 +586,15 @@ class Buffer:
         A failed unregister retains the sealed backing for cleanup retry. A busy
         refusal leaves healthy storage available; close is not a device fence.
         """
+        host = self._close_backing(direct=True)
+        if host is not None and (registry := host.registry()) is not None:
+            registry.retire(self, host.identity)
+
+    def _close_backing(self, *, direct: bool = False) -> _HostRegistration | None:
+        """A direct close may retry retirement, but must not bypass a Worker's pending import cleanup."""
+        host = self._host_registration
+        if host is not None and not host.is_original(self):
+            raise ValueError("Host Buffer close requires the original handle")
         if isinstance(self.shm, HostBufferMapping):
             raise ValueError("Host domain buffers borrow shared memory; use domain.release()")
         registration = self._mapping_registration
@@ -551,11 +602,13 @@ class Buffer:
         if registration is not None:
             registration[0]._check_pid()
             admission = registration[0].release_admission()
-        if self.shm is not None and hasattr(self.shm, "_check_pid"):
-            self.shm._check_pid()
+        if (check_pid := getattr(self.shm, "_check_pid", None)) is not None:
+            check_pid()
         # Distributed admission precedes the Buffer lock: an active callback may
         # need host_view() before it can leave the submission serializer.
         with admission, self._host_lock:
+            if host is not None and self.closed and self.shm is None:
+                return host if host.closed_directly else None
             if registration is not self._mapping_registration:
                 raise RuntimeError("Host registration changed during close; retry after submission")
             if self._mapping_registration is not None:
@@ -574,14 +627,18 @@ class Buffer:
             self.closed = True
             shm = self.shm
             if shm is None:
-                return
+                return None
             try:
                 shm.close()
             finally:
                 if not self.unlinked and not isinstance(shm, SharedMemoryAttachment):
                     shm.unlink()
                     self.unlinked = True
+            if host is not None:
+                host.closed_directly = direct
+                self._mapping_registration = None
             self.shm = None
+        return host
 
 
 @contextmanager

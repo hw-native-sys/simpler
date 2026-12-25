@@ -105,6 +105,8 @@ def _require_handle(
         ):
             raise ValueError("CCU task requires explicit ccu_bindings")
         chip = state.target if state.target_namespace == "LOCAL_CHIP" else None
+        if chip is not None and worker._host_buffers is not None and _callback_frame_for(worker) is None:
+            raise RuntimeError(f"{kind} requires this Worker's graph callback thread")
         if getattr(worker, "_scoped_handles", None):
             grant = worker._registration_for(callable_or_handle)
             if grant is not None:
@@ -131,12 +133,18 @@ def _require_worker_id(value: Any, *, argument: str, role: str = "NEXT_LEVEL") -
     return worker_id
 
 
-def _split_next_level_args(args: TaskArgs, chip: ChipCallable | None) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
+def _split_next_level_args(
+    args: TaskArgs, chip: ChipCallable | None, worker: Any = None
+) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
     if not isinstance(args, TaskArgs):
         raise TypeError("NEXT_LEVEL submit expects TaskArgs")
+    sidecar = _remote_sidecar_for(args)
     if chip is not None:
+        if worker is not None and worker._host_buffers is not None:
+            # A caller can reuse mutable TaskArgs between Host admission and native publication.
+            args = args._copy_for_submit()
         _validate_host_control_access(chip, args)
-    return args, _remote_sidecar_for(args)
+    return args, sidecar
 
 
 def _with_mpi_host_directions(
@@ -469,7 +477,7 @@ class Orchestrator:
             raise ValueError("ccu_bindings require a local CHIP submission")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
-        c_args, explicit_remote_sidecar = _split_next_level_args(args, chip)
+        c_args, explicit_remote_sidecar = _split_next_level_args(args, chip, self._worker)
         context_domains = []
         if explicit_remote_sidecar is not None and self._worker is not None:
             c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
@@ -685,7 +693,7 @@ class Orchestrator:
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
         for args, target_id in zip(args_list, worker_ids):
-            c_args, sidecar = _split_next_level_args(args, chip)
+            c_args, sidecar = _split_next_level_args(args, chip, self._worker if template is None else None)
             if sidecar is not None and self._worker is not None:
                 c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id, context_domains)
             c_args_list.append(c_args)
@@ -1184,10 +1192,7 @@ class Orchestrator:
             return None if writing else bytes(host.shm.buf[:size])
         finally:
             # Control copies have finished and this private staging buffer was never submitted.
-            host.close()
-            self._worker._release_import_recursive(host.identity)
-            with self._worker._registry_lock:
-                self._worker._buffers.pop(host.identity, None)
+            self._worker._close_owned_buffer(host, host.identity)
 
     def create_worker_chip_region(self, *, worker_id: int | WorkerTopology, payload_bytes: int, counter_bytes: int):
         """Create an L3-L2 communication region on one NEXT_LEVEL chip worker."""

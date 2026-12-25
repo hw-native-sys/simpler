@@ -74,7 +74,8 @@ class _ParentRecord:
 class ParentHostMappings:
     """Parent ownership persists until every attempted child confirms cleanup."""
 
-    def __init__(self, *, members, alive, admission, lookup, dispatch, fanout):
+    def __init__(self, *, owner_instance_id, members, alive, admission, lookup, dispatch, fanout):
+        self._owner = bytes(owner_instance_id)
         self._members = tuple(members)
         if not 1 <= len(self._members) <= 65535 or len(set(self._members)) != len(self._members):
             raise ValueError("L3 MAP requires distinct child workers")
@@ -133,6 +134,8 @@ class ParentHostMappings:
             if buffer is None or buffer.identity != tensor.buffer.identity:
                 if mapped:
                     raise ValueError("MAP requires Host storage owned by this L3 Worker")
+                if tensor.buffer.identity.owner_instance_id == self._owner:
+                    raise ValueError("Host descriptor differs from its original live backing")
                 continue
             identity = buffer.identity
             record = selected.get(identity)
@@ -283,7 +286,6 @@ class ChildHostMappings:
         self._alive, self._pid = alive, os.getpid()
         self._lock = threading.RLock()
         self._records, self._uses = {}, {}
-        self._retired = set()
         self._terminal = False
         self._quiesced = False
         self._recovered = False
@@ -339,7 +341,6 @@ class ChildHostMappings:
             if any(identity in uses for uses in self._uses.values()):
                 raise RuntimeError("Host mapping has in-flight or unproven uses")
             if action == _Action.QUIESCE:
-                self._retired.add(identity)
                 if record is not None:
                     record.closing = True
             elif action == _Action.RELEASE:
@@ -357,7 +358,6 @@ class ChildHostMappings:
                     if record is not None:
                         self._records[identity] = record
                     raise
-                self._retired.add(identity)
             return payload
 
     def _prepare(self, descriptor):
@@ -409,8 +409,6 @@ class ChildHostMappings:
                     continue
                 _check_descriptor(descriptor)
                 identity = descriptor.identity
-                if identity in self._retired:
-                    raise ValueError("Host backing was already retired")
                 if identity in selected and selected[identity][0] != descriptor:
                     raise ValueError("Host arguments have conflicting backing descriptors")
                 record = self._records.get(identity)
@@ -419,6 +417,7 @@ class ChildHostMappings:
                 selected[identity] = descriptor, mapped or (identity in selected and selected[identity][1])
             if not selected:
                 return
+            # The parent admits only live backings and drains their runs before release.
             # NONE/H2D uses can predate the first MAP of the same backing.
             self._uses[use_key] = frozenset(selected)
             try:
