@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Local L3 roots with onboard chips receive measured capacity updates."""
+"""Admission bounds for L3 workers and their chip endpoints."""
 
 import time
 from multiprocessing.shared_memory import SharedMemory
@@ -34,7 +34,7 @@ def _default_worker(**overrides):
         spec,
         platform=overrides.pop("platform", "a2a3"),
         runtime=overrides.pop("runtime", "host_build_graph"),
-        transport="mailbox",
+        transport=overrides.pop("transport", "mailbox"),
         **overrides,
     )
 
@@ -56,6 +56,21 @@ def test_a_local_l3_worker_sizes_itself(platform, runtime):
     worker = _default_worker(platform=platform, runtime=runtime)
     assert worker._automatic_admission_requested is True
     assert worker._chip_directory_size() == _AUTOMATIC_IDENTITY_DIRECTORY_SETS
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a2a3sim", "a5sim"])
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_mpi_l3_identity_bound_is_independent_of_mailbox_size(platform, runtime):
+    with _default_worker(platform=platform, runtime=runtime, transport="mpi") as worker:
+        expected = _AUTOMATIC_IDENTITY_DIRECTORY_SETS if platform in ("a2a3", "a5") else _BOOTSTRAP_SETS
+        assert worker.run_identity_capacity == expected
+        assert worker._chip_directory_size() == _BOOTSTRAP_SETS
+
+
+def test_mpi_cpu_only_worker_keeps_bootstrap_bound():
+    tree = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(tree, platform="a5", transport="mpi") as worker:
+        assert worker.run_identity_capacity == _BOOTSTRAP_SETS
 
 
 @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim", "wsesim"])

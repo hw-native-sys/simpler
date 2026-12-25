@@ -61,7 +61,7 @@ def _forward(orch, args, cfg):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="The simulator gate uses Linux read/write FIFOs")
-@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.platforms(["a2a3sim", "a5sim"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])

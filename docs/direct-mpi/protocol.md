@@ -151,7 +151,7 @@ reference count, even when zero.
 has not completed prestart reports a non-ready state and must not receive TASK
 frames.
 
-For A3 Direct MPI L2 routes under a standalone or nested L3, bit 3 of the HELLO feature flags
+For A2/A3 and A5 Direct MPI L2 routes under a standalone or nested L3, bit 3 of the HELLO feature flags
 advertises task staging. Bits 32–63 carry the unsigned resource grant,
 including the running task. The controller caps it by its own per-route
 budget. A grant of one permits serial execution. A negotiated positive
