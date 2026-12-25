@@ -25,7 +25,7 @@ struct CommArrival {
     CommArrival *next;
     uint64_t counter;
     uint32_t task, bytes, target, ready;
-    bool submitted;
+    bool submitted, kernel_output;
 };
 
 struct Communication {

@@ -28,10 +28,11 @@ static inline void rt_wse_bind_sram(int32_t external_tensors) {
 }
 
 // Views derived from the returned logical root retain its identity until binding.
-static inline simpler::hbg::Tensor rt_wse_tensor(uint32_t core, const TensorCreateInfo &info) {
+static inline simpler::hbg::Tensor
+rt_wse_tensor(uint32_t core, const TensorCreateInfo &info, DepMode mode = DepMode::AUTO) {
     auto *ctx = current_orch_context();
     if (ctx->ops->is_fatal(ctx)) return {};
-    return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info);
+    return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info, mode);
 }
 
 // One input and one destination view, plus optional control dependencies.

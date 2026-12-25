@@ -26,17 +26,26 @@ struct WseBlockPlan {
     uint32_t core_id, thread_num;
     uint32_t thread_pes[WSE_PE_PER_CORE];
     uint32_t tensor_count, scalar_count;
-    uint32_t group_count;
+    uint32_t group_count, output_mask;
     uint64_t tensors_offset, scalars_offset;
 };
 
 enum class WseCommKind : uint32_t { NONE, ALIAS, LOCAL_COPY, WRITE_WITH_NOTIFY };
+
+// IDs are local to a destination Core and one submission. ID zero is valid.
+struct WseCounterRef {
+    uint32_t core;
+    uint32_t id{UINT32_MAX};
+};
 
 struct WseCommPlan {
     WseCommKind kind;
     uint32_t dst_core;
     wse::DmaTransfer transfer;
     uint32_t target, generation, previous;
+    uint32_t counter_id{UINT32_MAX};
+
+    WseCounterRef counter() const { return {dst_core, counter_id}; }
 };
 static_assert(std::is_trivially_copyable_v<WseCommPlan> && std::is_standard_layout_v<WseCommPlan>);
 
@@ -77,7 +86,8 @@ static_assert(std::is_trivially_copyable_v<WseGroupPlan> && std::is_standard_lay
 
 struct WsePoolPlan {
     uint32_t core;
-    uint64_t base, bytes, counter_bytes;
+    uint64_t base, bytes;
+    uint32_t counter_count, counter_capacity;
 };
 static_assert(std::is_trivially_copyable_v<WsePoolPlan> && std::is_standard_layout_v<WsePoolPlan>);
 
@@ -89,10 +99,21 @@ struct WseStoragePlan {
 };
 static_assert(std::is_trivially_copyable_v<WseStoragePlan> && std::is_standard_layout_v<WseStoragePlan>);
 
+// One counter per declared output. Task/Block/slot identifies the exact producer argument.
+struct WseTensorNotify {
+    uint32_t producer, block, slot;
+    WseCounterRef counter;
+    uint32_t bytes;
+};
+struct WseTensorWait {
+    uint32_t consumer, notify_index;
+};
+
 struct WseGraphDescriptor {
     SchedulerGraphView graph;
     uint64_t storage_offset, storage_count, pool_offset, pool_count;
     uint64_t comm_offset, comm_count;
+    uint64_t notify_offset, notify_count, tensor_waits_offset, tensor_wait_count;
     uint64_t nodes_address;
     uint64_t expected_tasks;
     uint64_t descriptor_bytes;
@@ -207,7 +228,7 @@ struct WseRun;
 // The destination callback can advance without a PE running on its Core.
 inline constexpr uint32_t WSE_RECEIVER_STREAM = UINT32_MAX - 1;
 extern "C" {
-WseRun *wse_create_run_with_gm_windows_v3(
+WseRun *wse_create_run_with_gm_windows_v4(
     const WseGraphDescriptor *, uint32_t cores, const wse::SramRegion *, size_t region_count,
     uint32_t devices_per_gm_domain, const wse::SramAllocation *, uint32_t allocation_count,
     const WseCalendarBinding *sync, uint32_t swimlane_level, char *error, size_t error_size,

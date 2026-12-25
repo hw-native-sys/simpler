@@ -580,6 +580,10 @@ bool create_scheduler_state(
         bytes += size;
         return offset;
     };
+    const auto &notifications = launch_records.notifications;
+    const auto &tensor_waits = launch_records.tensor_waits;
+    const auto notify_offset = reserve(notifications.size() * sizeof(WseTensorNotify), alignof(WseTensorNotify));
+    const auto tensor_waits_offset = reserve(tensor_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
     const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
     const auto storage_offset =
         reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
@@ -745,7 +749,7 @@ bool create_scheduler_state(
         return false;
     wse::CoreCalendar calendar;
     wse::PeCalendar pe_calendar;
-    if (!wse::build_core_calendar(tasks, core_count, calendar) ||
+    if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits) ||
         !wse::build_pe_calendar(calendar, block_plans, pe_calendar)) {
         LOG_ERROR("WSE failed to plan the Core and PE calendars");
         return false;
@@ -791,6 +795,12 @@ bool create_scheduler_state(
     descriptor->comm_offset = comm_offset;
     descriptor->comm_count = communications.size();
     copy_table(comm_offset, communications);
+    descriptor->notify_offset = notify_offset;
+    descriptor->notify_count = notifications.size();
+    copy_table(notify_offset, notifications);
+    descriptor->tensor_waits_offset = tensor_waits_offset;
+    descriptor->tensor_wait_count = tensor_waits.size();
+    copy_table(tensor_waits_offset, tensor_waits);
     descriptor->pool_offset = pool_offset;
     descriptor->pool_count = launch_records.pools.size();
     copy_table(pool_offset, launch_records.pools);

@@ -351,5 +351,5 @@ Regenerate old layouts that reserved only four bytes per counter.
 The buffer record still has eight fields, but each logical slot now uses eight bytes.
 Rebuild the simulator, PE executor and kernels together. The DMA port now
 consumes a ticket in one call and Group lookup returns a Device endpoint.
-DeviceRunner requires `wse_create_run_with_gm_windows_v3` and the kernel loader
+DeviceRunner requires `wse_create_run_with_gm_windows_v4` and the kernel loader
 requires `wse_linx_bind_kernel_v3` before passing the new port layouts.

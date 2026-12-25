@@ -11,6 +11,7 @@
 #include "device_runner.h"
 #include "dma_trace.h"
 #include "hardware_defaults.h"
+#include "sim_counter_bindings.h"
 #include "barrier_trace.h"
 #include <cstdlib>
 #include "calendar_sync_records.h"
@@ -21,6 +22,7 @@
 #include "host/raii_scope_guard.h"
 #include "host/sim_thread_start_gate.h"
 #include "host_log.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -69,6 +71,13 @@ bool write_calendar(
         }
         out << "]";
     }
+    const wse::SimCounterBindings counters(
+        reinterpret_cast<const WsePoolPlan *>(base + descriptor.pool_offset), descriptor.pool_count,
+        descriptor.calendar_core_count
+    );
+    const auto *notifications = reinterpret_cast<const WseTensorNotify *>(base + descriptor.notify_offset);
+    const auto *tensor_waits = reinterpret_cast<const WseTensorWait *>(base + descriptor.tensor_waits_offset);
+    const auto *tensor_end = tensor_waits + descriptor.tensor_wait_count;
     auto write_waits = [&](uint64_t task) {
         const auto &node = nodes[task];
         const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
@@ -108,8 +117,20 @@ bool write_calendar(
                     else out << ',';
                     first_arrival = false;
                     out << "{\"task\":" << waits[j] << ",\"core\":" << producer.dst_core
-                        << ",\"counter\":" << producer.transfer.notify_address << ",\"target\":" << producer.target
+                        << ",\"counter_id\":" << producer.counter_id
+                        << ",\"counter\":" << counters.address(producer.counter()) << ",\"target\":" << producer.target
                         << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
+                }
+                const auto *first =
+                    std::lower_bound(tensor_waits, tensor_end, row.task, [](const WseTensorWait &wait, uint32_t task) {
+                        return wait.consumer < task;
+                    });
+                for (auto *wait = first; wait != tensor_end && wait->consumer == row.task; ++wait) {
+                    const auto &n = notifications[wait->notify_index];
+                    out << (wait == first ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
+                        << ",\"block\":" << n.block << ",\"slot\":" << n.slot << ",\"core\":" << n.counter.core
+                        << ",\"counter_id\":" << n.counter.id << ",\"counter\":" << counters.address(n.counter)
+                        << ",\"target\":" << n.bytes << "}";
                 }
                 out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
             }
@@ -150,7 +171,7 @@ bool write_calendar(
     for (uint64_t ref = 0; ref < descriptor.graph.task_count; ++ref) {
         const auto &node = nodes[ref];
         if (!node.comm_index) continue;
-        const auto &comm = descriptor.communication(node);
+        const auto comm = counters.bind(descriptor.communication(node));
         if (!first_transfer) out << ',';
         first_transfer = false;
         const auto &t = comm.transfer;
@@ -161,8 +182,9 @@ bool write_calendar(
         out << "{\"task\":" << ref << ",\"kind\":\"" << kind << "\",\"src_core\":" << block->core_id
             << ",\"pe\":" << block->thread_pes[0] << ",\"dst_core\":" << comm.dst_core << ",\"src\":" << t.src
             << ",\"dst\":" << t.dst << ",\"rows\":" << t.rows << ",\"row_bytes\":" << t.row_bytes
-            << ",\"src_pitch\":" << t.src_stride_bytes << ",\"dst_pitch\":" << t.dst_stride_bytes
-            << ",\"counter\":" << t.notify_address << ",\"generation\":" << comm.generation
+            << ",\"src_pitch\":" << t.src_stride_bytes << ",\"dst_pitch\":" << t.dst_stride_bytes;
+        if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) out << ",\"counter_id\":" << comm.counter_id;
+        out << ",\"counter\":" << t.notify_address << ",\"generation\":" << comm.generation
             << ",\"target\":" << comm.target << "}";
     }
     out << "],\"groups\":[";
@@ -450,7 +472,7 @@ int DeviceRunner::ensure_binaries_loaded() {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     create_run_ =
-        reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows_v3"));
+        reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows_v4"));
     destroy_run_ = reinterpret_cast<decltype(destroy_run_)>(dlsym(aicore_so_handle_, "wse_destroy_run"));
     cancel_run_ = reinterpret_cast<decltype(cancel_run_)>(dlsym(aicore_so_handle_, "wse_cancel_run"));
     dma_visible_ = reinterpret_cast<decltype(dma_visible_)>(dlsym(aicore_so_handle_, "wse_dma_visible"));
@@ -463,7 +485,7 @@ int DeviceRunner::ensure_binaries_loaded() {
     control_address_ = reinterpret_cast<decltype(control_address_)>(dlsym(aicore_so_handle_, "wse_control_address"));
     if (!create_run_ || !destroy_run_ || !cancel_run_ || !dma_visible_ || !execute_pe_ || !run_events_ ||
         !completed_tasks_ || !runtime_used_ || !memory_sections_ || !control_address_ || !sync_records_) {
-        LOG_ERROR("Incompatible WSE PE runtime. Rebuild executor and kernels for port ABI v3");
+        LOG_ERROR("Incompatible WSE PE runtime. Rebuild the executor for WSE graph ABI v4");
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -733,15 +755,17 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         for (uint64_t i = 0; i < descriptor->pool_count; ++i) {
             const auto &p = pools[i];
             // All DMA engines have drained. Capture the words before the run returns its pool.
-            if (p.core >= sram_.core_count() || p.counter_bytes > p.bytes || p.counter_bytes % sizeof(uint32_t))
+            const auto counter_bytes = wse::SimCounterBindings::bytes(p.counter_count);
+            if (p.core >= sram_.core_count() || counter_bytes > p.bytes)
                 return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
             const auto &region = regions[p.core];
             if (p.base < region.base || p.base > region.runtime_base || p.bytes > region.runtime_base - p.base)
                 return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
             memory << (i ? "," : "") << "{\"core\":" << p.core << ",\"base\":" << p.base << ",\"bytes\":" << p.bytes
-                   << ",\"counter_bytes\":" << p.counter_bytes << ",\"counter_values\":[";
-            const auto start = p.base + p.bytes - p.counter_bytes;
-            for (uint64_t j = 0; j < p.counter_bytes; j += sizeof(uint32_t)) {
+                   << ",\"counter_capacity\":" << p.counter_capacity << ",\"counter_count\":" << p.counter_count
+                   << ",\"counter_bytes\":" << counter_bytes << ",\"counter_values\":[";
+            const auto start = p.base + p.bytes - counter_bytes;
+            for (uint64_t j = 0; j < counter_bytes; j += sizeof(uint32_t)) {
                 uint32_t value;
                 std::memcpy(&value, reinterpret_cast<const void *>(start + j), sizeof(value));
                 memory << (j ? "," : "") << value;

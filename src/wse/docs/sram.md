@@ -246,9 +246,9 @@ An unrolled repeat into the same destination slice may set
 `WseCommSpec::previous_round` to the previous transfer's `task_id()`.
 This continues the counter and waits for prior readers. All other remote
 transfers receive separate counters. Use an ordinary tracked view for each
-managed endpoint. Hand-written DMA must own separate counters, release its
-tickets before managed DMA uses the same PE, and finish producing its data
-before the compute kernel returns. A kernel's first DMA submission or
+managed endpoint. Private DMA uses separate counters. A kernel must release its DMA
+tickets before managed DMA uses the same PE and finish producing its data
+before the kernel returns. A kernel's first DMA submission or
 collective preflight drains that PE's managed tickets. The collective
 requires an idle PE and can use both slots. The owner consumes each
 ticket once through `wait_source`. Compute without DMA can proceed
@@ -275,6 +275,100 @@ WSE matches the native pool locations to the allocations held by this run.
 It writes the pool identities and the reservations present at submission
 in `hbg_layout` before releasing the pools. Application scratch buffers
 appear in `fixed_ranges` alongside other local allocations.
+
+### Per-Core notification counters
+
+Each destination Core issues its own counter IDs for a submission.
+`DATA_DRIVEN` kernel outputs and managed WriteWithNotify transfers draw
+from the same pool on that Core. For example, two outputs on Cores 2 and
+3 can both use ID 0. A subsequent transfer to Core 2 gets ID 1.
+An explicit `previous_round` keeps the original Core and ID and advances
+its generation and byte threshold. Private DMA counters remain caller-owned.
+
+Set `hardware.notify_counters_per_core` in the simulation configuration
+to a single count or an array of `core_count` counts. Each entry accepts
+0 through 4096. The default is 4096, the limit of the 12-bit encoding.
+A count of zero disables managed notifications on that Core. Exhaustion
+fails submission even if another Core has free counters. A run must
+also provide four bytes of backing SRAM for each issued ID.
+
+The graph identifies a counter by `(core, counter_id)`. During admission
+WSEsim maps ID 0 to the first word in the reserved tail of that Core's
+graph pool. ID 0 is valid. A raw DMA address of zero disables notification.
+In `calendar.json`, use `core` (or `dst_core` on a transfer) and
+`counter_id` for identity. The `counter` field reports the bound address.
+Each `hbg_pools` entry in `wse_sram.json` reports `counter_capacity`,
+`counter_count` and the final `counter_values` indexed by local ID.
+Counters are released with the submission's pool.
+
+### Data-driven kernel outputs
+
+Use `DepMode::DATA_DRIVEN` for a managed SRAM Tensor written through DMA
+by one or more InCore kernels. The Host binds one destination Core
+counter ID to each producing output view. Before dispatch,
+the runtime waits for every output view that intersects the bytes read.
+Reading a subset of a single output still waits for that entire output.
+
+```cpp
+// Host. Bind the pools once before submitting tasks.
+rt_wse_bind_sram(2);
+const uint32_t shape[]{1024};
+TensorCreateInfo info(shape, 1, DataType::UINT8);
+auto x = rt_wse_tensor(2, info, DepMode::DATA_DRIVEN);
+CoreTaskArgs writer, reader;
+writer.add_input(args.tensor(0).ref());
+writer.add_output(x);
+rt_submit_wse_task(0, writer, {.placement = {{6}}});
+reader.add_input(x);
+reader.add_output(args.tensor(1).ref());
+rt_submit_wse_task(1, reader, {.placement = {{2}}});
+```
+
+```cpp
+// Producer on Core 6. The source and destination are UINT8 in this example.
+const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
+const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
+const auto src = input.buffer.addr + input.start_offset;
+auto first = wse::write_with_notify(args, output, src, 512);
+auto second = wse::write_with_notify(args, output, src + 512, 512, 512);
+wse::dma_wait_source(args, first);
+wse::dma_wait_source(args, second);
+```
+
+Include `<wse/dma.h>`. Pass the original output argument by reference.
+The fourth argument is the byte count and the optional fifth argument
+is the byte offset from the start of the output view, defaulting to zero.
+Each call returns a DMA ticket. Consume it once and keep the source
+stable until then.
+The usual DMA endpoint and per-PE ticket limits apply.
+
+Different tasks can write disjoint contiguous views of the same Tensor.
+For example, two writers can each produce 512 bytes of `x` using
+`add_output(left)` and `add_output(right)`. A task with `add_input(x)`
+waits for both 512-byte counters. A task with `add_input(right)` waits
+only for the right counter. The Host rejects overlapping outputs and
+reads with uncovered bytes. It never substitutes writer completion for
+a missing notification.
+
+Each output view has one producing Block. Its final writes must cover
+each byte of the view exactly once. Use the helper for every such write
+and exclude intermediate operations. A total byte count
+alone cannot detect a repeated range hiding a hole. WSEsim rejects an
+incorrect count when the writer retires. Use a separate logical Tensor
+for another round. Each submission initializes its own counters.
+
+With the default `DepMode::AUTO`, the same helper submits an ordinary DMA
+and readers wait for writer completion. In either mode explicit controls
+and other ordinary dependencies still apply. The Calendar orders the
+writer before readers. A blocked PE cannot skip to a later row. An early
+arrival permits reads only. Buffer and Group reuse still require completion.
+
+The PE rows in `calendar.json` report `tensor_waits` separately from task
+completion waits and managed communication arrivals. The
+[notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
+covers independent writers of two halves, whole and partial reads, and
+a producer with both ordinary and data-driven outputs.
+Rebuild WSE orchestration libraries for ABI v5.
 
 ### Initialize local SRAM before submission
 

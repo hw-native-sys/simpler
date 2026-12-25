@@ -125,10 +125,10 @@ void bind_sram(OrchContext *ctx, int32_t external_tensors) {
     }
 }
 
-simpler::hbg::Tensor create_tensor(OrchContext *ctx, uint32_t core, const TensorCreateInfo &info) {
+simpler::hbg::Tensor create_tensor(OrchContext *ctx, uint32_t core, const TensorCreateInfo &info, DepMode mode) {
     try {
         require_auto(ctx);
-        return launch_state(ctx).sram.create(core, info);
+        return launch_state(ctx).sram.create(core, info, mode);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "WSE Tensor on Core %u rejected: %s\n", core, e.what());
         ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
@@ -246,6 +246,10 @@ TaskOutputTensors submit_impl(
                             tensor.buffer.size <= window.bytes - (tensor.buffer.addr - window.base))
                             throw std::invalid_argument("WSE Block cannot write a read-only GM grant");
                     }
+                if (input->tag(i) == TensorArgType::OUTPUT_EXISTING) {
+                    static_assert(MAX_TENSOR_ARGS <= 32);
+                    block.plan.output_mask |= uint32_t{1} << i;
+                }
                 block.tensors[i].copy(tensor);
                 if (collect_accesses) {
                     // AutoSram tracks exact ranges, including holes in pitched DMA.
@@ -268,7 +272,10 @@ TaskOutputTensors submit_impl(
                 }
             }
             if (managed && collect_accesses)
-                state.sram.track_block(*input, captured.comm, orch.task_allocator.active_count(), b, deps);
+                state.sram.track_block(
+                    *input, captured.comm, orch.task_allocator.active_count(), b, !per_block && count > 1, deps,
+                    state.launches
+                );
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());
             block.scalar_parameters.assign(input->scalar_count(), -1);
@@ -327,7 +334,7 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
     for (int i = 0; i < args.tensor_count(); ++i) {
         switch (args.tag(i)) {
         case TensorArgType::OUTPUT:
-            roots[i] = create_tensor(ctx, launch.placement[0].core_id, args.tensor(i).create_info());
+            roots[i] = create_tensor(ctx, launch.placement[0].core_id, args.tensor(i).create_info(), DepMode::AUTO);
             if (ctx->orchestrator->is_fatal()) return {};
             converted.add_output(roots[i]);
             break;
