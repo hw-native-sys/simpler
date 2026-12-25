@@ -118,7 +118,7 @@ from _task_interface import (
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
 from ._callable_args import borrow_arguments, retain_root_arguments
-from ._chip_affinity import bind_chip_cpus, plan_chip_cpus
+from ._chip_affinity import bind_chip_affinity, plan_chip_affinity
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
@@ -6464,6 +6464,8 @@ _WORKSPACE_MIN_BUDGET_BYTES = 1024
 
 
 def _reject_unsupported_worker_options(config: dict) -> None:
+    if not isinstance(config.get("bind_numa_memory", False), bool):
+        raise TypeError("bind_numa_memory must be a bool")
     for removed in ("pipeline_depth", "pending_run_depth", "launch_depth"):
         if removed in config:
             raise TypeError(
@@ -6519,6 +6521,10 @@ class Worker:
     ``disable_pgo=True`` disables online Calendar PGO for A5 HBG Workers
     (including simulation) and A6 HBG L2 Workers. It is a temporary DFX option for
     diagnosing cache growth and is discouraged in production releases.
+
+    ``bind_numa_memory=True`` requests CPU and memory placement on the same NUMA
+    node for forked local A5 HBG chip workers on Linux, including a single chip.
+    An explicit inherited memory policy takes precedence.
 
     Each local A5 HBG chip plans its own calendar, including group submissions.
     """
@@ -9432,7 +9438,12 @@ class Worker:
         if device_ids:
             self._ensure_local_device_endpoint_identities()
             device_group = (group_directory, device_ids) if group_directory is not None else None
-            chip_cpus = plan_chip_cpus(self._config["platform"], self._config["runtime"], device_ids)
+            placements = plan_chip_affinity(
+                self._config["platform"],
+                self._config["runtime"],
+                device_ids,
+                bind_numa_memory=self._config.get("bind_numa_memory", False),
+            )
             for idx, dev_id in enumerate(device_ids):
                 pid = self._launch_chip_process(idx, dev_id, chip_log_level, deadline)
                 if pid == 0:
@@ -9444,8 +9455,8 @@ class Worker:
                     # Failures before the chip loop starts leave its mailbox IDLE.
                     # Notify the parent and never unwind into its startup frames.
                     try:
-                        if chip_cpus:
-                            bind_chip_cpus(chip_cpus[idx])
+                        if placements:
+                            bind_chip_affinity(placements[idx])
                         _chip_process_loop(
                             buf,
                             self._l3_bins,

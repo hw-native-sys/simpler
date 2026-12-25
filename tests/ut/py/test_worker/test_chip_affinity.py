@@ -6,10 +6,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Host CPU assignment for local multi-chip A5 HBG workers."""
+"""Host CPU and NUMA placement for local A5 HBG workers."""
 
 from __future__ import annotations
 
+import ctypes
 import os
 import stat
 from pathlib import Path
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler import _chip_affinity as affinity
 
 
@@ -51,7 +53,9 @@ def _topology(monkeypatch, tmp_path, nodes, allowed=None, siblings=None, devices
 
 
 def _plan(devices):
-    return affinity.plan_chip_cpus("a5", "host_build_graph", devices)
+    placements = affinity.plan_chip_affinity("a5", "host_build_graph", devices)
+    assert all(placement.memory_node is None for placement in placements)
+    return tuple(placement.cpus for placement in placements)
 
 
 def _l3(root, *groups):
@@ -145,14 +149,28 @@ def test_l3_must_not_separate_siblings(monkeypatch, tmp_path):
     assert _plan([0, 1]) == (frozenset(range(7)), frozenset(range(7, 14)))
 
 
+def test_single_chip_memory_binding_uses_allowed_cores(monkeypatch, tmp_path):
+    allowed = {8, 9, 11, 12}
+    _topology(monkeypatch, tmp_path, {0: range(8), 3: range(8, 16)}, allowed)
+    with monkeypatch.context() as default:
+        default.setattr(os, "sched_getaffinity", lambda pid: pytest.fail("unexpected affinity read"))
+        assert not _plan([5])
+    placements = affinity.plan_chip_affinity("a5", "host_build_graph", [5], bind_numa_memory=True)
+    assert placements == (affinity.ChipAffinity(frozenset(allowed), memory_node=3),)
+
+
 def test_device_order_and_nearest_allowed_node(monkeypatch, tmp_path):
     root = _topology(monkeypatch, tmp_path, {0: range(8), 1: range(8, 16), 3: range(16, 24)}, set(range(8, 24)))
     _write(root / "node/node0/distance", "10 24 13")
     monkeypatch.setattr(affinity, "_device_node", {43: 0, 10: 1, 20: 3, 60: None}.get)
-    masks = _plan([60, 43, 10, 20])
+    devices = [60, 43, 10, 20]
+    masks = _plan(devices)
     assert [min(group) // 8 for group in masks] == [1, 2, 1, 2]
     assert all(len(group) == 4 for group in masks)
     assert len(set().union(*masks)) == 16
+    placements = affinity.plan_chip_affinity("a5", "host_build_graph", devices, bind_numa_memory=True)
+    assert tuple(placement.cpus for placement in placements) == masks
+    assert [placement.memory_node for placement in placements] == [1, 3, 1, 3]
 
 
 @pytest.mark.parametrize("homes", [(0, 0, 1), (0, 1, 0), (1, 0, 0)])
@@ -206,18 +224,20 @@ def test_inconsistent_topology_keeps_shared_mask(monkeypatch, tmp_path, fault):
 
 
 @pytest.mark.parametrize(
-    ("platform", "runtime", "ids"),
+    ("system", "platform", "runtime", "ids"),
     [
-        ("a5sim", "host_build_graph", [1, 2]),
-        ("a2a3", "host_build_graph", [1, 2]),
-        ("a5", "tensormap_and_ringbuffer", [0, 1]),
-        ("a5", "host_build_graph", [1]),
-        ("a5", "host_build_graph", []),
+        ("darwin", "a5", "host_build_graph", [1, 2]),
+        ("linux", "a5sim", "host_build_graph", [1, 2]),
+        ("linux", "a2a3", "host_build_graph", [1, 2]),
+        ("linux", "a5", "tensormap_and_ringbuffer", [0, 1]),
+        ("linux", "a5", "host_build_graph", []),
     ],
 )
-def test_other_paths_skip_discovery(monkeypatch, platform, runtime, ids):
+def test_other_paths_skip_discovery(monkeypatch, system, platform, runtime, ids):
+    monkeypatch.setattr(affinity.sys, "platform", system)
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: pytest.fail("unexpected affinity read"), raising=False)
-    assert not affinity.plan_chip_cpus(platform, runtime, ids)
+    assert not affinity.plan_chip_affinity(platform, runtime, ids)
+    assert not affinity.plan_chip_affinity(platform, runtime, ids, bind_numa_memory=True)
 
 
 def test_denied_or_narrowed_mask_is_nonfatal(monkeypatch):
@@ -229,10 +249,68 @@ def test_denied_or_narrowed_mask_is_nonfatal(monkeypatch):
 
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {1, 3, 5, 7}, raising=False)
     monkeypatch.setattr(os, "sched_setaffinity", deny, raising=False)
-    affinity.bind_chip_cpus(frozenset({1, 2, 3}))
+    memory = Mock()
+    monkeypatch.setattr(affinity, "_bind_numa_memory", memory)
+    affinity.bind_chip_affinity(affinity.ChipAffinity(frozenset({1, 2, 3}), memory_node=0))
     assert not applied
-    affinity.bind_chip_cpus(frozenset({1, 3, 5}))
+    affinity.bind_chip_affinity(affinity.ChipAffinity(frozenset({1, 3, 5}), memory_node=0))
     assert applied == [(0, {1, 3, 5})]
+    memory.assert_not_called()
+
+
+def test_kernel_narrowed_cpu_mask_skips_memory_binding(monkeypatch):
+    cpus = frozenset({1, 3, 5})
+    bind = Mock()
+    memory = Mock()
+    monkeypatch.setattr(os, "sched_getaffinity", Mock(side_effect=[{1, 3, 5, 7}, {1, 3}]), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", bind, raising=False)
+    monkeypatch.setattr(affinity, "_bind_numa_memory", memory)
+    affinity.bind_chip_affinity(affinity.ChipAffinity(cpus, memory_node=3))
+    bind.assert_called_once_with(0, cpus)
+    memory.assert_not_called()
+
+
+@pytest.mark.parametrize("node", [0, 63, 64, 130])
+def test_bind_memory_selects_one_node_even_at_word_boundaries(monkeypatch, node):
+    numa = Mock()
+    numa.get_mempolicy.return_value = 0
+    numa.set_mempolicy.return_value = 0
+    monkeypatch.setattr(ctypes, "CDLL", Mock(return_value=numa))
+    affinity._bind_numa_memory(node)
+    mode, mask, maxnode = numa.set_mempolicy.call_args.args
+    assert mode == 2  # MPOL_BIND without automatic balancing
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    assert maxnode == len(mask) * bits + 1
+    assert sum(value << (i * bits) for i, value in enumerate(mask)) == 1 << node
+
+
+@pytest.mark.parametrize("inherited", [1, 2, 3, 4])
+def test_explicit_memory_policy_takes_precedence(monkeypatch, inherited):
+    def get_policy(mode, *_args):
+        ctypes.cast(mode, ctypes.POINTER(ctypes.c_int))[0] = inherited
+        return 0
+
+    numa = Mock()
+    numa.get_mempolicy.side_effect = get_policy
+    monkeypatch.setattr(ctypes, "CDLL", Mock(return_value=numa))
+    affinity._bind_numa_memory(0)
+    numa.set_mempolicy.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["load", "get", "set"])
+def test_unavailable_memory_binding_keeps_cpu_placement(monkeypatch, failure, caplog):
+    numa = Mock()
+    numa.get_mempolicy.return_value = -1 if failure == "get" else 0
+    numa.set_mempolicy.return_value = -1
+    monkeypatch.setattr(ctypes, "CDLL", Mock(side_effect=OSError if failure == "load" else None, return_value=numa))
+    cpus = frozenset({1, 2, 3})
+    bind = Mock()
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: cpus, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", bind, raising=False)
+    affinity.bind_chip_affinity(affinity.ChipAffinity(cpus, memory_node=0))
+    bind.assert_called_once_with(0, cpus)
+    assert numa.set_mempolicy.called == (failure == "set")
+    assert "NUMA node 0" in caplog.text
 
 
 def _device_files(monkeypatch, tmp_path, devices):
@@ -276,7 +354,20 @@ def test_unresolved_device_mapping_does_not_guess(monkeypatch, tmp_path, visible
     assert affinity._device_node(logical) is None
 
 
-def test_local_children_apply_their_masks_before_runtime_init(monkeypatch, tmp_path):
+def test_memory_binding_requires_bool():
+    with pytest.raises(TypeError, match="bind_numa_memory"):
+        Worker(WorkerSpec(2, device_id=0), bind_numa_memory="false")
+
+
+def test_spec_propagates_memory_binding_to_local_device_parent():
+    stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+    spec = WorkerSpec(4, children=[stage])
+    with Worker(spec, platform="a5", runtime="host_build_graph", bind_numa_memory=True) as root:
+        assert root._next_level_workers[0]._config["bind_numa_memory"] is True
+
+
+@pytest.mark.parametrize("options", [{}, {"bind_numa_memory": True}], ids=["default", "bind-memory"])
+def test_local_children_apply_their_affinity_before_runtime_init(monkeypatch, tmp_path, options):
     from simpler import worker as worker_module  # noqa: PLC0415
 
     from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
@@ -298,29 +389,38 @@ def test_local_children_apply_their_masks_before_runtime_init(monkeypatch, tmp_p
     root = _topology(monkeypatch, tmp_path, {0: range(6), 2: range(6, 12)}, devices={2: "2", 0: "0"})
     _l3(root, range(4), range(4, 6), range(6, 8), range(8, 12))
     selected = []
+    memory_nodes = []
 
     def bind(pid, mask):
         assert pid == 0
         selected.extend(sorted(mask))
 
+    def bind_memory(node):
+        assert selected
+        memory_nodes.append(node)
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(selected or range(12)), raising=False)
     monkeypatch.setattr(os, "sched_setaffinity", bind, raising=False)
+    monkeypatch.setattr(affinity, "_bind_numa_memory", bind_memory)
     original_init = worker_module._initialize_chip_runtime
 
     def observed_init(chip, device, binaries, **kwargs):
-        (tmp_path / f"chip-{device}").write_text(str(selected))
+        (tmp_path / f"chip-{device}").write_text(str((selected, memory_nodes)))
         return original_init(chip, device, binaries, **kwargs)
 
     monkeypatch.setattr(worker_module, "_initialize_chip_runtime", observed_init)
     worker = worker_module.Worker(
-        worker_module.WorkerSpec(3, children=[worker_module.WorkerSpec(2, device_id=i) for i in [5, 1]]),
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in [5, 1]]),
         transport="mailbox",
         platform="a5",
         runtime="host_build_graph",
+        **options,
     )
     try:
         worker.init()
-        assert (tmp_path / "chip-5").read_text() == "[8, 9, 10, 11]"
-        assert (tmp_path / "chip-1").read_text() == "[0, 1, 2, 3]"
+        assert (tmp_path / "chip-5").read_text() == str(([8, 9, 10, 11], [2] if options else []))
+        assert (tmp_path / "chip-1").read_text() == str(([0, 1, 2, 3], [0] if options else []))
         assert not selected
+        assert not memory_nodes
     finally:
         worker.close()

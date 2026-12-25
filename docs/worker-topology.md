@@ -88,6 +88,18 @@ there are fewer than three physical cores per rank on this basis, the
 children keep their inherited masks. A denied affinity change also leaves
 that child on its inherited mask.
 
+Set `bind_numa_memory=True` on the root Worker for a `WorkerSpec` tree.
+This extends CPU placement to a single chip and requests that each chip
+child allocate new host memory on its CPU node. This can reduce latency
+spikes from automatic NUMA balancing. The option defaults to `False`.
+It applies only to forked local A5 HBG chip workers on Linux.
+
+The child checks its CPU mask before requesting `MPOL_BIND` through
+`libnuma.so.1`. An explicit inherited memory policy takes precedence.
+A missing library or denied request leaves the memory policy unchanged.
+Binding limits available host memory to one node for affected allocations.
+It does not move existing pages or reserve memory.
+
 ## Inspect an L4 tree
 
 This L4 has two sibling L3 schedulers. The application names them `l3_a` and `l3_b`. It can register the same orchestration on both or choose a different one for each.
