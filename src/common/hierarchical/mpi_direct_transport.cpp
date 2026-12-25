@@ -404,13 +404,14 @@ MpiDirectTransportHub::expect_hello_ready(int32_t worker_id, double timeout_s, b
     }
     const uint64_t grant = hello.feature_flags >> remote_l3::HELLO_PIPELINE_DEPTH_SHIFT;
     if (route.staging_limit != 0) {
-        if (!remote_chip || !(hello.feature_flags & remote_l3::HELLO_FEATURE_TASK_STAGING) || grant == 0)
-            raise_locked("MPI L2 did not grant staging capacity");
+        if ((!remote_chip && !l3_host_args) || !(hello.feature_flags & remote_l3::HELLO_FEATURE_TASK_STAGING) ||
+            grant == 0)
+            raise_locked("MPI executor did not grant staging capacity");
         route.staging_limit = std::min(route.staging_limit, static_cast<uint32_t>(grant));
         hello.feature_flags = (hello.feature_flags & UINT32_MAX) |
                               (uint64_t{route.staging_limit} << remote_l3::HELLO_PIPELINE_DEPTH_SHIFT);
     } else if (grant != 0 || (hello.feature_flags & remote_l3::HELLO_FEATURE_TASK_STAGING) != 0) {
-        raise_locked("MPI L2 advertised unrequested staging capacity");
+        raise_locked("MPI executor advertised unrequested staging capacity");
     }
     route.accepts_cancel = (hello.feature_flags & remote_l3::FEATURE_TASK_CANCEL) != 0;
     return hello.feature_flags;
@@ -481,7 +482,8 @@ MpiDirectTransport::MpiDirectTransport(
 
 void MpiDirectTransport::expect_hello_ready(bool remote_chip, bool l3_host_args) {
     const auto features = hub_->expect_hello_ready(worker_id_, attach_timeout_s_, remote_chip, l3_host_args);
-    if (remote_chip && deferred_progress_ && (features & remote_l3::HELLO_FEATURE_TASK_STAGING) != 0) {
+    if ((remote_chip || l3_host_args) && deferred_progress_ &&
+        (features & remote_l3::HELLO_FEATURE_TASK_STAGING) != 0) {
         reports_task_capacity_ = true;
         stage_fd_ = (features & remote_l3::HELLO_FEATURE_STAGE_FD) != 0;
         task_pipeline_depth_ = static_cast<uint32_t>(features >> remote_l3::HELLO_PIPELINE_DEPTH_SHIFT);

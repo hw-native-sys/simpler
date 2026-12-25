@@ -191,7 +191,8 @@ void Worker::add_remote_l3_mpi(
     const auto kind = subworker                ? WorkerEndpointKind::MPI_SUB :
                       remote_worker_level == 2 ? WorkerEndpointKind::REMOTE_L2 :
                                                  WorkerEndpointKind::REMOTE_L3;
-    const bool deferred_progress = subworker || remote_worker_level == 2 || transport_progress_ != nullptr;
+    const bool deferred_progress =
+        subworker || remote_worker_level == 2 || stage_l3_host_buffers || transport_progress_ != nullptr;
     auto transport =
         std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s, deferred_progress);
     transport->expect_hello_ready(remote_worker_level == 2, stage_l3_host_buffers);
@@ -297,6 +298,7 @@ void Worker::init() {
         return orchestrator_.held_enqueue_run_ids();
     };
     cfg.can_stage_run_on_worker_cb = [this](RunId run_id, int32_t worker_id) {
+        if (level_ == 4) return orchestrator_.can_stage_child_run(run_id, worker_id);
         return orchestrator_.can_stage_run_on_worker(run_id, worker_id);
     };
     cfg.early_launch_runs_cb = [this] {

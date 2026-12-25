@@ -35,6 +35,7 @@ import threading
 import time
 from multiprocessing.shared_memory import SharedMemory
 from typing import Optional
+from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
@@ -139,7 +140,9 @@ class _ChildLoopFixture:
         _mailbox_store_u64(addr + worker_mod._OFF_ENTRY_GENERATION, entry_generation)
         return addr
 
-    def publish_frame(self, *, entry_index: int, entry_generation: int, frame_generation: int) -> None:
+    def publish_frame(
+        self, *, entry_index: int, entry_generation: int, frame_generation: int, prepare: bool = False
+    ) -> None:
         """Write the payload header that binds a frame to an entry, state word last."""
         frame = self.buf[MAILBOX_FRAME_SIZE : 2 * MAILBOX_FRAME_SIZE]
         try:
@@ -152,7 +155,8 @@ class _ChildLoopFixture:
             struct.pack_into("=Q", frame, worker_mod._OFF_FRAME_GENERATION, frame_generation)
         finally:
             frame.release()
-        _mailbox_store_i32(self.frame_addr + _OFF_STATE, worker_mod._TASK_READY)
+        state = worker_mod._PREPARE_READY if prepare else worker_mod._TASK_READY
+        _mailbox_store_i32(self.frame_addr + _OFF_STATE, state)
 
     # -- observation ----------------------------------------------------------
 
@@ -293,6 +297,77 @@ class TestTheConsumptionAcknowledgement:
             )
         finally:
             fixture.close()
+
+
+def test_nested_dispatch_respects_narrowed_grants_and_ordered_cleanup():
+    child = Mock()
+    child._orch._o._admissible_depth = 1
+    child._cleanup_bearing_predecessor.return_value = None
+    assert worker_mod.Worker._can_submit_dispatched(child, 0)
+    assert not worker_mod.Worker._can_submit_dispatched(child, 1)
+    child._orch._o._admissible_depth = 2
+    assert worker_mod.Worker._can_submit_dispatched(child, 1)
+    assert not worker_mod.Worker._can_submit_dispatched(child, 2)
+    child._cleanup_bearing_predecessor.return_value = object()
+    assert not worker_mod.Worker._can_submit_dispatched(child, 1)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_nested_entries_keep_distinct_results_and_owners(monkeypatch, cancel):
+    fixture = _ChildLoopFixture(monkeypatch)
+    child = Mock()
+    child._can_submit_dispatched.side_effect = lambda active: active < 2
+    observed = [threading.Event(), threading.Event()]
+    runs = [Mock(done=False), Mock(done=False)]
+    runs[0].result.side_effect = RuntimeError("first child failed")
+    starts = []
+    releases = []
+
+    def decode(frame, entry):
+        index = worker_mod._read_run_entry_identity(entry).slot_id
+
+        def submit(owners):
+            starts.append(index)
+            owners.callback(releases.append, index)
+            return runs[index]
+
+        staged = _mailbox_load_i32(fixture.frame_addr + _OFF_STATE) == worker_mod._PREPARE_READY
+        return worker_mod._NestedMailboxRun(child, entry, submit, lambda: None, staged)
+
+    child.wait_any.side_effect = lambda handles, *, timeout: observed[runs.index(handles[0])].set()
+    monkeypatch.setattr(fixture, "_handle_task", decode)
+    fixture.start()
+    try:
+        first = fixture.publish_entry(0, entry_generation=3)
+        fixture.publish_frame(entry_index=0, entry_generation=3, frame_generation=1)
+        assert observed[0].wait(_LOOP_BUDGET_S)
+        assert _mailbox_load_i32(first + worker_mod._OFF_ENTRY_ACCEPTED) == worker_mod._TASK_ACCEPTED
+        second = fixture.publish_entry(1, entry_generation=5, dispatch_id=2)
+        fixture.publish_frame(entry_index=1, entry_generation=5, frame_generation=2, prepare=True)
+        fixture.wait_for_entry_state(second, worker_mod._FRAME_STAGED)
+        assert _mailbox_load_i32(second + worker_mod._OFF_ENTRY_PREPARATION_DISPOSITION) == worker_mod._VALIDATED_ONLY
+        assert starts == [0]
+        if cancel:
+            _mailbox_store_i32(second + worker_mod._OFF_ENTRY_STATE, worker_mod._CANCEL_STAGED)
+            fixture.wait_for_entry_state(second, worker_mod._TASK_FAILED)
+            assert starts == [0]
+        else:
+            _mailbox_store_i32(second + worker_mod._OFF_ENTRY_STATE, worker_mod._ACTIVATE)
+            assert observed[1].wait(_LOOP_BUDGET_S)
+            assert starts == [0, 1]
+        assert not releases
+        runs[0].done = True
+        fixture.wait_for_entry_state(first, worker_mod._TASK_FAILED)
+        assert releases == [0]
+        runs[0].result.assert_called_once()
+        runs[1].result.assert_not_called()
+        if not cancel:
+            runs[1].done = True
+            fixture.wait_for_entry_state(second, worker_mod._TASK_DONE)
+            assert releases == [0, 1]
+            runs[1].result.assert_called_once()
+    finally:
+        fixture.close()
 
 
 class TestAnUnattributableHeader:

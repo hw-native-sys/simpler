@@ -3118,6 +3118,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
     virtual uint32_t granted_sets() const { return 2; }
     virtual bool supports_cohort_prepare() const { return false; }
     virtual bool early_launch_enabled() const { return false; }
+    virtual bool child_dispatch() const { return false; }
     virtual WorkerEndpointKind endpoint_kind() const { return WorkerEndpointKind::LOCAL_MAILBOX; }
 
     void SetUp() override {
@@ -3176,7 +3177,9 @@ struct ProgressSchedulerFixture : public ::testing::Test {
             preparable_run_query_count.fetch_add(1, std::memory_order_relaxed);
             return orchestrator.preparable_run_ids();
         };
-        scheduler_config.can_stage_run_on_worker_cb = [this](RunId run_id, int32_t worker_id) {
+        scheduler_config.can_stage_run_on_worker_cb = [this,
+                                                       child = child_dispatch()](RunId run_id, int32_t worker_id) {
+            if (child) return orchestrator.can_stage_child_run(run_id, worker_id);
             return orchestrator.can_stage_run_on_worker(run_id, worker_id);
         };
         if (early_launch_enabled()) {
@@ -3693,6 +3696,99 @@ TEST_F(ProgressSchedulerFixture, GroupSubmitReportsNoSingleWorkerAndNoSingleInde
         captured_host_span_attrs(simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::Submit)),
         expected.str()
     );
+}
+
+struct OrderedChildSchedulerFixture : public ProgressSchedulerFixture {
+    bool early_launch_enabled() const override { return true; }
+    bool child_dispatch() const override { return true; }
+
+    RunId submit_child(int32_t target, bool held = false) {
+        auto callable = C(1);
+        callable.kind = CallableKind::PYTHON_SERIALIZED;
+        callable.target_namespace = TargetNamespace::LOCAL_PYTHON;
+        const RunId run = orchestrator.begin_run(held);
+        orchestrator.submit_next_level(callable, TaskArgs{}, config, target);
+        orchestrator.seal_run_resources(run, {});
+        orchestrator.close_run_submission(run);
+        return run;
+    }
+
+    void complete(DeterministicProgressEndpoint *endpoint, RunId run) {
+        endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted().back());
+        ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+        orchestrator.release_run(run);
+    }
+};
+
+TEST_F(OrderedChildSchedulerFixture, SameChildActivatesValidatedFrameAfterFirstGraphAccepts) {
+    const auto first = submit_child(0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto second = submit_child(0);
+    EXPECT_FALSE(orchestrator.can_stage_child_run(second, 0));
+    const auto head = endpoint0->submitted().front();
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, head);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(orchestrator.can_stage_child_run(second, 0));
+    EXPECT_FALSE(orchestrator.can_stage_child_run(second, 1));
+    const auto next = endpoint0->submitted().back();
+    ASSERT_TRUE(next.prepare_only);
+    endpoint0->emit_staged(next, MailboxPreparationDisposition::VALIDATED_ONLY);
+    ASSERT_TRUE(endpoint0->wait_activated(second));
+    EXPECT_TRUE(endpoint0->activation_while_older_run_outstanding(second));
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, next);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, head);
+    ASSERT_TRUE(orchestrator.wait_run_for(first, 3.0));
+    EXPECT_FALSE(orchestrator.run_done(second));
+    orchestrator.release_run(first);
+    complete(endpoint0, second);
+}
+
+TEST_F(OrderedChildSchedulerFixture, DifferentChildWaitsForPromotion) {
+    const auto first = submit_child(0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().front());
+    orchestrator.wait_run_accepted(first);
+    const auto second = submit_child(1);
+    EXPECT_FALSE(orchestrator.can_stage_child_run(second, 1));
+    ASSERT_NO_FATAL_FAILURE(complete(endpoint0, first));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    EXPECT_FALSE(endpoint1->submitted().front().prepare_only);
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, endpoint1->submitted().front());
+    complete(endpoint1, second);
+}
+
+TEST_F(OrderedChildSchedulerFixture, ExplicitSuccessPredecessorRequiresResolutionBeforeChildEntry) {
+    const auto first = submit_child(0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().front());
+    orchestrator.wait_run_accepted(first);
+    const auto second = submit_child(0, /*held=*/true);
+    EXPECT_FALSE(orchestrator.can_stage_child_run(second, 0));
+    ASSERT_NO_FATAL_FAILURE(complete(endpoint0, first));
+    EXPECT_FALSE(orchestrator.run_activation_authorized(second));
+    orchestrator.resolve_held_run(second, true);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    EXPECT_FALSE(endpoint0->submitted().back().prepare_only);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().back());
+    complete(endpoint0, second);
+}
+
+TEST_F(OrderedChildSchedulerFixture, FailedHeadDoesNotAuthorizeEarlyChildEntry) {
+    const auto first = submit_child(0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto head = endpoint0->submitted().front();
+    const auto second = submit_child(0);
+    orchestrator.report_task_error(head.task_slot, "first graph failed");
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, head);
+    orchestrator.wait_run_accepted(first);
+    EXPECT_FALSE(orchestrator.can_stage_child_run(second, 0));
+    endpoint0->emit(WorkerProgressKind::COMPLETED, head);
+    EXPECT_THROW(orchestrator.wait_run_for(first, 3.0), std::runtime_error);
+    orchestrator.release_run(first);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    EXPECT_FALSE(endpoint0->submitted().back().prepare_only);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().back());
+    complete(endpoint0, second);
 }
 
 struct EarlyLaunchProgressSchedulerFixture : public ProgressSchedulerFixture {

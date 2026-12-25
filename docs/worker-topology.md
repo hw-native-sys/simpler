@@ -172,6 +172,20 @@ For Direct MPI, pass a sequence of `StartupArtifactSpec` objects from `simpler.s
 
 With Direct MPI, `worker.init()` starts an internal supervisor that launches all non-root ranks. The application keeps the root Worker and joins the merged communicator as rank 0. The supervisor coordinates startup and cleanup.
 
+## Queue two requests on one L3
+
+Use two L4 `submit()` calls with one directed call to the same L3 in each
+graph. With two available slots, the child can build its second graph while
+the first is executing. Each request has its own handle, arguments, error
+and output. Graph callbacks still run one at a time. Mailbox and Direct MPI
+both honor child capacity, pending cleanup and explicit success dependencies.
+
+Child admission alone says nothing about device launch. The L3 applies
+[per-chip ordering and domain lifetime rules](comm-domain.md) to its L2s.
+Use separate output slots and order conflicting reads and writes across
+ranks. Pass `success_predecessor=first` when the next request needs the
+first to succeed.
+
 ## Select a child and reuse its resources
 
 A logical ID belongs to one parent and one kind of child. Use the direct child from `worker.topology` or its ID to select memory and submit tasks. Inside the callback, `orch.topology` describes that scheduler's own subtree. A node from a separate resolution, a sibling tree or a different parent is invalid even if its number matches. Group submissions pair targets and arguments in the supplied order.

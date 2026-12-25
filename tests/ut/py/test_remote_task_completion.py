@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """A node hook retires invocation state only after the real command loop drains."""
 
+import contextlib
 import ctypes
 import socket
 import struct
@@ -18,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 from _task_interface import _ChipRunCancelledBeforeLaunch
 from simpler import mpi_direct_runtime, remote_l3_session
+from simpler._parent_cancel import SessionCancellation, bind_parent_run
 from simpler.callable_identity import CallableHandle
 from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
 from simpler.task_interface import CallConfig, TaskArgs
@@ -28,6 +30,121 @@ def _channel(commands, replies):
     return Mock(
         receive_frame=Mock(side_effect=commands),
         send_frame=lambda header, payload: replies.append(Frame(header, payload)),
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", "front_failed", "next_failed", "cancel_before", "cancel_after", "handoff", "serial", "narrow"],
+)
+def test_mpi_nested_child_owns_each_run_until_ordered_reply(monkeypatch, outcome):
+    digest = bytes.fromhex("ab" * 32)
+    session = SessionCancellation()
+    replies = []
+    events = []
+    worker = Mock(level=3, _mpi_host_links=())
+    worker._can_submit_dispatched.side_effect = [outcome != "serial", outcome != "narrow"]
+    worker._defer_abandoned_input_release.return_value = False
+    worker.release_buffer.side_effect = lambda buffer: events.append(("release", buffer))
+    orch = Mock()
+    orch._request_parent_cancel.side_effect = lambda run_id: events.append(("cancel", run_id))
+    cancelled = outcome in ("cancel_before", "cancel_after")
+
+    def command(kind, sequence, payload=b""):
+        return Frame(FrameHeader(kind, 1, 3, sequence), payload)
+
+    commands = [command(FrameType.TASK, 16, b"16")]
+    staging = [command(FrameType.TASK_STAGE, 41, b"17")]
+    if outcome not in ("cancel_before", "serial"):
+        staging.append(command(FrameType.TASK_LAUNCH, 41))
+    if cancelled:
+        staging.append(command(FrameType.TASK_CANCEL, 41))
+    else:
+        commands.append(command(FrameType.TASK_ACTIVATE, 17, struct.pack("<Q", 41)))
+    commands.append(command(FrameType.SHUTDOWN, 18))
+
+    def submit(_fn, args, _cfg):
+        run_id = args.scalar(0)
+        events.append(("entry", run_id))
+        bind_parent_run(worker, orch, run_id)
+        if run_id == 17 and outcome == "next_failed":
+            raise RuntimeError("callback failed")
+        run = Mock(finalized=False, _finalization_abandoned=False)
+
+        def wait():
+            assert not staging
+            run.finalized = True
+            events.append(("terminal", run_id))
+            if run_id == 16 and outcome == "front_failed":
+                raise RuntimeError("first run failed")
+            if run_id == 17 and outcome in ("handoff", "cancel_after"):
+                raise RuntimeError("second run cancelled")
+
+        run.wait.side_effect = wait
+        return run
+
+    def materialize(wire, *_args, **_kwargs):
+        args = TaskArgs()
+        args.add_scalar(wire.idx)
+        return args, [wire.idx]
+
+    @contextlib.contextmanager
+    def borrow(_worker, args, _refs, _installed):
+        try:
+            yield
+        finally:
+            events.append(("unborrow", args.scalar(0)))
+
+    def send(header, payload):
+        replies.append(Frame(header, payload))
+        if header.frame_type == FrameType.COMPLETION:
+            events.append(("reply", header.sequence))
+            if header.sequence == 16 and outcome == "handoff":
+                session.request(17)
+
+    worker.wait_any.side_effect = lambda runs, timeout: None if staging else runs[0]
+    worker._submit_dispatched.side_effect = submit
+    conn = Mock(receive_frame=Mock(side_effect=commands), poll_parent_stage=lambda: staging.pop(0), send_frame=send)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_task_payload",
+        lambda payload: SimpleNamespace(
+            callable_digest=digest, args=SimpleNamespace(idx=int(payload), callable_refs=()), config=CallConfig()
+        ),
+    )
+    monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
+    monkeypatch.setattr(remote_l3_session, "borrow_arguments", borrow)
+    monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, worker: prefix)
+    remote_l3_session._run_command_loop(
+        conn,
+        {"session_id": 1, "worker_id": 3, "staging_grant": 2},
+        worker,
+        manifest_dispatch_registry={digest: lambda *args: None},
+        cancellation=session,
+        poll_staging=True,
+        forward_mapped_host=True,
+    )
+    assert [value for op, value in events if op == "entry"] == ([16] if outcome == "cancel_before" else [16, 17])
+    if outcome in ("serial", "narrow"):
+        assert events.index(("reply", 16)) < events.index(("entry", 17))
+    elif outcome != "cancel_before":
+        assert events.index(("entry", 17)) < events.index(("terminal", 16))
+    if outcome not in ("cancel_before", "next_failed"):
+        assert events.index(("reply", 16)) < events.index(("terminal", 17)) < events.index(("unborrow", 17))
+        assert events.index(("unborrow", 17)) < events.index(("release", 17))
+    assert events.index(("terminal", 16)) < events.index(("unborrow", 16)) < events.index(("reply", 16))
+    assert sorted(value for op, value in events if op == "unborrow") == (
+        [16] if outcome == "cancel_before" else [16, 17]
+    )
+    assert sorted(value for op, value in events if op == "release") == [16, 17]
+    assert [value for op, value in events if op == "cancel"] == ([17] if outcome in ("cancel_after", "handoff") else [])
+    statuses = [struct.unpack_from("<Qi", f.payload) for f in replies if f.header.frame_type == FrameType.COMPLETION]
+    assert statuses == [(16, int(outcome == "front_failed"))] + (
+        [] if cancelled else [(17, int(outcome in ("next_failed", "handoff")))]
+    )
+    stages = [f.payload[0] for f in replies if f.header.frame_type == FrameType.TASK_STAGE_ACK]
+    assert stages == [StageAck.VALIDATED if outcome == "serial" else StageAck.PREPARED] + (
+        [StageAck.CANCELLED] if cancelled else []
     )
 
 

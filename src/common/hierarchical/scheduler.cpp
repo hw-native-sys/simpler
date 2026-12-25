@@ -588,7 +588,9 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     // iteration. Completions are included because they can make dependent
     // tasks READY while this thread drains the completion queue.
     if (scan_preparable) {
-        if (cfg_.nested_depth_cb && run_snapshot) {
+        // A nested L3 can have either a single graph with multiple calls
+        // or two parent requests. Only the former stages by dispatch id.
+        if (cfg_.nested_depth_cb && run_snapshot && cfg_.nested_depth_cb(*run_snapshot) > 1) {
             stage_nested_singles(*run_snapshot);
             if (cfg_.nested_depth_cb(*run_snapshot) > 1) cfg_.manager->authorize_staged_launch(*run_snapshot);
         } else {

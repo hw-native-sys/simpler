@@ -167,12 +167,26 @@ def test_ordered_activation_requires_retained_resources_without_a_declaration(pl
 
 
 @pytest.mark.parametrize(
-    "case", ["device", "cleanup", "stale", "released", "workspace", "host", "nested", "mixed", "outside-request", "tm"]
+    "case",
+    [
+        "device",
+        "cleanup",
+        "stale",
+        "released",
+        "workspace",
+        "host",
+        "nested",
+        "dispatched",
+        "unbound",
+        "mixed",
+        "outside-request",
+        "tm",
+    ],
 )
 def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case):
     runtime = "tensormap_and_ringbuffer" if case == "tm" else "host_build_graph"
     worker = Worker(level=3, platform="a2a3", runtime=runtime, num_sub_workers=0)
-    topology = SimpleNamespace(controller_level=4 if case == "nested" else 3)
+    topology = SimpleNamespace(controller_level=4 if case in {"nested", "dispatched"} else 3)
     worker._mpi_direct_session = SimpleNamespace(topology=topology)
     worker._mpi_direct_worker_ids = [0, 1]
     native = Mock()
@@ -203,8 +217,39 @@ def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case
     if case == "mixed":
         worker._retain_backing(resources, 3, CommDomainHandle(name="local", allocation_id=3, _release_fn=None))
 
+    resources.parent_dispatch = case in {"dispatched", "unbound"}
     worker._seal_comm_resources(7, resources)
 
-    eligible = case == "device"
+    eligible = case in {"device", "dispatched"}
     identity = (tuple(worker._owner_instance_id), 71, 2) if eligible else None
     native._seal_run_resources.assert_called_once_with(7, [], False, eligible, identity)
+
+
+def test_parent_dispatch_scopes_only_the_childs_own_window():
+    worker = Worker(level=3, platform="a2a3", runtime="host_build_graph", num_sub_workers=0)
+    resources = _RunResources(parent_dispatch=True)
+    worker._building_run_resources = resources
+    domain = CommDomainHandle(
+        name="peer",
+        workers=(0, 1),
+        domain_id=71,
+        generation=2,
+        ref=CommDomainRef(worker._owner_instance_id, 71, 2),
+        retain_after_run=True,
+        _release_fn=lambda _h: None,
+    )
+    domain._request_required = True
+    with _callback_run(7, worker), pytest.raises(RuntimeError, match="requires domain.request"):
+        worker._use_domain(domain)
+    worker._live_global_domains[domain.name] = domain
+    try:
+        with _callback_run(7, worker):
+            worker._use_domain(domain)
+            assert resources.request_domains == {domain}
+            assert domain._run_uses[id(resources)] is resources
+        with pytest.raises(RuntimeError, match="requires domain.request"):
+            worker._use_domain(domain)
+    finally:
+        worker._building_run_resources = None
+        worker._live_global_domains.clear()
+        domain._run_uses.clear()

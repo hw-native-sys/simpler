@@ -263,7 +263,8 @@ RemoteL3Endpoint::RemoteL3Endpoint(
     caps_.local_host = local_host;
     caps_.supports_host_none = stage_l3_host_buffers || stage_l2_host_none;
     caps_.transport = std::move(transport_name);
-    if (endpoint_kind == WorkerEndpointKind::REMOTE_L2) {
+    if (endpoint_kind == WorkerEndpointKind::REMOTE_L2 ||
+        (endpoint_kind == WorkerEndpointKind::REMOTE_L3 && stage_l3_host_buffers)) {
         caps_.max_inflight_tasks = transport_->task_pipeline_depth();
         caps_.supports_frame_staging = caps_.max_inflight_tasks > 1;
     }
@@ -1039,13 +1040,17 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                 }
                 progress.kind = WorkerProgressKind::FRAME_STAGED;
                 progress.dispatch = staged.dispatch;
-                progress.preparation_disposition = staged.phase == Phase::PREPARED ?
-                                                       MailboxPreparationDisposition::NATIVE_PREPARED :
-                                                       MailboxPreparationDisposition::VALIDATED_ONLY;
+                // A child graph can be accepted before any of its native tasks exist.
+                const bool native = staged.phase == Phase::PREPARED && caps_.kind != WorkerEndpointKind::REMOTE_L3;
+                progress.preparation_disposition = native ? MailboxPreparationDisposition::NATIVE_PREPARED :
+                                                            MailboxPreparationDisposition::VALIDATED_ONLY;
                 return true;
             } else if (error.empty() && staged.phase == Phase::LOCAL && !awaiting_retirement && !control_active_ &&
                        !pending_lease_reply_ && (!pending_task_.occupied || pending_task_.posted())) {
                 if (pending_task_.stage.token || pending_task_.stage.phase != StagePhase::TASK) break;
+                if (caps_.kind == WorkerEndpointKind::REMOTE_L3 && pending_task_.occupied &&
+                    !pending_task_.launch_reported)
+                    break;
                 auto &imports = staged.imports;
                 const auto cold = std::find_if(imports.rbegin(), imports.rend(), [&](const HostImport &v) {
                     return !host_imports_.count(v.key);
@@ -1214,6 +1219,9 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             reply.payload.data(), reply.payload.size(), sequence, writeback_size,
             transport_->reports_task_capacity() ? &capacity : nullptr
         );
+        // L3 reports credit for this child only. It cannot shrink the
+        // parent's directory for unrelated children.
+        if (caps_.kind == WorkerEndpointKind::REMOTE_L3) capacity = 0;
         // Host staging can delay terminal publication until a later poll.
         pending_task_.l2_draining =
             (caps_.kind == WorkerEndpointKind::REMOTE_L2 && decoded.error_code == remote_l3::L2_DRAINING) ||

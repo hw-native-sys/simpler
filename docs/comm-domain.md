@@ -208,8 +208,13 @@ local Host window.
 **Ordered activation on A3 Direct MPI.** A standalone L3 using
 `host_build_graph` can enqueue two adjacent runs that reuse one retained
 Fabric Device domain within the same `with domain.request():` scope.
-Create and initialize the domain first. Submit one task per participating
-chip in either form.
+For two L4 submissions to the same L3, create and initialize the retained
+domain in that L3 first. Each dispatched callback can use
+`orch.get_domain(name)`. The L3 pins its own window for each Run through
+retirement. This scope excludes domains borrowed from a parent or sibling.
+The standalone L3 request rule still applies outside parent dispatch.
+
+Submit one task per participating chip in either form.
 
 - For individual calls or an explicit group, bind each member with
   `args.add_domain_context(domain, rank)`.
@@ -229,7 +234,7 @@ group waits for normal FIFO dispatch.
 As on A5, the predecessor must have finished submitting, every participating
 chip must have accepted its task, and all successor tasks must be natively
 prepared. A known error prevents early launch. This MPI path excludes
-nested controllers, extra domains, communication workspaces,
+extra domains, communication workspaces,
 chunked Host staging, diagnostics and unresolved dependencies. Explicit
 success dependencies keep their existing ordering.
 

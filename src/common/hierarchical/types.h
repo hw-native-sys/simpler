@@ -173,6 +173,9 @@ struct RunState {
     using DomainIdentity = std::tuple<std::array<uint8_t, 8>, uint64_t, uint64_t>;
     std::optional<DomainIdentity> ordered_mpi_domain;
     bool has_next_level_group{false};
+    bool used_direct_control{false};
+    // Exact L3 target of a sealed, single-call graph. Protected by runs_mu_.
+    std::optional<int32_t> single_subtree;
     std::atomic<bool> activation_held{false};
     std::shared_ptr<CompletionCallbackThread> predecessor_callback;
     // A gate can require progress from either the builder or its predecessor's callback.
@@ -182,6 +185,7 @@ struct RunState {
     bool resource_sealed{false};
     bool resources_complete{false};
     bool native_resources_complete{true};
+    bool has_chunked_transfer{false};
 
     RunId id{INVALID_RUN_ID};
     // Written only while holding both the Orchestrator's `runs_mu_` and this
