@@ -1191,27 +1191,16 @@ constexpr __aicore__ uint64_t get_ring_m_idx(uint32_t pool_block_idx, uint32_t m
 namespace deep_gemm::mega_moe::comm {
 
 // The predicate may advance work; true means the wait is complete
-template <typename pred_t, typename print_timeout_t>
-__aicore__ __forceinline__ void wait_until(const pred_t& pred, const print_timeout_t& print_timeout) {
+template <typename pred_t>
+__aicore__ __forceinline__ void wait_until(const pred_t& pred) {
     // 60 seconds at 1 GHz on Ascend 950DT
     constexpr uint64_t kNumTimeoutCycles = 60ull * 1'000'000'000;
     const auto start_cycle = static_cast<uint64_t>(asc_get_system_cycle());
     while (not pred()) {
         if (static_cast<uint64_t>(asc_get_system_cycle()) - start_cycle >= kNumTimeoutCycles) {
-            print_timeout();
             trap();
         }
     }
-}
-
-__aicore__ inline void print_local_timeout(uint32_t rank_idx) {
-    __asc_aicore::printf("MegaMoE local wait timeout: rank=%u core=%u\n", rank_idx, static_cast<uint32_t>(block_idx));
-}
-
-__aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, uint32_t peer_idx,
-                                         uint64_t prefix, bool wait_done) {
-    __asc_aicore::printf("MegaMoE peer wait timeout: rank=%u aiv=%u peer=%u prefix=0x%llx wait_done=%u\n",
-                        rank_idx, aiv_idx, peer_idx, static_cast<unsigned long long>(prefix), static_cast<uint32_t>(wait_done));
 }
 
 template <uint32_t kGridSyncIdx>
@@ -1247,7 +1236,6 @@ __simt_callee__ __forceinline__ void grid_sync(__gm__ uint32_t* counter_ptr, uin
 template <const auto& workspace, uint32_t kBarrierIdx = 0>
 __aicore__ __forceinline__ void rank_barrier(__gm__ uint8_t* buffer, const layout::SymBuffer<>& sym_buffer, uint32_t vec_core_idx) {
     constexpr auto& config = workspace.config;
-    const uint32_t rank_idx = sym_buffer.rank_idx;
     // Native event waits still rely on the device watchdog
     constexpr uint32_t kAllAIVSyncID = 14;
     asc_sync_pipe(PIPE_ALL);
@@ -1269,10 +1257,7 @@ __aicore__ __forceinline__ void rank_barrier(__gm__ uint8_t* buffer, const layou
         }
         asc_sync_data_barrier(DSB_DDR);
 
-        wait_until([&]() __aicore__ { return asc_load_dev(signal_ptr) == target; }, [&]() __aicore__ {
-            __asc_aicore::printf("MegaMoE rank barrier timeout: rank=%u barrier=%u epoch=%llu signal=%d target=%d\n",
-                   rank_idx, kBarrierIdx, static_cast<unsigned long long>(epoch), asc_load_dev(signal_ptr), target);
-        });
+        wait_until([&]() __aicore__ { return asc_load_dev(signal_ptr) == target; });
     }
     asc_sync_pipe(PIPE_ALL);
     asc_sync_inter_arrive(PIPE_MTE3, kAllAIVSyncID);
@@ -1288,11 +1273,11 @@ __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressSt
 }
 
 template <const auto& workspace>
-__aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx, layout::ProgressStage stage,
+__aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, layout::ProgressStage stage,
                                       uint32_t progress_slot_idx, uint32_t num_expected_completions) {
     wait_until([&]() __aicore__ {
         return is_block_ready<workspace>(buffer, stage, progress_slot_idx, num_expected_completions);
-    }, [&]() __aicore__ { print_local_timeout(rank_idx); });
+    });
 }
 
 // Compact rank-local waves consume model route records directly. In both
@@ -1476,7 +1461,7 @@ void build_dispatch_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_
 }
 
 template <const auto& workspace, bool kFullTopology>
-__aicore__ __forceinline__ uint32_t wait_dispatch_metadata(__gm__ uint8_t* buffer, uint32_t rank_idx, uint32_t core_idx,
+__aicore__ __forceinline__ uint32_t wait_dispatch_metadata(__gm__ uint8_t* buffer, uint32_t core_idx,
                                                            __gm__ int32_t* cumulative_local_expert_recv_stats, CoreTopology<kFullTopology> topology) {
     constexpr auto& config = workspace.config;
     const auto num_m_blocks_certificate = workspace.metadata.num_m_blocks_certificate.get_ptr(buffer);
@@ -1488,9 +1473,6 @@ __aicore__ __forceinline__ uint32_t wait_dispatch_metadata(__gm__ uint8_t* buffe
         uint32_t count;
         wait_until([&]() __aicore__ {
             return ((count = asc_load_dev(count_ptr)) & ~layout::kCountValueMask) == config.num_ranks * layout::kCountArrivalBit;
-        }, [&]() __aicore__ {
-            __asc_aicore::printf("MegaMoE metadata count timeout: rank=%u local_expert=%u arrivals=%u expected=%u\n",
-                   rank_idx, expert_idx, count / layout::kCountArrivalBit, config.num_ranks);
         });
         count &= layout::kCountValueMask;
         // Accumulate received routes before padding; shared experts are excluded
@@ -1505,7 +1487,7 @@ __aicore__ __forceinline__ uint32_t wait_dispatch_metadata(__gm__ uint8_t* buffe
     uint32_t num_total_m_blocks;
     wait_until([&]() __aicore__ {
         return ((num_total_m_blocks = asc_load_dev(num_m_blocks_certificate)) & ~layout::kCountValueMask) == topology.cores() * layout::kCountArrivalBit;
-    }, [&]() __aicore__ { print_local_timeout(rank_idx); });
+    });
     asc_sync_data_barrier(DSB_DDR);
     return num_total_m_blocks & layout::kCountValueMask;
 }
@@ -2228,7 +2210,6 @@ struct CombineReduceState {
 
     uint32_t valid_topk_mask[ceil_div(workspace.config.num_topk, kNumBitsPerWord)]{};
     bool shared_output_ready = false;
-    uint32_t blocking_rank_idx = 0;
     uint64_t completed_blocks[workspace.config.num_ranks]{};
 
     // One bit per owned token, strided by the AIV count
@@ -2302,7 +2283,6 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ bfl
                 if (pool_block_idx >= completed_blocks) {
                     completed_blocks = asc_load_dev(workspace.metadata.combine_ready_prefix.get_ptr(buffer, peer_idx));
                     if (pool_block_idx >= completed_blocks) {
-                        state.blocking_rank_idx = peer_idx;
                         state.token_idx = next_token_idx;
                         return false;
                     }
@@ -2370,7 +2350,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ bfl
 
 template <const auto& workspace, bool kOverlapReduce, bool kFullTopology>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ bfloat16_t* output,
-                                              uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
+                                              uint32_t num_tokens, uint32_t aiv_idx,
                                               CombineReduceState<workspace, kFullTopology>& reduce, const layout::SymBuffer<>& sym_buffer,
                                               CoreTopology<kFullTopology> topology) {
     constexpr auto& config = workspace.config;
@@ -2393,24 +2373,13 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ bf
     constexpr auto ub_reduce_inputs = make_reduce_buffer<workspace>();
     comm::wait_until([&]() __aicore__ {
         return advance_combine_reduce<workspace, kOverlapReduce>(buffer, output, num_tokens, reduce, ub_reduce_inputs, topology);
-    }, [&]() __aicore__ {
-        if (config.num_shared_experts > 0 and not reduce.shared_output_ready) {
-            comm::print_local_timeout(rank_idx);
-            return;
-        }
-        // This is the last observed blocker; token_idx already points to the next probe
-        const uint32_t peer_idx = reduce.blocking_rank_idx;
-        comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx,
-            asc_load_dev(workspace.metadata.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
     });
 
     // Empty ranks also wait for peer writes before the next invocation reuses scratch
     if constexpr (kOverlapReduce) {
         for (uint32_t peer_idx = aiv_idx; peer_idx < config.num_ranks; peer_idx += topology.vectors()) {
             const auto prefix_ptr = workspace.metadata.combine_ready_prefix.get_ptr(buffer, peer_idx);
-            comm::wait_until([&]() __aicore__ { return asc_load_dev(prefix_ptr) == ~uint64_t{0}; }, [&]() __aicore__ {
-                comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(prefix_ptr), true);
-            });
+            comm::wait_until([&]() __aicore__ { return asc_load_dev(prefix_ptr) == ~uint64_t{0}; });
         }
     }
 
@@ -2560,7 +2529,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
 
 // AIC: shared and routed GEMMs
 template <const auto& workspace, bool kFullTopology>
-__aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
+__aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens,
                                          const layout::Weights& weights, uint32_t core_idx, CoreTopology<kFullTopology> topology) {
     constexpr auto& config = workspace.config;
     constexpr uint32_t kNumRingBlocks = workspace.get_num_ring_blocks();
@@ -2714,7 +2683,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
                 // Prefetch independent weights before waiting for activations
                 if (k_idx == 0 and (not is_shared or not is_linear1))
-                    comm::wait_for_block<workspace>(buffer, rank_idx,
+                    comm::wait_for_block<workspace>(buffer,
                         is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
                         (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
                         is_linear1 ? topology.cores() : num_linear1_n_blocks);
@@ -2795,7 +2764,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
                         // Reuse output rows after all sends complete
                         if (block_phase == sched::BlockPhase::kLinear2 and n_mad_idx == 0 and pool_block_idx >= kNumRingBlocks)
-                            comm::wait_for_block<workspace>(buffer, rank_idx, layout::kCombineSent,
+                            comm::wait_for_block<workspace>(buffer, layout::kCombineSent,
                                                             num_shared_m_blocks + pool_block_idx - kNumRingBlocks, topology.cores());
 
                         // One epilogue credit covers BLOCK_N columns
@@ -3329,7 +3298,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
             }
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    });
 
     // Consume communication credits after all epilogue, pull, and push work.
     wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
@@ -3375,7 +3344,7 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
 
     // AIC: GEMMs, then wait for both AIVs
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<workspace>(buffer, num_tokens, rank_idx, weights, core_idx, topology);
+        aic_gemm_pipeline<workspace>(buffer, num_tokens, weights, core_idx, topology);
         asc_sync_block_wait(PIPE_S, kCombineDoneID);
         asc_sync_pipe(PIPE_ALL);
         return;
@@ -3438,7 +3407,7 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
             wait<PIPE_V, PIPE_S>(kMetadataDone);
         }
 
-        const uint32_t num_total_m_blocks = comm::wait_dispatch_metadata<workspace>(buffer, rank_idx, core_idx, cumulative_local_expert_recv_stats, topology);
+        const uint32_t num_total_m_blocks = comm::wait_dispatch_metadata<workspace>(buffer, core_idx, cumulative_local_expert_recv_stats, topology);
 
         // Notify AIV1 via GM and AIC via event
         asc_store_dev(workspace.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{1});
@@ -3450,7 +3419,7 @@ __aicore__ inline void mega_moe_device(__gm__ bfloat16_t* output, __gm__ int32_t
         aiv1_epilogue_comm<workspace, kOverlapReduce>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, topology);
     }
 
-    combine_reduce<workspace, kOverlapReduce>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, sym_buffer, topology);
+    combine_reduce<workspace, kOverlapReduce>(buffer, output, num_tokens, aiv_idx, reduce, sym_buffer, topology);
 
     // A dependent Cube projection can read any residual row after MIX completion.
     post_combine(aiv_idx, first_token_idx, num_reduce_tokens);

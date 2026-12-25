@@ -2960,7 +2960,6 @@ __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__
     set_flag(PIPE_V, PIPE_S, event_t(0));
     wait_flag(PIPE_V, PIPE_S, event_t(0));
     if (ub_nan_count[0] != 0) {
-        printf("[topk_select] NaN detected at batch index %u\n", get_block_idx());
         trap();
     }
     if constexpr (!kCompleteRows) {
