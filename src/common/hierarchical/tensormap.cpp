@@ -11,10 +11,13 @@
 
 #include "tensormap.h"
 
+#include <new>
+
 void TensorMap::lookup_overlapping(
     RunId run_id, TensorKey key, const TensorFootprint &view, std::vector<TaskSlot> &out
 ) const {
     std::lock_guard<std::mutex> lk(mu_);
+    drain_retirements();
     lookup_locked(run_id, key, view, out);
 }
 
@@ -30,6 +33,7 @@ void TensorMap::lookup_locked(
 
 void TensorMap::insert(RunId run_id, TensorKey key, const TensorFootprint &view, TaskSlot producer) {
     std::lock_guard<std::mutex> lk(mu_);
+    drain_retirements();
     insert_locked(run_id, key, view, producer);
 }
 
@@ -47,8 +51,36 @@ void TensorMap::insert_locked(RunId run_id, const TensorKey &key, const TensorFo
     entries.push_back(Entry{view, producer});
 }
 
-void TensorMap::erase_task_outputs(RunId run_id, TaskSlot owner, const std::vector<TensorKey> &keys) {
-    std::lock_guard<std::mutex> lk(mu_);
+void TensorMap::retire_outputs(RunId run_id, TaskSlot owner, std::vector<TensorKey> &&keys) {
+    if (keys.empty()) return;
+    try {
+        std::lock_guard<std::mutex> lk(inbox_mu_);
+        auto &entry = inbox_.emplace_back();
+        entry.run_id = run_id;
+        entry.owner = owner;
+        entry.keys.swap(keys);
+        if (inbox_.size() == 1) pending_.store(true, std::memory_order_release);
+    } catch (const std::bad_alloc &) {
+        // The journal is intact if inbox growth fails. Erasing in place allocates
+        // nothing and never holds the inbox lock while waiting for the builder.
+        std::lock_guard<std::mutex> lk(mu_);
+        erase_owned(run_id, owner, keys);
+    }
+}
+
+void TensorMap::drain_retirements() const {
+    if (!pending_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lk(inbox_mu_);
+        batch_.swap(inbox_);
+        pending_.store(false, std::memory_order_release);
+    }
+    for (const auto &entry : batch_)
+        erase_owned(entry.run_id, entry.owner, entry.keys);
+    batch_.clear();
+}
+
+void TensorMap::erase_owned(RunId run_id, TaskSlot owner, const std::vector<TensorKey> &keys) const {
     for (const auto &key : keys) {
         auto it = map_.find(RunTensorKey{run_id, key});
         if (it == map_.end()) continue;
@@ -65,11 +97,13 @@ void TensorMap::erase_task_outputs(RunId run_id, TaskSlot owner, const std::vect
 
 bool TensorMap::empty() const {
     std::lock_guard<std::mutex> lk(mu_);
+    drain_retirements();
     return map_.empty();
 }
 
 int32_t TensorMap::size() const {
     std::lock_guard<std::mutex> lk(mu_);
+    drain_retirements();
     size_t total = 0;
     for (const auto &bucket : map_) {
         total += bucket.second.size();

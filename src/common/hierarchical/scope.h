@@ -24,7 +24,6 @@
 
 #pragma once
 
-#include <functional>
 #include <stdexcept>
 #include <vector>
 
@@ -35,9 +34,8 @@ public:
     // Open a new scope level.
     void scope_begin();
 
-    // Close innermost scope.
-    // Calls release_fn(slot) for every task registered in this scope.
-    void scope_end(const std::function<void(TaskSlot)> &release_fn);
+    // Transfer all scope credits in submission order.
+    std::vector<TaskSlot> scope_end();
 
     // Register a task as belonging to the current innermost scope.
     // Must be called after scope_begin() and before scope_end().

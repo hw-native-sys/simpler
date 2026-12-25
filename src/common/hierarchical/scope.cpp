@@ -16,12 +16,11 @@ void Scope::scope_begin() {
     stack_.push_back(ScopeFrame{});
 }
 
-void Scope::scope_end(const std::function<void(TaskSlot)> &release_fn) {
+std::vector<TaskSlot> Scope::scope_end() {
     if (stack_.empty()) throw std::runtime_error("Scope: scope_end without scope_begin");
-    ScopeFrame &frame = stack_.back();
-    for (TaskSlot slot : frame.tasks)
-        release_fn(slot);
+    auto tasks = std::move(stack_.back().tasks);
     stack_.pop_back();
+    return tasks;
 }
 
 void Scope::register_task(TaskSlot slot) {

@@ -11,6 +11,11 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
+#include <new>
+#include <utility>
+
 #include "tensormap.h"
 
 // Helper: host key (worker_id=-1)
@@ -88,13 +93,13 @@ TEST(TensorMap, OverwriteExistingEntry) {
     EXPECT_EQ(tm.size(), 1);
 }
 
-TEST(TensorMap, EraseTaskOutputs) {
+TEST(TensorMap, RetireTaskOutputs) {
     TensorMap tm;
     tm.insert(RUN1, hk(0x1000), whole(), 0);
     tm.insert(RUN1, hk(0x2000), whole(), 0);
     tm.insert(RUN1, hk(0x3000), whole(), 1);
 
-    tm.erase_task_outputs(RUN1, 0, {hk(0x1000), hk(0x2000)});
+    tm.retire_outputs(RUN1, 0, {hk(0x1000), hk(0x2000)});
 
     EXPECT_EQ(sole(tm, RUN1, hk(0x1000)), INVALID_SLOT);
     EXPECT_EQ(sole(tm, RUN1, hk(0x2000)), INVALID_SLOT);
@@ -102,10 +107,10 @@ TEST(TensorMap, EraseTaskOutputs) {
     EXPECT_EQ(tm.size(), 1);
 }
 
-TEST(TensorMap, EraseWithEmptyKeyList) {
+TEST(TensorMap, RetireWithEmptyKeyList) {
     TensorMap tm;
     tm.insert(RUN1, hk(0x1000), whole(), 2);
-    tm.erase_task_outputs(RUN1, 2, {});
+    tm.retire_outputs(RUN1, 2, {});
     EXPECT_EQ(sole(tm, RUN1, hk(0x1000)), 2);
 }
 
@@ -138,11 +143,11 @@ TEST(TensorMap, HostAndChildKeyAreDistinct) {
     EXPECT_EQ(tm.size(), 2);
 }
 
-TEST(TensorMap, EraseChildKeyLeavesHostKey) {
+TEST(TensorMap, RetireChildKeyLeavesHostKey) {
     TensorMap tm;
     tm.insert(RUN1, hk(0x1000), whole(), 5);
     tm.insert(RUN1, ck(0x1000, 0), whole(), 6);
-    tm.erase_task_outputs(RUN1, 6, {ck(0x1000, 0)});
+    tm.retire_outputs(RUN1, 6, {ck(0x1000, 0)});
     EXPECT_EQ(sole(tm, RUN1, hk(0x1000)), 5);
     EXPECT_EQ(sole(tm, RUN1, ck(0x1000, 0)), INVALID_SLOT);
     EXPECT_EQ(tm.size(), 1);
@@ -157,24 +162,113 @@ TEST(TensorMap, SameAddressIsNamespacedByRun) {
     EXPECT_EQ(sole(tm, RUN2, hk(0x1000)), 9);
     EXPECT_EQ(tm.size(), 2);
 
-    tm.erase_task_outputs(RUN1, 5, {hk(0x1000)});
+    tm.retire_outputs(RUN1, 5, {hk(0x1000)});
     EXPECT_EQ(sole(tm, RUN1, hk(0x1000)), INVALID_SLOT);
     EXPECT_EQ(sole(tm, RUN2, hk(0x1000)), 9);
 }
 
-TEST(TensorMap, EraseKeepsNewerSameRunProducer) {
+TEST(TensorMap, RetireKeepsNewerSameRunProducer) {
     TensorMap tm;
     tm.insert(RUN1, hk(0x1000), whole(), 3);
     tm.insert(RUN1, hk(0x1000), whole(), 7);  // unordered second writer of the same key
 
     // Slot 3 no longer owns the key; its cleanup must not evict slot 7.
-    tm.erase_task_outputs(RUN1, 3, {hk(0x1000)});
+    tm.retire_outputs(RUN1, 3, {hk(0x1000)});
     EXPECT_EQ(sole(tm, RUN1, hk(0x1000)), 7);
     EXPECT_EQ(tm.size(), 1);
 
-    tm.erase_task_outputs(RUN1, 7, {hk(0x1000)});
+    tm.retire_outputs(RUN1, 7, {hk(0x1000)});
     EXPECT_EQ(sole(tm, RUN1, hk(0x1000)), INVALID_SLOT);
     EXPECT_EQ(tm.size(), 0);
+}
+
+TEST(TensorMap, RetireWhileBuilderPublishesReplacement) {
+    TensorMap tm;
+    const auto key = hk(0x1000);
+    tm.insert(RUN1, key, whole(), 1);
+    tm.insert(RUN2, key, whole(), 1);
+
+    std::future<void> retired;
+    int reads = 0;
+    tm.resolve_task(
+        RUN1, 2, {{key, whole(), TensorArgType::INOUT}, {key, whole(), TensorArgType::INPUT}},
+        [&](TaskSlot producer, TensorAddressKind) {
+            ASSERT_EQ(producer, 1);
+            if (++reads != 1) return;
+            retired = std::async(std::launch::async, [&] {
+                tm.retire_outputs(RUN1, 1, {key});
+            });
+            EXPECT_EQ(retired.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+        },
+        [](const TensorKey &) {}
+    );
+    ASSERT_TRUE(retired.valid());
+    retired.get();
+    EXPECT_EQ(reads, 2);
+    EXPECT_EQ(tm.size(), 2);
+    EXPECT_EQ(sole(tm, RUN1, key), 2);
+    EXPECT_EQ(sole(tm, RUN2, key), 1);
+}
+
+TEST(TensorMap, RetirementBatchesReleaseOnlyTheirOwners) {
+    TensorMap tm;
+    const auto key = hk(0x1000);
+    for (RunId run : {RUN1, RUN2}) {
+        for (TaskSlot i = 0; i < 64; ++i)
+            tm.insert(run, key, br(i, i + 1), i);
+    }
+    for (RunId run : {RUN1, RUN2}) {
+        for (TaskSlot i = 0; i < 64; ++i)
+            tm.retire_outputs(run, i, {key});
+        EXPECT_TRUE(hits(tm, run, key, whole()).empty());
+        EXPECT_EQ(tm.size(), run == RUN1 ? 64 : 0);
+    }
+}
+
+TEST(TensorMap, RetireBeforeResolvingInputsAndReusingSlot) {
+    TensorMap tm;
+    const auto key = hk(0x1000);
+    tm.insert(RUN1, key, whole(), 1);
+    tm.retire_outputs(RUN1, 1, {key});
+    std::vector<TaskSlot> producers;
+    tm.resolve_task(
+        RUN1, 2, {{key, whole(), TensorArgType::INOUT}},
+        [&](TaskSlot slot, TensorAddressKind) {
+            producers.push_back(slot);
+        },
+        [](const TensorKey &) {}
+    );
+    EXPECT_TRUE(producers.empty());
+    tm.retire_outputs(RUN1, 2, {key});
+    tm.insert(RUN1, key, whole(), 2);
+    EXPECT_EQ(sole(tm, RUN1, key), 2);
+    tm.retire_outputs(RUN1, 2, {key});
+    EXPECT_TRUE(tm.empty());
+}
+
+TEST(TensorMap, PartialOutputJournalLeavesOtherWriterIntact) {
+    TensorMap tm;
+    const auto first = hk(0x1000);
+    const auto second = hk(0x2000);
+    tm.insert(RUN1, second, whole(), 1);
+    std::vector<TensorKey> keys;
+    const std::vector<TensorMap::Access> outputs{
+        {first, whole(), TensorArgType::OUTPUT}, {second, whole(), TensorArgType::OUTPUT}
+    };
+    EXPECT_THROW(
+        tm.resolve_task(
+            RUN1, 2, outputs, [](TaskSlot, TensorAddressKind) {},
+            [&](const TensorKey &key) {
+                keys.push_back(key);
+                if (key == second) throw std::bad_alloc();
+            }
+        ),
+        std::bad_alloc
+    );
+    ASSERT_EQ(keys.size(), 2u);
+    tm.retire_outputs(RUN1, 2, std::move(keys));
+    EXPECT_EQ(sole(tm, RUN1, first), INVALID_SLOT);
+    EXPECT_EQ(sole(tm, RUN1, second), 1);
 }
 
 // --- Byte-range overlap: which same-key entries actually conflict ---
@@ -233,7 +327,7 @@ TEST(TensorMap, PartiallyCoveredProducerSurvivesForItsOwnBytes) {
     EXPECT_EQ(hits(tm, RUN1, hk(0x1000), br(0, 64)), (std::vector<TaskSlot>{1, 2}));
 }
 
-TEST(TensorMap, EraseDropsEveryRangeATaskStillOwns) {
+TEST(TensorMap, RetireDropsEveryRangeATaskStillOwns) {
     TensorMap tm;
     tm.insert(RUN1, hk(0x1000), br(0, 64), 1);
     tm.insert(RUN1, hk(0x1000), br(64, 128), 1);  // one task writing two disjoint views
@@ -241,7 +335,7 @@ TEST(TensorMap, EraseDropsEveryRangeATaskStillOwns) {
 
     // output_keys records the key once per arg, so cleanup replays it twice; both of slot 1's
     // ranges go, and the unrelated writer stays.
-    tm.erase_task_outputs(RUN1, 1, {hk(0x1000), hk(0x1000)});
+    tm.retire_outputs(RUN1, 1, {hk(0x1000), hk(0x1000)});
     EXPECT_EQ(tm.size(), 1);
     EXPECT_EQ(hits(tm, RUN1, hk(0x1000), whole()), (std::vector<TaskSlot>{2}));
 }

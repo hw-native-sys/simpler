@@ -2643,9 +2643,8 @@ void Orchestrator::scope_begin() {
 }
 
 void Orchestrator::scope_end() {
-    scope_->scope_end([this](TaskSlot slot) {
+    for (auto slot : scope_->scope_end())
         release_ref(slot);
-    });
 }
 
 // =============================================================================
@@ -2689,7 +2688,7 @@ bool Orchestrator::on_consumed(TaskSlot slot) {
     s.spmd_payload.reset();
     RunId run_id = s.run_id;
     mark_task_ended(slot);
-    tensormap_->erase_task_outputs(run_id, slot, s.output_keys);
+    tensormap_->retire_outputs(run_id, slot, std::move(s.output_keys));
 
     // HeapRing-owned OUTPUT slabs are reclaimed implicitly when the allocator
     // advances last_alive past this slot — no per-slot munmap needed.
