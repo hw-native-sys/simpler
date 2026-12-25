@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -2083,6 +2084,10 @@ void Orchestrator::register_dependencies(
     const std::shared_ptr<RunState> &run, TaskSlot slot, const std::vector<ProducerDependency> &producers
 ) {
     auto &s = slot_state(slot);
+#if SIMPLER_HOST_STRACE
+    const bool trace_registration = s.worker_type == WorkerType::NEXT_LEVEL && simpler::host_trace::enabled();
+    const int64_t registration_start_ns = trace_registration ? simpler::host_trace::now_ns() : 0;
+#endif
     const TaskSlot previous =
         s.worker_type == WorkerType::NEXT_LEVEL ? run->record_chip_submission(slot, s.target_worker_ids) : INVALID_SLOT;
     if (previous != INVALID_SLOT && s.is_group()) {
@@ -2160,6 +2165,24 @@ void Orchestrator::register_dependencies(
         run->pending_accepts.fetch_add(s.group_size(), std::memory_order_relaxed);
         s.state.store(ready_now ? TaskState::READY : TaskState::PENDING, std::memory_order_release);
     }
+
+#if SIMPLER_HOST_STRACE
+    if (trace_registration) {
+        const int64_t duration_ns = simpler::host_trace::now_ns() - registration_start_ns;
+        const char *state = poisoned_by_failed_producer ? "FAILED" : (ready_now ? "READY" : "PENDING");
+        char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+        std::snprintf(
+            attrs, sizeof(attrs), "role=scheduler run_id=%llu task_slot=%d state=%s live_fanins=%d",
+            static_cast<unsigned long long>(run->id), slot, state, live_fanins
+        );
+        uint64_t callable_hash = 0;
+        std::memcpy(&callable_hash, s.callable.digest.data(), sizeof(callable_hash));
+        simpler::host_trace::emit(
+            simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::RegisterDependencies), run->id,
+            callable_hash, 1, registration_start_ns, duration_ns, attrs
+        );
+    }
+#endif
 
     if (poisoned_by_failed_producer) {
         (void)claim_task_failure(s, poison_message.empty() ? "producer task failed" : poison_message);

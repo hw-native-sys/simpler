@@ -310,34 +310,43 @@ which every one of those levels runs on:
 | Span | Decision point |
 | ---- | -------------- |
 | `<level>.graph_build` | serialized Python graph callback |
-| `<level>.submit` | next-level task publication after slot allocation |
+| `<level>.submit` | next-level task construction after slot allocation through posting the registration command |
+| `<level>.register_dependencies` | Scheduler attaches the task's edges and determines `state` and `live_fanins` |
 | `<level>.dispatch` | scheduler handoff to a worker thread |
 | `<level>.frame_submit` | local child mailbox-frame publication |
 | `<level>.activate` | prepared-frame activation |
 | `<level>.complete` | terminal child progress handling |
-| `<level>.post_fence_retirement` | run erase + quiescent compaction, after the completion fence |
-| `<level>.scheduler_loop` | one scheduler-loop iteration that drained a completion or dispatched a task |
+| `<level>.post_fence_retirement` | elapsed time from Run terminal notification through `release_run`, which may post work to the Scheduler |
+| `<level>.scheduler_loop` | one Scheduler iteration with completion events, commands or dispatches |
 
 Their attributes carry the available `run_id`, `task_slot`, `group_index`,
 `worker_id`, `dispatch_id`, endpoint kind, and the dispatch's pipeline lease
 (`slot_id` / `generation`).
 
-`<level>.scheduler_loop` is the exception to that list and to the tree below: a
-loop iteration serves whichever runs were ready, so it belongs to no run and
-carries no key at all. Its own attributes are the counts:
+One registration serves the whole Group. Match it to the submission using
+`run_id` and `task_slot` within the parent process and worker level. The
+registration reports `READY` when the task can enter the ready queue,
+`PENDING` when it must wait, or `FAILED` for a failed producer.
+`live_fanins` counts remaining producer releases at that decision. A READY
+task still needs a worker before it can dispatch.
+
+A `<level>.scheduler_loop` may serve several runs. It has no run key.
 
 | Attribute | Meaning |
 | --------- | ------- |
-| `drained` `dispatched` | completion FIFO events (including early failure notices and resumed deliveries) and tasks handed to a worker in this iteration |
-| `drain_ns` | how much of the span was phase 1, so the two phases are separable from one record |
-| `spins` | iterations since the previous span that did neither |
+| `drained`, `drain_ns` | completion FIFO event count and time draining the FIFO, including early failure notices and resumed deliveries |
+| `commands`, `command_ns` | number of commands and time executing and releasing their batch, including dependency registration and retirement |
+| `dispatched`, `dispatch_ns` | worker handoff count and time in the dispatch pass, including checks that produce no handoff |
+| `spins` | iterations since the previous span with all three counts zero |
 
-**An iteration that neither drained nor dispatched emits nothing.** The loop
-skips its condition-variable wait entirely whenever any worker is busy, so its
-iteration count is bounded by CPU speed rather than by work — one span per
-iteration would be unbounded, and the ratio that matters is recoverable without
-them: the gap between two spans on the scheduler lane is the wait, and `spins`
-reports how many empty iterations the gap contained.
+The three durations are disjoint. The rest of the loop includes endpoint
+progress and lock acquisition. Registration spans fall inside the command
+interval. Count that time once when measuring the path to dispatch.
+
+**An iteration with all three counts zero emits nothing.** The Scheduler
+skips its condition-variable wait while any worker is busy. A gap between
+two spans can include both sleeping and polling. Check `spins` for the
+number of empty iterations in that gap.
 
 The word is resolved once per process, from its Worker's level, and the **first
 binding wins**: a `SpanScope` keeps the name pointer it was handed, so a process
@@ -346,11 +355,12 @@ rather than relabelling spans that are still open. One process therefore carries
 one vocabulary — which is what makes an L4 run readable, since its own spans say
 `network1.` while each of its L3 children says `node.`.
 
-One process contributes at most two host lanes, because the scheduler runs on
-one thread: the facade thread emits `<level>.graph_build` and `<level>.submit`,
-and the scheduler thread emits the other five. `role=worker` on
-`<level>.frame_submit`, `<level>.activate` and `<level>.complete` names the
-worker a dispatch targets, not the thread that ran it.
+The facade thread emits `<level>.graph_build` and `<level>.submit`.
+The Scheduler records registration, dispatch and completion on its own
+thread. The `role=worker` attribute on `<level>.frame_submit`,
+`<level>.activate` and `<level>.complete` identifies the target worker.
+The exporter omits `node.post_fence_retirement` from the Host lanes since
+its elapsed time can include work on other threads.
 
 The spans reach the logger over the fixed POD `SimplerHostSpan` ABI in
 `common/host_span.h`. `_task_interface` compiles the host logger directly, so
@@ -564,8 +574,8 @@ records require one matching completion in the same parent process with the same
 dispatch ID, worker ID, task slot and group index. Missing or ambiguous
 evidence leaves the measured intervals visible without an inferred link.
 
-Each dispatch links to the most recent submission for the same process,
-worker level, run and task slot. A grouped submission with `group_index=-1`
+Every registration and dispatch links to the most recent submission for
+the same process, worker level, run and task slot. A Group with `group_index=-1`
 can dispatch to multiple workers. The group size bounds valid indices.
 These links work with scheduler logs alone.
 

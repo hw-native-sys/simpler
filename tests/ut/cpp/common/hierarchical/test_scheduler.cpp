@@ -5404,16 +5404,47 @@ TEST_F(SchedulerFixture, ADispatchingLoopIterationEmitsOneSpanCountingWhatItDid)
 
     const std::string loop_span = simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::SchedulerLoop);
     ASSERT_TRUE(captured_host_span(loop_span));
-    // The first one is the iteration that dispatched this task: nothing had
-    // completed yet, so it drained none, and `spins` counts the iterations
-    // before it that did neither.
+    // The first iteration registers and dispatches the task before any completion.
     const std::string attrs = captured_host_span_attrs(loop_span);
-    EXPECT_EQ(attrs.rfind("role=scheduler drained=0 dispatched=1 drain_ns=", 0), 0u) << attrs;
+    EXPECT_EQ(attrs.rfind("role=scheduler drained=0 commands=1 dispatched=1 drain_ns=", 0), 0u) << attrs;
+    EXPECT_NE(attrs.find(" command_ns="), std::string::npos) << attrs;
+    EXPECT_NE(attrs.find(" dispatch_ns="), std::string::npos) << attrs;
     EXPECT_NE(attrs.find(" spins="), std::string::npos) << attrs;
     EXPECT_EQ(sched.dispatched_total(), 1u);
+
+    std::ostringstream expected;
+    expected << "role=scheduler run_id=" << run_id << " task_slot=" << submitted.task_slot
+             << " state=READY live_fanins=0";
+    EXPECT_EQ(captured_host_span_attrs("node.register_dependencies"), expected.str());
 }
 
-TEST_F(SchedulerFixture, AnIterationThatNeitherDrainedNorDispatchedEmitsNothing) {
+TEST_F(SchedulerFixture, ACommandWithoutCompletionOrDispatchEmitsALoopSpan) {
+    ScopedHostSpanCapture host_span_capture;
+    sched.invoke([] {});
+    // The command's reply precedes the enclosing loop span.
+    std::lock_guard<std::mutex> round(sched.loop_mutex());
+    const auto attrs = captured_host_span_attrs("node.scheduler_loop");
+    EXPECT_EQ(attrs.rfind("role=scheduler drained=0 commands=1 dispatched=0 drain_ns=", 0), 0u) << attrs;
+    EXPECT_NE(attrs.find(" command_ns="), std::string::npos) << attrs;
+    EXPECT_NE(attrs.find(" dispatch_ns="), std::string::npos) << attrs;
+}
+
+TEST_F(SchedulerFixture, APendingRegistrationIdentifiesTheSubmittedTask) {
+    orch.submit_next_level(C(10), single_tensor_args(0xBEEF, TensorArgType::OUTPUT), cfg, 0);
+    ASSERT_TRUE(mock_worker.wait_dispatched(1));
+    ScopedHostSpanCapture host_span_capture;
+    auto consumer = orch.submit_next_level(C(11), single_tensor_args(0xBEEF, TensorArgType::INPUT), cfg, 0);
+    sched.invoke([] {});
+    std::ostringstream expected;
+    expected << "role=scheduler run_id=" << run_id << " task_slot=" << consumer.task_slot
+             << " state=PENDING live_fanins=1";
+    EXPECT_EQ(captured_host_span_attrs("node.register_dependencies"), expected.str());
+    EXPECT_EQ(S(consumer.task_slot).state.load(), TaskState::PENDING);
+    mock_worker.drain();
+    wait_consumed(consumer.task_slot);
+}
+
+TEST_F(SchedulerFixture, AnEmptyLoopIterationEmitsNothing) {
     // A wake with nothing ready is an ordinary event — the loop also skips its
     // wait entirely while any worker is busy — so an unbounded number of these
     // iterations can run per unit of work. The round counter is the positive

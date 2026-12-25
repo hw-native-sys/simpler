@@ -216,23 +216,27 @@ def _submit_links(bars, link):
     for event in bars:
         name = _name(event)
         leaf = node_span_leaf(name)
-        if leaf not in {"submit", "dispatch"}:
+        if leaf not in {"submit", "register_dependencies", "dispatch"}:
             continue
         args = event["args"]
         run, slot = args.get("run_id"), args.get("task_slot")
         if type(run) is not int or type(slot) is not int:
             continue
         key = event["pid"], name.partition(".")[0], run, slot
-        records.append((event["ts"], leaf == "dispatch", key, event))
+        records.append((event["ts"], leaf, key, event))
 
-    for ts, dispatch, key, event in sorted(records, key=lambda r: (r[0], r[1])):
-        if not dispatch:
+    for ts, leaf, key, event in sorted(records, key=lambda r: (r[0], r[1] != "submit")):
+        if leaf == "submit":
             # Equal timestamps cannot identify a unique occurrence.
             previous = latest.get(key)
             latest[key] = (ts, None if previous and previous[0] == ts else event)
             continue
         _, submit = latest.get(key, (None, None))
         if submit is None:
+            continue
+        evidence = "latest submission in the same process, level, run and task slot"
+        if leaf == "register_dependencies":
+            link(submit, event, "submit to registration", evidence)
             continue
         attrs, target = submit["args"], event["args"]
         group = target.get("group_index")
@@ -244,7 +248,7 @@ def _submit_links(bars, link):
             continue
         if "worker_id" in attrs and attrs["worker_id"] != target.get("worker_id"):
             continue
-        link(submit, event, "submit to dispatch", "latest submission in the same process, level, run and task slot")
+        link(submit, event, "submit to dispatch", evidence)
 
 
 def _native_links(bars, link, parent_invocations):

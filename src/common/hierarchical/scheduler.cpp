@@ -349,11 +349,7 @@ void Scheduler::run() {
     uint64_t observed_wake_generation = 0;
     std::deque<std::function<void()>> local;
 #if SIMPLER_HOST_STRACE
-    // Iterations that neither drained nor dispatched, since the last iteration
-    // that did. The loop skips its wait whenever any worker is busy, so its
-    // iteration count is bounded by CPU speed rather than by work — a span per
-    // iteration would be unbounded. Carrying the count on the next span that
-    // does describe work keeps the spin ratio observable at zero records.
+    // Empty iterations while workers are busy carry forward to the next work span.
     uint64_t spins = 0;
 #endif
     while (true) {
@@ -382,9 +378,7 @@ void Scheduler::run() {
         }
 
 #if SIMPLER_HOST_STRACE
-        // Outside the loop_mu_ acquisition below, so a span covers the wait for
-        // that lock: the gap between two spans is then the condition-variable
-        // wait alone, which is the "no work to do" reading the span cannot give.
+        // Loop time includes endpoint progress and the wait for loop_mu_.
         const bool trace_loop = simpler::host_trace::enabled();
         const int64_t loop_start_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
         const uint64_t dispatched_before = dispatched_total_.load(std::memory_order_relaxed);
@@ -399,8 +393,14 @@ void Scheduler::run() {
         // completion wake. Recheck nested credit on that transition as well.
         const bool endpoint_changed = cfg_.manager->progress();
 
-        // Phase 1: drain completions
+#if SIMPLER_HOST_STRACE
+        const int64_t drain_start_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
+#endif
         const auto drained = drain_completions();
+#if SIMPLER_HOST_STRACE
+        const int64_t drain_end_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
+        const auto command_count = local.size();
+#endif
         // No completion traversal has borrowed a slot at this boundary.
         const bool submitted = !local.empty();
         for (auto &command : local)
@@ -408,10 +408,10 @@ void Scheduler::run() {
         local.clear();
 
 #if SIMPLER_HOST_STRACE
-        const int64_t drain_end_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
+        const int64_t command_end_ns = trace_loop && submitted ? simpler::host_trace::now_ns() : drain_end_ns;
 #endif
 
-        // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
+        // Dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
             dispatch_ready(
@@ -424,14 +424,17 @@ void Scheduler::run() {
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
-        if (drained == 0 && dispatched == 0) {
+        if (drained == 0 && !submitted && dispatched == 0) {
             spins++;
         } else {
             if (trace_loop) {
                 const int64_t loop_end_ns = simpler::host_trace::now_ns();
                 const std::string loop_attrs =
-                    "role=scheduler drained=" + std::to_string(drained) + " dispatched=" + std::to_string(dispatched) +
-                    " drain_ns=" + std::to_string(drain_end_ns - loop_start_ns) + " spins=" + std::to_string(spins);
+                    "role=scheduler drained=" + std::to_string(drained) + " commands=" + std::to_string(command_count) +
+                    " dispatched=" + std::to_string(dispatched) +
+                    " drain_ns=" + std::to_string(drain_end_ns - drain_start_ns) +
+                    " command_ns=" + std::to_string(command_end_ns - drain_end_ns) +
+                    " dispatch_ns=" + std::to_string(loop_end_ns - command_end_ns) + " spins=" + std::to_string(spins);
                 simpler::host_trace::emit(
                     simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::SchedulerLoop), 0, 0, 0,
                     loop_start_ns, loop_end_ns - loop_start_ns, loop_attrs.c_str()
