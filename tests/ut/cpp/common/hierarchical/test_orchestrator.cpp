@@ -2168,8 +2168,7 @@ TEST_F(OrchestratorFixture, AllocRegistrationFailureReleasesTheUnownedRingSlot) 
     id.buffer_id = 1;
     EXPECT_THROW((void)orch.alloc(std::vector<uint32_t>{16}, DataType::UINT8, id), std::bad_alloc);
     ASSERT_TRUE(injected);
-    ASSERT_NE(allocator.slot_state(0), nullptr);
-    EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED);
+    EXPECT_EQ(allocator.slot_state(0), nullptr);
     EXPECT_EQ(allocator.active_count(), 0) << "a slot the run never owned was left live in the Ring";
 
     orch.set_test_hook({});
@@ -2288,8 +2287,7 @@ TEST_F(OrchestratorFixture, SubmitRegistrationFailureReleasesTheUnownedHeapRingS
     ASSERT_TRUE(injected);
     EXPECT_TRUE(completion->done());
     EXPECT_THROW((void)completion->wait(0.0), std::bad_alloc);
-    ASSERT_NE(allocator.slot_state(0), nullptr);
-    EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED);
+    EXPECT_EQ(allocator.slot_state(0), nullptr);
     EXPECT_EQ(allocator.active_count(), 0) << "a task slot absent from its run kept the HeapRing slab live";
     EXPECT_EQ(tm.size(), 0);
 

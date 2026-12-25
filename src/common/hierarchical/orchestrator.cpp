@@ -501,7 +501,10 @@ bool Orchestrator::refresh_leases_locked() {
 }
 
 void Orchestrator::finish_run_if_ready(const std::shared_ptr<RunState> &run) {
-    bool notify = false;
+    if (run->active_tasks.load(std::memory_order_acquire) != 0) return;
+    // A waiter may release a failed or empty run as soon as it sees the
+    // terminal phase. Remove its FIFO entry before release can erase runs_.
+    std::unique_lock<std::mutex> registry(runs_mu_);
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
         RunPhase phase = run->phase.load(std::memory_order_acquire);
@@ -513,11 +516,9 @@ void Orchestrator::finish_run_if_ready(const std::shared_ptr<RunState> &run) {
         bool failed = run->submission_failed || static_cast<bool>(run->first_error);
         run->trace_terminal_ns = simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
         run->phase.store(failed ? RunPhase::FAILED : RunPhase::COMPLETED, std::memory_order_release);
-        notify = true;
     }
-    if (!notify) return;
     run->completion_cv.notify_all();
-    retire_terminal_run(run);
+    retire_terminal_run(run, std::move(registry));
 }
 
 void Orchestrator::clear_run_ready_queues(RunId run_id) {
@@ -526,41 +527,39 @@ void Orchestrator::clear_run_ready_queues(RunId run_id) {
     if (ready_next_level_queues_ != nullptr) ready_next_level_queues_->erase_run(run_id);
 }
 
-void Orchestrator::retire_terminal_run(const std::shared_ptr<RunState> &run) {
+void Orchestrator::retire_terminal_run(const std::shared_ptr<RunState> &run, std::unique_lock<std::mutex> registry) {
     bool leased_a_successor = false;
     bool authorized_early_launch = false;
     bool fifo_advanced = false;
-    {
-        std::lock_guard<std::mutex> lk(runs_mu_);
-        if (cancel_cleanup_failed_) return;
-        if (active_run_id_ == run->id) active_run_id_ = INVALID_RUN_ID;
-        auto pos = std::find(run_fifo_.begin(), run_fifo_.end(), run->id);
-        if (pos != run_fifo_.end()) {
-            fifo_advanced = pos == run_fifo_.begin();
-            run_fifo_.erase(pos);
-        }
-        // The lease goes back under runs_mu_, not after it. The FIFO entry this
-        // erase frees is what begin_run's wait predicate tests, so a release or
-        // an erase that lands outside this mutex can fall between that
-        // evaluation and the waiter registering on the condition variable — the
-        // notify finds nobody and the capacity is stranded for good. The pool
-        // takes its own mutex under this one, the order acquisition uses too.
-        //
-        // Only a lease this run holds is returned; a run that never reached an
-        // active or preparable role has the invalid encoding.
-        if (!run->lease_released) {
-            run->lease_released = true;
-            if (run->lease.generation != 0) run_resources_.release(run->lease);
-            if (run->group_lease.generation != 0) run_resources_.release(run->group_lease);
-        }
-        // Every endpoint task has reported before terminal retirement. Apply
-        // the fold under the same lock as FIFO removal, before leasing or
-        // waking a submitter; a smaller capacity must not admit on old proof.
-        const uint32_t folded_capacity = folded_endpoint_capacity_locked();
-        if (folded_capacity != 0) apply_admissible_depth_locked(folded_capacity);
-        leased_a_successor = refresh_leases_locked();
-        authorized_early_launch = refresh_early_launch_locked();
+    if (cancel_cleanup_failed_) return;
+    if (active_run_id_ == run->id) active_run_id_ = INVALID_RUN_ID;
+    auto pos = std::find(run_fifo_.begin(), run_fifo_.end(), run->id);
+    if (pos != run_fifo_.end()) {
+        fifo_advanced = pos == run_fifo_.begin();
+        run_fifo_.erase(pos);
     }
+    // The lease goes back under runs_mu_, not after it. The FIFO entry this
+    // erase frees is what begin_run's wait predicate tests, so a release or
+    // an erase that lands outside this mutex can fall between that
+    // evaluation and the waiter registering on the condition variable — the
+    // notify finds nobody and the capacity is stranded for good. The pool
+    // takes its own mutex under this one, the order acquisition uses too.
+    //
+    // Only a lease this run holds is returned; a run that never reached an
+    // active or preparable role has the invalid encoding.
+    if (!run->lease_released) {
+        run->lease_released = true;
+        if (run->lease.generation != 0) run_resources_.release(run->lease);
+        if (run->group_lease.generation != 0) run_resources_.release(run->group_lease);
+    }
+    // Every endpoint task has reported before terminal retirement. Apply
+    // the fold under the same lock as FIFO removal, before leasing or
+    // waking a submitter; a smaller capacity must not admit on old proof.
+    const uint32_t folded_capacity = folded_endpoint_capacity_locked();
+    if (folded_capacity != 0) apply_admissible_depth_locked(folded_capacity);
+    leased_a_successor = refresh_leases_locked();
+    authorized_early_launch = refresh_early_launch_locked();
+    registry.unlock();
     clear_run_ready_queues(run->id);
     runs_cv_.notify_all();
     // A new head gains preparation-order proof even if it already had a lease
@@ -1264,15 +1263,22 @@ void Orchestrator::release_run(RunId run_id) {
         }
         terminal_ns = it->second->trace_terminal_ns;
         lease = it->second->lease;
-        if (it->second->single_subtree) {
+        if (off_scheduler() && it->second->single_subtree) {
+            lk.unlock();
+            return scheduler_->invoke([&] {
+                release_run(run_id);
+            });
+        }
+        if (!it->second->task_slots.empty()) {
+            // Terminal notification can precede the last fanout traversal's
+            // return. The Scheduler drops the nodes between traversals.
             if (off_scheduler()) {
-                lk.unlock();
-                return scheduler_->invoke([&] {
-                    release_run(run_id);
+                scheduler_->post([this, run = it->second] {
+                    allocator_->retire_consumed(*run);
                 });
+            } else {
+                allocator_->retire_consumed(*it->second);
             }
-            const auto slot = it->second->task_slots.front();
-            allocator_->retire_consumed(slot, slot + 1);
         }
         runs_.erase(it);
         may_compact = quiescent_locked();
@@ -1309,7 +1315,7 @@ void Orchestrator::reclaim_consumed(RunState &run) {
         if (s.state.load(std::memory_order_acquire) == TaskState::CONSUMED && s.failure_message.empty()) {
             try {
                 run.retired.insert(id);
-                allocator_->retire_consumed(id, id + 1);
+                allocator_->retire_consumed(id);
                 continue;
             } catch (const std::bad_alloc &) {
                 // Without a success record this task must stay addressable.
@@ -1534,7 +1540,7 @@ void Orchestrator::retire_execution_if_ready(const std::shared_ptr<RunState> &ru
         const auto phase = run->phase.load(std::memory_order_acquire);
         if (phase != RunPhase::EXECUTING && !run->submission_failed) return;
     }
-    retire_terminal_run(run);
+    retire_terminal_run(run, std::unique_lock<std::mutex>(runs_mu_));
 }
 
 void Orchestrator::mark_task_ended(TaskSlot slot, int32_t group_index) {
@@ -1683,6 +1689,7 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
         // path no cancellation can discover it, so release the Ring claim here.
         s.state.store(TaskState::CONSUMED, std::memory_order_release);
         allocator_->release(ar.slot);
+        allocator_->retire_consumed(ar.slot);
         throw;
     }
 
@@ -2005,6 +2012,7 @@ SubmitResult Orchestrator::build_task_slot(
         // it. Return the combined slot/HeapRing reservation directly.
         s.state.store(TaskState::CONSUMED, std::memory_order_release);
         allocator_->release(slot);
+        allocator_->retire_consumed(slot);
         throw;
     }
     // Charge a scope credit only after scope_end can find this slot.

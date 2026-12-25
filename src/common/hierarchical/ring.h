@@ -43,9 +43,9 @@
  *   Worker.run() → orch submits N tasks → each submit calls
  *   `ring.alloc(bytes, scope_depth)` (task id allocated, slot state
  *   constructed, optional slab carved) → scheduler dispatches → workers run →
- *   on_consumed calls `ring.release(id)` → drain waits until `active_count() == 0` →
- *   `ring.reset_to_empty()` resets every ring's cursors and drops all slot
- *   states so the next run starts fresh.
+ *   on_consumed calls `ring.release(id)`. The Scheduler retires the slot
+ *   records of each released run independently. `ring.reset_to_empty()`
+ *   rewinds task IDs and cursors when no registered runs remain.
  */
 
 #pragma once
@@ -148,7 +148,8 @@ public:
 private:
     friend class Orchestrator;
     // Retirement requires consumed slots and exclusion of scheduler access.
-    void retire_consumed(TaskSlot first, TaskSlot end);
+    void retire_consumed(TaskSlot slot);
+    void retire_consumed(const RunState &run);
     RunId slot_run_id(TaskSlot slot) const;
 
     // One scope-layer heap ring. `MAX_RING_DEPTH` instances live side by

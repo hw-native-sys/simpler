@@ -8407,7 +8407,7 @@ struct ResidentFeedbackFixture : ProgressSchedulerFixture {
         ep->emit(WorkerProgressKind::COMPLETED, dispatch);
     }
 
-    void check_records(int32_t live) {
+    void check_records(int32_t live, int32_t retained = 32) {
         // Feedback may arrive before the scheduler processes the end of the scope.
         scheduler.invoke([&] {
             EXPECT_EQ(allocator.active_count(), live);
@@ -8415,10 +8415,41 @@ struct ResidentFeedbackFixture : ProgressSchedulerFixture {
             int32_t records = 0;
             for (TaskSlot id = 0; id < end; ++id)
                 if (allocator.slot_state(id)) ++records;
-            EXPECT_LE(records, live + 32) << "after " << end << " tasks";
+            EXPECT_LE(records, live + retained) << "after " << end << " tasks";
         });
     }
 };
+
+TEST_F(ResidentFeedbackFixture, AlternatingTwoRunsRetireEachGroupWithoutAnIdleWorker) {
+    auto submit = [&](std::shared_ptr<TaskCompletion> feedback) {
+        const auto run = orchestrator.begin_run();
+        orchestrator.scope_begin();
+        const auto group =
+            orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, feedback);
+        orchestrator.scope_end();
+        orchestrator.close_run_submission(run);
+        return group;
+    };
+    auto first_result = std::make_shared<TaskCompletion>();
+    auto current = submit(first_result);
+    const auto first_slot = current.task_slot;
+    for (int step = 0; step < 2048; ++step) {
+        SCOPED_TRACE(step);
+        const auto next = submit(nullptr);
+        ASSERT_NO_FATAL_FAILURE(complete(0, current));
+        ASSERT_NO_FATAL_FAILURE(complete(1, current));
+        ASSERT_TRUE(orchestrator.wait_run_for(current.run_id, 3.0));
+        orchestrator.release_run(current.run_id);
+        current = next;
+        if ((step + 1) % 256 == 0) check_records(1, 0);
+    }
+    EXPECT_EQ(allocator.slot_state(first_slot), nullptr);
+    EXPECT_TRUE(first_result->wait(0.0));
+    ASSERT_NO_FATAL_FAILURE(complete(0, current));
+    ASSERT_NO_FATAL_FAILURE(complete(1, current));
+    ASSERT_TRUE(orchestrator.wait_run_for(current.run_id, 3.0));
+    orchestrator.release_run(current.run_id);
+}
 
 TEST_F(ResidentFeedbackFixture, FeedbackWaitAfterCloseDoesNotRequireSchedulerAcknowledgement) {
     std::unique_lock pause(scheduler.loop_mutex());

@@ -507,7 +507,7 @@ private:
     bool comm_allows_early_launch_locked(const RunState &successor, size_t index) const;
     RunId held_enqueue_prefix_locked(std::vector<RunId> *grants) const;
     void activate_fifo_head();
-    void retire_terminal_run(const std::shared_ptr<RunState> &run);
+    void retire_terminal_run(const std::shared_ptr<RunState> &run, std::unique_lock<std::mutex> registry);
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);
     void request_run_observation(const std::shared_ptr<RunState> &run);
     void cancel_unstarted_run(const std::shared_ptr<RunState> &run, const std::string &message);

@@ -524,9 +524,11 @@ scopes can reclaim space independently of outer scopes on other rings.
 **Run completion and compaction.** Every committed slot increments
 `RunState.active_tasks`. The transition to `CONSUMED` decrements the
 owning run's count exactly once. The run fence requires closed submission
-and a zero count. `release_run()` can retire a consumed independent L4
-task's slot while earlier runs remain live. It can reset the entire ring only when
-no registered runs or live slots remain.
+and a zero count. On `release_run()`, the Scheduler retires that run's
+remaining slot records between traversals, even while other runs are
+live. A reservation that fails before registration has no Scheduler
+borrowers and the builder releases it directly. The entire ring can
+reset only when no registered runs or live slots remain.
 
 During an open, unsealed run the Scheduler can reclaim successful CONSUMED
 slots in batches. It schedules reclamation after the current traversal so

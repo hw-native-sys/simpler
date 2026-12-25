@@ -734,11 +734,12 @@ runs `_child_worker_loop` instead, which re-exports rather than maps
 Inserting or retiring other IDs preserves that pointer. The Scheduler can
 reclaim successful CONSUMED tasks in batches while a resident callback
 continues building. A slow consumer can keep an older slot live. A retained
-`TaskCompletion` remains readable after reclamation. Releasing an
-[independent L4 request](worker-topology.md#independent-l4-requests)
-can also retire its consumed slot. Lookups of retired slots return
-`nullptr`. The worker resets the remaining
-table and the task id counter when no registered runs or live slots remain.
+`TaskCompletion` remains readable after reclamation. When the caller
+releases a run, the Scheduler retires its remaining consumed records
+between traversals, even while another run is active. This also covers
+[independent L4 requests](worker-topology.md#independent-l4-requests).
+Lookups of retired slots return `nullptr`. The worker resets the table
+and the task ID counter when no registered runs or live slots remain.
 
 The HeapRing is **partitioned into `MAX_RING_DEPTH = 4` independent
 rings** (Strict-1; matches L2's `CHIP_MAX_RING_DEPTH`). Each ring is its
