@@ -852,10 +852,7 @@ TEST_F(OrchestratorFixture, ScopeRegistersAndReleasesRef) {
     TaskSlot slot;
     rq.try_pop(slot);
 
-    {
-        std::lock_guard<std::mutex> lk(S(slot).fanout_mu);
-        EXPECT_EQ(S(slot).fanout_total, 1);
-    }
+    EXPECT_EQ(S(slot).fanout_total, 1);
 
     // Simulate the completion path that would run if this test drove the
     // full scheduler: state -> COMPLETED + the self try_consume that
@@ -974,8 +971,7 @@ TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAfterSetupAndKeepsTheOuter
     }
 
     EXPECT_EQ(allocator.slot_state(first.task_slot), nullptr);
-    for (auto slot : S(allocation).fanout_consumers)
-        EXPECT_NE(allocator.slot_state(slot), nullptr);
+    EXPECT_TRUE(S(allocation).fanout_consumers.empty());
     EXPECT_EQ(allocator.slot_state(first.task_slot + 32), nullptr);
     EXPECT_EQ(map_producer(tm, run_id, ref_key(0xA00)), allocation);
     EXPECT_EQ(S(setup.task_slot).state.load(), TaskState::COMPLETED);
@@ -1283,13 +1279,9 @@ TEST_F(OrchestratorFixture, InoutWiresCreatorAsFanin) {
     EXPECT_EQ(S(writer.task_slot).fanin_count, 0);
     ASSERT_EQ(S(writer.task_slot).fanin_producers.size(), 1u);
     EXPECT_EQ(S(writer.task_slot).fanin_producers[0], creator.task_slot);
-    // Creator's fanout_total bumped so it waits for writer before CONSUMED.
-    {
-        std::lock_guard<std::mutex> lk(S(creator.task_slot).fanout_mu);
-        EXPECT_EQ(S(creator.task_slot).fanout_total, 1);
-        ASSERT_EQ(S(creator.task_slot).fanout_consumers.size(), 1u);
-        EXPECT_EQ(S(creator.task_slot).fanout_consumers[0], writer.task_slot);
-    }
+    // The writer retains the creator's storage without needing a completion notification.
+    EXPECT_EQ(S(creator.task_slot).fanout_total, 1);
+    EXPECT_TRUE(S(creator.task_slot).fanout_consumers.empty());
 }
 
 TEST_F(OrchestratorFixture, OutputAndOutputExistingAreInsertOnly) {
@@ -1314,35 +1306,25 @@ TEST_F(OrchestratorFixture, OutputAndOutputExistingAreInsertOnly) {
         EXPECT_EQ(map_producer(tm, run_id, ref_key(c.key)), writer.task_slot);
         EXPECT_EQ(S(writer.task_slot).fanin_count, 0);
         EXPECT_TRUE(S(writer.task_slot).fanin_producers.empty()) << "tag=" << static_cast<int>(c.tag);
-        {
-            std::lock_guard<std::mutex> lk(S(prior.task_slot).fanout_mu);
-            EXPECT_EQ(S(prior.task_slot).fanout_total, 0) << "tag=" << static_cast<int>(c.tag);
-        }
+        EXPECT_EQ(S(prior.task_slot).fanout_total, 0) << "tag=" << static_cast<int>(c.tag);
     }
 }
 
-TEST_F(OrchestratorFixture, ReleasingOneRunDoesNotWaitForCompactionWhileAnotherIsOpen) {
+TEST_F(OrchestratorFixture, AnOpenRunWithoutTasksAlsoPreventsCompaction) {
     orch.close_run_submission(run_id);
     orch.wait_run(run_id);
     const RunId next = orch.begin_run();
-    std::mutex scheduler_mutex;
-    orch.set_scheduler_loop_mutex(&scheduler_mutex);
-    std::unique_lock<std::mutex> held(scheduler_mutex);
-    std::promise<void> entered;
-    auto started = entered.get_future();
-    auto release = std::async(std::launch::async, [&]() {
-        entered.set_value();
-        orch.release_run(run_id);
+    bool compacted = false;
+    orch.set_test_hook([&](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_COMPACTION) compacted = true;
     });
-    started.wait();
-    const auto state = release.wait_for(std::chrono::milliseconds(250));
-    held.unlock();
-    release.get();
-    EXPECT_EQ(state, std::future_status::ready);
+    orch.release_run(run_id);
+    EXPECT_FALSE(compacted);
     orch.close_run_submission(next);
     orch.wait_run(next);
     orch.release_run(next);
-    orch.set_scheduler_loop_mutex(nullptr);
+    EXPECT_TRUE(compacted);
+    orch.set_test_hook(nullptr);
 }
 
 TEST_F(OrchestratorFixture, EmptyRunCompletesWhenSubmissionCloses) {
@@ -1879,11 +1861,8 @@ TEST_F(OrchestratorFixture, FailedReverseEdgePublicationRollsBackTheProducerRefe
     );
     ASSERT_TRUE(injected);
 
-    {
-        std::lock_guard<std::mutex> lk(S(producer.task_slot).fanout_mu);
-        EXPECT_TRUE(S(producer.task_slot).fanout_consumers.empty());
-        EXPECT_EQ(S(producer.task_slot).fanout_total, 0);
-    }
+    EXPECT_TRUE(S(producer.task_slot).fanout_consumers.empty());
+    EXPECT_EQ(S(producer.task_slot).fanout_total, 0);
 
     orch.set_test_hook({});
     EXPECT_NO_THROW(

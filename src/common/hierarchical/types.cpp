@@ -41,12 +41,9 @@ void TaskSlotState::reset() {
     fanin_count.store(0, std::memory_order_relaxed);
     fanin_released.store(0, std::memory_order_relaxed);
     failure_propagation_pending.store(false, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lk(fanout_mu);
-        fanout_consumers.clear();
-        dispatch_consumer = INVALID_SLOT;
-        fanout_total = 0;
-    }
+    fanout_consumers.clear();
+    dispatch_consumer = INVALID_SLOT;
+    fanout_total = 0;
     fanout_released.store(0, std::memory_order_relaxed);
     output_keys.clear();
     fanin_producers.clear();
@@ -160,7 +157,6 @@ void TaskCompletion::fail(const std::string &message) {
 }
 
 bool try_mark_ready(TaskSlotState &s) {
-    std::lock_guard<std::mutex> lk(s.fanout_mu);
     if (s.state.load(std::memory_order_acquire) != TaskState::PENDING) return false;
     if (s.fanin_released.load(std::memory_order_acquire) < s.fanin_count.load(std::memory_order_acquire)) return false;
     s.state.store(TaskState::READY, std::memory_order_release);
@@ -168,13 +164,7 @@ bool try_mark_ready(TaskSlotState &s) {
 }
 
 std::optional<TaskState> claim_task_failure(TaskSlotState &s, const std::string &message) {
-    std::lock_guard<std::mutex> lk(s.fanout_mu);
     TaskState current = s.state.load(std::memory_order_acquire);
-    // Retry rather than attempt once: a producer completing concurrently moves
-    // its consumer PENDING -> READY without holding fanout_mu, and a single
-    // failed exchange would leave that slot dispatchable under a run that is
-    // already failing. The loop ends as soon as the slot leaves the claimable
-    // set, which is either our own FAILED or a dispatch that beat us to it.
     while (current == TaskState::PENDING || current == TaskState::READY || current == TaskState::BUILDING) {
         // Copy before the state transition. A failed string allocation must
         // leave the slot claimable rather than publish FAILED without a

@@ -122,6 +122,7 @@ void Scheduler::start(const Config &cfg) {
         // run()'s observed generation restarts at zero, so any advance here
         // arms the first round.
         std::lock_guard<std::mutex> lk(completion_mu_);
+        accepting_commands_ = true;
         ++wake_generation_;
     }
     dispatch_round_count_.store(0, std::memory_order_relaxed);
@@ -309,6 +310,25 @@ uint64_t Scheduler::drain_completions() {
     }
 }
 
+void Scheduler::post(std::function<void()> command) {
+    {
+        std::lock_guard<std::mutex> lk(completion_mu_);
+        if (!accepting_commands_) throw std::logic_error("Scheduler: command after shutdown");
+        commands_.push_back(std::move(command));
+    }
+    completion_cv_.notify_one();
+}
+
+void Scheduler::invoke(std::function<void()> command) {
+    if (on_scheduler_thread() || !running()) return command();
+    auto task = std::make_shared<std::packaged_task<void()>>(std::move(command));
+    auto reply = task->get_future();
+    post([task] {
+        (*task)();
+    });
+    reply.get();
+}
+
 void Scheduler::notify_ready() {
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
@@ -325,6 +345,7 @@ void Scheduler::run() {
     current_scheduler = this;
     if (cfg_.transport_progress) cfg_.transport_progress->scheduler_started();
     uint64_t observed_wake_generation = 0;
+    std::deque<std::function<void()>> local;
 #if SIMPLER_HOST_STRACE
     // Iterations that neither drained nor dispatched, since the last iteration
     // that did. The loop skips its wait whenever any worker is busy, so its
@@ -338,7 +359,7 @@ void Scheduler::run() {
         {
             std::unique_lock<std::mutex> lk(completion_mu_);
             auto ready = [this, &observed_wake_generation] {
-                return !completion_queue_.empty() || wake_generation_ != observed_wake_generation;
+                return !commands_.empty() || !completion_queue_.empty() || wake_generation_ != observed_wake_generation;
             };
             if (!cfg_.manager->any_busy()) {
                 auto stall_deadline = reservation_stall_deadline();
@@ -355,6 +376,7 @@ void Scheduler::run() {
             }
             wake_advanced = wake_generation_ != observed_wake_generation;
             observed_wake_generation = wake_generation_;
+            local.swap(commands_);
         }
 
 #if SIMPLER_HOST_STRACE
@@ -368,11 +390,8 @@ void Scheduler::run() {
 
         if (cfg_.transport_progress) cfg_.transport_progress->poll();
 
-        // Hold loop_mu_ across the entire slot-touching body so quiescent
-        // compaction cannot free TaskSlotStates while on_task_complete or
-        // dispatch_ready is still reading them.
+        // Serialize endpoint handoff with shutdown. The builder never takes this lock.
         std::unique_lock<std::mutex> loop_lk(loop_mu_);
-        cfg_.ring->feedback_retirement().yield_if_pending(loop_lk);
 
         // Handing off ACTIVATE returns a staging slot after the previous
         // completion wake. Recheck nested credit on that transition as well.
@@ -380,6 +399,11 @@ void Scheduler::run() {
 
         // Phase 1: drain completions
         const auto drained = drain_completions();
+        // No completion traversal has borrowed a slot at this boundary.
+        const bool submitted = !local.empty();
+        for (auto &command : local)
+            command();
+        local.clear();
 
 #if SIMPLER_HOST_STRACE
         const int64_t drain_end_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
@@ -389,7 +413,7 @@ void Scheduler::run() {
         // existing endpoint-owned work drains but no new slot enters a worker.
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
             dispatch_ready(
-                wake_advanced || drained != 0 ||
+                wake_advanced || submitted || drained != 0 ||
                 ((cfg_.nested_depth_cb || cfg_.independent_subtrees_cb) && endpoint_changed)
             );
         } else {
@@ -419,7 +443,11 @@ void Scheduler::run() {
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::STOPPING) {
             if (!cfg_.manager->any_busy()) {
                 drain_completions();
-                break;  // loop_lk released on scope exit before exiting run()
+                std::lock_guard<std::mutex> lk(completion_mu_);
+                if (commands_.empty() && completion_queue_.empty()) {
+                    accepting_commands_ = false;
+                    break;
+                }
             }
         }
         loop_lk.unlock();
@@ -434,7 +462,6 @@ void Scheduler::run() {
 // =============================================================================
 
 void Scheduler::release_fanin(TaskSlot consumer, TaskSlotState &next) {
-    // A BUILDING consumer picks up this credit when submit publishes its count.
     next.fanin_released.fetch_add(1, std::memory_order_acq_rel);
     if (try_mark_ready(next)) cfg_.enqueue_ready_cb(consumer);
 }
@@ -454,30 +481,16 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
         }
     }
 
-    // The transition and the consumer snapshot are one decision, taken under
-    // fanout_mu. A task wiring itself onto this slot holds the same lock while
-    // it appends itself and reads the state, so it either lands in `consumers`
-    // — and is released or poisoned below — or sees the terminal state and
-    // handles it in submit. Splitting the two lets a consumer register as a
-    // live fanin after the snapshot and never be released, or observe
-    // COMPLETED, decline to count the fanin, and still be released here, which
-    // makes it READY one producer early.
-    std::vector<TaskSlot> consumers;
-    std::vector<TaskSlot> producers;
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        consumers = s.fanout_consumers;
-        producers = s.fanin_producers;
-        if (failed && s.failure_message.empty()) s.failure_message = completion.error_message;
-        failed = failed || !s.failure_message.empty();
-        s.state.store(failed ? TaskState::FAILED : TaskState::COMPLETED, std::memory_order_release);
-        if (s.completion) {
-            if (failed) {
-                s.completion->fail(s.failure_message);
-            } else {
-                s.completion->succeed();
-            }
-        }
+    // The Scheduler owns the complete edge list until this traversal
+    // finishes. A later submit observes the outcome directly.
+    auto consumers = std::move(s.fanout_consumers);
+    const auto &producers = s.fanin_producers;
+    if (failed && s.failure_message.empty()) s.failure_message = completion.error_message;
+    failed = failed || !s.failure_message.empty();
+    s.state.store(failed ? TaskState::FAILED : TaskState::COMPLETED, std::memory_order_release);
+    if (s.completion) {
+        if (failed) s.completion->fail(s.failure_message);
+        else s.completion->succeed();
     }
     for (TaskSlot consumer : consumers) {
         if (failed) {
@@ -512,31 +525,18 @@ void Scheduler::poison_task(TaskSlot slot, const std::string &root_message) {
     if (!claimed.has_value()) {
         // A partially failed Group or an already published consumer keeps
         // its resources until delivery. Reject its output immediately,
-        // including for a concurrent builder attaching a new consumer.
-        std::vector<TaskSlot> downstream;
-        {
-            std::lock_guard<std::mutex> lk(s.fanout_mu);
-            if (s.state.load(std::memory_order_acquire) != TaskState::RUNNING || !s.failure_message.empty()) return;
-            s.failure_message = root_message.empty() ? "device producer failed" : root_message;
-            downstream = s.fanout_consumers;
-        }
-        for (TaskSlot child : downstream)
+        // including for any later consumer registration.
+        if (s.state.load(std::memory_order_acquire) != TaskState::RUNNING || !s.failure_message.empty()) return;
+        s.failure_message = root_message.empty() ? "device producer failed" : root_message;
+        for (TaskSlot child : s.fanout_consumers)
             poison_task(child, root_message);
         return;
     }
-    // Claimed while submit was still wiring it: submit finishes the
-    // propagation, using the counters only it can know are final.
+    // A failed registration leaves partial edges for the cancellation sweep.
     if (*claimed == TaskState::BUILDING) return;
-
     mark_group_members_skipped(s, root_message);
-
-    std::vector<TaskSlot> consumers;
-    std::vector<TaskSlot> producers;
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        consumers = s.fanout_consumers;
-        producers = s.fanin_producers;
-    }
+    const auto &consumers = s.fanout_consumers;
+    const auto &producers = s.fanin_producers;
     for (TaskSlot consumer : consumers) {
         poison_task(consumer, root_message);
     }
@@ -553,11 +553,7 @@ void Scheduler::poison_task(TaskSlot slot, const std::string &root_message) {
 void Scheduler::try_consume(TaskSlot slot) {
     TaskSlotState &s = *cfg_.ring->slot_state(slot);
     int32_t released = s.fanout_released.fetch_add(1, std::memory_order_acq_rel) + 1;
-    int32_t total;
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        total = s.fanout_total;
-    }
+    const int32_t total = s.fanout_total;
     if (released >= total + 1) {
         TaskState state = s.state.load(std::memory_order_acquire);
         if (state == TaskState::COMPLETED || state == TaskState::FAILED) {
@@ -769,7 +765,6 @@ void Scheduler::stage_nested_singles(RunId run_id) {
         auto *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
         auto &state = *cfg_.ring->slot_state(slot);
         {
-            std::lock_guard<std::mutex> lk(state.fanout_mu);
             if (state.state.load(std::memory_order_acquire) != TaskState::READY || state.run_id != run_id ||
                 state.worker_type != WorkerType::NEXT_LEVEL || state.is_group() || state.target_worker_id(0) != id ||
                 !worker || !worker->can_stage_in_run(state, depth))
@@ -1044,11 +1039,7 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
         }
         // Once this Group is out of the ready FIFO, its Device consumer
         // can join the FIFO. can_queue_after still checks every chip's ACCEPT.
-        TaskSlot consumer;
-        {
-            std::lock_guard<std::mutex> lk(s.fanout_mu);
-            consumer = s.dispatch_consumer;
-        }
+        const auto consumer = s.dispatch_consumer;
         if (consumer != INVALID_SLOT && !s.group_failed.load(std::memory_order_acquire))
             release_fanin(consumer, *cfg_.ring->slot_state(consumer));
     }

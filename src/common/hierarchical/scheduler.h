@@ -19,7 +19,7 @@
  * NEXT_LEVEL placement is fixed at submit; SUB remains free.
  *
  * Flow:
- *   Orch: submit() → directed NEXT_LEVEL queue or shared SUB queue + notify
+ *   Orch: submit arguments and predecessor ids → Scheduler command FIFO
  *
  *   Scheduler thread:
  *     wait on cv while no endpoint is active
@@ -37,6 +37,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -163,10 +164,12 @@ public:
     // has its own condition variable, but the Scheduler waits on completion_cv_.
     void notify_ready();
 
-    // Mutex held by run() across each loop iteration's slot-touching body
-    // (completion processing + dispatch). Orchestrator::release_run() acquires
-    // it before optional Ring::reset_to_empty() compaction so the ring cannot
-    // be torn down while the scheduler thread is mid-on_task_complete.
+    // FIFO with the same wake source as endpoint completions. Only control
+    // operations need a reply.
+    void post(std::function<void()> command);
+    void invoke(std::function<void()> command);
+
+    // For tests which deliberately pause endpoint progress.
     std::mutex &loop_mutex() { return loop_mu_; }
 
 private:
@@ -181,6 +184,8 @@ private:
         CompletionKind kind;
     };
     std::queue<CompletionEvent> completion_queue_;
+    std::deque<std::function<void()>> commands_;
+    bool accepting_commands_{false};
     std::mutex completion_mu_;
     std::condition_variable completion_cv_;
     uint64_t wake_generation_{0};

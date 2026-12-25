@@ -151,6 +151,40 @@ private:
     std::atomic<std::thread::id> owner_{std::thread::id{}};
 };
 
+// A live allocation or a slow consumer can leave holes between retired tasks.
+// Keep disjoint, half-open intervals without recycling an id.
+class TaskIntervals {
+public:
+    void insert(TaskSlot slot) {
+        auto next = ranges_.upper_bound(slot);
+        if (next != ranges_.begin()) {
+            auto prev = std::prev(next);
+            if (prev->second > slot) return;
+            if (prev->second == slot) {
+                ++prev->second;
+                if (next != ranges_.end() && next->first == slot + 1) {
+                    prev->second = next->second;
+                    ranges_.erase(next);
+                }
+                return;
+            }
+        }
+        auto range = ranges_.emplace_hint(next, slot, slot + 1);
+        if (next != ranges_.end() && next->first == slot + 1) {
+            range->second = next->second;
+            ranges_.erase(next);
+        }
+    }
+    bool contains(TaskSlot slot) const {
+        auto next = ranges_.upper_bound(slot);
+        return next != ranges_.begin() && slot < std::prev(next)->second;
+    }
+    bool empty() const { return ranges_.empty(); }
+
+private:
+    std::map<TaskSlot, TaskSlot> ranges_;
+};
+
 struct RunState {
     RunState(RunId run_id, PipelineSlotLease slot_lease) :
         id(run_id),
@@ -193,7 +227,7 @@ struct RunState {
     // Generation zero means no native pipeline slot is held.
     PipelineSlotLease lease{};
     PipelineSlotLease group_lease{};
-    // Builder-only. Allocations and SUB tasks never occupy a chip queue.
+    // Scheduler-only. Allocations and SUB tasks never occupy a chip queue.
     std::unordered_map<int32_t, TaskSlot> last_task_by_chip;
     TaskSlot record_chip_submission(TaskSlot slot, const std::vector<int32_t> &targets);
     std::atomic<RunPhase> phase{RunPhase::RESERVED};
@@ -208,6 +242,10 @@ struct RunState {
     std::condition_variable completion_cv;
     std::exception_ptr first_error;
     std::exception_ptr submit_build_error;
+    TaskIntervals issued;   // Builder only. Does not borrow producer storage.
+    TaskIntervals retired;  // Scheduler only. Also invalidates the whole-run resource proof.
+    size_t consumed_count{0};
+    bool reclaim_queued{false};
     std::vector<TaskSlot> task_slots;
     bool submission_closed{false};
     bool submission_failed{false};
@@ -272,13 +310,8 @@ enum class TaskState : int32_t {
     COMPLETED = 4,  // worker finished, outputs may still be referenced
     FAILED = 5,     // worker failed or a producer poisoned this slot
     CONSUMED = 6,   // all references released, slot may be reused
-    // Submit owns the slot. It is already reachable from its producers' fanout
-    // lists — wiring has to happen under each producer's fanout_mu, so the slot
-    // cannot be kept private until it is finished — but fanin_count,
-    // fanout_total and the ref counters are not final yet. No other thread may
-    // advance a BUILDING slot: a producer that completes leaves its fanin
-    // release for submit to observe, and a producer that fails parks the slot
-    // at FAILED for submit to propagate. See claim_task_failure().
+    // The builder is filling the payload, or its command has not yet
+    // published a complete set of edges. Cancellation can unwind either.
     BUILDING = 7,
 };
 
@@ -505,27 +538,19 @@ struct TaskSlotState : TaskSubmission {
     TaskSlot delivered_consumer{INVALID_SLOT};
 
     // --- Fanin ---
-    // `fanin_count` is written once by submit's publication and read by every
-    // completing producer. The two are concurrent — a producer can complete
-    // while the slot is still BUILDING — so both the write and every read live
-    // under `fanout_mu`, which also carries the state transition they decide
-    // on. See try_mark_ready() for why they cannot be separated.
+    // Finalized by the Scheduler before dispatch or any fanin release.
     std::atomic<int32_t> fanin_count{0};
     std::atomic<int32_t> fanin_released{0};  // one credit per satisfied dependency
 
-    // Set when a BUILDING failure claim leaves propagation to submit, and by
+    // Set when a BUILDING failure interrupts registration, and by
     // cancellation when it claims a PENDING or READY slot itself. Fallible
     // preparation happens while it remains set, so cancellation can retry its
     // own FAILED slot without allowing another active owner to take it over.
     std::atomic<bool> failure_propagation_pending{false};
 
-    // --- Fanout, plus the slot's pre-dispatch state transitions ---
-    // orch adds wait consumers; scheduler traverses on completion. The same mutex
-    // covers every BUILDING/PENDING -> {READY, FAILED} transition and the
-    // fields each of those decisions reads.
-    std::mutex fanout_mu;
+    // Only the Scheduler attaches consumers and releases their credits.
     std::vector<TaskSlot> fanout_consumers;
-    // Under fanout_mu. Only the next Group on the same chips can wait
+    // Only the next Group on the same chips can wait
     // for this producer to enter dispatch rather than complete.
     TaskSlot dispatch_consumer{INVALID_SLOT};
     int32_t fanout_total{0};                  // scope ref + retained consumer refs
@@ -543,10 +568,6 @@ struct TaskSlotState : TaskSubmission {
     // Root worker failures and downstream poison both land here. The
     // originating RunState owns first-error-wins reporting.
     //
-    // Guarded by fanout_mu, the same lock that guards the fanout snapshot a
-    // failure propagates over: whoever claims the failure writes the message
-    // and reads the consumer list under one acquisition, so a consumer that
-    // sees FAILED while wiring itself in also sees the reason.
     std::string failure_message;
     // Runtime-owned OUTPUT slabs live in the Worker's HeapRing and are
     // reclaimed implicitly by Ring::release(slot) — no per-slot
@@ -612,17 +633,8 @@ struct TaskSlotState : TaskSubmission {
 // — already terminal, or RUNNING and therefore owned by the device until its
 // own completion arrives.
 //
-// The claim and failure_message are published under fanout_mu, the lock a
-// propagation snapshots the consumer list under. That is what makes the
-// snapshot exact: a task wiring itself onto this producer either registers
-// before the claim and is poisoned by it, or observes FAILED — with its
-// message — and poisons itself.
-//
-// A claim won from BUILDING stops there. The submitting thread still owns that
-// slot's fanin/fanout bookkeeping, so it completes the propagation itself; a
-// caller that touched the reference counters would race with the wiring that is
-// still in flight. Claims from PENDING and READY are exclusively owned by the
-// claimant and may propagate immediately; they do not advertise takeover debt.
+// The Scheduler serializes claims with registration and completion.
+// BUILDING retains retryable release debt if registration threw.
 std::optional<TaskState> claim_task_failure(TaskSlotState &s, const std::string &message);
 
 // Settle a fully prepared propagation debt and claim its reference releases.
@@ -636,26 +648,11 @@ bool commit_failure_propagation(TaskSlotState &s) noexcept;
 // group that never dispatched still reports one terminal outcome per member.
 void mark_group_members_skipped(TaskSlotState &s, const std::string &message);
 
-// The single PENDING -> READY transition, taken by submit's publication and by
-// every completing producer. Returns true for the one caller that made it, who
-// then owns enqueuing the slot.
-//
-// "Every live producer has released" is not two independently readable facts.
-// `fanin_count` is published by submit and `fanin_released` is advanced by
-// producers, so a producer that reads a count submit has not published yet —
-// zero, which any release passes — and acts on the state afterwards would
-// launch a task whose remaining producers are still running. Comparing the
-// pair and changing the state under one acquisition is what ties the count a
-// caller judges to the state it changes.
-//
-// Neither side can lose the other's half: submit takes the same lock to
-// publish the count together with the transition out of BUILDING, so a
-// producer that arrives first is re-evaluated by submit, and one that arrives
-// after sees a published count.
+// Only the final live producer queues a pending consumer.
 bool try_mark_ready(TaskSlotState &s);
 
 // =============================================================================
-// ReadyQueue — Orch pushes, Scheduler pops
+// ReadyQueue — Scheduler dispatches registered tasks
 // =============================================================================
 
 class ReadyQueue {

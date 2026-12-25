@@ -25,6 +25,7 @@
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
 #include "remote_wire.h"
+#include "scheduler.h"
 #include "worker_manager.h"
 
 void Orchestrator::init(
@@ -44,11 +45,12 @@ void Orchestrator::init(
 
 bool Orchestrator::is_terminal(RunPhase phase) { return phase == RunPhase::COMPLETED || phase == RunPhase::FAILED; }
 
-namespace {
-// A one-member Group uses the single-task queue but has the same feedback lifetime.
-bool has_next_level_feedback(const TaskSlotState &slot) {
-    return slot.worker_type == WorkerType::NEXT_LEVEL && slot.completion;
+bool Orchestrator::off_scheduler() const {
+    return scheduler_ && scheduler_->running() && !scheduler_->on_scheduler_thread();
 }
+
+namespace {
+constexpr size_t kReclaimBatch = 16;
 
 bool matches_mpi_member(
     const TaskSlotState &task, int32_t member, const RunState::DomainIdentity &domain, WorkerManager &manager
@@ -147,6 +149,12 @@ void Orchestrator::seal_run_resources(
     RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete, bool runtime_resources_retained,
     std::optional<RunState::DomainIdentity> retained_mpi_domain
 ) {
+    if (off_scheduler())
+        return scheduler_->invoke([&] {
+            seal_run_resources(
+                run_id, domain_allocation_ids, complete, runtime_resources_retained, retained_mpi_domain
+            );
+        });
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto it = runs_.find(run_id);
     if (it == runs_.end() || building_run_id_ != run_id || it->second->resource_sealed) {
@@ -162,8 +170,8 @@ void Orchestrator::seal_run_resources(
     run.domain_resources = std::move(domains);
     run.resources_complete = complete && run.native_resources_complete && !retained_mpi_domain;
     // A retained suffix cannot prove that the entire run used a chip only once.
-    if (runtime_resources_retained && retired_begin_.run_id != run_id &&
-        (run.native_resources_complete || retained_mpi_domain) && manager_) {
+    if (runtime_resources_retained && run.retired.empty() && (run.native_resources_complete || retained_mpi_domain) &&
+        manager_) {
         auto chips = manager_->next_level_worker_ids();
         std::sort(chips.begin(), chips.end());
         std::vector<int32_t> targets;
@@ -190,8 +198,8 @@ void Orchestrator::seal_run_resources(
     }
     // Only a single ordinary L3 child call has a complete subtree footprint.
     // Explicit allocations, helpers and a retired prefix invalidate this proof.
-    if (run.task_slots.size() == 1 && retired_begin_.run_id != run_id && !run.used_direct_control &&
-        run.domain_resources.empty() && !retained_mpi_domain) {
+    if (run.task_slots.size() == 1 && run.retired.empty() && !run.used_direct_control && run.domain_resources.empty() &&
+        !retained_mpi_domain) {
         const auto &task = slot_state(run.task_slots.front());
         if (task.worker_type == WorkerType::NEXT_LEVEL && !task.is_group() && task.target_worker_ids.size() == 1 &&
             task.callable.kind != CallableKind::CHIP_CALLABLE && !task.config.diagnostics_any() &&
@@ -240,7 +248,7 @@ void Orchestrator::collect_run_resources(
     if (run->resource_sealed) throw std::logic_error("Orchestrator: run resources are sealed");
     // Once a resident prefix has retired, this run cannot prove whole-run
     // disjointness. Same-run dependencies still use the live TensorMap.
-    if (retired_begin_.run_id == run->id) return;
+    if (!run->retired.empty()) return;
     if (worker_type == WorkerType::NEXT_LEVEL && worker_ids.size() > 1) run->has_next_level_group = true;
     if (!remote_sidecars.empty() && remote_sidecars.front().stage_bytes) run->has_chunked_transfer = true;
     if (worker_type != WorkerType::NEXT_LEVEL || callable.kind != CallableKind::CHIP_CALLABLE ||
@@ -592,11 +600,11 @@ void Orchestrator::activate_fifo_head() {
 }
 
 void Orchestrator::resolve_held_run(RunId run_id, bool success) {
+    if (off_scheduler())
+        return scheduler_->invoke([&] {
+            resolve_held_run(run_id, success);
+        });
     if (!success) {
-        // Serializes the cancelling snapshot with scheduler claim and endpoint
-        // publication. A prepared task owns its slot until its endpoint ACK.
-        std::unique_lock<std::mutex> scheduler_lk;
-        if (sched_loop_mu_ != nullptr) scheduler_lk = std::unique_lock<std::mutex>(*sched_loop_mu_);
         {
             std::lock_guard<std::mutex> lk(runs_mu_);
             const auto it = runs_.find(run_id);
@@ -627,6 +635,10 @@ void Orchestrator::resolve_held_run(RunId run_id, bool success) {
 }
 
 void Orchestrator::close_run_submission(RunId run_id) {
+    if (off_scheduler())
+        return scheduler_->invoke([&] {
+            close_run_submission(run_id);
+        });
     auto run = get_run(run_id);
     std::exception_ptr submit_build_error;
     {
@@ -682,6 +694,10 @@ void Orchestrator::close_run_submission(RunId run_id) {
 }
 
 void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
+    if (off_scheduler())
+        return scheduler_->invoke([&] {
+            fail_run_submission(run_id, error);
+        });
     auto run = get_run(run_id);
     std::string message = "graph construction failed";
     if (error) {
@@ -713,10 +729,10 @@ void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
 }
 
 void Orchestrator::request_parent_cancel(RunId run_id) {
-    // Finish a scheduler round already handing slots to endpoints before
-    // scanning their installed identities. The builder still owns its scope.
-    std::unique_lock<std::mutex> scheduler;
-    if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    if (off_scheduler())
+        return scheduler_->invoke([&] {
+            request_parent_cancel(run_id);
+        });
     auto run = find_run(run_id);
     if (!run) return;
     const std::string message = "parent dispatch failed (peer error 108)";
@@ -726,14 +742,12 @@ void Orchestrator::request_parent_cancel(RunId run_id) {
         if (run->cancel_cleanup_failed || is_terminal(run->phase.load(std::memory_order_acquire))) return;
         if (!run->first_error) run->first_error = std::make_exception_ptr(std::runtime_error(message));
         run->parent_cancel_requested.store(true, std::memory_order_release);
-        // While submission is open its owner can still be wiring a BUILDING
-        // slot. Closing submission takes responsibility for that sweep.
+        // Submission close sweeps all registrations, including queued commands.
         cancel_pending = run->submission_closed;
         if (cancel_pending) {
             run->submission_failed = true;
         } else {
             // Wake a callback waiting for work that can no longer be dispatched.
-            // The builder still owns its edges until submission closes.
             for (TaskSlot slot : run->task_slots) {
                 auto &task = slot_state(slot);
                 if (!task.completion) continue;
@@ -751,8 +765,10 @@ void Orchestrator::request_parent_cancel(RunId run_id) {
 }
 
 void Orchestrator::abandon_parent_cancel(RunId run_id) {
-    std::unique_lock<std::mutex> scheduler;
-    if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    if (off_scheduler())
+        return scheduler_->invoke([&] {
+            abandon_parent_cancel(run_id);
+        });
     abandon_from_progress(run_id, nullptr);
 }
 
@@ -1184,13 +1200,14 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
 }
 
 void Orchestrator::compact_if_quiescent() {
+    if (off_scheduler())
+        return scheduler_->invoke([&] {
+            compact_if_quiescent();
+        });
     // `begin_run` takes only runs_mu_, and no slot is allocated without a
     // building run, so holding runs_mu_ across both the test and the reset is
     // what stops a run registered mid-compaction from losing its first slot.
-    // Lock order is the scheduler loop mutex then runs_mu_, matching the
-    // scheduler's on_consumed path.
-    std::unique_lock<std::mutex> sched_lk;
-    if (sched_loop_mu_ != nullptr) sched_lk = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    if (test_hook_) test_hook_(OrchestratorTestPoint::BEFORE_COMPACTION);
     std::lock_guard<std::mutex> runs_lk(runs_mu_);
     if (quiescent_locked() && allocator_->active_count() == 0) allocator_->reset_to_empty();
 }
@@ -1209,18 +1226,13 @@ void Orchestrator::release_run(RunId run_id) {
         terminal_ns = it->second->trace_terminal_ns;
         lease = it->second->lease;
         if (it->second->single_subtree) {
-            // Keep the run registered across the lock handoff so no concurrent
-            // reset can reuse this slot. Join the scheduler's final slot access
-            // even when a predecessor failure cancelled the call before launch.
-            const auto slot = it->second->task_slots.front();
-            std::unique_lock<std::mutex> sched_lk;
-            if (sched_loop_mu_) {
+            if (off_scheduler()) {
                 lk.unlock();
-                sched_lk = std::unique_lock<std::mutex>(*sched_loop_mu_);
-                lk.lock();
-                it = runs_.find(run_id);
-                if (it == runs_.end()) throw std::invalid_argument("Orchestrator::release_run: unknown run id");
+                return scheduler_->invoke([&] {
+                    release_run(run_id);
+                });
             }
+            const auto slot = it->second->task_slots.front();
             allocator_->retire_consumed(slot, slot + 1);
         }
         runs_.erase(it);
@@ -1240,80 +1252,46 @@ void Orchestrator::release_run(RunId run_id) {
 #endif
 }
 
-bool Orchestrator::retired_group(RunId run_id, TaskSlot slot) const {
-    return retired_begin_.run_id == run_id && retired_begin_.task_slot <= slot && slot < retired_end_;
-}
-
-void Orchestrator::retire_feedback_groups(RunState &run) {
-    // Same lock order as quiescent compaction and lease assignment. The
-    // builder is between submits. The scheduler has finished walking fanouts
-    // and releasing producers, and no worker owns a consumed Group.
-    std::unique_lock<std::mutex> scheduler;
-    if (sched_loop_mu_ != nullptr) scheduler = allocator_->feedback_retirement().acquire(*sched_loop_mu_);
+// Called between Scheduler traversals. Neither the submitter nor an endpoint
+// borrows a consumed node. Never shorten a sealed resource proof or treat
+// cancellation as a successful predecessor.
+void Orchestrator::reclaim_consumed(RunState &run) {
+    run.reclaim_queued = false;
     std::lock_guard<std::mutex> registry(runs_mu_);
-    if (building_run_id_ != run.id || active_run_id_ != run.id) return;
+    if (building_run_id_ != run.id || run.resource_sealed) return;
     std::lock_guard<std::mutex> lk(run.completion_mu);
-    if (run.first_error || run.submit_build_error || run.parent_cancel_requested || run.task_slots.size() < 2) return;
+    if (run.first_error || run.submit_build_error || run.parent_cancel_requested) return;
+    if (run.consumed_count < kReclaimBatch || run.consumed_count * 2 < run.task_slots.size()) return;
 
-    // Keep the preceding Group for the next device-order check. CONSUMED
-    // also requires all retaining edges and the scope reference to be gone.
-    const auto last = run.task_slots.end() - 1;
-    auto first = run.task_slots.begin();
-    if (retired_begin_.run_id == run.id) {
-        first = std::lower_bound(first, last, retired_end_);
-        if (first == last || *first != retired_end_) return;
-    } else {
-        // Outer allocations and setup tasks may remain referenced until
-        // callback exit. Keep them and start the retired range after setup.
-        for (; first != last; ++first) {
-            const auto &s = slot_state(*first);
-            const auto state = s.state.load(std::memory_order_acquire);
-            if (state == TaskState::CONSUMED && has_next_level_feedback(s)) break;
-            if (state != TaskState::COMPLETED && state != TaskState::CONSUMED) return;
+    size_t keep = 0;
+    for (size_t i = 0; i < run.task_slots.size(); ++i) {
+        const auto id = run.task_slots[i];
+        auto &s = slot_state(id);
+        if (s.state.load(std::memory_order_acquire) == TaskState::CONSUMED && s.failure_message.empty()) {
+            try {
+                run.retired.insert(id);
+                allocator_->retire_consumed(id, id + 1);
+                continue;
+            } catch (const std::bad_alloc &) {
+                // Without a success record this task must stay addressable.
+                // Keep the node and finish compacting any previous holes.
+            }
         }
-        if (first == last) return;
+        if (keep != i) {
+            run.task_slots[keep] = id;
+            run.physical_tasks[keep] = std::move(run.physical_tasks[i]);
+        }
+        ++keep;
     }
-    const TaskSlot begin = *first;
-    TaskSlot end = begin;
-    for (auto it = first; it != last && *it == end; ++it) {
-        const auto &s = slot_state(*it);
-        if (s.state.load(std::memory_order_acquire) != TaskState::CONSUMED || !has_next_level_feedback(s) ||
-            s.group_failed)
-            break;
-        ++end;
-    }
-    if (begin == end) return;
-
-    // A long-lived allocation can feed every step. Drop retired consumer
-    // ids while preserving the references already counted and released.
-    for (auto it = run.task_slots.begin(); it != first; ++it) {
-        auto &setup = slot_state(*it);
-        std::lock_guard<std::mutex> guard(setup.fanout_mu);
-        auto &ids = setup.fanout_consumers;
-        ids.erase(std::lower_bound(ids.begin(), ids.end(), begin), std::lower_bound(ids.begin(), ids.end(), end));
-    }
-    allocator_->retire_consumed(begin, end);
-    const auto count = end - begin;
-    const auto physical = run.physical_tasks.begin() + (first - run.task_slots.begin());
-    run.physical_tasks.erase(physical, physical + count);
-    run.task_slots.erase(first, first + count);
-    if (retired_begin_.run_id != run.id) {
-        retired_begin_ = {run.id, begin};
-        // Fresh backing identities each turn must not accumulate for the
-        // lifetime of the callback. Never use a partial cross-run alias index.
-        run.native_resources_complete = false;
-        run.tensor_resources.clear();
-    }
-    retired_end_ = end;
+    run.task_slots.resize(keep);
+    run.physical_tasks.resize(keep);
+    run.consumed_count = 0;
+    run.native_resources_complete = false;
+    run.tensor_resources.clear();
 }
 
 void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members) {
     TaskSlotState *state = allocator_->slot_state(slot);
-    // Amortize scheduler exclusion over several turns of a resident loop.
-    constexpr TaskSlot kRetireBatch = 16;
-    if (slot >= kRetireBatch && slot % kRetireBatch == 0 && state && has_next_level_feedback(*state)) {
-        retire_feedback_groups(*run);
-    }
     std::lock_guard<std::mutex> lk(run->completion_mu);
     if (run->parent_cancel_requested.load(std::memory_order_relaxed)) {
         check_cancel_cleanup(*run);
@@ -1328,6 +1306,7 @@ void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskS
     RunState::PhysicalTask physical{slot, std::vector<uint8_t>(members, 0)};
     run->task_slots.reserve(run->task_slots.size() + 1);
     run->physical_tasks.reserve(run->physical_tasks.size() + 1);
+    run->issued.insert(slot);
     run->physical_tasks.push_back(std::move(physical));
     run->task_slots.push_back(slot);
     run->active_tasks.fetch_add(1, std::memory_order_relaxed);
@@ -1347,11 +1326,8 @@ void Orchestrator::cancel_unstarted_run(const std::shared_ptr<RunState> &run, co
     // owned by the device: it keeps reading its producers' outputs until it
     // completes, and its normal completion path releases those references.
     //
-    // A slot still BUILDING here is one whose submit threw part-way through
-    // wiring: submission is closed before this runs, so no submitting thread
-    // is left to publish it and this call owns its propagation. That is the
-    // opposite of the scheduler's poison path, which can hit a slot whose
-    // submit is still in flight and must leave it alone.
+    // BUILDING at submission close means construction or registration failed.
+    // No later command can publish it, so the cancellation sweep owns cleanup.
     struct FailurePropagation {
         TaskSlot slot{INVALID_SLOT};
         std::vector<TaskSlot> producers;
@@ -1368,23 +1344,15 @@ void Orchestrator::cancel_unstarted_run(const std::shared_ptr<RunState> &run, co
             // throw; scheduler-owned claims deliberately expose no such debt.
             state.failure_propagation_pending.store(true, std::memory_order_release);
         }
-        // A slot a producer already claimed mid-wiring is FAILED but not
-        // propagated: its submit was supposed to finish the job and threw
-        // instead. Taking that debt over is what keeps its references from
-        // stranding the run fence — skipping it for being FAILED would not.
-        // The debt is only observed here, not settled: everything up to the
-        // first reference release can throw, and a debt cleared before that
-        // point leaves a FAILED slot every later attempt skips.
+        // A failed registration or an earlier interrupted sweep can leave
+        // propagation debt. Commit only after all snapshots succeed.
         bool owed = state.failure_propagation_pending.load(std::memory_order_acquire);
         if (!claimed.has_value() && !owed) continue;
         mark_group_members_skipped(state, message);
         if (test_hook_) test_hook_(OrchestratorTestPoint::FAILURE_FANIN_SNAPSHOT);
         FailurePropagation propagation;
         propagation.slot = slot;
-        {
-            std::lock_guard<std::mutex> lk(state.fanout_mu);
-            propagation.producers = state.fanin_producers;
-        }
+        propagation.producers = state.fanin_producers;
         cancelled.push_back(std::move(propagation));
     }
     // Every step that could still fail recoverably is done, and each of them is
@@ -1420,6 +1388,19 @@ void Orchestrator::decrement_run_tasks(RunId run_id) {
         // fatal to the process.
         run->active_tasks.store(0, std::memory_order_release);
         record_run_error(run, std::make_exception_ptr(std::logic_error("Orchestrator: run task count underflow")));
+    }
+    // Drop storage only after the current fanout traversal has returned.
+    if (++run->consumed_count % kReclaimBatch == 0 && scheduler_ && scheduler_->on_scheduler_thread() &&
+        !run->reclaim_queued && !run->submission_closed) {
+        try {
+            scheduler_->post([this, run] {
+                reclaim_consumed(*run);
+            });
+            run->reclaim_queued = true;
+        } catch (const std::bad_alloc &) {
+            // Retry optional compaction at the next batch. The heap credit
+            // has already been returned and the record is still addressable.
+        }
     }
     if (remaining <= 0) finish_run_if_ready(run);
 }
@@ -1671,7 +1652,7 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
     s.fanin_released.store(0, std::memory_order_relaxed);
 
     // Initial fanout_total = scope_ref. Tensor-derived consumers that retain
-    // this slot increment fanout_total in infer_deps.
+    // this slot increment fanout_total during Scheduler registration.
     const int32_t scope_ref = (scope_->depth() > 0) ? 1 : 0;
     if (scope_ref > 0) {
         // Register before charging fanout_total. If registration throws, scope
@@ -1680,10 +1661,7 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
         scope_->register_task(ar.slot);
         if (test_hook_) test_hook_(OrchestratorTestPoint::SCOPE_REGISTERED);
     }
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        s.fanout_total = scope_ref;
-    }
+    s.fanout_total = scope_ref;
 
     uint64_t ptr = reinterpret_cast<uint64_t>(ar.heap_ptr);
     // A 0-byte request has no buffer for anyone to depend on, so registering a
@@ -1702,15 +1680,13 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
         tensormap_->insert(run->id, key, TensorFootprint{}, ar.slot);
     }
 
-    // Simulate the self try_consume that on_task_complete would normally
-    // contribute for a slot that ran through the scheduler. Without this
-    // bump, the fanout-release threshold (`>= total + 1`) would be one
-    // short and the slot would never reach CONSUMED.
-    // Publish it only after every fallible BUILDING step: a failed alloc gets
-    // its terminal self release from cancellation instead.
-    s.fanout_released.store(1, std::memory_order_relaxed);
-
-    s.state.store(TaskState::COMPLETED, std::memory_order_release);
+    auto publish = [this, id = ar.slot] {
+        auto &node = slot_state(id);
+        node.fanout_released.store(1, std::memory_order_relaxed);
+        node.state.store(TaskState::COMPLETED, std::memory_order_release);
+    };
+    if (off_scheduler()) scheduler_->post(publish);
+    else publish();
     return ptr;
 }
 
@@ -1839,7 +1815,7 @@ SubmitResult Orchestrator::submit_impl(
     config.validate();
     validate_worker_eligibility(worker_type, callable, args_list, target_worker_ids, eligible_worker_ids, spmd);
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
-    validate_explicit_deps(run->id, args_list);
+    validate_explicit_deps(*run, args_list);
     validate_submit_access(args_list);
     if constexpr (TaskArgs::kFullValidation) validate_write_overlaps(args_list);
 
@@ -1971,11 +1947,8 @@ SubmitResult Orchestrator::build_task_slot(
     s.run_id = run->id;
     s.worker_type = worker_type;
     s.completion = completion;
-    // BUILDING until the publication at the end of this function. Step 2
-    // registers this slot's outputs in the tensormap and Step 5 appends it to
-    // its producers' fanout lists, so it is observable well before its
-    // bookkeeping is final; BUILDING is what tells every other thread the
-    // counters below cannot be acted on yet.
+    // Cancellation can account for the reserved node if payload construction
+    // fails before the registration reaches the Scheduler.
     s.state.store(TaskState::BUILDING, std::memory_order_release);
     try {
         if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_RUN_SLOT_REGISTERING);
@@ -1988,27 +1961,17 @@ SubmitResult Orchestrator::build_task_slot(
         allocator_->release(slot);
         throw;
     }
-    // The scope reference is registered before it is charged, and both happen
-    // before anything below can throw. Charging first would leave a slot owing
-    // a release that no scope_end can make: cancellation contributes only the
-    // terminal release, the threshold is never reached, the slot never reaches
-    // CONSUMED, and the run's task count — and its fence — never resolve.
-    // fanout_total is charged here rather than later for the opposite reason:
-    // once Step 2 publishes this slot's outputs, a retaining consumer can wire
-    // onto it and increment fanout_total, and a later assignment would drop that.
+    // Charge a scope credit only after scope_end can find this slot.
     int32_t scope_ref = (scope_->depth() > 0) ? 1 : 0;
     if (scope_ref > 0) {
         scope_->register_task(slot);
         if (test_hook_) test_hook_(OrchestratorTestPoint::SCOPE_REGISTERED);
     }
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        s.fanout_total = scope_ref;
-    }
+    s.fanout_total = scope_ref;
 
     s.callable = callable;
     s.config = config;
-    // Step 2: Infer dependencies from the submitted views before moving slot storage.
+    // Resolve the submitted views before moving their storage.
     std::vector<ProducerDependency> producers;
     infer_deps(slot, inputs, target_worker_ids, remote_sidecars, producers, s.output_keys);
 
@@ -2038,8 +2001,38 @@ SubmitResult Orchestrator::build_task_slot(
     }
     s.target_worker_ids = std::move(target_worker_ids);
     s.spmd_payload = std::move(payload);
+    if (!off_scheduler()) {
+        register_dependencies(run, slot, producers);
+    } else {
+        // The reserved node owns all per-rank arguments. Only move edge ids
+        // across the FIFO. The builder never looks up a producer node.
+        scheduler_->post([this, run, slot, producers = std::move(producers)] {
+            try {
+                {
+                    std::lock_guard<std::mutex> lk(run->completion_mu);
+                    if (run->submit_build_error) std::rethrow_exception(run->submit_build_error);
+                }
+                register_dependencies(run, slot, producers);
+            } catch (...) {
+                auto error = std::current_exception();
+                {
+                    std::lock_guard<std::mutex> lk(run->completion_mu);
+                    if (!run->submit_build_error) run->submit_build_error = error;
+                }
+                auto &node = slot_state(slot);
+                if (node.completion) node.completion->fail(error);
+            }
+        });
+    }
+    return SubmitResult{run->id, slot};
+}
+
+void Orchestrator::register_dependencies(
+    const std::shared_ptr<RunState> &run, TaskSlot slot, const std::vector<ProducerDependency> &producers
+) {
+    auto &s = slot_state(slot);
     const TaskSlot previous =
-        worker_type == WorkerType::NEXT_LEVEL ? run->record_chip_submission(slot, s.target_worker_ids) : INVALID_SLOT;
+        s.worker_type == WorkerType::NEXT_LEVEL ? run->record_chip_submission(slot, s.target_worker_ids) : INVALID_SLOT;
     if (previous != INVALID_SLOT && s.is_group()) {
         // Queue placement is independent of DAG membership. An explicit or Host
         // edge must still observe success even if it also aliases device storage.
@@ -2054,24 +2047,22 @@ SubmitResult Orchestrator::build_task_slot(
         }
     }
 
-    // --- Step 5: Finalize fanin — lock each producer's fanout_mu, attach ---
-    //
-    // For COMPLETED producers (notably alloc-created synthetic slots), we
-    // still wire the fanout edge so the producer waits for this consumer
-    // before being CONSUMED (and freeing any owned buffers). The consumer
-    // itself doesn't gain a live fanin — it can run immediately because the
-    // producer is already done. CONSUMED producers are gone (resources freed),
-    // so we skip them entirely.
+    // Terminal inputs need no wait. A completed allocation can still be
+    // retained by this consumer until it returns its last reference.
     int32_t live_fanins = 0;
     bool poisoned_by_failed_producer = false;
     std::string poison_message;
     for (const ProducerDependency &dependency : producers) {
         TaskSlot prod = dependency.slot;
+        if (run->retired.contains(prod)) continue;
         TaskSlotState &ps = slot_state(prod);
-        std::lock_guard<std::mutex> lk(ps.fanout_mu);
 
         TaskState ps_state = ps.state.load(std::memory_order_acquire);
         if (ps_state == TaskState::CONSUMED) {
+            if (!ps.failure_message.empty()) {
+                poisoned_by_failed_producer = true;
+                if (poison_message.empty()) poison_message = ps.failure_message;
+            }
             continue;
         }
         if (!dependency.retain && (ps_state == TaskState::COMPLETED || ps_state == TaskState::FAILED)) {
@@ -2082,7 +2073,9 @@ SubmitResult Orchestrator::build_task_slot(
             continue;
         }
         // Keep failure propagation and ownership even for a device edge.
-        ps.fanout_consumers.push_back(slot);
+        // A completed producer has already walked its fanout. Only the
+        // retaining credit and the consumer's reverse edge are needed.
+        if (ps_state != TaskState::COMPLETED) ps.fanout_consumers.push_back(slot);
         if (dependency.retain) {
             ps.fanout_total++;
             try {
@@ -2090,7 +2083,7 @@ SubmitResult Orchestrator::build_task_slot(
                 s.fanin_producers.push_back(prod);
             } catch (...) {
                 ps.fanout_total--;
-                ps.fanout_consumers.pop_back();
+                if (ps_state != TaskState::COMPLETED) ps.fanout_consumers.pop_back();
                 throw;
             }
         }
@@ -2100,7 +2093,6 @@ SubmitResult Orchestrator::build_task_slot(
         } else if (ps_state != TaskState::COMPLETED) {
             if (prod == s.queued_after) {
                 // A READY producer may still be on its way to the FIFO.
-                // The scheduler takes this same lock after claiming it.
                 if (ps_state == TaskState::RUNNING) continue;
                 ps.dispatch_consumer = slot;
             }
@@ -2108,102 +2100,39 @@ SubmitResult Orchestrator::build_task_slot(
         }
     }
 
-    // --- Step 6: Publication — the one point where the slot leaves BUILDING.
-    //
-    // fanin_count and the transition out of BUILDING are published together,
-    // under the lock every completing producer takes to decide readiness. A
-    // producer that completed while this slot was BUILDING already advanced
-    // fanin_released and found nothing it could do with it; the comparison
-    // here is what picks that release up. A producer that arrives afterwards
-    // reads a count that is already published. Neither can act on one half.
-    bool ready_now = false;
+    // Completions and registration run on the same thread. No completion
+    // can observe half of this fanin list or race the acceptance charge.
+    const bool ready_now = live_fanins == 0;
     if (!poisoned_by_failed_producer) {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        s.fanin_count.store(live_fanins, std::memory_order_release);
-        TaskState expected = TaskState::BUILDING;
-        bool satisfied = s.fanin_released.load(std::memory_order_acquire) >= live_fanins;
-        TaskState published = satisfied ? TaskState::READY : TaskState::PENDING;
-        if (s.state.compare_exchange_strong(
-                expected, published, std::memory_order_acq_rel, std::memory_order_acquire
-            )) {
-            ready_now = satisfied;
-            // Counted here, under the same lock and in the same step that
-            // publishes the slot, because this branch is the only moment at
-            // which the slot is certain to reach an endpoint. mark_task_accepted
-            // is the sole matching decrement, and a slot that fails instead
-            // never reaches one, so counting a failed slot would leave
-            // pending_accepts permanently above zero: the run would still
-            // finish, since acceptance_ready() also accepts a terminal phase,
-            // but the fence would open at completion rather than at acceptance
-            // and serialise the next submission behind the whole run. Counting
-            // after the lock is released would be equally wrong in the other
-            // direction — a published slot is visible to Scheduler::poison_task,
-            // which can claim and fail it before the count lands.
-            //
-            // pending_accepts is incremented directly here; the run pointer is
-            // already resolved, so this avoids taking runs_mu_ while holding
-            // fanout_mu.
-            run->pending_accepts.fetch_add(s.group_size(), std::memory_order_relaxed);
-        } else {
-            // Only a failure claim moves a BUILDING slot, and it stops there
-            // precisely so this thread — the one that knows the wiring is
-            // final — runs the propagation.
-            poisoned_by_failed_producer = true;
-        }
+        s.fanin_count.store(live_fanins, std::memory_order_relaxed);
+        run->pending_accepts.fetch_add(s.group_size(), std::memory_order_relaxed);
+        s.state.store(ready_now ? TaskState::READY : TaskState::PENDING, std::memory_order_release);
     }
 
     if (poisoned_by_failed_producer) {
-        // Publishing our own failure goes through the shared claim, so exactly
-        // one party writes failure_message. Losing the claim to a producer that
-        // failed while we were wiring is fine: its message stands, and the
-        // propagation is ours either way.
         (void)claim_task_failure(s, poison_message.empty() ? "producer task failed" : poison_message);
-        std::string message;
-        {
-            std::lock_guard<std::mutex> lk(s.fanout_mu);
-            message = s.failure_message;
-        }
-        if (message.empty()) message = "producer task failed";
-        // Ordered so that everything which can throw runs while the propagation
-        // debt is still owed, and every one of those steps is idempotent: group
-        // marking skips already-terminal members, the error is first-wins, and
-        // the producer list is a copy. An exception here therefore leaves a
-        // FAILED slot whose debt run cancellation still sees, and it resumes
-        // from the top. Settling the debt first would leave that slot FAILED
-        // with nothing recorded, and cancellation skips exactly those.
+        const auto &message = s.failure_message;
+        // Preserve retryable release debt until all fallible preparation succeeds.
         mark_group_members_skipped(s, message);
         record_run_error(run->id, std::make_exception_ptr(std::runtime_error(message)));
-        std::vector<TaskSlot> fanin_producers;
-        {
-            std::lock_guard<std::mutex> lk(s.fanout_mu);
-            fanin_producers = s.fanin_producers;
-        }
-        // Past the resumable part: the releases below are the propagation, and
-        // repeating one of them would release a reference twice. Submission is
-        // still open here, so cancellation cannot take the BUILDING debt over
-        // concurrently.
+        const auto &fanin_producers = s.fanin_producers;
         if (commit_failure_propagation(s)) {
             try_consume(slot);
             for (TaskSlot prod : fanin_producers) {
                 try_consume(prod);
             }
         }
-        return SubmitResult{run->id, slot};
+        return;
     }
 
-    // Enqueued outside the publication lock: enqueue_ready takes runs_mu_, and
-    // a producer completing between the two finds the slot already READY and
-    // does nothing, so the queue receives it exactly once.
     if (ready_now) {
         enqueue_ready(slot);
-        if (ready_notify_cb_) ready_notify_cb_();
+        if (!scheduler_ && ready_notify_cb_) ready_notify_cb_();
     } else {
         // A staged successor can suppress idle result delivery while it waits
         // for this run to advance. Only COMPLETED releases this task's fanin.
         request_run_observation(run);
     }
-
-    return SubmitResult{run->id, slot};
 }
 
 void Orchestrator::enqueue_ready(TaskSlot slot) {
@@ -2472,16 +2401,14 @@ void Orchestrator::validate_remote_sidecars(
     }
 }
 
-void Orchestrator::validate_explicit_deps(RunId run_id, const std::vector<TaskArgs> &args_list) const {
+void Orchestrator::validate_explicit_deps(const RunState &run, const std::vector<TaskArgs> &args_list) const {
     for (const TaskArgs &args : args_list) {
         for (int32_t i = 0; i < args.explicit_dep_count(); ++i) {
             const TaskHandle &dep = args.explicit_dep(i);
-            if (dep.run_id != run_id) {
+            if (dep.run_id != run.id) {
                 throw std::invalid_argument("Orchestrator: explicit dependency belongs to another run");
             }
-            if (retired_group(run_id, dep.task_slot)) continue;
-            TaskSlotState *producer = allocator_->slot_state(dep.task_slot);
-            if (producer == nullptr || producer->run_id != run_id) {
+            if (!run.issued.contains(dep.task_slot)) {
                 throw std::invalid_argument("Orchestrator: explicit dependency names an unknown task");
             }
         }
@@ -2527,7 +2454,7 @@ void Orchestrator::infer_deps(
     if (hint) producer_indices.reserve(hint);
 
     auto add_unique_producer = [&](TaskSlot p, bool retain, bool device_only = false) {
-        if (p == slot || retired_group(run_id, p)) return;
+        if (p == slot) return;
         auto [it, inserted] = producer_indices.try_emplace(p, producers.size());
         if (inserted) {
             producers.push_back(ProducerDependency{p, retain, device_only});
@@ -2643,8 +2570,19 @@ void Orchestrator::scope_begin() {
 }
 
 void Orchestrator::scope_end() {
-    for (auto slot : scope_->scope_end())
+    auto slots = scope_->scope_end();
+    if (slots.empty()) return;
+    if (off_scheduler()) {
+        scheduler_->post([this, slots = std::move(slots)] {
+            for (auto slot : slots)
+                release_ref(slot);
+        });
+        return;
+    }
+    auto run = find_run(allocator_->slot_run_id(slots.front()));
+    for (auto slot : slots)
         release_ref(slot);
+    if (!scheduler_ && run) reclaim_consumed(*run);
 }
 
 // =============================================================================
@@ -2656,11 +2594,7 @@ void Orchestrator::release_ref(TaskSlot slot) { try_consume(slot); }
 void Orchestrator::try_consume(TaskSlot slot) {
     TaskSlotState &s = slot_state(slot);
     int32_t released = s.fanout_released.fetch_add(1, std::memory_order_acq_rel) + 1;
-    int32_t total;
-    {
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        total = s.fanout_total;
-    }
+    const int32_t total = s.fanout_total;
     // Threshold matches Scheduler::try_consume. fanout_total counts
     // scope_ref + N consumer refs; the extra +1 is the terminal self
     // release. These refs can be released from completion, poison, or
@@ -2674,16 +2608,10 @@ void Orchestrator::try_consume(TaskSlot slot) {
 bool Orchestrator::on_consumed(TaskSlot slot) {
     TaskSlotState &s = slot_state(slot);
 
-    {
-        // A new retaining edge can land after try_consume reads its threshold.
-        // Recheck under the lock used to attach that edge. Once CONSUMED is
-        // visible, a later submit skips this producer entirely.
-        std::lock_guard<std::mutex> lk(s.fanout_mu);
-        const auto state = s.state.load(std::memory_order_acquire);
-        if (state != TaskState::COMPLETED && state != TaskState::FAILED) return false;
-        if (s.fanout_total && s.fanout_released.load(std::memory_order_acquire) <= s.fanout_total) return false;
-        s.state.store(TaskState::CONSUMED, std::memory_order_release);
-    }
+    const auto state = s.state.load(std::memory_order_acquire);
+    if (state != TaskState::COMPLETED && state != TaskState::FAILED) return false;
+    if (s.fanout_total && s.fanout_released.load(std::memory_order_acquire) <= s.fanout_total) return false;
+    s.state.store(TaskState::CONSUMED, std::memory_order_release);
 
     s.spmd_payload.reset();
     RunId run_id = s.run_id;
