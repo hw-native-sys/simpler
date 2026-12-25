@@ -8485,24 +8485,25 @@ TEST_F(ResidentFeedbackFixture, AlternatingTwoRunsRetireEachGroupWithoutAnIdleWo
 TEST_F(ResidentFeedbackFixture, FeedbackWaitAfterCloseDoesNotRequireSchedulerAcknowledgement) {
     std::unique_lock pause(scheduler.loop_mutex());
     auto result = std::make_shared<TaskCompletion>();
-    std::promise<TaskHandle> closed;
-    auto posted = closed.get_future();
+    std::promise<TaskHandle> entered;
+    auto waiting = entered.get_future();
     auto callback = std::async(std::launch::async, [&] {
         const auto run = orchestrator.begin_run(true, true);
         auto task = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0, {}, {}, result);
         EXPECT_THROW((void)result->wait(std::nullopt), std::logic_error);
         orchestrator.close_run_submission(run);
-        closed.set_value(task);
-        return result->wait(std::nullopt);
+        return result->wait_for_test([&] {
+            entered.set_value(task);
+        });
     });
-    if (posted.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+    if (waiting.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
         pause.unlock();
-        result->fail("close did not return");
-        FAIL() << "submission waited for the paused Scheduler";
+        result->fail("feedback wait did not start");
+        FAIL() << "the builder did not enter wait() while the Scheduler was paused";
     }
-    const auto task = posted.get();
-    // The callback has returned but the Scheduler still sees BUILDING.
-    EXPECT_EQ(callback.wait_for(std::chrono::milliseconds(30)), std::future_status::timeout);
+    const auto task = waiting.get();
+    // done() takes the same lock that wait() releases when it parks.
+    EXPECT_FALSE(result->done());
     pause.unlock();
     orchestrator.resolve_held_run(task.run_id, true);
     ASSERT_NO_FATAL_FAILURE(complete(0, task));
@@ -8637,6 +8638,90 @@ TEST_F(ResidentFeedbackFixture, MixedSinglesAndGroupsRetireInsideAnOpenRun) {
     orchestrator.close_run_submission(next);
     ASSERT_TRUE(orchestrator.wait_run_for(next, 3.0));
     orchestrator.release_run(next);
+}
+
+TEST_F(ResidentFeedbackFixture, FailedWriterStillRejectsOverlappingReadersAfterScopeExit) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    auto row = [](uint64_t offset, TensorArgType tag) {
+        auto args = single_tensor_args(0xA501, tag);
+        args.tensor(0).buffer.nbytes = 2;
+        args.tensor(0).byte_offset = offset;
+        return args;
+    };
+    auto failed = std::make_shared<TaskCompletion>();
+    orchestrator.scope_begin();
+    const auto writer =
+        orchestrator.submit_next_level(C(1), row(0, TensorArgType::OUTPUT_EXISTING), config, 0, {}, {}, failed);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    endpoint0->emit_failure(endpoint0->submitted()[submissions[0]++], "write failed");
+    EXPECT_THROW((void)failed->wait(3.0), std::runtime_error);
+    orchestrator.scope_end();
+    scheduler.invoke([&] {
+        ASSERT_EQ(allocator.slot_state(writer.task_slot)->state.load(), TaskState::CONSUMED);
+        EXPECT_EQ(allocator.active_count(), 0);
+    });
+
+    // The failed writer is no longer holding a scope or a worker. A later
+    // consumer must still see its failure without an explicit dependency.
+    for (auto tag : {TensorArgType::INPUT, TensorArgType::INOUT}) {
+        auto rejected = std::make_shared<TaskCompletion>();
+        orchestrator.scope_begin();
+        orchestrator.submit_next_level(C(2), row(0, tag), config, 1, {}, {}, rejected);
+        orchestrator.scope_end();
+        scheduler.invoke([] {});
+        ASSERT_TRUE(rejected->done());
+        EXPECT_THROW((void)rejected->wait(0.0), std::runtime_error);
+        EXPECT_TRUE(endpoint1->submitted().empty());
+    }
+    const auto independent = orchestrator.submit_next_level(C(3), row(1, TensorArgType::INPUT), config, 1);
+    ASSERT_NO_FATAL_FAILURE(complete(1, independent));
+    const auto overwrite = orchestrator.submit_next_level(C(4), row(0, TensorArgType::OUTPUT_EXISTING), config, 0);
+    ASSERT_NO_FATAL_FAILURE(complete(0, overwrite));
+    const auto reader = orchestrator.submit_next_level(C(5), row(0, TensorArgType::INPUT), config, 1);
+    ASSERT_NO_FATAL_FAILURE(complete(1, reader));
+    orchestrator.scope_end();
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    EXPECT_TRUE(tensor_map.empty());
+    orchestrator.release_run(run);
+}
+
+TEST_F(ResidentFeedbackFixture, GroupFailureAfterScopeExitRejectsLateDeviceReaderUntilClose) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    auto failed = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(1), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, failed);
+    orchestrator.scope_end();
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(1));
+    scheduler.invoke([] {});
+    // The member that failed did not own the output. The whole Group failed.
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted().front());
+    endpoint1->emit_failure(endpoint1->submitted().front(), "peer failed");
+    EXPECT_THROW((void)failed->wait(3.0), std::runtime_error);
+    check_records(0);
+
+    TaskArgs read;
+    read.add_tensor(device_state_tensor(300), TensorArgType::INPUT);
+    auto rejected = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(2), {read, TaskArgs{}}, config, {0, 1}, {}, {}, rejected);
+    scheduler.invoke([] {});
+    ASSERT_TRUE(rejected->done());
+    EXPECT_THROW((void)rejected->wait(0.0), std::runtime_error);
+    for (auto *ep : endpoints)
+        EXPECT_EQ(ep->submitted().size(), 1u);
+    // Closing admission can drop the failed mapping even while unrelated work runs.
+    const auto tail = orchestrator.submit_next_level(C(3), TaskArgs{}, config, 0);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_EQ(endpoint0->submitted().back().task_slot, tail.task_slot);
+    EXPECT_EQ(tensor_map.size(), 1);
+    orchestrator.close_run_submission(run);
+    scheduler.invoke([] {});
+    EXPECT_TRUE(tensor_map.empty());
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted().back());
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    orchestrator.release_run(run);
 }
 
 TEST_F(ResidentFeedbackFixture, OuterScopeProducerSurvivesRetirementOfLaterGroups) {

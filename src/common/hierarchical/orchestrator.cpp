@@ -678,6 +678,19 @@ void Orchestrator::close_run_submission(RunId run_id) {
     if (!enqueue) finish_submission(run);
 }
 
+void Orchestrator::close_registration_locked(RunState &run) {
+    run.submission_closed = true;
+    if (!run.first_error) return;
+    // All submissions already carry their producer IDs. Failed writers that
+    // outlived their scopes no longer need to be discoverable by tensor view.
+    for (TaskSlot slot : run.task_slots) {
+        auto &s = slot_state(slot);
+        if (s.state.load(std::memory_order_acquire) == TaskState::CONSUMED && !s.output_keys.empty()) {
+            tensormap_->retire_outputs(run.id, slot, std::move(s.output_keys));
+        }
+    }
+}
+
 void Orchestrator::finish_submission(const std::shared_ptr<RunState> &run) {
     if (run->registration_error) {
         fail_run_submission(run->id, run->registration_error);
@@ -691,7 +704,7 @@ void Orchestrator::finish_submission(const std::shared_ptr<RunState> &run) {
         if (run->submission_closed) {
             throw std::logic_error("Orchestrator::close_run_submission: submission already closed");
         }
-        run->submission_closed = true;
+        close_registration_locked(*run);
         cancel_pending = run->parent_cancel_requested.load(std::memory_order_relaxed);
         if (cancel_pending) run->submission_failed = true;
         if (run->phase.load(std::memory_order_acquire) == RunPhase::BUILDING) {
@@ -757,7 +770,7 @@ void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
         run->submission_failed = true;
-        run->submission_closed = true;
+        close_registration_locked(*run);
     }
     // The FIFO head may already be executing while graph construction is
     // open. Cancel only slots that have not started; concurrently running work
@@ -2698,7 +2711,14 @@ bool Orchestrator::on_consumed(TaskSlot slot) {
     s.spmd_payload.reset();
     RunId run_id = s.run_id;
     mark_task_ended(slot);
-    tensormap_->retire_outputs(run_id, slot, std::move(s.output_keys));
+    // A failed writer still supplies the error for later overlapping reads.
+    // A covering write supersedes it using the normal TensorMap rules.
+    bool keep_writer = false;
+    if (state == TaskState::FAILED && !s.output_keys.empty()) {
+        std::lock_guard<std::mutex> registry(runs_mu_);
+        keep_writer = building_run_id_ == run_id;
+    }
+    if (!keep_writer) tensormap_->retire_outputs(run_id, slot, std::move(s.output_keys));
 
     // HeapRing-owned OUTPUT slabs are reclaimed implicitly when the allocator
     // advances last_alive past this slot — no per-slot munmap needed.

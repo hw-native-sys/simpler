@@ -119,7 +119,7 @@ public:
         std::function<bool(RunId, int32_t)> can_stage_run_on_worker_cb;
         // Every staged successor authorized to launch early, in FIFO order.
         std::function<std::vector<RunId>()> early_launch_runs_cb;
-        // Called when a task reaches CONSUMED (TensorMap cleanup + ring release).
+        // Called when a task reaches CONSUMED to release its ring position.
         std::function<void(TaskSlot)> on_consumed_cb;
         // Called as soon as an endpoint reports failure so the error is
         // attached to the task's run even when a group has other members live.

@@ -374,8 +374,8 @@ public:
     void mark_task_accepted(TaskSlot slot);
     void mark_task_ended(TaskSlot slot, int32_t group_index = -1);
 
-    // The Scheduler transfers output keys to the builder and returns heap
-    // space on the single transition from terminal state to CONSUMED.
+    // CONSUMED returns heap space. A failed writer can still supply an
+    // implicit dependency while the builder is accepting tasks.
     bool on_consumed(TaskSlot slot);
 
     // Route a slot whose state is already READY to the queue that owns it.
@@ -443,6 +443,7 @@ private:
     void finish_run_if_ready(const std::shared_ptr<RunState> &run);
     static bool is_terminal(RunPhase phase);
     // Caller holds the run's completion_mu.
+    void close_registration_locked(RunState &run);
     static bool execution_ended_locked(const RunState &run);
     static bool acceptance_ready(const std::shared_ptr<RunState> &run);
     // Callers hold runs_mu_.
