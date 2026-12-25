@@ -128,7 +128,7 @@ def _run_owner(function, args, directory, timeout, environment, events):
 def device_worker(payload, device_id, root, *, options=None):
     """A local L3 worker whose owner is the enclosing isolated scenario."""
     from _task_interface import _set_host_log_directory  # noqa: PLC0415
-    from simpler import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import ChipCallable  # noqa: PLC0415
 
     assert _scope_token is not None, "device_worker must run inside run_isolated"
@@ -140,7 +140,7 @@ def device_worker(payload, device_id, root, *, options=None):
         "runtime": "tensormap_and_ringbuffer",
         "collect_across_runs": True,
     }
-    worker = Worker(level=3, device_ids=[device_id], num_sub_workers=0, **config)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]), **config)
     retain_until_owner_exit(worker)
     worker._shm_token = _scope_token  # noqa: SLF001 -- private test-owned startup namespace
     worker._shm_tree_tokens = {_scope_token}  # noqa: SLF001
@@ -168,7 +168,7 @@ def run_native_scene(prepared_worker, handle, directory):
     directory = Path(directory).resolve()
     target = prepared_worker._resolve_handle(handle, expected_namespace="LOCAL_CHIP").target  # noqa: SLF001
     payload = ctypes.string_at(int(target.buffer_ptr()), int(target.buffer_size()))
-    device_id = prepared_worker._config["device_ids"][0]  # noqa: SLF001 -- actual allocated physical device
+    device_id = prepared_worker.topology.workers[0].device_id
     from .notify import build_notify_helper  # noqa: PLC0415
 
     library = build_notify_helper()

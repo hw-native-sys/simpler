@@ -159,12 +159,13 @@ def _close_with_tickets(worker, tickets) -> None:
 def run(runtime: str, device: int, bridge_path: Path, calls: int = 3, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the NPU framework backend
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     bridge = _load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handle = worker.register(_compile(runtime, platform=platform))
     worker.init(borrowed_context_generation=1)
     frames, queued, runs, refusals = [], [], [], []

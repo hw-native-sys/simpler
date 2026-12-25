@@ -285,7 +285,7 @@ stricter quarantine/no-artifact contract on incomplete execution.
 
 ### Background mode (`collect_across_runs=True`)
 
-With `Worker(collect_across_runs=True)` on a level-3 worker, the run boundary
+With `Worker(spec, collect_across_runs=True)` on a level-3 worker, the run boundary
 keeps the receive drain and the terminal read and hands only the rendering and
 the file write to a background writer, so the next run's device work can start
 while this run's file is still being written. **`run()` returning no longer

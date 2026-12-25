@@ -12,6 +12,7 @@ import json
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import AddressSpace, CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -48,16 +49,20 @@ def test_sdma_local_and_remote_l2(
     # MPICH SSH startup must forward the Direct MPI token without Level Zero discovery.
     monkeypatch.delenv("ZES_ENABLE_SYSMAN", raising=False)
     worker = Worker(
-        level=3,
-        controller_host=local_host,
+        WorkerSpec(
+            3,
+            host=local_host,
+            children=[
+                WorkerSpec(2, device_id=st_device_ids[0]),
+                WorkerSpec(2, device_id=st_network1_remote_device_ids[0], host=remote_host),
+            ],
+        ),
         platform=st_platform,
         runtime=_RUNTIME,
         comm_profile="a3-fabric-v1",
-        device_ids=[*st_device_ids, *st_network1_remote_device_ids],
-        device_ips=[None, remote_host],
         mpi_python_executable=mpi_python,
         startup_timeout_s=st_network1_peer.session_timeout_s,
-        remote_session_timeout_s=st_network1_peer.session_timeout_s,
+        session_timeout_s=st_network1_peer.session_timeout_s,
     )
     try:
         _run_peer_fetch(worker, st_platform)

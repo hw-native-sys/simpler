@@ -15,21 +15,19 @@ to `run()` or `submit()`. The orchestration uses separate handles for chip
 and CPU tasks.
 
 ```python
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
-worker = Worker(
-    level=3,
-    platform="a2a3sim",
-    runtime="tensormap_and_ringbuffer",
-    device_ids=[0, 1],        # one chip child process per entry
-    num_sub_workers=1,        # optional host-side Python callables
-)
+spec = WorkerSpec(3, children=[
+    WorkerSpec(2, device_id=0),
+    WorkerSpec(2, device_id=1),
+    WorkerSpec(kind="sub"),
+])
+worker = Worker(spec, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 
-# These registrations enter the children's startup snapshot.
 chip_handle = worker.register(chip_callable)
-postprocess = worker.register(lambda args: print("post-process got", args))
+postprocess = worker.register(lambda args: print("post-process got", args), kind="sub")
 
-worker.init()                 # forks the chip children and sub children, starts the scheduler
+worker.init()                 # starts the scheduler and its children
 
 def my_orch(orch, args, cfg):
     # Plain Python, running in the host process — not a C++ kernel.
@@ -45,8 +43,7 @@ finally:
 
 Three differences from L2 that trip people up:
 
-- **`device_ids` (plural), not `device_id`.** Each entry becomes its own forked
-  child process holding its own chip.
+- **Declare one L2 child per chip.** Each L2 owns its device.
 - **The orchestration function is Python and runs on the host.** At L2 the
   orchestration is a compiled `.cpp`; at L3 the top-level orchestration is a
   Python callable that hands compiled `ChipCallable`s down to the children.
@@ -98,9 +95,8 @@ implementations.
   under `rankN/dN`; cross-rank merging requires detail level `4` (the bare
   flag's default). Automatic merging across NETWORK1/L4 is rejected because
   those captures need a node namespace. See [Chip Swimlane Profiling](../../dfx/chip-swimlane-profiling.md).
-- **For multiple hosts, use [Direct MPI](../../direct-mpi.md).** An L4 Worker
-  takes a `deployment` with one entry per L3. For a single L3 that controls
-  chips across hosts, pass `device_ips` alongside `device_ids`. The
+- **For multiple hosts, use [Direct MPI](../../direct-mpi.md).** Set `host`
+  on each L3 or L2 that runs on a different machine from its parent. The
   [two-host examples](../../../examples/workers/README.md#examples-that-span-two-machines)
   cover Host buffers and A3 peer reads.
 

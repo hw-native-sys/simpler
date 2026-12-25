@@ -19,6 +19,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 import numpy as np
+from simpler import WorkerSpec
 from simpler.task_interface import AddressSpace, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -104,30 +105,28 @@ def _check_live_host_view(host, table_buffer, generation):
         assert bytes(exported) == _table(0, generation).tobytes()
 
 
-def _gather_worker(devices, runtime, l2_transport):
+def _gather_worker(devices, runtime, transport):
     if len(devices) != 2 or len(set(devices)) != 2:
         raise ValueError("this example requires two distinct A5 devices")
     return Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
         platform="a5",
         runtime=runtime,
-        device_ids=list(devices),
-        l2_transport=l2_transport,
-        num_sub_workers=0,
+        transport=transport,
     )
 
 
-def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, l2_transport="mailbox"):
+def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, transport="mailbox"):
     if aiv_blocks not in (1, 4):
         raise ValueError("aiv_blocks must be 1 or 4")
     depth = 2 if staged else 1
-    worker = _gather_worker(devices, runtime, l2_transport)
+    worker = _gather_worker(devices, runtime, transport)
     entry = worker.register(compiled)
     domains = {}
     initialized = []
     try:
         worker.init()
-        verify_l2_transport(worker, l2_transport, len(devices))
+        verify_l2_transport(worker, transport, len(devices))
         scratch = worker.create_buffer(OUTPUT_BYTES)
 
         def initialize_host(domain):

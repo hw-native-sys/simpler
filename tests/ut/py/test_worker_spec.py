@@ -55,9 +55,9 @@ def test_mixed_tree_keeps_declaration_order_and_ranks_by_logical_id():
         name="pod",
         host=a,
         children=[
-            stage("prefill", 25, a, b, 0),
+            stage("l3_a", 25, a, b, 0),
             WorkerSpec(kind="sub", name="notify"),
-            stage("decode", 7, b, a, 2),
+            stage("l3_b", 7, b, a, 2),
             WorkerSpec(kind="sub", name="peer_notify", host=b),
         ],
     )
@@ -65,13 +65,13 @@ def test_mixed_tree_keeps_declaration_order_and_ranks_by_logical_id():
     tree = site.workers[0]["pod"]
     assert [node.worker_id for node in tree.workers] == [25, 7]
     assert [node.worker_id for node in tree.subworkers] == [0, 1]
-    assert tree["notify"].level == tree["decode"].level == 3
-    decode = tree["decode"]
-    assert [node.worker_id for node in decode.children] == [1, 1, 0, 0]
-    assert [node.host for node in decode.children] == [b, b, a, a]
-    assert decode["cpu"].level == decode["chip"].level == 2
-    assert [node.global_device_rank for node in decode.children] == [1, None, 0, None]
-    assert [chip.global_device_rank for chip in tree["prefill"].workers] == [3, 2]
+    assert tree["notify"].level == tree["l3_b"].level == 3
+    l3_b = tree["l3_b"]
+    assert [node.worker_id for node in l3_b.children] == [1, 1, 0, 0]
+    assert [node.host for node in l3_b.children] == [b, b, a, a]
+    assert l3_b["cpu"].level == l3_b["chip"].level == 2
+    assert [node.global_device_rank for node in l3_b.children] == [1, None, 0, None]
+    assert [chip.global_device_rank for chip in tree["l3_a"].workers] == [3, 2]
 
 
 @pytest.mark.parametrize(

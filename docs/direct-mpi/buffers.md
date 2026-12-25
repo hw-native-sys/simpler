@@ -79,7 +79,7 @@ finally:
 
 Copies accept only the owner handle. The range `[offset, offset + nbytes)`
 must fit the allocation. The default offset is zero. The
-[supervisor example](../../examples/workers/l4/vector_add_mpi_direct_l3/README.md)
+[two-host Worker example](../../examples/workers/l4/vector_add_mpi_direct_l3/README.md)
 also passes `RemoteTensorRef` views of resident buffers to two L3 ranks.
 
 `RemoteTensorRef` computes the byte count from `shape` and `dtype` by
@@ -93,21 +93,21 @@ memory namespace. The owner exports a named mapping and only the owner
 unlinks it. Ordinary Host task arguments keep using the FD path above.
 
 Both selection and ownership use logical IDs within the parent. Here the
-L4 declares `prefill` with ID 25 and `decode` with ID 7. The former owns
-the allocation. Register the importable Python function `read_float` on
-`decode` to read one float from the window.
+L4 declares `l3_a` with ID 25 and `l3_b` with ID 7. `l3_a` owns the
+allocation. Register the importable Python function `read_float` on
+`l3_b` to read one float from the window.
 
 ```python
 import ctypes
 
 from simpler.task_interface import DataType, RemoteTensorRef, TaskArgs, TensorArgType
 
-reader = l4.child("decode").register(read_float, kind="orch")
-buf = l4.remote_malloc(worker=l4.topology["prefill"], nbytes=4096)
+reader = l4.child("l3_b").register(read_float, kind="orch")
+buf = l4.remote_malloc(worker=l4.topology["l3_a"], nbytes=4096)
 try:
     l4.remote_copy_to(buf, ctypes.c_float(42), 4, offset=2052)
     window = l4.remote_export(buf, offset=2048, nbytes=2048, access="read")
-    peer = l4.remote_import(window, worker=l4.topology["decode"])
+    peer = l4.remote_import(window, worker=l4.topology["l3_b"])
     try:
         assert (peer.worker_id, peer.owner_worker_id) == (7, 25)
         args = TaskArgs()

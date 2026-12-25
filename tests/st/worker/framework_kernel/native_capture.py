@@ -201,6 +201,7 @@ def _require_callable_retained(worker, handle):
 def _retained_child(args, example_path, roots, shim):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: F401, PLC0415
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler import worker as worker_module  # noqa: PLC0415
     from simpler.task_interface import CallConfig, RunPreparationRefused  # noqa: PLC0415
 
@@ -211,7 +212,7 @@ def _retained_child(args, example_path, roots, shim):
     callable = helpers._compile(args.runtime, args.platform)
     torch.npu.set_device(args.device)
     stream = torch.npu.Stream(device=args.device)
-    worker = worker_module.Worker(level=2, device_id=args.device, platform=args.platform, runtime=args.runtime)
+    worker = worker_module.Worker(WorkerSpec(2, device_id=args.device), platform=args.platform, runtime=args.runtime)
     roots.extend((worker, stream))
     handle = worker.register(callable)
     worker.init(borrowed_context_generation=1)

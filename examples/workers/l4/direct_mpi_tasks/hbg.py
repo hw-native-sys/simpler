@@ -19,6 +19,7 @@ from struct import Struct
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import (
     CallConfig,
     ChipCallable,
@@ -28,7 +29,6 @@ from simpler.task_interface import (
     TensorArgType,
     TensorTransfer,
 )
-from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l2.framework_kernel.value_arguments import _compile
 from examples.workers.l4.direct_mpi_tasks.main import task_args, transfer
@@ -156,6 +156,7 @@ def _standalone(worker, chip, options, stack):
 
 def _nested(worker, chip, options, stack, targets, placements, hosts):
     compute, blocked, check = targets
+    transfers = worker.topology.subworkers
     buffers = [_buffers(worker, stack, rank, False) for _, rank in placements]
     signal = worker.create_buffer(4)
     stack.callback(worker.release_buffer, signal)
@@ -185,16 +186,16 @@ def _nested(worker, chip, options, stack, targets, placements, hosts):
         payload = task_args(command)
         for j in range(payload.scalar_count()):
             producer.add_scalar(payload.scalar(j))
-        orch.submit_sub(blocked, producer, worker=2, completion=slow)
+        orch.submit_sub(blocked, producer, worker=transfers[0], completion=slow)
         try:
             if not select.select([started], [], [], 15)[0] or started.read(1) != b"x":
                 raise TimeoutError("blocked worker did not enter")
             dependent = _host_args(hosts[1], token)
             following = TaskCompletion()
-            orch.submit_sub(check, dependent, worker=3, completion=following)
+            orch.submit_sub(check, dependent, worker=transfers[1], completion=following)
             # Keep both waits within the producer's 20-second gate.
             fast = TaskCompletion()
-            orch.submit_sub(check, _host_args(hosts[1]), worker=3, completion=fast)
+            orch.submit_sub(check, _host_args(hosts[1]), worker=transfers[1], completion=fast)
             _wait(fast, 5)
             compute_one(0, 0, timeout=10)
             if slow.done or following.done:
@@ -206,7 +207,7 @@ def _nested(worker, chip, options, stack, targets, placements, hosts):
         _wait(following)
         for i, (instance, _) in enumerate(placements[2:], start=2):
             receipt = TaskCompletion()
-            orch.submit_sub(check, _host_args(hosts[instance]), worker=2 + i, completion=receipt)
+            orch.submit_sub(check, _host_args(hosts[instance]), worker=transfers[i], completion=receipt)
             _wait(receipt)
         for turn in range(options.rounds):
             for i in range(1 if turn == 0 else 0, len(placements)):
@@ -219,30 +220,31 @@ def _nested(worker, chip, options, stack, targets, placements, hosts):
 
 def run(options, chip, *, mpi_python=None):
     devices = options.devices
-    common: dict[str, Any] = dict(platform=options.platform, runtime=_RUNTIME)
+    common: dict[str, Any] = dict(
+        platform=options.platform, runtime=_RUNTIME, transport="mpi", mpi_python_executable=mpi_python
+    )
     if options.nested:
-        hosts = (options.controller, options.peer or options.controller)
-        halves = (devices, options.peer_devices or devices) if options.peer else (devices[::2], devices[1::2])
+        hosts = (options.local_host, options.remote_host or options.local_host)
+        halves = (devices, options.remote_devices or devices) if options.remote_host else (devices[::2], devices[1::2])
         if not halves[1]:
             raise ValueError("single-host L4 needs at least two devices")
-        children: list[dict[str, Any]] = [dict(host=host, device_ids=ids) for host, ids in zip(hosts, halves)]
+        children = [
+            WorkerSpec(3, host=host, children=[WorkerSpec(2, device_id=device) for device in ids])
+            for host, ids in zip(hosts, halves)
+        ]
         placements = [(i, rank) for rank in range(max(map(len, halves))) for i in range(2) if rank < len(halves[i])]
-        children.extend(dict(role="subworker", host=hosts[i]) for i, _ in placements)
-        worker = Worker(
-            level=4,
-            deployment=dict(controller_host=hosts[0], children=children),
-            mpi_python_executable=mpi_python,
-            **common,
-        )
+        children.extend(WorkerSpec(kind="sub", host=hosts[i]) for i, _ in placements)
+        worker = Worker(WorkerSpec(4, host=hosts[0], children=children), **common)
     else:
-        worker = Worker(level=3, device_ids=devices, l2_transport="mpi", disable_pgo=True, **common)
+        stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices])
+        worker = Worker(stage, disable_pgo=True, **common)
     with worker, ExitStack() as stack:
         chip = worker.register(chip)
         if options.nested:
             targets = (
-                worker.register(RemoteCallable(f"{_MODULE}:_compute"), workers=[0, 1]),
-                worker.register(_transfer, workers=[2]),
-                worker.register(_check_signal, workers=list(range(3, 2 + len(placements)))),
+                worker.register(f"{_MODULE}:_compute", kind="orch", level=3),
+                worker.register(_transfer, children=worker.topology.subworkers[:1]),
+                worker.register(_check_signal, children=worker.topology.subworkers[1:]),
             )
         worker.init()
         if options.nested:
@@ -259,9 +261,9 @@ def main():
     parser.add_argument("--devices", type=lambda s: list(map(int, s.split(","))))
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--nested", action="store_true")
-    parser.add_argument("--controller", default="127.0.0.1")
-    parser.add_argument("--peer")
-    parser.add_argument("--peer-devices", type=lambda s: list(map(int, s.split(","))))
+    parser.add_argument("--local-host", default="127.0.0.1")
+    parser.add_argument("--remote-host")
+    parser.add_argument("--remote-devices", type=lambda s: list(map(int, s.split(","))))
     options = parser.parse_args()
     if options.compile:
         chip = _compile(_RUNTIME, options.platform, host_control=True)
@@ -269,10 +271,10 @@ def main():
         return
     if not options.devices or options.rounds < 1:
         parser.error("specify --devices and at least one round")
-    if options.peer and not options.nested:
+    if options.remote_host and not options.nested:
         parser.error("a peer requires nested MPI")
-    if options.peer_devices and not options.peer:
-        parser.error("--peer-devices requires --peer")
+    if options.remote_devices and not options.remote_host:
+        parser.error("--remote-devices requires --remote-host")
     run(options, ChipCallable.from_bytes(options.binary.read_bytes()))
 
 

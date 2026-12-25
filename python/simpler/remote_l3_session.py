@@ -18,7 +18,6 @@ import logging
 import os
 import socket
 import struct
-import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -57,11 +56,9 @@ from .callable_identity import (
     CallableHandle,
     build_chip_callable_descriptor,
     build_python_import_descriptor,
-    build_python_serialized_descriptor,
     compute_callable_hashid,
     hashid_to_digest,
     parse_python_import_target,
-    validate_hashid,
 )
 from .comm_provider import (
     DeviceAllocationTarget,
@@ -149,7 +146,6 @@ from .remote_l3_protocol import (
     encode_export_buffer_result,
     encode_hello,
     encode_import_buffer_result,
-    encode_register_callable_command,
     host_fd_key,
 )
 from .task_interface import (
@@ -173,31 +169,6 @@ from .worker import (
 
 if TYPE_CHECKING:
     from .mpi_direct_runtime import _ExecutorChannel
-
-
-_INNER_HANDLE_LOCK = threading.Lock()
-_INNER_HANDLES: dict[bytes, CallableHandle] = {}
-
-
-def get_inner_handle(hashid: str) -> CallableHandle:
-    normalized = hashid if hashid.startswith("sha256:") else f"sha256:{hashid}"
-    validate_hashid(normalized)
-    digest = hashid_to_digest(normalized)
-    with _INNER_HANDLE_LOCK:
-        handle = _INNER_HANDLES.get(digest)
-    if handle is None:
-        raise KeyError(f"remote inner callable {normalized} is not installed")
-    return handle
-
-
-def _publish_inner_handle(digest: bytes, handle: CallableHandle) -> None:
-    with _INNER_HANDLE_LOCK:
-        _INNER_HANDLES[digest] = handle
-
-
-def _unpublish_inner_handle(digest: bytes) -> None:
-    with _INNER_HANDLE_LOCK:
-        _INNER_HANDLES.pop(digest, None)
 
 
 @dataclass
@@ -307,9 +278,9 @@ def _format_remote_error(prefix: str, exc: BaseException) -> str:
     return encoded[:MAX_ERROR_BYTES].decode("utf-8", errors="ignore")
 
 
-def _validate_python_import_command(command: RegisterCallableCommand) -> tuple[str, Callable[..., Any]]:
+def _validate_python_import_command(command: RegisterCallableCommand) -> Callable[..., Any]:
     if command.callable_kind != CallableKind.PYTHON_IMPORT:
-        raise ValueError("PYTHON_IMPORT is the required remote callable kind")
+        raise ValueError("REMOTE_TASK_DISPATCHER only accepts PYTHON_IMPORT in protocol v1")
     if command.payload_version != 1:
         raise ValueError("PYTHON_IMPORT payload_version must be 1")
     target = command.payload.decode("utf-8")
@@ -317,10 +288,10 @@ def _validate_python_import_command(command: RegisterCallableCommand) -> tuple[s
     rebuilt = hashid_to_digest(compute_callable_hashid(build_python_import_descriptor(module, qualname)))
     if rebuilt != command.digest:
         raise ValueError("PYTHON_IMPORT callable hashid does not match canonical descriptor")
-    return target, _load_import_target(target)
+    return _load_import_target(target)
 
 
-def _prepare_inner_chip_callable(command: RegisterCallableCommand, manifest: dict[str, Any]) -> ChipCallable:
+def _prepare_chip_callable(command: RegisterCallableCommand, manifest: dict[str, Any]) -> ChipCallable:
     if command.callable_kind != CallableKind.CHIP_CALLABLE:
         raise ValueError("CHIP_CALLABLE command expected")
     if command.payload_version != 1:
@@ -354,34 +325,14 @@ def _prepare_register_callable(command_payload: bytes, manifest: dict[str, Any])
         if hashlib.sha256(command.payload).digest() != command.digest:
             raise ValueError("WORKER_SUBTREE registration envelope digest mismatch")
         return command, command.payload
-    if command.callable_kind == CallableKind.PYTHON_SERIALIZED:
-        if not manifest.get("mpi_nested_python_subworkers"):
-            raise ValueError("PYTHON_SERIALIZED is not negotiated")
-        if command.target_registry != RemoteRegistryTarget.INNER_L3_WORKER or command.payload_version != 1:
-            raise ValueError("PYTHON_SERIALIZED requires INNER_L3_WORKER and payload version 1")
-        descriptor = build_python_serialized_descriptor(command.payload)
-        if hashid_to_digest(compute_callable_hashid(descriptor)) != command.digest:
-            raise ValueError("PYTHON_SERIALIZED callable hashid does not match canonical descriptor")
-        return command, command.payload
     if command.target_registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
-        if command.callable_kind != CallableKind.PYTHON_IMPORT:
-            raise ValueError("REMOTE_TASK_DISPATCHER only accepts PYTHON_IMPORT in protocol v1")
-        _target, target_callable = _validate_python_import_command(command)
+        target_callable = _validate_python_import_command(command)
         validate_child_orchestration(target_callable)
         return command, target_callable
-    if command.target_registry == RemoteRegistryTarget.INNER_L3_WORKER:
-        if int(manifest.get("remote_worker_level", 3)) != 3:
-            raise ValueError("INNER_L3_WORKER requires an L3 session")
-        if command.callable_kind == CallableKind.PYTHON_IMPORT:
-            target, _target_callable = _validate_python_import_command(command)
-            return command, target
-        if command.callable_kind == CallableKind.CHIP_CALLABLE:
-            callable_obj = _prepare_inner_chip_callable(command, manifest)
-            return command, callable_obj
     if command.target_registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER:
         if int(manifest.get("remote_worker_level", 3)) != 2:
             raise ValueError("REMOTE_CHIP_WORKER requires an L2 session")
-        callable_obj = _prepare_inner_chip_callable(command, manifest)
+        callable_obj = _prepare_chip_callable(command, manifest)
         return command, callable_obj
     raise ValueError("unsupported remote callable target/kind combination")
 
@@ -394,147 +345,6 @@ def _decode_digest_command(command_payload: bytes) -> tuple[bytes, CallableKind,
     ):
         raise ValueError("WORKER_SUBTREE requires PYTHON_SERIALIZED")
     return command.digest, command.callable_kind, command.target_registry
-
-
-def _manifest_digest(entry: dict[str, Any], *, context: str = "inner_l3_worker") -> bytes:
-    raw = entry.get("hashid")
-    if not isinstance(raw, str):
-        raise ValueError(f"{context} manifest entry requires string hashid")
-    normalized = raw if raw.startswith("sha256:") else f"sha256:{raw}"
-    validate_hashid(normalized)
-    return hashid_to_digest(normalized)
-
-
-def _manifest_kind(entry: dict[str, Any], *, context: str = "inner_l3_worker") -> CallableKind:
-    raw = entry.get("kind")
-    if not isinstance(raw, str):
-        raise ValueError(f"{context} manifest entry requires string kind")
-    try:
-        return CallableKind[raw]
-    except KeyError as exc:
-        raise ValueError(f"{context} manifest entry has unsupported kind {raw!r}") from exc
-
-
-def _manifest_dispatcher_register_command(entry: dict[str, Any]) -> bytes:
-    target_registry = entry.get("target_registry", "REMOTE_TASK_DISPATCHER")
-    if target_registry != "REMOTE_TASK_DISPATCHER":
-        raise ValueError("remote_task_dispatcher manifest entry target_registry must be REMOTE_TASK_DISPATCHER")
-    kind = _manifest_kind(entry, context="remote_task_dispatcher")
-    if kind != CallableKind.PYTHON_IMPORT:
-        raise ValueError("remote_task_dispatcher manifest entry kind must be PYTHON_IMPORT")
-    digest = _manifest_digest(entry, context="remote_task_dispatcher")
-    payload_version = int(entry.get("payload_version", 1))
-    target = entry.get("target")
-    if not isinstance(target, str):
-        raise ValueError("remote_task_dispatcher PYTHON_IMPORT manifest entry requires string target")
-    return encode_register_callable_command(
-        RemoteRegistryTarget.REMOTE_TASK_DISPATCHER,
-        kind,
-        digest,
-        payload_version,
-        target.encode("utf-8"),
-    )
-
-
-def _manifest_inner_register_command(entry: dict[str, Any]) -> bytes:
-    target_registry = entry.get("target_registry", "INNER_L3_WORKER")
-    if target_registry != "INNER_L3_WORKER":
-        raise ValueError("inner_l3_worker manifest entry target_registry must be INNER_L3_WORKER")
-    kind = _manifest_kind(entry)
-    digest = _manifest_digest(entry)
-    payload_version = int(entry.get("payload_version", 1))
-    if kind == CallableKind.PYTHON_IMPORT:
-        target = entry.get("target")
-        if not isinstance(target, str):
-            raise ValueError("inner_l3_worker PYTHON_IMPORT manifest entry requires string target")
-        payload = target.encode("utf-8")
-    elif kind == CallableKind.CHIP_CALLABLE:
-        payload_hex = entry.get("payload_hex")
-        if not isinstance(payload_hex, str):
-            raise ValueError("inner_l3_worker CHIP_CALLABLE manifest entry requires payload_hex")
-        try:
-            payload = bytes.fromhex(payload_hex)
-        except ValueError as exc:
-            raise ValueError("inner_l3_worker CHIP_CALLABLE manifest payload_hex is not valid hex") from exc
-    else:
-        payload = b""
-    return encode_register_callable_command(
-        RemoteRegistryTarget.INNER_L3_WORKER,
-        kind,
-        digest,
-        payload_version,
-        payload,
-    )
-
-
-def _install_manifest_dispatcher_registry(manifest: dict[str, Any]) -> dict[bytes, Callable[..., Any]]:
-    entries = manifest.get("remote_task_dispatcher", [])
-    if entries is None:
-        return {}
-    if not isinstance(entries, list):
-        raise ValueError("remote_task_dispatcher manifest registry must be a list")
-
-    installed: dict[bytes, Callable[..., Any]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError("remote_task_dispatcher manifest entries must be objects")
-        command_payload = _manifest_dispatcher_register_command(entry)
-        registration, target = _prepare_register_callable(command_payload, manifest)
-        digest, kind, registry = registration.digest, registration.callable_kind, registration.target_registry
-        if registry != RemoteRegistryTarget.REMOTE_TASK_DISPATCHER or kind != CallableKind.PYTHON_IMPORT:
-            raise ValueError("remote_task_dispatcher manifest entry decoded to the wrong registry")
-        if digest in installed:
-            raise ValueError(f"remote_task_dispatcher manifest contains duplicate hashid {digest.hex()}")
-        installed[digest] = target
-    return installed
-
-
-def _install_manifest_inner_registry(
-    manifest: dict[str, Any],
-    inner_worker: Worker,
-) -> dict[tuple[CallableKind, bytes], CallableHandle]:
-    if inner_worker.level == 2:
-        return {}
-    entries = manifest.get("inner_l3_worker", [])
-    if entries is None:
-        return {}
-    if not isinstance(entries, list):
-        raise ValueError("inner_l3_worker manifest registry must be a list")
-
-    installed: dict[tuple[CallableKind, bytes], CallableHandle] = {}
-    seen_digests: set[bytes] = set()
-    try:
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise ValueError("inner_l3_worker manifest entries must be objects")
-            command_payload = _manifest_inner_register_command(entry)
-            registration, target = _prepare_register_callable(command_payload, manifest)
-            digest, kind, registry = registration.digest, registration.callable_kind, registration.target_registry
-            if registry != RemoteRegistryTarget.INNER_L3_WORKER:
-                raise ValueError("inner_l3_worker manifest entry decoded to the wrong registry")
-            if digest in seen_digests:
-                raise ValueError(f"inner_l3_worker manifest contains duplicate hashid {digest.hex()}")
-            seen_digests.add(digest)
-
-            if kind == CallableKind.PYTHON_IMPORT:
-                handle = inner_worker._register_child_python_import(target, digest=digest)  # noqa: SLF001
-            elif kind == CallableKind.CHIP_CALLABLE:
-                handle = inner_worker._register_child_chip(target, digest=digest)  # noqa: SLF001
-            else:
-                raise ValueError("inner_l3_worker manifest callable kind is not supported in protocol v1")
-
-            key = (kind, digest)
-            installed[key] = handle
-            _publish_inner_handle(digest, handle)
-    except BaseException:
-        for _key, handle in reversed(list(installed.items())):
-            try:
-                inner_worker.unregister(handle)
-            except BaseException:  # noqa: BLE001
-                pass
-            _unpublish_inner_handle(handle.digest)
-        raise
-    return installed
 
 
 def _control_reply(
@@ -1290,14 +1100,20 @@ class _DelegatedRegions:
             cleanup_errors.append(exc)
 
 
+def _resolve_chip_handle(
+    installed: dict[tuple[RemoteRegistryTarget, CallableKind, bytes], list[CallableHandle]], digest: bytes
+) -> CallableHandle | None:
+    handles = installed.get((RemoteRegistryTarget.REMOTE_CHIP_WORKER, CallableKind.CHIP_CALLABLE, digest))
+    return handles[-1] if handles else None
+
+
 def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     conn: _ExecutorChannel,
     manifest: dict[str, Any],
     inner_worker: Worker,
-    manifest_inner_handles: dict[tuple[CallableKind, bytes], CallableHandle] | None = None,
-    manifest_dispatch_registry: dict[bytes, Callable[..., Any]] | None = None,
-    task_completed: Callable[[], None] | None = None,
     *,
+    dispatch_registry: dict[bytes, Callable[..., Any]] | None = None,
+    task_completed: Callable[[], None] | None = None,
     cleanup_errors: list[BaseException] | None = None,
     run_task: Callable[..., None] | None = None,
     before_fatal_close: Callable[[BaseException], None] | None = None,
@@ -1319,15 +1135,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         label += f" path={manifest['mpi_worker_path']}"
         if inner_worker.level == 2 and manifest.get("device_ids"):
             label += f" device={manifest['device_ids'][0]}"
-    dispatch_registry: dict[bytes, Callable[..., Any]] = dict(manifest_dispatch_registry or {})
+    dispatch_registry = dict(dispatch_registry or {})
     prepared_dispatcher: dict[bytes, Callable[..., Any]] = {}
-    prepared_inner: dict[tuple[RemoteRegistryTarget, CallableKind, bytes], tuple[Any, float, float | None]] = {}
-    manifest_registry = (
-        RemoteRegistryTarget.REMOTE_CHIP_WORKER if inner_worker.level == 2 else RemoteRegistryTarget.INNER_L3_WORKER
-    )
-    inner_handles: dict[tuple[RemoteRegistryTarget, CallableKind, bytes], list[CallableHandle]] = {
-        (manifest_registry, kind, digest): [handle] for (kind, digest), handle in (manifest_inner_handles or {}).items()
-    }
+    prepared_inner: dict[tuple[RemoteRegistryTarget, CallableKind, bytes], tuple[Any, float]] = {}
+    inner_handles: dict[tuple[RemoteRegistryTarget, CallableKind, bytes], list[CallableHandle]] = {}
     next_buffer_id = 1
     next_export_id = 1
     next_import_id = 1
@@ -1346,13 +1157,6 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         handle = handles[-1] if handles and not prepared else None
         if registry == RemoteRegistryTarget.WORKER_SUBTREE:
             inner_worker._unregister_subtree(digest, handle)  # noqa: SLF001
-        elif inner_worker.level == 3 and kind == CallableKind.CHIP_CALLABLE:
-            try:
-                inner_worker._unregister_inner_chip(digest, handle)  # noqa: SLF001
-            except BaseException:
-                # No handle for this digest is usable until the failed session closes.
-                _unpublish_inner_handle(digest)
-                raise
         elif handle is not None:
             inner_worker.unregister(handle)
         if handle is None:
@@ -1360,11 +1164,6 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         handles.pop()
         if not handles:
             inner_handles.pop(key)
-        if registry != RemoteRegistryTarget.WORKER_SUBTREE:
-            if handles:
-                _publish_inner_handle(digest, handles[-1])
-            else:
-                _unpublish_inner_handle(digest)
 
     def revoke_domain_buffers(domain_id: int, generation: int) -> None:
         for key, entry in list(buffers.items()):
@@ -1451,10 +1250,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     def prepare(task: TaskPayloadWire) -> _PreparedTask:
         task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
         if inner_worker.level == 2:
-            handles = inner_handles.get(
-                (RemoteRegistryTarget.REMOTE_CHIP_WORKER, CallableKind.CHIP_CALLABLE, task.callable_digest)
-            )
-            target = handles[-1] if handles else None
+            target = _resolve_chip_handle(inner_handles, task.callable_digest)
         else:
             target = dispatch_registry.get(task.callable_digest)
         if target is None:
@@ -1926,9 +1722,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
                             prepared_dispatcher[digest] = target
                         else:
-                            # A READY child can still be publishing its parent's startup hook.
-                            deadline = inner_worker._startup_deadline if registration.startup else None  # noqa: SLF001
-                            prepared_inner[(registry, kind, digest)] = target, received_at, deadline
+                            prepared_inner[(registry, kind, digest)] = target, received_at
                         del registration
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
@@ -1945,26 +1739,14 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             key = (registry, kind, digest)
                             if key not in prepared_inner:
                                 raise KeyError("COMMIT_REGISTER_CALLABLE inner digest was not prepared")
-                            target, received_at, deadline = prepared_inner[key]
+                            target, received_at = prepared_inner[key]
                             if registry == RemoteRegistryTarget.WORKER_SUBTREE:
                                 handle = inner_worker._install_subtree(digest, target, received_at=received_at)  # noqa: SLF001
-                            elif kind == CallableKind.PYTHON_IMPORT:
-                                handle = inner_worker._register_child_python_import(target, digest=digest)  # noqa: SLF001
-                            elif kind == CallableKind.PYTHON_SERIALIZED and manifest.get(
-                                "mpi_nested_python_subworkers"
-                            ):
-                                handle = inner_worker._register_child_mpi_python(target, digest, deadline=deadline)  # noqa: SLF001
-                            elif kind == CallableKind.CHIP_CALLABLE:
-                                handle = (
-                                    inner_worker.register(target)
-                                    if inner_worker.level == 2
-                                    else inner_worker._register_child_chip(target, digest=digest, deadline=deadline)  # noqa: SLF001
-                                )
+                            elif registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER:
+                                handle = inner_worker.register(target)
                             else:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE unsupported inner callable kind")
                             inner_handles.setdefault(key, []).append(handle)
-                            if registry != RemoteRegistryTarget.WORKER_SUBTREE:
-                                _publish_inner_handle(digest, handle)
                             del prepared_inner[key]
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
@@ -2735,7 +2517,5 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     raise
                 cleanup_errors.append(exc)
         buffers.clear()
-        with _INNER_HANDLE_LOCK:
-            _INNER_HANDLES.clear()
         if deferred_release_error is not None:
             raise deferred_release_error

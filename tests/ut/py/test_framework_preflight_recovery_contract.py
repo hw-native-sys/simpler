@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ExecutionContextRefused
 from simpler.worker import Worker, _Lifecycle
 
@@ -164,7 +165,7 @@ def transport(consumer, monkeypatch):
     state = SimpleNamespace(fail_boundary=False, fail_restore=False, native_error=None)
     error = RuntimeError("recording completion failed")
     stream = SimpleNamespace(npu_stream=17)
-    worker = Worker(level=2)
+    worker = Worker(WorkerSpec(2, device_id=0))
 
     def validate():
         if api.current != 101:
@@ -214,8 +215,12 @@ def transport(consumer, monkeypatch):
         events.append("close")
         worker._lifecycle = _Lifecycle.CLOSED
 
+    def recorded_worker(spec, *, platform, runtime):
+        assert spec == worker.spec
+        return worker
+
     monkeypatch.setattr(worker, "close", close)
-    monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=lambda **kwargs: worker))
+    monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=recorded_worker))
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(consumer, "_helpers", lambda: reference)
     monkeypatch.setattr(consumer, "_context_api", lambda: api)

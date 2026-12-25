@@ -16,7 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
 from simpler.wse._arena import build_hbg_callable
 
@@ -65,7 +65,9 @@ def dma_worker(platform, device, *, gated=True):
             stack.callback(os.close, gate)
             stack.callback(os.close, release)
             stack.enter_context(patch.dict(os.environ, {"SIMPLER_DMA_TEST_GATE_FD": str(gate)}))
-        worker = stack.enter_context(Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device))
+        worker = stack.enter_context(
+            Worker(WorkerSpec(2, device_id=device), platform=platform, runtime="host_build_graph")
+        )
         if gated:
             stack.callback(os.write, release, b"x")
         worker.init()

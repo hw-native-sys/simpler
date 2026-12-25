@@ -46,6 +46,7 @@ def run(platform, runtime, device, module, mode):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401
     from main import _load_bridge  # noqa: PLC0415
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
@@ -60,7 +61,7 @@ def run(platform, runtime, device, module, mode):
     bridge = _load_bridge(module)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handle = worker.register(compiled)
     worker.init(borrowed_context_generation=1)
     with torch.npu.stream(stream):

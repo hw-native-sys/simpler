@@ -27,6 +27,7 @@ import os
 import re
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -113,7 +114,7 @@ def _drive(
     """
     import torch  # noqa: PLC0415
 
-    worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device_id)
+    worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime=runtime)
     chip_callable = _build_chip_callable(platform, func_name, runtime)
     chip_handle = worker.register(chip_callable)
     worker.init()
@@ -298,10 +299,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
     import torch  # noqa: PLC0415
 
     worker = Worker(
-        level=2,
-        platform=st_platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=int(st_device_ids[0]),
+        WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime="tensormap_and_ringbuffer"
     )
     chip_handle = worker.register(_build_mix_chip_callable(st_platform))
     worker.init()

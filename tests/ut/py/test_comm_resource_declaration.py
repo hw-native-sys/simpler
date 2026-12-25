@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import AddressSpace
 from simpler.comm_domain import CommDomainRef, DomainConfig
 from simpler.orchestrator import Orchestrator, _callback_run
@@ -23,7 +24,10 @@ from simpler.worker import Worker, _RunResources
 @pytest.fixture
 def declaration():
     worker = Worker(
-        level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], l2_transport="mailbox"
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
     )
     resources = _RunResources()
     worker._building_run_resources = resources
@@ -122,7 +126,11 @@ def test_declaration_rejects_unsupported_domain(declaration, unsupported):
     ],
 )
 def test_ordered_activation_requires_retained_resources_without_a_declaration(platform, case, expected):
-    worker = Worker(level=3, platform=platform, runtime="tensormap_and_ringbuffer", device_ids=[0, 1])
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+    )
     resources = _RunResources()
     resources.requires_ordered_cleanup = case == "cleanup"
     source = AddressSpace.HOST if case == "host" else AddressSpace.DEVICE
@@ -185,7 +193,7 @@ def test_ordered_activation_requires_retained_resources_without_a_declaration(pl
 )
 def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case):
     runtime = "tensormap_and_ringbuffer" if case == "tm" else "host_build_graph"
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, num_sub_workers=0)
+    worker = Worker(WorkerSpec(3), platform="a2a3", runtime=runtime)
     topology = SimpleNamespace(controller_level=4 if case in {"nested", "dispatched"} else 3)
     worker._mpi_direct_session = SimpleNamespace(topology=topology)
     worker._mpi_direct_worker_ids = [0, 1]
@@ -226,7 +234,7 @@ def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case
 
 
 def test_parent_dispatch_scopes_only_the_childs_own_window():
-    worker = Worker(level=3, platform="a2a3", runtime="host_build_graph", num_sub_workers=0)
+    worker = Worker(WorkerSpec(3), platform="a2a3", runtime="host_build_graph")
     resources = _RunResources(parent_dispatch=True)
     worker._building_run_resources = resources
     domain = CommDomainHandle(

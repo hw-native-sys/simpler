@@ -25,14 +25,15 @@ TestGroupDependency:
 
 import os
 import struct
+from contextlib import closing
 from multiprocessing.shared_memory import SharedMemory
 
+from simpler import Worker, WorkerSpec
 from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited
 from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import Worker
 
 _U8 = 5  # DataType.UINT8 value
 _OID = mint_owner_instance_id()
@@ -79,7 +80,7 @@ class TestGroupBasic:
         lock_path = f"/tmp/simpler-group-{counter_name}.lock"
         open(lock_path, "a").close()
 
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]))
 
         def inc(args):
             import fcntl  # noqa: PLC0415
@@ -95,7 +96,7 @@ class TestGroupBasic:
                 shm.close()
 
         try:
-            handle = hw.register(inc)
+            handle = hw.register(inc, kind="sub")
             hw.init()
 
             def orch(o, args, cfg):
@@ -116,7 +117,7 @@ class TestGroupBasic:
         counter = _alloc_counter()
         counter_name = counter.name
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
         def inc(args):
             shm = SharedMemory(name=counter_name)
@@ -128,7 +129,7 @@ class TestGroupBasic:
                 shm.close()
 
         try:
-            handle = hw.register(inc)
+            handle = hw.register(inc, kind="sub")
             hw.init()
 
             def orch(o, args, cfg):
@@ -163,13 +164,15 @@ class TestGroupDependency:
         dep_marker = _alloc_counter()
 
         try:
-            gb = group_marker.buf
-            db = dep_marker.buf
-            assert gb is not None and db is not None
 
-            hw = Worker(level=3, num_sub_workers=3)
-            group_handle = hw.register(lambda args: struct.pack_into("i", gb, 0, 1))
-            dep_handle = hw.register(lambda args: struct.pack_into("i", db, 0, 1))
+            def mark(name):
+                with closing(SharedMemory(name=name)) as marker:
+                    assert marker.buf is not None
+                    struct.pack_into("i", marker.buf, 0, 1)
+
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(3)]))
+            group_handle = hw.register(lambda args, name=group_marker.name: mark(name), kind="sub")
+            dep_handle = hw.register(lambda args, name=dep_marker.name: mark(name), kind="sub")
             hw.init()
 
             def orch(o, args, cfg):

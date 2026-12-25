@@ -89,6 +89,7 @@ class TorchDecode:
                 raise ValueError(f"tensor is on another device: {name}")
 
     def _initialize(self):
+        from simpler import WorkerSpec  # noqa: PLC0415
         from simpler.buffer import Buffer  # noqa: PLC0415
         from simpler.task_interface import ArgDirection, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
         from simpler.worker import Worker  # noqa: PLC0415
@@ -99,7 +100,7 @@ class TorchDecode:
         if len(self.artifact.parameter_names) != len(signature):
             raise ValueError("callable parameter and signature counts differ")
         callable_ = self.artifact.compile()
-        self.worker = Worker(level=2, device_id=self.device.index, platform="a2a3", runtime="host_build_graph")
+        self.worker = Worker(WorkerSpec(2, device_id=self.device.index), platform="a2a3", runtime="host_build_graph")
         self.callable = self.worker.register(callable_)
         self.worker.init(borrowed_context_generation=next(_GENERATIONS))
         self.args = TaskArgs()

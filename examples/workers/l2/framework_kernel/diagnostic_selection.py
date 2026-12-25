@@ -85,6 +85,7 @@ def _check_exports(root: Path, runtime: str):
 def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
@@ -99,7 +100,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
     frames, queued, runs = [], [], []
     retired = False
     try:
-        worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
         handle = worker.register(reference._compile(runtime, platform=platform))
         worker.init(borrowed_context_generation=1)
         frames, weak_tensors = reference._prepare_frames(torch, worker, handle, stream, raw_stream, len(_SELECTIONS))

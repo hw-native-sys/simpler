@@ -17,6 +17,7 @@ import ctypes
 import re
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -27,7 +28,6 @@ from simpler.buffer import (
 )
 from simpler.comm_endpoints import DEVICE_AICPU, HOST_CPU, RegionAccessReasonCode
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
 
 from ._wire_blob import encode_blob
 
@@ -38,8 +38,8 @@ def _device_handle():
 
 def test_submit_sub_rejects_device_tensor():
     ran = []
-    w = Worker(level=3, num_sub_workers=1)
-    sub = w.register(lambda args: None)
+    w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    sub = w.register(lambda args: None, kind="sub")
     w.init()
     try:
         dev = _device_handle()
@@ -63,8 +63,8 @@ def test_submit_sub_accepts_host_tensor():
     def touch(args):
         args[0].buffer[:4] = b"\x2a\x00\x00\x00"
 
-    w = Worker(level=3, num_sub_workers=1)
-    sub = w.register(touch)
+    w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    sub = w.register(touch, kind="sub")
     w.init()
     try:
         buf = w.create_buffer(64)

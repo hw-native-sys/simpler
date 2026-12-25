@@ -36,8 +36,6 @@ public:
     bool has_parent_route() const noexcept override { return parent_rank_ >= 0; }
     void send_to_parent(int tag, std::vector<uint8_t> bytes, double timeout_s);
     std::optional<std::pair<int, std::vector<uint8_t>>> receive_from_parent(double timeout_s, bool health);
-    bool request_scheduler_abort();
-    void disable_job_abort() noexcept { job_abort_enabled_ = false; }
     void scheduler_started() noexcept override { scheduler_owned_.store(true, std::memory_order_release); }
     void scheduler_stopped() noexcept override { scheduler_owned_.store(false, std::memory_order_release); }
     void poll() noexcept override;
@@ -58,7 +56,6 @@ private:
     void drive_until(double timeout_s, const char *operation, const std::function<bool()> &complete);
     bool record_failure(const std::string &reason);
     void transport_failure(const char *message) noexcept;
-    void abort_if_requested() noexcept;
     void receive_one();
     void handle_receive();
     void post_one();
@@ -69,10 +66,8 @@ private:
     MPI_Comm comm_{MPI_COMM_NULL};
     size_t child_count_;
     double health_timeout_s_;
-    bool job_abort_enabled_{true};
     std::atomic<bool> scheduler_owned_{false};
     std::atomic<bool> failed_{false};
-    std::atomic<bool> abort_requested_{false};
     // Only the current MPI owner mutates request state. Send buffers remain alive until MPI_Test completes.
     std::list<Send> sends_;
     MPI_Request receive_{MPI_REQUEST_NULL};

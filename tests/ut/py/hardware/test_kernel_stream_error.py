@@ -1338,9 +1338,9 @@ def _probe(arch, runtime, error_origin, device, failure, output):
 
 
 def _public_observer_probe(arch, runtime, device, output):
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
 
     from tests.ut.py.hardware.test_kernel_mode_c_api import _load  # noqa: PLC0415
 
@@ -1367,7 +1367,7 @@ def _public_observer_probe(arch, runtime, device, output):
         chip, hashes = _callable(arch, runtime, "aicore", failure, directory)
         specs.append(chip)
         source_hashes.append(hashes)
-    worker = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=arch, runtime=runtime)
     handles = [worker.register(spec) for spec in specs]
     worker.init(borrowed_context_generation=1)
     buffers, task_args = [], []

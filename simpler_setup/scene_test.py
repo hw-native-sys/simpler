@@ -289,6 +289,28 @@ def _resolve_scene_transport(policy, devices):
     return hardware.fabric_transport("a2a3", devices)
 
 
+def _scene_l3_spec(devices, subworkers):
+    """Use the allocated device order for the scene's logical chip IDs."""
+    from simpler import WorkerSpec  # noqa: PLC0415
+
+    chips = [WorkerSpec(2, device_id=device) for device in devices]
+    return WorkerSpec(3, children=[*chips, *(WorkerSpec(kind="sub") for _ in range(subworkers))])
+
+
+def _register_scene_programs(worker, cls, platform):
+    """Each scene owns its handles even when several classes share a Worker."""
+    subs = {}
+    chips = {}
+    for entry in cls.CALLABLE.get("callables", []):
+        if "callable" in entry:
+            subs[entry["name"]] = worker.register(entry["callable"], kind="sub")
+        elif "orchestration" in entry:
+            name = entry["name"]
+            chips[name] = worker.register(cls._compile_l3_chip_callable(platform, entry))
+            chips[f"{name}_sig"] = entry["orchestration"].get("signature", [])
+    return subs, chips
+
+
 def _standalone_worker_groups(selected_by_cls, platform=None):
     """Group by runtime, level, diagnostic retention, cold-start owner and transport.
 
@@ -2166,11 +2188,11 @@ class SceneTestCase:
         paths and calls ``worker.register(...)`` / ``worker.run(handle, ...)``,
         which only the ``Worker`` wrapper exposes.
         """
+        from simpler import WorkerSpec  # noqa: PLC0415
         from simpler.worker import Worker  # noqa: PLC0415
 
         w = Worker(
-            level=2,
-            device_id=device_id,
+            WorkerSpec(2, device_id=device_id),
             platform=platform,
             runtime=cls._st_runtime,
         )
@@ -3270,34 +3292,16 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
     policy = transports.pop()
     transport = _resolve_scene_transport(policy, device_ids)
     worker = Worker(
-        level=3,
-        l2_transport=transport,
-        device_ids=device_ids,
-        num_sub_workers=max_subs,
+        spec=_scene_l3_spec(device_ids, max_subs),
+        transport=transport or "auto",
         platform=args.platform,
         runtime=first_cls._st_runtime,
         collect_across_runs=collect_across_runs,
     )
-    # Prepare sub callables per-class to avoid name collisions.
     per_class_sub_handles: dict[type, dict] = {}
-    # Also prepare ChipCallables here (before init) so the chip children
-    # pre-warm them via _CTRL_PREPARE.
     per_class_chip_handles: dict[type, dict] = {}
     for cls in group:
-        cls_sub_handles = {}
-        cls_chip_handles = {}
-        for entry in cls.CALLABLE.get("callables", []):
-            if "callable" in entry:
-                handle = worker.register(entry["callable"])
-                cls_sub_handles[entry["name"]] = handle
-            elif "orchestration" in entry:
-                name = entry["name"]
-                chip = cls._compile_l3_chip_callable(args.platform, entry)
-                handle = worker.register(chip)
-                cls_chip_handles[name] = handle
-                cls_chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])
-        per_class_sub_handles[cls] = cls_sub_handles
-        per_class_chip_handles[cls] = cls_chip_handles
+        per_class_sub_handles[cls], per_class_chip_handles[cls] = _register_scene_programs(worker, cls, args.platform)
     worker.init(**init_options)
     route = None
     if policy != "mailbox":

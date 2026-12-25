@@ -10,7 +10,7 @@
 | ---- | ---- |
 | `level` | Worker 必填。L2 拥有一张设备，L3 至 L6 调度低一层的子节点。SubWorker 省略，解析后的层级为父层级减一。 |
 | `kind` | 默认 `"worker"`。`"sub"` 表示执行 Python 任务的 CPU 叶子。只有 Worker 能作根。 |
-| `name` | 可选非空名称。同一父节点下的两类子节点共享名称空间，不能重名。 |
+| `name` | 可选非空名称。由应用指定，用于选择直属子节点。同一父节点下的所有子节点不能重名。 |
 | `worker_id` | 可选的非负 int32 逻辑 ID，在同一父节点的同类子节点内唯一。根节点省略。 |
 | `host` | 使用点分十进制的单播 IPv4 地址，各段不能有前导零。子节点仅在省略 `host` 时继承直接父节点的地址。 |
 | `device_id` | 非负 int32 设备号，仅 L2 Worker 必填。每台主机上的每张设备只能声明一次。 |
@@ -32,7 +32,7 @@ Worker 和 SubWorker 独立编号。每一类先预留全部显式 ID，再按�
 ```python
 A, B = "192.0.2.10", "192.0.2.20"
 
-def stage(name, home, peer, device, worker_id=None):
+def make_l3(name, home, peer, device, worker_id=None):
     return WorkerSpec(3, name=name, host=home, worker_id=worker_id, children=[
         WorkerSpec(2, name="chip", device_id=device),
         WorkerSpec(kind="sub", name="cpu"),
@@ -40,7 +40,7 @@ def stage(name, home, peer, device, worker_id=None):
         WorkerSpec(kind="sub", name="peer_cpu", host=peer, worker_id=0),
     ])
 
-standalone = stage("prefill", A, B, 0).resolve()
+standalone = make_l3("l3_a", A, B, 0).resolve()
 assert [node.worker_id for node in standalone.children] == [1, 1, 0, 0]
 assert standalone["cpu"].level == standalone["chip"].level == 2
 ```
@@ -67,26 +67,28 @@ assert standalone["cpu"].level == standalone["chip"].level == 2
 
 ## 查询 L4 拓扑
 
+下面的 L4 有两个同级的 L3 调度节点。应用将它们命名为 `l3_a` 和 `l3_b`，可以给两者注册同一份编排，也可以分别注册不同的编排。
+
 `children`、`workers` 和 `subworkers` 均为按声明顺序排列的元组，下标表示位置。`tree["名称"]` 按名称查询直属子节点。框架按各层逻辑 ID 升序深度优先遍历，仅对 L2 Worker 从 0 起分配 `global_device_rank`，其他节点该字段为 `None`。
 
 ```python
 pod = WorkerSpec(4, name="pod", host=A, children=[
-    stage("prefill", A, B, 0, worker_id=25),
-    stage("decode", B, A, 2, worker_id=7),
+    make_l3("l3_a", A, B, 0, worker_id=25),
+    make_l3("l3_b", B, A, 2, worker_id=7),
     WorkerSpec(kind="sub", name="notify"),
     WorkerSpec(kind="sub", name="peer_notify", host=B),
 ])
 tree = pod.resolve()
 print(tree)
 assert [node.worker_id for node in tree.workers] == [25, 7]
-assert tree["notify"].level == tree["decode"].level == 3
-assert tree["decode"]["chip"].host == B
-assert tree["decode"]["peer_chip"].host == A
-assert tree["decode"]["peer_chip"].global_device_rank == 0
-assert tree["prefill"]["chip"].global_device_rank == 3
+assert tree["notify"].level == tree["l3_b"].level == 3
+assert tree["l3_b"]["chip"].host == B
+assert tree["l3_b"]["peer_chip"].host == A
+assert tree["l3_b"]["peer_chip"].global_device_rank == 0
+assert tree["l3_a"]["chip"].global_device_rank == 3
 ```
 
-decode 位于 B，所以它的本地设备在 B，远端设备在 A。计算全局设备序号时，decode 的 ID 为 7，排在 ID 为 25 的 prefill 之前。每个 L3 下，远端设备的 ID 为 0，排在本地设备 1 之前。
+`l3_b` 在主机 B 上运行，它的本地设备在 B，远端设备在 A。分配全局设备序号时，框架先遍历 `l3_b`（ID 7），再遍历 `l3_a`（ID 25）。每个 L3 下，远端设备（ID 0）排在本地设备（ID 1）之前。
 
 ## 在 L5 和 L6 复用声明
 
@@ -97,7 +99,7 @@ cluster = WorkerSpec(5, name="cluster", host=A, children=[pod])
 site = WorkerSpec(6, host=A, children=[cluster])
 nested = site.resolve()["cluster"]["pod"]
 assert nested.worker_id == 0 and tree.worker_id is None
-assert nested["decode"] is not tree["decode"]
+assert nested["l3_b"] is not tree["l3_b"]
 ```
 
 ## 启动和关闭整棵树
@@ -107,15 +109,15 @@ assert nested["decode"] is not tree["decode"]
 ```python
 from simpler import Worker, WorkerSpec
 
-stage = WorkerSpec(3, name="decode", children=[
+l3_spec = WorkerSpec(3, name="l3", children=[
     WorkerSpec(2, name="chip", device_id=0),
     WorkerSpec(kind="sub", name="cpu"),
 ])
-pod = WorkerSpec(4, children=[stage])
+pod = WorkerSpec(4, children=[l3_spec])
 
 with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
     assert worker.spec is pod
-    assert worker.topology["decode"]["chip"].global_device_rank == 0
+    assert worker.topology["l3"]["chip"].global_device_rank == 0
     worker.init()
 ```
 
@@ -132,7 +134,7 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
 
 Direct MPI 用 `health_timeout_s` 限制等待对端心跳的时间，默认沿用 `session_timeout_s`。`heartbeat_interval_s` 默认为 1 秒和失联时限一半中的较小值。两个参数都必须是有限正数，心跳间隔必须小于失联时限。例如，`Worker(pod, transport="mpi", session_timeout_s=120, health_timeout_s=10, heartbeat_interval_s=0.25)` 允许会话操作等待 120 秒，同时在 10 秒未收到心跳时判定失联。
 
-启动时限覆盖 L2 预加载、`init()` 前注册的程序和调度节点在启动钩子中注册的程序。Direct MPI 在启动握手时为每个 rank 设置本地截止时间。这个时间可能比根节点的截止时间略早，提前量为该 rank 的就绪消息到达 Supervisor 所用的时间。调度器还会逐层向子节点传递剩余时间。消息传输、排队和从准备到提交之间的等待都会消耗启动时间。
+应用在根 Worker 或 `worker.child(name)` 返回的引用上注册程序。启动时限覆盖 L2 预加载和 `init()` 前注册的全部程序。Direct MPI 在启动握手时为每个 rank 设置本地截止时间。这个时间可能比根节点的截止时间略早，提前量为该 rank 的就绪消息到达 Supervisor 所用的时间。调度器还会逐层向子节点传递剩余时间。消息传输、排队和从准备到提交之间的等待都会消耗启动时间。
 
 时限耗尽后，各级调度器停止下发新的注册请求和提交请求。已下发的同步请求可以稍后完成，但根 Worker 不能在超时后进入 READY 状态。超时后仍可回滚。回滚和 `init()` 成功后的动态注册各自使用独立的超时设置。
 
@@ -140,7 +142,22 @@ Direct MPI 用 `health_timeout_s` 限制等待对端心跳的时间，默认沿�
 
 使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列，`startup_hook` 接收 `simpler.startup_preparation` 中的 `NodeStartupHook`。每个非根调度节点先安装归档，再执行一次准备函数。根节点、芯片和 SubWorker 跳过准备。准备函数可返回带 `close()` 方法的对象，用于释放资源。
 
-使用 Direct MPI 时，`worker.init()` 启动内部 Supervisor，由它拉起所有非根 rank 并协调启动和清理。应用进程持有根 Worker，在合并后的通信域中担任 rank 0。
+使用 Direct MPI 时，`worker.init()` 启动内部 Supervisor，由它拉起所有非根 rank 并协调启动和清理。应用进程持有根 Worker，在合并后的通信域中担任 rank 0。根进程一次性确定逻辑 ID、主机、全局设备序号、配置和路由。每个非根调度节点、芯片和 SubWorker 各占一个 rank，按根下发的子树在本次会话中准备本地资源。
+
+### 为子树注册程序
+
+应用可以按层批量注册，也可以选定具体节点。`level` 和 `children` 互斥。每次注册都获得独立句柄。所有使用该句柄的运行结束后，在原注册作用域内注销。
+
+在上面 L4 示例的 `with` 代码块内，调用 `worker.init()` 前注册以下程序。
+
+```python
+l3 = worker.child("l3")
+chip = worker.register(program)
+entry_l3 = l3.register(l3_orch, kind="orch")
+cpu = worker.register(postprocess, kind="sub", level=2)
+```
+
+L4 编排通过 `TaskArgs.add_handle()` 依次传入 `chip` 和 `cpu`，将 `entry_l3` 派发到选定的 L3。L3 执行可导入的 `l3_orch`，用 `args.handle(0)` 和 `args.handle(1)` 取出句柄，分别向直属 L2 和 SubWorker 派发任务。启动钩子负责准备本地资源，可通过 `task_scope` 将资源提供给收到的编排，退出时通过 `close()` 释放。通信域仍由编排调用 `orch.allocate_domain()` 创建，可跨次运行复用。
 
 ## 向同一个 L3 连续提交两次
 
@@ -156,11 +173,11 @@ L3 接受请求后，还要根据[每卡执行顺序和域的生命周期](../co
 
 ### 独立的 L4 请求
 
-例如，L4 根节点为请求 A 提交 Prefill，又为 KV 数据已就绪的请求 B 提交 Decode。使用 Local Mailbox 或 Direct MPI 时，Decode 可以在 Prefill 仍运行时完成并归还执行容量。`root.wait_any([prefill, decode])` 可以先返回 Decode 的句柄。调用该句柄的 `result()` 成功后才能读取输出。
+L4 先向 `l3_a` 提交请求 `first`，再向 `l3_b` 提交独立请求 `second`。在 Local Mailbox 和 Direct MPI 下，`second` 都可能先完成并释放执行容量。此时 `root.wait_any([first, second])` 返回 `second`。调用 `second.result()` 成功后即可读取其输出。
 
 根节点仍串行构图。独立派发要求后轮和所有在先的在途轮次都已结束构图，每轮仅包含一次普通 L3 调用。后轮的目标子节点必须与所有在先轮次的目标不同，且有足够的执行资源。涉及组发、直接控制、隐式或显式通信域访问、诊断任务或未解除的成功依赖时，不启用这项优化。同一子节点的调用保持有序。
 
-应用应使用独立缓冲区，或[安排跨轮冲突访问的先后顺序](../execution-model.md#who-establishes-ordering)。如果 Decode 的设备任务依赖 Prefill 成功，提交时传入 `success_predecessor=prefill`。如果 Host 编排需要读取 Prefill 的输出，应等 Prefill 成功后再提交 Decode。
+使用独立缓冲区，或[安排跨轮冲突访问的先后顺序](../execution-model.md#who-establishes-ordering)。如果第二次请求的设备任务依赖第一次请求成功，提交时传入 `success_predecessor=first`。如果第二次请求的 Host 编排要读取第一次请求的输出，先等待 `first.result()` 成功返回，再提交第二次请求。
 
 ### 根据 Buffer 的所有者重新选卡
 

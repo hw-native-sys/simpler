@@ -9,6 +9,7 @@
 """Cancellation reaches an executing nested graph while the parent still owns its task."""
 
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -18,10 +19,11 @@ from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler._parent_cancel import MailboxCancellation, SessionCancellation, bind_parent_run
 from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id
 from simpler.task_interface import TaskArgs
-from simpler.worker import RemoteCallable, Worker
+from simpler.worker import Worker
 
 
 def _marker(token, name):
@@ -48,8 +50,7 @@ def run_peer(orch, args, _config):
 
 def check_peer_exit(worker, nodes, remote):
     token = secrets.randbits(62)
-    target = RemoteCallable(__name__ + ":run_peer") if remote else run_peer
-    handle = worker.register(target, workers=nodes) if remote else worker.register(target)
+    handle = worker.register(run_peer, kind="orch", level=3)
     worker.init()
 
     def parent(orch, _args, config):
@@ -100,9 +101,17 @@ def test_mailbox_cancellation_targets_the_requested_entry_after_graph_build():
 
 
 def test_local_nested_running_graph_receives_parent_failure():
-    with Worker(level=4, num_sub_workers=0) as worker:
-        nodes = [worker.add_worker(Worker(level=3, num_sub_workers=1)) for _ in range(2)]
-        check_peer_exit(worker, nodes, False)
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage, stage])) as worker:
+        check_peer_exit(worker, [0, 1], False)
+
+
+_cancel_output = None
+
+
+def _touch_sequence(_orch, args, _config):
+    assert _cancel_output is not None
+    (_cancel_output / str(args.scalar(0))).touch()
 
 
 def test_local_mailbox_cancel_between_decode_and_entry_skips_only_that_callback(tmp_path, monkeypatch):
@@ -125,12 +134,11 @@ def test_local_mailbox_cancel_between_decode_and_entry_skips_only_that_callback(
     monkeypatch.setattr(MailboxCancellation, "task", cancel_after_outer_check)
     monkeypatch.setattr(worker_mod, "_mailbox_load_i32", load_before_next_watcher_poll)
 
-    def child(_orch, args, _config):
-        (tmp_path / str(args.scalar(0))).touch()
-
-    with Worker(level=4, num_sub_workers=0) as worker:
-        node = worker.add_worker(Worker(level=3, num_sub_workers=1))
-        handle = worker.register(child)
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    monkeypatch.setattr(sys.modules[__name__], "_cancel_output", tmp_path)
+    with Worker(WorkerSpec(4, children=[stage])) as worker:
+        node = 0
+        handle = worker.register(_touch_sequence, kind="orch", level=3)
         worker.init()
 
         def parent(orch, args, config):
@@ -219,8 +227,8 @@ def test_unsettled_parent_cancel_retains_running_work_and_refuses_a_successor(tm
         started.touch()
         _wait_until(release.exists)
 
-    with Worker(level=3, num_sub_workers=1) as worker:
-        sub = worker.register(hold_resource)
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as worker:
+        sub = worker.register(hold_resource, kind="sub")
         worker.init()
         assert worker._orch is not None
         real_cancel = worker._orch._request_parent_cancel
@@ -280,6 +288,6 @@ def test_unsettled_parent_cancel_retains_running_work_and_refuses_a_successor(tm
 @pytest.mark.direct_mpi
 def test_mpi_group_submission_propagates_parent_failure(require_mpi):
     require_mpi(native=True, default_mpich=True)
-    deployment = {"children": [{"num_sub_workers": 1}, {"num_sub_workers": 1}]}
-    with Worker(level=4, platform="a2a3sim", deployment=deployment) as worker:
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage, stage]), platform="a2a3sim", transport="mpi") as worker:
         check_peer_exit(worker, worker._mpi_direct_worker_ids, True)

@@ -50,8 +50,8 @@ def test_two_rank_allocate_release_round_trip(st_platform, st_device_ids, runtim
     Both onboard backends perform eight sequential allocations on one base
     communicator and retire each allocation before the next Worker.run.
     """
+    from simpler import Worker, WorkerSpec
     from simpler.task_interface import CallConfig, CommBufferSpec
-    from simpler.worker import Worker
 
     from simpler_setup.runtime_builder import RuntimeBuilder
 
@@ -97,12 +97,10 @@ def test_two_rank_allocate_release_round_trip(st_platform, st_device_ids, runtim
         captures.append(captured)
 
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in device_ids]),
+        transport="mailbox",
         platform=st_platform,
         runtime=runtime,
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     try:
         worker.init()

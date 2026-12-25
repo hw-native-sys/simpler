@@ -438,8 +438,7 @@ parent-assigned node namespace:
         └── ...
 ```
 
-In `nodeN`, N is the stable child ID returned by `Worker.add_worker()`
-for local children or the L3 index in a Direct MPI deployment.
+In `nodeN`, N is the logical L3 child ID in the parent topology.
 Both kinds of L3 Worker follow the same layout,
 so separately collected node subtrees can be placed below one run root without
 both claiming `rank0/d0`. A Worker that has no parent is the root of its

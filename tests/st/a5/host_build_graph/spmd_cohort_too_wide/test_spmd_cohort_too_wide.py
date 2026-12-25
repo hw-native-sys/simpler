@@ -30,6 +30,7 @@ import os
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     ChipCallable,
@@ -114,7 +115,7 @@ def test_cohort_wider_than_the_machine_is_refused(st_platform, st_device_ids, ca
     backstop for a topology that shrank in between -- not as the message a
     caller sees.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
@@ -141,7 +142,7 @@ def test_ordinary_task_that_wide_runs_in_waves(st_platform, st_device_ids):
     takes. Before demand narrowed to sync-start this was rejected by the same
     check the case above still trips.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
@@ -170,7 +171,7 @@ def test_sync_start_on_a_single_block_is_dropped_not_refused(st_platform, st_dev
     Which is why this asserts the task runs. Asserting the refusal would be
     asserting a path no caller has.
     """
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()

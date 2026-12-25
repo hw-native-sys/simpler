@@ -82,6 +82,7 @@ def _prepare_callable(worker, contexts, callable_image):
 
 def _run(arch, runtime, device, borrowed):
     from _task_interface import _ChipWorker  # noqa: PLC0415
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         AddressSpace,
         CallConfig,
@@ -129,7 +130,7 @@ def _run(arch, runtime, device, borrowed):
     device_buffers = []
     runs = []
     python_runs = []
-    handle_owner = Worker(level=2)
+    handle_owner = Worker(WorkerSpec(2, device_id=0))
     handle_owner._chip_worker = worker
     outputs = []
     size = 128 * 128

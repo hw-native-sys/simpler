@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
@@ -157,7 +157,7 @@ def test_query_delivery(request, tmp_path, st_platform, st_device_ids):
         [("consume.cpp", [D.IN, D.INOUT])],
         pools=((lambda args: args.scalar(1), 65536),),
     )
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         handle = worker.register(program)
         _deliver(worker, handle, tmp_path / "first", index=0, level=level)
@@ -173,6 +173,6 @@ def test_query_fanout(tmp_path, st_platform, st_device_ids):
         [("consume.cpp", [D.IN, D.OUT])],
         pools=tuple((core, 65536) for core in RECEIVERS),
     )
-    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         _deliver(worker, worker.register(program), tmp_path)

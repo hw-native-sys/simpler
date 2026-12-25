@@ -40,5 +40,5 @@ from .main import run
 def test_ep_dispatch_combine(st_device_ids, st_platform, require_mpi, mpi):
     if mpi:
         require_mpi(native=True, default_mpich=True)
-    rc = run([int(d) for d in st_device_ids], platform=st_platform, l2_transport=None if mpi else "mailbox")
+    rc = run([int(d) for d in st_device_ids], platform=st_platform, transport="auto" if mpi else "mailbox")
     assert rc == 0

@@ -158,19 +158,19 @@ def build_python_serialized_descriptor(payload: bytes) -> bytes:
 
 def parse_python_import_target(target: str) -> tuple[str, str]:
     if not isinstance(target, str):
-        raise TypeError("RemoteCallable target must be a string")
+        raise TypeError("Python import target must be a string")
     normalized = target.strip(" \t\r\n")
     if normalized.count(":") != 1:
-        raise ValueError("RemoteCallable target must have exactly one ':' separator")
+        raise ValueError("Python import target must have exactly one ':' separator")
     module, qualname = normalized.split(":", 1)
     if not module or not qualname:
-        raise ValueError("RemoteCallable module and qualname must be non-empty")
+        raise ValueError("Python import module and qualname must be non-empty")
     if module.startswith("."):
-        raise ValueError("RemoteCallable module must be absolute")
+        raise ValueError("Python import module must be absolute")
     if "<locals>" in qualname.split("."):
-        raise ValueError("RemoteCallable qualname must not contain <locals>")
-    _validate_dotted_ident(module, field_name="RemoteCallable module")
-    _validate_dotted_ident(qualname, field_name="RemoteCallable qualname")
+        raise ValueError("Python import qualname must not contain <locals>")
+    _validate_dotted_ident(module, field_name="Python import module")
+    _validate_dotted_ident(qualname, field_name="Python import qualname")
     return module, qualname
 
 
@@ -266,12 +266,9 @@ class _CallableIdentityState:
     kind: CallableKindName
     target_namespace: TargetNamespaceName
     descriptor: bytes
-    payload_digest: bytes
     slot_id: int
     target: Any
     ref_count: int = 0
-    state: str = "INSTALLED"
     eligible_worker_ids: tuple[int, ...] = field(default_factory=tuple)
-    python_payload: bytes | None = None
     # Handles using this scheduler's local slot, excluding pure forwarding and root entries.
     direct_ref_count: int = 0

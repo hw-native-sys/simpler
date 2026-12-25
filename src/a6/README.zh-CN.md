@@ -108,7 +108,7 @@ python -m simpler_setup.tools.swimlane_converter "${RECORDS:?Set RECORDS to chip
 
 ## 支持边界
 
-- 使用 `Worker(level=2, platform="a6", runtime="host_build_graph", device_id=...)`。启用外层日历缓存时，每次顶层 C++ 编排返回前调用一次 `rt_set_outer_calendar_hash(uint64_t)`，值 0 有效。
+- 使用 `Worker(WorkerSpec(2, device_id=0), platform="a6", runtime="host_build_graph")`。启用外层日历缓存时，每次顶层 C++ 编排返回前调用一次 `rt_set_outer_calendar_hash(uint64_t)`，值 0 有效。
 - 当前仅接入单卡普通同步任务。多卡通信、VMM 共享、延迟完成、独立 Graph 和条件任务不在支持范围内。保留加载器所需的通信符号，调用未支持的操作会报错。
 - 核内泳道和 PMU 尚未开放。单 AIV 加法只检验基础执行和重启。ACL Graph 回放、跨核依赖、MIX 协同、长时间复用和异常恢复需要单独验证。
 - AICPU 无法直接读取 HSCB 的逐次 Record 计数。为了减少 GM 访问，普通任务只在区间退出时回写完成进度，不逐块镜像计数或发送周期性心跳。若长时间没有可见的区间进度或新的核退出，正在执行的任务也可能触发调度超时。长任务可按[超时配置说明](../../docs/troubleshooting/local-timeout-defaults.md)调整 `SIMPLER_SCHEDULER_TIMEOUT_MS`。

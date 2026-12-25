@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 
 import numpy as np
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, ChipCallable
 from simpler.wse import SramBinding
 
@@ -146,12 +146,10 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
     previous = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
         platform=platform,
         runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
+        transport="mailbox",
     )
     try:
         children = [

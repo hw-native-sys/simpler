@@ -43,13 +43,12 @@ transfers before returning:
 ```python
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
 
 def update_host_data(compiled, device_id=0):
     worker = Worker(
-        level=2, platform="a5", runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
+        WorkerSpec(2, device_id=device_id), platform="a5", runtime="tensormap_and_ringbuffer",
     )
     try:
         worker.init()

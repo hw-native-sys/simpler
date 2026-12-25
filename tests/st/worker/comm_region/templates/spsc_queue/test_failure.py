@@ -80,7 +80,7 @@ def test_mpi_peer_rejects_zero_transaction(st_platform, st_device_ids, require_m
 
 
 def _check_zero_transaction(st_platform, st_device_ids, transport):
-    worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]), l2_transport=transport)
+    worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]), transport=transport)
     primary = None
     submitted = False
     try:

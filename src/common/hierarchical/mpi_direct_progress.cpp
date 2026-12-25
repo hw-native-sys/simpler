@@ -11,7 +11,6 @@
 #include "mpi_direct_progress.h"
 
 #include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -96,26 +95,10 @@ MpiDirectProgress::receive_from_parent(double timeout_s, bool health) {
     return frame;
 }
 
-bool MpiDirectProgress::request_scheduler_abort() {
-    if (!job_abort_enabled_) return false;
-    abort_requested_.store(true, std::memory_order_release);
-    return scheduler_owned_.load(std::memory_order_acquire);
-}
-
-void MpiDirectProgress::abort_if_requested() noexcept {
-    if (!scheduler_owned_.load(std::memory_order_acquire) || !abort_requested_.load(std::memory_order_acquire)) return;
-    MPI_Abort(comm_, 1);
-    std::_Exit(1);
-}
-
 void MpiDirectProgress::transport_failure(const char *message) noexcept {
     if (!record_failure(message)) return;
     std::fprintf(stderr, "MPI progress failure: %s\n", message);
     std::fflush(stderr);
-    if (job_abort_enabled_) {
-        abort_requested_.store(true, std::memory_order_release);
-        abort_if_requested();
-    }
 }
 
 void MpiDirectProgress::rethrow_failure() const {
@@ -182,7 +165,6 @@ void MpiDirectProgress::post_parent_frame() {
 }
 
 void MpiDirectProgress::post() noexcept {
-    abort_if_requested();
     if (failed_.load(std::memory_order_acquire)) return;
     try {
         post_parent_frame();
@@ -242,7 +224,6 @@ void MpiDirectProgress::receive_one() {
 }
 
 void MpiDirectProgress::poll() noexcept {
-    abort_if_requested();
     if (failed_.load(std::memory_order_acquire)) return;
     try {
         for (auto send = sends_.begin(); send != sends_.end();) {

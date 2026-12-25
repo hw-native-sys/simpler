@@ -342,7 +342,7 @@ def run_scene(scene, consumer, monkeypatch):
     scene.torch.npu.NPUGraph = lambda: scene.graph
     monkeypatch.setitem(sys.modules, "torch", scene.torch)
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
-    monkeypatch.setattr(worker_module, "Worker", lambda **kwargs: ExistingWorker())
+    monkeypatch.setattr(worker_module, "Worker", lambda spec, **kwargs: ExistingWorker())
     monkeypatch.setattr(
         consumer,
         "_helpers",

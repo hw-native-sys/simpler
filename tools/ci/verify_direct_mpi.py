@@ -7,15 +7,17 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Check that the CI launcher, Python bindings, and native extension agree."""
+"""Check the local Direct MPI installation on each Linux CI host."""
+
+import sys
 
 from _task_interface import _MpiDirectProgress  # pyright: ignore[reportMissingImports]
 from mpi4py import MPI
 
 if __name__ == "__main__":
     world = MPI.COMM_WORLD
-    if MPI.get_vendor()[0] != "MPICH":
-        raise RuntimeError(f"CI requires MPICH, got {MPI.get_vendor()}")
+    if sys.platform != "linux" or MPI.get_vendor()[0] != "MPICH":
+        raise RuntimeError(f"Direct MPI CI requires Linux and MPICH, got {sys.platform} and {MPI.get_vendor()}")
     if _MpiDirectProgress.library_version().strip() != MPI.Get_library_version().strip():
         raise RuntimeError("Simpler and mpi4py must use the same MPI library")
     if MPI.Query_thread() < MPI.THREAD_MULTIPLE:

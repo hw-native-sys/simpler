@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CommBufferSpec,
@@ -108,7 +109,9 @@ def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, 
     caplog.set_level(logging.ERROR, logger="simpler")
     host_dir = Path(_bind_host_log_session_directory())
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:ranks], num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids[:ranks]]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     handle = worker.register(compile_error_case(st_platform))
     closed = False

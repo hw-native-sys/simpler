@@ -48,7 +48,6 @@ def _paths(root: WorkerTopology, targets: set[WorkerTopology], prefix: Path = ()
 
 def _program(worker: Worker, kind: str, target, *, local: bool, disable_pgo: bool):
     from .worker import (  # noqa: PLC0415
-        RemoteCallable,
         _build_callable_registration,
         _CallableRegistration,
         _import_registration,
@@ -59,7 +58,7 @@ def _program(worker: Worker, kind: str, target, *, local: bool, disable_pgo: boo
         raise TypeError("disable_pgo must be a bool")
     if kind == "orch" and not disable_pgo:
         if not local:
-            remote = RemoteCallable(child_orchestration_path(target))
+            remote = child_orchestration_path(target)
             return _import_registration(remote, mailbox=worker._mpi_direct_session is None)
         if isinstance(target, str):
             target = _load_py_import_target(target)
@@ -68,7 +67,7 @@ def _program(worker: Worker, kind: str, target, *, local: bool, disable_pgo: boo
         descriptor = b"root-orch" + secrets.token_bytes(16)
         digest = hashlib.sha256(descriptor).digest()
         return _CallableRegistration(
-            target, "PYTHON_SERIALIZED", "LOCAL_PYTHON", descriptor, "sha256:" + digest.hex(), digest, descriptor
+            target, "PYTHON_SERIALIZED", "LOCAL_PYTHON", descriptor, "sha256:" + digest.hex(), digest
         )
     return _build_callable_registration(worker, target, disable_pgo=disable_pgo)
 
@@ -190,7 +189,7 @@ class Registration:
             descriptor = build_python_serialized_descriptor(blob)
             hashid = compute_callable_hashid(descriptor)
             program = _CallableRegistration(
-                fn, "PYTHON_SERIALIZED", "LOCAL_PYTHON", descriptor, hashid, hashid_to_digest(hashid), descriptor, blob
+                fn, "PYTHON_SERIALIZED", "LOCAL_PYTHON", descriptor, hashid, hashid_to_digest(hashid), blob
             )
         return cls._route(worker, worker.topology, kind, program, paths, targeted), deadline
 
@@ -257,6 +256,7 @@ class Registration:
             return
 
         pool = WorkerType.NEXT_LEVEL
+        worker_id = slot if self.kind == "sub" and token is None else worker._next_level_id(slot)
         if token is not None:
             command = REGISTER_SUBTREE if install else UNREGISTER_SUBTREE
         elif self.kind == "chip":
@@ -276,7 +276,9 @@ class Registration:
             workers=[slot],
         )
         if len(results) != 1 or not results[0].ok:
-            raise RuntimeError(f"{pool.name}[{slot}]: {results[0].error_message if results else 'no control reply'}")
+            raise RuntimeError(
+                f"{pool.name}[{worker_id}]: {results[0].error_message if results else 'no control reply'}"
+            )
 
     def publish(self, worker: Worker, *, deadline: float | None = None) -> None:
         """Each parent prepares every new MPI target before committing any of them."""

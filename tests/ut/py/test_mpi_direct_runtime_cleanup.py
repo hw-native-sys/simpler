@@ -18,8 +18,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from simpler import WorkerSpec, remote_l3_session
 from simpler import mpi_direct_runtime as runtime_mod
 from simpler import remote_l3_protocol as wire
+from simpler._worker_tree import resolve_launch_plan
 from simpler.callable_identity import CallableHandle
 from simpler.mpi_direct_cleanup import (
     MpiDirectCleanupLedger,
@@ -29,22 +31,37 @@ from simpler.mpi_direct_cleanup import (
     _RankFailureDrain,
 )
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, _gate_recv, _gate_send
-from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
+from simpler.mpi_direct_topology import MpiDirectTopology, mpi_deployment
+
+
+def _topology(spec, platform="a2a3sim"):
+    plan, _ = resolve_launch_plan(spec, {"platform": platform, "transport": "mpi"})
+    return MpiDirectTopology.from_dict(mpi_deployment(plan))
 
 
 def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
     host = "127.0.0.1"
-    topology = MpiDirectTopology.from_dict(
-        build_l3_mpi_topology(host, [(host, 0)], platform="a2a3", comm_profile="a3-fabric-v1")
-    )
+    topology = _topology(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), "a2a3")
     ledger = MpiDirectCleanupLedger(topology, "job", 42)
     digest = bytes(32)
     handle = CallableHandle("sha256:" + digest.hex(), "CHIP_CALLABLE", "LOCAL_CHIP")
+    target = object()
+    monkeypatch.setattr(remote_l3_session, "_prepare_chip_callable", lambda *_: target)
+
+    def control(sequence, name, command):
+        payload = struct.pack("<III", name, 1, len(command)) + command
+        return wire.encode_frame(wire.FrameHeader(wire.FrameType.CONTROL, 42, 0, sequence), payload)
+
+    key = wire.RemoteRegistryTarget.REMOTE_CHIP_WORKER, wire.CallableKind.CHIP_CALLABLE, digest
+    prepare = control(
+        1, wire.ControlName.PREPARE_REGISTER_CALLABLE, wire.encode_register_callable_command(*key, 1, b"")
+    )
+    commit = control(2, wire.ControlName.COMMIT_REGISTER_CALLABLE, wire.encode_digest_callable_command(*key))
     # One TASK with the default CallConfig and empty arguments.
     payload = digest + bytes(struct.calcsize("<8iI")) + bytes(struct.calcsize("<5I"))
-    task = wire.encode_frame(wire.FrameHeader(wire.FrameType.TASK, 42, 0, 1), payload)
+    task = wire.encode_frame(wire.FrameHeader(wire.FrameType.TASK, 42, 0, 3), payload)
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
-    incoming = iter([(status, task)])
+    incoming = iter([(status, frame) for frame in (prepare, commit, task)])
 
     def receive(_mpi, _world, _source, tag=None):
         return next(incoming) if tag is None else None
@@ -66,9 +83,10 @@ def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
         _mpi_native_contexts={},
         _buffer_exports={},
     )
+    worker.register.return_value = handle
     worker._submit_cancellable_l2.return_value = run, Mock()
     worker._chip_run_for.return_value = SimpleNamespace(_owner_recovery_required=False)
-    with _CleanupReceiver(host, "token", ledger, coordinate_failure=True) as receiver:
+    with _CleanupReceiver(host, "token", ledger) as receiver:
         root, chip = [_RankCleanupReporter(host, receiver.port, "token", r) for r in ledger.snapshot().values()]
         controller = _RankFailureDrain(root)
         controller.start(watch_deadline=time.monotonic() + 5)
@@ -91,10 +109,10 @@ def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
                     worker,
                     chip,
                     failure=_RankFailureDrain(chip),
-                    startup_state=({}, {(wire.CallableKind.CHIP_CALLABLE, digest): handle}, None),
                 )
         finally:
             controller.close()
+        worker.register.assert_called_once_with(target)
         worker._close_framework.assert_called_once()
         assert receiver.failure and "fatal device error" in receiver.failure
         assert ledger.snapshot()[1].cleanup == "succeeded"
@@ -114,17 +132,21 @@ _ROOT, _OWN, _OTHER = "192.0.2.10", "192.0.2.20", "192.0.2.21"
         pytest.param((_ROOT, _OWN, _OTHER), [_OWN], None, id="own-address"),
         pytest.param((_ROOT, "127.0.0.2", _OTHER), [_ROOT], "not assigned", id="unassigned-child"),
         pytest.param((_OWN, _OWN, _OWN), [_OTHER], "not assigned", id="single-host"),
-        pytest.param(("host-a", "host-b", "host-c"), [_OWN], None, id="hostnames"),
     ],
 )
 def test_executor_checks_all_hosts_before_mpi_join(monkeypatch, launcher_rank, hosts, local, expected_error):
     root, own, other = hosts
     chip, cpu = (own, other) if launcher_rank == 0 else (other, own)
-    topology = MpiDirectTopology.from_dict(
-        build_l3_mpi_topology(root, [(chip, 0)], subworkers=[(7, cpu)], platform="a2a3sim", comm_profile="sim")
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [root])
+    topology = _topology(
+        WorkerSpec(
+            3,
+            host=root,
+            children=[WorkerSpec(2, host=chip, device_id=0), WorkerSpec(kind="sub", host=cpu, worker_id=7)],
+        )
     )
     manifest = topology.runtime_manifest(42)
-    manifest.update(external_controller=True, startup_timeout_s=5, session_timeout_s=5)
+    manifest.update(startup_timeout_s=5, session_timeout_s=5)
     data = base64.urlsafe_b64encode(json.dumps(manifest).encode()).decode()
     monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: local)
     monkeypatch.setenv(MPI_DIRECT_STARTUP_TOKEN_ENV, "token")
@@ -135,7 +157,7 @@ def test_executor_checks_all_hosts_before_mpi_join(monkeypatch, launcher_rank, h
         listener.listen()
         listener.settimeout(5)
         host, port = listener.getsockname()
-        rank = pool.submit(runtime_mod.run_runtime, data, "", startup_host=host, startup_port=port)
+        rank = pool.submit(runtime_mod.run_runtime, data, startup_host=host, startup_port=port)
         with listener.accept()[0] as peer:
             deadline = time.monotonic() + 5
             report = _gate_recv(peer, deadline)
@@ -159,27 +181,10 @@ def test_executor_checks_all_hosts_before_mpi_join(monkeypatch, launcher_rank, h
 
 
 @pytest.mark.parametrize("resources_remain", [False, True])
-def test_standalone_l2_reports_startup_rollback(monkeypatch, resources_remain):
-    topology = MpiDirectTopology.from_dict(
-        {
-            "controller_level": 3,
-            "controller_host": "127.0.0.1",
-            "controller_platform": "a2a3sim",
-            "executor_ranks": [
-                {
-                    "rank": 1,
-                    "worker_id": 0,
-                    "level": 2,
-                    "host": "127.0.0.1",
-                    "platform": "a2a3sim",
-                    "device_ids": [0],
-                }
-            ],
-        }
-    )
-    init_error = RuntimeError("device initialization failed")
+def test_l2_reports_rollback_when_gate_rejects_startup(monkeypatch, resources_remain):
+    topology = _topology(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]))
     worker = SimpleNamespace(
-        init=Mock(side_effect=init_error),
+        init=Mock(),
         close=Mock(),
         _has_live_resources=lambda: resources_remain,
     )
@@ -189,7 +194,7 @@ def test_standalone_l2_reports_startup_rollback(monkeypatch, resources_remain):
         raise RuntimeError("startup gate rejected rank")
 
     monkeypatch.setenv(MPI_DIRECT_STARTUP_TOKEN_ENV, "token")
-    monkeypatch.setattr(runtime_mod, "_launcher_rank", lambda: 1)
+    monkeypatch.setattr(runtime_mod, "_launcher_rank", lambda: 0)
     monkeypatch.setattr(runtime_mod, "_assert_native_wire_constants", lambda: None)
     monkeypatch.setattr(runtime_mod, "_create_rank_worker", lambda *_args: worker)
     monkeypatch.setattr(runtime_mod, "_pre_mpi_gate", reject)
@@ -198,9 +203,11 @@ def test_standalone_l2_reports_startup_rollback(monkeypatch, resources_remain):
         manifest = topology.runtime_manifest(42)
         manifest["cleanup_report"] = {"job_id": "job", "port": receiver.port}
         data = base64.urlsafe_b64encode(json.dumps(manifest).encode("utf-8")).decode("ascii")
-        with pytest.raises(RuntimeError, match="device initialization failed"):
-            runtime_mod.run_runtime(data, "", startup_host="127.0.0.1", startup_port=1)
+        with pytest.raises(RuntimeError, match="startup gate rejected rank"):
+            runtime_mod.run_runtime(data, startup_host="127.0.0.1", startup_port=1)
 
+    worker.init.assert_not_called()
+    worker.close.assert_called_once()
     report = ledger.snapshot()[1]
     assert report.sequence == 2
     assert report.command == "not_observed"
@@ -212,12 +219,7 @@ def test_standalone_l2_reports_startup_rollback(monkeypatch, resources_remain):
 @pytest.mark.parametrize("buffer_fails", [False, True])
 @pytest.mark.parametrize("worker_fails", [False, True])
 def test_fatal_command_error_is_independent_of_release_result(monkeypatch, buffer_fails, worker_fails):
-    topology = MpiDirectTopology.from_dict(
-        {
-            "controller_host": "127.0.0.1",
-            "executor_ranks": [{"rank": 1, "worker_id": 0, "host": "127.0.0.1", "platform": "a2a3sim"}],
-        }
-    )
+    topology = _topology(WorkerSpec(4, children=[WorkerSpec(3, children=[WorkerSpec(kind="sub")])]))
     command_error = RuntimeError("controller SLR3 frame identity mismatch")
 
     def loop(*_args, cleanup_errors=None, cancellation):

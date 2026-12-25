@@ -22,13 +22,13 @@ def test_dynamic_registration_leaves_no_child_cleanup(tmp_path):
         """
         import sys
         from pathlib import Path
-        from simpler import Worker
+        from simpler import Worker, WorkerSpec
 
         result = Path(sys.argv[1])
-        with Worker(level=3, num_sub_workers=1) as worker:
+        with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as worker:
             worker.init()
             worker.run(worker.register(lambda orch, args, cfg: None, kind="orch"))
-            handle = worker.register(lambda args: result.write_text("ran"))
+            handle = worker.register(lambda args: result.write_text("ran"),kind="sub")
             worker.run(worker.register(lambda orch, args, cfg: orch.submit_sub(handle), kind="orch"))
         """
     )
@@ -46,9 +46,9 @@ def test_retained_worker_outlives_python_mailbox_mapping(destroy):
     script = textwrap.dedent(
         """
         import os
-        from simpler.worker import Worker
+        from simpler import Worker, WorkerSpec
 
-        worker = Worker(level=3, num_sub_workers=1, heap_ring_size=65536)
+        worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), heap_ring_size=65536)
         worker.init()
         def refuse_cleanup():
             raise RuntimeError("injected unconfirmed Host recovery")

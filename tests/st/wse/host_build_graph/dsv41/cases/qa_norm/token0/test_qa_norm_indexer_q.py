@@ -11,6 +11,7 @@
 
 import numpy as np
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
@@ -68,7 +69,9 @@ def check_corruptions(case, views):
 @pytest.mark.parametrize("case", application.cases)
 def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as worker:
         qa_handles = qa_norm.register(worker, st_platform, counts=(2, 3), build_dir=tmp_path / "qa-build")
         compiled_q = q.build(st_platform, build_dir=tmp_path / "q-build", with_qa=True)

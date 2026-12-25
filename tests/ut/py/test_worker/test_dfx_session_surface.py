@@ -20,20 +20,24 @@ from __future__ import annotations
 import pytest
 
 
-def _session_worker():
-    from simpler.worker import Worker
+def _session_worker(chips: int = 1):
+    from simpler import Worker, WorkerSpec
 
     return Worker(
-        3, device_ids=[0], num_sub_workers=0, platform="a2a3sim", runtime="host_build_graph", collect_across_runs=True
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(chips)]),
+        transport="mailbox",
+        platform="a2a3sim",
+        runtime="host_build_graph",
+        collect_across_runs=True,
     )
 
 
 def _make_worker(level: int):
-    from simpler.worker import Worker
+    from simpler import Worker, WorkerSpec
 
-    if level == 2:
-        return Worker(level, device_id=0, platform="a2a3sim", runtime="host_build_graph")
-    return Worker(level, device_ids=[0], num_sub_workers=0, platform="a2a3sim", runtime="host_build_graph")
+    chip = WorkerSpec(2, device_id=0)
+    spec = chip if level == 2 else WorkerSpec(level, children=[chip])
+    return Worker(spec, platform="a2a3sim", runtime="host_build_graph")
 
 
 def test_flush_diagnostics_requires_a_ready_worker():
@@ -93,10 +97,10 @@ def test_chip_worker_rejects_positional_diagnostic_options():
 
 @pytest.mark.parametrize("value", [True, False])
 def test_worker_rejects_removed_sdma_option_before_init(value):
-    from simpler.worker import Worker
+    from simpler import Worker, WorkerSpec
 
     with pytest.raises(TypeError, match="enable_sdma"):
-        Worker(2, device_id=0, platform="a2a3", runtime="tensormap_and_ringbuffer", enable_sdma=value)
+        Worker(WorkerSpec(2, device_id=0), platform="a2a3", runtime="tensormap_and_ringbuffer", enable_sdma=value)
 
 
 def test_close_flush_shares_one_budget_across_chips(monkeypatch):
@@ -126,12 +130,11 @@ def test_close_flush_shares_one_budget_across_chips(monkeypatch):
 
     monkeypatch.setattr(worker_mod, "_monotonic", lambda: clock["now"])
 
-    worker = _make_worker(3)
+    worker = _session_worker(chips=4)
     orch = _RecordingOrch()
     worker._orch = orch
     # Only counted, never mapped: this phase reads the child count.
-    worker._chip_shms = [object(), object(), object(), object()]
-    worker._config["collect_across_runs"] = True
+    worker._chip_shms = [object() for _ in worker.topology.workers]
 
     assert worker._close_flush_diagnostics() is None
     assert len(orch.budgets) == 4, "a chip was skipped, so one child's artifacts would go unflushed"
@@ -154,11 +157,10 @@ def test_close_flush_aggregates_every_chips_failure():
             self.calls += 1
             raise RuntimeError(f"chip {worker_id} refused")
 
-    worker = _make_worker(3)
+    worker = _session_worker(chips=2)
     orch = _FailingOrch()
     worker._orch = orch
-    worker._chip_shms = [object(), object()]
-    worker._config["collect_across_runs"] = True
+    worker._chip_shms = [object() for _ in worker.topology.workers]
 
     error = worker._close_flush_diagnostics()
     assert orch.calls == 2, "the first failure stopped the phase"

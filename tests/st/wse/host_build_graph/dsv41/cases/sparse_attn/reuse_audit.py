@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import CallConfig, DataType, TensorArgType
 
@@ -362,7 +362,9 @@ def check_rebind(inputs, reference, platform, devices, work, chip_level, *, c2_r
     originals = {}
     for fresh in (False, True):
         worker = Worker(
-            level=3, platform=platform, runtime="host_build_graph", device_ids=list(devices), num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+            platform=platform,
+            runtime="host_build_graph",
         )
         try:
             worker.init()

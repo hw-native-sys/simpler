@@ -1962,11 +1962,12 @@ class _L2WorkerPool(dict):
             pytest.fail("no devices available for isolated L2 worker")
         try:
             self.retire_device(ids[0], poisoned_runtimes)
+            from simpler import WorkerSpec  # noqa: PLC0415
             from simpler.worker import Worker  # noqa: PLC0415
 
             from simpler_setup.scene_test import _worker_init_options  # noqa: PLC0415
 
-            worker = Worker(level=2, device_id=ids[0], platform=platform, runtime=runtime)
+            worker = Worker(WorkerSpec(2, device_id=ids[0]), platform=platform, runtime=runtime)
             worker._st_device_id = ids[0]
             try:
                 worker.init(**_worker_init_options(capacity))
@@ -2357,8 +2358,10 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned, 
     level = cls._st_level
     runtime = cls._st_runtime
     from simpler_setup.scene_test import (  # noqa: PLC0415
+        _register_scene_programs,
         _resolve_scene_transport,
         _scene_l2_transport,
+        _scene_l3_spec,
         _worker_init_options,
     )
 
@@ -2407,9 +2410,10 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned, 
         finally:
             device_pool.release(ids)
 
+        from simpler import WorkerSpec  # noqa: PLC0415
         from simpler.worker import Worker  # noqa: PLC0415
 
-        w = Worker(level=2, device_id=dev_id, platform=st_platform, runtime=runtime)
+        w = Worker(WorkerSpec(2, device_id=dev_id), platform=st_platform, runtime=runtime)
         w._st_device_id = dev_id
         w._st_runtime_capacity = capacity
         # A runtime failure during initialization can mean the previous Worker
@@ -2469,10 +2473,8 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned, 
             if transport is None:
                 request.getfixturevalue("require_mpi")(native=True, default_mpich=True)
             w = Worker(
-                level=3,
-                l2_transport=transport,
-                device_ids=ids,
-                num_sub_workers=max_subs,
+                spec=_scene_l3_spec(ids, max_subs),
+                transport=transport or "auto",
                 platform=st_platform,
                 runtime=runtime,
                 collect_across_runs=getattr(cls, "_st_collect_across_runs", False),
@@ -2480,22 +2482,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned, 
             cleanup.callback(w.close)
             w._st_device_id = ids[0]  # expose primary device to test_run for profiling snapshots
 
-            # Register SubCallable entries from cls.CALLABLE
-            sub_handles = {}
-            chip_handles = {}
-            for entry in cls.CALLABLE.get("callables", []):
-                if "callable" in entry:
-                    handle = w.register(entry["callable"])
-                    sub_handles[entry["name"]] = handle
-                elif "orchestration" in entry:
-                    name = entry["name"]
-                    chip = cls._compile_l3_chip_callable(st_platform, entry)
-                    handle = w.register(chip)
-                    chip_handles[name] = handle
-                    chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])
-            cls._st_sub_handles = sub_handles
-            cls._st_chip_handles = chip_handles
-
+            cls._st_sub_handles, cls._st_chip_handles = _register_scene_programs(w, cls, st_platform)
             w.init(**_worker_init_options(capacity))
             if policy != "mailbox":
                 _record_scene_l2_transport(request.node, w, transport, len(ids))

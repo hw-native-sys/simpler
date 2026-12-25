@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from simpler import WorkerSpec
 
 _ROOT = Path(__file__).resolve().parents[3]
 _EXAMPLES = _ROOT / "examples/workers/l2/framework_kernel"
@@ -137,8 +138,8 @@ def test_real_run_constructs_worker_on_selected_platform(consumer, platform, tmp
     class ConstructionStopped(Exception):
         pass
 
-    def create_worker(**kwargs):
-        observed.append(kwargs)
+    def create_worker(spec, *, platform, runtime):
+        observed.append((spec, platform, runtime))
         raise ConstructionStopped
 
     monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=create_worker))
@@ -147,4 +148,4 @@ def test_real_run_constructs_worker_on_selected_platform(consumer, platform, tmp
         arguments.append(tmp_path / "exports")
     with pytest.raises(ConstructionStopped):
         module.run(*arguments, platform=platform)
-    assert observed == [dict(level=2, device_id=0, platform=platform, runtime="host_build_graph")]
+    assert observed == [(WorkerSpec(2, device_id=0), platform, "host_build_graph")]

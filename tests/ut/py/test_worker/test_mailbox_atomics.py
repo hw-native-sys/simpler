@@ -187,7 +187,7 @@ class TestWorkerSmoke:
         state flip that now uses the new acquire/release helpers on both
         sides of the Python side of the mailbox.
         """
-        from simpler.worker import Worker  # noqa: PLC0415
+        from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
         counter_shm = SharedMemory(create=True, size=4)
         try:
@@ -195,12 +195,14 @@ class TestWorkerSmoke:
             assert buf is not None
             struct.pack_into("i", buf, 0, 0)
 
-            def sub(args, b=buf):
+            def sub(args):
+                b = counter_shm.buf
+                assert b is not None
                 v = struct.unpack_from("i", b, 0)[0]
                 struct.pack_into("i", b, 0, v + 1)
 
-            hw = Worker(level=3, num_sub_workers=1)
-            handle = hw.register(sub)
+            hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+            handle = hw.register(sub, kind="sub")
             hw.init()
             try:
 

@@ -18,7 +18,7 @@ from typing import Optional
 
 import pytest
 import simpler.worker_chip_message_queue as queue_mod
-from simpler import comm_region
+from simpler import WorkerSpec, comm_region
 from simpler import worker as worker_module
 from simpler.buffer import (
     AccessMode,
@@ -303,7 +303,12 @@ def _test_compare_counter(observed: int, operand: int, cmp: int) -> bool:
 
 
 def _make_orchestrator() -> tuple[Orchestrator, Worker, SharedMemory, _FakeClient]:
-    worker = Worker(level=3, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="a2a3sim",
+        runtime="tensormap_and_ringbuffer",
+    )
     shm = SharedMemory(create=True, size=4096)
     assert shm.buf is not None
     _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)

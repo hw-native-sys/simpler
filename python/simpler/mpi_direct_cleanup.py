@@ -132,7 +132,7 @@ class MpiDirectCleanupLedger:
 
 
 class _CleanupReceiver:
-    def __init__(self, host: str, token: str, ledger: MpiDirectCleanupLedger, coordinate_failure: bool = False) -> None:
+    def __init__(self, host: str, token: str, ledger: MpiDirectCleanupLedger) -> None:
         self._token, self._ledger = token, ledger
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -144,7 +144,6 @@ class _CleanupReceiver:
             raise
         self.port = int(self._listener.getsockname()[1])
         self._stop = threading.Event()
-        self._coordinate_failure = coordinate_failure
         self._failure: str | None = None
         self._failure_lock = threading.Lock()
         self._failure_pending = threading.Event()
@@ -186,8 +185,6 @@ class _CleanupReceiver:
         if "report" in message:
             self._ledger.accept(message["report"])
             _gate_send(peer, {"accepted": True})
-            return False
-        if not self._coordinate_failure:
             return False
         identity = message.get("identity")
         if not isinstance(identity, dict) or not self._ledger.matches_rank(identity):

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -124,7 +125,7 @@ def assert_fan_out_and_join(events, first_task):
 
 
 def test_native_graph_one_to_many_to_one(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     weights = torch.tensor([[[1, 2], [1, -1]], [[2, -1], [0, 1]], [[1, 3], [-1, 2]], [[0, 1], [2, 3]]]).float()
     try:
         worker.init()
@@ -157,7 +158,7 @@ def test_native_graph_one_to_many_to_one(tmp_path, st_platform):
 
 
 def test_ready_critical_path_precedes_independent_leaf(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build_graph(st_platform, independent=True))
@@ -178,7 +179,7 @@ def test_ready_critical_path_precedes_independent_leaf(tmp_path, st_platform):
 
 
 def test_native_graph_and_top_level_dependency_only_tasks(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(
@@ -214,7 +215,7 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
     kernel = build_callable(
         st_platform, Path(__file__).parent / "kernels", "pe_calendar.cpp", [D.OUT] * 4, [("pe_identity.cpp", [D.OUT])]
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     worker.init()
     try:
         memory = worker.device_memory()
@@ -297,7 +298,7 @@ def test_120_blocks_on_one_144_core_device(tmp_path, st_platform, st_device_ids)
         [D.OUT] * len(cores) + [D.SCALAR] * len(cores),
         [("pe_identity.cpp", [D.OUT])],
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         memory = worker.device_memory()

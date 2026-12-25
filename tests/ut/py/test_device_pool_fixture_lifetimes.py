@@ -214,8 +214,8 @@ def test_default_l3_worker_qualifies_devices_before_routing(monkeypatch, scenari
 
     class Worker:
         def __init__(self, **config):
-            assert config["device_ids"] == [4, 5]
-            events.append(config["l2_transport"])
+            assert [c.device_id for c in config["spec"].children if c.kind == "worker"] == [4, 5]
+            events.append(config["transport"])
 
         def init(self, **kwargs):
             self._mpi_direct_worker_ids = [0, 1] if scenario == "supported" else []
@@ -244,7 +244,7 @@ def test_default_l3_worker_qualifies_devices_before_routing(monkeypatch, scenari
         assert ("hardware_probe", 'device_family={"4": "A2", "5": "A2"}') in node.user_properties
         assert ("l2_transport", "mailbox") in node.user_properties
     else:
-        assert events == [4, 5, "require_mpi", None, "close"]
+        assert events == [4, 5, "require_mpi", "auto", "close"]
         assert ("l2_transport", "direct_mpi") in node.user_properties
 
 
@@ -267,12 +267,12 @@ def worker_transport(monkeypatch):
         next_init_error = None
         next_close_error = None
 
-        def __init__(self, level, **config):
-            assert level == 2
+        def __init__(self, spec, **config):
+            assert spec.level == 2
             type(self).created += 1
             self.identity = type(self).created
             self._config = config
-            self.device = config["device_id"]
+            self.device = spec.device_id
             self.close_error = type(self).next_close_error
             self.init_error = type(self).next_init_error
             self.registrations = []

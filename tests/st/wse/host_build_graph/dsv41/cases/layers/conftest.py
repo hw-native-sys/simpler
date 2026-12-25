@@ -18,6 +18,7 @@ import pytest
 
 @pytest.fixture
 def wse_layer_worker(st_device_ids, dsv41_profile):
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
@@ -38,12 +39,10 @@ def wse_layer_worker(st_device_ids, dsv41_profile):
     try:
         RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
         worker = Worker(
-            level=3,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
             platform="wsesim",
             runtime="host_build_graph",
-            transport="local",
-            device_ids=st_device_ids,
-            num_sub_workers=0,
+            transport="mailbox",
         )
         worker.init()
         for child in range(4):

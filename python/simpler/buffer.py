@@ -1169,9 +1169,7 @@ def _host_file_attached(desc: BufferDescriptor, context: ImportContext) -> bool:
     fd = int.from_bytes(body[4:8], "little")
     if pid == os.getpid():
         return True
-    return _has_inherited_host_fd(context, bytes(desc.identity.owner_instance_id), pid, fd) or (
-        context.exec_parent == (bytes(desc.identity.owner_instance_id), pid) and os.getppid() == pid
-    )
+    return _has_inherited_host_fd(context, bytes(desc.identity.owner_instance_id), pid, fd)
 
 
 def _has_inherited_host_fd(context: ImportContext, owner: bytes, pid: int, fd: int) -> bool:
@@ -1378,7 +1376,6 @@ class ImportContext:
     device_owner_instance_id: bytes | None = None
     fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
-    exec_parent: tuple[bytes, int] | None = None
 
 
 class ImportRegistry:

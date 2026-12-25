@@ -2298,7 +2298,6 @@ class ChipWorker:
                 kind="CHIP_CALLABLE",
                 target_namespace="LOCAL_CHIP",
                 descriptor=descriptor,
-                payload_digest=descriptor,
                 slot_id=slot_id,
                 target=callable,
                 ref_count=1,
@@ -2329,7 +2328,7 @@ class ChipWorker:
             handle: ``CallableHandle`` returned by ``register_callable``.
             args: TaskArgs with scalar values, HOST/NONE controls (HBG), and
                 contiguous HOST/H2D tensors.
-                DEVICE descriptors require Worker(level=2).submit, which validates
+                DEVICE descriptors require submit() on an L2 Worker, which validates
                 their live source registration. ChipStorageTaskArgs is accepted
                 for compatibility with callers supplying resolved addresses.
             config: Optional CallConfig. If None, a default is created.
@@ -2357,7 +2356,7 @@ class ChipWorker:
                 for i in range(args.tensor_count()):
                     if args.tensor(i).buffer.address_space == AddressSpace.DEVICE:
                         raise ValueError(
-                            f"ChipWorker.run: argument {i} is DEVICE; use Worker(level=2).submit "
+                            f"ChipWorker.run: argument {i} is DEVICE; use submit() on an L2 Worker "
                             "for source registration and lifetime validation"
                         )
                     if args.transfer(i) == TensorTransfer.NONE:
@@ -2365,7 +2364,7 @@ class ChipWorker:
                     if args.transfer(i) != TensorTransfer.H2D:
                         raise ValueError(
                             f"ChipWorker.run: argument {i} requires NONE or H2D; "
-                            "use Worker(level=2).submit for MAP preparation and lifetime validation"
+                            "use submit() on an L2 Worker for MAP preparation and lifetime validation"
                         )
                     tensor = args.tensor(i)
                     expected = 1

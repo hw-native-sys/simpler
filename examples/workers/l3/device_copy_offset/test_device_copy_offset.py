@@ -40,5 +40,5 @@ from .main import run
 def test_device_copy_offset(st_platform, st_device_ids, require_mpi, mpi):
     if mpi:
         require_mpi(native=True, default_mpich=True)
-    rc = run(st_platform, int(st_device_ids[0]), l2_transport=None if mpi else "mailbox")
+    rc = run(st_platform, int(st_device_ids[0]), transport="auto" if mpi else "mailbox")
     assert rc == 0

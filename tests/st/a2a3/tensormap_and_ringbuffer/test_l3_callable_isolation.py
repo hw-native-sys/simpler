@@ -37,6 +37,7 @@ from contextlib import ExitStack
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable
 from simpler.worker import Worker
@@ -191,7 +192,10 @@ def test_dispatch_runs_the_named_callable(
         require_mpi(native=True, default_mpich=True)
     device = int(st_device_ids[0])
     worker = Worker(
-        l2_transport=transport, level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]),
+        transport=transport or "auto",
+        platform=st_platform,
+        runtime=_RUNTIME,
     )
     with worker, ExitStack() as buffers:
         handles = {kind: worker.register(isolation_callables[kind]) for kind in sorted(set(sequence))}
@@ -239,10 +243,8 @@ def test_dispatch_runs_the_named_callable_fresh_worker_each(
     sequence = ["X", "Y", "X"]
     for i, kind in enumerate(sequence):
         worker = Worker(
-            l2_transport=transport,
-            level=3,
-            device_ids=[int(st_device_ids[0])],
-            num_sub_workers=0,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+            transport=transport or "auto",
             platform=st_platform,
             runtime=_RUNTIME,
         )

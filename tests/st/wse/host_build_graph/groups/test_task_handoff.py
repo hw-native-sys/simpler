@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -103,7 +103,11 @@ def test_native_pto_domain_ready_consumed_successive_tasks(
         [D.IN, D.INOUT, D.IN, D.OUT] + [D.SCALAR] * 5,
         [("task_handoff.cpp", [D.IN, D.INOUT] + [D.SCALAR] * 4)],
     )
-    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    )
     entry = worker.register(callable_)
     try:
         worker.init()

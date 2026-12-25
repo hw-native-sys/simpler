@@ -12,12 +12,11 @@ import dataclasses
 from typing import Any, cast
 
 import pytest
-from _task_interface import _MpiDirectTransportHub
+from simpler import WorkerSpec
 from simpler import comm_endpoints as ce
 from simpler import worker as worker_module
 from simpler.buffer import _RESOLVERS
 from simpler.buffer import BackendKind as BufferBackendKind
-from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.worker import Worker, _Lifecycle
 
 FROZEN_ADAPTER_KIND_U32 = {
@@ -48,40 +47,27 @@ def _ready(worker: Worker) -> Worker:
     return worker
 
 
-def _l3(device_ids=(), *, num_sub_workers: int = 0) -> Worker:
-    return _ready(Worker(level=3, device_ids=list(device_ids), num_sub_workers=num_sub_workers))
+def _l3(device_ids=()) -> Worker:
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in device_ids])
+    return _ready(Worker(spec, transport="mailbox"))
 
 
 def _l4_with_local_l3(device_ids=()) -> Worker:
-    l3 = Worker(level=3, device_ids=list(device_ids), num_sub_workers=0)
-    w4 = Worker(level=4, num_sub_workers=0)
-    w4.add_worker(l3)
-    return _ready(w4)
+    child = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in device_ids])
+    return _ready(Worker(WorkerSpec(4, children=[child]), transport="mailbox"))
 
 
 def _l4_with_mpi_direct(
     *, hosts: tuple[str, ...], device_ids_by_rank: tuple[tuple[int, ...], ...], active: bool = True
 ) -> Worker:
-    worker = Worker(level=4, num_sub_workers=0)
-    topology = MpiDirectTopology.from_dict(
-        {
-            "controller_host": "192.0.2.1",
-            "executor_ranks": [
-                {
-                    "rank": worker_id + 1,
-                    "worker_id": worker_id,
-                    "host": host,
-                    "platform": "a2a3sim",
-                    "device_ids": device_ids,
-                }
-                for worker_id, (host, device_ids) in enumerate(zip(hosts, device_ids_by_rank))
-            ],
-        }
-    )
-    hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
-    for spec in topology.executors:
-        hub.register_route(spec.worker_id, spec.rank, 1, spec.comm_profile)
-    worker._configure_mpi_direct(topology, 1, hub)
+    children = [
+        WorkerSpec(3, host=host, children=[WorkerSpec(2, device_id=device) for device in device_ids])
+        for host, device_ids in zip(hosts, device_ids_by_rank)
+    ]
+    from unittest.mock import patch  # noqa: PLC0415
+
+    with patch("simpler._worker_tree.local_worker_ips", return_value={"192.0.2.100"}):
+        worker = Worker(WorkerSpec(4, host="192.0.2.100", children=children), platform="a2a3sim", transport="mpi")
     assert worker._mpi_direct_session is not None
     worker._mpi_direct_session.active = active
     return _ready(worker)
@@ -549,7 +535,7 @@ def test_l4_local_registry_registers_child_l3_devices_on_same_node():
 
 def test_remote_registry_normalizes_node_identity_by_host_not_remote_status():
     worker = _l4_with_mpi_direct(
-        hosts=("127.0.0.1", "10.0.0.7", "10.0.0.7", "10.0.0.8"), device_ids_by_rank=((6,), (7,), (8,), (9,))
+        hosts=("192.0.2.100", "10.0.0.7", "10.0.0.7", "10.0.0.8"), device_ids_by_rank=((6,), (7,), (8,), (9,))
     )
     registry = worker._get_endpoint_registry()
     root = _record(worker, "L4", ce.HOST_CPU)
@@ -565,7 +551,7 @@ def test_remote_registry_normalizes_node_identity_by_host_not_remote_status():
 
 def test_mpi_direct_registry_registers_rank_hosts_and_devices():
     worker = _l4_with_mpi_direct(
-        hosts=("localhost", "10.0.0.7", "10.0.0.7"),
+        hosts=("192.0.2.100", "10.0.0.7", "10.0.0.7"),
         device_ids_by_rank=((12, 13), (14,), (15,)),
         active=False,
     )
@@ -971,7 +957,7 @@ def test_cross_node_host_member_over_shm_keeps_both_copy_attempts():
 
 
 def test_worker_region_planning_uses_lease_admission_and_close_invalidates_epoch():
-    worker = Worker(level=3, device_ids=[0])
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), transport="mailbox")
     with pytest.raises(RuntimeError, match="READY"):
         worker._resolve_region_spec([ce.at("L3", ce.HOST_CPU)], ce.SingleOwner())
 

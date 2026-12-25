@@ -11,7 +11,7 @@
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 from simpler.wse import SramBinding
 
@@ -90,7 +90,9 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
     devices = tuple(reversed(st_device_ids)) if case == "spread_window" else tuple(st_device_ids)
     assert len(devices) == 4
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=list(devices), num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         worker.init()

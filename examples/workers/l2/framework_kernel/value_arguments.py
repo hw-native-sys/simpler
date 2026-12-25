@@ -102,6 +102,7 @@ def _expected(index, host_control=False):
 def run(runtime, device, bridge_path, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the NPU framework backend
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import DataType, RunPreparationRefused, Tensor  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
@@ -111,7 +112,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
     raw_stream = stream.npu_stream
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     handles = {False: worker.register(_compile(runtime, platform=platform))}
     if runtime == "host_build_graph":
         handles[True] = worker.register(_compile(runtime, platform=platform, host_control=True))

@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
@@ -77,12 +78,7 @@ def _check_prefetch(worker, handle):
 def _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, *, fault, run_prefetch):
     chip_callable = _fault_kernel(st_platform, fault, cache_only=True)
     prefetch = _prefetch(st_platform, cache_only=True) if run_prefetch else None
-    worker = Worker(
-        level=2,
-        platform=st_platform,
-        runtime=RUNTIME,
-        device_id=int(st_device_ids[0]),
-    )
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         handle = worker.register(chip_callable)
         prefetch_handle = worker.register(prefetch) if run_prefetch else None

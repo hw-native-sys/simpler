@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Two L4 requests enter one Decode subtree in order and deliver separately."""
+"""Two L4 requests enter one L3 subtree in order and deliver separately."""
 
 import os
 import select
@@ -25,7 +25,7 @@ _HERE = Path(__file__).resolve().parent
 _RUNTIME = "host_build_graph"
 _TILE = struct.Struct("<4096i")
 _TIMEOUT = 30
-_DECODE = 7
+_L3_ID = 7
 
 
 def _program(platform):
@@ -45,7 +45,7 @@ def _program(platform):
     return compile_chip_callable_spec(spec, platform, _RUNTIME, (__name__, platform))
 
 
-def _decode(orch, args, cfg):
+def _forward(orch, args, cfg):
     frame = TaskArgs()
     for i in range(args.tensor_count()):
         frame.add_tensor(args.tensor(i), args.tag(i))
@@ -69,7 +69,7 @@ def test_ordered_subtree(st_platform, st_device_ids, require_mpi, tmp_path, tran
     if transport == "mpi":
         require_mpi(native=True, default_mpich=True)
     chip_spec = WorkerSpec(2, device_id=int(st_device_ids[0]))
-    spec = WorkerSpec(4, children=[WorkerSpec(3, worker_id=_DECODE, children=[chip_spec])])
+    spec = WorkerSpec(4, children=[WorkerSpec(3, worker_id=_L3_ID, children=[chip_spec])])
     program = _program(st_platform)
     for name in ("events", "release16", "release17"):
         os.mkfifo(tmp_path / name)
@@ -84,7 +84,7 @@ def test_ordered_subtree(st_platform, st_device_ids, require_mpi, tmp_path, tran
         Worker(spec, platform=st_platform, runtime=_RUNTIME, transport=transport) as root,
     ):
         chip = root.register(program)
-        child = root.register(_decode, kind="orch", level=3)
+        child = root.register(_forward, kind="orch", level=3)
         frames = {}
 
         def dispatch(orch, args, cfg):
@@ -98,7 +98,7 @@ def test_ordered_subtree(st_platform, st_device_ids, require_mpi, tmp_path, tran
             if step == 17:
                 for byte in os.fsencode(tmp_path / "events"):
                     task.add_scalar(byte)
-            orch.submit_next_level(child, task, cfg, worker=_DECODE)
+            orch.submit_next_level(child, task, cfg, worker=_L3_ID)
 
         def submit(step):
             args = TaskArgs()

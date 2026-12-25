@@ -42,6 +42,7 @@ import sys
 from pathlib import Path
 
 import torch
+from simpler import WorkerSpec
 from simpler.buffer import Buffer
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, RuntimeEnv
@@ -625,7 +626,7 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
         f"[qwen] device={device_id} rounds={rounds} skip_golden={skip_golden}; one fixture upload",
         flush=True,
     )
-    worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device_id)
+    worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime=runtime)
     chip_handle = worker.register(chip)
     worker.init(runtime_env=RuntimeEnv(**runtime_env))
     child_args = ChildMemoryTaskArgs(worker)

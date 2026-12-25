@@ -14,6 +14,7 @@ from pathlib import Path
 import _task_interface
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -47,7 +48,7 @@ def test_l0_diagnostic_is_rejected_before_execution(tmp_path, st_platform):
         binary=compiler.compile_orchestration("host_build_graph", str(source)),
         children=[],
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(callable_)
@@ -69,7 +70,7 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
     )
     assert RuntimeBuilder(st_platform).get_binaries("host_build_graph").aicpu_path is None
     capacities, sizes, global_bytes = fixed_layout()
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     worker.init()
     try:
         memory = worker.device_memory()
@@ -108,7 +109,9 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
 @pytest.mark.manual(["wsesim"])
 def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
     worker = Worker(
-        level=3, num_sub_workers=0, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:1]
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids[:1]]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         worker.init()
@@ -151,7 +154,7 @@ def test_standard_submission_uses_all_cores(tmp_path, st_platform, blocks):
         binary=compiler.compile_orchestration("host_build_graph", str(source / "matmul_add_orch.cpp")),
         children=[(0, CoreCallable.build(signature=[D.IN, D.IN, D.OUT, D.OUT], binary=kernel))],
     )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     worker.init()
     try:
         handle = worker.register(callable_)

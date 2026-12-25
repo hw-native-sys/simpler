@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.wse import SramBinding, exclusive
@@ -64,7 +64,9 @@ def native_reader(st_device_ids, st_platform):
             stack.callback(os.close, fd)
 
         worker = Worker(
-            level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+            platform=st_platform,
+            runtime="host_build_graph",
         )
         stack.callback(worker.close)
         signature = [D.IN, D.INOUT] + [D.SCALAR] * 3
@@ -216,7 +218,9 @@ def test_resident_weights_across_core_boundaries(st_device_ids, st_platform):
     sentinel = np.full(3 * stride, 0xA5, dtype=np.uint8)
     sig = [D.IN, D.IN, D.INOUT]
     with Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     ) as worker:
         entry = worker.register(
             build_callable(

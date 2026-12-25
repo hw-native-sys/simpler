@@ -660,7 +660,7 @@ def audit(binding, arguments, inputs, *, placement=None):
     ledger = Ledger(binding)
     domain = Domain(binding, raw, placement)
     devices = binding.device_ids
-    assert len(arguments) == 4 and tuple(binding.worker._config["device_ids"]) == devices
+    assert len(arguments) == 4 and tuple(chip.device_id for chip in binding.worker.topology.workers) == devices
     scans, cores, words = [], [], []
     check_root(binding, arguments)
     stage = binding.stages["scan_attention"]

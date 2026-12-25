@@ -11,8 +11,8 @@ chip outputs. The smallest correct L3 program.
 | Shared-memory tensors | `torch.randn(...).share_memory_()` — chip children see the same storage |
 | `TensorArgType` tags | `INPUT` / `OUTPUT_EXISTING` drive DAG dependency tracking |
 | ChipCallable handle | `chip_handle = worker.register(chip_callable)` **before** `init()` |
-| Python SubWorker | `sub_handle = worker.register(fn)` **before** `init()` |
-| `Worker(level=3)` config | `device_ids=[0, 1]`, `num_sub_workers=1` |
+| Python SubWorker | `sub_handle = worker.register(fn, kind="sub")` **before** `init()` |
+| L3 topology | Two L2 children and one `WorkerSpec(kind="sub")` |
 | Orchestration | `orch.submit_next_level(chip_handle, ...)` per chip + `orch.submit_sub(sub_handle, args)` |
 
 ## Layout
@@ -66,9 +66,13 @@ host_a   = [torch.randn(...).share_memory_() for _ in device_ids]
 host_b   = [torch.randn(...).share_memory_() for _ in device_ids]
 host_out = [torch.zeros(...).share_memory_() for _ in device_ids]
 
+chips = [WorkerSpec(2, device_id=device) for device in device_ids]
+spec = WorkerSpec(3, children=[*chips, WorkerSpec(kind="sub")])
+worker = Worker(spec, platform=platform)
+
 def subworker(sub_args): ...
 chip_handle = worker.register(chip_callable)   # ChipCallable: BEFORE init()
-sub_handle  = worker.register(subworker)        # Python SubWorker: BEFORE init()
+sub_handle  = worker.register(subworker, kind="sub")  # Python SubWorker: BEFORE init()
 ```
 
 `share_memory_()` moves the tensor's storage to a `mmap` region. After
@@ -93,14 +97,14 @@ returns, 4 processes are alive: parent, sub, chip 0, chip 1.
 def orch_fn(orch, _args, cfg):
     for i in range(len(device_ids)):
         chip_args = TaskArgs()
-        chip_args.add_tensor(make_chip_tensor_arg(host_a[i]),   TensorArgType.INPUT)
-        chip_args.add_tensor(make_chip_tensor_arg(host_b[i]),   TensorArgType.INPUT)
-        chip_args.add_tensor(make_chip_tensor_arg(host_out[i]), TensorArgType.OUTPUT_EXISTING)
+        chip_args.add_tensor(make_tensor_arg(worker, host_a[i]),   TensorArgType.INPUT)
+        chip_args.add_tensor(make_tensor_arg(worker, host_b[i]),   TensorArgType.INPUT)
+        chip_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.OUTPUT_EXISTING)
         orch.submit_next_level(chip_handle, chip_args, cfg, worker=i)
 
     sub_args = TaskArgs()
     for i in range(len(device_ids)):
-        sub_args.add_tensor(make_chip_tensor_arg(host_out[i]), TensorArgType.INPUT)
+        sub_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.INPUT)
     orch.submit_sub(sub_handle, sub_args)
 ```
 
@@ -158,20 +162,22 @@ from host memory, but the runtime handles DMA transparently based on the
 
 ### Direct MPI across one or more hosts
 
-Run your application with `python app.py` and pass the deployment to its
-`Worker(level=3)`. `Worker.init()` starts an L2 rank for each card. In this
-chip-only example, a single L3 controls a local L2 (worker 0) and a remote
-L2 (worker 1). Both hosts can use the same device ID.
+Start the application with `python app.py`. The L3 root declares the local
+address. Its first L2 child inherits this address and the second L2 child
+sets a remote address. Both hosts can use the same device ID.
 
 ```python
-worker = Worker(
-    level=3,
-    platform="a5",  # Use "a2a3" for A2/A3.
-    runtime="tensormap_and_ringbuffer",
-    controller_host="192.0.2.10",
-    device_ids=[4, 4],
-    device_ips=[None, "192.0.2.20"],
+from simpler import Worker, WorkerSpec
+
+spec = WorkerSpec(
+    3,
+    host="192.0.2.10",
+    children=[
+        WorkerSpec(2, device_id=4),
+        WorkerSpec(2, device_id=4, host="192.0.2.20"),
+    ],
 )
+worker = Worker(spec, platform="a5", runtime="tensormap_and_ringbuffer")
 # Register ChipCallables here.
 worker.init()
 try:
@@ -199,8 +205,8 @@ and forwards its arguments to the corresponding Python interpreter.
 Standalone `a2a3` and `a2a3sim` Workers using
 `tensormap_and_ringbuffer` default to Direct MPI on Linux.
 Standalone `a5` and `a5sim` Workers use the mailbox by default. For an A5
-`tensormap_and_ringbuffer` or `host_build_graph` Worker, set `l2_transport="mpi"` on one host or
-pass `device_ips` or `subworker_ips` to place ranks across hosts.
+`tensormap_and_ringbuffer` or `host_build_graph` Worker, set `transport="mpi"` on one host or
+set `host` on a child to place it on a different host.
 A5 Direct MPI supports ordinary device buffers and staged Host tensors.
 Onboard A5 also supports [exportable device buffers](../../../../docs/user/reference/python-api.md#shared-device-buffers).
 Fabric V2 requires a shared SuperPoD. IPC requires the same host and device.
@@ -209,32 +215,38 @@ As with the A5 mailbox,
 a peer failure can cancel a task before launch. Peer cancellation does not
 interrupt a kernel already running on an A5 device.
 
-For a multi-host deployment, pass
-one `device_ips` entry per card. Use `None` or a local IPv4 address for a
-local card, and the target IPv4 address for a remote card. Worker IDs follow
-the input order even when the launcher groups MPI ranks by host. Set
-`controller_host` when the routes to remote hosts use different local addresses.
+The launcher can group MPI ranks by host. Worker IDs still follow declaration
+order within each kind. Use names to refer to children in the resolved topology.
 
-A standalone CPU-only L3 with either `num_sub_workers` or `subworker_ids`
-uses local mailbox SubWorkers when the platform, transport and remote placement
-are omitted.
-Set `platform="a2a3"` or `"a2a3sim"` to use Direct MPI by default on Linux,
-or set `l2_transport="mpi"` explicitly. To place
-two subworkers on different hosts, set `subworker_ids=[0, 1]` and
-`subworker_ips=[None, "192.0.2.20"]`. This list selects Direct MPI and works
-with or without devices. Use `orch.submit_sub(handle, args, worker=1)` to
-target the second host regardless of the number of L2 workers.
+A CPU-only L3 uses local mailbox SubWorkers when platform, transport and
+remote placement are omitted. Set `platform="a2a3"` or `"a2a3sim"` to use
+Direct MPI by default on Linux, or set `transport="mpi"` explicitly.
+The following placement selects Direct MPI automatically.
+
+```python
+spec = WorkerSpec(
+    3,
+    host="192.0.2.10",
+    children=[
+        WorkerSpec(kind="sub", name="local"),
+        WorkerSpec(kind="sub", name="remote", host="192.0.2.20"),
+    ],
+)
+```
+
+Use `orch.submit_sub(handle, args, worker=orch.topology["remote"])` to
+target the remote SubWorker. Adding L2 children preserves this lookup.
 
 Direct MPI supports regular Host tensors from `Worker.create_buffer()`,
 worker-wide ring sizing, and chip diagnostics. Use
 `Worker.flush_diagnostics()` to wait for reports from L2 and
 `Worker.device_memory_info(worker_id)` to query an onboard chip. For local
-workloads using mailbox-specific features, set `l2_transport="mailbox"`.
+workloads using mailbox-specific features, set `transport="mailbox"`.
 
 L2 ranks initialize devices after the application joins the MPI communicator.
 After a fatal L2 command failure, the supervisor waits for final cleanup
 reports before terminating the remaining MPI job. On physical A2/A3 it
-uses the longer of `remote_session_timeout_s` (default 30 seconds) and the
+uses the longer of `session_timeout_s` (default 30 seconds) and the
 [device cleanup budget](../../../../docs/user/reference/python-api.md)
 (default 80 seconds). A rank without a final report has
 `unknown` cleanup status. Restart the application after such a failure or
@@ -251,7 +263,7 @@ CPU SubWorkers started by Direct MPI copy readable Host arguments at dispatch
 and return writable arguments on success. Views of one backing retain their
 offsets and aliases. The staged arena and the writeback payload each have a
 1 MiB limit per task. For larger arguments in a local L3 CPU pool, set
-`l2_transport="mailbox"` when constructing the Worker. Use `device_memory(worker_id=...)`
+`transport="mailbox"` when constructing the Worker. Use `device_memory(worker_id=...)`
 and `committed_device_memory(worker_id)` to manage and query ordinary device
 allocations on the selected L2.
 
@@ -270,7 +282,4 @@ allocations on the selected L2.
 
 ## Next step
 
-For multi-host (L4+) composition, where L3 workers themselves become children
-of a higher-level `Worker`, see the unit tests under
-`tests/ut/py/test_worker/test_l4_recursive.py` until a dedicated L4 example
-lands.
+See the [L4 examples](../../l4/) for applications that coordinate several L3 Workers.

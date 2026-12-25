@@ -14,9 +14,9 @@ import subprocess
 import sys
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.callable_identity import build_chip_callable_descriptor
 from simpler.task_interface import ChipCallable, CommBufferSpec
-from simpler.worker import Worker
 
 from simpler_setup import runtime_builder
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -59,7 +59,7 @@ def test_wse_serial_domain_allocation_and_release():
         assert domain.local_context(0).buffers["payload"] is not None
         domains.append(domain)
 
-    worker = Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0])
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="wsesim", runtime="host_build_graph")
     worker.init()
     try:
         worker.run(worker.register(use_domain, kind="orch"))

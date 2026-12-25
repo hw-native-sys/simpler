@@ -96,13 +96,13 @@ def test_fabric_cli_uses_mailbox_on_a2_unless_mpi_is_required(monkeypatch):
     args = ["allreduce", "--device", "4-5", "--platform", "a2a3"]
     monkeypatch.setattr("sys.argv", args)
     assert main.main() == 0
-    main.run.assert_called_once_with([4, 5], platform="a2a3", l2_transport="mailbox")
-    monkeypatch.setattr("sys.argv", [*args, "--l2-transport", "mpi"])
+    main.run.assert_called_once_with([4, 5], platform="a2a3", transport="mailbox")
+    monkeypatch.setattr("sys.argv", [*args, "--transport", "mpi"])
     with pytest.raises(RuntimeError, match="A3 Fabric"):
         main.main()
     main.run.assert_called_once()
     probe.reset_mock()
-    monkeypatch.setattr("sys.argv", [*args, "--l2-transport", "mailbox"])
+    monkeypatch.setattr("sys.argv", [*args, "--transport", "mailbox"])
     assert main.main() == 0
     probe.assert_not_called()
 
@@ -111,9 +111,9 @@ def test_fabric_cli_uses_mailbox_on_a2_unless_mpi_is_required(monkeypatch):
     "placement, endpoints, backend",
     [
         ({}, [], "mailbox"),
-        ({"device_ips": [None, None]}, [0, 1], "direct_mpi"),
-        ({"device_ips": [None, None]}, [0], None),
-        ({"device_ips": [None, None]}, [], None),
+        ({"transport": "mpi"}, [0, 1], "direct_mpi"),
+        ({"transport": "mpi"}, [0], None),
+        ({"transport": "mpi"}, [], None),
     ],
 )
 def test_allreduce_checks_a5_placement_before_reporting_transport(monkeypatch, capsys, placement, endpoints, backend):
@@ -281,7 +281,7 @@ def test_both_worker_factories_leave_admission_to_the_runtime(monkeypatch, autom
             next(fixture)
     controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
     assert len(captured) == 1
-    assert captured[0]["l2_transport"] == "mailbox"
+    assert captured[0]["transport"] == "mailbox"
     assert controls.isdisjoint(captured[0])
     assert len(initialized) == 1
     assert initialized[0].ring_task_window == [32768, 0, 0, 0]

@@ -16,7 +16,7 @@ from array import array
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -39,7 +39,11 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
     monkeypatch.setattr(tempfile, "TemporaryDirectory", track)
     physical = sorted(physical)
     devices = [physical[i] for i in (3, 1, 0, 2)]
-    worker = Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=platform,
+        runtime="host_build_graph",
+    )
     entry = worker.register(
         build_callable(
             platform,

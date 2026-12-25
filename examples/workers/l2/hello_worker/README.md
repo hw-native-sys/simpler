@@ -6,7 +6,7 @@ just prove that your venv, runtime binaries, and device/ACL setup all work.
 ## What it does
 
 1. Parses `-p <platform> -d <device>`.
-2. Constructs `Worker(level=2, platform=..., runtime="tensormap_and_ringbuffer", device_id=...)`.
+2. Constructs `Worker(WorkerSpec(2, device_id=...), platform=..., runtime="tensormap_and_ringbuffer")`.
 3. Calls `init()` — this is where runtime binaries are resolved and the device is opened.
 4. `malloc(4096)` + `free(ptr)` as a sanity round-trip through the mailbox.
 5. `close()` in a `finally` block.
@@ -15,7 +15,7 @@ just prove that your venv, runtime binaries, and device/ACL setup all work.
 
 | Step | Line (`main.py`) | Why |
 | ---- | ---------------- | --- |
-| Construction | `Worker(level=2, platform=..., runtime=..., device_id=...)` | Stashes config; no ACL / binary loading yet. Cheap. |
+| Construction | `Worker(WorkerSpec(2, device_id=...), platform=..., runtime=...)` | Stashes config; no ACL / binary loading yet. Cheap. |
 | `init()` | `worker.init()` | Loads `host_runtime.so` + `aicpu.so` + `aicore.o` from `build/lib/<platform>/tensormap_and_ringbuffer/`, calls `aclrtSetDevice`. First place errors show up (wrong platform, missing binaries, device busy). |
 | `malloc/free` | smoke test | Exercises the host↔device control path. If this works, a real kernel run will at least reach the dispatcher. |
 | `close()` in `finally` | lifecycle end | Releases ACL + device. If you skip this, a self-hosted runner keeps the device locked and the next job hangs. |

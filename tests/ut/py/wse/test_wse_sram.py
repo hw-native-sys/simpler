@@ -23,10 +23,10 @@ def test_fixed_window_reply_leaves_no_child_cleanup():
         """
         import os
         from pathlib import Path
-        from simpler import Worker
+        from simpler import Worker, WorkerSpec
 
-        with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0],
-                    num_sub_workers=0, l2_transport="mailbox") as worker:
+        with Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+                    platform="wsesim", runtime="host_build_graph", transport="mailbox") as worker:
             worker.init()
             memory = worker.device_memory(worker_id=0)
             window = memory.get_base_addr(memory="global")

@@ -16,6 +16,7 @@ from array import array
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -42,7 +43,11 @@ def shared_devices(shared_domain_profile, st_device_ids):
 
 
 def make_worker(platform, devices):
-    return Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=list(devices), num_sub_workers=0)
+    return Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=platform,
+        runtime="host_build_graph",
+    )
 
 
 def build_reader(platform, kernel="read_kv.cpp", *, bound=False):
@@ -223,7 +228,7 @@ def run_dma_prefetch(output, platform="wsesim", *, chip_level=2):
     domain = 1
     device = domain * hardware_spec()["devices_per_gm_domain"]
     expected = array("i", (7001 + 3 * i for i in range(WORDS)))
-    with Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device) as worker:
+    with Worker(WorkerSpec(2, device_id=device), platform=platform, runtime="host_build_graph") as worker:
         worker.init()
         memory = worker.device_memory()
         page = memory.get_base_addr(memory="global") + KV_OFFSET

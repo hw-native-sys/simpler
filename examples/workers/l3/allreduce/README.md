@@ -3,7 +3,7 @@
 Simplest "how to use the L3 `Worker` interface for a collective" demo.
 Walks through the full flow:
 
-1. **`Worker(level=3)`** — create a host-level worker on the target platform
+1. **`WorkerSpec(3, children=...)`** — create a host-level worker on the target platform
 2. **`worker.register(chip_callable)`** — register a compiled `ChipCallable`
    (onephase allreduce kernel + orchestration shim)
 3. **`worker.init()`** — start the selected chip workers; lazy base-communication init
@@ -43,4 +43,4 @@ allreduce/
 ```
 
 On Linux the CLI selects mailbox on A2 and Direct MPI on A3 and A2/A3
-simulation. Explicit `--l2-transport mpi` fails on A2.
+simulation. Explicit `--transport mpi` fails on A2.

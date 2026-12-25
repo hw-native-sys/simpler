@@ -31,6 +31,7 @@ Two host behaviours are exercised, because they genuinely differ:
 import os
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -314,7 +315,7 @@ def _make_worker(platform: str, device_id: int, case_name: str, monkeypatch):
     for key, value in case.get("env", {}).items():
         monkeypatch.setenv(key, str(value))
     chip_callable = _build_chip_callable(platform, case)
-    worker = Worker(level=2, platform=platform, runtime=RUNTIME, device_id=device_id)
+    worker = Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime=RUNTIME)
     handle = worker.register(chip_callable)
     worker.init(runtime_env=RuntimeEnv(**case["runtime_env"]))
     return worker, handle, CallConfig()

@@ -33,6 +33,7 @@ Run:
 import argparse
 import sys
 
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 # Deliberately not a multiple of 4/8/64: an offset is a byte count, and a stride- or element-scaled
@@ -160,16 +161,14 @@ def _check_bounds_are_enforced(worker: Worker, dev_h, host_src) -> None:
     print(f"[device_copy_offset]   {len(cases)} out-of-range spans refused")
 
 
-def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> int:
+def run(platform: str, device_id: int, *, transport: str = "auto") -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[device_copy_offset] platform={platform} device={device_id}")
     worker = Worker(
-        level=3,
-        l2_transport=l2_transport,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]),
+        transport=transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
     )
     worker.init()
     host_src = host_dst = None

@@ -16,7 +16,7 @@ from array import array
 from pathlib import Path
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
@@ -31,7 +31,7 @@ def run_case(output, platform="wsesim", device=0):
     kernel = Path(__file__).parent / "kernels"
     signature = [D.IN, D.IN, D.INOUT, D.OUT, D.SCALAR]
     entry = build_callable(platform, kernel, "masked_orch.cpp", signature, [("masked.cpp", signature)])
-    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime="host_build_graph")
     try:
         worker.init()
         memory = worker.device_memory()

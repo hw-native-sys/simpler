@@ -23,7 +23,9 @@ from simpler.wse import SramBinding, exclusive
 
 @pytest.fixture
 def worker():
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as instance:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="wsesim", runtime="host_build_graph"
+    ) as instance:
         instance.init()
         yield instance
 
@@ -80,7 +82,9 @@ def test_stale_tensor_rejected_after_address_reuse(worker):
 
 
 def test_reject_foreign_identity_even_at_local_address(worker):
-    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[1], num_sub_workers=0) as other:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=1)]), platform="wsesim", runtime="host_build_graph"
+    ) as other:
         other.init()
         foreign = allocate(other.device_memory(worker_id=0), 64)
         local = allocate(worker.device_memory(worker_id=0), 64)

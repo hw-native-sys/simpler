@@ -19,6 +19,7 @@ import ctypes
 
 import pytest
 import torch
+from simpler import Worker, WorkerSpec
 from simpler.buffer import (
     AccessMode,
     BackendKind,
@@ -35,7 +36,6 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import Worker
 
 from ._wire_blob import encode_blob
 
@@ -43,7 +43,7 @@ _F32 = 0  # DataType.FLOAT32 value
 
 
 def test_alloc_shared_tensor_returns_managed_fork_handle():
-    hw = Worker(level=3, num_sub_workers=1)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
     hw.init()
     captured = {}
     try:
@@ -65,7 +65,7 @@ def test_alloc_shared_tensor_returns_managed_fork_handle():
 def test_create_buffer_at_l2_needs_no_child():
     # An L2 leaf has no forked children — it materializes the ref in-process itself — so create_buffer
     # must not require a child. The handle is a usable POSIX-shm backing.
-    w = Worker(level=2)
+    w = Worker(WorkerSpec(2, device_id=0))
     h = w._create_buffer_locked(64)
     try:
         assert h.nbytes == 64
@@ -93,7 +93,7 @@ def test_l2_run_materializes_tensor_to_chip_args():
             captured["cid"] = cid
             captured["args"] = args
 
-    w = Worker(level=2)
+    w = Worker(WorkerSpec(2, device_id=0))
     w._chip_worker = _FakeImpl()  # type: ignore[assignment]
     h = w._create_buffer_locked(16)  # 4 x f32
     try:
@@ -136,8 +136,8 @@ def test_mapped_args_from_blob_delivers_tensors_and_scalars():
 
 def test_make_tensor_arg_keeps_the_chip_rank_limit():
     x = torch.zeros((2, 1, 1, 1, 1, 32), dtype=torch.float32)
-    chip = Worker(level=2)
-    host = Worker(level=3, num_sub_workers=0)
+    chip = Worker(WorkerSpec(2, device_id=0))
+    host = Worker(WorkerSpec(3))
     try:
         with pytest.raises(ValueError, match=r"Tensor ndims must be in \[1, 5\], got 6"):
             chip.make_tensor_arg(x, shapes=x.shape, dtype=_F32)
@@ -152,7 +152,7 @@ def test_make_tensor_arg_memoizes_handle_per_storage():
     # Every ref over the same torch storage shares one handle/identity (so deps key on it); a view's
     # byte_offset places it within that backing. A plain tensor is copy-on-write across the fork, so
     # the handle is FORK_COW and read-only — only share_memory_() earns a writable grant.
-    w = Worker(level=3, num_sub_workers=0)  # no init needed: make_tensor_arg only reads owner-side state
+    w = Worker(WorkerSpec(3))  # no init needed: make_tensor_arg only reads owner-side state
     t = torch.zeros(16, dtype=torch.float32)
     r1 = w.make_tensor_arg(t, shapes=(16,), dtype=_F32)
     r2 = w.make_tensor_arg(t[4:12], shapes=(8,), dtype=_F32)  # slice of same storage
@@ -173,8 +173,8 @@ def test_make_tensor_arg_share_memory_output_across_fork():
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)
 
-    hw = Worker(level=3, num_sub_workers=1)
-    handle = hw.register(sub_fn)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    handle = hw.register(sub_fn, kind="sub")
     hw.init()  # forks the sub child, inheriting t's MAP_SHARED mapping at the same VA
     try:
         t.fill_(5.0)
@@ -193,7 +193,7 @@ def test_make_tensor_arg_share_memory_output_across_fork():
 def test_default_cpu_l3_reads_plain_tensor_across_resource_reuse():
     source = torch.arange(4, dtype=torch.float32)
     target = torch.zeros_like(source).share_memory_()
-    worker = Worker(level=3, num_sub_workers=1)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
 
     def copy(args):
         source_view = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
@@ -201,7 +201,7 @@ def test_default_cpu_l3_reads_plain_tensor_across_resource_reuse():
         target_view.copy_(source_view)
 
     try:
-        handle = worker.register(copy)
+        handle = worker.register(copy, kind="sub")
         worker.init()
 
         def graph(orch, _args, _config):
@@ -236,9 +236,9 @@ def test_alloc_shared_tensor_managed_intermediate_deps_and_share(shape):
         src = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         torch.frombuffer(args[1].buffer, dtype=torch.float32, count=4).copy_(src)
 
-    hw = Worker(level=3, num_sub_workers=2)
-    ph = hw.register(producer)
-    ch = hw.register(consumer)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]))
+    ph = hw.register(producer, kind="sub")
+    ch = hw.register(consumer, kind="sub")
     hw.init()
     out_t = None
     try:
@@ -270,8 +270,8 @@ def test_sub_worker_mapped_arg_readwrite():
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)  # write through the mapped shared buffer
 
-    hw = Worker(level=3, num_sub_workers=1)
-    handle = hw.register(sub_fn)
+    hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    handle = hw.register(sub_fn, kind="sub")
     hw.init()
     t = None
     try:
@@ -301,7 +301,7 @@ def test_make_tensor_arg_remints_when_an_address_is_reused_at_a_different_size()
     storage would overrun the recorded nbytes, and two unrelated buffers would key to one node in
     the dependency graph.
     """
-    w = Worker(level=3, num_sub_workers=0)
+    w = Worker(WorkerSpec(3))
     t = torch.zeros(64, dtype=torch.float32)
     base = int(t.untyped_storage().data_ptr())
 
@@ -316,7 +316,7 @@ def test_make_tensor_arg_remints_when_an_address_is_reused_at_a_different_size()
 
 
 def test_make_tensor_arg_freezes_descriptor_and_enforces_rank_limits():
-    w = Worker(level=3, num_sub_workers=0)
+    w = Worker(WorkerSpec(3))
     t = torch.zeros(2, 8, dtype=torch.float32)
     base = int(t.untyped_storage().data_ptr())
 
@@ -357,10 +357,10 @@ def test_make_tensor_arg_freezes_descriptor_and_enforces_rank_limits():
 
     lying_6d = _LyingTuple((1, 1, 1, 1, 1, 1))
     t_6d = torch.zeros((1, 1, 1, 1, 1, 1), dtype=torch.float32)
-    w_l2 = Worker(level=2, num_sub_workers=0)
+    w_l2 = Worker(WorkerSpec(2, device_id=0))
     with pytest.raises(ValueError, match="ndims"):
         w_l2.make_tensor_arg(t_6d, shapes=lying_6d, dtype=_F32)
-    w_l3 = Worker(level=3, num_sub_workers=0)
+    w_l3 = Worker(WorkerSpec(3))
     assert w_l3.make_tensor_arg(t_6d, shapes=lying_6d, dtype=_F32).shapes == (1, 1, 1, 1, 1, 1)
     t_8d = torch.zeros((1,) * 8, dtype=torch.float32)
     assert w_l3.make_tensor_arg(t_8d, shapes=(1,) * 8, dtype=_F32).shapes == (1,) * 8

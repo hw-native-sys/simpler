@@ -13,13 +13,12 @@ For the full hierarchy model see
 Every L2 program looks like this:
 
 ```python
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
 worker = Worker(
-    level=2,
+    WorkerSpec(2, device_id=0),
     platform="a2a3sim",                    # or a2a3 / a5sim / a5
     runtime="tensormap_and_ringbuffer",    # default user-facing runtime
-    device_id=0,
 )
 worker.init()             # load host.so + aicpu.so + aicore.o, set device
 try:

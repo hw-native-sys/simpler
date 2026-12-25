@@ -27,8 +27,11 @@ def scene():
 
 @pytest.mark.parametrize("error", ["comm_global_domain_prepare failed with code -1", "dispatch failed"])
 def test_fabric_execution_failure_cannot_skip(scene, error):
-    def fail(_allocate):
+    def fail(**kwargs):
+        assert kwargs["members"] == [(0, 0), (1, 0)]
         raise RuntimeError(error)
 
+    orch = SimpleNamespace(allocate_domain=fail)
+    worker = SimpleNamespace(run=lambda graph: graph(orch, None, None), register=lambda graph, *, kind: graph)
     with pytest.raises(RuntimeError, match=error):
-        scene._run_peer_fetch(SimpleNamespace(run=fail, register=lambda graph, *, kind: graph), [0, 1], [])
+        scene._run_peer_fetch(worker, [0, 1], forward=object(), chip=object())

@@ -74,7 +74,10 @@ def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, req
     with (
         device_gate_environment(),
         Worker(
-            level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, l2_transport="mpi"
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+            platform=st_platform,
+            runtime="host_build_graph",
+            transport="mpi",
         ) as worker,
     ):
         handle = worker.register(chip)
@@ -113,17 +116,21 @@ def test_mpi_same_domain_peer_network1(
     with (
         device_gate_environment(),
         Worker(
-            level=3,
+            WorkerSpec(
+                3,
+                host=host,
+                children=[
+                    WorkerSpec(2, device_id=st_device_ids[0]),
+                    WorkerSpec(2, device_id=st_network1_remote_device_ids[0], host=peer),
+                ],
+            ),
             platform=st_platform,
             runtime="host_build_graph",
-            l2_transport="mpi",
+            transport="mpi",
             comm_profile="a3-fabric-v1",
-            controller_host=host,
-            device_ids=[*st_device_ids, *st_network1_remote_device_ids],
-            device_ips=[None, peer],
             mpi_python_executable=rank_python,
             startup_timeout_s=st_network1_peer.session_timeout_s,
-            remote_session_timeout_s=st_network1_peer.session_timeout_s,
+            session_timeout_s=st_network1_peer.session_timeout_s,
         ) as worker,
     ):
         handle = worker.register(chip)
@@ -308,22 +315,21 @@ def _nested_peer(orch, args, cfg):
 @pytest.mark.direct_mpi
 @pytest.mark.precompile(prepare=_peer_read)
 @pytest.mark.manual(["a2a3"])
-@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.requires_capability("a3_fabric")
 @pytest.mark.parametrize("submission", _SUBMISSIONS)
 def test_mpi_two_root_requests_one_subtree(st_platform, st_device_ids, require_mpi, monkeypatch, submission):
     require_mpi(native=True, default_mpich=True)
-    fabric.require_a3_fabric(st_device_ids[0])
     chip = _peer_read(st_platform)
     _observe_ranks(monkeypatch, Path(__file__).parent)
     leaves = [WorkerSpec(2, device_id=int(device)) for device in st_device_ids]
-    tree = WorkerSpec(4, children=[WorkerSpec(3, worker_id=7, name="decode", children=leaves)])
+    tree = WorkerSpec(4, children=[WorkerSpec(3, worker_id=7, name="l3", children=leaves)])
     with (
         device_gate_environment(),
         Worker(tree, platform=st_platform, runtime="host_build_graph", transport="mpi") as root,
     ):
         handle = root.register(chip)
-        decode = root.register(_nested_peer, kind="orch", level=3)
-        target = root.child("decode").topology
+        entry_l3 = root.register(_nested_peer, kind="orch", level=3)
+        target = root.child("l3").topology
 
         def parent(orch, params, cfg):
             args = TaskArgs()
@@ -337,7 +343,7 @@ def test_mpi_two_root_requests_one_subtree(st_platform, st_device_ids, require_m
                 args.add_scalar(_SUBMISSIONS.index(submission))
                 for rank in _RANKS:
                     args.add_scalar(0 if params.scalar(1) else signals.marker(slot, rank))
-            orch.submit_next_level(decode, args, cfg, worker=target)
+            orch.submit_next_level(entry_l3, args, cfg, worker=target)
 
         entry = root.register(parent, kind="orch")
         root.init()

@@ -184,6 +184,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     task_queue = _task_queue()  # Resolve before importing the backend that caches the option.
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the actual framework backend
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
@@ -191,7 +192,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     bridge = helpers._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     frames, ticket_slot, graph = [], [None], None
     try:
         callable = worker.register(helpers._compile(runtime, platform))

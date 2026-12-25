@@ -60,6 +60,7 @@ def main():
     spec.loader.exec_module(helpers)
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     probe_spec = importlib.util.spec_from_file_location("_framework_queue_gil_probe", args.probe)
@@ -69,7 +70,7 @@ def main():
 
     torch.npu.set_device(args.device)
     stream = torch.npu.Stream(device=args.device)
-    worker = Worker(level=2, device_id=args.device, platform=args.platform, runtime=args.runtime)
+    worker = Worker(WorkerSpec(2, device_id=args.device), platform=args.platform, runtime=args.runtime)
     tickets = []
     try:
         callable = worker.register(helpers._compile(args.runtime, args.platform))

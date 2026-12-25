@@ -395,8 +395,8 @@ rollback rules described in [A5 Host-source domains](a5-host-comm-domain.md).
 
 ### Global CommDomain across local and remote L3 nodes
 
-An L4 Worker can build a domain across local children attached with
-`add_worker()` or across the L3 ranks of a [Direct MPI deployment](direct-mpi.md).
+An L4 Worker can build a domain across the L3 children in its tree using
+Local Mailbox or [Direct MPI](direct-mpi.md).
 
 ```python
 with orch.allocate_domain(
@@ -414,7 +414,6 @@ own parent. The topology assigns global device ranks in logical ID order.
 For example, `members=[(25, 1), (7, 1)]` places chip 1 of node 25 first,
 even if MPI launches node 7 earlier. The same member order is visible in
 the L3 views and on reuse. See [Worker topology](worker-topology.md#choose-the-rank-order-of-a-communication-domain).
-With the level-based deployment dictionary, the L3 ID is its child index.
 All participating nodes must use the same communication profile.
 
 Global CommDomain capability follows the backend that the node actually
@@ -684,7 +683,7 @@ the workspace have closed.
 | A5 TMR and HBG | SDMA | MTE or URMA only |
 
 For A2/A3 TMR, standalone L3 Workers default to Direct MPI. On A5 TMR and HBG,
-select `l2_transport="mpi"` for a standalone L3 with local devices.
+select `transport="mpi"` for a standalone L3 with local devices.
 Direct MPI supports peer SDMA on A3 TMR and A5 TMR or HBG when all members run on
 the L3 host. A5 requires Device windows. Local mailbox Workers support
 peer SDMA on A2/A3 TMR and A5 TMR or HBG.
@@ -1354,7 +1353,7 @@ L3 Worker starts its chip children in new interpreters. Use `create_buffer` for
 inputs on this path and for host tensors created after `Worker.init()`:
 
 ```python
-worker = Worker(level=3, platform="a5", device_ids=[0])
+worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="a5")
 chip_handle = worker.register(chip)
 entry = worker.register(orch, kind="orch")
 worker.init()

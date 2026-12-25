@@ -168,10 +168,10 @@ successful run exits with status 0; the pytest form reports a passed test.
 ### Python API Example
 
 ```python
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
 
 # Create a level-2 Worker for device 0.
-worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 worker.init()
 
 # Register the ChipCallable to obtain an opaque callable handle.

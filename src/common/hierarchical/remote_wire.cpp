@@ -196,7 +196,6 @@ bool valid_ready_state(uint32_t v) {
 bool valid_remote_registry_target(uint32_t v) {
     switch (static_cast<RemoteRegistryTarget>(v)) {
     case RemoteRegistryTarget::REMOTE_TASK_DISPATCHER:
-    case RemoteRegistryTarget::INNER_L3_WORKER:
     case RemoteRegistryTarget::REMOTE_CHIP_WORKER:
     case RemoteRegistryTarget::WORKER_SUBTREE:
         return true;
@@ -346,7 +345,7 @@ std::vector<HostStagingRange> plan_host_staging(
         const uint64_t size = tensor_extent_bytes(ref);
         auto direction = index < sidecar.host_directions.size() ? sidecar.host_directions[index] : ArgDirection::SCALAR;
         if (use_task_tags) {
-            // A RemoteCallable has no CHIP signature. Its caller declares which
+            // A Python orchestration has no CHIP signature. Its caller declares which
             // bytes the orchestration reads and which must be returned.
             switch (args.tag(i)) {
             case TensorArgType::INPUT:

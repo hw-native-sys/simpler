@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
@@ -68,7 +69,9 @@ def run_case(
     work.mkdir(parents=True, exist_ok=True)
     compiled = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root)
     with Worker(
-        level=3, platform="wsesim", runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        platform="wsesim",
+        runtime="host_build_graph",
     ) as worker:
         worker.init()
         for child in range(4):

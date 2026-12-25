@@ -147,12 +147,13 @@ def _verify(torch, frame):
 def run(runtime, device, bridge_path, *, platform="a2a3", successor_runtime=None):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers framework backend
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
     bridge = _helpers()._load_bridge(bridge_path)
-    first_worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+    first_worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
     state: dict = dict(device=device, frames=[], workers=[], callbacks=[], closed=[], context=_current_context())
     _UNPROVEN[id(state)] = state
     runtimes = (runtime, successor_runtime or runtime)
@@ -169,7 +170,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3", successor_runtime=None
             worker = (
                 first_worker
                 if generation == 0
-                else Worker(level=2, device_id=device, platform=platform, runtime=runtimes[generation])
+                else Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtimes[generation])
             )
             state["workers"].append(worker)
             handles = {name: worker.register(specs[runtimes[generation]][name]) for name in order}

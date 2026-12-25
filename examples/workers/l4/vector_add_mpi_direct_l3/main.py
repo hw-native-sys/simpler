@@ -13,16 +13,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import json
-import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from simpler import Worker
 from simpler.callable_identity import CallableHandle
 from simpler.mpi_direct_cleanup import MpiDirectCleanupReport
-from simpler.mpi_direct_supervisor import run_supervisor
-from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -33,25 +31,15 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable
 
+from examples.workers.l4.two_host import make_worker
 from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
 
-CONTROLLER_TARGET = "examples.workers.l4.vector_add_mpi_direct_l3.main:controller"
 REMOTE_ORCH_TARGET = "examples.workers.l4.vector_add_mpi_direct_l3.main:remote_l3_vector_orch"
 ELEMENTS = 128 * 128
 NBYTES = ELEMENTS * ctypes.sizeof(ctypes.c_float)
 FloatArray = ctypes.c_float * ELEMENTS
 _REMOTE_KEEPALIVE: list[TaskArgs] = []
-
-
-def _parse_devices(value: str, *, label: str) -> tuple[int, ...]:
-    device_ids = tuple(int(part.strip()) for part in value.split(",") if part.strip())
-    if not device_ids or any(device_id < 0 for device_id in device_ids):
-        raise ValueError(f"{label} device list must contain non-negative ids")
-    if len(set(device_ids)) != len(device_ids):
-        raise ValueError(f"{label} device list must not contain duplicates")
-    return device_ids
 
 
 def remote_l3_vector_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
@@ -101,51 +89,35 @@ def _task_args(handles: list[RemoteBufferHandle], chip_handle: CallableHandle) -
     return args
 
 
-def controller(context) -> None:
-    """Rank-0 controller invoked by ``simpler.mpi_direct_runtime``."""
-    executors = context.topology.children_of(context.topology.controller_rank)
-    if len(executors) != 2:
-        raise ValueError("vector_add_mpi_direct_l3 requires exactly two L3 executor ranks")
-    worker_ids = tuple(spec.worker_id for spec in executors)
-    worker = context.create_worker(
-        num_sub_workers=0,
-        startup_timeout_s=context.topology.startup_timeout_s,
-        remote_session_timeout_s=context.topology.session_timeout_s,
-    )
-    first = executors[0]
-    chip_handle = worker.register(_build_chip_callable(first.platform, first.runtime))
-    remote_handle = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=list(worker_ids))
+def run(worker: Worker, members: list[tuple[int, int]], program: ChipCallable) -> None:
+    """Run on two L3 schedulers, each owning its input and output buffers."""
+    chip_handle = worker.register(program)
+    remote_handle = worker.register(REMOTE_ORCH_TARGET, kind="orch", level=3)
     worker.init()
 
-    members = tuple(
-        (spec.worker_id, local_index)
-        for spec in executors
-        for local_index in range(len(context.topology.device_members(spec)))
-    )
-    tasks: list[tuple[int, TaskArgs]] = []
+    tasks = []
     results: list[tuple[RemoteBufferHandle, float]] = []
     with ExitStack() as allocations:
-        for index, worker_id in enumerate(worker_ids):
+        for index, stage in enumerate(worker.topology.workers):
             lhs = float(2 + index * 4)
             rhs = float(3 + index * 4)
             handles = []
             for value in (lhs, rhs, 0.0):
-                handle = worker.remote_malloc(worker=worker_id, nbytes=NBYTES)
+                handle = worker.remote_malloc(worker=stage, nbytes=NBYTES)
                 allocations.callback(worker.remote_free, handle)
                 worker.remote_copy_to(handle, _array(value), NBYTES)
                 handles.append(handle)
-            tasks.append((worker_id, _task_args(handles, chip_handle)))
+            tasks.append((stage, _task_args(handles, chip_handle)))
             results.append((handles[2], lhs + rhs))
 
         def parent_orch(orch, _args, cfg):
-            if members:
-                orch.allocate_domain(
-                    name="vector-add-mpi-direct-l3",
-                    members=members,
-                    window_size=1024 * 1024,
-                )
-            for worker_id, task_args in tasks:
-                orch.submit_next_level(remote_handle, task_args, cfg, worker=worker_id)
+            orch.allocate_domain(
+                name="vector-add-mpi-direct-l3",
+                members=members,
+                window_size=1024 * 1024,
+            )
+            for stage, task_args in tasks:
+                orch.submit_next_level(remote_handle, task_args, cfg, worker=stage)
 
         entry = worker.register(parent_orch, kind="orch")
         worker.run(entry)
@@ -154,7 +126,6 @@ def controller(context) -> None:
             worker.remote_copy_from(result, output, NBYTES)
             if bytes(output) != bytes(_array(wanted)):
                 raise AssertionError(f"worker {result.worker_id} vector result mismatch")
-    print("vector_add_mpi_direct_l3 passed")
 
 
 def _check_cleanup_reports(topology: MpiDirectTopology, reports: dict[int, MpiDirectCleanupReport]) -> None:
@@ -183,68 +154,6 @@ def _check_cleanup_reports(topology: MpiDirectTopology, reports: dict[int, MpiDi
             raise AssertionError(f"rank {rank} cleanup did not succeed: {report}")
 
 
-def run(  # noqa: PLR0913 -- mirrors the two-host CLI surface used by the other L4 examples
-    *,
-    local_host: str,
-    remote_host: str,
-    python_executable: str,
-    local_devices: str,
-    remote_devices: str,
-    platform: str = "a2a3",
-    runtime: str = "tensormap_and_ringbuffer",
-    comm_profile: str = "a3-fabric-v1",
-    startup_timeout: float = 180.0,
-    session_timeout: float = 120.0,
-    mpirun_path: str = "mpirun",
-    launcher_family: str = "auto",
-    health_timeout: float | None = None,
-    direct_l2: bool = True,
-) -> int:
-    local_ids = _parse_devices(local_devices, label="local")
-    remote_ids = _parse_devices(remote_devices, label="remote")
-    topology = {
-        "controller_rank": 0,
-        "controller_host": local_host,
-        "startup_timeout_s": float(startup_timeout),
-        "session_timeout_s": float(session_timeout),
-        "heartbeat_interval_s": 1.0,
-        "max_pending_frame_bytes": 64 * 1024 * 1024,
-        "launcher_args": ["-wdir", "/tmp"],
-        "executor_ranks": [
-            {
-                "rank": index + 1,
-                "worker_id": index,
-                "host": host,
-                "platform": platform,
-                "runtime": runtime,
-                "device_ids": list(devices),
-                "comm_profile": comm_profile,
-            }
-            for index, (host, devices) in enumerate(((local_host, local_ids), (remote_host, remote_ids)))
-        ],
-    }
-    if health_timeout is not None:
-        topology["health_timeout_s"] = float(health_timeout)
-    with tempfile.TemporaryDirectory(prefix="simpler-mpi-direct-") as directory:
-        topology_path = Path(directory) / "topology.json"
-        topology_path.write_text(json.dumps(topology), encoding="utf-8")
-        reports: dict[int, MpiDirectCleanupReport] = {}
-        result = run_supervisor(
-            str(topology_path),
-            CONTROLLER_TARGET,
-            mpirun_path=mpirun_path,
-            launcher_family=launcher_family,
-            python_executable=python_executable,
-            cleanup_reports=reports,
-            expand_l2=direct_l2,
-        )
-        if result == 0:
-            launched = expand_l4_mpi_topology(topology)[0] if direct_l2 else topology
-            _check_cleanup_reports(MpiDirectTopology.from_dict(launched), reports)
-            print("vector_add_mpi_direct_l3 cleanup reports passed")
-        return result
-
-
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-host", required=True, help="L4/rank-0 machine address")
@@ -254,25 +163,23 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--remote-devices", default="0,1")
     parser.add_argument("--platform", default="a2a3")
     parser.add_argument("--runtime", default="tensormap_and_ringbuffer")
-    parser.add_argument("--comm-profile", default="a3-fabric-v1")
+    parser.add_argument("--comm-profile", help="Communication profile for the selected platform")
     parser.add_argument("--startup-timeout", type=float, default=180.0)
     parser.add_argument("--session-timeout", type=float, default=120.0)
     parser.add_argument(
         "--health-timeout", type=float, default=None, help="Missing-heartbeat timeout; defaults to --session-timeout"
     )
-    parser.add_argument("--mpirun-path", default="mpirun")
-    parser.add_argument("--launcher-family", choices=("auto", "openmpi", "mpich"), default="auto")
-    parser.add_argument(
-        "--direct-l2",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Run each nested L2 in its own MPI rank (default)",
-    )
     return parser.parse_args()
 
 
 def main() -> int:
-    return run(**vars(_parse_args()))
+    options = _parse_args()
+    program = _build_chip_callable(options.platform, options.runtime)
+    worker, members = make_worker(**vars(options))
+    with worker:
+        run(worker, members, program)
+    print("vector_add_mpi_direct_l3 passed")
+    return 0
 
 
 if __name__ == "__main__":

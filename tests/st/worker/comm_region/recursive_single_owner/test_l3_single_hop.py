@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import pytest
+from simpler import WorkerSpec
 from simpler.worker import Worker
 
 from ._helpers import (
@@ -60,7 +61,10 @@ def test_mpi_endpoint_failure_identifies_one_provider(st_platform, st_device_ids
     require_mpi(native=True, default_mpich=True)
     chip = build_chip_callable(st_platform)
     with Worker(
-        level=3, l2_transport="mpi", device_ids=list(st_device_ids[:2]), platform=st_platform, runtime=_RUNTIME
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids[:2]]),
+        transport="mpi",
+        platform=st_platform,
+        runtime=_RUNTIME,
     ) as worker:
         handle = worker.register(chip)
         worker.init()
@@ -95,10 +99,8 @@ def test_mpi_endpoint_failure_identifies_one_provider(st_platform, st_device_ids
 def _check_l3_lifecycles(st_platform, st_device_ids, transport):
     chip_callable = build_chip_callable(st_platform)
     worker = Worker(
-        level=3,
-        l2_transport=transport,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+        transport=transport or "auto",
         platform=st_platform,
         runtime=_RUNTIME,
     )
@@ -138,7 +140,12 @@ def test_mpi_region_reuses_device_after_host_failure(st_platform, st_device_ids,
     device = int(st_device_ids[0])
     chip = build_chip_callable(st_platform)
     provider = "L3/L2[0]"
-    with Worker(level=3, device_ids=[device], platform=st_platform, runtime=_RUNTIME, l2_transport="mpi") as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]),
+        platform=st_platform,
+        runtime=_RUNTIME,
+        transport="mpi",
+    ) as worker:
         worker.register(chip)
         worker.init()
         releases = _install_release_probe(worker)
@@ -152,7 +159,12 @@ def test_mpi_region_reuses_device_after_host_failure(st_platform, st_device_ids,
             worker.run(worker.register(fail_after_region_commit, kind="orch"))
         _assert_clean_session(worker, next_transaction_id=2, releases=releases)
 
-    with Worker(level=3, device_ids=[device], platform=st_platform, runtime=_RUNTIME, l2_transport="mpi") as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device)]),
+        platform=st_platform,
+        runtime=_RUNTIME,
+        transport="mpi",
+    ) as worker:
         submit = make_l3_submit(worker.register(chip))
         worker.init()
         releases = _install_release_probe(worker)

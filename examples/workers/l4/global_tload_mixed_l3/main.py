@@ -17,7 +17,6 @@ import struct
 from pathlib import Path
 
 from simpler.callable_identity import CallableHandle
-from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -29,7 +28,6 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable
 
 from examples.workers.l4.two_host import make_worker, parse_args
 from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
@@ -41,27 +39,19 @@ WINDOW_SIZE = 4096
 _REMOTE_KEEPALIVE: list[TaskArgs] = []
 
 
-def _add_digest_scalars(task_args: TaskArgs, digest: bytes) -> None:
-    if len(digest) != 32:
-        raise ValueError("inner chip callable digest must be 32 bytes")
-    for offset in range(0, 32, 8):
-        task_args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little"))
-
-
 def _domain_args(domain, local_index: int, chip: CallableHandle) -> TaskArgs:
     args = TaskArgs()
     args.add_scalar(int.from_bytes(domain.ref.owner_instance_id, "little"))
     args.add_scalar(domain.ref.domain_id)
     args.add_scalar(domain.ref.generation)
     args.add_scalar(local_index)
-    _add_digest_scalars(args, chip.digest)
+    args.add_handle(chip)
     return args
 
 
 def _decode_task(orch, args):
     ref = CommDomainRef(args.scalar(0).to_bytes(8, "little"), args.scalar(1), args.scalar(2))
-    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4, 8))
-    return orch.get_domain(ref), args.scalar(3), get_inner_handle(digest.hex())
+    return orch.get_domain(ref), args.scalar(3), args.handle(0)
 
 
 def remote_rank_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
@@ -125,7 +115,7 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
     try:
         nodes = [0, 1]
         chip = worker.register(program)
-        rank_handle = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=nodes)
+        rank_handle = worker.register(REMOTE_ORCH_TARGET, kind="orch", level=3)
         worker.init()
 
         def build_and_run(orch, _args, cfg):

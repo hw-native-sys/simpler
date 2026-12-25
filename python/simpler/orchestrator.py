@@ -88,17 +88,10 @@ def _require_handle(
     targets: tuple[int, ...] = (),
     ccu_bindings: Any = None,
 ) -> tuple[bytes, str, str, tuple[int, ...], ChipCallable | None]:
-    """Validate a submit argument is a registered CallableHandle.
-
-    Raises a clear migration error when the caller still passes a
-    ``ChipCallable`` directly — every chip callable must be registered
-    via ``Worker.register(callable)`` *before* ``init()`` so each chip
-    child can pre-warm it on its own device.
-    """
+    """Validate the handle, its live registration and its authorized targets."""
     if isinstance(callable_or_handle, ChipCallable) or hasattr(callable_or_handle, "buffer_ptr"):
         raise TypeError(
-            f"{kind} now takes a CallableHandle, not a ChipCallable. "
-            "Register the callable before init() via "
+            f"{kind} expects a CallableHandle. Register the ChipCallable via "
             "`handle = worker.register(chip_callable)` and pass `handle` here."
         )
     if not isinstance(callable_or_handle, CallableHandle):
@@ -116,8 +109,6 @@ def _require_handle(
             grant = worker._registration_for(callable_or_handle)
             if grant is not None:
                 return state.digest, state.kind, state.target_namespace, grant.check_submission(kind, targets), chip
-        if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
-            raise ValueError("a targeted Subworker registration requires submit_sub")
         return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids, chip
     if expected_namespace is not None and callable_or_handle.target_namespace != expected_namespace:
         raise TypeError(
@@ -163,7 +154,7 @@ def _with_mpi_host_directions(
 def _reject_remote_sidecar_args(args: object, *, kind: str) -> None:
     _require_data_args(args)
     if isinstance(args, TaskArgs) and _remote_sidecar_for(args) is not None:
-        raise TypeError(f"RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits, not {kind}")
+        raise TypeError(f"RemoteTensorRef is only supported for Direct MPI NEXT_LEVEL submits, not {kind}")
 
 
 def _reject_device_args(args: object, *, kind: str) -> None:
@@ -280,9 +271,7 @@ def _check_domain_initializer_context(worker: Any, api: str) -> None:
             ) from frame.domain_initialization_error
 
 
-def _admit_task_submission(
-    worker: Any = None, handle: CallableHandle | None = None, next_level_ids: Sequence[int] = ()
-) -> None:
+def _admit_task_submission(worker: Any = None, handle: CallableHandle | None = None) -> None:
     """Gate one native task-submission attempt and record possible work in flight.
 
     Direct device control after this point cannot be ordered against it: the
@@ -303,7 +292,7 @@ def _admit_task_submission(
         # A native call may commit before raising. Retain only after all
         # Python checks have passed, including those for the last group member.
         if worker is not None and handle is not None:
-            worker._retain_task_callable(handle, next_level_ids)
+            worker._retain_task_callable(handle)
         frame.has_submitted_task = True
 
 
@@ -311,14 +300,14 @@ def _admit_task_submission(
 def _admit_next_level_submission(worker: Any, handle: CallableHandle, worker_ids: Sequence[int]):
     """Keep scheduler targets available from final admission through native submit."""
     if worker is None or worker.level < 4:
-        _admit_task_submission(worker, handle, worker_ids)
+        _admit_task_submission(worker, handle)
         yield
         return
     with worker._scheduler_admission_lock:
         # Another registration can fail while this task prepares its arguments.
         for worker_id in worker_ids:
             worker._require_child_available(worker_id)
-        _admit_task_submission(worker, handle, worker_ids)
+        _admit_task_submission(worker, handle)
         yield
 
 
@@ -495,7 +484,7 @@ class Orchestrator:
             _validate_remote_sidecar_access(c_args, remote_sidecar)
         else:
             if explicit_remote_sidecar is not None:
-                raise TypeError("RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits")
+                raise TypeError("RemoteTensorRef is only supported for Direct MPI NEXT_LEVEL submits")
             remote_sidecar = None
         worker = self._worker
         ccu_domains = None
@@ -712,7 +701,7 @@ class Orchestrator:
                     raise TypeError("RemoteTensorRef requires a remote target")
         else:
             if has_explicit_remote_sidecar:
-                raise TypeError("RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits")
+                raise TypeError("RemoteTensorRef is only supported for Direct MPI NEXT_LEVEL submits")
             remote_sidecars = None
         if remote_sidecars is not None:
             for c_args, remote_sidecar in zip(c_args_list, remote_sidecars):
@@ -843,9 +832,8 @@ class Orchestrator:
         """Submit a SUB task by registered callable handle.
 
         ``args`` may be omitted for a tag-less task (no dependencies, no outputs).
-        ``worker`` selects a direct local or remote SubWorker. With explicit
-        ``subworker_ids``, pass the declared ID even when a compute child has
-        the same number. Otherwise use the automatically allocated Worker ID.
+        ``worker`` selects a direct SubWorker by topology node or logical ID.
+        Compute children and SubWorkers have separate ID spaces.
         Omit ``worker`` to use the full pool for an unrestricted handle.
         Pass a fresh ``TaskCompletion`` to observe this task before the run ends.
         """

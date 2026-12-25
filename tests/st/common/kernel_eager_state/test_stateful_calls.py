@@ -64,6 +64,7 @@ def _seed_caller_state(lib, stream, allocation, host, nbytes):
 
 
 def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=None, refusal_phase=None):  # noqa: PLR0912, PLR0915 -- one subprocess owns all resources through retirement
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         DataType,
@@ -81,8 +82,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
     target = _compile(platform, runtime, host_controls)
     onboard = not platform.endswith("sim")
     owner = Worker(
-        level=2,
-        device_id=device,
+        WorkerSpec(2, device_id=device),
         platform=platform,
         runtime=runtime,
         **({"workspace_budget_bytes": workspace_budget} if workspace_budget else {}),

@@ -28,7 +28,11 @@ def test_worker_rootinfo_uses_managed_generation(tmp_path, monkeypatch, platform
     monkeypatch.setattr(generation_module.tempfile, "gettempdir", lambda: str(tmp_path))
     simulation_root = tmp_path / "simulation"
     monkeypatch.setattr(worker_module, "_COMM_ROOTINFO_DIR", str(simulation_root))
-    worker = worker_module.Worker(level=3, platform=platform, runtime="tensormap_and_ringbuffer", device_ids=[0])
+    worker = worker_module.Worker(
+        worker_module.WorkerSpec(3, children=[worker_module.WorkerSpec(2, device_id=0)]),
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+    )
     try:
         path = Path(worker._comm_plan_rootinfo_path())
         assert path.name == "rootinfo.bin"
@@ -122,9 +126,14 @@ def test_worker_stops_admission_after_any_rank_failure(monkeypatch, operation):
     from unittest.mock import Mock  # noqa: PLC0415
 
     import simpler.worker as worker_module  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0])
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     worker._worker = SimpleNamespace(
         control_release_domain=Mock(side_effect=RuntimeError("rank failure")),
         control_alloc_domain=Mock(side_effect=RuntimeError("rank failure")),
@@ -164,7 +173,11 @@ def test_confirmed_abort_clears_only_its_allocation_failure(monkeypatch, sticky,
 
     import simpler.worker as module  # noqa: PLC0415
 
-    worker = module.Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0])
+    worker = module.Worker(
+        module.WorkerSpec(3, children=[module.WorkerSpec(2, device_id=0)]),
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     worker._worker = SimpleNamespace(
         control_alloc_domain=Mock(side_effect=RuntimeError("allocation failure")),
         control_release_domain=Mock(side_effect=RuntimeError("abort failure") if abort_fails else None),
@@ -228,9 +241,14 @@ def test_invalid_generation_layout_is_rejected_before_creation(tmp_path):
 def test_partial_init_generation_failure_remains_retryable(monkeypatch):
     from unittest.mock import Mock  # noqa: PLC0415
 
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0])
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     close_generation = Mock(side_effect=[OSError("unlink denied"), None])
     worker._comm_generation = Mock(close=close_generation)
     teardown = worker._teardown_worker_tree
@@ -250,9 +268,14 @@ def test_bootstrap_failure_stops_domain_admission(monkeypatch):
     from unittest.mock import Mock  # noqa: PLC0415
 
     import simpler.worker as worker_module  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0])
+    worker = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform="a2a3",
+        runtime="tensormap_and_ringbuffer",
+    )
     bootstrap = Mock(side_effect=RuntimeError("bootstrap failed"))
     worker._worker = SimpleNamespace(control_comm_init=bootstrap)
     monkeypatch.setattr(worker, "_comm_plan_rootinfo_path", lambda: "/tmp/test-bootstrap.bin")

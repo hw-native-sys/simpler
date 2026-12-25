@@ -14,10 +14,9 @@ import struct
 import sys
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.remote_l3_protocol import ControlName
-from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_chip_callable
 from simpler_setup.hardware import verify_l2_transport
@@ -43,12 +42,10 @@ def _payload_request(members):
 @pytest.mark.parametrize("cached", [pytest.param(False, marks=pytest.mark.manual(["a2a3", "a5"])), True])
 def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, cached):
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
-        l2_transport="mailbox",
+        transport="mailbox",
     )
     chip = worker.register(build_chip_callable(st_platform))
     request = _payload_request([0])
@@ -113,12 +110,10 @@ def test_retained_domain_submits_cached_l2_work_before_activation(st_platform, s
     if transport == "mpi":
         require_mpi(native=True, default_mpich=True)
     with Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
-        l2_transport=transport,
+        transport=transport,
     ) as worker:
         chip = worker.register(build_chip_callable(st_platform))
         worker.init()
@@ -165,12 +160,10 @@ def test_retained_domain_submits_cached_l2_work_before_activation(st_platform, s
 def test_global_release_waits_only_for_a_participating_l2(st_platform, st_device_ids, require_mpi, monkeypatch, target):
     require_mpi(native=True, default_mpich=True)
     with Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids]),
         platform=st_platform,
         runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids],
-        num_sub_workers=0,
-        l2_transport="mpi",
+        transport="mpi",
     ) as worker:
         chip = worker.register(build_chip_callable(st_platform))
         worker.init()
@@ -237,7 +230,11 @@ def test_mpi_retained_domain_reaches_chip_in_second_run(st_platform, st_device_i
         buffers=[CommBufferSpec("payload", "float32", _NUMEL, _NBYTES)],
         retain_after_run=True,
     )
-    with Worker(level=3, platform=st_platform, runtime=_RUNTIME, device_ids=st_device_ids) as worker:
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=d) for d in st_device_ids]),
+        platform=st_platform,
+        runtime=_RUNTIME,
+    ) as worker:
         chip = worker.register(build_chip_callable(st_platform))
         worker.init()
         verify_l2_transport(worker, None, 1)
@@ -281,10 +278,8 @@ def test_mpi_retained_domain_reaches_chip_in_second_run(st_platform, st_device_i
         worker.release_buffer(output)
 
 
-def _forward_retained_domain(orch, args, cfg, chip=None):
-    if chip is None:
-        digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(1, 5))
-        chip = get_inner_handle(digest.hex())
+def _forward_retained_domain(orch, args, cfg):
+    chip = args.handle(0)
     payload = orch.get_global_domain(int(args.scalar(0)))[0].buffers["payload"]
     chip_args = TaskArgs()
     chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
@@ -297,24 +292,7 @@ def _forward_retained_domain(orch, args, cfg, chip=None):
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_device_ids):
-    with Worker(level=4, num_sub_workers=0) as worker:
-        child = Worker(
-            level=3,
-            platform=st_platform,
-            runtime=_RUNTIME,
-            device_ids=[int(st_device_ids[0])],
-            num_sub_workers=0,
-            comm_profile="sim",
-        )
-        callable_obj = build_chip_callable(st_platform)
-        chip = child.register(callable_obj)
-        node = worker.add_worker(child)
-        worker.register(callable_obj)
-
-        def forward(orch, args, cfg):
-            _forward_retained_domain(orch, args, cfg, chip)
-
-        _check_l4_retained_domain(worker, node, worker.register(forward))
+    _check_l4_retained_domain(st_platform, st_device_ids[0], "mailbox")
 
 
 @pytest.mark.platforms(["a2a3sim"])
@@ -323,15 +301,20 @@ def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_devi
 @pytest.mark.direct_mpi
 def test_l4_mpi_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    deployment = {"children": [{"platform": st_platform, "runtime": _RUNTIME, "device_ids": st_device_ids}]}
-    with Worker(level=4, deployment=deployment) as worker:
-        chip = worker.register(build_chip_callable(st_platform))
-        forward = worker.register(RemoteCallable(f"{__name__}:_forward_retained_domain"), workers=[0])
-        _check_l4_retained_domain(worker, 0, forward, digest=bytes(chip.digest))
+    _check_l4_retained_domain(st_platform, st_device_ids[0], "mpi")
 
 
-def _check_l4_retained_domain(worker, node, forward_handle, *, digest=None):
-    request = _payload_request([(node, 0)])
+def _check_l4_retained_domain(platform, device, transport):
+    stage = WorkerSpec(3, name="stage", children=[WorkerSpec(2, device_id=int(device))])
+    with Worker(WorkerSpec(4, children=[stage]), platform=platform, runtime=_RUNTIME, transport=transport) as worker:
+        ref = worker.child("stage")
+        chip = ref.register(build_chip_callable(platform))
+        forward = ref.register(_forward_retained_domain, kind="orch")
+        _exercise_l4_reuse(worker, chip, forward)
+
+
+def _exercise_l4_reuse(worker, chip, forward_handle):
+    request = _payload_request([(0, 0)])
     saved = []
     worker.init()
     output = worker.create_buffer(_NBYTES)
@@ -351,10 +334,8 @@ def _check_l4_retained_domain(worker, node, forward_handle, *, digest=None):
         args = TaskArgs()
         args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(domain.domain_id)
-        if digest is not None:
-            for offset in range(0, len(digest), 8):
-                args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little"))
-        orch.submit_next_level(forward_handle, args, cfg, worker=node)
+        args.add_handle(chip)
+        orch.submit_next_level(forward_handle, args, cfg, worker=0)
         domain.release()
         assert domain.released and not domain.freed
 

@@ -170,6 +170,7 @@ def _submit_frame(frame, contexts, runs, refusals):
 def run(runtime, device, bridge_path, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
+    from simpler import WorkerSpec  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     reference = _helpers()
@@ -184,7 +185,7 @@ def run(runtime, device, bridge_path, *, platform="a2a3"):
     retired = False
     try:
         contexts.create()
-        worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
         capsule["worker"] = worker
         handle = worker.register(reference._compile(runtime, platform=platform))
         capsule["callable"] = handle

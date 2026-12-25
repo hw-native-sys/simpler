@@ -34,9 +34,8 @@ from simpler.buffer import (
     remote_sidecar_tensor,
     wrap_vmm_window,
 )
-from simpler.callable_identity import build_python_serialized_descriptor, compute_callable_hashid, hashid_to_digest
 from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs
-from simpler.worker import RunHandle, Worker, _Lifecycle, _pack_py_callable_payload, _RunResources, _SharedExclusiveLock
+from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources, _SharedExclusiveLock
 
 
 def _manifest(**extra):
@@ -167,181 +166,6 @@ def test_mpi_subtree_uses_remaining_budget(monkeypatch, expiry, prepared, commit
         (native.remote_unregister, released),
     ):
         assert [(call.args[0], call.args[-1]) for call in command.call_args_list] == [(slot, digest) for slot in slots]
-
-
-@pytest.mark.parametrize("startup", [True, False])
-def test_inner_chip_checks_deadline_between_l2_targets(monkeypatch, startup):
-    now = 9.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
-    parent = Worker(level=4, platform="a2a3sim", deployment={"children": [{"device_ids": [0, 1]}]})
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"x", children=[])
-    digest = parent.register(chip).digest
-    payload = parent._mpi_chip_payload(parent._mpi_direct_worker_specs[0], digest)
-    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
-    kind = wire.CallableKind.CHIP_CALLABLE
-    register = wire.encode_register_callable_command(registry, kind, digest, 1, payload, startup=startup)
-    reference = wire.encode_digest_callable_command(registry, kind, digest)
-    worker = Worker(level=3, platform="a2a3sim", device_ids=[0, 1], l2_transport="mpi")
-    worker._startup_deadline = 10.0
-    worker._lifecycle = _Lifecycle.READY
-    native = Mock()
-    worker._worker = native
-    ok = SimpleNamespace(ok=True)
-
-    def acknowledge(*args):
-        nonlocal now
-        now = 11.0
-        return ok
-
-    native.remote_prepare_register.side_effect = acknowledge
-    native.remote_commit_register.return_value = native.remote_abort_register.return_value = ok
-    native.remote_unregister.return_value = ok
-    prepare, commit, release = _registration_controls(
-        monkeypatch, worker, register, reference, runtime="tensormap_and_ringbuffer"
-    )
-    assert prepare.args[-2] == release.args[-2] == 0
-    if startup:
-        assert commit.args[-2] != 0 and "startup deadline" in commit.args[-1]
-        native.remote_prepare_register.assert_called_once()
-        native.remote_commit_register.assert_not_called()
-        native.remote_abort_register.assert_called_once_with(0, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
-        native.remote_unregister.assert_not_called()
-    else:
-        assert commit.args[-2] == 0
-        assert native.remote_commit_register.call_count == native.remote_unregister.call_count == 2
-    assert not worker._identity_registry
-
-
-@pytest.mark.parametrize("startup", [True, False])
-def test_inner_python_commit_after_startup_deadline(monkeypatch, startup):
-    worker = Worker(level=3, platform="a2a3sim", num_sub_workers=1)
-    worker._startup_deadline = 10.0
-    worker._lifecycle = _Lifecycle.READY
-    native = Mock()
-    worker._worker = native
-    native.broadcast_control_all.return_value = [SimpleNamespace(ok=True)]
-    payload = _pack_py_callable_payload(lambda: None)
-    digest = hashid_to_digest(compute_callable_hashid(build_python_serialized_descriptor(payload)))
-    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
-    kind = wire.CallableKind.PYTHON_SERIALIZED
-    register = wire.encode_register_callable_command(registry, kind, digest, 1, payload, startup=startup)
-    reference = wire.encode_digest_callable_command(registry, kind, digest)
-    now = 9.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
-
-    def expire():
-        nonlocal now
-        now = 11.0
-
-    prepare, commit, release = _registration_controls(
-        monkeypatch, worker, register, reference, before_commit=expire, mpi_nested_python_subworkers=True
-    )
-    assert prepare.args[-2] == release.args[-2] == 0
-    if startup:
-        assert commit.args[-2] != 0 and "startup deadline" in commit.args[-1]
-        native.broadcast_control_all.assert_not_called()
-    else:
-        assert commit.args[-2] == 0
-        assert native.broadcast_control_all.call_count == 2
-    assert not worker._identity_registry
-
-
-@pytest.mark.parametrize("duplicate_committed", [False, True])
-def test_nested_python_register_rollback_preserves_previous_registration(monkeypatch, duplicate_committed):
-    payload = _pack_py_callable_payload(lambda: None)
-    digest = hashid_to_digest(compute_callable_hashid(build_python_serialized_descriptor(payload)))
-    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
-    kind = wire.CallableKind.PYTHON_SERIALIZED
-    reference = wire.encode_digest_callable_command(registry, kind, digest)
-    register = wire.encode_register_callable_command(registry, kind, digest, 1, payload)
-    operations = [
-        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
-        (wire.ControlName.COMMIT_REGISTER_CALLABLE, reference),
-        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
-    ]
-    if duplicate_committed:
-        operations.append((wire.ControlName.COMMIT_REGISTER_CALLABLE, reference))
-    operations.append((wire.ControlName.UNREGISTER_CALLABLE, reference))
-    requests = iter(
-        [
-            SimpleNamespace(header=wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), payload=(name, payload))
-            for seq, (name, payload) in enumerate(operations, 1)
-        ]
-        + [SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0))]
-    )
-    first, duplicate = object(), object()
-    worker = Mock(level=3)
-    worker._register_child_mpi_python.side_effect = [first, duplicate]
-    replies = Mock()
-    monkeypatch.setattr(remote_l3_session, "_publish_inner_handle", Mock())
-    monkeypatch.setattr(remote_l3_session, "_unpublish_inner_handle", Mock())
-    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_control",
-        lambda command: SimpleNamespace(control_name=command[0], command_bytes=command[1], control_version=1),
-    )
-    remote_l3_session._run_command_loop(
-        Mock(receive_frame=requests.__next__), _manifest(mpi_nested_python_subworkers=True), worker
-    )
-
-    assert replies.call_count == len(operations)
-    assert all(reply.args[-2] == 0 for reply in replies.call_args_list)
-    if duplicate_committed:
-        worker.unregister.assert_called_once_with(duplicate)
-    else:
-        worker.unregister.assert_not_called()
-
-
-@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
-def test_inner_chip_unregister_reports_l2_cleanup_failure(monkeypatch, transport):
-    worker = Worker(level=3, platform="a2a3sim", device_ids=[0], l2_transport=transport)
-    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-    handle = worker.register(chip)
-    native = Mock()
-    native.remote_unregister.return_value = SimpleNamespace(ok=False, error_message="L2 unregister failed")
-    native.broadcast_unregister_all.return_value = ["L2 unregister failed"]
-    worker._worker = native
-    worker._lifecycle = _Lifecycle.READY
-    kind = wire.CallableKind.CHIP_CALLABLE
-    command = wire.encode_digest_callable_command(wire.RemoteRegistryTarget.INNER_L3_WORKER, kind, handle.digest)
-    payload = struct.pack("<III", wire.ControlName.UNREGISTER_CALLABLE, 1, len(command)) + command
-
-    replies = Mock()
-
-    def requests():
-        assert remote_l3_session.get_inner_handle(handle.hashid) is handle
-        yield wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1), payload)
-        if transport == "mpi":
-            native.remote_unregister.assert_called_once_with(0, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", handle.digest)
-        else:
-            native.broadcast_unregister_all.assert_called_once_with(handle.digest)
-        replies.assert_called_once()
-        assert "REGISTER_CLEANUP_UNCERTAIN" in replies.call_args.args[-1]
-        assert replies.call_args.args[-2] != 0
-        # SHUTDOWN clears the entire session registry.
-        with pytest.raises(KeyError, match="is not installed"):
-            remote_l3_session.get_inner_handle(handle.hashid)
-        with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-            worker._register_child_chip(chip, digest=handle.digest)
-        yield wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0), b"")
-
-    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
-    remote_l3_session._publish_inner_handle(handle.digest, handle)
-    remote_l3_session._run_command_loop(
-        Mock(receive_frame=requests().__next__), _manifest(), worker, {(kind, handle.digest): handle}
-    )
-
-
-@pytest.mark.parametrize("malformed_payload", [True, False])
-def test_prepare_nested_serialized_callable_rejects_invalid_descriptor(malformed_payload):
-    valid_payload = _pack_py_callable_payload(lambda: None)
-    payload = b"callable" if malformed_payload else valid_payload
-    command = wire.encode_register_callable_command(
-        wire.RemoteRegistryTarget.INNER_L3_WORKER, wire.CallableKind.PYTHON_SERIALIZED, bytes(32), 1, payload
-    )
-    with pytest.raises(ValueError, match="payload too small" if malformed_payload else "canonical descriptor"):
-        remote_l3_session._prepare_register_callable(command, _manifest(mpi_nested_python_subworkers=True))
 
 
 @pytest.mark.parametrize("command_fails", [False, True])
@@ -510,13 +334,13 @@ def test_cancel_before_task_skips_callback_and_next_sequence_runs(monkeypatch):
     def record_entry(_orch, args, _config):
         entries.append(args.scalar(0))
 
-    with Worker(level=3, num_sub_workers=1) as worker:
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as worker:
         worker.init()
         remote_l3_session._run_command_loop(
             Mock(receive_frame=frames.__next__, send_frame=send),
             _manifest(),
             worker,
-            manifest_dispatch_registry={digest: record_entry},
+            dispatch_registry={digest: record_entry},
             cancellation=session,
         )
     assert replies == [(9, 108), (10, 0)]
@@ -564,7 +388,7 @@ def test_inline_backings_close_independently_after_the_run_releases_its_args(mon
             raise RuntimeError("original graph error 106")
 
     close_result = pytest.raises(RuntimeError, match="inline close failed") if abandon else contextlib.nullcontext()
-    with close_result, Worker(level=3, num_sub_workers=1) as worker:
+    with close_result, Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as worker:
         worker.init()
         if abandon:
             monkeypatch.setattr(worker._orch, "_fail_run_submission", Mock(side_effect=MemoryError()))
@@ -572,7 +396,7 @@ def test_inline_backings_close_independently_after_the_run_releases_its_args(mon
             Mock(receive_frame=frames.__next__, send_frame=send),
             _manifest(),
             worker,
-            manifest_dispatch_registry={digest: graph},
+            dispatch_registry={digest: graph},
         )
         assert len(replies) == 1
         if abandon:
@@ -608,7 +432,7 @@ def test_abandoned_child_keeps_import_mapping_until_native_teardown():
             name.encode(),
         )
         with contextlib.closing(SharedMemoryAttachment.from_name(name)) as mapping:
-            with Worker(level=3, num_sub_workers=0) as worker:
+            with Worker(WorkerSpec(3)) as worker:
                 native = Mock()
                 worker._worker = native
                 worker._lifecycle = _Lifecycle.READY
@@ -895,7 +719,7 @@ def test_session_cleanup_after_device_free_failure(monkeypatch, failure):
         RuntimeBuilder(platform="a2a3sim").get_binaries("tensormap_and_ringbuffer")
     except FileNotFoundError as exc:
         pytest.skip(f"a2a3sim runtime binaries unavailable: {exc}")
-    with Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0) as worker:
+    with Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer") as worker:
         worker.init()
         baseline = worker.committed_device_memory()
         chip = worker._chip_worker

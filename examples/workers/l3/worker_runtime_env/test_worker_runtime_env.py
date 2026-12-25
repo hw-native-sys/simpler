@@ -26,5 +26,5 @@ from .main import run
 def test_worker_runtime_env(st_platform, st_device_ids, require_mpi, transport):
     if transport is None:
         require_mpi(native=True, default_mpich=True)
-    rc = run(st_platform, int(st_device_ids[0]), l2_transport=transport)
+    rc = run(st_platform, int(st_device_ids[0]), transport=transport or "auto")
     assert rc == 0

@@ -22,9 +22,9 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV
 from simpler.task_interface import TaskArgs, TaskCompletion
-from simpler.worker import Worker
 
 from examples.workers.l4.direct_mpi_tasks.main import observe, task_args, transfer
 
@@ -229,17 +229,13 @@ def test_explicit_subworker_ids_route_scoped_and_unrestricted_calls(tmp_path, le
     def record_pid(args):
         (tmp_path / str(args.scalar(0))).write_text(str(os.getpid()))
 
-    with Worker(
-        level=level,
-        subworker_ids=[15, 0, 8],
-        l2_transport="mailbox" if level == 3 else None,
-    ) as worker:
-        with pytest.raises(ValueError, match="direct Subworker IDs"):
-            worker.register(record_pid, workers=[1])
-        selected = worker.register(record_pid, workers=[15])
-        all_workers = worker.register(record_pid)
+    cpus = [WorkerSpec(kind="sub", worker_id=i) for i in (15, 0, 8)]
+    with Worker(WorkerSpec(level, children=cpus), transport="mailbox") as worker:
+        children = worker.topology.subworkers
+        selected = worker.register(record_pid, children=children[:1])
+        all_workers = worker.register(record_pid, kind="sub")
         worker.init()
-        pair = worker.register(record_pid, workers=[0, 8])
+        pair = worker.register(record_pid, children=children[1:])
 
         def graph(orch, _args, _config):
             def submit(handle, output, target=None):
@@ -266,11 +262,11 @@ def test_explicit_subworker_ids_route_scoped_and_unrestricted_calls(tmp_path, le
 @pytest.mark.direct_mpi
 def test_a5_mpi_host_failure_identifies_the_target(require_mpi):
     require_mpi(native=True, default_mpich=True)
-    deployment = {"children": [{"device_ids": [0]}]}
-    with Worker(
-        level=4, platform="a5sim", runtime="host_build_graph", deployment=deployment, subworker_ids=[17]
-    ) as worker:
-        handle = worker.register(transfer, workers=[17])
+    spec = WorkerSpec(
+        4, children=[WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), WorkerSpec(kind="sub", worker_id=17)]
+    )
+    with Worker(spec, platform="a5sim", runtime="host_build_graph", transport="mpi") as worker:
+        handle = worker.register(transfer, children=worker.topology.subworkers)
         worker.init()
         done = TaskCompletion()
 
@@ -291,22 +287,23 @@ def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote):
         pytest.importorskip("mpi4py")
         if not (shutil.which("mpirun") or shutil.which("mpiexec")):
             pytest.skip("MPI launcher unavailable")
-    deployment = {"children": [{"device_ids": [0]}, {"role": "subworker"}]} if remote else None
-    first = 2 if remote else 0
+    cpus = [WorkerSpec(kind="sub", worker_id=i) for i in (2, 3, 1)[: 3 if remote else 2]]
+    first = 2
     gate, entered = tmp_path / "gate", tmp_path / "entered"
     for path in (gate, entered):
         os.mkfifo(path)
     with (
-        Worker(level=4, platform="a2a3sim", num_sub_workers=2, deployment=deployment) as worker,
+        Worker(WorkerSpec(4, children=cpus), platform="a2a3sim", transport="mpi" if remote else "mailbox") as worker,
         os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
         os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
     ):
-        handle = worker.register(transfer)
+        children = worker.topology.subworkers
+        handle = worker.register(transfer, kind="sub")
         with pytest.raises(ValueError):
-            worker.register(transfer, workers=[first, first])
-        selected = worker.register(transfer, workers=[first])
+            worker.register(transfer, children=[children[0], children[0]])
+        selected = worker.register(transfer, children=children[:1])
         worker.init()
-        fast_handle = worker.register(transfer, workers=[first + 1])
+        fast_handle = worker.register(transfer, children=children[1:2])
 
         def run(orch, _args, _config):
             def submit(target, name, value, fn=handle, **params):

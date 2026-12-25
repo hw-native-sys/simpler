@@ -36,8 +36,8 @@ from typing import Any
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import ChipCallable
-from simpler.worker import Worker
 
 SIM_PLATFORM = "a2a3sim"
 SIM_RUNTIME = "tensormap_and_ringbuffer"
@@ -363,12 +363,16 @@ def fake_chip_l3(
     """
     install_fake_chip(monkeypatch, script=script, register_error=register_error)
     worker = Worker(
-        level=3,
-        l2_transport="mailbox",
-        device_ids=list(device_ids),
+        WorkerSpec(
+            3,
+            children=[
+                *(WorkerSpec(2, device_id=i) for i in device_ids),
+                *(WorkerSpec(kind="sub") for _ in range(num_sub_workers)),
+            ],
+        ),
+        transport="mailbox",
         platform=SIM_PLATFORM,
         runtime=SIM_RUNTIME,
-        num_sub_workers=num_sub_workers,
         startup_timeout_s=startup_timeout_s,
         **worker_kwargs,
     )

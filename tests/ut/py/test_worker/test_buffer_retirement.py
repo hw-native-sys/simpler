@@ -53,7 +53,9 @@ def _owner(monkeypatch, level):
             yield owner
     else:
         install_fake_chip(monkeypatch)
-        owner = worker_module.Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        owner = worker_module.Worker(
+            worker_module.WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer"
+        )
         try:
             owner.init()
             yield owner

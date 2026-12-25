@@ -48,14 +48,14 @@ def _check_stored_plan(events, read_rc, text):
 def _check(device, output, mode):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: F401, PLC0415
-    from simpler import task_interface  # noqa: PLC0415
+    from simpler import WorkerSpec, task_interface  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     example = runpy.run_path(str(_EXAMPLE))
 
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    worker = Worker(level=2, device_id=device, platform="a5", runtime="host_build_graph")
+    worker = Worker(WorkerSpec(2, device_id=device), platform="a5", runtime="host_build_graph")
     logging.getLogger("simpler").setLevel(logging.INFO)
     logger = Path(task_interface._bind_host_log_session_directory()) / f"host.{os.getpid()}.log"
     entered, notify = os.pipe()

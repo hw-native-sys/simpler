@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 from _task_interface import _decode_buffer_descriptor_wire, _encode_buffer_descriptor_wire
+from simpler import WorkerSpec
 from simpler.buffer import AccessMode, re_export
 from simpler.task_interface import (
     ArgDirection,
@@ -27,7 +28,7 @@ from simpler.worker import RunHandle, Worker, _Lifecycle
 
 @pytest.fixture
 def mapped_worker():
-    worker = Worker(level=2, platform="a5", runtime="tensormap_and_ringbuffer")
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a5", runtime="tensormap_and_ringbuffer")
     worker._lifecycle = _Lifecycle.READY
     worker._chip_worker = SimpleNamespace(
         _validate_execution_context=lambda: None,
@@ -277,7 +278,7 @@ def test_descriptor_mutation_and_wrong_context_rejected(mapped_worker):
     with pytest.raises(ValueError, match="descriptor"):
         mapped_worker._chip_import_registry.host_mappings.acquire(1, input_args(buffer))
     buffer.nbytes = 64
-    other = Worker(level=2)
+    other = Worker(WorkerSpec(2, device_id=0))
     try:
         with pytest.raises(ValueError, match="owning L2"):
             other._materialize_l2_args(original)

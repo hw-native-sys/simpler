@@ -35,7 +35,7 @@ bool wait_for_release(const std::string &directory) {
 }
 }  // namespace
 
-// The simulator receives a NUL-terminated FIFO directory for Prefill and an empty string for Decode.
+// A nonempty FIFO directory gates the kernel until release. An empty string lets it run immediately.
 extern "C" void kernel_entry(int64_t *args) {
     const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
     const auto &control = *reinterpret_cast<const Tensor *>(args[1]);

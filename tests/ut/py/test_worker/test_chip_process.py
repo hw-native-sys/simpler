@@ -18,10 +18,10 @@ from time import monotonic
 from unittest.mock import Mock, call
 
 import pytest
-from simpler import RuntimeEnv, chip_process
+import simpler.worker as worker_mod
+from simpler import RuntimeEnv, Worker, WorkerSpec, chip_process
 from simpler._runtime_env import pack_runtime_env, unpack_runtime_env
 from simpler.chip_process import launch_chip
-from simpler.worker import Worker
 
 from ._harness import TEST_WALL_BUDGET_S, chip_callable, hard_timeout
 
@@ -74,11 +74,9 @@ def test_exec_child_uses_parent_import_order(monkeypatch, tmp_path):
     monkeypatch.setattr(Worker, "_uses_exec_chip", lambda _worker: True)
     monkeypatch.setattr(Worker, "_launch_chip_process", launch_without_site)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=0,
         startup_timeout_s=30,
     )
@@ -115,11 +113,9 @@ def test_exec_startup_failure_reaps_created_chip(monkeypatch, child_bootstrap):
 
     monkeypatch.setattr(Worker, "_launch_chip_process", launch_with_failure)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=0,
         startup_timeout_s=30,
     )
@@ -138,43 +134,39 @@ def test_exec_startup_failure_reaps_created_chip(monkeypatch, child_bootstrap):
                     os.waitpid(pid, 0)
 
 
-def test_bootstrap_bad_digest_rolls_back_before_ready(monkeypatch):
-    def corrupt(worker, index, device_id, snapshots, log_level, deadline):
-        snapshots = [
-            (bytes(32), target, count, kind, namespace) for _digest, target, count, kind, namespace in snapshots
-        ]
-        return launch_chip(worker, index, device_id, snapshots, log_level, deadline)
+def test_initial_chip_registration_bad_digest_rolls_back_before_ready(monkeypatch):
+    send = worker_mod._Worker.broadcast_control_all
 
-    monkeypatch.setattr(Worker, "_launch_chip_process", corrupt)
-    worker = Worker(
-        level=3,
+    def corrupt(native, pool, command, payload, digest, **kwargs):
+        if command == worker_mod._CTRL_REGISTER:
+            digest = bytes(32)
+        return send(native, pool, command, payload, digest, **kwargs)
+
+    monkeypatch.setattr(Worker, "_uses_exec_chip", lambda _worker: True)
+    monkeypatch.setattr(worker_mod._Worker, "broadcast_control_all", corrupt)
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=4096,
         startup_timeout_s=30,
-    )
-    worker.register(chip_callable())
-    try:
+    ) as worker:
+        worker.register(chip_callable())
         with pytest.raises(RuntimeError, match="HASHID_DESCRIPTOR_MISMATCH"):
             worker.init()
-    finally:
-        worker.close()
-    assert not worker._chip_pids
+        assert not worker._chip_pids
 
 
 def test_expired_bootstrap_rejects_without_initializing_chip(monkeypatch):
-    def expired(worker, index, device_id, snapshots, log_level, deadline):
-        return launch_chip(worker, index, device_id, snapshots, log_level, monotonic() - 1)
+    def expired(worker, index, device_id, log_level, deadline):
+        return launch_chip(worker, index, device_id, log_level, monotonic() - 1)
 
     monkeypatch.setattr(Worker, "_launch_chip_process", expired)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=0,
         startup_timeout_s=30,
     )
@@ -190,11 +182,9 @@ def test_chip_killed_after_ready_is_reaped_by_existing_close(monkeypatch):
     monkeypatch.setattr(Worker, "_uses_exec_chip", lambda _worker: True)
     monkeypatch.setattr(Worker, "_launch_chip_process", launch_chip)
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
         platform="a5sim",
         runtime="tensormap_and_ringbuffer",
-        device_ids=[0],
-        num_sub_workers=0,
         heap_ring_size=4096,
         startup_timeout_s=30,
     )
@@ -256,7 +246,7 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
 
     monkeypatch.setattr(chip_process, "launch_chip", lambda *_: 123)
     monkeypatch.setattr(os, "fork", lambda: 456)
-    worker = Worker(level=3, platform=platform, runtime=runtime, device_ids=[0], num_sub_workers=0)
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform=platform, runtime=runtime)
     import simpler.worker as worker_module  # noqa: PLC0415
 
     worker._is_startup_root = True
@@ -265,7 +255,7 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
     monkeypatch.setattr(worker_module, "_a5_l2_initialized", True)
     worker._exec_chip = worker._uses_exec_chip()
     assert worker._exec_chip is exec_chip
-    assert worker._launch_chip_process(0, 0, [], 25, monotonic() + 30) == (123 if exec_chip else 456)
+    assert worker._launch_chip_process(0, 0, 25, monotonic() + 30) == (123 if exec_chip else 456)
     worker._is_startup_root = False
     assert not worker._uses_exec_chip()
 
@@ -273,25 +263,12 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
 def test_invalid_direct_a5_device_keeps_l3_fork(monkeypatch):
     import simpler.worker as worker_module  # noqa: PLC0415
 
-    from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
-
-    bins = RuntimeBinaries(
-        host_path=Path("host.so"),
-        aicpu_path=Path("aicpu.so"),
-        aicore_path=Path("aicore.o"),
-    )
     monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
-    monkeypatch.setattr(
-        "simpler_setup.runtime_builder.RuntimeBuilder",
-        lambda _platform: Mock(get_binaries=Mock(return_value=bins)),
-    )
-    runtime = "tensormap_and_ringbuffer"
-    direct = Worker(level=2, platform="a5", runtime=runtime, device_id=-1)
-    try:
-        with pytest.raises(RuntimeError, match="non-negative device_id"):
-            direct.init()
-    finally:
-        direct.close()
+    with pytest.raises(ValueError, match="device_id"):
+        WorkerSpec(2, device_id=-1)
 
-    hierarchical = Worker(level=3, platform="a5", runtime=runtime, device_ids=[0])
+    hierarchical = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="a5", runtime="tensormap_and_ringbuffer"
+    )
+    hierarchical._is_startup_root = True
     assert not hierarchical._uses_exec_chip()

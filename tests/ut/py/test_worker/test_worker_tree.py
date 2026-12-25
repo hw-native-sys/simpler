@@ -222,7 +222,7 @@ def test_sparse_tree_uses_the_declared_device_owners():
             assert scheduler._disable_pgo
             assert scheduler._config["collect_across_runs"]
             assert scheduler._startup_timeout_s == 25
-            assert scheduler._remote_session_timeout_s() == 13
+            assert scheduler._config["session_timeout_s"] == 13
             assert scheduler._config["heap_ring_size"] == 1 << 20
             assert scheduler._config["platform"] == "a5sim"
             assert scheduler._config["runtime"] == "host_build_graph"
@@ -235,16 +235,6 @@ def test_a5_hbg_mpi_tree_uses_root_calendar_policy():
     with Worker(spec, platform="a5sim", runtime="host_build_graph", transport="mpi", disable_pgo=True) as worker:
         assert worker._owned_mpi_launch is not None
         assert worker._owned_mpi_launch.topology.controller_disable_pgo
-
-
-def test_declared_trees_cannot_be_extended_or_attached():
-    node = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
-    with Worker(WorkerSpec(4, children=[node])) as parent, Worker(level=3) as child:
-        with pytest.raises(ValueError, match="fixed"):
-            parent.add_worker(child)
-    with Worker(level=4) as parent, Worker(node) as child:
-        with pytest.raises(ValueError, match="fixed"):
-            parent.add_worker(child)
 
 
 @pytest.mark.parametrize("level", [2, 3, 6])

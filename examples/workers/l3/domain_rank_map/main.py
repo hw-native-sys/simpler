@@ -37,6 +37,7 @@ import sys
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler import WorkerSpec
 from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
@@ -124,7 +125,7 @@ def _add_domain_scratch(args: TaskArgs, handle: CommDomainHandle, rank: int) -> 
     args.add_domain_context(handle, rank)
 
 
-def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None) -> int:
+def run(platform: str, device_ids: list[int], *, transport: str = "auto") -> int:
     print(f"[domain_rank_map] platform={platform} devices={device_ids}")
     host_inputs = {
         worker_idx: torch.tensor(
@@ -139,12 +140,10 @@ def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None
     }
 
     worker = Worker(
-        level=3,
-        l2_transport=l2_transport,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
+        transport=transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
     )
     print("[domain_rank_map] compiling communication kernel...")
     allreduce_handle = worker.register(build_allreduce_callable(platform))
@@ -233,7 +232,7 @@ def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None
     try:
         print("[domain_rank_map] init worker...")
         worker.init()
-        verify_l2_transport(worker, l2_transport, len(device_ids), platform=platform)
+        verify_l2_transport(worker, transport, len(device_ids), platform=platform)
 
         print("[domain_rank_map] verifying domain rank map...")
         verify_entry = worker.register(verify_orch_fn, kind="orch")
@@ -270,12 +269,15 @@ def main() -> int:
     parser.add_argument("-p", "--platform", required=True, choices=["a2a3sim", "a2a3"])
     parser.add_argument("-d", "--device", default="0-2", help="Device range, e.g. '0-2'. Three chips required.")
     parser.add_argument(
-        "--l2-transport", choices=["mailbox", "mpi"], help="Override automatic A2 mailbox / A3 MPI selection."
+        "--transport",
+        choices=["auto", "mailbox", "mpi"],
+        default="auto",
+        help="Override automatic A2 mailbox / A3 MPI selection.",
     )
     cli = parser.parse_args()
     devices = parse_device_range(cli.device)
-    transport = fabric_transport(cli.platform, devices, cli.l2_transport)
-    return run(cli.platform, devices, l2_transport=transport)
+    transport = fabric_transport(cli.platform, devices, cli.transport)
+    return run(cli.platform, devices, transport=transport)
 
 
 if __name__ == "__main__":

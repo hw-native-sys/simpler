@@ -54,7 +54,7 @@ def consumer(monkeypatch):
             return 17
 
     class Worker:
-        def __init__(self, *, runtime, **kwargs):
+        def __init__(self, spec, *, platform, runtime):
             self.runtime = runtime
             self.backend = runtime
             self.handles = {}

@@ -32,15 +32,10 @@ def _sim_binaries(platform, runtime="tensormap_and_ringbuffer"):
 
 
 def _make_l2_worker(platform="a2a3sim", runtime="tensormap_and_ringbuffer"):
-    from simpler.worker import Worker
+    from simpler import Worker, WorkerSpec
 
     _sim_binaries(platform, runtime)  # trigger the skip on absence
-    return Worker(
-        level=2,
-        device_id=0,
-        platform=platform,
-        runtime=runtime,
-    )
+    return Worker(WorkerSpec(2, device_id=0), platform=platform, runtime=runtime)
 
 
 class TestCommittedDeviceMemory:
@@ -171,12 +166,12 @@ class TestCommittedDeviceMemory:
             assert worker.committed_device_memory(25) == baseline[0]
 
     def test_l3_raises_not_implemented(self):
-        from simpler.worker import Worker
+        from simpler import Worker, WorkerSpec
 
         # Level-3 aggregation is deferred: the facade must refuse rather than
         # silently return a wrong (parent-side, HBM-less) number. Uses the
         # pure parent worker (num_sub_workers=0) — no sim binaries needed.
-        worker = Worker(level=3, num_sub_workers=0)
+        worker = Worker(WorkerSpec(3))
         worker.init()
         try:
             with pytest.raises(NotImplementedError, match="requires at least one chip worker"):
@@ -188,12 +183,12 @@ class TestCommittedDeviceMemory:
 @pytest.mark.parametrize("lose_reply", [False, True], ids=["before-delivery", "after-release"])
 @pytest.mark.direct_mpi
 def test_mpi_device_free_retries_the_same_allocation(monkeypatch, lose_reply, require_mpi):
+    from simpler import Worker, WorkerSpec
     from simpler.remote_l3_protocol import ControlName
-    from simpler.worker import Worker
 
     require_mpi(native=True, default_mpich=True)
     _sim_binaries("a2a3sim")
-    with Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim") as worker:
+    with Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="a2a3sim") as worker:
         worker.init()
         memory = worker.device_memory(worker_id=0)
         baseline = worker.committed_device_memory(0)

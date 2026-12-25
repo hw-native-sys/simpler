@@ -21,7 +21,6 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable
 
 from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_chip_callable
 from examples.workers.l4.global_tload_mixed_l3.main import COUNT, _build_tload_callable, _expected_values
@@ -32,13 +31,13 @@ _RUNTIME = "tensormap_and_ringbuffer"
 _ACCEPTED = {}
 
 
-def forward_domain_task(orch, args, cfg, chips=None):
+def forward_domain_task(orch, args, cfg):
     if args.tensor_count() == 0:
         ref, old_args, target = _ACCEPTED.pop(int(args.scalar(0)))
         with pytest.raises(KeyError):
             orch.get_domain(ref)
         with pytest.raises(ValueError, match="stale|not live"):
-            orch.submit_next_level(chips[0] if chips else args.handle(0), old_args, cfg, worker=target)
+            orch.submit_next_level(args.handle(0), old_args, cfg, worker=target)
         return
     ref = CommDomainRef(int(args.scalar(0)).to_bytes(8, "little"), int(args.scalar(1)), int(args.scalar(2)))
     rank, context_mode = int(args.scalar(3)), bool(args.scalar(4))
@@ -54,7 +53,7 @@ def forward_domain_task(orch, args, cfg, chips=None):
     for operation in (domain.release, domain.__enter__):
         with pytest.raises(RuntimeError, match="borrowed"):
             operation()
-    chip = chips[context_mode] if chips else args.handle(0)
+    chip = args.handle(0)
     chip_args = TaskArgs()
     tags = (
         (TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING)
@@ -84,25 +83,11 @@ def forward_domain_task(orch, args, cfg, chips=None):
     orch.submit_next_level(chip, chip_args, cfg, worker=member.local_worker_id)
 
 
-def exercise_domain_tensors(worker, members, platform, *, local=None, cached=True):
+def exercise_domain_tensors(worker, members, platform, *, cached=True):
     saved, cached_args = [], []
     callables = (build_chip_callable(platform), _build_tload_callable(platform, _RUNTIME))
     chips = tuple(worker.register(callable_obj) for callable_obj in callables)
-    nodes = tuple(dict.fromkeys(node for node, _chip in members))
-    remote_nodes = tuple(node for node in nodes if local is None or node != local[0])
-    routes = {}
-    if local:
-
-        def forward(orch, args, cfg):
-            forward_domain_task(orch, args, cfg, local[1])
-
-        routes[local[0]] = worker.register(forward)
-    if remote_nodes:
-        if worker.spec is not None:
-            remote = worker.register(forward_domain_task, kind="orch", level=3)
-        else:
-            remote = worker.register(RemoteCallable(__name__ + ":forward_domain_task"), workers=remote_nodes)
-        routes.update(dict.fromkeys(remote_nodes, remote))
+    forward = worker.register(forward_domain_task, kind="orch", level=3)
     request = dict(
         name="tp",
         members=members,
@@ -118,8 +103,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
         args = TaskArgs()
         for tensor, tag in tensors:
             args.add_tensor(tensor, tag)
-        if local is None:
-            args.add_handle(chips[context_mode])
+        args.add_handle(chips[context_mode])
         for value in (
             int.from_bytes(domain.ref.owner_instance_id, "little"),
             domain.ref.domain_id,
@@ -159,7 +143,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                 assert orch.get_or_allocate_domain(**request) is domain
             assert worker._next_alloc_id == allocation_count
             for (node, _chip), args in zip(members, cached_args):
-                orch.submit_next_level(routes[node], args, cfg, worker=node)
+                orch.submit_next_level(forward, args, cfg, worker=node)
             if not cached:
                 domain.release()
 
@@ -194,9 +178,8 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
             for rank, (node, _chip) in enumerate(members):
                 stale = TaskArgs()
                 stale.add_scalar(rank)
-                if local is None:
-                    stale.add_handle(chips[0])
-                orch.submit_next_level(routes[node], stale, cfg, worker=node)
+                stale.add_handle(chips[0])
+                orch.submit_next_level(forward, stale, cfg, worker=node)
                 tensors = [
                     (replacement.member(rank).buffers[name].tensor([COUNT], DataType.FLOAT32, byte_offset=64), tag)
                     for name, tag in (
@@ -204,7 +187,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                         ("context_result", TensorArgType.OUTPUT_EXISTING),
                     )
                 ]
-                orch.submit_next_level(routes[node], route_args(replacement, rank, tensors, True), cfg, worker=node)
+                orch.submit_next_level(forward, route_args(replacement, rank, tensors, True), cfg, worker=node)
 
         worker.run(worker.register(rebuild, kind="orch"))
 
@@ -234,15 +217,10 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("cached", [False, True])
 def test_domain_tensor_reaches_local_l3(st_platform, st_device_ids, cached):
-    worker = Worker(level=4, num_sub_workers=0)
-    child = Worker(
-        level=3, platform=st_platform, runtime=_RUNTIME, device_ids=st_device_ids, num_sub_workers=0, comm_profile="sim"
-    )
-    chips = tuple(
-        child.register(obj) for obj in (build_chip_callable(st_platform), _build_tload_callable(st_platform, _RUNTIME))
-    )
-    node = worker.add_worker(child)
-    exercise_domain_tensors(worker, [(node, 0)], st_platform, local=(node, chips), cached=cached)
+    chip = WorkerSpec(2, device_id=st_device_ids[0])
+    spec = WorkerSpec(4, children=[WorkerSpec(3, children=[chip])])
+    with Worker(spec, platform=st_platform, runtime=_RUNTIME, transport="mailbox") as worker:
+        exercise_domain_tensors(worker, [(0, 0)], st_platform, cached=cached)
 
 
 @pytest.mark.platforms(["a2a3sim"])

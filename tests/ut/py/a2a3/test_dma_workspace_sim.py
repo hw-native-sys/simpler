@@ -18,7 +18,7 @@ import pytest
 
 
 def _make_sim_worker(runtime):
-    from simpler.worker import Worker
+    from simpler import Worker, WorkerSpec
 
     from simpler_setup.runtime_builder import RuntimeBuilder
 
@@ -26,12 +26,7 @@ def _make_sim_worker(runtime):
         RuntimeBuilder(platform="a2a3sim").get_binaries(runtime)
     except FileNotFoundError as e:
         pytest.skip(f"a2a3sim runtime binaries unavailable: {e}")
-    return Worker(
-        level=2,
-        device_id=0,
-        platform="a2a3sim",
-        runtime=runtime,
-    )
+    return Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime=runtime)
 
 
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])

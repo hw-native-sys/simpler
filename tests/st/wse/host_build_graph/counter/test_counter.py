@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -131,7 +132,7 @@ def config_for(path):
 @pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("split", [False, True])
 def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build_counter(st_platform))
@@ -172,7 +173,7 @@ def prepare_values(base):
 @pytest.mark.manual(["wsesim"])
 def test_counter_wait_timeout_and_close(tmp_path, st_platform):
     gate = load_gate(tmp_path, "wse_counter_probe", 0b110)
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build_counter(st_platform))
@@ -199,7 +200,7 @@ def test_counter_wait_timeout_and_close(tmp_path, st_platform):
 
 def test_counter_pending_runs_and_device_isolation(tmp_path, st_platform):
     for device in (0, 1):
-        worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=device)
+        worker = Worker(WorkerSpec(2, device_id=device), platform=st_platform, runtime="host_build_graph")
         try:
             worker.init()
             handle = worker.register(build_counter(st_platform))
@@ -229,7 +230,7 @@ def test_counter_pending_runs_and_device_isolation(tmp_path, st_platform):
 
 @pytest.mark.manual(["wsesim"])
 def test_counter_rejects_round_target_overflow(tmp_path, st_platform):
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         handle = worker.register(build_counter(st_platform))

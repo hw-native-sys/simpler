@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TaskCompletion, TensorArgType
 from simpler.worker import Worker
@@ -38,11 +39,9 @@ def test_all_l2_contexts_map_four_sram_slots_and_home_gm(tmp_path, st_device_ids
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
-        level=3,
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
         platform=st_platform,
         runtime="host_build_graph",
-        device_ids=st_device_ids,
-        num_sub_workers=0,
     )
     try:
         worker.init()
@@ -105,7 +104,9 @@ def test_two_round_native_pto_all_to_all(tmp_path, st_device_ids, st_platform, m
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     entry = program.register(worker, st_platform)
     try:
@@ -182,7 +183,9 @@ def test_local_allocations_are_shared_atomic_and_revocable(tmp_path, st_device_i
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         worker.init()
@@ -236,7 +239,9 @@ def test_peer_input_binding_preserves_identity_and_reserves_live_range(
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     try:
         worker.init()
@@ -280,7 +285,9 @@ def test_live_peer_source_cannot_be_freed_until_all_consumers_retire(tmp_path, s
     arrival_read, arrival_write = os.pipe()
     gate_read, gate_write = os.pipe()
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     handle = worker.register(callable_)
     try:
@@ -341,7 +348,9 @@ def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st
     arrivals = [os.pipe() for _ in range(4)]
     gates = [os.pipe() for _ in range(4)]
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     handle = worker.register(callable_)
 
@@ -446,7 +455,7 @@ def test_standalone_l2_reads_own_sram_and_rejects_unstarted_peers(tmp_path, st_d
     )
     selected = st_device_ids[0] // 4 * 4 + 2
     devices = list(range(selected // 4 * 4, selected // 4 * 4 + 4))
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=selected)
+    worker = Worker(WorkerSpec(2, device_id=selected), platform=st_platform, runtime="host_build_graph")
     handle = worker.register(callable_)
     try:
         worker.init()

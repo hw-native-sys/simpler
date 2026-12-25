@@ -16,6 +16,7 @@ import subprocess
 
 import pytest
 import torch
+from simpler import WorkerSpec
 from simpler.task_interface import (
     ArgDirection,
     ChipCallable,
@@ -104,7 +105,7 @@ def _build_callable(platform: str) -> ChipCallable:
     ],
 )
 def test_invalid_input_reports_orchestration_error(st_platform, st_device_ids, case_name, capfd, drain_host_log):
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     buffer = None
     dropped_before = _host_log_dropped_records()
     try:
@@ -189,7 +190,7 @@ def test_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_ho
     def chip(image):
         return ChipCallable.build(signature=[], func_name="probe", binary=image, children=[(0, child)])
 
-    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         worker.init()
         with pytest.raises(RuntimeError):

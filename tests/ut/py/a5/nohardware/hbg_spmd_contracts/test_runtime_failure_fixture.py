@@ -162,7 +162,7 @@ def test_resident_routes_registration_to_the_owned_log_before_worker_creation(na
             pass
 
         class LoggedWorker:
-            def __init__(self, **kwargs):
+            def __init__(self, spec, *, platform, runtime):
                 events["bound_at_construction"] = api._native_host_log_directory()
 
             def register(self, target):
@@ -217,7 +217,7 @@ def test_resident_log_bind_failure_precedes_worker_creation(native, monkeypatch,
         events.append("bind")
         raise RuntimeError("controlled host-log binding refused")
 
-    def create_worker(**kwargs):
+    def create_worker(spec, *, platform, runtime):
         pytest.fail("a Worker was created before the diagnostic sink was bound")
 
     monkeypatch.setattr(native, "_compile", lambda platform, *, native_graph=False: events.append("compile"))
@@ -353,7 +353,7 @@ def test_unexpected_healthy_failure_preserves_error_and_closes_worker(
     class FailingWorker:
         closed = False
 
-        def __init__(self, **kwargs):
+        def __init__(self, spec, *, platform, runtime):
             pass
 
         def register(self, callable_obj):
@@ -549,7 +549,7 @@ def _check_fault_buffer_policy(
         scheduler_runtime_mode = 5
         poisoned = False
 
-        def __init__(self, **kwargs):
+        def __init__(self, spec, *, platform, runtime):
             owners.append(self)
 
         def register(self, callable_obj):

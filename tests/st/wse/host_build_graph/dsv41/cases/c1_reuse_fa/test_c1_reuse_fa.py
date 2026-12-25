@@ -11,7 +11,7 @@
 
 import numpy as np
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16_bytes
@@ -62,7 +62,9 @@ def test_c1_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native
     assert len(devices) == 4
     program = attention_program.build_reuse(tmp_path / "build", pto_isa_root=None)
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+        platform=st_platform,
+        runtime="host_build_graph",
     )
     views = {}
     try:
