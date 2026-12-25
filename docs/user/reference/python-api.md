@@ -35,8 +35,8 @@ Passing the declaration to `Worker` makes the resolved tree available as
 ```python
 Worker(spec, *, platform="a2a3", runtime="tensormap_and_ringbuffer",
        transport="auto", startup_timeout_s=120, session_timeout_s=30,
-       disable_pgo=False, collect_across_runs=None, comm_profile=None,
-       startup_hook=None, startup_artifacts=(), **config)
+       disable_pgo=False, bind_numa_memory=False, collect_across_runs=None,
+       comm_profile=None, startup_hook=None, startup_artifacts=(), **config)
 ```
 
 A `WorkerSpec` declares every child, device, logical ID and host. Pass only
@@ -57,6 +57,7 @@ inherit the same settings.
 | `py_control_timeout_s` | schedulers | Maximum wait for a SubWorker control reply, in seconds. Defaults to 30. |
 | `comm_profile` | A5 Direct MPI, standalone L3 and L4 | Omit for automatic selection. An explicit value must match the platform, `"a5-fabric-v1"` on A5 hardware or `"sim"` on A5Sim. |
 | `disable_pgo` | A5 HBG L2/L3 (including simulation) and A6 HBG L2 | uses static calendars for temporary diagnostics and defaults to `False` |
+| `bind_numa_memory` | Linux, forked local A5 HBG chip workers | Defaults to `False`. Request [host memory binding to the assigned CPU node](../../worker-topology.md#host-cpus-for-local-a5-chip-processes), including on a single chip. |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `mpi_python_executable` | Direct MPI | Absolute path to the rank interpreter or wrapper on every host |

@@ -6,19 +6,27 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Plan CPU masks before fork for the local A5 HBG chip processes."""
+"""Plan CPU and memory placement for local A5 HBG chip processes."""
 
 from __future__ import annotations
 
+import ctypes
+import logging
 import os
 import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 _SYSTEM = Path("/sys/devices/system")
 # Leave room for submission, recording and progress to run concurrently.
 _MIN_CORES_PER_RANK = 3
+
+
+class ChipAffinity(NamedTuple):
+    cpus: frozenset[int]
+    memory_node: int | None = None
 
 
 def _cpu_list(path: Path) -> set[int]:
@@ -90,8 +98,8 @@ def _distances(node: int, nodes: Sequence[int]) -> dict[int, int]:
 
 
 def _partition(
-    cores: dict[int, list[frozenset[int]]], nodes: Sequence[int], preferred: Sequence[int | None]
-) -> tuple[frozenset[int], ...]:
+    cores: dict[int, list[frozenset[int]]], nodes: Sequence[int], preferred: Sequence[int | None], bind_memory: bool
+) -> tuple[ChipAffinity, ...]:
     # A node can give its kth rank at most floor(cores / k) cores while
     # giving the earlier k-1 ranks the same share. The Nth largest such
     # share is the best minimum attainable without splitting a rank.
@@ -134,7 +142,7 @@ def _partition(
     for rank, node in zip(unknown, owners):
         ranks[node].append(rank)
 
-    masks: list[frozenset[int]] = [frozenset()] * count
+    placements = [ChipAffinity(frozenset())] * count
     for node, group in ranks.items():
         if not group:
             continue
@@ -142,9 +150,10 @@ def _partition(
         start = 0
         for i, rank in enumerate(sorted(group)):
             stop = start + width + int(i < extra)
-            masks[rank] = frozenset().union(*cores[node][start:stop])
+            cpus = frozenset().union(*cores[node][start:stop])
+            placements[rank] = ChipAffinity(cpus, node if bind_memory else None)
             start = stop
-    return tuple(masks)
+    return tuple(placements)
 
 
 def _shared_l3(cpu: int) -> frozenset[int]:
@@ -159,50 +168,54 @@ def _shared_l3(cpu: int) -> frozenset[int]:
 
 
 def _prefer_shared_l3(
-    masks: tuple[frozenset[int], ...], cores: dict[int, list[frozenset[int]]]
-) -> tuple[frozenset[int], ...]:
+    placements: tuple[ChipAffinity, ...], cores: dict[int, list[frozenset[int]]]
+) -> tuple[ChipAffinity, ...]:
     """Keep submission and recording in one cache without changing a rank's NUMA placement."""
-    assigned = frozenset().union(*masks)
+    assigned = frozenset().union(*(p.cpus for p in placements))
     reports: dict[frozenset[int], set[int]] = {}
     core_ids: set[int] = set()
     try:
-        for node in cores.values():
-            for siblings in node:
+        for group_cores in cores.values():
+            for siblings in group_cores:
                 if siblings.isdisjoint(assigned):
                     continue
                 core_ids.add(min(siblings))
                 for cpu in siblings:
                     shared = _shared_l3(cpu)
                     if not siblings <= shared:
-                        return masks
+                        return placements
                     reports.setdefault(shared, set()).add(cpu)
     except (OSError, ValueError):
-        return masks
+        return placements
 
     # Check only assigned CPUs, but keep the full sharing list for selection.
     if any(shared & assigned != cpus for shared, cpus in reports.items()):
-        return masks
+        return placements
 
     # A strict majority identifies at most one whole cache per rank and
     # avoids shrinking a large mask to a small fraction of its capacity.
-    selected: list[frozenset[int]] = []
+    selected: list[ChipAffinity] = []
     width = None
-    for mask in masks:
+    for mask, node in placements:
         minimum = max(_MIN_CORES_PER_RANK, len(mask & core_ids) // 2 + 1)
         group = next((cpus for cpus in reports if cpus <= mask and len(cpus & core_ids) >= minimum), None)
         if group is None:
-            return masks
+            return placements
         count = len(group & core_ids)
         if width is not None and count != width:
-            return masks
+            return placements
         width = count
-        selected.append(group)
+        selected.append(ChipAffinity(group, node))
     return tuple(selected)
 
 
-def plan_chip_cpus(platform: str, runtime: str, device_ids: Sequence[int]) -> tuple[frozenset[int], ...]:
+def plan_chip_affinity(
+    platform: str, runtime: str, device_ids: Sequence[int], *, bind_numa_memory: bool = False
+) -> tuple[ChipAffinity, ...]:
     """Return a disjoint mask per local rank, or leave the inherited policy in place."""
-    if sys.platform != "linux" or platform != "a5" or runtime != "host_build_graph" or len(device_ids) < 2:
+    if sys.platform != "linux" or platform != "a5" or runtime != "host_build_graph" or not device_ids:
+        return ()
+    if len(device_ids) == 1 and not bind_numa_memory:
         return ()
     try:
         allowed = os.sched_getaffinity(0)
@@ -212,17 +225,53 @@ def plan_chip_cpus(platform: str, runtime: str, device_ids: Sequence[int]) -> tu
         cores = _node_cores(allowed, nodes)
         if not cores:
             return ()
-        masks = _partition(cores, nodes, [_device_node(device) for device in device_ids])
-        return _prefer_shared_l3(masks, cores) if masks else ()
+        placements = _partition(cores, nodes, [_device_node(device) for device in device_ids], bind_numa_memory)
+        return _prefer_shared_l3(placements, cores) if placements else ()
     except (OSError, ValueError):
         return ()
 
 
-def bind_chip_cpus(mask: frozenset[int]) -> None:
-    """Narrow only the forked chip thread, before it creates its own threads."""
-    try:
-        if mask and mask <= os.sched_getaffinity(0):
-            os.sched_setaffinity(0, mask)
-    except OSError:
-        # A container may deny binding or change the cpuset during startup.
+def _bind_numa_memory(node: int) -> None:
+    """Bind future allocations only when the caller left the memory policy at its default."""
+    numa = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    mode = ctypes.c_int()
+    get_policy = numa.get_mempolicy
+    get_policy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    get_policy.restype = ctypes.c_long
+    if get_policy(ctypes.byref(mode), None, 0, None, 0) != 0:
+        raise OSError(ctypes.get_errno(), "get_mempolicy failed")
+    if mode.value != 0:  # MPOL_DEFAULT
         return
+
+    # A single-node mask lets the kernel reject a disallowed or memoryless node.
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    word, bit = divmod(node, bits)
+    mask = (ctypes.c_ulong * (word + 1))()
+    mask[word] = 1 << bit
+    set_policy = numa.set_mempolicy
+    set_policy.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong]
+    set_policy.restype = ctypes.c_long
+    # Linux get_nodes subtracts one from maxnode before reading the bitmap.
+    if set_policy(2, mask, len(mask) * bits + 1) != 0:  # MPOL_BIND
+        raise OSError(ctypes.get_errno(), "set_mempolicy failed")
+
+
+def bind_chip_affinity(placement: ChipAffinity) -> None:
+    """Narrow only the forked chip thread, before it creates its own threads."""
+    mask, node = placement
+    try:
+        if not mask or not mask <= os.sched_getaffinity(0):
+            return
+        os.sched_setaffinity(0, mask)
+        if node is not None and os.sched_getaffinity(0) == mask:
+            _bind_numa_memory(node)
+    except (OSError, AttributeError) as exc:
+        # A container can deny either operation or omit libnuma.
+        if node is not None:
+            logging.getLogger("simpler").warning("Could not apply chip affinity for NUMA node %d: %s", node, exc)
