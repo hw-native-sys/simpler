@@ -14003,6 +14003,12 @@ class Worker:
             )
         return replace(sidecar, tensors=tuple(refs)) if sidecar is not None else None
 
+    @staticmethod
+    def _fixed_view_span(view) -> int:
+        """Byte span protected by a view, including gaps between strided elements."""
+        elements = 1 + sum((size - 1) * stride for size, stride in zip(view.shapes, view.strides))
+        return int(get_element_size(view.dtype)) * elements
+
     def _bind_fixed_storage_references(self, args, *, window_ranges=None):
         """Attach validated source geometry without changing any operand handle.
 
@@ -14025,9 +14031,7 @@ class Worker:
             if window_ranges is not None and identity == origin:
                 view = args.tensor(index)
                 begin = view.byte_offset
-                span = int(get_element_size(view.dtype)) * (
-                    1 + sum((size - 1) * stride for size, stride in zip(view.shapes, view.strides))
-                )
+                span = self._fixed_view_span(view)
                 self._check_local_window_access(identity, begin, span)
                 window_ranges.setdefault(identity, []).append((begin, begin + span))
             operand = self._child_alloc.get(identity)
@@ -14506,7 +14510,7 @@ class Worker:
             for core in cores:
                 window = self._get_fixed_memory_address(worker_id, "local", core, deviceid)
                 cursor = 0
-                for begin, end in self._fixed_intervals(window):
+                for begin, end in self._fixed_intervals(window, owner=owner):
                     if cursor + reserved <= begin:
                         break
                     cursor = (max(cursor, end) + 127) // 128 * 128
@@ -14533,7 +14537,7 @@ class Worker:
                     ):
                         raise RuntimeError(f"Core {plan.core}: local allocation overlaps an in-flight L2 run")
 
-    def _fixed_intervals(self, window: FixedMemoryAddress):
+    def _fixed_intervals(self, window: FixedMemoryAddress, *, owner: _RunLocalMemory | None = None):
         """Return occupied [begin, end) pairs while holding _fixed_memory_lock."""
         intervals = [
             (offset, offset + size)
@@ -14543,7 +14547,10 @@ class Worker:
         intervals.extend(
             (offset, offset + size) for origin, offset, size in self._fixed_input_ranges if origin == window.identity
         )
-        return sorted(intervals)
+        if owner is not None:
+            intervals.extend(owner.external_ranges.get(window.identity, ()))
+        intervals.sort()
+        return intervals
 
     def _require_fixed_memory_live(self) -> None:
         if self._source_context_failed:
@@ -16892,6 +16899,18 @@ class Worker:
                     raise ValueError("this program requires fixed local memory")
                 self._require_fixed_memory_live()
                 local = _RunLocalMemory(self)
+                # Direct root slices may describe multiple fields in one external
+                # SRAM window. Include their full byte spans in first-fit before
+                # binding graph storage. Admission still checks the bound views.
+                with self._fixed_memory_lock:
+                    windows = {window.identity for window in self._fixed_windows.values()}
+                for i in range(args.tensor_count()):
+                    view = args.tensor(i)
+                    identity = view.buffer.identity
+                    if identity in windows:
+                        begin = view.byte_offset
+                        end = begin + self._fixed_view_span(view)
+                        local.external_ranges.setdefault(identity, []).append((begin, end))
                 args = program.bind(local, args, config)
             if borrowed and any(args.transfer(i) == TensorTransfer.H2D for i in range(args.tensor_count())):
                 raise ValueError("borrowed submission does not copy HOST tensors to DEVICE")
