@@ -203,6 +203,7 @@ struct FakeWriter {
     int32_t error{SIMPLER_ERROR_NONE};
     uint32_t commits{0};
     int fail_count{0};
+    int finish_count{0};
     int publish_count{0};
     bool finish_fails{false};
     std::vector<CompletionToken> tokens;
@@ -229,6 +230,7 @@ struct FakeWriter {
         return true;
     }
     bool finish(CompletionReservation &reservation, uint32_t actual_count) {
+        ++finish_count;
         const bool ok = reservation.valid && actual_count == commits && !finish_fails;
         reservation.valid = false;
         return ok;
@@ -266,6 +268,7 @@ struct FakeEvent {
     std::vector<FakeRecord> records{FakeRecord{}};
 
     uint32_t CompletionRecordCount(const FakeSession &) const {
+        EXPECT_EQ(engine, 0u);
         return count_override != 0xffffffffu ? count_override : static_cast<uint32_t>(records.size());
     }
     FakeRecord CompletionRecordAt(const FakeSession &, uint32_t index) const { return records[index]; }
@@ -634,6 +637,7 @@ TEST(AsyncProtocol, SdmaRecordsFollowThePostResult) {
     EXPECT_EQ(failed_kept.state, SubmitState::PARTIAL_FAILURE);
     EXPECT_EQ(failed_kept.registered_count, 2u);
     EXPECT_EQ(writer.tokens.size(), 2u);
+    EXPECT_EQ(writer.finish_count, 1);
 
     writer = {};
     event = {};
@@ -641,11 +645,23 @@ TEST(AsyncProtocol, SdmaRecordsFollowThePostResult) {
     auto wrong_engine = commit_fake(writer, event);
     EXPECT_EQ(wrong_engine.state, SubmitState::REJECTED);
     EXPECT_TRUE(writer.tokens.empty());
+    EXPECT_EQ(writer.finish_count, 1);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    event = {};
+    event.records.clear();
+    writer.finish_fails = true;
+    auto empty = commit_fake(writer, event);
+    EXPECT_EQ(empty.state, SubmitState::REJECTED);
+    EXPECT_EQ(empty.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(writer.finish_count, 1);
+    EXPECT_TRUE(writer.tokens.empty());
 
     writer = {};
     event = {};
     event.handle = 0;
-    event.records.clear();
     auto zero_handle = commit_fake(writer, event);
     EXPECT_EQ(zero_handle.state, SubmitState::REJECTED);
     EXPECT_EQ(zero_handle.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);

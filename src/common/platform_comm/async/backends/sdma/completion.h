@@ -45,46 +45,23 @@ inline __aicore__ CompletionToken post_done_token(uint64_t record_addr, uint64_t
 // CompletionRecordCount returns when the event cannot be decoded. `is_post_done`
 // accepts a record kind that names a post-done record.
 //
-// Every event reaching here was expected to post asynchronous work, so a zero
-// handle means the queue rejected it. submit_request answers a synchronous
-// TPUT before calling this helper.
+// Only matching events can be decoded. A failed post may still have a prefix
+// of accepted records to register before reporting the failure.
 template <typename Writer, typename Event, typename Session, typename IsPostDone>
 inline __aicore__ SubmitResult commit_event_records(
     Writer &writer, CompletionReservation &reservation, const Event &event, const Session &session,
     uint32_t expected_engine, uint32_t count_error, IsPostDone is_post_done
 ) {
-    if (static_cast<uint32_t>(event.engine) != expected_engine) {
-        finish(writer, reservation, 0);
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 1, 0};
-    }
-
-    const uint32_t count = event.CompletionRecordCount(session);
+    const bool engine_matches = static_cast<uint32_t>(event.engine) == expected_engine;
+    const uint32_t count = engine_matches ? event.CompletionRecordCount(session) : 0;
     const bool bad_count = count == 0 || count == count_error || count > reservation.capacity;
-    if (event.postFailed && bad_count) {
-        finish(writer, reservation, 0);
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 1, 0};
-    }
-    if (!event.postFailed && event.handle == 0) {
-        finish(writer, reservation, 0);
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 1, 0};
-    }
-    if (!event.postFailed && bad_count) {
-        finish(writer, reservation, 0);
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 1, 0};
-    }
+    const bool rejected = bad_count || (!event.postFailed && event.handle == 0);
+    const uint32_t records = rejected ? 0 : count;
 
     uint32_t registered = 0;
     bool commit_failed = false;
     bool kind_rejected = false;
-    for (uint32_t index = 0; index < count; ++index) {
+    for (uint32_t index = 0; index < records; ++index) {
         const auto record = event.CompletionRecordAt(session, index);
         if (!is_post_done(record.kind) || record.addr == nullptr || record.expected == 0) {
             kind_rejected = true;
@@ -97,13 +74,13 @@ inline __aicore__ SubmitResult commit_event_records(
         ++registered;
     }
     const bool finished = finish(writer, reservation, registered);
-    if (commit_failed || !finished) {
+    if (!rejected && (commit_failed || !finished)) {
         fail(writer, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
         publish(writer);
         const SubmitState state = registered == 0 ? SubmitState::REJECTED : SubmitState::PARTIAL_FAILURE;
         return {state, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED, 1, registered};
     }
-    if (kind_rejected || event.postFailed) {
+    if (rejected || kind_rejected || event.postFailed) {
         fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         publish(writer);
         const SubmitState state = registered == 0 ? SubmitState::REJECTED : SubmitState::PARTIAL_FAILURE;

@@ -35,13 +35,15 @@ struct AsyncCtx {
 // Validation and sticky errors for the resident registration API.
 namespace pto2::detail {
 
-inline __aicore__ __gm__ pto2::resident::AsyncGroupData *live_group(const AsyncCtx &ctx) {
+inline __aicore__ __gm__ pto2::resident::AsyncGroupData *open_group(const AsyncCtx &ctx) {
     if (ctx.resident_enabled != 1) return nullptr;
     auto *data = pto2::resident::detail::group(ctx.resident);
-    if (!data || data->state != pto2::resident::AsyncPublicationState::OPEN ||
-        !pto2::resident::detail::layout_valid(ctx.resident, *data))
-        return nullptr;
-    return data;
+    return data && data->state == pto2::resident::AsyncPublicationState::OPEN ? data : nullptr;
+}
+
+inline __aicore__ __gm__ pto2::resident::AsyncGroupData *live_group(const AsyncCtx &ctx) {
+    auto *data = open_group(ctx);
+    return data && pto2::resident::detail::layout_valid(ctx.resident, *data) ? data : nullptr;
 }
 
 inline __aicore__ bool resident_context_is_live(const AsyncCtx &ctx) { return live_group(ctx) != nullptr; }
@@ -67,7 +69,7 @@ inline __aicore__ void defer_flush_range(volatile __gm__ void *addr, uint32_t si
 }
 
 // Publish the current resident group; the executor still owns sealing and joining.
-inline __aicore__ void defer_flush(AsyncCtx &ctx) {
+inline __aicore__ __attribute__((noinline)) void defer_flush(AsyncCtx &ctx) {
     if (!resident_context_is_live(ctx)) return;
     auto *data = pto2::resident::detail::group(ctx.resident);
     const uint32_t count = data->count > data->capacity ? data->capacity : data->count;
@@ -110,9 +112,10 @@ inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
             ctx.resident_enabled = UINT32_MAX;
             return ctx;
         }
-        auto *data = pto2::detail::live_group(ctx);
-        if (!data) {
-            (void)pto2::resident::detail::valid(ctx.resident);
+        auto *data = pto2::detail::open_group(ctx);
+        if (!data) return ctx;
+        if (!pto2::resident::detail::layout_valid(ctx.resident, *data)) {
+            pto2::resident::detail::fail_group(data, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
             return ctx;
         }
         ctx.completion_count = &data->count;

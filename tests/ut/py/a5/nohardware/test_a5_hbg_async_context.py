@@ -58,7 +58,7 @@ def async_context_binary(tmp_path_factory):
     return binary
 
 
-@pytest.mark.parametrize("scenario", range(35))
+@pytest.mark.parametrize("scenario", range(38))
 def test_kernel_context_preserves_lane_and_defer_group_boundaries(async_context_binary, scenario):
     result = subprocess.run([str(async_context_binary), str(scenario)], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -30,16 +30,27 @@ struct HbgCompletionWriter {
     uint32_t written{0};
     int32_t local_error{SIMPLER_ERROR_NONE};
     pto2::resident::AsyncReservation reservation{};
+    // One request keeps the same image and group offset. Errors belong to the current owner.
+    __gm__ pto2::resident::AsyncGroupData *group = pto2::resident::detail::group(ctx.resident);
+
+    __aicore__ __gm__ pto2::resident::AsyncGroupData *current_group() const {
+        return pto2::resident::detail::matching_group(ctx.resident, group);
+    }
+
+    __aicore__ bool fail_registration() {
+        if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+        return false;
+    }
 
     __aicore__ int32_t error_code() const {
-        const auto *data = pto2::resident::detail::group(ctx.resident);
-        if (data != nullptr && data->error_code != SIMPLER_ERROR_NONE) return data->error_code;
-        return local_error;
+        const auto *data = current_group();
+        const int32_t error = data ? data->error_code : SIMPLER_ERROR_NONE;
+        return error != SIMPLER_ERROR_NONE ? error : local_error;
     }
 
     __aicore__ void fail(int32_t error) {
         if (local_error == SIMPLER_ERROR_NONE) local_error = error;
-        pto2::detail::defer_error(ctx, error);
+        pto2::resident::detail::fail_group(current_group(), error);
     }
 
     __aicore__ bool check_completion_capacity(uint64_t required) {
@@ -68,12 +79,11 @@ struct HbgCompletionWriter {
 
     __aicore__ bool commit(CompletionReservation &out, const CompletionToken &token) {
         if (!out.valid || written >= out.capacity) {
-            fail(SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
-            return false;
+            pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+            return fail_registration();
         }
         if (!pto2::resident::detail::commit_validated_condition(ctx.resident, reservation, token, token_check(token))) {
-            if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
-            return false;
+            return fail_registration();
         }
         ++written;
         return true;
@@ -81,8 +91,7 @@ struct HbgCompletionWriter {
 
     __aicore__ bool finish(CompletionReservation &out, uint32_t actual_count) {
         if (!out.valid || !pto2::resident::finish_reservation(ctx.resident, reservation, actual_count)) {
-            if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
-            return false;
+            return fail_registration();
         }
         out.valid = false;
         return true;
