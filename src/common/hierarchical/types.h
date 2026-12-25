@@ -436,7 +436,9 @@ struct WorkerCompletion {
 };
 
 // One task's terminal result, independent of its ring slot's lifetime.
-class TaskCompletion {
+// Task slots and Python handles share native ownership. Retiring a slot on
+// the Scheduler must never acquire the GIL while holding a registry lock.
+class TaskCompletion : public std::enable_shared_from_this<TaskCompletion> {
 public:
     void attach(const std::shared_ptr<RunState> &run);
     bool done() const;
