@@ -449,6 +449,15 @@ __aicore__
 #if defined(__CCE_AICORE__)
 __aicore__
 #endif
+    inline constexpr bool
+    calendar_can_stage_launch_handoff(uint32_t packed, uint32_t blocks, uint32_t clusters, bool cube) {
+    const auto exit = (packed >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK;
+    return blocks != clusters || calendar_decode_barrier(exit, cube, false) != CalendarBarrierKind::Mix;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
     inline constexpr bool calendar_has_prefix(uint32_t barriers, bool cube) {
     return (barriers & CALENDAR_MIX_PREFIX) && (!cube || (barriers & CALENDAR_BARRIER_TAG_MASK));
 }

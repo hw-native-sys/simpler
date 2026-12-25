@@ -31,6 +31,7 @@ class Scenario(IntEnum):
     AIC_DEFER = 2
     AIV = 3
     WINDOW_HANDOFF = 4
+    MIX_WITH_SIDE = 5
 
 
 @pytest.mark.scheduler_mode("calendar")
@@ -65,6 +66,13 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
         {"name": "mix_chain", "platforms": ["a5sim", "a5"], "params": {"scenario": Scenario.MIX}},
         {"name": "mix_window_8", "platforms": ["a5"], "params": {"scenario": Scenario.MIX, "waves": 8}},
         {"name": "mix_window_9", "platforms": ["a5"], "params": {"scenario": Scenario.MIX, "waves": 9}},
+        {"name": "mix_window_12", "platforms": ["a5sim", "a5"], "params": {"scenario": Scenario.MIX, "waves": 12}},
+        {"name": "mix_window_13", "platforms": ["a5sim", "a5"], "params": {"scenario": Scenario.MIX, "waves": 13}},
+        {
+            "name": "mix_window_12_gm",
+            "platforms": ["a5sim", "a5"],
+            "params": {"scenario": Scenario.MIX_WITH_SIDE, "waves": 12},
+        },
         {
             "name": "window_handoff",
             "platforms": ["a5"],
@@ -105,7 +113,12 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
         )
 
     def compute_golden(self, args, params):
-        if params["scenario"] in (Scenario.AIC_FANIN, Scenario.AIC_DEFER, Scenario.WINDOW_HANDOFF):
+        if params["scenario"] in (
+            Scenario.AIC_FANIN,
+            Scenario.AIC_DEFER,
+            Scenario.WINDOW_HANDOFF,
+            Scenario.MIX_WITH_SIDE,
+        ):
             args.output[SLOT_WORDS] = 41
         if params["scenario"] == Scenario.AIC_DEFER:
             args.output[2 * SLOT_WORDS] = 1
@@ -118,7 +131,7 @@ class TestSpmdFullWaveBarrier(SceneTestCase):
         waves = params.get("waves", DEFAULT_WAVES)
         tiles = expected[3 * SLOT_WORDS :].reshape(waves, MAX_CLUSTERS, ROLES, SLOT_WORDS)
         stamps = torch.arange(clusters * ROLES, dtype=torch.int32).reshape(clusters, ROLES)
-        roles = {Scenario.MIX: ROLES, Scenario.AIV: 2}.get(params["scenario"], 1)
+        roles = {Scenario.MIX: ROLES, Scenario.MIX_WITH_SIDE: ROLES, Scenario.AIV: 2}.get(params["scenario"], 1)
         for wave in range(waves):
             if params["scenario"] == Scenario.WINDOW_HANDOFF and wave == waves - 1:
                 roles = ROLES

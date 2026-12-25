@@ -854,6 +854,12 @@ TEST(CalendarPhases, AdjacentFullMixReusesThePrecedingExit) {
         for (uint32_t i = 0; i < range.row_count; ++i) {
             const auto current = image.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
             EXPECT_EQ(
+                calendar_can_stage_launch_handoff(
+                    current.dispatch_and_barriers, current.block_count, clusters, worker < clusters
+                ),
+                i + 1 == range.row_count
+            );
+            EXPECT_EQ(
                 current.dispatch_and_barriers & CALENDAR_CUBE_LATE_RELEASE,
                 worker < clusters && i + 1 < range.row_count ? CALENDAR_CUBE_LATE_RELEASE : 0U
             ) << worker
@@ -1555,6 +1561,16 @@ TEST(CalendarPhases, CubeLateReleaseWithoutAnEntryIsNotAMixPrefix) {
     EXPECT_FALSE(calendar_can_defer_mix_exit(CALENDAR_MIX_PREFIX, false, false));
     EXPECT_FALSE(calendar_can_defer_mix_exit(CALENDAR_MIX_PREFIX | 1U, true, false));
     EXPECT_FALSE(calendar_can_defer_mix_exit(0, true, true));
+}
+
+TEST(CalendarPhases, LaunchBindingKeepsPartialWavesAndSameEngineExits) {
+    constexpr uint32_t mix_exit = 1U << CALENDAR_BARRIER_EXIT_SHIFT;
+    constexpr uint32_t same_engine_exit = 2U << CALENDAR_BARRIER_EXIT_SHIFT;
+    for (const bool cube : {true, false}) {
+        EXPECT_TRUE(calendar_can_stage_launch_handoff(mix_exit, 1, 2, cube));
+        EXPECT_TRUE(calendar_can_stage_launch_handoff(same_engine_exit, 2, 2, cube));
+        EXPECT_TRUE(calendar_can_stage_launch_handoff(1U, 2, 2, cube));
+    }
 }
 
 TEST(CalendarPhases, FullMixExitOverlapsPreparationOnlyWithinTheBoundWindow) {
