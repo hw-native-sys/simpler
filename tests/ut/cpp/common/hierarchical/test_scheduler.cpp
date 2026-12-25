@@ -7634,6 +7634,69 @@ static TaskArgs device_state_args() {
     return args;
 }
 
+TEST(FeedbackRetirement, WaitingBuilderRunsBeforeTheNextSchedulerPass) {
+    FeedbackRetirement retirement;
+    std::mutex loop;
+    std::unique_lock pass(loop);
+    bool retired = false;
+    auto builder = std::async(std::launch::async, [&] {
+        auto lock = retirement.acquire(loop);
+        retired = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!retirement.pending() && std::chrono::steady_clock::now() < deadline) {}
+    EXPECT_TRUE(retirement.pending());
+    retirement.yield_if_pending(pass);
+    EXPECT_TRUE(pass.owns_lock());
+    EXPECT_TRUE(retired);
+    EXPECT_FALSE(retirement.pending());
+    pass.unlock();
+    builder.get();
+
+    auto uncontended = retirement.acquire(loop);
+    EXPECT_TRUE(uncontended.owns_lock());
+    EXPECT_FALSE(retirement.pending());
+}
+
+TEST_F(ProgressSchedulerFixture, FeedbackRetirementKeepsTheOtherGroupInFlight) {
+    orchestrator.set_scheduler_loop_mutex(&scheduler.loop_mutex());
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    std::shared_ptr<TaskCompletion> previous;
+    TaskSlot first = INVALID_SLOT;
+    constexpr size_t groups = 65;
+    for (size_t i = 0; i < groups; ++i) {
+        orchestrator.scope_begin();
+        auto done = std::make_shared<TaskCompletion>();
+        auto task =
+            orchestrator.submit_next_level_group(C(1), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, done);
+        if (i == 0) first = task.task_slot;
+        orchestrator.scope_end();
+        // Cross multiple reclaim boundaries with a live predecessor. Waiting
+        // for it inside retirement would also prevent us from completing it.
+        for (auto *ep : endpoints) {
+            ASSERT_TRUE(ep->wait_submitted(i + 1));
+            ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[i]);
+        }
+        if (previous) {
+            EXPECT_FALSE(previous->done());
+            for (auto *ep : endpoints)
+                ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[i - 1]);
+            ASSERT_TRUE(previous->wait(3.0));
+        }
+        EXPECT_FALSE(done->done());
+        previous = std::move(done);
+    }
+    EXPECT_EQ(allocator.slot_state(first), nullptr);
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted().back());
+    ASSERT_TRUE(previous->wait(3.0));
+    orchestrator.scope_end();
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
 TEST_F(ProgressSchedulerFixture, SameRunGroupQueuesAcrossUnrelatedAllocation) {
     for (bool device_dependency : {false, true}) {
         SCOPED_TRACE(device_dependency);

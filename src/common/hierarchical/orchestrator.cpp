@@ -1163,7 +1163,7 @@ void Orchestrator::retire_feedback_groups(RunState &run) {
     // builder is between submits. The scheduler has finished walking fanouts
     // and releasing producers, and no worker owns a consumed Group.
     std::unique_lock<std::mutex> scheduler;
-    if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    if (sched_loop_mu_ != nullptr) scheduler = allocator_->feedback_retirement().acquire(*sched_loop_mu_);
     std::lock_guard<std::mutex> registry(runs_mu_);
     if (building_run_id_ != run.id || active_run_id_ != run.id) return;
     std::lock_guard<std::mutex> lk(run.completion_mu);
