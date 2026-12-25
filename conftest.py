@@ -57,6 +57,7 @@ if sys.platform == "darwin":
 
 import pytest  # noqa: E402
 
+from simpler_setup import hardware  # noqa: E402
 from simpler_setup import parallel_scheduler as _ps  # noqa: E402
 from simpler_setup import test_coverage as _test_coverage  # noqa: E402
 from simpler_setup import test_environments as _test_environments  # noqa: E402
@@ -726,6 +727,7 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "execution_mode(name): Kernel eager or capture_replay")
     config.addinivalue_line("markers", "runtime_product(name): Kernel or auxiliary product; Program is the default")
     config.addinivalue_line("markers", "coverage_runtime(name): feature runtime without changing runtime selection")
+    config.addinivalue_line("markers", "requires_capability(name): qualify local devices before execution")
     config.addinivalue_line("markers", "coverage_skip(reason, platforms): scoped optional skip exception")
     if config.getoption("--verify-feature-coverage") and not config.getoption("--environment-receipts"):
         raise pytest.UsageError("Feature verification requires --environment-receipts")
@@ -796,6 +798,10 @@ def _manual_mode_matches(is_manual: bool, manual_mode: str) -> bool:
 def pytest_itemcollected(item):
     try:
         _test_environments.environment_for_item(item)
+        name = _test_coverage.capability_requirement(item, hardware.REQUIREMENTS)
+        if name:
+            requirement = hardware.REQUIREMENTS[name]
+            item.add_marker(pytest.mark.coverage_skip(platforms=[requirement.platform], reason=requirement.reason))
     except ValueError as error:
         raise pytest.UsageError(str(error)) from error
 
@@ -2315,15 +2321,30 @@ def _isolated_l2_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_
 
 def _record_scene_l2_transport(item, worker, transport, device_count):
     """Report the initialized route, since A2 and A3 share a collection platform."""
-    mpi_ids = worker._mpi_direct_worker_ids
-    expected = list(range(device_count)) if transport is None else []
-    if mpi_ids != expected:
-        pytest.fail(f"Expected Direct MPI L2 worker IDs {expected}, got {mpi_ids}")
-    item.user_properties.append(("l2_transport", "direct_mpi" if mpi_ids else "mailbox"))
+    actual = hardware.verify_l2_transport(worker, transport, device_count)
+    item.user_properties.append(("l2_transport", actual))
 
 
 @pytest.fixture()
-def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):  # noqa: PLR0912
+def _check_allocated_capability(request, st_platform):
+    """Only the framework's device owners depend on this fixture, including on L2 cache hits."""
+
+    def check(ids):
+        marker = request.node.get_closest_marker("requires_capability")
+        if marker is None:
+            return None
+        name = marker.args[0]
+        with hardware.record_hardware(request.node.user_properties):
+            reason = hardware.unsupported_reason(name, st_platform, ids)
+        if reason:
+            pytest.skip(reason)
+        return name
+
+    return check
+
+
+@pytest.fixture()
+def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned, _check_allocated_capability):  # noqa: PLR0912
     """Per-test Worker.
 
     L2: session-scoped, reused for matching runtime, device and capacity.
@@ -2360,13 +2381,14 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # L2 share: reuse a Worker with matching runtime and capacity in the
         # current process. Under xdist, each worker process is sliced to a
         # single device so there's at most one matching entry. On first call
-        # we allocate a device from the pool and immediately release it back —
+        # we release the device counter as soon as qualification finishes —
         # the pool is a process-scoped counter for other fixtures (e.g.
         # st_device_ids) that also draw from it; retaining the id would drain
         # the pool and break any non-st_worker test that runs afterward on the
         # same xdist worker.
         for (rt, dev_id), existing in _l2_worker_pool.items():
             if rt == runtime and existing._st_runtime_capacity == capacity:
+                _check_allocated_capability([dev_id])
                 _register_l2_pool_recycle(request, _l2_worker_pool, (rt, dev_id), _l2_poisoned)
                 yield existing
                 return
@@ -2375,12 +2397,15 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         if not ids:
             pytest.fail(f"no devices available in --device pool (requested 1, pool has {len(device_pool._available)})")
         dev_id = ids[0]
-        device_pool.release(ids)
         key = (runtime, dev_id)
 
         # A dedicated scene fixture can have used the same physical device.
         # Both fixture paths retire through the pool's existing close authority.
-        _l2_worker_pool.retire_device(dev_id, _l2_poisoned)
+        try:
+            _l2_worker_pool.retire_device(dev_id, _l2_poisoned)
+            _check_allocated_capability(ids)
+        finally:
+            device_pool.release(ids)
 
         from simpler.worker import Worker  # noqa: PLC0415
 
@@ -2428,8 +2453,19 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # barrier. Default False leaves every existing case unchanged.
         with ExitStack() as cleanup:
             cleanup.callback(device_pool.release, ids)
+            # Direct pytest can run this after a pooled L2 scene in the same process.
+            for device in ids:
+                _l2_worker_pool.retire_device(device, _l2_poisoned)
+            requirement = _check_allocated_capability(ids)
             policy = _scene_l2_transport(cls, st_platform)
-            transport = _resolve_scene_transport(policy, ids)
+            if policy != "a3":
+                transport = policy
+            elif requirement in ("a3_fabric", "fabric_export"):
+                # A successful explicit Fabric check already verified this entire allocation.
+                transport = None
+            else:
+                with hardware.record_hardware(request.node.user_properties):
+                    transport = _resolve_scene_transport(policy, ids)
             if transport is None:
                 request.getfixturevalue("require_mpi")(native=True, default_mpich=True)
             w = Worker(
@@ -2467,7 +2503,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
 
 @pytest.fixture()
-def st_device_ids(request, device_pool, _l2_worker_pool):
+def st_device_ids(request, device_pool, _l2_worker_pool, _check_allocated_capability):
     """Allocate device IDs. Use @pytest.mark.device_count(n) to request multiple."""
     marker = request.node.get_closest_marker("device_count")
     n = int(marker.args[0]) if marker and marker.args else 1
@@ -2483,6 +2519,8 @@ def st_device_ids(request, device_pool, _l2_worker_pool):
         for key in list(_l2_worker_pool):
             if key[1] in ids:
                 _l2_worker_pool.retire(key)
-        yield ids
+        _check_allocated_capability(ids)
+        with hardware.record_hardware(request.node.user_properties):
+            yield ids
     finally:
         device_pool.release(ids)

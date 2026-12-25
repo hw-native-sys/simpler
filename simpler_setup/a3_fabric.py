@@ -48,8 +48,7 @@ print(json.dumps(soc.decode()))
 
 
 def supports_a3_fabric(device: int) -> bool:
-    # The local pool is homogeneous. ACL caches the SoC
-    # process-wide, so bind one allocated device and query the host once.
+    # ACL caches the SoC process-wide. Bind each device in its own process.
     result = subprocess.run(
         [sys.executable, "-c", _DEVICE_SOC_PROBE, str(device)],
         capture_output=True,

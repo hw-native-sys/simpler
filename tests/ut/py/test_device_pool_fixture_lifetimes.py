@@ -154,10 +154,103 @@ def _fixture_value(fixture, values, lifetime):
     return value
 
 
+def _direct_fixture_values(pool, **markers):
+    node = SimpleNamespace(get_closest_marker=markers.get, user_properties=[])
+    return {"request": SimpleNamespace(node=node), "device_pool": pool, "_l2_worker_pool": {}, "st_platform": "a2a3"}
+
+
+@pytest.mark.parametrize("probe_fails", [False, True], ids=["unsupported", "probe_error"])
+def test_capability_check_returns_all_devices_on_setup_exit(monkeypatch, probe_fails):
+    pool = DevicePool([4, 5])
+    values = _direct_fixture_values(
+        pool, device_count=pytest.mark.device_count(2), requires_capability=pytest.mark.requires_capability("a3_fabric")
+    )
+
+    def probe(device):
+        assert pool.allocate(1) == []
+        if device == 5 and probe_fails:
+            raise RuntimeError("device 5 failed")
+        return False
+
+    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", probe)
+    with (
+        pytest.raises(
+            RuntimeError if probe_fails else pytest.skip.Exception,
+            match="device 5 failed" if probe_fails else "A3 Fabric",
+        ),
+        ExitStack() as lifetime,
+    ):
+        _fixture_value(_ROOT_FIXTURES.st_device_ids, values, lifetime)
+    assert pool.allocate(2) == [4, 5]
+
+
+@pytest.mark.parametrize("scenario", ["supported", "probe_error", "simulation", "automatic"])
+def test_default_l3_worker_qualifies_devices_before_routing(monkeypatch, scenario):
+    pool = DevicePool([4, 5])
+    values = _direct_fixture_values(pool)
+    values["_l2_worker_pool"] = _ROOT_FIXTURES._L2WorkerPool()
+    values["_l2_poisoned"] = set()
+    node = values["request"].node
+    node.cls = SimpleNamespace(
+        _st_level=3,
+        _st_runtime="host_build_graph",
+        _st_mpi_platforms=("a3",),
+        CASES=[{"config": {"device_count": 2}}],
+        CALLABLE={},
+    )
+    if scenario != "automatic":
+        node.get_closest_marker = {"requires_capability": pytest.mark.requires_capability("a3_fabric")}.get
+    if scenario == "simulation":
+        values["st_platform"] = "a2a3sim"
+    events = []
+    if scenario == "probe_error":
+        values["_l2_worker_pool"][("host_build_graph", 5)] = SimpleNamespace(close=lambda: events.append("retire"))
+
+    def probe(device):
+        events.append(device)
+        if device == 5 and scenario == "probe_error":
+            raise RuntimeError("second probe failed")
+        return scenario == "supported"
+
+    class Worker:
+        def __init__(self, **config):
+            assert config["device_ids"] == [4, 5]
+            events.append(config["l2_transport"])
+
+        def init(self, **kwargs):
+            self._mpi_direct_worker_ids = [0, 1] if scenario == "supported" else []
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", probe)
+    monkeypatch.setattr("simpler.worker.Worker", Worker)
+    values["request"].getfixturevalue = lambda name: lambda **options: events.append(name)
+    with ExitStack() as lifetime:
+        if scenario == "probe_error":
+            with pytest.raises(RuntimeError, match="second probe failed"):
+                _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime)
+        else:
+            _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime)
+            assert pool.allocate(1) == []
+    assert pool.allocate(2) == [4, 5]
+    if scenario == "probe_error":
+        assert events == ["retire", 4, 5]
+    elif scenario == "simulation":
+        assert events == ["mailbox", "close"]
+    elif scenario == "automatic":
+        assert events == [4, 5, "mailbox", "close"]
+        assert ("hardware_probe", 'device_family={"4": "A2", "5": "A2"}') in node.user_properties
+        assert ("l2_transport", "mailbox") in node.user_properties
+    else:
+        assert events == [4, 5, "require_mpi", None, "close"]
+        assert ("l2_transport", "direct_mpi") in node.user_properties
+
+
 def test_direct_device_fixture_reserves_only_the_marked_block():
     pool = DevicePool([0, 5, 6, 9, 7, 4])
-    node = SimpleNamespace(get_closest_marker=lambda name: pytest.mark.device_count(4, aligned=True))
-    values = {"request": SimpleNamespace(node=node), "device_pool": pool, "_l2_worker_pool": {}}
+    values = _direct_fixture_values(pool, device_count=pytest.mark.device_count(4, aligned=True))
     with ExitStack() as lifetime:
         ids = _fixture_value(_ROOT_FIXTURES.st_device_ids, values, lifetime)
         assert ids == [4, 5, 6, 7]
@@ -212,16 +305,41 @@ def worker_transport(monkeypatch):
     return WorkerTransport
 
 
-def _pooled_fixture(lifetime, platform="a2a3", runtime="host_build_graph"):
+def _pooled_fixture(lifetime, platform="a2a3", runtime="host_build_graph", **markers):
     cls = type("Scene", (), {"_st_level": 2, "_st_runtime": runtime, "CASES": []})
+    node = SimpleNamespace(cls=cls, get_closest_marker=markers.get, user_properties=[])
     values = {
-        "request": SimpleNamespace(node=SimpleNamespace(cls=cls), addfinalizer=lambda callback: None),
+        "request": SimpleNamespace(node=node, addfinalizer=lambda callback: None),
         "st_platform": platform,
         "device_pool": DevicePool([4]),
         "_l2_worker_pool": _ROOT_FIXTURES._L2WorkerPool(),
         "_l2_poisoned": set(),
     }
     return values, _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime)
+
+
+def test_l2_capability_before_init_and_on_reuse(worker_transport, monkeypatch):
+    marker = pytest.mark.requires_capability("a3_fabric")
+    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", lambda device: False)
+    with pytest.raises(pytest.skip.Exception, match="all allocated devices"), ExitStack() as lifetime:
+        _pooled_fixture(lifetime, requires_capability=marker)
+    assert worker_transport.created == 0
+
+    with ExitStack() as lifetime:
+        values, first = _pooled_fixture(lifetime)
+        node = values["request"].node
+        node.get_closest_marker = {"requires_capability": marker}.get
+        with pytest.raises(pytest.skip.Exception, match="all allocated devices"):
+            _fixture_value(_ROOT_FIXTURES.st_worker, values.copy(), lifetime)
+        assert node.user_properties == [("hardware_probe", 'device_family={"4": "A2"}')]
+        assert values["device_pool"].allocate(1) == [4]
+        values["device_pool"].release([4])
+        monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", lambda device: True)
+        node.user_properties = []
+        assert _fixture_value(_ROOT_FIXTURES.st_worker, values.copy(), lifetime) is first
+        assert node.user_properties == [("hardware_probe", 'device_family={"4": "A3"}')]
+        assert worker_transport.trace == [("init", 1)]
+        values["_l2_worker_pool"].retire(("host_build_graph", 4))
 
 
 def test_sdma_marker_uses_the_same_pooled_worker(worker_transport):

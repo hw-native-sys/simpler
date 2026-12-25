@@ -14,8 +14,6 @@ and bidirectional-ring — lives in tests/st/worker/collectives/allreduce.
 
 import pytest
 
-from tests.st.worker.comm_domain import fabric
-
 from .main import run
 
 
@@ -33,15 +31,13 @@ from .main import run
         "mailbox",
         pytest.param(
             None,
-            marks=[pytest.mark.direct_mpi, pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])],
+            marks=[pytest.mark.direct_mpi, pytest.mark.requires_capability("a3_fabric")],
         ),
     ],
 )
 def test_allreduce(st_platform, st_device_ids, transport, require_mpi):
     if transport is None:
         require_mpi(native=True, default_mpich=True)
-        if st_platform == "a2a3":
-            fabric.require_a3_fabric(st_device_ids[0])
     # run() takes (device_ids, platform) — the reverse of the single-device
     # demos in this tree, which take (platform, device_id).
     rc = run([int(d) for d in st_device_ids], platform=st_platform, l2_transport=transport)

@@ -32,6 +32,22 @@ def _declaration(item, name, choices=None, class_default=None):
     return value
 
 
+def capability_requirement(item, requirements):
+    """Only grant an exception when one local fixture enforces it on its allocation."""
+    name = _declaration(item, "requires_capability", requirements)
+    if name and (
+        "_check_allocated_capability" not in item.fixturenames
+        or len({"st_device_ids", "st_worker"}.intersection(item.fixturenames)) != 1
+        or "st_network1_remote_device_ids" in item.fixturenames
+        or item.get_closest_marker("coverage_skip")
+    ):
+        raise ValueError(
+            f"{item.nodeid}: requires_capability needs local st_device_ids or the default st_worker "
+            "and owns its coverage_skip"
+        )
+    return name
+
+
 def execution_mode(item, default=None):
     mode = _declaration(item, "execution_mode", ("eager", "capture_replay"), "_st_execution_mode")
     if mode is None:

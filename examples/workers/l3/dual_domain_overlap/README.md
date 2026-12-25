@@ -108,5 +108,5 @@ dual_domain_overlap/
 `../domain_rank_map/`, which reaches into this directory rather than keeping a
 copy.
 
-On Linux, A3 and A3 simulation default to Direct MPI. Device-domain
-execution on A2 requires the CLI option --l2-transport mailbox.
+On Linux the CLI selects mailbox on A2 and Direct MPI on A3 and A2/A3
+simulation. Explicit `--l2-transport mpi` fails on A2.

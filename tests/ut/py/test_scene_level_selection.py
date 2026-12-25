@@ -129,7 +129,7 @@ def test_scene_reports_initialized_l2_transport(transport, mpi_ids, reported):
 @pytest.mark.parametrize("mpi_ids", [[], [0]])
 def test_mpi_scene_requires_all_l2_endpoints(mpi_ids):
     item = SimpleNamespace(user_properties=[])
-    with pytest.raises(Failed, match="Direct MPI"):
+    with pytest.raises(RuntimeError, match="Direct MPI"):
         root_conftest._record_scene_l2_transport(item, SimpleNamespace(_mpi_direct_worker_ids=mpi_ids), None, 2)
     assert not item.user_properties
 

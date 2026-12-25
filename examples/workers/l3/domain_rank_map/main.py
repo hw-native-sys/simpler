@@ -52,6 +52,7 @@ from simpler.task_interface import (  # noqa: E402
 from simpler.worker import Worker  # noqa: E402
 
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
+from simpler_setup.hardware import fabric_transport, verify_l2_transport  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
 
@@ -232,6 +233,7 @@ def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None
     try:
         print("[domain_rank_map] init worker...")
         worker.init()
+        verify_l2_transport(worker, l2_transport, len(device_ids), platform=platform)
 
         print("[domain_rank_map] verifying domain rank map...")
         verify_entry = worker.register(verify_orch_fn, kind="orch")
@@ -267,9 +269,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-p", "--platform", required=True, choices=["a2a3sim", "a2a3"])
     parser.add_argument("-d", "--device", default="0-2", help="Device range, e.g. '0-2'. Three chips required.")
-    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
+    parser.add_argument(
+        "--l2-transport", choices=["mailbox", "mpi"], help="Override automatic A2 mailbox / A3 MPI selection."
+    )
     cli = parser.parse_args()
-    return run(cli.platform, parse_device_range(cli.device), l2_transport=cli.l2_transport)
+    devices = parse_device_range(cli.device)
+    transport = fabric_transport(cli.platform, devices, cli.l2_transport)
+    return run(cli.platform, devices, l2_transport=transport)
 
 
 if __name__ == "__main__":

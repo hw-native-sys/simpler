@@ -8,10 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """A3 retained Host windows with local MTE and cross-rank SDMA."""
 
-import json
 import re
 import struct
-import subprocess
 import sys
 from collections import deque
 from contextlib import nullcontext
@@ -24,37 +22,13 @@ from simpler.task_interface import AddressSpace, ArgDirection, CommBufferSpec, D
 from simpler.worker import Worker
 
 from examples.workers.l4.global_tload_mixed_l3.main import COUNT, _build_tload_callable
+from simpler_setup.hardware import host_sdma_capabilities, verify_l2_transport
 from simpler_setup.scene_test import compile_chip_callable_spec
-from tests.st.worker.comm_domain import fabric
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _SDMA_DIAGNOSTIC = re.compile(
     r"TIMEOUT_EXIT|\[ASYNC_WAIT|SdmaErrorInfo|SMMU|CQE|(?:sched|orch)_error_code=", re.IGNORECASE
 )
-_HOST_MAPPING_PROBE = """
-import ctypes
-import json
-import sys
-
-acl = ctypes.CDLL("libascendcl.so")
-acl.aclInit.argtypes = [ctypes.c_char_p]
-acl.aclrtSetDevice.argtypes = [ctypes.c_int32]
-acl.aclrtHostMemMapCapabilities.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
-assert acl.aclInit(None) == 0
-capabilities = []
-try:
-    for device in map(int, sys.argv[1:]):
-        assert acl.aclrtSetDevice(device) == 0
-        capability = ctypes.c_int(-1)
-        # ACL_RT_HAC_TYPE_SDMA = 6; capability is NOT_SUPPORTED=0 or SUPPORTED=1.
-        assert acl.aclrtHostMemMapCapabilities(device, 6, ctypes.byref(capability)) == 0
-        assert capability.value in (0, 1)
-        capabilities.append(capability.value)
-        assert acl.aclrtResetDevice(device) == 0
-finally:
-    assert acl.aclFinalize() == 0
-print(json.dumps(capabilities))
-"""
 
 
 def _print_sdma_diagnostics(log_dir):
@@ -141,7 +115,7 @@ def _build_sdma_callable(platform):
             marks=[
                 pytest.mark.sdma,
                 pytest.mark.direct_mpi,
-                pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"]),
+                pytest.mark.requires_capability("a3_fabric"),
             ],
         ),
         pytest.param(
@@ -152,7 +126,7 @@ def _build_sdma_callable(platform):
             marks=[
                 pytest.mark.sdma,
                 pytest.mark.direct_mpi,
-                pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"]),
+                pytest.mark.requires_capability("a3_fabric"),
             ],
         ),
         pytest.param(True, 2, "mailbox", id="sdma-depth2-mailbox", marks=pytest.mark.sdma),
@@ -164,23 +138,11 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
     mpi = transport is None
     if mpi:
         require_mpi(native=True, default_mpich=True)
-        if sdma:
-            fabric.require_a3_fabric(st_device_ids[0])
     if sdma:
         log_dir = tmp_path / "ascend"
         log_dir.mkdir()
         monkeypatch.setenv("ASCEND_PROCESS_LOG_PATH", str(log_dir))
-        # Keep ACL initialization out of the parent process that forks L2 workers.
-        probe = subprocess.run(
-            [sys.executable, "-c", _HOST_MAPPING_PROBE, *map(str, st_device_ids[:2])],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        assert probe.returncode == 0, probe.stdout + probe.stderr
-        capabilities = json.loads(probe.stdout.splitlines()[-1])
-        assert len(capabilities) == 2 and all(capability in (0, 1) for capability in capabilities)
+        capabilities = host_sdma_capabilities(st_device_ids[:2])
     count = 128 * 128 if sdma else COUNT
     nbytes = count * 4
     prefix = 64
@@ -211,6 +173,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
     initializer_calls = 0
     try:
         worker.init()
+        verify_l2_transport(worker, transport, 2)
         if sdma and 0 in capabilities:
             _assert_host_sdma_rejected(worker, request, st_device_ids[:2], capabilities, mpi=mpi)
             with capsys.disabled():

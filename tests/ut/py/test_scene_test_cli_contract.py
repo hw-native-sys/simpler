@@ -589,6 +589,54 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
     assert command[0] == sys.executable
 
 
+@pytest.mark.parametrize("fabric, backend", [(False, "mailbox"), (True, "direct_mpi")])
+def test_standalone_dispatch_reports_verified_transport(monkeypatch, capsys, fabric, backend):
+    from contextlib import redirect_stdout  # noqa: PLC0415
+    from io import StringIO  # noqa: PLC0415
+
+    module = importlib.import_module("simpler_setup.scene_test")
+
+    class Scene:
+        _st_level = 3
+        _st_runtime = "tensormap_and_ringbuffer"
+        _st_mpi_platforms = ("a3",)
+        CASES = [{"name": "peer_fetch", "platforms": ["a2a3"], "config": {"device_count": 2}}]
+        CALLABLE = {}
+
+        def build_callable(self, platform):
+            return {}
+
+    def dispatch(jobs, devices, *, on_job_done, **kwargs):
+        (job,) = jobs
+        output = StringIO()
+        with monkeypatch.context() as child, redirect_stdout(output), pytest.raises(SystemExit) as status:
+            child.setattr(sys, "argv", job.build_cmd(devices)[1:])
+            SceneTestCase.run_module(__name__)
+        returncode = status.value.code
+        assert isinstance(returncode, int)
+        result = parallel_scheduler.JobResult(job.label, returncode, devices, output.getvalue())
+        on_job_done(result)
+        return [result]
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "argv", ["test_scene.py", "-p", "a2a3", "-d", "4-5"])
+    monkeypatch.setattr(module, "ensure_pto_isa_root", Mock())
+    monkeypatch.setattr(module, "_discover_module_test_classes", lambda _: [Scene])
+    monkeypatch.setattr(module, "run_class_cases", Mock())
+    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", lambda _: fabric)
+    monkeypatch.setattr(
+        "simpler.worker.Worker", Mock(return_value=Mock(_mpi_direct_worker_ids=[0, 1] if fabric else []))
+    )
+    monkeypatch.setattr(parallel_scheduler, "run_jobs", dispatch)
+    with pytest.raises(SystemExit) as status:
+        SceneTestCase.run_module(__name__)
+    assert status.value.code == 0
+    assert any(
+        "Scene::peer_fetch" in line and "[4, 5]" in line and f"l2_transport={backend}" in line
+        for line in capsys.readouterr().out.splitlines()
+    )
+
+
 def test_standalone_l3_child_preserves_selected_cases(monkeypatch) -> None:
     scene_test_module = importlib.import_module("simpler_setup.scene_test")
 

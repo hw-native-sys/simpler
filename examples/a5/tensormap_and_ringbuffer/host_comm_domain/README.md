@@ -22,11 +22,13 @@ all eight URMA results, so early task completion or missing block output fails
 verification. For each read, PTO-ISA selects the queue group of the executing
 AIV from the domain workspace.
 
-Pytest checks the Host–Device connection of both selected devices. It skips
-the four Host-source URMA cases when either device connects to the Host over
-PCIe. On that topology, cross-rank URMA reads of Host memory have reported
-an ACK timeout after successful memory registration. The cases run on both UB
-and HCCS. All four passed on UB hardware. HCCS has only been checked with a
+Pytest and `run.py` check both allocated Host–Device links. If either link
+uses PCIe, pytest skips the four mailbox combinations and the separate
+`test_mpi_host_urma` Direct MPI case. The standalone driver exits with code
+77 on PCIe and `--prepare` never queries devices. On PCIe, cross-rank URMA
+reads of Host memory have reported an ACK timeout after successful memory
+registration. UB and HCCS allow all five cases to run. The four mailbox
+combinations passed on UB hardware. HCCS has only been checked with a
 simulated link query.
 
 Compile the orchestration and both AIV kernels before reserving devices.
@@ -39,19 +41,20 @@ cache that pytest reads on the target machine.
   --platform a5 --exclude-level 4 --require-pto-isa --manual include
 ```
 
-Run all four combinations of serial or staged submissions with one or four AIV
-blocks on the allocated devices:
+Run one mailbox combination per submission. This example uses four AIV
+blocks and staged submissions.
 
 ```bash
 task-submit --device auto --device-num 2 --run \
   'bash .claude/skills/onboard-arch-precheck/check.sh a5 &&
    .venv/bin/python -m pytest examples/a5/tensormap_and_ringbuffer/host_comm_domain \
-     --platform a5 --device "$TASK_DEVICE" --manual include -v'
+     --platform a5 --device "$TASK_DEVICE" --manual include -k "multi_aiv and staged" -v'
 ```
 
 Staged execution submits two runs with independent output slices and checks both
 after completion. The example clears outputs between rounds and before the
-final Device-only run to detect missing writes. To select one configuration,
-add a pytest filter such as `-k "multi_aiv and staged"`.
+final Device-only run to detect missing writes. For other mailbox combinations,
+choose `single_aiv` or `multi_aiv` and `serial` or `staged` in the filter.
+For the single-AIV serial Direct MPI case, use `-k test_mpi_host_urma`.
 
 The source and lifecycle contract is described in [A5 Host-source domains](../../../../docs/a5-host-comm-domain.md).

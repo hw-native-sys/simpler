@@ -104,7 +104,7 @@ before importing Simpler, and initialize the first MPI Worker on the
 application main thread. See [Building with MPI](../../../docs/developer-guide.md#building-with-mpi).
 
 Local mailbox execution remains available with `l2_transport="mailbox"`.
-The A2 Device-domain examples and the macOS simulation path retain mailbox
-support. CPU-only L3 pools default to Direct MPI on Linux only when an
+The Device-domain CLIs select mailbox on A2 and Direct MPI on Linux A3.
+macOS simulation retains mailbox support. CPU-only L3 pools default to Direct MPI on Linux only when an
 A2/A3 platform is explicitly selected. Direct MPI SubWorker Host staging
 and writeback each have a 1 MiB limit per task.

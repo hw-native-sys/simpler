@@ -86,6 +86,7 @@ from simpler.task_interface import (  # noqa: E402
 from simpler.worker import Worker  # noqa: E402
 
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
+from simpler_setup.hardware import fabric_transport, verify_l2_transport  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
 from simpler_setup.torch_interop import make_tensor_arg  # noqa: E402
@@ -538,6 +539,7 @@ def run(
     try:
         print("[ep_dispatch] init worker (base comm is lazy)...")
         worker.init()
+        verify_l2_transport(worker, l2_transport, len(device_ids), platform=platform)
 
         def orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
@@ -615,10 +617,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-d", "--device", default="0-1", help="Device range, e.g. '0-1'. Two chips required.")
     parser.add_argument("-p", "--platform", default="a2a3", help="Platform backend, e.g. a2a3 or a2a3sim.")
-    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
+    parser.add_argument(
+        "--l2-transport", choices=["mailbox", "mpi"], help="Override automatic A2 mailbox / A3 MPI selection."
+    )
     cli = parser.parse_args()
 
-    return run(parse_device_range(cli.device), platform=cli.platform, l2_transport=cli.l2_transport)
+    devices = parse_device_range(cli.device)
+    transport = fabric_transport(cli.platform, devices, cli.l2_transport)
+    return run(devices, platform=cli.platform, l2_transport=transport)
 
 
 if __name__ == "__main__":

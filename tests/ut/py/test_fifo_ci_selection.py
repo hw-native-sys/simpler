@@ -44,7 +44,7 @@ def test_default_ci_sweep_collects_all_fifo_cases():
         for first in forms
         for second in forms
     )
-    assert _collect_fifo_nodes("--level", "4") == network1
+    assert _collect_fifo_nodes("--level", "4", "-m", "not coverage_skip") == network1
     assert _collect_fifo_nodes() == sorted(nodes + network1)
     assert len(nodes) == 19
     assert sum("independent-input" in node for node in nodes) == 2

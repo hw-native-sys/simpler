@@ -6,9 +6,10 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Report the A5 Host-Device link of each selected logical device. Exit 77 for PCIe."""
+"""Query Host-Device links in a disposable ACL process."""
 
 import ctypes
+import json
 import sys
 
 ACL_DEV_ATTR_HD_CONNECT_TYPE = 408
@@ -29,9 +30,7 @@ def host_links(devices):
             rc = acl.aclrtGetDeviceInfo(device, ACL_DEV_ATTR_HD_CONNECT_TYPE, ctypes.byref(value))
             if rc or value.value not in _LINK_NAMES:
                 raise RuntimeError(f"ACL_DEV_ATTR_HD_CONNECT_TYPE: device={device}, rc={rc}, value={value.value}")
-            link = _LINK_NAMES[value.value]
-            print(f"device={device} Host-Device link={link} ({value.value})", flush=True)
-            links.append(link)
+            links.append(_LINK_NAMES[value.value])
     finally:
         rc = acl.aclFinalize()
         if rc:
@@ -40,4 +39,4 @@ def host_links(devices):
 
 
 if __name__ == "__main__":
-    sys.exit(77 if "PCIe" in host_links(map(int, sys.argv[1:])) else 0)
+    print(json.dumps(host_links(map(int, sys.argv[1:]))))

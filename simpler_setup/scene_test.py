@@ -37,6 +37,7 @@ from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, NamedTuple, TypedDict
 
+from . import hardware
 from .compile_pool import compile_slot, current_compile_workers
 from .log_config import DEFAULT_LOG_LEVEL, LOG_LEVEL_CHOICES, TIMING, configure_logging
 from .pto_isa import ensure_pto_isa_root, prepared_pto_isa_root
@@ -285,11 +286,7 @@ def _scene_l2_transport(cls, platform):
 def _resolve_scene_transport(policy, devices):
     if policy != "a3":
         return policy
-    if not devices:
-        raise ValueError("an A3 Fabric scene requires an allocated device")
-    from .a3_fabric import supports_a3_fabric  # noqa: PLC0415
-
-    return None if supports_a3_fabric(devices[0]) else "mailbox"
+    return hardware.fabric_transport("a2a3", devices)
 
 
 def _standalone_worker_groups(selected_by_cls, platform=None):
@@ -2927,7 +2924,7 @@ class SceneTestCase:
         for (runtime, level, retention, _automatic, _transport), group, group_cases in groups:
             retained = "  Cross-run retention: on" if retention else ""
             print(f"\n=== Runtime: {runtime}  Level: {level}{retained} ===")
-            worker, per_class_sub_handles, per_class_chip_handles = _create_standalone_worker(
+            worker, per_class_sub_handles, per_class_chip_handles, route = _create_standalone_worker(
                 group, level, args, group_cases
             )
             try:
@@ -2946,6 +2943,8 @@ class SceneTestCase:
                         # stderr mid-case, which would otherwise concatenate onto
                         # this line in a merged (2>&1) view. PASSED/FAILED below
                         # repeat the label so each line stands alone.
+                        if route and child_mode:
+                            print(f"{_L3_TRANSPORT_PREFIX}{label} {route}", flush=True)
                         print(f"  {label} ...", flush=True)
                         try:
                             run_class_cases(
@@ -2976,6 +2975,9 @@ class SceneTestCase:
                 worker.close()
 
         sys.exit(0 if ok else 1)
+
+
+_L3_TRANSPORT_PREFIX = "L3 transport: "
 
 
 def _print_capture_paths(args, result):
@@ -3084,6 +3086,9 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
 
         def _on_done(res):
             _print_capture_paths(args, res)
+            for line in res.output.splitlines():
+                if line.startswith(_L3_TRANSPORT_PREFIX):
+                    print(line, flush=True)
             tag = "PASSED" if res.returncode == 0 else f"FAILED (rc={res.returncode})"
             print(f"  {res.label}: {tag} on devices {res.device_ids}", flush=True)
 
@@ -3217,9 +3222,8 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
     otherwise a manual case with a larger ``device_count`` inflates the
     allocation even when it isn't scheduled.
 
-    Returns ``(worker, per_class_sub_handles, per_class_chip_handles)`` for both
-    L2 and L3 so the caller can unpack uniformly. L2 has neither sub
-    callables nor pre-registered chip callables, so both dicts are empty.
+    Returns the Worker, per-class sub and chip handle maps, and the verified
+    route summary, if any. L2 has empty handle maps and no L3 route.
     """
     first_cls = group[0]
     capacities = {
@@ -3231,7 +3235,7 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         raise ValueError("each Worker must have one runtime capacity")
     init_options = _worker_init_options(next(iter(capacities), ()))
     if level == 2:
-        return first_cls._create_worker(args.platform, args.device, **init_options), {}, {}
+        return first_cls._create_worker(args.platform, args.device, **init_options), {}, {}, None
 
     from simpler.worker import Worker  # noqa: PLC0415
 
@@ -3263,9 +3267,11 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
     transports = {_scene_l2_transport(cls, args.platform) for cls in group}
     if len(transports) != 1:
         raise ValueError("each Worker must have one L2 transport")
+    policy = transports.pop()
+    transport = _resolve_scene_transport(policy, device_ids)
     worker = Worker(
         level=3,
-        l2_transport=_resolve_scene_transport(transports.pop(), device_ids),
+        l2_transport=transport,
         device_ids=device_ids,
         num_sub_workers=max_subs,
         platform=args.platform,
@@ -3293,4 +3299,12 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         per_class_sub_handles[cls] = cls_sub_handles
         per_class_chip_handles[cls] = cls_chip_handles
     worker.init(**init_options)
-    return worker, per_class_sub_handles, per_class_chip_handles
+    route = None
+    if policy != "mailbox":
+        try:
+            actual = hardware.verify_l2_transport(worker, transport, len(device_ids))
+            route = f"on devices {device_ids} l2_transport={actual}"
+        except BaseException:
+            worker.close()
+            raise
+    return worker, per_class_sub_handles, per_class_chip_handles, route

@@ -143,12 +143,12 @@ def _collect_a5(*args):
     )
 
 
-def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_and_large_transfer_skips(tmp_path):
-    scene_dir = ROOT / "tests/st/a5/host_build_graph"
+def _host_urma_inventory(tmp_path, runtime, *suites):
     inventory = tmp_path / "inventory.json"
     result = _collect_a5(
-        *sorted(scene_dir.glob("urma_*")),
-        "--runtime=host_build_graph",
+        *suites,
+        "examples/a5/host_mte_domain",
+        f"--runtime={runtime}",
         "--level=3",
         "--manual=include",
         "--environment-receipts",
@@ -161,15 +161,37 @@ def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_and_large_transfer_
     assert result.returncode == 0, result.stdout + result.stderr
     content = json.loads(inventory.read_text())
     assert not content["classification_errors"] and not content["collection_errors"] and not content["duplicates"]
-    cases = {case["nodeid"]: case["feature"]["allowed_skip"] for case in content["cases"]}
-    host = "tests/st/a5/host_build_graph/urma_host/test_urma_host.py"
+    return content
+
+
+def _host_urma_skips(host, scene):
     pcie_reason = "Cross-rank URMA reads of Host memory hit an ACK timeout with a PCIe Host-Device link"
-    expected_skips = {
-        f"{host}::TestHbgHostGather::test_run[{blocks}-{mode}]": pcie_reason
+    skips = {
+        f"{host}::{scene}::test_run[{blocks}-{mode}]": pcie_reason
         for blocks in ("single_aiv", "multi_aiv")
         for mode in ("serial", "staged")
     }
-    expected_skips[f"{host}::test_mpi_host_urma"] = pcie_reason
+    skips[f"{host}::test_mpi_host_urma"] = pcie_reason
+    return skips
+
+
+def test_a5_tmr_urma_collection_only_allows_pcie_host_gather_skips(tmp_path):
+    host = "examples/a5/tensormap_and_ringbuffer/host_comm_domain/test_host_comm_domain.py"
+    content = _host_urma_inventory(tmp_path, "tensormap_and_ringbuffer", host)
+    cases = {case["nodeid"]: case["feature"]["allowed_skip"] for case in content["cases"]}
+    expected_skips = _host_urma_skips(host, "TestHostCommDomain")
+    assert {nodeid: reason for nodeid, reason in cases.items() if reason is not None} == expected_skips
+    assert set(content["policy"]["required_nodeids"]) == {
+        "examples/a5/host_mte_domain/test_host_mte_domain.py::TestHostMteTmr::test_run"
+    }
+
+
+def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_and_large_transfer_skips(tmp_path):
+    scene_dir = ROOT / "tests/st/a5/host_build_graph"
+    content = _host_urma_inventory(tmp_path, "host_build_graph", *sorted(scene_dir.glob("urma_*")))
+    cases = {case["nodeid"]: case["feature"]["allowed_skip"] for case in content["cases"]}
+    host = "tests/st/a5/host_build_graph/urma_host/test_urma_host.py"
+    expected_skips = _host_urma_skips(host, "TestHbgHostGather")
     queues = "tests/st/a5/host_build_graph/urma_queues/test_urma_queues.py"
     expected_skips[f"{queues}::TestHbgUrmaLargeGets::test_run"] = (
         "A5 URMA GETs over 256 MiB are isolated pending investigation (#3085)"
@@ -180,6 +202,10 @@ def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_and_large_transfer_
     assert {nodeid: reason for nodeid, reason in cases.items() if reason is not None} == expected_skips
     retained = "tests/st/a5/host_build_graph/urma_queues/test_urma_subdomains.py::test_retained_domains"
     assert {f"{retained}[subset]", f"{retained}[reordered]"} <= cases.keys()
+    assert (
+        "examples/a5/host_mte_domain/test_host_mte_domain.py::TestHostMteHbg::test_run"
+        in content["policy"]["required_nodeids"]
+    )
     assert content["policy"]["required_groups"] == ["program/host_build_graph"]
     assert f"{queues}::TestHbgUrmaQueues::test_run" in content["policy"]["required_nodeids"]
     assert set(content["policy"]["required_nodeids"]) == cases.keys() - expected_skips.keys()

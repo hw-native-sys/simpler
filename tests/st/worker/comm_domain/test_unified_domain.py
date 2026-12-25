@@ -20,7 +20,7 @@ from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArg
 from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_chip_callable
-from tests.st.worker.comm_domain import fabric
+from simpler_setup.hardware import verify_l2_transport
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _NUMEL = N_ROWS * N_COLS
@@ -226,12 +226,10 @@ def test_global_release_waits_only_for_a_participating_l2(st_platform, st_device
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 @pytest.mark.direct_mpi
-@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.requires_capability("a3_fabric")
 @pytest.mark.parametrize("cached", [False, True])
 def test_mpi_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, cached, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    if st_platform == "a2a3":
-        fabric.require_a3_fabric(st_device_ids[0])
     request = dict(
         name="tp",
         members=[0],
@@ -242,6 +240,7 @@ def test_mpi_retained_domain_reaches_chip_in_second_run(st_platform, st_device_i
     with Worker(level=3, platform=st_platform, runtime=_RUNTIME, device_ids=st_device_ids) as worker:
         chip = worker.register(build_chip_callable(st_platform))
         worker.init()
+        verify_l2_transport(worker, None, 1)
         output = worker.create_buffer(_NBYTES)
         domains = []
         saved = []
