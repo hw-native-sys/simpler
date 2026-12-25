@@ -31,6 +31,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -223,26 +224,25 @@ std::vector<uint8_t> WorkerEndpoint::control_remote_domain(remote_l3::ControlNam
 class PosixShmHolder {
 public:
     PosixShmHolder(const std::string &name, size_t size, const char *operation = "broadcast_register") :
-        name_(name),
+        full_name_("/" + name),
         size_(size) {
-        std::string full_name = "/" + name_;
-        fd_ = shm_open(full_name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
+        fd_ = shm_open(full_name_.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
         if (fd_ < 0) {
             throw std::runtime_error(
-                std::string(operation) + ": shm_open(" + full_name + ") failed: " + std::strerror(errno)
+                std::string(operation) + ": shm_open(" + full_name_ + ") failed: " + std::strerror(errno)
             );
         }
         if (ftruncate(fd_, static_cast<off_t>(size)) != 0) {
             int err = errno;
             ::close(fd_);
-            shm_unlink(full_name.c_str());
+            shm_unlink(full_name_.c_str());
             throw std::runtime_error(std::string(operation) + ": ftruncate failed: " + std::strerror(err));
         }
         addr_ = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
         if (addr_ == MAP_FAILED) {
             int err = errno;
             ::close(fd_);
-            shm_unlink(full_name.c_str());
+            shm_unlink(full_name_.c_str());
             addr_ = nullptr;
             throw std::runtime_error(std::string(operation) + ": mmap failed: " + std::strerror(err));
         }
@@ -250,8 +250,7 @@ public:
     ~PosixShmHolder() {
         if (addr_ != nullptr) munmap(addr_, size_);
         if (fd_ >= 0) ::close(fd_);
-        std::string full_name = "/" + name_;
-        shm_unlink(full_name.c_str());
+        shm_unlink(full_name_.c_str());
     }
     PosixShmHolder(const PosixShmHolder &) = delete;
     PosixShmHolder &operator=(const PosixShmHolder &) = delete;
@@ -268,10 +267,10 @@ public:
 
     size_t size() const { return size_; }
     void *addr() { return addr_; }
-    const std::string &name() const { return name_; }
+    std::string_view name() const { return std::string_view(full_name_).substr(1); }
 
 private:
-    std::string name_;
+    std::string full_name_;
     size_t size_{0};
     int fd_{-1};
     void *addr_{nullptr};
@@ -1462,8 +1461,9 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
 
     uint8_t *blob = reinterpret_cast<uint8_t *>(frame + MAILBOX_OFF_TASK_ARGS_BLOB);
     if (payload) {
+        const auto name = payload->name();
         std::memset(blob, 0, CTRL_SHM_NAME_BYTES);
-        std::memcpy(blob, payload->name().data(), payload->name().size());
+        std::memcpy(blob, name.data(), name.size());
     } else {
         write_blob(blob, state.args(dispatch.group_index));
     }
@@ -2535,7 +2535,8 @@ std::vector<uint8_t> LocalMailboxEndpoint::control_payload(
         }
     } else {
         require_control_admission(retiring);
-        auto staging = std::make_shared<PosixShmHolder>(make_shm_name(), payload_size);
+        const auto name = make_shm_name();
+        auto staging = std::make_shared<PosixShmHolder>(name, payload_size);
         std::memcpy(staging->addr(), payload, payload_size);
         // Build the record before publication. It owns both the request identity and shm name.
         pending_payload_.emplace(PendingPayload{sub_cmd, {begin, begin + payload_size}, staging});
@@ -2543,7 +2544,6 @@ std::vector<uint8_t> LocalMailboxEndpoint::control_payload(
         const uint64_t bytes = payload_size;
         std::memcpy(mbox() + CTRL_OFF_ARG0, &bytes, sizeof(bytes));
         write_control_digest(mbox(), nullptr);
-        const auto &name = staging->name();
         std::memset(mbox() + MAILBOX_OFF_ARGS, 0, CTRL_SHM_NAME_BYTES);
         std::memcpy(mbox() + MAILBOX_OFF_ARGS, name.c_str(), name.size());
         const int32_t zero = 0;
@@ -2557,8 +2557,9 @@ std::vector<uint8_t> LocalMailboxEndpoint::control_payload(
         if (read_mailbox_state() == MailboxState::IDLE) pending_payload_.reset();
         throw;
     }
-    const auto *result = static_cast<const uint8_t *>(pending_payload_->staging->addr());
-    std::vector<uint8_t> reply(result, result + payload_size);
+    // The mailbox is idle. Retiring its fixed-length reply must not allocate.
+    auto reply = std::move(pending_payload_->request);
+    std::memcpy(reply.data(), pending_payload_->staging->addr(), reply.size());
     pending_payload_.reset();
     return reply;
 }
@@ -3217,7 +3218,7 @@ WorkerManager::broadcast_register_all(const void *blob_ptr, size_t blob_size, co
     std::vector<std::thread> workers;
     workers.reserve(targets.size());
     for (size_t i = 0; i < targets.size(); ++i) {
-        workers.emplace_back([target = targets[i], i, digest, blob_size, name = shm.name(), &results]() {
+        workers.emplace_back([target = targets[i], i, digest, blob_size, name = shm_name, &results]() {
             try {
                 target->control_register(name.c_str(), blob_size, digest);
             } catch (const std::exception &e) {

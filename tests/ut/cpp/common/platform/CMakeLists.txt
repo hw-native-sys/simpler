@@ -1080,6 +1080,8 @@ foreach(_arch IN ITEMS a2a3 a5)
         if(_arch STREQUAL "a5")
             set_tests_properties(test_${_arch}_${_rt}_native_admission PROPERTIES TIMEOUT 180)
             target_compile_definitions(test_${_arch}_${_rt}_native_admission PRIVATE CONTEXT_ARCH_A5=1)
+            target_sources(test_${_arch}_${_rt}_native_admission PRIVATE
+                ${SIMPLER_SRC}/a5/platform/onboard/host/huge_page_allocator.cpp)
         else()
             target_sources(test_${_arch}_${_rt}_native_admission PRIVATE
                 ${SIMPLER_SRC}/a2a3/platform/onboard/host/aicpu_topology_probe.cpp)

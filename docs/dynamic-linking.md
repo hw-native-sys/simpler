@@ -67,6 +67,10 @@ revision. Both Program and Kernel initialization resolve the required
 exports before creating a device context. A loader that requires an export
 absent from its runtime fails at this step in either mode.
 
+`ChipWorker::malloc_huge` looks up the optional `device_malloc_huge_ctx`
+export only on explicit requests. A missing export or an unsupported device
+rejects the request. Ordinary allocations continue to use `device_malloc_ctx`.
+
 The runtime stays local so identically named entries in TMR and HBG do not
 interpose on each other. Simulation's process-wide `libcpu_sim_context.so`
 is loaded separately with `RTLD_GLOBAL`; it supplies the PTO-ISA hooks reached

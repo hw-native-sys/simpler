@@ -436,6 +436,18 @@ settles that release, including a marker cleanup error after reclamation.
 Other control requests report the observed child exit, so a pending
 `CTRL_MALLOC` fails before the caller can register the address as a buffer.
 
+The parent keeps the original request bytes until it consumes the child's
+reply. The reply has the same size and reuses that storage, so retiring a
+successful control payload requires no further allocation.
+
+For local chip children, `_CTRL_MALLOC_HUGE` (34) uses one 16-byte
+`control_payload` mapping. The child reads two little-endian 64-bit words
+`(nbytes, 0)` and replies in place with `(status, address)`. Status 0 publishes
+the device address, 1 indicates unsupported storage and 2 indicates invalid
+size. Other failures use the control error channel. The parent records the
+requested byte count and releases the address through the ordinary free
+command. Direct MPI rejects the request before issuing a control command.
+
 `MAILBOX_OFF_TEARDOWN_REPORT` carries the chip child's observation of its own
 device teardown, published once on the control base frame after the child's
 `ChipWorker::finalize()` returns or raises. It is a record rather than a state

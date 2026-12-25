@@ -39,7 +39,7 @@ int MemoryAllocator::free(void *ptr) {
 
 int MemoryAllocator::release_locked(Allocations::iterator it) {
     std::free(it->first);
-    committed_bytes_ -= it->second.bytes;
+    committed_bytes_ -= it->second.physical_bytes;
     ptr_size_map_.erase(it);
     return 0;
 }
@@ -57,10 +57,7 @@ void *MemoryAllocator::Reservation::commit_alloc(size_t size, int *status) {
     }
     // Under the lock this reservation has held since it was taken, into the
     // node it created then: no allocation, no rehash, nothing left to fail.
-    node_.key() = ptr;
-    node_.mapped().bytes = size;
-    owner_->ptr_size_map_.insert(std::move(node_));
-    owner_->committed_bytes_ += size;
+    if (!track(ptr, size, size)) return nullptr;
     if (status != nullptr) *status = 0;
     return ptr;
 }
@@ -71,7 +68,7 @@ int MemoryAllocator::finalize_except(SweepClassifyFn classify, SweepRecordFn rec
     for (const auto &kv : ptr_size_map_) {
         const SweepAction acted = classify == nullptr ? SweepAction::FreeIt : classify(kv.first, kv.second.bytes, ctx);
         if (acted == SweepAction::KeepIt) {
-            relinquished_bytes_ += kv.second.bytes;
+            relinquished_bytes_ += kv.second.physical_bytes;
         } else {
             std::free(kv.first);
         }

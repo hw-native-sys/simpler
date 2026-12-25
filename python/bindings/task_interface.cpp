@@ -5387,6 +5387,18 @@ NB_MODULE(_task_interface, m) {
             }
         )
         .def("malloc", &ChipWorker::malloc, nb::arg("size"))
+        .def(
+            "malloc_huge",
+            [](ChipWorker &self, size_t size) {
+                try {
+                    return self.malloc_huge(size);
+                } catch (const UnsupportedRuntimeOperation &e) {
+                    PyErr_SetString(PyExc_NotImplementedError, e.what());
+                    throw nb::python_error();
+                }
+            },
+            nb::arg("size")
+        )
         .def("free", &ChipWorker::free, nb::arg("ptr"))
         .def("copy_to", &ChipWorker::copy_to, nb::arg("dst"), nb::arg("src"), nb::arg("size"))
         .def("copy_from", &ChipWorker::copy_from, nb::arg("dst"), nb::arg("src"), nb::arg("size"))

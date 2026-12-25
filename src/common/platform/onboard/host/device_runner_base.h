@@ -494,7 +494,12 @@ public:
      * be named by a run's arguments: this runner's own regions — workspace, retained temporaries,
      * arena banks — go through that one and stay unrecorded, so they cannot be borrowed.
      */
-    void *allocate_caller_buffer(std::size_t bytes);
+    int allocate_caller_buffer(std::size_t bytes, bool huge_page, void **out);
+    void *allocate_caller_buffer(std::size_t bytes) {
+        void *ptr = nullptr;
+        allocate_caller_buffer(bytes, /*huge_page=*/false, &ptr);
+        return ptr;
+    }
 
     bool caller_storage_requires_close() const {
         return caller_device_buffers_.has_retained_caller_allocation() || mem_alloc_.has_caller_allocations();

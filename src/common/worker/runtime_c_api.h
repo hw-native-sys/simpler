@@ -48,6 +48,7 @@
  * Optional API — resolved opportunistically; a runtime built before these
  * entries simply lacks the capability, and ChipWorker raises an explicit error
  * when a caller requests it:
+ *   - device-mem:   device_malloc_huge_ctx
  *   - registration: simpler_register_callable_v2
  *   - calendar:     simpler_a5_calendar_host_contract_version
  *
@@ -545,6 +546,16 @@ size_t get_runtime_alignment(void);
  * context allocates for itself does not come through here and is not nameable by a run.
  */
 void *device_malloc_ctx(DeviceContextHandle ctx, size_t size);
+
+/**
+ * Optional onboard entry point for local A5 caller storage on verified 2 MiB pages.
+ * The positive request must fit size_t after rounding up to a whole page.
+ * The caller owns exactly size bytes and releases the base via device_free_caller_buffer_ctx.
+ * On failure no address is published. An unsupported runtime never substitutes regular pages.
+ * A nonnull allocation that cannot be published remains owned by the allocator
+ * until rollback or teardown.
+ */
+int device_malloc_huge_ctx(DeviceContextHandle ctx, size_t size, void **ptr_out);
 /** Return zero after releasing storage and its metadata; nonzero leaves the allocation retained. */
 typedef int (*CallerStorageReleaseFn)(void *storage, void *base);
 

@@ -2541,8 +2541,12 @@ class ChipWorker:
         """Allocate memory. Returns a pointer (uint64)."""
         return int(self._impl.malloc(int(size)))
 
+    def malloc_huge(self, size: int) -> int:
+        """Allocate an independent buffer backed by verified 2 MiB pages on A5."""
+        return int(self._impl.malloc_huge(size))
+
     def free(self, ptr):
-        """Free memory allocated by ``malloc()``."""
+        """Free memory allocated by ``malloc()`` or ``malloc_huge()`` after its users retire."""
         self._impl.free(int(ptr))
 
     def copy_to(self, dst, src, size):

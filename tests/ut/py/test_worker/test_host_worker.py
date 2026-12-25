@@ -2080,6 +2080,37 @@ def test_two_frame_consumes_new_frame_before_observing_completed_run(monkeypatch
         harness.close()
 
 
+@pytest.mark.parametrize(
+    "response, expected",
+    [(0x200000, (0, 0x200000)), (NotImplementedError(), (1, 0)), (ValueError(), (2, 0))],
+)
+def test_huge_page_control_replies_in_place(response, expected):
+    harness = _TwoFrameLoopHarness(chip_platform="a5")
+    request = struct.pack("<QQ", 524288, 0)
+    staged = SharedMemory(create=True, size=len(request))
+    try:
+        with patch.object(harness.cw, "malloc_huge", create=True, side_effect=[response]) as allocate:
+            harness.start()
+            payload = staged.buf
+            assert payload is not None
+            payload[:] = request
+            struct.pack_into("Q", harness.buf, worker_mod._OFF_CALLABLE, worker_mod._CTRL_MALLOC_HUGE)
+            struct.pack_into("Q", harness.buf, worker_mod._CTRL_OFF_ARG0, len(request))
+            start = worker_mod._OFF_ARGS
+            width = worker_mod._CTRL_SHM_NAME_BYTES
+            harness.buf[start : start + width] = staged.name.encode().ljust(width, b"\0")
+            _mailbox_store_i32(harness.mailbox_addr + _OFF_STATE, worker_mod._CONTROL_REQUEST)
+            harness.wait_control_state(worker_mod._CONTROL_DONE)
+            assert struct.unpack_from("i", harness.buf, worker_mod._OFF_ERROR)[0] == 0
+            allocate.assert_called_once_with(524288)
+            assert struct.unpack("<QQ", payload) == expected
+            _mailbox_store_i32(harness.mailbox_addr + _OFF_STATE, worker_mod._IDLE)
+    finally:
+        harness.close()
+        staged.close()
+        staged.unlink()
+
+
 def test_two_frame_processes_control_while_native_run_is_active():
     harness = _TwoFrameLoopHarness()
     try:

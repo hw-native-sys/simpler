@@ -9601,6 +9601,304 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
     }
 }
 
+TEST_F(NativeAdmissionTest, HugePageCallerAllocationUsesItsLogicalExtent) {
+    struct ExtentRunner : Runner {
+        using Runner::mem_alloc_;
+    } runner;
+    void *ptr = &runner;
+    const size_t before = control().allocations;
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 64, nullptr), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+#ifdef CONTEXT_ARCH_A5
+    constexpr size_t page = 2U << 20;
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 0, &ptr), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(ptr, nullptr);
+    EXPECT_EQ(
+        device_malloc_huge_ctx(&runner, std::numeric_limits<size_t>::max(), &ptr), PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+    EXPECT_EQ(control().allocations, before);
+    const size_t base = committed_device_memory_ctx(&runner);
+    void *small = device_malloc_ctx(&runner, 64);
+    ASSERT_NE(small, nullptr);
+    EXPECT_EQ(control().last_allocation_type, RT_MEMORY_HBM);
+    for (size_t bytes : {page / 4, page, page + 1}) {
+        ASSERT_EQ(device_malloc_huge_ctx(&runner, bytes, &ptr), 0);
+        ASSERT_NE(ptr, nullptr);
+        EXPECT_EQ(control().last_allocation_type, RT_MEMORY_HBM | RT_MEMORY_POLICY_HUGE_PAGE_ONLY);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), base + 64 + (bytes > page ? 2 : 1) * page);
+        const CallerBufferSpan last{reinterpret_cast<uint64_t>(ptr) + bytes - 1, 1};
+        void *owner = nullptr;
+        size_t extent = 0;
+        EXPECT_TRUE(runner.mem_alloc_.owning_allocation(reinterpret_cast<void *>(last.addr), &owner, &extent));
+        EXPECT_EQ(owner, ptr);
+        EXPECT_EQ(extent, bytes);
+        EXPECT_FALSE(runner.mem_alloc_.owning_allocation(reinterpret_cast<void *>(last.addr + 1), nullptr, nullptr));
+        const CallerBufferSpan over{last.addr, 2};
+        constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+        EXPECT_EQ(device_borrow_caller_buffers_ctx(&runner, &over, 1, id), PTO_RUNTIME_ERR_INVALID_STATE);
+        device_release_caller_buffers_ctx(&runner, id, 0);
+        ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &last, 1, id), 0);
+        EXPECT_NE(device_free_caller_buffer_ctx(&runner, ptr), 0);
+        device_release_caller_buffers_ctx(&runner, id, 0);
+        EXPECT_EQ(device_free_caller_buffer_ctx(&runner, ptr), 0);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), base + 64);
+    }
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, small), 0);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), base);
+#else
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 64, &ptr), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(ptr, nullptr);
+    EXPECT_EQ(control().allocations, before);
+#endif
+}
+
+#ifdef CONTEXT_ARCH_A5
+TEST_F(NativeAdmissionTest, HugePageSweepUsesLogicalBoundsAndPhysicalCharge) {
+    MemoryAllocator allocator;
+    void *ptr = nullptr;
+    ASSERT_EQ(allocator.alloc_huge_caller(512, &ptr), 0);
+    ASSERT_NE(ptr, nullptr);
+    auto classify = [](void *, size_t bytes, void *) {
+        EXPECT_EQ(bytes, 512U);
+        return MemoryAllocator::SweepAction::KeepIt;
+    };
+    auto &c = control();
+    c.selected_free = ptr;
+    EXPECT_NE(allocator.finalize_except(classify, nullptr, nullptr), 0);
+    EXPECT_EQ(c.selected_free_attempts, 0U);
+    EXPECT_EQ(allocator.committed_bytes(), 2U << 20);
+    EXPECT_EQ(allocator.relinquished_bytes(), 0U);
+    EXPECT_EQ(allocator.finalize_callers(), 0);
+    EXPECT_EQ(c.selected_free_attempts, 1U);
+    EXPECT_EQ(allocator.committed_bytes(), 0U);
+}
+
+TEST_F(NativeAdmissionTest, HugePageCallerRejectsUnverifiedStorageWithoutFallback) {
+    Runner runner;
+    auto &c = control();
+    const size_t before = c.allocations;
+    const size_t bytes = c.bytes;
+    void *ptr = &runner;
+    c.page_bytes = 4096;
+    EXPECT_NE(device_malloc_huge_ctx(&runner, 512, &ptr), 0);
+    EXPECT_EQ(ptr, nullptr);
+    c.page_bytes = 2U << 20;
+    c.allocation_device = 1;
+    EXPECT_NE(device_malloc_huge_ctx(&runner, 512, &ptr), 0);
+    EXPECT_EQ(ptr, nullptr);
+    c.allocation_device = 0;
+    c.attributes_rc = -31;
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 512, &ptr), -31);
+    EXPECT_EQ(ptr, nullptr);
+    c.attributes_rc = 0;
+    c.allocation_failure_with_storage = true;
+    c.fail_allocation = c.allocations + 1;
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 512, &ptr), c.allocation_failure_rc);
+    EXPECT_EQ(ptr, nullptr);
+    EXPECT_EQ(c.allocations, before + 4);
+    EXPECT_EQ(c.bytes, bytes);
+}
+
+TEST_F(NativeAdmissionTest, HugePageRegistrationFailureRevokesExtentUntilReleaseRetry) {
+    struct RegistrationRunner : Runner {
+        using Runner::caller_device_buffers_;
+        using Runner::mem_alloc_;
+    } runner;
+    constexpr size_t page = 2U << 20;
+    void *base = std::malloc(page);
+    ASSERT_NE(base, nullptr);
+    control().reuse_once = {base, page};
+    auto *interior = static_cast<unsigned char *>(base) + 128;
+    runner.caller_device_buffers_.record(interior, 64);
+    control().selected_free = base;
+    control().selected_free_rc = -44;
+    void *out = nullptr;
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 512, &out), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(out, nullptr);
+    EXPECT_EQ(control().selected_free_attempts, 1U);
+    EXPECT_FALSE(runner.mem_alloc_.owning_allocation(base, nullptr, nullptr));
+    EXPECT_EQ(committed_device_memory_ctx(&runner), page);
+    EXPECT_TRUE(runner.caller_device_buffers_.forget_if_unborrowed(interior));
+    control().selected_free_rc = 0;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(control().selected_free_attempts, 2U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, HugePageRollbackKeepsPhysicalChargeUntilClose) {
+    for (bool managed : {false, true}) {
+        Runner runner(managed);
+        auto &c = control();
+        const size_t before = committed_device_memory_ctx(&runner);
+        c.page_bytes = 4096;
+        c.free_rc = -32;
+        void *out = nullptr;
+        EXPECT_NE(device_malloc_huge_ctx(&runner, 512, &out), 0);
+        EXPECT_EQ(out, nullptr);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), before + (2U << 20));
+        ASSERT_FALSE(c.allocated_device_blocks.empty());
+        c.selected_free = c.allocated_device_blocks.back().first;
+        c.selected_free_attempts = 0;
+        c.free_rc = 0;
+        c.selected_free_rc = -44;
+        EXPECT_EQ(finalize_device(&runner), -44);
+        EXPECT_EQ(c.selected_free_attempts, 1U);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), before + (2U << 20));
+        EXPECT_NE(runner.teardown_proof(), TeardownProof::SweptClean);
+        if (managed) {
+            SimplerWorkspaceReport report{};
+            ASSERT_TRUE(runner.workspace_report(&report));
+            EXPECT_EQ(report.foreign_release_failures, 1U);
+            EXPECT_EQ(report.last_foreign_release_rc, -44);
+        }
+        c.selected_free_rc = 0;
+        EXPECT_EQ(finalize_device(&runner), 0);
+        EXPECT_EQ(c.selected_free_attempts, 2U);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+        c.selected_free = nullptr;
+    }
+}
+
+TEST_F(NativeAdmissionTest, HugePageCloseAllowsSameHandleToReuseBothRanges) {
+    constexpr size_t page = 2U << 20;
+    std::vector<unsigned char> storage(2 * page);
+    auto &c = control();
+    c.loader_start_rc = 0;
+    ColdKernelRunner runner;
+    const uint8_t binary = 1;
+    const auto env = test_runtime_env();
+    auto initialize = [&] {
+        return simpler_init(
+            &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
+            &binary, 1, &env, nullptr, 0
+        );
+    };
+    ASSERT_EQ(initialize(), 0);
+    auto *base = storage.data();
+    c.free_hook = [&](void *ptr) {
+        if (ptr == base || ptr == base + page) c.reuse_once = {ptr, 0};
+        return 0;
+    };
+    void *out = nullptr;
+    for (auto *address : {base, base + page}) {
+        c.reuse_once = {address, page};
+        ASSERT_EQ(device_malloc_huge_ctx(&runner, 512, &out), 0);
+        ASSERT_EQ(out, address);
+    }
+    ASSERT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(runner.caller_buffer_count(), 0U);
+    ASSERT_EQ(initialize(), 0);
+    c.reuse_once = {base, storage.size()};
+    ASSERT_EQ(device_malloc_huge_ctx(&runner, page + 1, &out), 0);
+    ASSERT_EQ(out, base);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, out), 0);
+    EXPECT_EQ(finalize_device(&runner), 0);
+    c.reuse_once = {};
+    c.free_hook = {};
+}
+
+TEST_F(NativeAdmissionTest, HugePageKeepRequiresConfirmedReset) {
+    GateRecoveryRunner runner;
+    auto &c = control();
+    void *ptr = nullptr;
+    ASSERT_EQ(device_malloc_huge_ctx(&runner, 512, &ptr), 0);
+    const CallerBufferSpan tail{reinterpret_cast<uint64_t>(ptr) + 511, 1};
+    constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+    ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &tail, 1, id), 0);
+    device_release_caller_buffers_ctx(&runner, id, 1);
+    c.selected_free = ptr;
+    EXPECT_NE(device_free_caller_buffer_ctx(&runner, ptr), 0);
+    EXPECT_NE(finalize_device(&runner), 0);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 2U << 20);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(c.selected_free_attempts, 0U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 512, &ptr), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(ptr, nullptr);
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, HugePageFatalAttributeErrorDoesNotFreeOnPoisonedDevice) {
+    GateRecoveryRunner runner;
+    auto &c = control();
+    void *ordinary = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(ordinary, nullptr);
+    c.selected_free = ordinary;
+    c.attributes_rc = 507899;
+    void *out = nullptr;
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 512, &out), 507899);
+    EXPECT_EQ(out, nullptr);
+    EXPECT_FALSE(runner.can_accept_run());
+    EXPECT_EQ(c.bytes, 512 + (2U << 20));
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 512 + (2U << 20));
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, ordinary), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(c.selected_free_attempts, 0U);
+    runner.reset_succeeds = true;
+    ASSERT_EQ(finalize_device(&runner), 0);
+    EXPECT_TRUE(runner.terminal_reset_confirmed());
+    native_admission_transport::release_provider_state();
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, HugePageFatalAllocationRetainsUnpublishedStorage) {
+    GateRecoveryRunner runner;
+    auto &c = control();
+    c.allocation_failure_rc = 507899;
+    c.fail_allocation = c.allocations + 1;
+    c.allocation_failure_with_storage = true;
+    void *out = &runner;
+    EXPECT_EQ(device_malloc_huge_ctx(&runner, 512, &out), 507899);
+    EXPECT_EQ(out, nullptr);
+    EXPECT_EQ(c.bytes, 2U << 20);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 2U << 20);
+    EXPECT_FALSE(runner.can_accept_run());
+    EXPECT_EQ(runner.caller_buffer_count(), 0U);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, HugePageReleaseFatalErrorStopsOrdinaryCallerAdmission) {
+    GateRecoveryRunner runner;
+    auto &c = control();
+    void *ptr = nullptr;
+    ASSERT_EQ(device_malloc_huge_ctx(&runner, 512, &ptr), 0);
+    c.selected_free = ptr;
+    c.selected_free_rc = 507899;
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, ptr), 507899);
+    EXPECT_FALSE(runner.can_accept_run());
+    const size_t calls = c.allocations;
+    EXPECT_EQ(device_malloc_ctx(&runner, 512), nullptr);
+    EXPECT_EQ(c.allocations, calls);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 2U << 20);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(c.selected_free_attempts, 1U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, HugePageCallerHonorsThreadBindingAndFatalFailure) {
+    Runner kernel;
+    ASSERT_EQ(initialize_capture_runner(kernel), 0);
+    const size_t before = control().attach_calls;
+    void *ptr = nullptr;
+    ASSERT_EQ(device_malloc_huge_ctx(&kernel, 512, &ptr), 0);
+    EXPECT_EQ(control().attach_calls, before);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&kernel, ptr), 0);
+
+    Runner program;
+    control().next_attach_rc = 507899;
+    const size_t allocations = control().allocations;
+    EXPECT_EQ(device_malloc_huge_ctx(&program, 512, &ptr), 507899);
+    EXPECT_EQ(ptr, nullptr);
+    EXPECT_FALSE(program.can_accept_run());
+    EXPECT_EQ(device_malloc_huge_ctx(&program, 512, &ptr), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(control().allocations, allocations);
+}
+#endif
+
 TEST_F(NativeAdmissionTest, CallerSubmitNotStartedRetrySucceedsWithoutDuplicateReferenceConflict) {
     Runner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);

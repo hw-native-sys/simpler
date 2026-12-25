@@ -1315,7 +1315,13 @@ class Orchestrator:
             return self._o.device_memory_info(self._next_level_slot(worker_id))
 
     def alloc_child_tensor(
-        self, worker_id: int | WorkerTopology, shapes: tuple[int, ...], dtype: DataType, *, exportable: bool = False
+        self,
+        worker_id: int | WorkerTopology,
+        shapes: tuple[int, ...],
+        dtype: DataType,
+        *,
+        exportable: bool = False,
+        huge_page: bool = False,
     ) -> Buffer:
         """Allocate a caller-owned device buffer for a tensor on a next-level chip."""
         if self._worker is None:
@@ -1328,7 +1334,7 @@ class Orchestrator:
                 raise ValueError("tensor dimensions must be nonnegative")
             nbytes *= dim
         self._worker._check_chip_worker_id(rank)
-        return self._worker._malloc_device_buffer(rank, nbytes, exportable=exportable)
+        return self._worker._malloc_device_buffer(rank, nbytes, exportable=exportable, huge_page=huge_page)
 
     def export_child_buffer(self, buffer: Buffer) -> BufferExport:
         """Lease a shareable child allocation to a trusted consumer."""

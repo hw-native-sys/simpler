@@ -68,9 +68,10 @@ int dma_workspace_channel_count(uint64_t, uint32_t *count) {
     *count = state.sdma_channels;
     return state.sdma_query_rc;
 }
-int rtMalloc(void **out, uint64_t bytes, uint32_t, uint16_t) {
+int rtMalloc(void **out, uint64_t bytes, uint32_t type, uint16_t) {
     auto &c = native_admission_transport::control();
     ++c.allocations;
+    c.last_allocation_type = type;
     *out = nullptr;
     const bool failed = c.allocations == c.fail_allocation ||
                         (c.failed_allocation_bytes != 0 && bytes == c.failed_allocation_bytes) || c.bytes > c.ceiling ||
@@ -245,6 +246,13 @@ const char *aclGetRecentErrMsg() { return "native admission CPU transport"; }
 int aclFinalize() { return 0; }
 static int default_context;
 static thread_local aclrtContext current_context = &default_context;
+int aclrtPointerGetAttributes(const void *ptr, aclrtPtrAttributes *attrs) {
+    const auto &c = native_admission_transport::control();
+    if (!allocations.count(const_cast<void *>(ptr))) return -1;
+    attrs->pageSize = c.page_bytes;
+    attrs->location = {c.allocation_device, ACL_MEM_LOCATION_TYPE_DEVICE};
+    return c.attributes_rc;
+}
 int aclrtGetDevice(int32_t *out) {
     *out = 0;
     return ACL_SUCCESS;
