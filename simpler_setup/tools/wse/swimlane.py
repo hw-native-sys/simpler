@@ -128,8 +128,20 @@ def _select_records(capture, max_level):
     return records, level, version
 
 
+def _block_waits(task, block):
+    return [ref for ref in task.get("wait_refs", ()) if ref.get("block", block) == block]
+
+
 def _dependency_flows(records, tasks, version):
-    completions = {row["task_id"]: row for row in records if row["kind"] in ("TASK_DONE", "COMM_ARRIVED")}
+    # Receiver streams and PE streams are serialized independently. Whole-task
+    # dependencies need the last publication, slice dependencies need their own.
+    arrivals = _arrivals(records)
+    completions = {}
+    for row in records:
+        if row["kind"] in ("TASK_DONE", "COMM_ARRIVED"):
+            previous = completions.get(row["task_id"])
+            if previous is None or previous["seq"] < row["seq"]:
+                completions[row["task_id"]] = row
     if version == 2:
         joined, release, continued = "INPUTS_READY", "GROUP_START_READY", "READY"
     else:
@@ -154,6 +166,16 @@ def _dependency_flows(records, tasks, version):
             for producer in task["waits"]:
                 if producer in completions:
                     connect(completions[producer], row, "dependency")
+            for ref in _block_waits(task, row["block_idx"]):
+                source = completions.get(ref["task"])
+                if "arrival" in ref:
+                    arrival = arrivals.get((ref["task"], ref["arrival"]))
+                    # A single local copy or alias publishes only the regular completion.
+                    if arrival is None and (ref["arrival"] or not source or source["kind"] != "TASK_DONE"):
+                        raise ValueError("missing WSE arrival")
+                    source = arrival or source
+                if source is not None:
+                    connect(source, row, "dependency")
         if kind == joined:
             connect(row, releases[task_id], "sync_start")
         elif kind == continued and task["sync_start"]:
@@ -180,11 +202,12 @@ def _scheduler_spans(records, tasks):
         if duration or name in {"Kernel running", "Completion"}:
             spans[lane_row["seq"]].append((start, end, name))
 
-    for (task, _block, core, pe), stages in rows.items():
+    for (task, block, core, pe), stages in rows.items():
         begin, inputs, ready = (stages.get(k) for k in ("ROW_BEGIN", "INPUTS_READY", "READY"))
         if begin is None:
             continue
-        label = "Read row and check predecessors" if tasks[task]["waits"] else "Read calendar row"
+        waits = tasks[task]["waits"] or _block_waits(tasks[task], block)
+        label = "Read row and check predecessors" if waits else "Read calendar row"
         span(begin, inputs or ready, label, begin)
         if inputs is not None:
             release = releases[task]
@@ -211,15 +234,26 @@ def _dma_endpoints(args, core):
     return source, destination
 
 
+def _arrivals(rows):
+    arrivals = {}
+    for row in rows:
+        if row["kind"] == "COMM_ARRIVED":
+            key = row["task_id"], row.get("arrival", 0)
+            if key in arrivals:
+                raise ValueError("duplicate WSE arrival")
+            arrivals[key] = row
+    return arrivals
+
+
 def _transfer_links(rows, receivers, origin):
     """Join physical requests by issuer and ticket. Many segments may satisfy the same receiver threshold."""
-    arrivals = {r["task_id"]: r for r in rows if r["kind"] == "COMM_ARRIVED"}
+    arrivals = _arrivals(rows)
     links = {}
     for row in rows:
         if row["kind"] != "COMM_SUBMITTED":
             continue
         key = row["core_id"], row["request_id"]
-        arrival = arrivals.get(row["task_id"])
+        arrival = arrivals.get((row["task_id"], row.get("arrival", 0)))
         if key in links or arrival is None or arrival["generation"] != row["generation"]:
             raise ValueError("unmatched WSE transfer request")
         destination = {
@@ -252,6 +286,7 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes, links):
                 if row["pe_id"] != pe:
                     raise ValueError("WSE transfer changed issuing PE")
                 args.update({field: row[field] for field in ("transfer_id", "segment", "generation", "target")})
+                args.update({field: row[field] for field in ("arrival", "source_block", "move") if field in row})
             pending[key] = [phase, flow_id, args]
         elif key not in pending or (pending[key][0], phase) not in {("submit", "begin"), ("begin", "complete")}:
             raise ValueError("unmatched DMA execution boundary")
@@ -353,7 +388,7 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
                 host_track = True
         elif kind == "COMM_ARRIVED" and pe is None and 0 <= core < cores:
             tid = receivers[core]
-            args.update(core_id=core, pe_id=None)
+            args.update(core_id=core, pe_id=None, arrival=row.get("arrival", 0))
             args.update({field: row[field] for field in ("transfer_id", "target", "bytes", "generation")})
         elif isinstance(core, int) and isinstance(pe, int) and 0 <= core < cores and 0 <= pe < pes:
             tid = _pe_tid(pid, cores, pes, core, pe)
@@ -364,7 +399,8 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
         if kind not in ("TASK_DONE", "COMM_ARRIVED"):
             args["block_idx"] = row["block_idx"]
         if kind == "COMM_ARRIVED":
-            event = {"ph": "i", "s": "t", "cat": "wse.receiver", "name": f"Visible · T{task_id} · {row['target']} B"}
+            label = f"Visible · T{task_id} · A{args['arrival']} · {row['bytes']} B"
+            event = {"ph": "i", "s": "t", "cat": "wse.receiver", "name": label}
         elif kind in _PHASES:
             duration = row["duration_ns"]
             if duration < 0:
@@ -392,8 +428,11 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
                 "dur": (end["monotonic_ns"] - stamp) / 1000,
             }
         elif version == 2 and kind in _SCHEDULER:
-            if kind in ("INPUTS_READY", "READY") and tasks[task_id]["waits"]:
-                args["predecessors"] = tasks[task_id]["waits"]
+            if kind in ("INPUTS_READY", "READY"):
+                if tasks[task_id]["waits"]:
+                    args["predecessors"] = tasks[task_id]["waits"]
+                if refs := _block_waits(tasks[task_id], row["block_idx"]):
+                    args["wait_refs"] = refs
             event = {"ph": "i", "s": "t", "cat": "wse.scheduler", "name": _SCHEDULER[kind]}
         elif version == 1 and kind in ("PE_ARRIVE", "SYNC_RELEASE", "TASK_DONE"):
             event = {"ph": "i", "s": "t", "cat": "wse.event", "name": kind}

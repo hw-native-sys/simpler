@@ -48,6 +48,7 @@
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "native_graph_plan.h"
 #include "calendar_plan.h"
+#include "delivery_order.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/scheduler_types.h"
 #include "host_build_graph/host/host_tensor_access.h"
@@ -617,6 +618,9 @@ bool create_scheduler_state(
         block_offsets[ref] = reserve(blocks.size() * sizeof(WseBlockPlan), alignof(WseBlockPlan));
         for (const auto &block : blocks) {
             auto plan = block.plan;
+            plan.wait_ref_count = block.waits.size();
+            plan.wait_refs_offset =
+                block.waits.empty() ? 0 : reserve(block.waits.size() * sizeof(WseWaitRef), alignof(WseWaitRef));
             plan.tensors_offset =
                 reserve(block.tensors.size() * sizeof(simpler::hbg::Tensor), alignof(simpler::hbg::Tensor));
             // Scalar values and boundary indices are adjacent within this WSE-only image.
@@ -667,10 +671,17 @@ bool create_scheduler_state(
         const bool scheduled = !plan.host_done && !control;
         if (!scheduled && launches[ref]) return false;
         plan.blocks = 1;
-        if (launches[ref] && launches[ref]->comm.kind != WseCommKind::NONE) {
-            if (communications.size() == UINT32_MAX) return false;
-            communications.push_back(launches[ref]->comm);
-            plan.comm_index = static_cast<uint32_t>(communications.size());
+        if (launches[ref] && !launches[ref]->waits.empty()) {
+            plan.wait_ref_count = launches[ref]->waits.size();
+            plan.wait_refs_offset = reserve(plan.wait_ref_count * sizeof(WseWaitRef), alignof(WseWaitRef));
+        }
+        if (launches[ref] && !launches[ref]->moves.empty()) {
+            const auto &launch = *launches[ref];
+            if (launch.moves.size() > UINT32_MAX - communications.size()) return false;
+            plan.comm_index = static_cast<uint32_t>(communications.size() + 1);
+            communications.insert(communications.end(), launch.moves.begin(), launch.moves.end());
+            plan.blocks = launch.blocks.size();
+            plan.arrival_count = launch.arrival_count;
         } else if (scheduled) {
             SchedulerTaskShape shape{};
             if (scheduler_classify_task_shape(access, ref, &shape) != SchedulerGraphResult::OK ||
@@ -741,12 +752,18 @@ bool create_scheduler_state(
         plan.waits_offset = task.waits.empty() ? 0 : reserve(task.waits.size() * sizeof(uint32_t), alignof(uint32_t));
         expected += !plan.host_done;
     }
-    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records.groups, group_plans))
-        return false;
+    wse::DeliveryOrder order;
+    for (size_t i = 0; i < tasks.size(); ++i)
+        order.append(tasks[i], launches[i]);
+    if (!group_plans.empty()) {
+        std::vector<const WseKernelLaunch *> users(order.points.size());
+        for (size_t i = 0; i < launches.size(); ++i)
+            users[order.done(i)] = launches[i];
+        if (!allocate_group_slots(order.points, users, launch_records.groups, group_plans)) return false;
+    }
     wse::CoreCalendar calendar;
     wse::PeCalendar pe_calendar;
-    if (!wse::build_core_calendar(tasks, core_count, calendar) ||
-        !wse::build_pe_calendar(calendar, block_plans, pe_calendar)) {
+    if (!order.calendar(core_count, calendar) || !wse::build_pe_calendar(calendar, block_plans, pe_calendar)) {
         LOG_ERROR("WSE failed to plan the Core and PE calendars");
         return false;
     }
@@ -776,12 +793,14 @@ bool create_scheduler_state(
         const auto &plan = plans[ref];
         copy_table(plan.waits_offset, tasks[ref].waits);
         if (!launches[ref]) continue;
+        copy_table(plan.wait_refs_offset, launches[ref]->waits);
         copy_table(plan.groups_offset, launches[ref]->groups);
         copy_table(plan.block_plans_offset, block_plans[ref]);
         const auto &blocks = launches[ref]->blocks;
         for (size_t b = 0; b < blocks.size(); ++b) {
             const auto &block = blocks[b];
             const auto &wire = block_plans[ref][b];
+            copy_table(wire.wait_refs_offset, block.waits);
             copy_table(wire.tensors_offset, block.tensors);
             copy_table(wire.scalars_offset, block.scalars);
             copy_table(wire.scalars_offset + block.scalars.size() * sizeof(uint64_t), block.scalar_parameters);

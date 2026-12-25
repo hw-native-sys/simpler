@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "auto_sram.h"
+#include "delivery_order.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -168,8 +169,9 @@ View AutoSram::create(uint32_t core, const TensorCreateInfo &info) {
     return view;
 }
 
-std::pair<uint32_t, WseCommPlan>
-AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records) {
+std::pair<uint32_t, WseCommPlan> AutoSram::communication(
+    const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records, bool collective
+) {
     require(
         !args.has_error() && args.tensor_count() == 2 && !args.scalar_count() && args.tag(0) == TensorArgType::INPUT &&
             args.tag(1) == TensorArgType::OUTPUT_EXISTING && args.launch_spec.block_num() == 1 &&
@@ -198,13 +200,7 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
             step >= width && bytes >= width && spec.rows - 1 <= (bytes - width) / step,
             "invalid WSE DMA stride or extent"
         );
-        if (!view.is_contiguous)
-            require(
-                view.ndims == 2 && view.strides[1] == 1 && spec.rows == view.shapes[0] &&
-                    width == uint64_t(view.shapes[1]) * get_element_size(view.dtype) &&
-                    step == uint64_t(view.strides[0]) * get_element_size(view.dtype),
-                "WSE DMA geometry differs from strided view"
-            );
+        require(matches_dma_view(view, spec.rows, width, step), "WSE DMA geometry differs from strided view");
         return step;
     };
     DmaTransfer t{0, 0, spec.rows, width, pitch(s, src_bytes, spec.src_pitch), pitch(d, dst_bytes, spec.dst_pitch), 0};
@@ -219,15 +215,18 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
         require(pool != pools_.end(), "missing WSE DMA destination counter pool");
         auto &p = pool->second;
         target = static_cast<uint32_t>(spec.rows * width);
-        if (spec.previous_round.is_valid()) {
+        if (collective) {
+            require(!spec.previous_round.is_valid(), "WSE collective notification slots are assigned at bind");
+        } else if (spec.previous_round.is_valid()) {
             require(spec.previous_round.is_global(), "WSE notification round belongs to another graph");
             previous = spec.previous_round.local_id();
             auto prior = records.ordinary.find(previous);
             require(
-                prior != records.ordinary.end() && prior->second.comm.kind == WseCommKind::WRITE_WITH_NOTIFY,
+                prior != records.ordinary.end() && !prior->second.collective && prior->second.moves.size() == 1 &&
+                    prior->second.moves.front().kind == WseCommKind::WRITE_WITH_NOTIFY,
                 "missing WSE notification predecessor"
             );
-            const auto &old = prior->second.comm;
+            const auto &old = prior->second.moves.front();
             const auto &slot = prior->second.blocks.front().tensors[1];
             require(
                 old.dst_core == dst && slot.buffer.addr == d.buffer.addr && offset(slot) == offset(d) &&
@@ -246,7 +245,7 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
             p.counter_bytes += sizeof(uint32_t);
             t.notify_address = p.base + p.bytes - p.counter_bytes;
         }
-        next_round_[t.notify_address] = generation + 1;
+        if (!collective) next_round_[t.notify_address] = generation + 1;
     } else if (same_storage) {
         if (a == b && (t.rows == 1 || t.src_stride_bytes == t.dst_stride_bytes) && s.version == d.version)
             kind = WseCommKind::ALIAS;
@@ -299,50 +298,77 @@ bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const 
     );
 }
 
-// Only the suffix since the last covering write is relevant to a read. A
-// partial write consumes just its intersection with the outstanding runs.
-void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps) {
+// Keep the most recent writer and all subsequent readers of each disjoint
+// byte interval. Splitting a run preserves both sides of a partially consumed view.
+// The cost of a transfer depends on intersecting slices, not on all prior layers.
+void AutoSram::access(
+    uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps, std::vector<WseWaitRef> &waits
+) {
     auto &history = history_[key];
-    std::vector<std::pair<uint64_t, uint64_t>> uncovered{{op.begin, op.end}};
-    for (auto it = history.rbegin(); it != history.rend() && !uncovered.empty(); ++it) {
-        if (it->end <= op.begin || it->begin >= op.end) continue;
-        for (size_t i = uncovered.size(); i-- > 0;) {
-            auto [begin, end] = uncovered[i];
-            if (it->end <= begin || it->begin >= end) continue;
-            if (it->task == op.task && it->block != op.block && (op.write || it->write))
-                throw std::invalid_argument(
-                    "conflicting WSE Blocks in task " + std::to_string(op.task) + " at [" +
-                    std::to_string(std::max(begin, it->begin)) + "," + std::to_string(std::min(end, it->end)) + ")"
-                );
-            // Manual hazards and successive write-only outputs must already be
-            // ordered in the submitted graph. Check their paths after all fanins are known.
-            if (it->task != op.task && (op.write || it->write)) {
-                if (op.manual || it->manual || (op.write && !read && it->write))
-                    order_checks_.push_back({it->task, op.task, std::max(begin, it->begin), std::min(end, it->end)});
-                else deps.push_back(TaskId::make_global(it->task));
+    auto split = [&](uint64_t pos) {
+        auto [it, inserted] = history.try_emplace(pos);
+        if (inserted && it != history.begin()) it->second = std::prev(it)->second;
+        return it;
+    };
+    auto first = split(op.begin), last = split(op.end);
+    for (auto it = first; it != last; ++it) {
+        auto &slot = it->second;
+        const auto begin = it->first, end = std::next(it)->first;
+        auto depend = [&](const Access &earlier) {
+            if (earlier.task == op.task) {
+                if (op.alias && !earlier.write) return;
+                if (earlier.block != op.block)
+                    throw std::invalid_argument(
+                        "conflicting WSE Blocks in task " + std::to_string(op.task) + " at [" + std::to_string(begin) +
+                        "," + std::to_string(end) + ")"
+                    );
+                if (earlier.write) throw std::invalid_argument("overlapping WSE outputs in one Task");
+                else if (op.arrival != UINT32_MAX) require(op.alias, "WSE collective overwrites an input");
+                return;
             }
-            if (!it->write) continue;
-            require(it->task != op.task, "overlapping WSE outputs in one Task");
+            WseWaitRef producer{uint32_t(earlier.task), earlier.arrival};
+            // Write-only outputs and manual hazards require an independently proven order.
+            if (op.manual || earlier.manual || (op.write && !read && earlier.write))
+                order_checks_.push_back({producer, uint32_t(op.task), uint32_t(op.block), begin, end});
+            else if (earlier.arrival != UINT32_MAX) waits.push_back(producer);
+            else deps.push_back(TaskId::make_global(earlier.task));
+        };
+        const bool sibling = !op.write && slot.writer && slot.writer->task == op.task && slot.writer->alias;
+        const auto &producer = sibling ? slot.alias_origin : slot.writer;
+        if (producer) {
+            const auto &writer = *producer;
+            depend(writer);
             if (key)
                 require(
-                    it->version == op.version || (!read && op.version > it->version), "ambiguous WSE storage version"
+                    writer.version == op.version || (!read && op.version > writer.version),
+                    "ambiguous WSE storage version"
                 );
-            uncovered.erase(uncovered.begin() + i);
-            if (it->begin > begin) uncovered.emplace_back(begin, it->begin);
-            if (it->end < end) uncovered.emplace_back(it->end, end);
+        } else if (!initialized && read) {
+            throw std::invalid_argument(
+                "unwritten WSE storage " +
+                (key ? std::to_string((key - logical_base) / PACKED_OUTPUT_ALIGN) : "external") + " in task " +
+                std::to_string(op.task) + " at [" + std::to_string(begin) + "," + std::to_string(end) + ")"
+            );
         }
+        if (op.write) {
+            for (const auto &reader : slot.readers)
+                depend(reader);
+            // An in-place contribution can be forwarded to other receivers
+            // in the same collective. Those readers survive its publication.
+            if (op.alias) slot.alias_origin = slot.writer;
+            else {
+                slot.readers.clear();
+                slot.alias_origin.reset();
+            }
+            slot.writer = op;
+        } else slot.readers.push_back(op);
     }
-    if (!initialized && read && !uncovered.empty())
-        throw std::invalid_argument(
-            "unwritten WSE storage " + (key ? std::to_string((key - logical_base) / PACKED_OUTPUT_ALIGN) : "external") +
-            " in task " + std::to_string(op.task) + " at [" + std::to_string(uncovered.front().first) + "," +
-            std::to_string(uncovered.front().second) + ")"
-        );
-    history.push_back(op);
+    if (op.write && !op.alias) history.erase(std::next(first), last);
 }
 
 void AutoSram::track_block(
-    const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, size_t block_id, std::vector<TaskId> &deps
+    const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, size_t block_id, std::vector<TaskId> &deps,
+    std::vector<WseWaitRef> &waits, uint32_t arrival
 ) {
     const bool transfer = comm.kind != WseCommKind::NONE;
     if (transfer && comm.generation) deps.push_back(TaskId::make_global(comm.previous));
@@ -356,7 +382,7 @@ void AutoSram::track_block(
         if (managed) {
             require(v.buffer.size == root->second.bytes, "changed logical WSE SRAM extent");
             require(!v.manual_dep && dir != TensorArgType::NO_DEP, "untracked use of WSE intermediate");
-            root->second.users.push_back(task);
+            if (root->second.users.empty() || root->second.users.back() != task) root->second.users.push_back(task);
             root->second.version = v.version;
         } else {
             require(v.buffer.addr < logical_base, "foreign WSE logical storage");
@@ -376,7 +402,7 @@ void AutoSram::track_block(
                     untracked_.push_back(op);
                     if (!initialized) {
                         require(dir != TensorArgType::NO_DEP, "untracked access to WSE OUT");
-                        access(0, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
+                        access(0, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps, waits);
                     }
                 });
                 continue;
@@ -387,9 +413,12 @@ void AutoSram::track_block(
             const bool write = dir != TensorArgType::INPUT;
             const bool alias = comm.kind == WseCommKind::ALIAS;
             const bool initialized = !managed && external_input(start + pos, size, write && !alias);
+            const Access op{start + pos, start + pos + size, task,    v.version,     write,
+                            false,       block_id,           arrival, alias && write};
+            if (!managed && transfer) external_transfers_.push_back(op);
             access(
-                managed ? v.buffer.addr : 0, {start + pos, start + pos + size, task, v.version, write, false, block_id},
-                dir != TensorArgType::OUTPUT_EXISTING || alias, initialized, deps
+                managed ? v.buffer.addr : 0, op, dir != TensorArgType::OUTPUT_EXISTING || alias, initialized, deps,
+                waits
             );
         };
         if (transfer) {
@@ -419,38 +448,42 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
     }
     // Private kernel operands are legal, but they cannot hide reads or
     // writes of a range for which the scheduler owns the DMA lifetime.
-    for (const auto &raw : untracked_) {
-        for (const auto &op : history_[0]) {
-            if (op.end <= raw.begin || op.begin >= raw.end ||
-                records.ordinary.at(op.task).comm.kind == WseCommKind::NONE)
-                continue;
+    if (!untracked_.empty() && !external_transfers_.empty()) {
+        auto by_start = [](const Access &a, const Access &b) {
+            return a.begin < b.begin;
+        };
+        std::sort(untracked_.begin(), untracked_.end(), by_start);
+        std::sort(external_transfers_.begin(), external_transfers_.end(), by_start);
+        auto op = external_transfers_.begin();
+        for (const auto &raw : untracked_) {
+            while (op != external_transfers_.end() && op->end <= raw.begin)
+                ++op;
+            if (op == external_transfers_.end()) break;
+            if (op->begin >= raw.end) continue;
             throw std::invalid_argument(
                 "untracked operand in task " + std::to_string(raw.task) + " aliases DMA task " +
-                std::to_string(op.task) + " at [" + std::to_string(std::max(raw.begin, op.begin)) + "," +
-                std::to_string(std::min(raw.end, op.end)) + ")"
+                std::to_string(op->task) + " at [" + std::to_string(std::max(raw.begin, op->begin)) + "," +
+                std::to_string(std::min(raw.end, op->end)) + ")"
             );
         }
     }
-    std::vector<int32_t> seen(count, -1);
-    for (auto [before, after, begin, end] : order_checks_) {
-        if (seen[before] == after) continue;
-        std::vector<int32_t> pending{after};
-        while (!pending.empty()) {
-            const auto node = pending.back();
-            pending.pop_back();
-            for (const auto pred : fanins[node]) {
-                if (seen[pred] != after) {
-                    seen[pred] = after;
-                    pending.push_back(pred);
-                }
-            }
-        }
-        if (seen[before] != after)
+    DeliveryOrder order;
+    for (int32_t i = 0; i < count; ++i) {
+        auto found = records.ordinary.find(i);
+        CalendarTask task;
+        task.waits.assign(fanins[i].begin(), fanins[i].end());
+        order.append(std::move(task), found == records.ordinary.end() ? nullptr : &found->second);
+    }
+    for (auto [before, after, block, begin, end] : order_checks_) {
+        if (!order.precedes(order.point(before), order.start(after, block)))
             throw std::invalid_argument(
-                "unordered overlapping WSE accesses by tasks " + std::to_string(before) + " and " +
+                "unordered overlapping WSE accesses by tasks " + std::to_string(before.task) + " and " +
                 std::to_string(after) + " at [" + std::to_string(begin) + "," + std::to_string(end) + ")"
             );
     }
+    allocate_counters(order, records);
+    // Packing only uses whole-task edges: an early arrival does not end the
+    // lifetime of other outputs from the same collective.
     std::vector<uint8_t> early(count, 0);
     std::map<uint32_t, std::vector<uint64_t>> roots_by_core;
     for (const auto &[key, root] : roots_)
@@ -522,12 +555,15 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
         for (auto &block : launch.blocks)
             for (auto &v : block.tensors)
                 bind_view(v);
-        if (launch.comm.kind != WseCommKind::NONE) {
-            const auto &views = launch.blocks.front().tensors;
-            auto &t = launch.comm.transfer;
-            t.src = address(views[0]);
-            t.dst = address(views[1]);
-            if (launch.comm.kind == WseCommKind::WRITE_WITH_NOTIFY) write_notify_bytes(t);
+        size_t next = 0;
+        for (const auto &block : launch.blocks) {
+            for (uint32_t i = 0; i < block.plan.move_count; ++i) {
+                auto &move = launch.moves.at(next++);
+                auto &t = move.transfer;
+                t.src = address(block.tensors.at(2 * i));
+                t.dst = address(block.tensors.at(2 * i + 1));
+                if (move.kind == WseCommKind::WRITE_WITH_NOTIFY) write_notify_bytes(t);
+            }
         }
     }
 }

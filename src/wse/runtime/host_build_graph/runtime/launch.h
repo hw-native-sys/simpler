@@ -22,12 +22,20 @@
 inline constexpr uint32_t WSE_PE_PER_CORE = wse::PE_PER_CORE;
 
 // Immutable host-published image. Mutable scheduling state belongs to the PE runtime.
+struct WseWaitRef {
+    uint32_t task;
+    uint32_t arrival;  // UINT32_MAX waits for the entire task.
+};
+static_assert(std::is_trivially_copyable_v<WseWaitRef> && std::is_standard_layout_v<WseWaitRef>);
+
 struct WseBlockPlan {
     uint32_t core_id, thread_num;
     uint32_t thread_pes[WSE_PE_PER_CORE];
     uint32_t tensor_count, scalar_count;
     uint32_t group_count;
     uint64_t tensors_offset, scalars_offset;
+    uint32_t move_count, wait_ref_count;
+    uint64_t wait_refs_offset;  // Block-specific WseWaitRef table.
 };
 
 enum class WseCommKind : uint32_t { NONE, ALIAS, LOCAL_COPY, WRITE_WITH_NOTIFY };
@@ -37,6 +45,7 @@ struct WseCommPlan {
     uint32_t dst_core;
     wse::DmaTransfer transfer;
     uint32_t target, generation, previous;
+    uint32_t arrival{}, previous_arrival{};
 };
 static_assert(std::is_trivially_copyable_v<WseCommPlan> && std::is_standard_layout_v<WseCommPlan>);
 
@@ -53,10 +62,12 @@ struct WseNodePlan {
     uint64_t waits_offset;
     // Indices into the submission's declarations, captured when this task was submitted.
     uint32_t group_count;
-    uint32_t comm_index;  // One-based index, zero for compute and control nodes.
+    uint32_t comm_index;  // One-based first move; subsequent moves follow Block order.
     uint64_t groups_offset;
+    uint32_t arrival_count, wait_ref_count;
+    uint64_t wait_refs_offset;  // Task-wide WseWaitRef table.
 };
-static_assert(sizeof(WseNodePlan) == 64);
+static_assert(sizeof(WseNodePlan) == 80);
 static_assert(std::is_trivially_copyable_v<WseNodePlan> && std::is_standard_layout_v<WseNodePlan>);
 
 namespace wse {
@@ -106,11 +117,11 @@ struct WseGraphDescriptor {
     uint64_t groups_offset;
 
     // Admission checks table bounds and the dense indices before this lookup.
-    const WseCommPlan &communication(const WseNodePlan &node) const {
+    const WseCommPlan &communication(const WseNodePlan &node, uint32_t move = 0) const {
         static constexpr WseCommPlan none{};
         if (!node.comm_index) return none;
         const auto *start = reinterpret_cast<const std::byte *>(this) + comm_offset;
-        return reinterpret_cast<const WseCommPlan *>(start)[node.comm_index - 1];
+        return reinterpret_cast<const WseCommPlan *>(start)[uint64_t(node.comm_index) - 1 + move];
     }
 };
 static_assert(std::is_trivially_copyable_v<WseGraphDescriptor> && std::is_standard_layout_v<WseGraphDescriptor>);
