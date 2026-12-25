@@ -719,6 +719,11 @@ examples check that kernels receive a nonzero address.
 
 ### A5 local L2 prefetch
 
+When upgrading from a release with `RuntimeEnv(sdma_cmo=True)`, remove the
+`sdma_cmo` argument and use `pto::TPREFETCH_ASYNC` as shown below.
+The `RuntimeEnv` layout changed. Rebuild the Python bindings, runtimes and
+cached kernels together before running the application.
+
 An owned Program Worker provisions one PTO-ISA SDMA workspace. The Host
 reads the initialized channel count from the workspace before publishing
 its address. Initialization fails if the queues cannot cover the launch
