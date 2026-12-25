@@ -352,6 +352,7 @@ void Scheduler::run() {
         // compaction cannot free TaskSlotStates while on_task_complete or
         // dispatch_ready is still reading them.
         std::unique_lock<std::mutex> loop_lk(loop_mu_);
+        cfg_.ring->feedback_retirement().yield_if_pending(loop_lk);
 
         // Handing off ACTIVATE returns a staging slot after the previous
         // completion wake. Recheck nested credit on that transition as well.

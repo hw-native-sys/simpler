@@ -90,6 +90,39 @@ struct AllocResult {
     int32_t ring_idx{0};
 };
 
+// One resident builder and one scheduler share the same loop mutex.
+// At a pass boundary, let a blocked builder retire consumed slots before
+// the busy scheduler can reacquire the mutex for another traversal.
+class FeedbackRetirement {
+public:
+    std::unique_lock<std::mutex> acquire(std::mutex &loop) {
+        std::unique_lock<std::mutex> lock(loop, std::try_to_lock);
+        if (!lock) {
+            pending_.store(true, std::memory_order_release);
+            lock.lock();
+            // Clear under the loop mutex so the scheduler cannot miss the
+            // wakeup. It resumes only after retirement releases the mutex.
+            pending_.store(false, std::memory_order_release);
+            resumed_.notify_one();
+        }
+        return lock;
+    }
+
+    bool pending() const { return pending_.load(std::memory_order_acquire); }
+
+    void yield_if_pending(std::unique_lock<std::mutex> &loop) {
+        if (pending()) {
+            resumed_.wait(loop, [this] {
+                return !pending();
+            });
+        }
+    }
+
+private:
+    std::atomic<bool> pending_{false};
+    std::condition_variable resumed_;
+};
+
 class Ring {
 public:
     Ring() = default;
@@ -148,6 +181,8 @@ public:
 
     void shutdown();
 
+    FeedbackRetirement &feedback_retirement() { return feedback_retirement_; }
+
 private:
     friend class Orchestrator;
     // Only the builder may retire a consumed prefix, with scheduler access excluded.
@@ -204,6 +239,7 @@ private:
     // Process-wide shutdown flag (atomic so every ring's waiter sees it
     // without holding that ring's mu_).
     std::atomic<bool> shutdown_{false};
+    FeedbackRetirement feedback_retirement_;
 
     // Helpers — `try_bump_ring_heap_locked` runs under `ring.mu`;
     // `advance_last_alive_locked` runs under `ring.mu`.
