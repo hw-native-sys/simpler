@@ -73,6 +73,12 @@ def test_default_ci_sweep_collects_all_fifo_cases():
         assert any(f"::{name}::test_run" in node for node in nodes)
 
 
+def test_manual_fifo_subtree_requires_fabric():
+    case = "test_mpi_two_root_requests_one_subtree"
+    nodes = _collect_fifo_nodes("--manual", "only", "-m", "direct_mpi and requires_capability", "-k", case)
+    assert nodes == [f"{_FIFO}/test_mpi_retained_peer.py::{case}[{form}]" for form in ("group", "single", "spmd")]
+
+
 @pytest.mark.parametrize("cls", [fifo.TestWorkerAsyncWholeRunFifo, fifo.TestWorkerAsyncWholeRunFifoTmr])
 def test_standalone_runs_fifo_checks(cls):
     scene = cls()
