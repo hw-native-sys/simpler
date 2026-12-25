@@ -35,10 +35,6 @@
 #include "aicpu/pmu_collector_aicpu.h"
 #include "aicpu/args_dump_aicpu.h"
 
-#ifndef unlikely
-#define unlikely(x) __builtin_expect(!!(x), 0)
-#endif
-
 // AICore materializes args[] from src_payload on the gated path using the
 // byte offsets in dispatch_payload.h (the AICore .o cannot see TaskPayload).
 // Pin those constants to the real layout here, where the struct is fully visible.
@@ -208,7 +204,8 @@ SchedulerContext::PublishHandle SchedulerContext::prepare_subtask_to_core(
         core_exec_state.pending_slot_state = &slot_state;
         core_exec_state.pending_reg_task_id = static_cast<int32_t>(reg_task_id);
     } else {
-        if (!tracker.has_any_running_cores()) {
+        if (!tracker.has_any_running_cores() &&
+            sp_queues_[thread_idx].idle_since.load(std::memory_order_relaxed) != CompletedTaskQueue::kRunning) {
             sp_queues_[thread_idx].idle_since.store(CompletedTaskQueue::kRunning, std::memory_order_release);
         }
         core_exec_state.running_subslot = subslot;
@@ -424,24 +421,28 @@ void SchedulerContext::dispatch_shape(
             int seal_n = 0;
             if (handle_count == 0) return;
             RegisterPublications::CoreMask cores{};
-            publish_task_batch(thread_idx, handles, handle_count, cores, [&] {
-                for (int i = 0; i < published_n; i++) {
-                    if (sched_->account_published_blocks(*published_list[i], published_counts[i])) {
-                        published_list[seal_n++] = published_list[i];
+            publish_task_batch(
+                thread_idx, handles, handle_count, cores,
+                [&] {
+                    for (int i = 0; i < published_n; i++) {
+                        if (sched_->account_published_blocks(*published_list[i], published_counts[i])) {
+                            published_list[seal_n++] = published_list[i];
+                        }
                     }
-                }
-                wmb();
-                uint64_t dispatch_ts = 0;
+                    wmb();
+                    uint64_t dispatch_ts = 0;
 #if SIMPLER_DFX
-                if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHEDULE_TIMING) {
-                    dispatch_ts = get_sys_cnt_aicpu();
-                }
+                    if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHEDULE_TIMING) {
+                        dispatch_ts = get_sys_cnt_aicpu();
+                    }
 #endif
-                for (int i = 0; i < handle_count; i++) {
-                    publish_subtask_to_core(handles[i], dispatch_ts, thread_idx);
-                }
-                made_progress = true;
-            });
+                    for (int i = 0; i < handle_count; i++) {
+                        publish_subtask_to_core(handles[i], dispatch_ts, thread_idx);
+                    }
+                    made_progress = true;
+                },
+                is_mix || !is_pending
+            );
             published_n = 0;
             handle_count = 0;
             for (int i = 0; i < seal_n; i++) {
@@ -721,20 +722,25 @@ int32_t SchedulerContext::stage_consumer_blocks(
             staged++;
         }
     };
-    if (idle.has_value()) prepare_from(idle, /*to_pending=*/false);
+    const bool had_idle = idle.has_value();
+    if (had_idle) prepare_from(idle, /*to_pending=*/false);
     if (pend.has_value()) prepare_from(pend, /*to_pending=*/true);
     // Account before the tokens, seal after them (see account_published_blocks).
     bool owns_seal = false;
-    if (!publish_task_batch(thread_idx, handles, n, my_cores, [&] {
-            owns_seal = sched_->account_published_blocks(*c, staged);
-            wmb();
-            for (int i = 0; i < n; i++) {
-                publish_subtask_to_core(handles[i], early_dispatch_ts, thread_idx);
-                int32_t cid = handles[i].core_id;
-                sched_->early_dispatch_doorbell_table[cid].addr = handles[i].reg_addr;
-                sched_->early_dispatch_doorbell_table[cid].token = handles[i].reg_task_id;
-            }
-        }))
+    if (!publish_task_batch(
+            thread_idx, handles, n, my_cores,
+            [&] {
+                owns_seal = sched_->account_published_blocks(*c, staged);
+                wmb();
+                for (int i = 0; i < n; i++) {
+                    publish_subtask_to_core(handles[i], early_dispatch_ts, thread_idx);
+                    int32_t cid = handles[i].core_id;
+                    sched_->early_dispatch_doorbell_table[cid].addr = handles[i].reg_addr;
+                    sched_->early_dispatch_doorbell_table[cid].token = handles[i].reg_task_id;
+                }
+            },
+            had_idle || shape == ResourceShape::MIX
+        ))
         return 0;
     // Publish all this thread's gated cores into the shared mask in one OR per word
     // (vs one per subtask) so release sees them; seq_cst keeps the self-ring order.
@@ -1233,26 +1239,14 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         // P diagnoses ownerless stalls. Acquire each S transition before
         // rechecking both completion channels drained earlier in this pass.
         const uint64_t now = get_sys_cnt_aicpu();
-        if (now - last_progress_ts > scheduler_timeout_cycles) {
-            for (int32_t s = 0; s < thread_plan_.scheduler_count(); ++s) {
-                const auto &queue = sp_queues_[s];
-                const uint64_t idle_since = queue.idle_since.load(std::memory_order_acquire);
-                if (idle_since == CompletedTaskQueue::kRunning || queue.size() != 0) {
-                    last_progress_ts = now;
-                    break;
-                }
-                // A wide task may have moved between owners while P scanned.
-                // Require a full idle interval after the most recent retirement.
-                last_progress_ts = std::max(last_progress_ts, idle_since);
-            }
-            if (last_progress_ts >= now || now - last_progress_ts <= scheduler_timeout_cycles) continue;
-            if (materializer_.progress() != observed_materialization) continue;
-            if (rt_ && rt_->aicore_mailbox && rt_->aicore_mailbox->has_published_message()) continue;
-            if (has_pending_work()) {
-                // P tracks elapsed time only and has no dispatch iteration counters.
-                handle_timeout_exit(thread_idx, header, runtime, 0, 0);
+        if (SIMPLER_UNLIKELY(now - last_progress_ts > scheduler_timeout_cycles)) {
+            if (check_resolution_timeout(
+                    thread_idx, header, runtime, now, scheduler_timeout_cycles, observed_materialization,
+                    last_progress_ts
+                )) {
                 break;
             }
+            continue;
         }
         SPIN_WAIT_HINT();
     }
@@ -1263,6 +1257,59 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
     flush_thread_diagnostics(thread_idx);
 
     return completed_tasks_.load(std::memory_order_relaxed);
+}
+
+bool SchedulerContext::check_resolution_timeout(
+    int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, uint64_t now, uint64_t scheduler_timeout_cycles,
+    uint64_t observed_materialization, uint64_t &last_progress_ts
+) {
+    for (int32_t s = 0; s < thread_plan_.scheduler_count(); ++s) {
+        const auto &queue = sp_queues_[s];
+        const uint64_t idle_since = queue.idle_since.load(std::memory_order_acquire);
+        if (idle_since == CompletedTaskQueue::kRunning || queue.size() != 0) {
+            last_progress_ts = now;
+            break;
+        }
+        // A wide task may have moved between owners while P scanned.
+        // Require a full idle interval after the most recent retirement.
+        last_progress_ts = std::max(last_progress_ts, idle_since);
+    }
+    if (last_progress_ts >= now || now - last_progress_ts <= scheduler_timeout_cycles) return false;
+    if (materializer_.progress() != observed_materialization) return false;
+    if (rt_ && rt_->aicore_mailbox && rt_->aicore_mailbox->has_published_message()) return false;
+    if (has_pending_work()) {
+        // P tracks elapsed time only and has no dispatch iteration counters.
+        handle_timeout_exit(thread_idx, header, runtime, 0, 0);
+        return true;
+    }
+    return false;
+}
+
+bool SchedulerContext::check_idle_timeout(
+    int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, uint64_t scheduler_timeout_cycles,
+    uint64_t last_progress_ts, int32_t &idle_iterations, int32_t last_progress_count, int32_t &timeout_rc
+) {
+    // Polling: no deferred producer-release phase to drain on an idle pass.
+    idle_iterations++;
+
+    if (idle_iterations % FATAL_ERROR_CHECK_INTERVAL == 0) {
+        LoopAction action = check_idle_fatal_error(thread_idx, header, runtime);
+        if (action == LoopAction::BREAK_LOOP) return true;
+    }
+
+    if (idle_iterations % STALL_LOG_INTERVAL == 0) {
+        log_stall_diagnostics(
+            thread_idx, total_tasks_, idle_iterations, last_progress_count, StallDumpReport::Periodic
+        );
+    }
+    // Only the owner can time out a running core. P handles stalled
+    // dependencies and completion delivery even when every core is idle.
+    if (core_trackers_[thread_idx].has_any_running_cores() &&
+        get_sys_cnt_aicpu() - last_progress_ts > scheduler_timeout_cycles) {
+        timeout_rc = handle_timeout_exit(thread_idx, header, runtime, idle_iterations, last_progress_count);
+        return true;
+    }
+    return false;
 }
 
 // =============================================================================
@@ -1378,28 +1425,6 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         scheduler_timeout_cycles =
             static_cast<uint64_t>(scheduler_timeout_ms_override) * PLATFORM_PROF_SYS_CNT_FREQ / 1000;
     }
-    auto check_idle = [&]() {
-        // Polling: no deferred producer-release phase to drain on an idle pass.
-        idle_iterations++;
-
-        if (idle_iterations % FATAL_ERROR_CHECK_INTERVAL == 0) {
-            LoopAction action = check_idle_fatal_error(thread_idx, header, runtime);
-            if (action == LoopAction::BREAK_LOOP) return true;
-        }
-
-        if (idle_iterations % STALL_LOG_INTERVAL == 0) {
-            log_stall_diagnostics(
-                thread_idx, total_tasks_, idle_iterations, last_progress_count, StallDumpReport::Periodic
-            );
-        }
-        // Only the owner can time out a running core. P handles stalled
-        // dependencies and completion delivery even when every core is idle.
-        if (tracker.has_any_running_cores() && get_sys_cnt_aicpu() - last_progress_ts > scheduler_timeout_cycles) {
-            timeout_rc = handle_timeout_exit(thread_idx, header, runtime, idle_iterations, last_progress_count);
-            return true;
-        }
-        return false;
-    };
     while (true) {
         materializer_.observe_progress(observed_materialization, last_progress_ts);
         if (completed_.load(std::memory_order_acquire)) {
@@ -1533,7 +1558,10 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 #endif
             if (made_progress || drain_staged_blocks > 0) {
                 note_progress();
-            } else if (check_idle()) {
+            } else if (check_idle_timeout(
+                           thread_idx, header, runtime, scheduler_timeout_cycles, last_progress_ts, idle_iterations,
+                           last_progress_count, timeout_rc
+                       )) {
                 break;
             }
             continue;
@@ -1632,7 +1660,12 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         if (made_progress) {
             note_progress();
         } else {
-            if (check_idle()) break;
+            if (check_idle_timeout(
+                    thread_idx, header, runtime, scheduler_timeout_cycles, last_progress_ts, idle_iterations,
+                    last_progress_count, timeout_rc
+                )) {
+                break;
+            }
             SPIN_WAIT_HINT();
 #if SIMPLER_DFX
             CYCLE_COUNT_LAP(chip_swimlane.sched_idle_cycle);

@@ -528,54 +528,58 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
             // Account before the tokens, seal after them (see account_published_blocks).
             bool owns_seal = false;
             RegisterPublications::CoreMask my_mask{};
-            if (!publish_task_batch(thread_idx, handles, handle_count, my_mask, [&] {
-                    owns_seal = sched_->account_published_blocks(*slot_state, claim);
-                    wmb();
-                    uint64_t dispatch_ts = 0;
+            if (!publish_task_batch(
+                    thread_idx, handles, handle_count, my_mask,
+                    [&] {
+                        owns_seal = sched_->account_published_blocks(*slot_state, claim);
+                        wmb();
+                        uint64_t dispatch_ts = 0;
 #if SIMPLER_DFX
-                    uint64_t pub_t0 = 0;
-                    if (sub_prof) {
-                        pub_t0 = get_sys_cnt_aicpu();
-                        // DrainPrepare bar: cluster scan happened before this lambda, so this covers the
-                        // build_payload work for `claim` blocks (handle_count subtasks).
-                        chip_swimlane_aicpu_record_sched_phase(
-                            thread_idx, SchedPhaseKind::DrainPrepare, prep_t0, pub_t0,
-                            sched_chip_swimlane_[thread_idx].sched_loop_count, static_cast<uint32_t>(handle_count)
-                        );
-                    }
-                    if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHEDULE_TIMING) {
-                        dispatch_ts = pub_t0 != 0 ? pub_t0 : get_sys_cnt_aicpu();
-                    }
-#endif
-                    // Publish the already registered batch mask once per word. Each
-                    // doorbell-table entry has a unique core writer in this stage.
-                    for (int i = 0; i < handle_count; i++) {
-                        publish_subtask_to_core(handles[i], dispatch_ts, thread_idx);
-                        if (gated) {
-                            int32_t cid = handles[i].core_id;
-                            sched_->early_dispatch_doorbell_table[cid].addr = handles[i].reg_addr;
-                            sched_->early_dispatch_doorbell_table[cid].token = handles[i].reg_task_id;
+                        uint64_t pub_t0 = 0;
+                        if (sub_prof) {
+                            pub_t0 = get_sys_cnt_aicpu();
+                            // DrainPrepare bar: cluster scan happened before this lambda, so this covers the
+                            // build_payload work for `claim` blocks (handle_count subtasks).
+                            chip_swimlane_aicpu_record_sched_phase(
+                                thread_idx, SchedPhaseKind::DrainPrepare, prep_t0, pub_t0,
+                                sched_chip_swimlane_[thread_idx].sched_loop_count, static_cast<uint32_t>(handle_count)
+                            );
                         }
-                    }
-                    if (gated) {
-                        for (int w = 0; w < EARLY_DISPATCH_CORE_MASK_WORDS; w++) {
-                            if (my_mask[w] != 0) {
-                                slot_state->to_payload().staged_core_mask[w].fetch_or(
-                                    my_mask[w], std::memory_order_seq_cst
-                                );
+                        if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHEDULE_TIMING) {
+                            dispatch_ts = pub_t0 != 0 ? pub_t0 : get_sys_cnt_aicpu();
+                        }
+#endif
+                        // Publish the already registered batch mask once per word. Each
+                        // doorbell-table entry has a unique core writer in this stage.
+                        for (int i = 0; i < handle_count; i++) {
+                            publish_subtask_to_core(handles[i], dispatch_ts, thread_idx);
+                            if (gated) {
+                                int32_t cid = handles[i].core_id;
+                                sched_->early_dispatch_doorbell_table[cid].addr = handles[i].reg_addr;
+                                sched_->early_dispatch_doorbell_table[cid].token = handles[i].reg_task_id;
                             }
                         }
-                    }
+                        if (gated) {
+                            for (int w = 0; w < EARLY_DISPATCH_CORE_MASK_WORDS; w++) {
+                                if (my_mask[w] != 0) {
+                                    slot_state->to_payload().staged_core_mask[w].fetch_or(
+                                        my_mask[w], std::memory_order_seq_cst
+                                    );
+                                }
+                            }
+                        }
 #if SIMPLER_DFX
-                    if (sub_prof) {
-                        // DrainPublish bar: the MMIO write_reg per subtask (+ gated doorbell/mask record).
-                        chip_swimlane_aicpu_record_sched_phase(
-                            thread_idx, SchedPhaseKind::DrainPublish, pub_t0, get_sys_cnt_aicpu(),
-                            sched_chip_swimlane_[thread_idx].sched_loop_count, static_cast<uint32_t>(handle_count)
-                        );
-                    }
+                        if (sub_prof) {
+                            // DrainPublish bar: the MMIO write_reg per subtask (+ gated doorbell/mask record).
+                            chip_swimlane_aicpu_record_sched_phase(
+                                thread_idx, SchedPhaseKind::DrainPublish, pub_t0, get_sys_cnt_aicpu(),
+                                sched_chip_swimlane_[thread_idx].sched_loop_count, static_cast<uint32_t>(handle_count)
+                            );
+                        }
 #endif
-                }))
+                    },
+                    shape == ResourceShape::MIX || !to_pending
+                ))
                 return;
             if (owns_seal) sched_->seal_ed_publish_list(*slot_state);
             // AIC/AIV running placement (whole block on idle cores); MIX running cores are

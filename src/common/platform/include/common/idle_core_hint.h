@@ -23,10 +23,14 @@ class alignas(64) IdleCoreHint {
 public:
     template <typename Tracker>
     void publish(const Tracker &tracker) {
-        const auto idle = [&](ResourceShape shape) {
-            return tracker.get_idle_core_offset_states(shape).has_value() ? bit(shape) : 0U;
-        };
-        const uint32_t next = idle(ResourceShape::AIC) | idle(ResourceShape::AIV) | idle(ResourceShape::MIX);
+        uint32_t next = 0;
+        const bool has_aic = tracker.get_idle_core_offset_states(ResourceShape::AIC).has_value();
+        const bool has_aiv = tracker.get_idle_core_offset_states(ResourceShape::AIV).has_value();
+        if (has_aic) next |= bit(ResourceShape::AIC);
+        if (has_aiv) next |= bit(ResourceShape::AIV);
+        if (has_aic && has_aiv && tracker.get_idle_core_offset_states(ResourceShape::MIX).has_value()) {
+            next |= bit(ResourceShape::MIX);
+        }
         if (mask_.load(std::memory_order_relaxed) != next) {
             mask_.store(next, std::memory_order_relaxed);
         }

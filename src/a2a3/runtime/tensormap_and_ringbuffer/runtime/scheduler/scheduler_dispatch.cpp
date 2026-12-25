@@ -33,10 +33,6 @@
 #include "aicpu/pmu_collector_aicpu.h"
 #include "aicpu/args_dump_aicpu.h"
 
-#ifndef unlikely
-#define unlikely(x) __builtin_expect(!!(x), 0)
-#endif
-
 // AICore materializes args[] from src_payload on the gated path using the
 // byte offsets in dispatch_payload.h (the AICore .o cannot see TaskPayload).
 // Pin those constants to the real layout here, where the struct is fully visible.
@@ -397,7 +393,7 @@ void SchedulerContext::dispatch_shape(
                 dispatch_ts = get_sys_cnt_aicpu();
             }
 #endif
-            if (!publish_task_batch(handles, handle_count, dispatch_ts, thread_idx)) {
+            if (!publish_task_batch(handles, handle_count, dispatch_ts, thread_idx, nullptr, is_mix || !is_pending)) {
                 // Retirement closed a target. Never credit these blocks or expose their fanout.
                 stop_dispatch = true;
                 return false;
@@ -686,11 +682,15 @@ int32_t SchedulerContext::stage_consumer_blocks(
             staged++;
         }
     };
-    if (idle.has_value()) prepare_from(idle, /*to_pending=*/false);
+    const bool had_idle = idle.has_value();
+    if (had_idle) prepare_from(idle, /*to_pending=*/false);
     if (pend.has_value()) prepare_from(pend, /*to_pending=*/true);
     if (n > 0) {
         wmb();
-        if (!publish_task_batch(handles, n, early_dispatch_ts, thread_idx, my_cores)) return 0;
+        if (!publish_task_batch(
+                handles, n, early_dispatch_ts, thread_idx, my_cores, had_idle || shape == ResourceShape::MIX
+            ))
+            return 0;
     }
     // Publish all this thread's gated cores into the shared mask in one OR per word
     // (vs one per subtask) so release sees them; seq_cst keeps the self-ring order.
@@ -931,6 +931,39 @@ int32_t SchedulerContext::try_early_dispatch(
 // Main scheduler dispatch loop
 // =============================================================================
 
+bool SchedulerContext::check_idle_timeout(
+    int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t task_count, int32_t last_progress_count,
+    IdleWatchdog &watchdog
+) {
+    watchdog.idle_iterations++;
+
+    uint64_t idle_elapsed = get_sys_cnt_aicpu() - watchdog.last_progress_ts;
+    if (!watchdog.stall_warning_reported && idle_elapsed >= watchdog.timeout_cycles / 2) {
+        watchdog.stall_warning_reported = true;
+        log_stall_diagnostics(thread_idx, watchdog.idle_iterations, StallDumpReport::Periodic);
+        // Diagnostic time belongs to this thread's timeout budget.
+        idle_elapsed = get_sys_cnt_aicpu() - watchdog.last_progress_ts;
+    }
+    if (idle_elapsed > watchdog.timeout_cycles) {
+        if (should_latch_timeout(thread_idx, task_count)) {
+            // Leave through the common cleanup to flush diagnostics.
+            watchdog.timeout_rc = handle_timeout_exit(
+                thread_idx, header, runtime, watchdog.idle_iterations, last_progress_count
+#if SIMPLER_DFX
+                ,
+                watchdog.sched_start_ts
+#endif
+            );
+            return true;
+        }
+        // Recheck a pending consensus at each idle boundary, without
+        // waiting another timeout period or touching the hot path.
+        watchdog.idle_reported = task_count > 0;
+        if (!watchdog.idle_reported) watchdog.last_progress_ts = get_sys_cnt_aicpu();
+    }
+    return false;
+}
+
 int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_idx) {
     always_assert(sched_ != nullptr);
     CoreTracker &tracker = core_trackers_[thread_idx];
@@ -945,11 +978,6 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 
     LOG_INFO("Thread %d: dispatch starting with %d cores", thread_idx, core_trackers_[thread_idx].core_num());
     int32_t cur_thread_completed = 0;
-    // Non-zero once a scheduler-hang timeout latches; returned in place of the
-    // completed count so the caller still sees the negative error rc while the
-    // shared end-of-loop flush below runs.
-    int32_t timeout_rc = 0;
-    int32_t idle_iterations = 0;
     int32_t last_progress_count = 0;
 #if SIMPLER_DFX
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
@@ -1035,57 +1063,28 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 #endif
 
-    uint64_t last_progress_ts = get_sys_cnt_aicpu();
-    bool stall_warning_reported = false;
-    bool idle_reported = false;
+    IdleWatchdog watchdog;
+#if SIMPLER_DFX
+    watchdog.sched_start_ts = chip_swimlane.sched_start_ts;
+#endif
+    watchdog.last_progress_ts = get_sys_cnt_aicpu();
     auto resume = [&]() {
-        if (idle_reported) {
+        if (SIMPLER_UNLIKELY(watchdog.idle_reported)) {
             idle_deadlines_.withdraw(thread_idx);
-            idle_reported = false;
+            watchdog.idle_reported = false;
         }
-        stall_warning_reported = false;
-        idle_iterations = 0;
-        last_progress_ts = get_sys_cnt_aicpu();
+        watchdog.stall_warning_reported = false;
+        watchdog.idle_iterations = 0;
+        watchdog.last_progress_ts = get_sys_cnt_aicpu();
     };
     // Per-device override latched once at worker init by simpler_aicpu_init
     // (InitArgs.scheduler_timeout_ms -> resident-SO global). 0 means no
     // override; fall back to the compile-time SCHEDULER_TIMEOUT_CYCLES.
-    uint64_t scheduler_timeout_cycles = SCHEDULER_TIMEOUT_CYCLES;
     const int32_t scheduler_timeout_ms_override = get_scheduler_timeout_ms();
     if (scheduler_timeout_ms_override > 0) {
-        scheduler_timeout_cycles =
+        watchdog.timeout_cycles =
             static_cast<uint64_t>(scheduler_timeout_ms_override) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
     }
-
-    auto check_idle = [&](int32_t task_count) {
-        idle_iterations++;
-
-        uint64_t idle_elapsed = get_sys_cnt_aicpu() - last_progress_ts;
-        if (!stall_warning_reported && idle_elapsed >= scheduler_timeout_cycles / 2) {
-            stall_warning_reported = true;
-            log_stall_diagnostics(thread_idx, idle_iterations, StallDumpReport::Periodic);
-            // Diagnostic time belongs to this thread's timeout budget.
-            idle_elapsed = get_sys_cnt_aicpu() - last_progress_ts;
-        }
-        if (idle_elapsed > scheduler_timeout_cycles) {
-            if (should_latch_timeout(thread_idx, task_count)) {
-                // Leave through the common cleanup to flush diagnostics.
-                timeout_rc = handle_timeout_exit(
-                    thread_idx, header, runtime, idle_iterations, last_progress_count
-#if SIMPLER_DFX
-                    ,
-                    chip_swimlane.sched_start_ts
-#endif
-                );
-                return true;
-            }
-            // Recheck a pending consensus at each idle boundary, without
-            // waiting another timeout period or touching the hot path.
-            idle_reported = task_count > 0;
-            if (!idle_reported) last_progress_ts = get_sys_cnt_aicpu();
-        }
-        return false;
-    };
 
     uint32_t fatal_check_countdown = FATAL_ERROR_CHECK_INTERVAL;
     while (true) {
@@ -1268,7 +1267,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 #endif
             if (made_progress || drain_staged_blocks > 0) {
                 resume();
-            } else if (check_idle(task_count)) {
+            } else if (check_idle_timeout(thread_idx, header, runtime, task_count, last_progress_count, watchdog)) {
                 break;
             }
             continue;
@@ -1504,8 +1503,8 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             bool advanced_reclaim = sched_->drain_pending_ring_advances();
             if (advanced_reclaim) {
                 resume();
-            } else {
-                if (check_idle(task_count)) break;
+            } else if (check_idle_timeout(thread_idx, header, runtime, task_count, last_progress_count, watchdog)) {
+                break;
             }
             SPIN_WAIT_HINT();
 #if SIMPLER_DFX
@@ -1590,5 +1589,5 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 #endif
 
-    return timeout_rc != 0 ? timeout_rc : cur_thread_completed;
+    return watchdog.timeout_rc != 0 ? watchdog.timeout_rc : cur_thread_completed;
 }

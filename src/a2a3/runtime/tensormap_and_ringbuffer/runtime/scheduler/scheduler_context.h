@@ -176,10 +176,12 @@ private:
     std::atomic<bool> runtime_bound_{false};
 
     // Per-core execution state, indexed by core_id (= worker_id)
-    CoreExecState core_exec_states_[RUNTIME_MAX_WORKER]{};
+    alignas(128) CoreExecState core_exec_states_[RUNTIME_MAX_WORKER]{};
 
     // Cluster-ordered core trackers, one per scheduler thread
-    CoreTracker core_trackers_[MAX_AICPU_THREADS];
+    // Align per-thread 384B (3 x 128B) trackers to 128B L2 boundaries to avoid cross-thread sharing.
+    alignas(128) CoreTracker core_trackers_[MAX_AICPU_THREADS];
+    static_assert(sizeof(CoreTracker) % 128 == 0);
     IdleCoreHint idle_core_hints_[MAX_AICPU_THREADS];
 
     // early_dispatch_shape's batch-pop scratch, one set per scheduler thread. The
@@ -194,11 +196,15 @@ private:
         TaskId task_id_snapshots[CoreTracker::MAX_CLUSTERS * 3];
     };
     static_assert(sizeof(EarlyStagingScratch) == CoreTracker::MAX_CLUSTERS * 3 * 16);
-    EarlyStagingScratch early_staging_[MAX_AICPU_THREADS];
+    static_assert(sizeof(EarlyStagingScratch) % 128 == 0);
+    // 128B-aligned per-thread scratch past the 64B-aligned idle_core_hints_ array.
+    alignas(128) EarlyStagingScratch early_staging_[MAX_AICPU_THREADS];
 
     // Per-core dispatch payload storage: dual-buffer for pipelining.
     // buf_idx = reg_task_id & 1; adjacent dispatches alternate automatically.
-    DispatchPayload payload_per_core_[RUNTIME_MAX_WORKER][2];
+    // 128B alignment keeps CL0 + args[0..7] on one 128B L2 line and isolates dual-buffer slots.
+    alignas(128) DispatchPayload payload_per_core_[RUNTIME_MAX_WORKER][2];
+    static_assert(sizeof(DispatchPayload) % 128 == 0);
 
     // Per-core deferred-completion software registration storage.  This has
     // the same runtime lifetime as payload_per_core_, but is kept out of the
@@ -388,7 +394,8 @@ private:
     );
 
     inline bool publish_task_batch(
-        const PublishHandle *handles, int count, uint64_t dispatch_ts, int32_t thread_idx, uint64_t *staged = nullptr
+        const PublishHandle *handles, int count, uint64_t dispatch_ts, int32_t thread_idx, uint64_t *staged = nullptr,
+        bool update_idle_hint = true
     ) {
         simpler::tmr::CorePublication::CoreMask cores{};
         static_assert(sizeof(cores) == sizeof(uint64_t) * EARLY_DISPATCH_CORE_MASK_WORDS);
@@ -415,7 +422,7 @@ private:
                     staged[w] |= cores[w];
             }
         });
-        publish_idle_cores(thread_idx);
+        if (update_idle_hint) publish_idle_cores(thread_idx);
         return published;
     }
 
@@ -513,7 +520,7 @@ private:
     template <typename StageFn, typename ResidualMixFn>
     void run_staging_order(int32_t thread_idx, bool pmu_active, StageFn &&stage, ResidualMixFn &&residual_mix);
 
-    // Recompute once per batch, including partial completions of multi-block tasks.
+    // Recompute after batches that can occupy or release idle cores (including MIX PENDING).
     void publish_idle_cores(int32_t thread_idx) {
         if (active_sched_threads_ > 1) idle_core_hints_[thread_idx].publish(core_trackers_[thread_idx]);
     }
@@ -576,6 +583,23 @@ private:
 
     __attribute__((noinline, cold)) LoopAction
     check_idle_fatal_error(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime);
+
+    struct IdleWatchdog {
+        uint64_t timeout_cycles{SCHEDULER_TIMEOUT_CYCLES};
+        uint64_t last_progress_ts{0};
+#if SIMPLER_DFX
+        uint64_t sched_start_ts{0};
+#endif
+        int32_t idle_iterations{0};
+        int32_t timeout_rc{0};
+        bool stall_warning_reported{false};
+        bool idle_reported{false};
+    };
+
+    __attribute__((noinline)) bool check_idle_timeout(
+        int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t task_count,
+        int32_t last_progress_count, IdleWatchdog &watchdog
+    );
 
     __attribute__((noinline, cold)) void
     log_stall_diagnostics(int32_t thread_idx, int32_t idle_iterations, StallDumpReport report);

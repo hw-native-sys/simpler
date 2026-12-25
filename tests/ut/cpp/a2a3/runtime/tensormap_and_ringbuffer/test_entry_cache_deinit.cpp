@@ -284,13 +284,19 @@ public:
         EXPECT_EQ(addr1 - addr0, 64u);
     }
     static void check_scheduler_context_hot_cache_lines(const SchedulerContext &context) {
-        static_assert(alignof(SchedulerContext) >= 64, "SchedulerContext must be cache-line aligned");
+        static_assert(alignof(SchedulerContext) >= 128, "SchedulerContext must be 128B L2-line aligned");
         const auto cache_line_of = [](const void *ptr) {
             return reinterpret_cast<uintptr_t>(ptr) >> 6;
         };
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.core_exec_states_[0]) % 128u, 0u);
         for (int t = 0; t < MAX_AICPU_THREADS; ++t) {
-            EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.core_trackers_[t]) % 64u, 0u);
-            EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.early_staging_[t]) % 64u, 0u);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.core_trackers_[t]) % 128u, 0u);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.early_staging_[t]) % 128u, 0u);
+        }
+        for (int c = 0; c < RUNTIME_MAX_WORKER; ++c) {
+            for (int b = 0; b < 2; ++b) {
+                EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.payload_per_core_[c][b]) % 128u, 0u);
+            }
         }
         EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.completed_tasks_) % 64u, 0u);
         EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.total_tasks_) % 64u, 0u);

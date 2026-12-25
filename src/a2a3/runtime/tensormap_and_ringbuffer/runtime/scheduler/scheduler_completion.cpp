@@ -654,7 +654,10 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
             // ~half the publish cost. The doorbell-table writes stay per-core (unique cid, no
             // contention).
             uint64_t my_mask[EARLY_DISPATCH_CORE_MASK_WORDS] = {0};
-            if (!publish_task_batch(handles, handle_count, dispatch_ts, thread_idx, gated ? my_mask : nullptr)) {
+            if (!publish_task_batch(
+                    handles, handle_count, dispatch_ts, thread_idx, gated ? my_mask : nullptr,
+                    shape == ResourceShape::MIX || !to_pending
+                )) {
                 result.retired = true;
                 return;
             }
