@@ -24,6 +24,7 @@ global_tload_orchestration_config(const ChipTaskArgs &orch_args) {
 }
 
 __attribute__((visibility("default"))) void global_tload_orchestration(const ChipTaskArgs &orch_args) {
+    rt_set_outer_calendar_hash(0);
     CoreTaskArgs params;
     params.add_input(orch_args.tensor(0).ref());
     params.add_output(orch_args.tensor(1).ref());
