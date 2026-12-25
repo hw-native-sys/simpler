@@ -40,6 +40,10 @@ a2a3_hbg_case(test_graph_activation.cpp
     SOURCES ${HBG_SHARED_RUNTIME_SOURCES}
         ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp)
 
+a2a3_hbg_case(test_hbg_rdma.cpp
+    SOURCES ${HBG_SHARED_RUNTIME_SOURCES}
+        ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp)
+
 a2a3_hbg_case(test_graph_materializer.cpp NO_OBJS
     SOURCES
         ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_dispatch.cpp

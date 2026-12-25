@@ -16,14 +16,10 @@
 
 #include "aicore_completion_mailbox.h"
 #include "aicore_completion_mailbox_types.h"
-#include "aicpu/cache_maintenance.h"
+#include "backend/completion_poller.h"
 #include "host_build_graph/completion_token.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_types.h"
-#include "platform_comm/async/backends/sdma/completion.h"
-#include "platform_comm/async/backends/counter/completion.h"
-#include "platform_comm/async/dispatch.h"
-#include "platform_comm/async/io.h"
 
 struct SchedulerState;
 
@@ -34,63 +30,10 @@ inline constexpr int32_t MAX_ASYNC_WAITS = 64;
 // functions in aicore_completion_mailbox.h. This file only holds the
 // application layer: translating drained messages into wait-list state.
 
-inline uintptr_t mailbox_cache_line(const volatile void *addr) {
-    return reinterpret_cast<uintptr_t>(addr) & ~(uintptr_t(CHIP_ALIGN_SIZE) - 1u);
-}
-
 struct CompletionCondition {
-    AsyncEngine engine{ASYNC_ENGINE_SDMA};
-    int32_t completion_type{COMPLETION_TYPE_COUNTER};
+    CompletionToken token;
     bool satisfied{false};
-    bool retired{false};
-    volatile uint32_t *counter_addr{nullptr};
-    uint64_t addr{0};
-    uint64_t backend_cookie{0};
-    uint32_t expected_value{0};
-
-    CompletionPollResult test() const;
-    void retire();
 };
-
-using HbgBackends =
-    simpler::comm::async::BackendList<simpler::comm::async::counter::Backend, simpler::comm::async::sdma::Backend>;
-
-inline CompletionPollResult CompletionCondition::test() const {
-    if (satisfied) {
-        return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    }
-    if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
-    // On a2a3, an SDMA post-done record in GM is outside AICPU's data cache.
-    // Its cache line is invalidated before the poll load.
-    if (completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD && addr != 0) {
-        volatile uint64_t *record = reinterpret_cast<volatile uint64_t *>(static_cast<uintptr_t>(addr));
-        cache_invalidate_range(reinterpret_cast<const void *>(mailbox_cache_line(record)), CHIP_ALIGN_SIZE);
-    }
-    simpler::comm::async::HostAtomicIo io;
-    simpler::comm::async::CompletionToken token;
-    token.addr = addr;
-    token.expected_value = expected_value;
-    token.engine = static_cast<uint32_t>(engine);
-    token.completion_type = completion_type;
-    token.backend_cookie = backend_cookie;
-    simpler::comm::async::NoPollEnv env;
-    return simpler::comm::async::poll_in(HbgBackends{}, token, io, env);
-}
-
-inline void CompletionCondition::retire() {
-    if (retired) return;
-    simpler::comm::async::CompletionToken token;
-    token.addr = addr;
-    token.expected_value = expected_value;
-    token.engine = static_cast<uint32_t>(engine);
-    token.completion_type = completion_type;
-    token.backend_cookie = backend_cookie;
-    simpler::comm::async::NoPollEnv env;
-    simpler::comm::async::retire_in(HbgBackends{}, token, env);
-    retired = true;
-}
 
 struct AsyncWaitEntry {
     ChipTaskSlotState *slot_state{nullptr};
@@ -108,24 +51,10 @@ struct AsyncPollResult {
     ChipTaskSlotState *failed_slot_state{nullptr};
 };
 
-inline const char *async_engine_name(AsyncEngine engine) {
-    switch (engine) {
-    case ASYNC_ENGINE_SDMA:
-        return "SDMA";
-    case ASYNC_ENGINE_ROCE:
-        return "ROCE";
-    case ASYNC_ENGINE_URMA:
-        return "URMA";
-    case ASYNC_ENGINE_CCU:
-        return "CCU";
-    default:
-        return "UNKNOWN";
-    }
-}
-
 struct AsyncWaitList {
     std::atomic<int32_t> busy{0};
     AsyncWaitEntry entries[MAX_ASYNC_WAITS];
+    simpler::comm::async::CompletionPollContext poll_context;
     int32_t count{0};
     // Diagnostic: counts every FIN-side try_push that hit a full mailbox.
     // Expected to stay zero on real workloads (ring is 4096 entries); a
@@ -136,11 +65,11 @@ struct AsyncWaitList {
     // Empty state of a wait list sitting on the arena's device-only zone, whose
     // bytes are whatever the pooled allocation last held. `count` bounds every
     // read of entries[], and a drain assigns an entry in full before raising the
-    // count that admits it, so clearing the three scalars is the whole reset —
-    // the 190 KB entries[] region needs no per-bind sweep.
+    // count that admits it. The pooled entries need no per-bind sweep.
     void reset_for_reuse() {
         busy.store(0, std::memory_order_relaxed);
         count = 0;
+        poll_context.reset_for_reuse();
         mpsc_skipped_count.store(0, std::memory_order_relaxed);
     }
 
@@ -208,12 +137,14 @@ struct AsyncWaitList {
                     entry->waiting_completion_count = 0;
                     entry->normal_done = false;
                 }
-                if (!append_condition_locked(
-                        *entry, msg.addr, msg.backend_cookie, msg.expected_value, static_cast<AsyncEngine>(msg.engine),
-                        msg.completion_type, error_code
-                    )) {
+                if (entry->condition_count >= MAX_COMPLETIONS_PER_TASK) {
+                    error_code = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
                     return drained;
                 }
+                entry->conditions[entry->condition_count++] = {
+                    {msg.addr, msg.expected_value, msg.engine, msg.completion_type, msg.backend_cookie}, false
+                };
+                entry->waiting_completion_count++;
             } else if (msg.kind == MSG_KIND_TASK_NORMAL_DONE) {
                 ChipTaskSlotState *slot_state_ptr =
                     reinterpret_cast<ChipTaskSlotState *>(static_cast<uintptr_t>(msg.addr));
@@ -254,29 +185,6 @@ struct AsyncWaitList {
             }
         }
         return drained;
-    }
-
-    bool append_condition_locked(
-        AsyncWaitEntry &entry, uint64_t addr, uint64_t backend_cookie, uint32_t expected_value, AsyncEngine engine,
-        int32_t completion_type, int32_t &error_code
-    ) {
-        if (entry.condition_count >= MAX_COMPLETIONS_PER_TASK) {
-            error_code = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
-            return false;
-        }
-        CompletionCondition &cond = entry.conditions[entry.condition_count++];
-        cond.engine = engine;
-        cond.completion_type = completion_type;
-        cond.satisfied = false;
-        cond.retired = false;
-        cond.addr = addr;
-        cond.backend_cookie = backend_cookie;
-        cond.counter_addr = completion_type == COMPLETION_TYPE_COUNTER ?
-                                reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr)) :
-                                nullptr;
-        cond.expected_value = expected_value;
-        entry.waiting_completion_count++;
-        return true;
     }
 
     template <bool Profiling>

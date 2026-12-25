@@ -10499,8 +10499,10 @@ class Worker:
             if platform != "a5":
                 if platform != "a2a3" or config.workspace_engines not in (("sdma",), ("rdma",)):
                     raise ValueError("Device workspaces require onboard A5 or A2/A3 with SDMA or RDMA")
-                if runtime != "tensormap_and_ringbuffer":
-                    raise ValueError("A2/A3 SDMA and RDMA domains require tensormap_and_ringbuffer")
+                if "sdma" in config.workspace_engines and runtime != "tensormap_and_ringbuffer":
+                    raise ValueError("A2/A3 SDMA domains require tensormap_and_ringbuffer")
+                if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
+                    raise ValueError("A2/A3 RDMA domains require tensormap_and_ringbuffer or host_build_graph")
             if "rdma" in config.workspace_engines:
                 if platform == "a5" and runtime != "tensormap_and_ringbuffer":
                     raise ValueError("A5 RDMA domains require tensormap_and_ringbuffer")

@@ -102,6 +102,7 @@ jobs:
             echo "::warning::graphviz 'dot' not found on PATH; deps_viewer tool smoke will skip. Install graphviz on this self-hosted runner to restore coverage."
           fi
 
+      # Both RDMA cases need a RoCE pair that the shared pool cannot guarantee.
       - name: Compile scene-test kernels (a2a3)
         timeout-minutes: 30
         if: inputs.capture_changes == ''
@@ -109,6 +110,7 @@ jobs:
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
             --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo \
+            --ignore=tests/st/a2a3/host_build_graph/rdma_defer_wait \
             --platform a2a3 --exclude-level 4 --require-pto-isa --compile-workers 32 -q \
             --manual "$MANUAL_MODE"
 
@@ -146,7 +148,7 @@ jobs:
           MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
           task-submit --version || echo "::warning::Could not determine task-submit version"
           task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
-            --run "export PATH=\"\$PWD/.venv/bin:\$PATH\" LD_LIBRARY_PATH=\"\$PWD/.venv/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; .venv/bin/python -m pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --require-direct-mpi --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
+            --run "export PATH=\"\$PWD/.venv/bin:\$PATH\" LD_LIBRARY_PATH=\"\$PWD/.venv/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; .venv/bin/python -m pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo --ignore=tests/st/a2a3/host_build_graph/rdma_defer_wait -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --require-direct-mpi --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
 
       - name: Run SDMA tests (a2a3)
         if: inputs.capture_changes == '' && inputs.manual_mode != 'only'

@@ -28,7 +28,7 @@ and a5 has a stronger DMA/HBM coherency model:
 | Device writes to RDMA completion records (CQEs) | Conservatively treated as non-coherent for A3 IN_DIE | **Yes** | **No** |
 | Device writes to URMA completion records (CQEs) | N/A (unsupported) | N/A (unsupported) | **No** |
 
-A3 TMR can build the optional IN_DIE RDMA backend. Its AICPU consumer
+A3 TMR and HBG share the IN_DIE RDMA backend. The AICPU consumer
 invalidates each cache line before acquire-loading workspace metadata and CQEs,
 then writes back successful CQ/SQ tails, using the AICore/AICPU coherence contract
 for shared producer/consumer control memory. NIC doorbells use ordered volatile
@@ -499,13 +499,15 @@ clarified coherence contract; the a2a3 descriptor maintenance stays.
 
 SDMA is a separate device-side DMA engine. On a2a3 it writes GM but is
 not known to snoop AICPU's data cache. Both a2a3 runtimes invalidate the
-post-done record's cache line in `CompletionCondition::test()`, before
-`poll_completion`, and only for `SDMA_EVENT_RECORD`
-(`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h` and
-`src/a2a3/runtime/host_build_graph/runtime/async_wait.h`).
-SDMA-written counters are still invalidated on the async-wait poll path
-in each runtime's `runtime/scheduler/scheduler.h`. This is the
-conservative assumption that SDMA is not in AICPU's coherency domain.
+post-done record's cache line before polling an `SDMA_EVENT_RECORD`.
+They also invalidate counter lines, reusing the last invalidation only
+within a single scan of one task's conditions.
+HBG performs both operations in
+[`CompletionPoller::test()`](../../src/a2a3/runtime/backend/completion_poller.h).
+TMR handles post-done records in
+[`CompletionCondition::test()`](../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h)
+and counters in its
+[wait-list loop](../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler.h).
 
 On a5, SDMA writes are coherent with AICPU reads, so the matching a5
 SDMA completion helpers do not invalidate or flush cache lines. The same

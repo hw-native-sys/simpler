@@ -1928,18 +1928,11 @@ AsyncWaitList::poll_and_complete(AICoreCompletionMailbox *aicore_mailbox, Schedu
 
     for (int32_t i = count - 1; i >= 0; --i) {
         AsyncWaitEntry &entry = entries[i];
-        uintptr_t last_invalidated_counter_line = static_cast<uintptr_t>(-1);
+        simpler::comm::async::CompletionPoller poller(poll_context);
         for (int32_t c = 0; c < entry.condition_count; c++) {
             CompletionCondition &cond = entry.conditions[c];
             if (cond.satisfied) continue;
-            if (cond.completion_type == COMPLETION_TYPE_COUNTER && cond.counter_addr != nullptr) {
-                uintptr_t counter_line = mailbox_cache_line(cond.counter_addr);
-                if (counter_line != last_invalidated_counter_line) {
-                    cache_invalidate_range(reinterpret_cast<const void *>(counter_line), sizeof(uint32_t));
-                    last_invalidated_counter_line = counter_line;
-                }
-            }
-            CompletionPollResult poll = cond.test();
+            CompletionPollResult poll = poller.test(cond.token);
             if (poll.state == CompletionPollState::FAILED) {
                 result.error_code = poll.error_code;
                 result.failed_slot_state = entry.slot_state;
@@ -1948,7 +1941,7 @@ AsyncWaitList::poll_and_complete(AICoreCompletionMailbox *aicore_mailbox, Schedu
             }
             if (poll.state == CompletionPollState::READY) {
                 cond.satisfied = true;
-                cond.retire();
+                poller.retire(cond.token);
                 entry.waiting_completion_count--;
             }
         }

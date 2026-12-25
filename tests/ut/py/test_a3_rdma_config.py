@@ -13,6 +13,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.comm_domain import DomainConfig
+from simpler.task_interface import AddressSpace
 from simpler.workspace_config import RdmaConfig, normalize_workspace_configs
 
 
@@ -82,7 +83,7 @@ def test_ordered_device_configuration_is_part_of_domain_identity():
     "platform,runtime,message",
     [
         ("a2a3sim", "tensormap_and_ringbuffer", "Device workspaces require onboard"),
-        ("a2a3", "host_build_graph", "tensormap_and_ringbuffer"),
+        ("a2a3sim", "host_build_graph", "Device workspaces require onboard"),
         ("a5", "tensormap_and_ringbuffer", "non-default RdmaConfig"),
     ],
 )
@@ -95,6 +96,19 @@ def test_in_die_configuration_does_not_leak_into_other_backends(platform, runtim
     )
     with pytest.raises(ValueError, match=message):
         worker._domain_config([0, 1], 4096, [], True, {"rdma": RdmaConfig(qp_num=2)})
+
+
+def test_hbg_device_rdma_uses_domain_order_with_direct_mpi():
+    chips = [WorkerSpec(2, worker_id=key, device_id=device) for key, device in ((7, 0), (25, 1))]
+    with Worker(WorkerSpec(3, children=chips), transport="mpi", platform="a2a3", runtime="host_build_graph") as worker:
+        rdma = RdmaConfig(roce_ips=("192.0.2.2", "192.0.2.1"))
+        config = worker._domain_config([25, 7], 4096, [], True, {"rdma": rdma})
+        assert config.members == (1, 0)
+        assert config.rdma_config() == rdma
+        with pytest.raises(ValueError, match="Host-source"):
+            worker._domain_config([25, 7], 4096, [], True, ("rdma",), AddressSpace.HOST)
+        with pytest.raises(ValueError, match="SDMA"):
+            worker._domain_config([25, 7], 4096, [], True, ("sdma",))
 
 
 def test_partial_roce_address_list_is_rejected_before_control():

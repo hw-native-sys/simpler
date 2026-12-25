@@ -236,9 +236,8 @@ per-run content: `sm_header` and the task-header pointer derive from a pooled SM
 queue capacities are compile-time constants, polling reserves no wiring or
 dependency pool (readiness comes from the task table's `task_states`, which
 the task header owns), and it has no host-side entry point at all. So the host would
-only be writing an initialization pattern — 203,392 bytes
-of it, dominated by `AsyncWaitList::entries` — for the device to receive and never
-read. `RuntimeContext` therefore holds a *pointer* to it, wired from
+only be writing an initialization pattern dominated by `AsyncWaitList::entries`
+for the device to receive and never read. `RuntimeContext` therefore holds a *pointer* to it, wired from
 `off_scheduler` on each side, and the AICPU calls `init_data_from_layout` at boot.
 
 "Never read" holds for `entries` itself, not for the scalars that index it. The
@@ -249,6 +248,14 @@ field the dispatch loop reads before anything writes it needs a value from
 `entries` by, so it reads past the region and faults on an address that belongs
 to no mapping (issue #2121); a residual `busy` is the same miss inverted, making
 every drain a no-op and stranding deferred completions.
+
+Each wait condition holds a completion token and a flag indicating whether it
+has been satisfied. The wait list shares one `CompletionPollContext` across
+tasks. A [`CompletionPoller`](../../backend/completion_poller.h) scans one
+task at a time. Its counter cache-line hint expires at the end of that scan.
+The context's IN_DIE cursor cache starts each bind with empty indices.
+Insertion initializes a cursor before use. Resetting the indices leaves the
+queue tails in a retained domain intact.
 
 **Why the queue slots are device-written.** `push` claims `slots[pos & mask]` only
 when that slot's `sequence` already equals `pos`, so an empty queue is a

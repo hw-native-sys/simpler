@@ -918,7 +918,8 @@ class Orchestrator:
         SDMA or URMA workspaces on TMR and HBG. A5 RDMA requires TMR.
         A5 CCU workspaces require mailbox workers.
         Domains provide synchronous mapped-window communication by default.
-        A2/A3 TMR Device domains can request a single SDMA or RDMA engine.
+        On A2/A3, L3 Device domains can request a dedicated RDMA workspace on
+        TMR or HBG. Only TMR supports selecting SDMA on these domains.
         SDMA domains reuse the local Worker's workspace on each device.
         On A5, workspace_engines accepts names from sdma/urma/rdma/ccu, or a mapping
         from those names to SdmaConfig/UrmaConfig/RdmaConfig/CcuConfig. Name sequences use

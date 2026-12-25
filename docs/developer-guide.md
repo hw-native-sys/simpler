@@ -298,8 +298,9 @@ A3 IN_DIE and A5 HNS1825 RDMA providers are always compiled for their onboard
 platforms. The pinned PTO-ISA checkout supplies the A3 RDMA declarations,
 including the HCCP types. The host build uses the normal C++ compiler and the
 installed CANN SDK. At run time, the provider uses the CANN communication
-libraries. A3 uses TMR and a dedicated DEVICE domain. The AICPU observer
-contains no AIV intrinsics.
+libraries. A3 supports same-host L3 RDMA on TMR and HBG with a dedicated
+Device domain. A5 RDMA requires TMR. The AICPU observer contains no AIV
+intrinsics.
 
 A5 also builds SDMA and URMA by default. Domains request their engines
 explicitly with `workspace_engines`. RDMA uses a separate domain because

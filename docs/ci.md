@@ -184,7 +184,7 @@ Maintainer/admin PR comment /run a3-network1
 | `st-sim-a5` | self-hosted CPU | `pytest examples tests/st --platform a5sim` |
 | [`st-sim-wse`](../src/wse/docs/README.md#build-and-test) | self-hosted CPU | `pytest examples tests/st --platform wsesim` |
 | `ut-a2a3` | a2a3 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
-| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks; the RDMA demo is excluded. Daily adds the onboard DFX smokes. |
+| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks. The sweep excludes the TMR and HBG RDMA cases. Daily adds the onboard DFX smokes. |
 | `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT runs on four allocated cards. |
 | `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and one URMA GET smoke but excluding the RDMA demo. Daily adds the other active URMA tests and onboard DFX smokes. |
@@ -429,9 +429,11 @@ default `--manual exclude`. The dedicated step for native capture-only
 changes uses `--manual include` within the affected capture tests.
 See [Scheduling constraints](#scheduling-constraints) for the selection rules.
 
-A3 and A5 onboard builds compile their RDMA providers by default. Their RDMA
-demos are excluded from both kernel precompilation and execution in the default
-Per-PR and Daily scene-test sweeps.
+A3 and A5 onboard builds compile their RDMA providers by default. The standard
+device pools cannot guarantee a RoCE pair. Per-PR and Daily exclude the TMR RDMA
+demos and the [A2/A3 HBG RDMA test](../tests/st/a2a3/host_build_graph/rdma_defer_wait/)
+from both kernel precompilation and execution. Run these cases explicitly on a
+configured pair.
 
 The A2/A3 Qwen and DeepSeek cases retain their `manual` markers. Per-PR runs
 them in `st-model-onboard-a2a3`, with Qwen golden verification enabled and
@@ -587,7 +589,10 @@ python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
     -m sdma_fault --platform a2a3 --require-pto-isa
 
 # Run each selection in a separate device task.
-pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7 -x
+pytest examples tests/st \
+    --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo \
+    --ignore=tests/st/a2a3/host_build_graph/rdma_defer_wait \
+    -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7 -x
 pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5 -x
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4 -x
 
@@ -683,7 +688,7 @@ not need `--max-parallel` manually.
 - **SDMA tests run in isolated tasks inside `st-onboard-a2a3`.** The default
   test environment partitions the single-host corpus (`examples tests/st`)
   into three selections. The ordinary sweep uses `-m "not sdma and not sdma_fault"`
-  and excludes the RDMA demo. A separate task runs `-m "sdma and not sdma_fault"`
+  and excludes both RDMA cases. A separate task runs `-m "sdma and not sdma_fault"`
   for the SDMA demos. Both use `--exclude-level 4`. Network1 tests run under
   `--level 4` in `st-network1-onboard-a2a3`. A dedicated one-device task runs
   `-m sdma_fault` for AICore fault injection. This isolates resets and device

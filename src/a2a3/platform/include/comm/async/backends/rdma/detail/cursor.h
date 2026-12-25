@@ -45,18 +45,24 @@ struct InDieCompletionCursor {
 };
 
 // Run-owned scratch; the AICPU-owned queue tails carry the reclaimed successful prefix.
-// reset() is required before a run can admit a different domain/queue lifetime.
+// Start each run with an empty cache before admitting a different domain or queue lifetime.
 struct InDieCompletionCache {
     static constexpr size_t kCapacity = 64;
     InDieCompletionCursor cursors[kCapacity]{};
     uint32_t next = 0;
     uint32_t count = 0;  // Occupied prefix, saturated at kCapacity after the first wrap.
 
+    // A pooled device arena may contain arbitrary bytes. Never read the old
+    // count on first bind. insert() initializes a slot before lookup can see it.
+    void init_empty() {
+        next = 0;
+        count = 0;
+    }
+
     void reset() {
         for (uint32_t i = 0; i < count; ++i)
             cursors[i] = {};
-        next = 0;
-        count = 0;
+        init_empty();
     }
 
     InDieCompletionCursor &cursor_for(uint64_t workspace, uint32_t queue, uint64_t epoch) {
