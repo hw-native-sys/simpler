@@ -64,7 +64,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -3931,6 +3931,29 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             """
             _return_request_frame(frame_addrs[frame_index], entry_addr, frame_generation)
 
+        # Each mmap can hold an fd. Keep only this child's live entry capacity,
+        # even when a long L3 scope stages many more blocks before dispatch.
+        template_mappings: OrderedDict[int, SharedMemoryAttachment] = OrderedDict()
+
+        def map_template(block: int, name: str) -> tuple[SharedMemoryAttachment, bool]:
+            template = template_mappings.get(block)
+            if template is not None and template.name == name:
+                template_mappings.move_to_end(block)
+                return template, False
+            # Earlier frames have copied their TaskArgs. Close first so even
+            # a failed attachment leaves no stale cache entry.
+            if template is not None:
+                template_mappings.pop(block).close()
+            elif len(template_mappings) >= live_entry_count:
+                template_mappings.popitem(last=False)[1].close()
+            template = SharedMemoryAttachment.from_name(name)
+            try:
+                template_mappings[block] = template
+            except BaseException:
+                template.close()
+                raise
+            return template, True
+
         def stage_request(frame_index: int, frame_state: int) -> _StagedRun | None:
             """Take one hand-off: verify it, copy the payload out, and give the frame back."""
             frame_buf = frame_bufs[frame_index]
@@ -3991,13 +4014,15 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if template_bytes:
                     read_start = time.monotonic_ns() if _host_spans_active() else 0
                     name = _read_shm_name(frame_buf, _OFF_TASK_ARGS_BLOB)
-                    with contextlib.closing(SharedMemoryAttachment.from_name(name)) as template:
-                        # The OS may round the mapping up to a page. Only the declared bytes are wire data.
-                        if template_bytes > template.size:
-                            raise RuntimeError("Group template length exceeds shared memory capacity")
-                        assert template.buf is not None
-                        with template.buf[:template_bytes] as payload:
-                            args = _read_spmd_member(payload, group_index, group_size)
+                    block, image_generation = struct.unpack_from(
+                        "=QQ", frame_buf, _OFF_TASK_ARGS_BLOB + _CTRL_SHM_NAME_BYTES
+                    )
+                    template, mapped = map_template(block, name)
+                    assert template.buf is not None
+                    if template_bytes > template.size:
+                        raise RuntimeError("Group template length exceeds shared memory capacity")
+                    with template.buf[:template_bytes] as payload:
+                        args = _read_spmd_member(payload, group_index, group_size, image_generation)
                     if read_start:
                         _emit_host_span(
                             "chip.spmd_read",
@@ -4006,7 +4031,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             0,
                             read_start,
                             time.monotonic_ns() - read_start,
-                            f"run_id={run_id} task_slot={_task_slot} group_index={group_index} group_size={group_size}",
+                            f"run_id={run_id} task_slot={_task_slot} group_index={group_index} group_size={group_size} "
+                            f"spmd_block={block} spmd_generation={image_generation} spmd_mapped={int(mapped)}",
                         )
                 else:
                     args = read_args_from_blob(frame_addrs[frame_index] + _OFF_TASK_ARGS_BLOB, _MAILBOX_ARGS_CAPACITY)
@@ -4778,6 +4804,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 entry_buf.release()
             for frame_buf in frame_bufs:
                 frame_buf.release()
+            for mapping in template_mappings.values():
+                mapping.close()
 
     try:
         run_staged_frame_loop()
@@ -6514,8 +6542,8 @@ class _DeviceAllocations:
     def allow_mapped_worker(self, identity: CanonicalIdentity, worker: int) -> None:
         self._table.allow_mapped_worker(identity, worker)
 
-    def check_spmd(self, group, touched: _RunBufferUses) -> _RunBufferUses | None:
-        return self._table._check_spmd(group, touched)
+    def prepare_spmd(self, plan, workers, contexts, token, chip, touched: _RunBufferUses, orch):
+        return plan._local_group(workers, contexts, token, chip, self._table, touched, orch)
 
     def check_group(
         self, members: list[TaskArgs], workers: list[int], touched: _RunBufferUses
@@ -14147,24 +14175,30 @@ class Worker:
         resources = self._building_run_resources
         if resources is None:
             return None
-        prepared = plan._local_group(workers, contexts, self._shm_token, chip)
-        if prepared is None:
-            return None
-        group, host = prepared
-        # MAP already requires member binding. TMR also registers this Worker's
-        # POSIX backings for ordinary Host transfers (ParentHostMappings._select).
-        if self._host_group_mappings is not None and any(
-            desc.backend_kind == BackendKind.POSIX_SHM and desc.identity in self._buffers for _, _, desc in host
-        ):
-            return None
-        self._check_group_host_sources(host, workers, plan)
-        for target in workers:
-            self._require_child_available(target)
         with self._child_prov_lock:
             # Alias checks need every operand, including identities retained earlier in this run.
             check_aliases = bool(self._fixed_windows or self._gm_source_references)
             touched = _RunBufferUses() if check_aliases else resources.touched_identities
-            pending = self._child_alloc.check_spmd(group, touched)
+            prepared = self._child_alloc.prepare_spmd(
+                plan,
+                workers,
+                contexts,
+                self._shm_token,
+                chip,
+                touched,
+                self._worker.get_orchestrator() if self._worker is not None else None,
+            )
+            if prepared is None:
+                return None
+            group, host, pending = prepared
+            # TMR registers local POSIX backings even for ordinary Host transfers.
+            if self._host_group_mappings is not None and any(
+                desc.backend_kind == BackendKind.POSIX_SHM and desc.identity in self._buffers for _, _, desc in host
+            ):
+                return None
+            self._check_group_host_sources(host, workers, plan)
+            for target in workers:
+                self._require_child_available(target)
             if pending is None:
                 # Let the per-member validator report the offending operand.
                 return None

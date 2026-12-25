@@ -215,7 +215,8 @@ class TestTouchedIdentityTracking:
                 first.close()
                 second.close()
 
-    def test_spmd_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch):
+    @pytest.mark.parametrize("tag", [TensorArgType.INPUT, TensorArgType.NO_DEP])
+    def test_spmd_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch, tag):
         w = _l3()
         w._chip_shms = [object(), object()]
         orch = _fake_orchestrator(w, monkeypatch)
@@ -225,7 +226,7 @@ class TestTouchedIdentityTracking:
         try:
             template = SpmdTaskArgs()
             template.add_tensor(host.tensor((16,), _F32))
-            template.add_tensor([buf.tensor((16,), _F32) for buf in devices])
+            template.add_tensor([buf.tensor((16,), _F32) for buf in devices], tag)
             with w._child_prov_lock:
                 w._record_device_alloc(devices[0])
             with pytest.raises(ValueError, match="logical rank 1"):
@@ -240,6 +241,10 @@ class TestTouchedIdentityTracking:
             w._building_run_resources = _RunResources()
             orch.submit_next_level_group(object(), template, workers=[0, 1])
             assert w._building_run_resources.touched_identities == expected
+            # Reusing both live identities must not authorize new target workers.
+            with pytest.raises(ValueError, match="logical rank 0"):
+                orch.submit_next_level_group(object(), template, workers=[1, 0])
+            assert w._building_run_resources.touched_identities == expected
             with w._child_prov_lock:
                 w._drop_device_alloc(devices[1].identity)
             w._building_run_resources = _RunResources()
@@ -251,7 +256,7 @@ class TestTouchedIdentityTracking:
                 w._record_device_alloc(replacement)
             changed = SpmdTaskArgs()
             changed.add_tensor(host.tensor((16,), _F32))
-            changed.add_tensor([devices[0].tensor((16,), _F32), replacement.tensor((16,), _F32)])
+            changed.add_tensor([devices[0].tensor((16,), _F32), replacement.tensor((16,), _F32)], tag)
             orch.submit_next_level_group(object(), changed, workers=[0, 1])
             assert w._building_run_resources.touched_identities == {
                 host.identity,

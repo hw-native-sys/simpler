@@ -190,8 +190,11 @@ TEST(TensorMap, RetireWhileBuilderPublishesReplacement) {
 
     std::future<void> retired;
     int reads = 0;
+    TensorMap::Accesses group;
+    group.add(key, whole(), TensorArgType::INOUT);
+    group.add(key, whole(), TensorArgType::INPUT);
     tm.resolve_task(
-        RUN1, 2, {{key, whole(), TensorArgType::INOUT}, {key, whole(), TensorArgType::INPUT}},
+        RUN1, 2, group,
         [&](TaskSlot producer, TensorAddressKind) {
             ASSERT_EQ(producer, 1);
             if (++reads != 1) return;
@@ -231,8 +234,10 @@ TEST(TensorMap, RetireBeforeResolvingInputsAndReusingSlot) {
     tm.insert(RUN1, key, whole(), 1);
     tm.retire_outputs(RUN1, 1, {key});
     std::vector<TaskSlot> producers;
+    TensorMap::Accesses group;
+    group.add(key, whole(), TensorArgType::INOUT);
     tm.resolve_task(
-        RUN1, 2, {{key, whole(), TensorArgType::INOUT}},
+        RUN1, 2, group,
         [&](TaskSlot slot, TensorAddressKind) {
             producers.push_back(slot);
         },
@@ -252,9 +257,9 @@ TEST(TensorMap, PartialOutputJournalLeavesOtherWriterIntact) {
     const auto second = hk(0x2000);
     tm.insert(RUN1, second, whole(), 1);
     std::vector<TensorKey> keys;
-    const std::vector<TensorMap::Access> outputs{
-        {first, whole(), TensorArgType::OUTPUT}, {second, whole(), TensorArgType::OUTPUT}
-    };
+    TensorMap::Accesses outputs;
+    outputs.add(first, whole(), TensorArgType::OUTPUT);
+    outputs.add(second, whole(), TensorArgType::OUTPUT);
     EXPECT_THROW(
         tm.resolve_task(
             RUN1, 2, outputs, [](TaskSlot, TensorAddressKind) {},
@@ -412,4 +417,35 @@ TEST(TensorMap, MismatchedAxisLayoutsFallBackToConservative) {
     tm.insert(RUN1, hk(0x1000), tile(0, 4, 0, 4, 16, 16), 1);
     EXPECT_EQ(hits(tm, RUN1, hk(0x1000), br(0, 256, 256)), (std::vector<TaskSlot>{1}));
     EXPECT_EQ(hits(tm, RUN1, hk(0x1000), br(200, 256, 256)), (std::vector<TaskSlot>{}));
+}
+
+TEST(TensorMap, WritersAreScopedToRunAndReadBeforeGroupWrites) {
+    TensorMap tm;
+    auto key = hk(17);
+    tm.insert(RUN1, key, br(0, 8), 1);
+    EXPECT_TRUE(tm.empty(RUN2));
+    tm.insert(RUN2, key, br(0, 8), 2);
+    TensorMap::Accesses group;
+    group.add(key, br(0, 4), TensorArgType::OUTPUT);
+    group.add(key, br(2, 5), TensorArgType::INPUT);
+    group.add(key, br(4, 8), TensorArgType::INOUT);
+    group.add(key, br(0, 8), TensorArgType::NO_DEP);
+    std::vector<TaskSlot> producers;
+    std::vector<TensorKey> outputs;
+    tm.resolve_task(
+        RUN2, 3, group,
+        [&](TaskSlot id, TensorAddressKind) {
+            producers.push_back(id);
+        },
+        [&](const TensorKey &k) {
+            outputs.push_back(k);
+        }
+    );
+    EXPECT_EQ(producers, (std::vector<TaskSlot>{2, 2}));
+    EXPECT_EQ(outputs.size(), 2u);
+    tm.retire_outputs(RUN2, 2, {key});
+    EXPECT_FALSE(tm.empty(RUN2));
+    tm.retire_outputs(RUN2, 3, std::move(outputs));
+    EXPECT_TRUE(tm.empty(RUN2));
+    EXPECT_EQ(sole(tm, RUN1, key), 1);
 }

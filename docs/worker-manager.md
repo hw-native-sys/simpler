@@ -183,8 +183,8 @@ The scheduler tracks capacity by logical worker ID and uses the minimum
 across devices. See [Direct MPI L2 staging](direct-mpi/protocol.md#direct-mpi-l2-staging).
 
 Both progress paths use the [same request frame layout](#34-frame-layout).
-A CHIP child decodes its arguments and closes any template mapping before
-acknowledging the frame. The [template lifetime](#shared-template-lifetime)
+A CHIP child copies its arguments before acknowledging the frame. It can
+retain the mapping. The [template lifetime](#shared-template-lifetime)
 covers all members, including those that have yet to open the segment.
 If template lookup or decoding fails after the entry identity is verified,
 the child acknowledges the matching frame generation before publishing
@@ -192,10 +192,41 @@ the child acknowledges the matching frame generation before publishing
 
 ### Shared template lifetime
 
-L3 stages a fresh POSIX shared memory segment for each shared submission.
-On Linux it reserves the pages before publishing the group. If reservation
-fails, L3 unlinks the segment without publishing a task. Otherwise the
-task slot owns the segment until `CONSUMED`, including on cancellation.
+Each L3 Worker maintains a pool of POSIX shared memory blocks. L3 first
+looks for an idle block of exactly the requested size in its namespace.
+If there is no exact match, it takes the smallest block that fits. This
+leaves larger blocks available for concurrent Groups. If none fits, L3
+replaces an idle block under a new name or adds a block when all are
+leased. Each submission writes the current arguments with a new generation.
+
+The task slot holds the lease through `CONSUMED`, including on cancellation.
+A frame acknowledgement frees only that frame. Once the last reference to
+the payload drops, another group may use the block. L3 normally keeps
+idle blocks until Worker shutdown.
+
+On Linux L3 reserves the pages before writing a new template or a nonempty
+control payload, including callable registration. If `posix_fallocate`
+reports `ENOSPC`, L3 releases its idle template blocks. Only a builder
+growing a template may also release the block it selected for replacement.
+L3 retries once if it released any blocks. Leased blocks and other Workers'
+pools stay intact. If reservation fails, L3 reports the error before
+publishing a task or sending a control request to any child.
+
+When retiring a block, L3 uses
+`MADV_REMOVE` to free its tmpfs pages even if a child still maps the old
+name. On filesystems without hole punching the pages can remain charged
+until the last mapping and descriptor close.
+
+L3 closes the segment descriptor after reserving its pages. Each CHIP child
+caches at most `granted_sets + MAILBOX_REQUEST_FRAMES` mappings because each
+mapping can retain a descriptor. The child closes the least recently used
+mapping before exceeding that limit. A new name for a cached block also
+replaces its mapping. An evicted block can be mapped again by name while
+L3 holds the lease. Earlier requests already own their decoded arguments.
+
+For every request the child checks the declared length against the mapping
+capacity, verifies the generation in the template header and decodes only
+the declared bytes. It closes all remaining mappings on exit.
 
 In a Worker tree the name `sp-<token>-g-<pgid>-<nonce>` includes the
 creating Worker's eight-hex-digit token prefix and its process group ID in
@@ -204,10 +235,15 @@ templates during namespace cleanup after confirming that the creator's
 process group has exited. The cleanup journal retains failed work for retry.
 
 When Host tracing is active, `node.submit` carries `spmd_template=1`,
-`spmd_bytes` and `spmd_stage_ns` for a shared submission. Staging precedes
-the submit span. The duration of `node.graph_build` already includes both.
-Each child's `chip.spmd_read` spans opening, decoding its own arguments and
-closing the mapping. Match these events by run ID, task slot and member index.
+`spmd_bytes` (current length) and `spmd_stage_ns` for a shared submission.
+`spmd_blocks` and `spmd_pool_bytes` report the current L3 pool's block
+count and byte capacity. They exclude page rounding and any retired
+mappings in child processes. `spmd_created=1`
+marks a new or replaced segment. Staging precedes the submit span. The
+duration of `node.graph_build` already includes both. Each child's
+`chip.spmd_read` covers mapping lookup and argument decoding, with
+`spmd_block`, `spmd_generation` and `spmd_mapped=1` on a new mapping.
+Match events by run ID, task slot and member index.
 
 ### 3.1 Single-set progress path
 
@@ -320,7 +356,7 @@ control frame.
 | 16 | `CallConfig` | Same | Command arguments |
 | `MAILBOX_OFF_PIPELINE_LEASE` | `PipelineSlotLease` | Same | Command-specific |
 | `MAILBOX_OFF_TASK_CALLABLE_HASH` | 32-byte callable digest | Same | Start of control payload at `MAILBOX_OFF_ARGS` |
-| `MAILBOX_OFF_TASK_ARGS_BLOB` | [Inline argument blob](task-flow.md#mailbox-argument-layout) | NUL-terminated POSIX shm name in a zero-filled 32-byte slot | Command-specific |
+| `MAILBOX_OFF_TASK_ARGS_BLOB` | [Inline argument blob](task-flow.md#mailbox-argument-layout) | NUL-terminated POSIX shm name in a zero-filled 32-byte slot, then `uint64` block index and `uint64` generation | Command-specific |
 | Request trailer | Entry index, entry generation, frame generation | Same | Unused |
 
 The base frame also carries the 40-byte `SimplerTeardownReport` at

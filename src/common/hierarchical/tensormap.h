@@ -59,31 +59,35 @@ public:
     struct Access {
         TensorKey key;
         TensorFootprint view;
-        TensorArgType tag;
+    };
+    struct Accesses {
+        std::vector<Access> reads;
+        std::vector<Access> writes;
+
+        void add(const TensorKey &key, const TensorFootprint &view, TensorArgType tag, bool read = true) {
+            if (read && (tag == TensorArgType::INPUT || tag == TensorArgType::INOUT)) reads.push_back({key, view});
+            if (tag_writes(tag)) writes.push_back({key, view});
+        }
     };
 
     // All members read the previous writers before any member publishes an output.
     // Journal each key before its potentially throwing insertion. A retirement arriving
     // during these callbacks applies to the next task's snapshot.
     template <typename RecordProducer, typename JournalOutput>
-    void resolve_task(
-        RunId run_id, TaskSlot slot, const std::vector<Access> &args, RecordProducer record, JournalOutput journal
-    ) {
-        if (args.empty() && !pending_.load(std::memory_order_acquire)) return;
+    void resolve_task(RunId run_id, TaskSlot slot, const Accesses &args, RecordProducer record, JournalOutput journal) {
+        if (args.reads.empty() && args.writes.empty() && !pending_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mu_);
         drain_retirements();
         std::vector<TaskSlot> overlapping;
-        if (!map_.empty()) {
-            for (const auto &[key, view, tag] : args) {
-                if (tag != TensorArgType::INPUT && tag != TensorArgType::INOUT) continue;
+        if (writers_.find(run_id) != writers_.end()) {
+            for (const auto &[key, view] : args.reads) {
                 overlapping.clear();
                 lookup_locked(run_id, key, view, overlapping);
                 for (TaskSlot producer : overlapping)
                     record(producer, key.address_kind);
             }
         }
-        for (const auto &[key, view, tag] : args) {
-            if (!tag_writes(tag)) continue;
+        for (const auto &[key, view] : args.writes) {
             journal(key);
             insert_locked(run_id, key, view, slot);
         }
@@ -96,6 +100,7 @@ public:
     // live writers counts twice.
     int32_t size() const;
     bool empty() const;
+    bool empty(RunId run_id) const;
 
 private:
     void
@@ -103,22 +108,6 @@ private:
     void insert_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, TaskSlot producer);
     void drain_retirements() const;
     void erase_owned(RunId run_id, TaskSlot owner, const std::vector<TensorKey> &keys) const;
-
-    struct RunTensorKey {
-        RunId run_id{INVALID_RUN_ID};
-        TensorKey tensor{};
-
-        bool operator==(const RunTensorKey &other) const { return run_id == other.run_id && tensor == other.tensor; }
-    };
-
-    struct RunTensorKeyHash {
-        size_t operator()(const RunTensorKey &key) const {
-            size_t h = std::hash<RunId>{}(key.run_id);
-            size_t tensor_hash = TensorKeyHash{}(key.tensor);
-            h ^= tensor_hash + 0x9e3779b9 + (h << 6) + (h >> 2);
-            return h;
-        }
-    };
 
     struct Entry {
         TensorFootprint view{};
@@ -138,5 +127,6 @@ private:
     mutable std::vector<Retirement> inbox_;
     mutable std::mutex mu_;
     mutable std::vector<Retirement> batch_;
-    mutable std::unordered_map<RunTensorKey, std::vector<Entry>, RunTensorKeyHash> map_;
+    using Writers = std::unordered_map<TensorKey, std::vector<Entry>, TensorKeyHash>;
+    mutable std::unordered_map<RunId, Writers> writers_;
 };

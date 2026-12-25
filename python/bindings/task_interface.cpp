@@ -101,10 +101,11 @@ struct SpmdTaskArgsBuilder {
 
     std::optional<LocalSpmdGroup> prepare_local(
         std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts, std::string token, const PyChipCallable *chip,
-        const LocalSpmdGroup::HostVisitor &visit_host
+        GroupRequirements needs, const LocalSpmdGroup::BufferVisitor &visit_buffer
     ) const {
         return LocalSpmdGroup::prepare_snapshot(
-            plan, std::move(workers), std::move(contexts), std::move(token), chip ? &chip->get() : nullptr, visit_host
+            plan, std::move(workers), std::move(contexts), std::move(token), chip ? &chip->get() : nullptr,
+            visit_buffer, needs
         );
     }
 
@@ -2629,13 +2630,13 @@ constexpr int PROV_DESCRIPTOR_MISMATCH = 1;
 // A run holds every backing it used until its fence. Repeated views of one
 // allocation share a lifetime, even when their target permissions differ.
 struct RunBufferUses {
-    std::unordered_set<CanonicalIdentity, CanonicalIdentityHash> ids;
+    BufferIndex<std::monostate> ids;
 
-    bool contains(const CanonicalIdentity &id) const { return ids.find(id) != ids.end(); }
+    bool contains(const CanonicalIdentity &id) const { return ids.find(id) != nullptr; }
 };
 
 struct ProvenanceTable {
-    std::unordered_map<CanonicalIdentity, ProvenanceEntry, CanonicalIdentityHash> entries;
+    std::unordered_map<CanonicalIdentity, ProvenanceEntry, BufferIdentityHash> entries;
 
     // Every occurrence needs its own target and descriptor check. The run's
     // lifetime set does not authorize a dispatch.
@@ -2661,18 +2662,6 @@ struct ProvenanceTable {
             !run.contains(d.identity))
             pending.ids.insert(d.identity);
         return true;
-    }
-
-    std::optional<RunBufferUses> check_spmd(const LocalSpmdGroup &group, const RunBufferUses &run) const {
-        RunBufferUses pending;
-        const auto &targets = group.targets();
-        for (size_t rank = 0; rank < targets.size(); ++rank) {
-            for (const auto &column : group.snapshot().tensors) {
-                const auto &source = column.sources[column.per_rank ? rank : 0];
-                if (!include(source.buffer, targets[rank], run, pending)) return std::nullopt;
-            }
-        }
-        return pending;
     }
 
     std::optional<RunBufferUses>
@@ -3610,18 +3599,28 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_local_group",
             [](const SpmdTaskArgsBuilder &self, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
-               std::string token, const PyChipCallable *chip) -> nb::object {
+               std::string token, const PyChipCallable *chip, const ProvenanceTable &registry, const RunBufferUses &run,
+               const Orchestrator *orch) -> nb::object {
                 nb::list host;
+                RunBufferUses pending;
+                if (run.ids.empty()) pending.ids.reserve(self.plan->tensors.size() * workers.size());
+                bool valid = true;
                 auto group = self.prepare_local(
                     std::move(workers), std::move(contexts), std::move(token), chip,
-                    [&](size_t rank, size_t i, const BufferDescriptor &source) {
-                        host.append(nb::make_tuple(rank, i, nb::cast(source, nb::rv_policy::copy)));
+                    orch ? orch->group_requirements() : GroupRequirements{},
+                    [&](size_t rank, size_t i, int32_t worker, const BufferDescriptor &source) {
+                        const auto kind = static_cast<BackendKind>(source.backend_kind);
+                        if (kind == BackendKind::POSIX_SHM || kind == BackendKind::SHARED_FD_SLICE)
+                            host.append(nb::make_tuple(rank, i, nb::cast(source, nb::rv_policy::copy)));
+                        if (!registry.include(source, worker, run, pending)) valid = false;
                     }
                 );
                 if (!group) return nb::none();
-                return nb::make_tuple(std::move(*group), host);
+                // Preserve Host-source diagnostics before the per-member Device fallback.
+                return nb::make_tuple(std::move(*group), host, valid ? nb::cast(std::move(pending)) : nb::none());
             },
-            nb::arg("workers"), nb::arg("contexts"), nb::arg("token"), nb::arg("chip").none()
+            nb::arg("workers"), nb::arg("contexts"), nb::arg("token"), nb::arg("chip").none(), nb::arg("registry"),
+            nb::arg("touched"), nb::arg("orch").none()
         )
         .def(nb::init<>())
         .def(
@@ -4024,7 +4023,13 @@ NB_MODULE(_task_interface, m) {
         .def(
             "__eq__",
             [](const RunBufferUses &self, nb::handle other) {
-                if (nb::isinstance<RunBufferUses>(other)) return self.ids == nb::cast<const RunBufferUses &>(other).ids;
+                if (nb::isinstance<RunBufferUses>(other)) {
+                    const auto &rhs = nb::cast<const RunBufferUses &>(other);
+                    return self.ids.size() == rhs.ids.size() &&
+                           std::all_of(self.ids.begin(), self.ids.end(), [&](const auto &entry) {
+                               return rhs.contains(entry.first);
+                           });
+                }
                 if (!PySet_Check(other.ptr()) || nb::len(other) != self.ids.size()) return false;
                 for (nb::handle id : nb::borrow<nb::iterable>(other))
                     if (!self.contains(nb::cast<CanonicalIdentity>(id))) return false;
@@ -4050,8 +4055,8 @@ NB_MODULE(_task_interface, m) {
                 if (self.ids.empty()) return true;
                 if (PySet_Check(ids.ptr()) && self.ids.size() < nb::len(ids)) {
                     const auto members = nb::borrow<nb::set>(ids);
-                    for (const auto &id : self.ids)
-                        if (members.contains(nb::cast(id, nb::rv_policy::copy))) return false;
+                    for (const auto &entry : self.ids)
+                        if (members.contains(nb::cast(entry.first, nb::rv_policy::copy))) return false;
                     return true;
                 }
                 for (nb::handle id : ids)
@@ -4060,8 +4065,11 @@ NB_MODULE(_task_interface, m) {
             }
         )
         .def("merge", [](RunBufferUses &self, RunBufferUses &pending) {
-            if (self.ids.empty()) self.ids.swap(pending.ids);
-            else self.ids.merge(pending.ids);
+            if (self.ids.empty()) std::swap(self.ids, pending.ids);
+            else {
+                for (const auto &entry : pending.ids)
+                    self.ids.insert(entry.first);
+            }
         });
 
     nb::class_<ProvenanceTable>(m, "ProvenanceTable")
@@ -4131,7 +4139,6 @@ NB_MODULE(_task_interface, m) {
             nb::arg("members"), "Return a frozenset of all Buffer identities in the group without validating targets."
         )
 
-        .def("_check_spmd", &ProvenanceTable::check_spmd)
         .def(
             "_check_group", &ProvenanceTable::check_group, nb::arg("members"), nb::arg("workers"), nb::arg("run"),
             "Return new and domain identities for a valid group, or None for per-member diagnostics."
@@ -5687,9 +5694,9 @@ NB_MODULE(_task_interface, m) {
         "The byte offset is applied once, and strided views retain their geometry."
     );
 
-    m.def("_read_spmd_member", [](nb::handle data, size_t rank, size_t count) {
+    m.def("_read_spmd_member", [](nb::handle data, size_t rank, size_t count, uint64_t generation) {
         PyBufferView view(data);
-        return read_spmd_member(static_cast<const uint8_t *>(view.data()), view.size(), rank, count);
+        return read_spmd_member(static_cast<const uint8_t *>(view.data()), view.size(), rank, count, generation);
     });
 
     m.def(

@@ -90,6 +90,8 @@ def l3(monkeypatch):
 
     native_orch._begin_run.side_effect = begin_run
     native_orch._wait_run_for.return_value = True
+    # This fixture records publication with a mock and owns no native TensorMap.
+    transport.get_orchestrator.return_value = None
     worker._worker = transport
     worker._orch = Orchestrator(native_orch, worker)
 

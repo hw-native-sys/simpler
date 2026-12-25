@@ -120,7 +120,7 @@ The local mailbox path rejects these remote sidecars.
 | Phase | Form | Backing memory | Who writes | Who reads |
 | ----- | ---- | -------------- | ---------- | --------- |
 | **① User submit** | `TaskArgs` or `SpmdTaskArgs` with `Tensor` records | parent heap | user orchestration | Orchestrator |
-| **② Slot storage** | `TaskArgs` or a shared template owned by the task slot | parent heap or POSIX shm | Orchestrator | endpoint at dispatch |
+| **② Slot storage** | `TaskArgs` or a shared template leased by the task slot | parent heap or POSIX shm | Orchestrator | endpoint at dispatch |
 | **③ Dispatch wire (PROCESS only)** | explicit argument blob or a local CHIP template reference | shm mailbox | endpoint | child decoder and ImportRegistry |
 | **④ L2 ABI edge** | `ChipStorageTaskArgs` containing `ChipTensor` records | child-owned materialization | child materializer | native chip runtime |
 
@@ -161,7 +161,8 @@ the separate [TASK encoding](direct-mpi/protocol.md#task-payload).
 The shared segment contains a group header followed by tensor and scalar
 columns. Each column stores one value for broadcast or one value per logical
 rank. [`read_spmd_member`](../src/common/task_interface/spmd_task_args.cpp)
-checks column bounds, selects the appropriate source and applies the tensor's
+checks the header generation and column bounds, selects the appropriate
+source and applies the tensor's
 byte offset and rank stride. The resulting `TaskArgs` belongs to the child.
 
 ### TaskArgsView — the interface type
@@ -181,7 +182,7 @@ arguments. A staged endpoint owns an immutable frame snapshot.
    Explicit TaskArgs ------------> inline blob ------> Nested scheduler or SUB
                                         |
                                         +------------> Chip child
-   Shared CHIP template ---------> name and length --> Chip child
+   Shared CHIP template ---------> block reference --> Chip child
 
 4. Chip child -> ChipStorageTaskArgs (ChipTensor + scalars) -> chip runtime
 ```
@@ -660,7 +661,7 @@ before a slot is allocated.
 Where the data goes after submit:
 
 1. `CallableIdentity` — copied into `slot.callable` (parent heap)
-2. The slot owns explicit `TaskArgs` or one shared local CHIP template.
+2. The slot owns explicit `TaskArgs` or leases one shared local CHIP template.
    The template stores each broadcast value once and each member list in
    logical rank order.
    Tags and explicit handles are consumed during the same submit call for dep
@@ -678,7 +679,8 @@ fanout wiring), see [orchestrator.md](orchestrator.md).
 The Scheduler resolves the NEXT_LEVEL target or chooses an idle SUB
 worker. A local mailbox carries the callable digest, `CallConfig` and
 `PipelineSlotLease`. Explicit arguments travel in the frame. For a shared
-local CHIP template, the frame carries its name and byte length. Each child
+local CHIP template, the frame carries its name, block index, generation and
+current byte length. Each child
 selects its own tensor and scalar values by logical rank before building the
 L2 ABI arguments. Remote NEXT_LEVEL dispatch through `RemoteL3Endpoint`
 serializes explicit arguments in a framed TASK request.
@@ -703,7 +705,7 @@ LocalMailboxEndpoint::submit_progress              Child
 
   Shared local CHIP group
     slot.spmd_payload (slot.task_args_list empty)
-       └─ reference ───► name and byte length ───► open the shared template
+       └─ reference ───► block reference ────────► map or reuse the segment
     run-state entry
        └───────────────► group_index, group_size ► select columns for this rank
                                                    and build local TaskArgs
@@ -968,7 +970,7 @@ The endpoint encodes the selected member when dispatching it. Each inline
 blob must fit in one request frame.
 
 For a shared CHIP group the parent writes a single immutable template to
-POSIX shared memory at submission. The slot holds its owner in
+a POSIX shared memory pool at submission. The slot holds its lease in
 `spmd_payload` and leaves `task_args_list` empty. Only a reference travels
 in each frame, so the entire template can exceed a frame even though each
 member must fit the ordinary argument limit. Acknowledging one frame
