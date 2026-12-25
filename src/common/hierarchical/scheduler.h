@@ -104,9 +104,9 @@ public:
         std::shared_ptr<SchedulerTransportProgress> transport_progress;
         // Shared READY routing path owned by Orchestrator.
         std::function<void(TaskSlot)> enqueue_ready_cb;
-        // Production workers expose exactly one whole-run FIFO head. Tests
-        // that omit this callback retain the legacy unpartitioned queue path.
+        // The FIFO head owns Group, SUB and direct control ordering.
         std::function<RunId()> active_run_cb;
+        std::function<std::vector<RunId>(RunId)> independent_subtrees_cb;
         // Only an intermediate MPI scheduler owns a single parent request.
         std::function<uint32_t(RunId)> nested_depth_cb;
         // All preparable successors in FIFO order.

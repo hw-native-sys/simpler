@@ -158,7 +158,8 @@ identity through completion, even after the frame has been reused.
 The endpoint reserves one active lane and sizes its staging capacity
 from the endpoint grant.
 
-- The **active lane** accepts ordinary tasks from the FIFO head.
+- The **active lane** accepts ordinary tasks from the FIFO head or an
+  [independent L4 request](worker-topology.md#independent-l4-requests).
   `idle()` refers to this lane.
 - A **staged lane** holds an eligible NEXT_LEVEL single or one group member
   from a prepared successor Run, or a ready single within a nested L3 Run.

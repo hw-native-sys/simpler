@@ -5576,7 +5576,7 @@ class _RunResources:
     # Sticky: this run's cleanup itself touches the device, so a successor may
     # not be admitted until that cleanup has finished.
     #
-    # The whole-run FIFO orders *tasks*. It cannot order cleanup, which runs
+    # Ordering task dispatch cannot order cleanup, which runs
     # after the native fence and reaches a child through mailbox control rather
     # than a TaskSlot: N+1 allocating a domain while N is still releasing one
     # can leave two collectives each holding a different chip's mailbox and
@@ -6887,11 +6887,8 @@ class Worker:
         self._last_rollback: dict[str, list[int]] | None = None
         self._hierarchical_start_mu = threading.Lock()
         self._hierarchical_start_cv = threading.Condition(self._hierarchical_start_mu)
-        # Device *execution* is one run at a time — the whole-run FIFO admits a
-        # prepared successor but dispatches only the head — while how many runs
-        # may be admitted at once is the depth the child backends negotiated.
-        # This gate serialises graph construction itself, which stays
-        # synchronous on the submitting caller at any depth.
+        # Graph construction is synchronous and serialized even when
+        # independent subtrees execute concurrently.
         # Exclusive for run admission, shared for control that belongs to no run:
         # such a command must exclude admission, but not other chips' commands.
         self._submit_mu = _SharedExclusiveLock()
@@ -17722,8 +17719,15 @@ class Worker:
         reports adjust admission as runs retire. Endpoints without workspace
         feedback use their native grant.
 
+        L4 runs targeting independent L3 children can finish out of order
+        on Local Mailbox and Direct MPI. Each graph must be closed with one
+        ordinary child call. The target must differ from every earlier
+        outstanding target. Capacity, domain use, direct control, diagnostics
+        and success dependencies can still prevent overlap. Use ``wait_any()``
+        to observe the ready handle and ``result()`` to finish it.
+
         Compatible runs may enqueue early when the backend can order them.
-        Device execution remains ordered one whole operator at a time. A run
+        Device execution stays ordered on each chip. A run
         must not depend on a later Python graph callback entering while admission
         is full. On A5, eligible adjacent local L3 runs can use a shared
         retained domain without ``declare_comm_domains()``. Each chip orders

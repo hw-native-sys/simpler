@@ -498,6 +498,7 @@ worker.unregister(entry)
 | ------ | ----- |
 | `run(callable, args=None, config=None, *, caller_stream=None) -> None` | Blocks until the run completes |
 | `submit(callable, args=None, config=None, *, caller_stream=None, success_predecessor=None, completion_callback=None) -> RunHandle` | Returns a completion handle. Ordinary device-only Kernel eager calls refuse pressure. Other paths may wait for capacity. L3+ graph construction is synchronous. |
+| `wait_any(handles, timeout=None) -> RunHandle or None` | L3+ only. Returns a handle ready for `result()`, or `None` on timeout, wake or cancellation of the wait. [Independent L4 requests](../../worker-topology.md#independent-l4-requests) can finish out of submission order. |
 | `live_domains() -> dict[str, CommDomainHandle]` | Currently allocated communication domains |
 
 `RunHandle` exposes the `done` property, `wait(timeout=None)`, and

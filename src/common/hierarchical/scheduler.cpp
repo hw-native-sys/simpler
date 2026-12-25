@@ -368,7 +368,10 @@ void Scheduler::run() {
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
-            dispatch_ready(wake_advanced || drained != 0 || (cfg_.nested_depth_cb && endpoint_changed));
+            dispatch_ready(
+                wake_advanced || drained != 0 ||
+                ((cfg_.nested_depth_cb || cfg_.independent_subtrees_cb) && endpoint_changed)
+            );
         } else {
             cfg_.manager->release_all_active_cohorts();
         }
@@ -565,8 +568,7 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
         cfg_.manager->activate_prepared_run(active_run);
     }
 
-    // Group reservations and every queue pop in one pass belong to the same
-    // whole-run FIFO head, even if a completion advances the head mid-pass.
+    // The ordinary pass keeps a single head snapshot, including all Group reservations.
     NextLevelGroupDispatchResult last_group_result;
     bool group_arrived_between_phases = false;
     do {
@@ -580,6 +582,12 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     dispatch_sub_ready(run_snapshot);
     dispatch_targeted_sub_ready(run_snapshot);
     if (run_snapshot) release_active_cohort_if_ready(*run_snapshot, last_group_result);
+
+    if (scan_preparable && run_snapshot && cfg_.independent_subtrees_cb) {
+        for (RunId run : cfg_.independent_subtrees_cb(*run_snapshot)) {
+            dispatch_next_level_singles({}, run, /*verify_group_barrier=*/false);
+        }
+    }
 
     // Publish the active run before staging successors: native endpoint FIFOs
     // order dispatch ids, and an inactive successor cannot lead its predecessor.

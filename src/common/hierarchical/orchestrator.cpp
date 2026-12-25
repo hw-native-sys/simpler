@@ -188,6 +188,17 @@ void Orchestrator::seal_run_resources(
             run.ordered_mpi_domain = retained_mpi_domain;
         }
     }
+    // Only a single ordinary L3 child call has a complete subtree footprint.
+    // Explicit allocations, helpers and a retired prefix invalidate this proof.
+    if (run.task_slots.size() == 1 && retired_begin_.run_id != run_id && !run.used_direct_control &&
+        run.domain_resources.empty() && !retained_mpi_domain) {
+        const auto &task = slot_state(run.task_slots.front());
+        if (task.worker_type == WorkerType::NEXT_LEVEL && !task.is_group() && task.target_worker_ids.size() == 1 &&
+            task.callable.kind != CallableKind::CHIP_CALLABLE && !task.config.diagnostics_any() &&
+            task.remote_sidecar_for(0).domain_contexts.empty()) {
+            run.single_subtree = task.target_worker_id(0);
+        }
+    }
     run.resource_sealed = true;
 }
 
@@ -277,9 +288,13 @@ void Orchestrator::set_comm_execution_fence(uint64_t allocation_id, bool enabled
     bool wake = false;
     {
         std::lock_guard<std::mutex> lk(runs_mu_);
-        if (enabled) comm_execution_fences_.insert(allocation_id);
-        else comm_execution_fences_.erase(allocation_id);
-        wake = refresh_early_launch_locked();
+        if (enabled) {
+            comm_execution_fences_.insert(allocation_id);
+        } else if (comm_execution_fences_.erase(allocation_id)) {
+            // Removing the last fence also makes disjoint L3 calls eligible.
+            wake = comm_execution_fences_.empty() && run_fifo_.size() > 1;
+        }
+        wake = refresh_early_launch_locked() || wake;
     }
     if (wake && ready_notify_cb_) ready_notify_cb_();
 }
@@ -356,8 +371,8 @@ RunId Orchestrator::begin_run(
 
     // The FIFO head may execute while its graph callback is still building.
     // Existing orchestration callbacks use this path to submit device work and
-    // wait for L2 communication before returning. A successor remains gated by
-    // active_run_id_ until the prior run reaches its terminal fence.
+    // wait for L2 communication before returning. Independent successors
+    // require closed graphs before their targets can be compared.
     activate_fifo_head();
     return run_id;
 }
@@ -458,11 +473,11 @@ bool Orchestrator::refresh_leases_locked() {
     // Count them toward capacity even if a lower-numbered slot is now free.
     for (size_t index = 1; index < run_fifo_.size() && index < admission_depth_; ++index) {
         auto successor = runs_.find(run_fifo_[index]);
-        if (successor == runs_.end() ||
-            successor->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
-            successor->second->parent_cancel_requested.load(std::memory_order_acquire)) {
+        if (successor == runs_.end() || successor->second->parent_cancel_requested.load(std::memory_order_acquire))
             break;
-        }
+        const auto phase = successor->second->phase.load(std::memory_order_acquire);
+        if (phase == RunPhase::EXECUTING) continue;  // A disjoint subtree already holds a lease.
+        if (phase != RunPhase::PREPARED) break;
         if (!acquire_lease_locked(successor->second, &assigned)) return assigned;
     }
     return assigned;
@@ -547,7 +562,10 @@ void Orchestrator::activate_fifo_head() {
         run = it->second;
         if (run->activation_held) return;
         RunPhase phase = run->phase.load(std::memory_order_acquire);
-        if (phase != RunPhase::BUILDING && phase != RunPhase::PREPARED) return;
+        // A disjoint run may already have launched before inheriting the head.
+        if (phase != RunPhase::BUILDING && phase != RunPhase::PREPARED &&
+            !(phase == RunPhase::EXECUTING && run->single_subtree))
+            return;
         // A head with no slot is not dispatchable, so promoting it to
         // EXECUTING would strand the scheduler on a run it cannot reach.
         if (!acquire_lease_locked(run)) {
@@ -603,6 +621,7 @@ void Orchestrator::resolve_held_run(RunId run_id, bool success) {
         resolve_held_run(run_id, false);
     } else {
         activate_fifo_head();
+        if (ready_notify_cb_) ready_notify_cb_();
     }
 }
 
@@ -878,9 +897,10 @@ bool Orchestrator::run_failed(RunId run_id) const {
 }
 
 bool Orchestrator::dispatchable_locked(RunId run_id) const {
-    if (active_run_id_ != run_id) return false;
+    if (cancel_cleanup_failed_) return false;
     auto it = runs_.find(run_id);
-    return it != runs_.end() && it->second->phase.load(std::memory_order_acquire) == RunPhase::EXECUTING &&
+    return it != runs_.end() && (active_run_id_ == run_id || it->second->single_subtree) &&
+           it->second->phase.load(std::memory_order_acquire) == RunPhase::EXECUTING &&
            !it->second->parent_cancel_requested.load(std::memory_order_acquire) &&
            run_resources_.owns(it->second->lease);
 }
@@ -896,6 +916,39 @@ RunId Orchestrator::dispatchable_run_id() const {
     // answering with its id would send the scheduler looking for its tasks.
     std::lock_guard<std::mutex> lk(runs_mu_);
     return dispatchable_locked(active_run_id_) ? active_run_id_ : INVALID_RUN_ID;
+}
+
+std::vector<RunId> Orchestrator::activate_independent_subtrees(RunId head) {
+    std::lock_guard<std::mutex> lk(runs_mu_);
+    if (run_fifo_.size() < 2 || head != active_run_id_ || !dispatchable_locked(head) || !comm_execution_fences_.empty())
+        return {};
+
+    // A closed graph with one child call has an exact execution footprint.
+    // Compare against *every* older request, including ones still waiting for a lane.
+    std::vector<RunId> ready;
+    std::vector<int32_t> targets;
+    for (RunId id : run_fifo_) {
+        auto it = runs_.find(id);
+        if (it == runs_.end()) break;
+        auto &run = *it->second;
+        std::lock_guard<std::mutex> state(run.completion_mu);
+        if (!run.submission_closed || !run.single_subtree || run.activation_held || run.parent_cancel_requested ||
+            run.first_error || run.submission_failed || !run_resources_.owns(run.lease))
+            break;
+        const auto target = *run.single_subtree;
+        if (std::find(targets.begin(), targets.end(), target) != targets.end()) continue;
+        targets.push_back(target);
+        if (id == head || slot_state(run.task_slots.front()).state.load(std::memory_order_acquire) != TaskState::READY)
+            continue;
+        // An authorized task may need a retry when its lane becomes available.
+        if (run.phase.load(std::memory_order_acquire) == RunPhase::PREPARED) {
+            run.phase.store(RunPhase::EXECUTING, std::memory_order_release);
+        } else if (!dispatchable_locked(id)) {
+            break;
+        }
+        ready.push_back(id);
+    }
+    return ready;
 }
 
 RunId Orchestrator::active_run_id() const {
@@ -986,7 +1039,7 @@ std::vector<RunId> Orchestrator::early_launch_run_ids() const {
 bool Orchestrator::run_activation_authorized(RunId run_id) const noexcept {
     try {
         std::lock_guard<std::mutex> lk(runs_mu_);
-        if (run_id == active_run_id_) return dispatchable_locked(run_id);
+        if (dispatchable_locked(run_id)) return true;
         const auto end = run_fifo_.begin() + launchable_prefix_size_locked();
         return std::find(run_fifo_.begin(), end, run_id) != end;
     } catch (...) {
@@ -1127,7 +1180,7 @@ void Orchestrator::release_run(RunId run_id) {
     PipelineSlotLease lease{};
     bool may_compact = false;
     {
-        std::lock_guard<std::mutex> lk(runs_mu_);
+        std::unique_lock<std::mutex> lk(runs_mu_);
         auto it = runs_.find(run_id);
         if (it == runs_.end()) throw std::invalid_argument("Orchestrator::release_run: unknown run id");
         if (!is_terminal(it->second->phase.load(std::memory_order_acquire))) {
@@ -1135,11 +1188,24 @@ void Orchestrator::release_run(RunId run_id) {
         }
         terminal_ns = it->second->trace_terminal_ns;
         lease = it->second->lease;
+        if (it->second->single_subtree) {
+            // Keep the run registered across the lock handoff so no concurrent
+            // reset can reuse this slot. Join the scheduler's final slot access
+            // even when a predecessor failure cancelled the call before launch.
+            const auto slot = it->second->task_slots.front();
+            std::unique_lock<std::mutex> sched_lk;
+            if (sched_loop_mu_) {
+                lk.unlock();
+                sched_lk = std::unique_lock<std::mutex>(*sched_loop_mu_);
+                lk.lock();
+                it = runs_.find(run_id);
+                if (it == runs_.end()) throw std::invalid_argument("Orchestrator::release_run: unknown run id");
+            }
+            allocator_->retire_consumed(slot, slot + 1);
+        }
         runs_.erase(it);
         may_compact = quiescent_locked();
     }
-
-    // The last release handles compaction. Only take the scheduler lock when a reset is possible.
     if (may_compact) compact_if_quiescent();
 #if SIMPLER_HOST_STRACE
     if (terminal_ns != 0 && simpler::host_trace::enabled()) {
@@ -1476,6 +1542,7 @@ void Orchestrator::await_run_admission(RunId run_id) {
     if (run_id == INVALID_RUN_ID) return;
     std::unique_lock<std::mutex> lk(runs_mu_);
     auto building = runs_.find(run_id);
+    if (building != runs_.end()) building->second->used_direct_control = true;
     if (building != runs_.end() && building->second->activation_held) {
         throw std::logic_error(
             "direct device control is unavailable in a success-held callback; "
@@ -2124,9 +2191,8 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
     if (s.worker_type == WorkerType::NEXT_LEVEL && ready_next_level_queues_ == nullptr) {
         throw std::runtime_error("Orchestrator::enqueue_ready: NEXT_LEVEL queues are not initialized");
     }
-    // retire_terminal_run erases this run's partitions, and the scheduler only
-    // ever reads the partition of the run holding the FIFO head — so a push
-    // that lands after the erase builds one nothing will drain. Holding
+    // retire_terminal_run erases this run's partitions. A push that lands
+    // after the erase builds a partition nothing will drain. Holding
     // runs_mu_ across both the test and the push is what makes them one
     // decision: releasing it in between lets retire erase the partition we
     // just decided was live. Every requeue route comes through here for the

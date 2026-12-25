@@ -474,8 +474,8 @@ Granting the lease also stamps every task already registered for that run.
 A capacity reduction preserves existing leases, including any above the
 new slot range. They still count toward the number of occupied sets.
 
-The scheduler and the observer use the same authorization rule. For a
-successor to qualify, it must hold its lease, remain `PREPARED` and have
+For staged L3 work, the scheduler and the observer use the same
+authorization rule. A successor must hold its lease, remain `PREPARED` and have
 no pending parent cancellation. Every predecessor must have closed its
 submission and reached zero pending dispatch acceptances without error.
 The first gap stops the walk. With runs A, B and C, acceptance of all
@@ -734,8 +734,10 @@ runs `_child_worker_loop` instead, which re-exports rather than maps
 `ring.slot_state(id)` returns a stable pointer while the slot is live.
 Inserting or retiring other ids preserves that pointer. Between submissions
 a resident callback can retire a contiguous range of successful, consumed
-feedback Groups, including single-member Groups. Retirement destroys those
-slots and subsequent lookups return `nullptr`. The worker resets the remaining
+feedback Groups, including single-member Groups. Releasing an
+[independent L4 request](worker-topology.md#independent-l4-requests)
+can also retire its consumed slot. Lookups of retired slots return
+`nullptr`. The worker resets the remaining
 table and the task id counter when no registered runs or live slots remain.
 
 The HeapRing is **partitioned into `MAX_RING_DEPTH = 4` independent
@@ -748,7 +750,7 @@ total VA reservation); physical pages remain lazy under
 `min(scope_depth, MAX_RING_DEPTH - 1)` with zero-based depth. Scopes on
 different rings reclaim space independently. Scopes at depth 3 and deeper
 share one FIFO, where even a released position waits for earlier positions
-to drain. This FIFO bookkeeping is separate from slot retirement. See
+to drain. A task using no heap bytes occupies no FIFO position. See
 [orchestrator.md §5](orchestrator.md) for the allocator internals and
 [orchestrator.md §6](orchestrator.md) for the scope → ring mapping.
 

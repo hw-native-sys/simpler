@@ -305,6 +305,9 @@ public:
      */
     RunId dispatchable_run_id() const;
 
+    // Only an L4 dispatcher can activate independent L3 requests.
+    std::vector<RunId> activate_independent_subtrees(RunId head);
+
     /**
      * Block until `run_id` holds the whole-run FIFO head, or is terminal.
      *

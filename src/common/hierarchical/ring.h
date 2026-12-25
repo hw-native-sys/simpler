@@ -30,8 +30,8 @@
  *      inherited by every child process at the same virtual address.
  *   3. The per-task scheduling state (`TaskSlotState`). Live slot addresses
  *      stay stable even when a resident orchestration discards earlier,
- *      consumed Groups. The slot's `ring_idx` and `ring_slot_idx` select
- *      which heap FIFO to advance on `release(slot)`.
+ *      consumed Groups. Only tasks with a heap slab occupy a FIFO position.
+ *      A slot-only task can retire independently of every heap.
  *
  * Back-pressure: only the heap can be full, and per-ring. `alloc(bytes,
  * scope_depth)` picks a ring, spin-waits on that ring's cv; if no progress
@@ -42,9 +42,8 @@
  *
  *   Worker.run() → orch submits N tasks → each submit calls
  *   `ring.alloc(bytes, scope_depth)` (task id allocated, slot state
- *   constructed, ring slab carved) → scheduler dispatches → workers run →
- *   on_consumed calls `ring.release(id)` which advances the slot's ring's
- *   `last_alive` FIFO-wise → drain waits until `active_count() == 0` →
+ *   constructed, optional slab carved) → scheduler dispatches → workers run →
+ *   on_consumed calls `ring.release(id)` → drain waits until `active_count() == 0` →
  *   `ring.reset_to_empty()` resets every ring's cursors and drops all slot
  *   states so the next run starts fresh.
  */
@@ -156,10 +155,8 @@ public:
     uint8_t *resolve_local_heap(const BufferDescriptor &descriptor) const;
     BufferDescriptor shared_descriptor(uint64_t address, uint64_t nbytes, const CanonicalIdentity &identity) const;
 
-    // Release a slot. Reads the slot's `ring_idx` / `ring_slot_idx` to find
-    // its ring, marks the slot consumed, and advances that ring's
-    // `last_alive_` (and `heap_tail`) as far as FIFO order allows. Other
-    // rings are untouched. Safe from any thread.
+    // Slot-only tasks release immediately. Slab reclamation advances the
+    // selected heap's tail in FIFO order. Safe from any thread.
     void release(TaskSlot slot);
 
     // Stable for a live slot. Invalid and retired ids return nullptr.
@@ -185,7 +182,7 @@ public:
 
 private:
     friend class Orchestrator;
-    // Only the builder may retire a consumed prefix, with scheduler access excluded.
+    // Retirement requires consumed slots and exclusion of scheduler access.
     void retire_consumed(TaskSlot first, TaskSlot end);
     RunId slot_run_id(TaskSlot slot) const;
 
@@ -223,10 +220,15 @@ private:
     // Monotonic across all rings within a run. Reset to 0 by `reset_to_empty`.
     int32_t next_task_id_{0};
 
+    // Negative ring_slot_idx values are outside the heap FIFO.
+    static constexpr int32_t kSlotOnly = -1;
+    static constexpr int32_t kReleasedSlotOnly = -2;
+    int32_t live_slot_only_{0};
+
     // Rehash and removal of other ids preserve live slot addresses.
     std::unordered_map<TaskSlot, TaskSlotState> slot_states_;
 
-    // Guards `next_task_id_` and `slot_states_`. Taken briefly during
+    // Guards task IDs, slot states and the slot-only count. Taken briefly during
     // `alloc()` (between picking the task id and pushing the state) and by
     // `slot_state()` / `reset_to_empty()` / `next_task_id()` readers. Not
     // held during the per-ring back-pressure wait — each HeapRing has its
