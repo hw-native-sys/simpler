@@ -396,6 +396,17 @@ class Orchestrator:
             return "LOCAL_CHIP"
         return None
 
+    def _program_inputs(self, chip: ChipCallable | None) -> tuple:
+        if chip is None or self._worker is None:
+            return ()
+        config = self._worker._config
+        if config.get("platform") != "wsesim" and config.get("runtime") in (
+            "tensormap_and_ringbuffer",
+            "host_build_graph",
+        ):
+            return chip, self._worker
+        return ()
+
     def declare_comm_domains(self, handles: Sequence[CommDomainHandle]) -> None:
         """Declare the complete implicit memory-access contract for this run.
 
@@ -554,6 +565,7 @@ class Orchestrator:
                     final_worker_ids,
                     remote_sidecar,
                     completion,
+                    *self._program_inputs(chip),
                 )
 
     def _group_snapshot(
@@ -676,7 +688,14 @@ class Orchestrator:
                     eligible = [eligible_worker_ids] * len(worker_ids) if eligible_worker_ids else []
                     with _admit_next_level_submission(self._worker, callable_handle, worker_ids):
                         return self._o.submit_next_level_group(
-                            digest, kind, target_namespace, group, cfg, eligible, completion
+                            digest,
+                            kind,
+                            target_namespace,
+                            group,
+                            cfg,
+                            eligible,
+                            completion,
+                            *self._program_inputs(chip),
                         )
             args_list = self._group_expander.expand(plan, worker_ids, contexts)
             if any(remote_chips) and domains:
@@ -821,6 +840,7 @@ class Orchestrator:
                     worker_id_sets,
                     remote_sidecars,
                     completion,
+                    *self._program_inputs(chip),
                 )
 
     def submit_sub(

@@ -49,6 +49,7 @@ class ChipWorkerNativeRun;
 class ChipWorker;
 class NativeSubmissionState;
 class CallArgumentSnapshot;
+struct NativeCallArguments;
 
 class ChipRun;
 class ChipRunLane;
@@ -781,6 +782,8 @@ private:
     void require_comm_reclamation_safe() const;
 
     std::shared_ptr<RuntimeModule> runtime_module_;
+    decltype(&simpler_allocate_program_input) allocate_program_input_{nullptr};
+    void capture_program_inputs(int32_t callable_id, NativeCallArguments &call) const;
     DestroyDeviceContextFn destroy_device_context_fn_ = nullptr;
     DeviceMallocCtxFn device_malloc_ctx_fn_ = nullptr;
     DeviceFreeCtxFn device_free_ctx_fn_ = nullptr;
@@ -979,7 +982,7 @@ private:
     mutable std::mutex ccu_preparation_mu_;
     std::unordered_map<uint64_t, uint64_t> prepared_ccu_workspaces_;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t> ccu_preparation_keys_;
-    std::unordered_map<int32_t, CcuCallableArtifacts> callable_artifacts_;
+    std::unordered_map<int32_t, RegisteredCallableArtifacts> callable_artifacts_;
 
     uint32_t resource_bank_for_slot(uint32_t kind, uint32_t slot_id) const;
     RegionBanks region_banks_for_slot(uint32_t slot_id) const;
@@ -1065,7 +1068,7 @@ private:
         const uint64_t dispatch_id;
         // The runtime borrows this snapshot through cleanup, which worker teardown
         // may perform after the lane and client have dropped their handles.
-        std::shared_ptr<const ChipStorageTaskArgs> args;
+        std::shared_ptr<const NativeCallArguments> call;
         RuntimeStorage storage;
         NativeRunPhase phase{NativeRunPhase::PREPARING};
         bool op_in_flight{false};
@@ -1110,7 +1113,7 @@ private:
     /** Why a lease was refused, or that the run had already completed. */
     enum class LeaseStatus : uint8_t { Acquired, AlreadyComplete, Stale, Reserved, Busy };
     ChipWorkerNativeRun prepare_native_run_on_slot(
-        int32_t callable_id, std::shared_ptr<const ChipStorageTaskArgs> args, const CallConfig &config,
+        int32_t callable_id, std::shared_ptr<const NativeCallArguments> call, const CallConfig &config,
         PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
         int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance,
         SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr

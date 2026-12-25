@@ -252,7 +252,9 @@ resolve to allocations owned by the target chip. The native `ChipWorker`
 takes a snapshot of those descriptors and scalars at submission. The lane and
 the native run share that snapshot through finalization, including cleanup by
 the Worker when a handle is dropped. This leaves the caller free to refill its
-argument container. Caller storage remains borrowed through release. Observe
+argument container. Caller storage remains borrowed through release.
+[Program tensor transfers](user/reference/python-api.md#program-tensor-transfers)
+describes when the contents of a read-only input can be refilled. Observe
 the [Host output rules](execution-model.md#program-host-outputs) even when a
 run has returned its execution slot.
 

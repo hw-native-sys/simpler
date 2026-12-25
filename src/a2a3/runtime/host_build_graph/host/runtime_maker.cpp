@@ -1320,6 +1320,7 @@ extern "C" int bind_callable_to_runtime_impl(
     }
     uint64_t h2d_bytes = 0;
     int h2d_tensors = 0;
+    ProgramInputCopies copies(*api);
     for (int i = 0; i < tensor_count; i++) {
         ChipTensor t = orch_args->tensor(i);
 
@@ -1378,14 +1379,12 @@ extern "C" int bind_callable_to_runtime_impl(
         // Pure write-only OUTPUT buffers are never read by the kernel and hold
         // no meaningful host content, so they need no copy-in — the
         // kernel defines what it writes and any unwritten bytes are undefined.
-        // IN / INOUT (read-before-write) are copied in H2D. The copy happens here
-        // rather than in copy_in_run_inputs_impl because the orchestrator below
-        // runs on the host and reads these tensors while it builds the graph;
-        // that function documents what makes the earlier copy sound.
+        // Snapshots already hold the pre-orchestration value. Other
+        // sources must be copied before the host can write an alias.
         bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
         bool needs_copy_in = !is_pure_output;
         if (needs_copy_in) {
-            int rc = api->copy_to_device(dev_ptr, host_ptr, size);
+            const int rc = copies.add(i, dev_ptr, host_ptr, size, &buffer);
             if (rc != 0) {
                 LOG_ERROR("Failed to copy tensor %d in to the device", i);
                 return PTO_RUNTIME_ERR_INTERNAL;
@@ -1400,6 +1399,10 @@ extern "C" int bind_callable_to_runtime_impl(
         t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
         always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window");
         device_args.add_tensor(t);
+    }
+    if (copies.flush() != 0) {
+        LOG_ERROR("Failed to copy packed Program inputs to the device");
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     for (int i = 0; i < scalar_count; i++) {
         device_args.add_scalar(orch_args->scalar(i));
@@ -1582,16 +1585,7 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-/**
- * Stage one run's inputs. A no-op for this runtime.
- *
- * host_build_graph runs its orchestrator on the host during bind, and that
- * orchestrator reads the input tensors it was given while it builds the graph,
- * so the bytes have to be in place before orchestration rather than after it —
- * `bind_callable_to_runtime_impl` copies them there. What makes that sound is
- * that a bind serves exactly one run: the graph this bind materializes carries
- * the values it read, so the bytes and the graph belong to the same run.
- */
+// Bind copies H2D inputs synchronously and registers separate HOST/NONE controls.
 extern "C" int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
 /**

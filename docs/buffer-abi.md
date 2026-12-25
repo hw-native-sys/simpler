@@ -219,9 +219,24 @@ workspace block. That block remains charged to the workspace budget and can be
 reused across pipeline slots once device execution retirement is proved.
 Device readers use the staged address. This lets repeated small inputs reuse
 storage without creating an RTS capture stream and model for each bind.
-Reusing staging storage still refreshes its contents on each call. Wait for
-completion before refilling the Host source. To reuse unchanged data, upload
-once and pass DEVICE/NONE as long as that device copy remains valid.
+Direct Program submission snapshots readable HOST/H2D tensors up to 4 MiB
+each, including INOUT initial values. The accepted descriptors retain their
+original addresses for overlap checks and D2H. Eligible inputs are packed once
+in IN then INOUT order, with gaps matching the aligned device slices. The
+512 KiB parallel copy threshold affects packing only. H2D remains
+synchronous. HBG copies inputs during bind and TMR copies them just after
+bind. Larger H2D tensors keep the existing transfer path.
+
+The caller can refill a range after a successful submit only if all of its
+uses are snapshotted reads. This includes ready external inputs of local L3
+chip groups, whose shared values are saved before dispatch. Each task stores
+its ready reads in one shared heap allocation. Broadcast ranks share equal
+ranges. Child dispatch keeps its existing transfer path. Direct MPI sends
+saved bytes through inline or chunked staging and charges the usual staging
+budget. A producer's output remains dependency ordered.
+Keep the backing registered and alive
+through release even after refilling. To reuse unchanged data, upload once
+and pass DEVICE/NONE as long as that device copy remains valid.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
 orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
 INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires
@@ -236,7 +251,7 @@ use explicit device storage to preserve device-side writable aliases. Public `Te
 is folded into the imported address during L2 materialization and remains supported
 for contiguous views. DEVICE/NONE views retain their strides and offsets without
 transport. Host-only leaves can use HOST/NONE.
-HBG registers HOST/NONE view bounds before copying any tensor. `get_tensor_data`
+HBG registers HOST/NONE view bounds before device staging. `get_tensor_data`
 reads only HOST/NONE IN/INOUT, and `set_tensor_data` writes only HOST/NONE
 OUT/INOUT. Before importing a public HOST/NONE argument, each chip entry also
 checks that its Buffer grant covers the callable direction; a weaker TaskArgs

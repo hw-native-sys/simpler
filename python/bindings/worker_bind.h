@@ -64,6 +64,27 @@
 
 namespace nb = nanobind;
 
+struct PyChipCallable {
+    std::vector<uint8_t> buffer_;
+    const ChipCallable &get() const { return *reinterpret_cast<const ChipCallable *>(buffer_.data()); }
+};
+
+inline ProgramHostInputs program_host_inputs(const PyChipCallable *chip, nb::handle owner) {
+    if (!chip) return {};
+    return {
+        &chip->get(),
+        [owner](int32_t ring) {
+            return nb::cast<CanonicalIdentity>(owner.attr("_input_heap_identity")(ring));
+        },
+        [owner](const Tensor &source, void *destination, size_t size) {
+            owner.attr("_copy_program_input")(
+                nb::cast(source.buffer, nb::rv_policy::copy), source.byte_offset,
+                reinterpret_cast<uintptr_t>(destination), size
+            );
+        },
+    };
+}
+
 class PyBufferView {
 public:
     explicit PyBufferView(nb::handle obj) {
@@ -485,15 +506,18 @@ inline void bind_worker(nb::module_ &m) {
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                const TaskArgs &args, const CallConfig &config, int32_t worker_id,
                const std::vector<int32_t> &eligible_worker_ids, nb::object remote_sidecar,
-               std::shared_ptr<TaskCompletion> completion) -> TaskHandle {
+               std::shared_ptr<TaskCompletion> completion, const PyChipCallable *chip,
+               nb::object worker) -> TaskHandle {
                 return self.submit_next_level(
                     make_callable_identity(digest, kind, target_namespace), args, config, worker_id,
-                    eligible_worker_ids, parse_remote_task_args_sidecar(remote_sidecar), std::move(completion)
+                    eligible_worker_ids, parse_remote_task_args_sidecar(remote_sidecar), std::move(completion),
+                    program_host_inputs(chip, worker)
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args"), nb::arg("config"),
             nb::arg("worker"), nb::arg("eligible_worker_ids") = std::vector<int32_t>{},
             nb::arg("remote_sidecar") = nb::none(), nb::arg("completion").none() = nb::none(),
+            nb::arg("chip").none() = nb::none(), nb::arg("worker_owner") = nb::none(),
             "Submit a NEXT_LEVEL task by registered callable digest. "
             "worker= selects the exact stable NEXT_LEVEL worker id."
         )
@@ -501,30 +525,34 @@ inline void bind_worker(nb::module_ &m) {
             "submit_next_level_group",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                const LocalGroupTemplate &group, const CallConfig &config,
-               const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-               std::shared_ptr<TaskCompletion> completion) -> TaskHandle {
+               const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion,
+               const PyChipCallable *chip, nb::object worker) -> TaskHandle {
                 return self.submit_next_level_group(
                     make_callable_identity(digest, kind, target_namespace), group, config, eligible_worker_ids,
-                    std::move(completion)
+                    std::move(completion), program_host_inputs(chip, worker)
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("group"), nb::arg("config"),
-            nb::arg("eligible_worker_ids"), nb::arg("completion").none() = nb::none()
+            nb::arg("eligible_worker_ids"), nb::arg("completion").none() = nb::none(),
+            nb::arg("chip").none() = nb::none(), nb::arg("worker_owner") = nb::none()
         )
         .def(
             "submit_next_level_group",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                std::vector<TaskArgs> args_list, const CallConfig &config, const std::vector<int32_t> &worker_ids,
                const std::vector<std::vector<int32_t>> &eligible_worker_ids, nb::object remote_sidecars,
-               std::shared_ptr<TaskCompletion> completion) -> TaskHandle {
+               std::shared_ptr<TaskCompletion> completion, const PyChipCallable *chip,
+               nb::object worker) -> TaskHandle {
                 return self.submit_next_level_group(
                     make_callable_identity(digest, kind, target_namespace), std::move(args_list), config, worker_ids,
-                    eligible_worker_ids, parse_remote_task_args_sidecars(remote_sidecars), std::move(completion)
+                    eligible_worker_ids, parse_remote_task_args_sidecars(remote_sidecars), std::move(completion),
+                    program_host_inputs(chip, worker)
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args_list"), nb::arg("config"),
             nb::arg("workers"), nb::arg("eligible_worker_ids") = std::vector<std::vector<int32_t>>{},
             nb::arg("remote_sidecars") = nb::none(), nb::arg("completion").none() = nb::none(),
+            nb::arg("chip").none() = nb::none(), nb::arg("worker_owner") = nb::none(),
             "Submit a group of NEXT_LEVEL tasks by registered callable digest. "
             "workers= selects one exact stable NEXT_LEVEL worker id per member."
         )

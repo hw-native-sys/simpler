@@ -113,6 +113,12 @@ TEST(PipelineContractLoader, MissingOrMisclassifiedStreamsRejectBeforeCreatingCo
     }
 }
 
+TEST(PipelineContractLoader, RejectsMismatchedRunDescriptorBeforeCreatingContext) {
+    auto contract = program_contract();
+    --contract.abi_version;
+    expect_factory_admission(contract, 0, "host runtime returned a PipelineContract this build cannot accept");
+}
+
 TEST(PipelineContractLoader, LegalProgramDeclarationReachesRealFactoryCall) {
     expect_factory_admission(program_contract(), 1, "create_device_context returned null");
 }

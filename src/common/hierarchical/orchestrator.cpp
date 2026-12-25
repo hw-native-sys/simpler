@@ -25,6 +25,7 @@
 
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
+#include "../task_interface/program_input.h"
 #include "remote_wire.h"
 #include "scheduler.h"
 #include "worker_manager.h"
@@ -228,7 +229,8 @@ void merge_envelope(
 }
 
 bool record_resource(
-    BufferIndex<RunState::TensorResource> &resources, const Tensor &view, TensorArgType tag, int32_t target
+    BufferIndex<RunState::TensorResource> &resources, const Tensor &view, TensorArgType tag, int32_t target,
+    bool host_write
 ) {
     const auto &d = view.buffer;
     if (!d.nbytes || !d.identity.generation || d.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR))
@@ -240,7 +242,10 @@ bool record_resource(
                            TensorByteRange{origin, origin + d.nbytes};
     const bool write =
         tag == TensorArgType::NO_DEP ? d.access != static_cast<uint8_t>(AccessMode::READ) : tag != TensorArgType::INPUT;
-    merge_envelope(resources, d.identity, {bytes, target, write});
+    merge_envelope(
+        resources, d.identity,
+        {bytes, target, write || (host_write && d.address_space == static_cast<uint8_t>(AddressSpace::HOST))}
+    );
     return true;
 }
 
@@ -252,8 +257,14 @@ TensorKey local_tensor_key(const BufferDescriptor &d, int32_t target) {
 
 }  // namespace
 
-void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target) {
-    if (complete && !record_resource(resources, view, tag, target)) complete = false;
+void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target, bool host_write) {
+    if (complete && !record_resource(resources, view, tag, target, host_write)) complete = false;
+    if (host_write && !tag_writes(tag) && view.buffer.nbytes &&
+        view.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST)) {
+        auto key = local_tensor_key(view.buffer, target);
+        key.address_kind = TensorAddressKind::HOST_SIDE_EFFECT;
+        dependencies.writes.push_back({key, tensor_footprint(view)});
+    }
     if (tag == TensorArgType::NO_DEP || !view.buffer.nbytes) return;
     if (!reads_collected && tag == TensorArgType::INPUT) return;
     dependencies.add(local_tensor_key(view.buffer, target), tensor_footprint(view), tag, reads_collected);
@@ -262,6 +273,7 @@ void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target) {
 struct Orchestrator::Inputs {
     const std::vector<TaskArgs> &args;
     const LocalGroupTemplate *group_template;
+    const ProgramHostInputs &host;
     mutable int64_t merge_ns{};
 
     size_t size() const { return group_template ? group_template->workers.size() : args.size(); }
@@ -272,7 +284,203 @@ struct Orchestrator::Inputs {
             count += member.tensor_count();
         return count;
     }
+    int32_t tensor_count(size_t rank) const {
+        return group_template ? static_cast<int32_t>(group_template->plan->tensors.size()) : args[rank].tensor_count();
+    }
+    ArgDirection direction(int32_t i) const {
+        return host.chip && i < host.chip->sig_count() ? host.chip->sig(i) : ArgDirection::SCALAR;
+    }
+    bool host_writes(int32_t i) const {
+        // A missing chip signature binds conservatively as INOUT.
+        return host.chip && direction(i) != ArgDirection::IN;
+    }
+    TensorTransfer host_transfer(size_t rank, int32_t i) const {
+        return group_template ? group_template->plan->tensors[i].transfer.value_or(TensorTransfer::H2D) :
+                                args[rank].transfer(i);
+    }
+    const Tensor &tensor(size_t rank, int32_t i, Tensor &scratch) const {
+        if (!group_template) return args[rank].tensor(i);
+        const auto &column = group_template->plan->tensors[i];
+        const Tensor &src = column.sources[column.per_rank ? rank : 0];
+        if (!column.offset_bytes && !column.rank_stride_bytes) return src;
+        scratch = column.view(rank, size());
+        return scratch;
+    }
 };
+
+struct Orchestrator::HostSnapshot {
+    struct Copy {
+        Tensor source;
+        uint64_t offset;
+        size_t bytes;
+    };
+    struct Binding {
+        size_t rank;
+        int32_t index;
+        uint64_t offset;
+    };
+    std::vector<Copy> copies;
+    std::vector<Binding> bindings;
+    uint64_t bytes{0};
+
+    static TensorByteRange fork_range(const Tensor &tensor) {
+        uint64_t base;
+        std::memcpy(&base, tensor.buffer.body, sizeof(base));
+        const auto bytes = tensor_extent_bytes(tensor);
+        if (base > UINTPTR_MAX || tensor.byte_offset > UINTPTR_MAX - base ||
+            bytes > UINTPTR_MAX - base - tensor.byte_offset)
+            throw std::invalid_argument("Host input address range overflows");
+        const auto start = base + tensor.byte_offset;
+        return {start, start + bytes};
+    }
+
+    void bind(
+        const Inputs &inputs, Ring &ring, const AllocResult &allocation, std::vector<TaskArgs> &args,
+        GroupTaskArgs *plan = nullptr
+    ) const {
+        if (!bytes) return;
+        auto *destination = static_cast<uint8_t *>(allocation.heap_ptr);
+        const auto base = reinterpret_cast<uintptr_t>(ring.heap_base(allocation.ring_idx));
+        const auto start = reinterpret_cast<uintptr_t>(destination) - base;
+        auto heap = ring.shared_descriptor(
+            base, ring.heap_size(allocation.ring_idx), inputs.host.heap_identity(allocation.ring_idx)
+        );
+        for (const auto &copy : copies) {
+            if (!copy.bytes) continue;
+            if (is_fork_host_buffer(copy.source.buffer)) {
+                const auto source = fork_range(copy.source);
+                std::memcpy(destination + copy.offset, reinterpret_cast<const void *>(source.begin), copy.bytes);
+            } else {
+                inputs.host.copy(copy.source, destination + copy.offset, copy.bytes);
+            }
+        }
+
+        // Keep a broadcast column shared. A sliced column can have a
+        // different producer on each rank, so only patch its ready members.
+        for (const auto &[rank, index, offset] : bindings) {
+            Tensor scratch;
+            auto target = inputs.tensor(rank, index, scratch);
+            target.buffer = heap;
+            target.byte_offset = start + offset;
+            if (!plan) {
+                // Discard any original MPI storage reference after dependency inference.
+                args[rank].set_tensor(index, target);
+                continue;
+            }
+            auto &column = plan->tensors[index];
+            if (column.offset_bytes || column.rank_stride_bytes) {
+                const auto &original = inputs.group_template->plan->tensors[index];
+                column.sources.resize(inputs.size());
+                for (size_t r = 0; r < inputs.size(); ++r)
+                    column.sources[r] = original.view(r, inputs.size());
+                column.per_rank = true;
+                column.offset_bytes = column.rank_stride_bytes = 0;
+            }
+            column.sources[column.per_rank ? rank : 0] = target;
+        }
+    }
+};
+
+Orchestrator::HostSnapshot Orchestrator::plan_host_snapshot(const Inputs &inputs) const {
+    HostSnapshot result;
+    if (!inputs.host.chip) return result;
+
+    std::vector<TaskSlot> producers;
+    auto pending = [&](const Tensor &view) {
+        if (tensormap_->empty()) return false;
+        TensorKey key = TensorKey::local_host(CanonicalIdentityHash{}(view.buffer.identity));
+        const auto footprint = tensor_footprint(view);
+        producers.clear();
+        // The registry lock keeps producer slots alive across feedback retirement.
+        std::lock_guard<std::mutex> lock(runs_mu_);
+        for (const auto id : run_fifo_) {
+            key.address_kind = TensorAddressKind::LOCAL_HOST;
+            tensormap_->lookup_overlapping(id, key, footprint, producers);
+            key.address_kind = TensorAddressKind::HOST_SIDE_EFFECT;
+            tensormap_->lookup_overlapping(id, key, footprint, producers);
+        }
+        for (TaskSlot slot : producers) {
+            auto *producer = allocator_->slot_state(slot);
+            if (!producer) continue;
+            const auto state = producer->state.load(std::memory_order_acquire);
+            if (state != TaskState::COMPLETED && state != TaskState::CONSUMED) return true;
+        }
+        return false;
+    };
+
+    std::unordered_multimap<CanonicalIdentity, size_t, CanonicalIdentityHash> ranges;
+    std::vector<int32_t> writers;
+    for (size_t rank = 0; rank < inputs.size(); ++rank) {
+        writers.clear();
+        for (int32_t i = 0; i < inputs.tensor_count(rank); ++i) {
+            Tensor scratch;
+            if (inputs.host_writes(i) &&
+                inputs.tensor(rank, i, scratch).buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))
+                writers.push_back(i);
+        }
+        for (int32_t i = 0; i < inputs.tensor_count(rank); ++i) {
+            if (inputs.direction(i) != ArgDirection::IN) continue;
+            Tensor scratch;
+            const auto &view = inputs.tensor(rank, i, scratch);
+            if (view.buffer.address_space != static_cast<uint8_t>(AddressSpace::HOST) ||
+                view.buffer.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR))
+                continue;
+            const auto transfer = inputs.host_transfer(rank, i);
+            if (transfer == TensorTransfer::MAP) continue;
+            validate_tensor(view);
+            const auto extent = tensor_extent_bytes(view);
+            if (transfer == TensorTransfer::H2D && extent > kProgramInputMaxTensorBytes) continue;
+            if (!host_access_permits(static_cast<AccessMode>(view.buffer.access), ArgDirection::IN))
+                throw std::invalid_argument("Program input requires a readable Host buffer");
+            const auto original = inputs.group_template ? view : inputs.args[rank].storage_view(i);
+            // A Host control view and a device upload have independent
+            // values. Rebinding must preserve same-transfer alias checks.
+            for (int32_t j : writers) {
+                const auto other_transfer = inputs.host_transfer(rank, j);
+                if (transfer != other_transfer &&
+                    !(transfer == TensorTransfer::H2D && other_transfer == TensorTransfer::MAP))
+                    continue;
+                Tensor other;
+                const auto &writer = inputs.tensor(rank, j, other);
+                const auto output = inputs.group_template ? writer : inputs.args[rank].storage_view(j);
+                // The Host accessor registers the full extent, including any stride gaps.
+                if ((original.buffer.identity == output.buffer.identity &&
+                     tensor_footprint(original).range().overlaps(tensor_footprint(output).range())) ||
+                    (is_fork_host_buffer(view.buffer) && is_fork_host_buffer(writer.buffer) &&
+                     HostSnapshot::fork_range(view).overlaps(HostSnapshot::fork_range(writer))))
+                    throw std::invalid_argument("overlapping Host arguments with a writer are unsupported");
+            }
+
+            auto [first, last] = ranges.equal_range(view.buffer.identity);
+            auto same = std::find_if(first, last, [&](const auto &entry) {
+                const auto &copy = result.copies[entry.second];
+                return copy.source.buffer == view.buffer && copy.source.byte_offset == view.byte_offset &&
+                       tensor_extent_bytes(copy.source) == extent;
+            });
+            uint64_t offset = result.bytes;
+            if (same != last) {
+                if (!result.copies[same->second].bytes) continue;
+                offset = result.copies[same->second].offset;
+            } else {
+                // Broadcast ranks share one readiness decision even if a
+                // producer completes during this pass.
+                ranges.emplace(view.buffer.identity, result.copies.size());
+                // orch.alloc returns a runtime-owned intermediate. Its existing
+                // producer edge already keeps the slab alive for every consumer.
+                if (allocator_->owns_heap(original.buffer) || pending(original)) {
+                    result.copies.push_back({view, 0, 0});
+                    continue;
+                }
+                if (result.bytes > SIZE_MAX - HEAP_ALIGN || extent > SIZE_MAX - HEAP_ALIGN - result.bytes)
+                    throw std::overflow_error("Host input snapshot exceeds addressable memory");
+                result.copies.push_back({view, offset, static_cast<size_t>(extent)});
+                result.bytes += align_up(extent, sizeof(uint64_t));
+            }
+            result.bindings.push_back({rank, i, offset});
+        }
+    }
+    return result;
+}
 
 void Orchestrator::collect_run_resources(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
@@ -312,7 +520,7 @@ void Orchestrator::collect_run_resources(
         if (!args.ccu_bindings().empty()) run->native_resources_complete = false;
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             if (args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
-            if (!record_resource(resources, args.tensor(i), args.tag(i), target))
+            if (!record_resource(resources, args.tensor(i), args.tag(i), target, inputs.host_writes(i)))
                 run->native_resources_complete = false;
         }
     }
@@ -1778,7 +1986,7 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
 SubmitResult Orchestrator::submit_next_level(
     const CallableIdentity &callable, const TaskArgs &args, const CallConfig &config, int32_t worker_id,
     const std::vector<int32_t> &eligible_worker_ids, const RemoteTaskArgsSidecar &remote_sidecar,
-    std::shared_ptr<TaskCompletion> completion
+    std::shared_ptr<TaskCompletion> completion, const ProgramHostInputs &host
 ) {
     std::vector<int32_t> target_worker_ids{worker_id};
     std::vector<std::vector<int32_t>> worker_id_sets;
@@ -1787,18 +1995,19 @@ SubmitResult Orchestrator::submit_next_level(
     if (!remote_sidecar.tensors.empty() || !remote_sidecar.empty()) sidecars = {remote_sidecar};
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, {args}, std::move(target_worker_ids), std::move(worker_id_sets),
-        std::move(sidecars), std::move(completion)
+        std::move(sidecars), std::move(completion), nullptr, host
     );
 }
 
 SubmitResult Orchestrator::submit_next_level_group(
     const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
     const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, std::shared_ptr<TaskCompletion> completion
+    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, std::shared_ptr<TaskCompletion> completion,
+    const ProgramHostInputs &host
 ) {
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, std::move(args_list), worker_ids, eligible_worker_ids,
-        remote_sidecars, std::move(completion)
+        remote_sidecars, std::move(completion), nullptr, host
     );
 }
 
@@ -1843,7 +2052,9 @@ std::optional<LocalGroupTemplate> LocalGroupTemplate::prepare_snapshot(
                 }
             }
             if (visit_buffer) visit_buffer(rank, i, workers[rank], view.buffer);
-            access.add(view, plan->tensors[i].tag, workers[rank]);
+            const bool host_write = chip && (i >= static_cast<size_t>(chip->sig_count()) ||
+                                             chip->sig(static_cast<int32_t>(i)) != ArgDirection::IN);
+            access.add(view, plan->tensors[i].tag, workers[rank], host_write);
         }
     }
     size_t descriptors = 0;
@@ -1870,7 +2081,8 @@ GroupRequirements Orchestrator::group_requirements() const {
 
 SubmitResult Orchestrator::submit_next_level_group(
     const CallableIdentity &callable, const LocalGroupTemplate &group, const CallConfig &config,
-    const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion
+    const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion,
+    const ProgramHostInputs &host
 ) {
     if (!group.plan || group.workers.empty() || callable.kind != CallableKind::CHIP_CALLABLE ||
         callable.target_namespace != TargetNamespace::LOCAL_CHIP)
@@ -1883,7 +2095,7 @@ SubmitResult Orchestrator::submit_next_level_group(
     }
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, {group.plan->dependencies}, group.workers, eligible_worker_ids, {},
-        std::move(completion), &group
+        std::move(completion), &group, host
     );
 }
 
@@ -1910,7 +2122,7 @@ SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
     std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion,
-    const LocalGroupTemplate *group_template
+    const LocalGroupTemplate *group_template, const ProgramHostInputs &host
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
@@ -1947,7 +2159,7 @@ SubmitResult Orchestrator::submit_impl(
     try {
         return build_task_slot(
             run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
-            std::move(remote_sidecars), completion, group_template
+            std::move(remote_sidecars), completion, group_template, host, eligible_worker_ids
         );
     } catch (...) {
         auto error = std::current_exception();
@@ -2004,25 +2216,41 @@ SubmitResult Orchestrator::build_task_slot(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
     const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
     std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
-    const LocalGroupTemplate *group_template
+    const LocalGroupTemplate *group_template, const ProgramHostInputs &host,
+    const std::vector<std::vector<int32_t>> &eligible_worker_ids
 ) {
     if (completion) request_run_observation(run);
-    const Inputs inputs{args_list, group_template};
+    const Inputs inputs{args_list, group_template, host};
     const size_t count = inputs.size();
+    const auto snapshot = plan_host_snapshot(inputs);
+    if (!snapshot.bindings.empty() && !remote_sidecars.empty()) {
+        // A local MPI FD names the caller's original mapping. Inline and
+        // chunked staging both read the scheduler-owned copy instead.
+        for (const auto &binding : snapshot.bindings) {
+            auto &fds = remote_sidecars[binding.rank].host_fds;
+            if (!fds.empty()) fds.at(binding.index) = -1;
+        }
+        remote_sidecars.front().prepare_host = false;
+        validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
+    }
+    size_t stage_bytes = group_template ? group_template->wire_bytes : 0;
 #if SIMPLER_HOST_STRACE
-    const auto stage_start = group_template && simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
+    int64_t stage_start = 0;
+    int64_t stage_ns = 0;
 #endif
-    auto payload = group_template ? group_pool_.stage(
-                                        *group_template->plan, count, group_template->contexts,
-                                        group_template->shm_token, group_template->wire_bytes
-                                    ) :
-                                    nullptr;
+    auto stage = [&](const GroupTaskArgs &plan) {
 #if SIMPLER_HOST_STRACE
-    const auto stage_ns = stage_start ? simpler::host_trace::now_ns() - stage_start : 0;
+        if (simpler::host_trace::enabled()) stage_start = simpler::host_trace::now_ns();
 #endif
-
-    // Output views already have caller-owned backing. Only the task slot is reserved.
-    AllocResult ar = reserve_outputs_and_slot(args_list, remote_sidecars);
+        auto staged = group_pool_.stage(plan, count, group_template->contexts, group_template->shm_token, stage_bytes);
+#if SIMPLER_HOST_STRACE
+        if (stage_start) stage_ns = simpler::host_trace::now_ns() - stage_start;
+#endif
+        return staged;
+    };
+    // Only templates referring to a new heap allocation need a slot before staging.
+    auto payload = group_template && !snapshot.bytes ? stage(*group_template->plan) : nullptr;
+    AllocResult ar = allocator_->alloc(snapshot.bytes, scope_->current_depth());
     if (ar.slot == INVALID_SLOT) {
         throw std::runtime_error("Orchestrator: allocator shutdown");
     }
@@ -2031,47 +2259,6 @@ SubmitResult Orchestrator::build_task_slot(
 #if SIMPLER_HOST_STRACE
     std::optional<simpler::host_trace::SpanScope> submit_trace;
     uint64_t trace_callable_hash = 0;
-    if (worker_type == WorkerType::NEXT_LEVEL && simpler::host_trace::enabled()) {
-        std::memcpy(&trace_callable_hash, callable.digest.data(), sizeof(trace_callable_hash));
-        std::ostringstream trace_attrs;
-        trace_attrs << "run_id=" << run->id << " task_slot=" << slot << " group_index=" << (count == 1 ? 0 : -1)
-                    << " group_size=" << count;
-        if (group_template) {
-            using namespace simpler::host_trace;
-            trace_attrs << " group_template=1 group_stage_ns=" << stage_ns
-                        << " group_bytes=" << group_template->wire_bytes;
-            // Each interval owns its attributes so the fixed Host Span record fits even for large Groups.
-            if (group_template->check_start) {
-                std::ostringstream attrs;
-                attrs << "task_slot=" << slot << " operands=" << inputs.tensor_count()
-                      << " descriptors=" << group_template->descriptors
-                      << " domains=" << group_template->contexts.size()
-                      << " envelopes=" << group_template->access.resources.size()
-                      << " reads=" << group_template->access.dependencies.reads.size()
-                      << " writes=" << group_template->access.dependencies.writes.size();
-                emit(
-                    host_span_name(HostSpan::GroupCheck), run->id, trace_callable_hash, 0, group_template->check_start,
-                    group_template->check_ns, attrs.str().c_str()
-                );
-            }
-            if (stage_start) {
-                const auto stats = group_pool_.stats();
-                std::ostringstream attrs;
-                attrs << "task_slot=" << slot << " group_blocks=" << stats.blocks << " group_pool_bytes=" << stats.bytes
-                      << " group_created=" << stats.created;
-                emit(
-                    host_span_name(HostSpan::GroupStage), run->id, trace_callable_hash, 0, stage_start, stage_ns,
-                    attrs.str().c_str()
-                );
-            }
-        }
-        if (target_worker_ids.size() == 1) trace_attrs << " worker_id=" << target_worker_ids.front();
-        trace_attrs << " role=facade";
-        submit_trace.emplace(
-            simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::Submit), run->id, trace_callable_hash, 0,
-            trace_attrs.str()
-        );
-    }
 #endif
 
     TaskSlotState &s = slot_state(slot);
@@ -2083,6 +2270,55 @@ SubmitResult Orchestrator::build_task_slot(
     // fails before the registration reaches the Scheduler.
     s.state.store(TaskState::BUILDING, std::memory_order_release);
     try {
+        if (group_template && snapshot.bytes) {
+            auto dispatch_plan = *group_template->plan;
+            snapshot.bind(inputs, *allocator_, ar, args_list, &dispatch_plan);
+            stage_bytes = group_wire_size(dispatch_plan, count);
+            payload = stage(dispatch_plan);
+        }
+#if SIMPLER_HOST_STRACE
+        if (worker_type == WorkerType::NEXT_LEVEL && simpler::host_trace::enabled()) {
+            std::memcpy(&trace_callable_hash, callable.digest.data(), sizeof(trace_callable_hash));
+            std::ostringstream trace_attrs;
+            trace_attrs << "run_id=" << run->id << " task_slot=" << slot << " group_index=" << (count == 1 ? 0 : -1)
+                        << " group_size=" << count;
+            if (group_template) {
+                using namespace simpler::host_trace;
+                trace_attrs << " group_template=1 group_stage_ns=" << stage_ns << " group_bytes=" << stage_bytes;
+                // Each interval owns its attributes so the fixed Host Span record fits even for large Groups.
+                if (group_template->check_start) {
+                    std::ostringstream attrs;
+                    attrs << "task_slot=" << slot << " operands=" << inputs.tensor_count()
+                          << " descriptors=" << group_template->descriptors
+                          << " domains=" << group_template->contexts.size()
+                          << " envelopes=" << group_template->access.resources.size()
+                          << " reads=" << group_template->access.dependencies.reads.size()
+                          << " writes=" << group_template->access.dependencies.writes.size();
+                    emit(
+                        host_span_name(HostSpan::GroupCheck), run->id, trace_callable_hash, 0,
+                        group_template->check_start, group_template->check_ns, attrs.str().c_str()
+                    );
+                }
+                if (stage_start) {
+                    const auto stats = group_pool_.stats();
+                    std::ostringstream attrs;
+                    attrs << "task_slot=" << slot << " group_blocks=" << stats.blocks
+                          << " group_pool_bytes=" << stats.bytes << " group_created=" << stats.created;
+                    emit(
+                        host_span_name(HostSpan::GroupStage), run->id, trace_callable_hash, 0, stage_start, stage_ns,
+                        attrs.str().c_str()
+                    );
+                }
+            }
+            if (target_worker_ids.size() == 1) trace_attrs << " worker_id=" << target_worker_ids.front();
+            trace_attrs << " role=facade";
+            submit_trace.emplace(
+                simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::Submit), run->id,
+                trace_callable_hash, 0, trace_attrs.str()
+            );
+        }
+#endif
+
         if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_RUN_SLOT_REGISTERING);
         collect_run_resources(run, worker_type, callable, inputs, target_worker_ids, remote_sidecars);
         register_run_slot(run, slot, count);
@@ -2122,6 +2358,8 @@ SubmitResult Orchestrator::build_task_slot(
         );
     }
 #endif
+
+    if (!group_template && snapshot.bytes) snapshot.bind(inputs, *allocator_, ar, args_list);
 
     // The slot owns either the explicit arguments or the shared template.
     std::vector<GroupMemberState> group_member_states;
@@ -2584,23 +2822,6 @@ void Orchestrator::validate_explicit_deps(const RunState &run, const std::vector
 }
 
 // =============================================================================
-// reserve_slot — claim this submit's task slot
-// =============================================================================
-//
-// A slot-only allocation (0 heap bytes). Args are Tensors backed by buffers the
-// caller already owns (create_buffer), so the orchestrator no
-// longer auto-allocates OUTPUT memory — an OUTPUT is a handle-backed ref like any
-// other, tracked by canonical identity in infer_deps.
-
-AllocResult Orchestrator::reserve_outputs_and_slot(
-    std::vector<TaskArgs> &args_list, const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
-) {
-    (void)args_list;
-    (void)remote_sidecars;
-    return allocator_->alloc(0, scope_->current_depth());
-}
-
-// =============================================================================
 // infer_deps — tag-driven dependency inference
 // =============================================================================
 
@@ -2676,7 +2897,9 @@ void Orchestrator::infer_deps(
         const TaskArgs &a = inputs.args[g];
         for (int32_t i = 0; i < a.tensor_count(); ++i) {
             const TensorArgType tag = a.tag(i);
-            if (tag == TensorArgType::NO_DEP || (!has_producers && tag == TensorArgType::INPUT)) continue;
+            const bool side_effect = !tag_writes(tag) && inputs.host_writes(i);
+            if (!side_effect && (tag == TensorArgType::NO_DEP || (!has_producers && tag == TensorArgType::INPUT)))
+                continue;
             const Tensor &r = a.tensor(i);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one
@@ -2721,7 +2944,12 @@ void Orchestrator::infer_deps(
                 key = local_tensor_key(r.buffer, worker_id);
                 view = tensor_footprint(r);
             }
-            accesses.add(key, view, tag);
+            accesses.add(key, view, tag, has_producers);
+            if (side_effect && key.address_kind == TensorAddressKind::LOCAL_HOST) {
+                // Readiness checks use a separate key so only the declared tags create edges.
+                key.address_kind = TensorAddressKind::HOST_SIDE_EFFECT;
+                accesses.writes.push_back({key, view});
+            }
         }
     }
     resolve(accesses);

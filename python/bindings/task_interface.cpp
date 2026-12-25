@@ -90,11 +90,6 @@
 
 namespace nb = nanobind;
 
-struct PyChipCallable {
-    std::vector<uint8_t> buffer_;
-    const ChipCallable &get() const { return *reinterpret_cast<const ChipCallable *>(buffer_.data()); }
-};
-
 // A concurrent append under the GIL forks the plan while native readers
 // still own a snapshot. Uncontended submissions share the descriptor storage.
 struct GroupTaskArgsBuilder {

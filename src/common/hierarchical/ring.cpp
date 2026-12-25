@@ -101,13 +101,33 @@ std::vector<int> Ring::shared_fds() const {
     return result;
 }
 
+bool Ring::owns_heap(const BufferDescriptor &descriptor) const {
+    if (descriptor.backend_kind != static_cast<uint8_t>(BackendKind::FORK_SHM))
+        return find_local_heap(descriptor) != nullptr;
+    uint64_t address;
+    if (descriptor.body_len != sizeof(address)) return false;
+    std::memcpy(&address, descriptor.body, sizeof(address));
+    for (const auto &ring : rings_) {
+        const uint64_t base = reinterpret_cast<uint64_t>(ring.base);
+        if (!ring.mapped || address < base) continue;
+        const auto offset = address - base;
+        if (offset <= ring.size && descriptor.nbytes <= ring.size - offset) return true;
+    }
+    return false;
+}
+
 uint8_t *Ring::resolve_local_heap(const BufferDescriptor &descriptor) const {
+    if (auto *address = find_local_heap(descriptor)) return address;
+    throw std::invalid_argument("MPI Host staging requires a live parent-owned heap");
+}
+
+uint8_t *Ring::find_local_heap(const BufferDescriptor &descriptor) const {
     uint32_t pid = 0;
     uint32_t fd = 0;
     uint64_t offset = 0;
     if (descriptor.backend_kind != static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE) ||
         descriptor.body_len != sizeof(pid) + sizeof(fd) + sizeof(offset)) {
-        throw std::invalid_argument("MPI Host staging requires an owned heap descriptor");
+        return nullptr;
     }
     std::memcpy(&pid, descriptor.body, sizeof(pid));
     std::memcpy(&fd, descriptor.body + sizeof(pid), sizeof(fd));
@@ -118,7 +138,7 @@ uint8_t *Ring::resolve_local_heap(const BufferDescriptor &descriptor) const {
             return reinterpret_cast<uint8_t *>(ring.base) + offset;
         }
     }
-    throw std::invalid_argument("MPI Host staging requires a live parent-owned heap");
+    return nullptr;
 }
 
 BufferDescriptor Ring::shared_descriptor(uint64_t address, uint64_t nbytes, const CanonicalIdentity &identity) const {
@@ -190,7 +210,7 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
                 heap_end = ring.top;
                 break;
             }
-            if (try_bump_ring_heap_locked(ring, aligned, heap_ptr, heap_end)) {
+            if (find_ring_space_locked(ring, aligned, heap_ptr, heap_end)) {
                 break;
             }
             // Heap full on THIS ring. Wait for a release on this ring (other
@@ -210,7 +230,9 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
         // concurrent allocs on the same ring get strictly ordered positions.
         if (aligned != 0) {
             ring_slot_idx = ring.last_alive + static_cast<int32_t>(ring.positions.size());
+            // Publish the bump only once the FIFO owns the reservation.
             ring.positions.push_back({heap_end, false});
+            ring.top = heap_end;
         }
     }
 
@@ -219,7 +241,7 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
     // nest `ring.mu` inside `slots_mu_` or vice versa (see `reset_to_empty`,
     // which nests them the other way).
     int32_t task_id;
-    {
+    try {
         std::lock_guard<std::mutex> slk(slots_mu_);
         task_id = next_task_id_;
         auto *s = &slot_states_.try_emplace(task_id).first->second;
@@ -227,6 +249,10 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
         s->ring_idx = ring_idx;
         s->ring_slot_idx = ring_slot_idx;
         if (ring_slot_idx == kSlotOnly) ++live_slot_only_;
+    } catch (...) {
+        // A concurrent reservation can already follow this one.
+        if (ring_slot_idx != kSlotOnly) release_position(ring, ring_slot_idx);
+        throw;
     }
     return AllocResult{task_id, heap_ptr, heap_end, ring_idx};
 }
@@ -252,7 +278,10 @@ void Ring::release(TaskSlot slot) {
         }
     }
 
-    HeapRing &ring = rings_[static_cast<size_t>(ring_idx)];
+    release_position(rings_[static_cast<size_t>(ring_idx)], ring_slot_idx);
+}
+
+void Ring::release_position(HeapRing &ring, int32_t ring_slot_idx) {
     {
         std::lock_guard<std::mutex> rlk(ring.mu);
         const auto offset = static_cast<size_t>(ring_slot_idx - ring.last_alive);
@@ -393,7 +422,7 @@ void Ring::shutdown() {
 // Internal helpers — all called under the respective ring's mu
 // ---------------------------------------------------------------------------
 
-bool Ring::try_bump_ring_heap_locked(HeapRing &r, uint64_t aligned, void *&out_ptr, uint64_t &out_end) {
+bool Ring::find_ring_space_locked(const HeapRing &r, uint64_t aligned, void *&out_ptr, uint64_t &out_end) {
     uint64_t top = r.top;
     uint64_t tail = r.tail;
 
@@ -403,8 +432,7 @@ bool Ring::try_bump_ring_heap_locked(HeapRing &r, uint64_t aligned, void *&out_p
         uint64_t at_end = r.size - top;
         if (at_end >= aligned) {
             out_ptr = static_cast<char *>(r.base) + top;
-            r.top = top + aligned;
-            out_end = r.top;
+            out_end = top + aligned;
             return true;
         }
         // Wrap only when there is real space at the start. Must be strictly >,
@@ -412,8 +440,7 @@ bool Ring::try_bump_ring_heap_locked(HeapRing &r, uint64_t aligned, void *&out_p
         // between "full" and "empty".
         if (tail > aligned) {
             out_ptr = r.base;
-            r.top = aligned;
-            out_end = r.top;
+            out_end = aligned;
             return true;
         }
         return false;
@@ -422,8 +449,7 @@ bool Ring::try_bump_ring_heap_locked(HeapRing &r, uint64_t aligned, void *&out_p
     // Case 2: wrapped (top < tail). Allocate in the gap only.
     if (tail - top > aligned) {
         out_ptr = static_cast<char *>(r.base) + top;
-        r.top = top + aligned;
-        out_end = r.top;
+        out_end = top + aligned;
         return true;
     }
     return false;
