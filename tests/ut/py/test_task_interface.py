@@ -931,7 +931,17 @@ class _GroupSink:
         self.groups = []
 
     def submit_next_level_group(
-        self, _digest, _kind, _namespace, args_list, _config, workers, _eligible, sidecars, _completion
+        self,
+        _digest,
+        _kind,
+        _namespace,
+        args_list,
+        _config,
+        workers,
+        _eligible,
+        sidecars,
+        _completion,
+        _worker_owner=None,
     ):
         self.sidecars = sidecars
         self.groups.append((workers, args_list))

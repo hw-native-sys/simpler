@@ -31,7 +31,6 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 #: uses is the grant it is given, which every per-run resource is built to.
 _UNLIMITED_DEPTH = 0xFFFFFFFF
 _MAX_RESOURCES = 8
-_CONTRACT_ABI_VERSION = 3
 
 
 class _PipelineResource(ctypes.Structure):
@@ -44,7 +43,6 @@ class _PipelineResource(ctypes.Structure):
 
 class _PipelineContract(ctypes.Structure):
     _fields_ = [
-        ("abi_version", ctypes.c_uint32),
         ("resource_count", ctypes.c_uint32),
         ("pipeline_depth", ctypes.c_uint32),
         ("resources", _PipelineResource * _MAX_RESOURCES),
@@ -70,7 +68,6 @@ def _load(arch: str, runtime: str, variant: str = "onboard") -> ctypes.CDLL:
 def _program_depth(lib: ctypes.CDLL) -> int:
     contract = lib.get_pipeline_contract()
     assert contract, "get_pipeline_contract returned null"
-    assert contract.contents.abi_version == _CONTRACT_ABI_VERSION
     return int(contract.contents.pipeline_depth)
 
 
@@ -89,7 +86,6 @@ def test_program_and_kernel_share_the_runtime_grant(arch, runtime):
     lib = _load(arch, runtime)
     program = lib.get_pipeline_contract().contents
     kernel = _kernel_contract(lib)
-    assert kernel.abi_version == program.abi_version == _CONTRACT_ABI_VERSION
     assert kernel.pipeline_depth == program.pipeline_depth == _UNLIMITED_DEPTH
     assert kernel.resource_count == program.resource_count
     for index in range(kernel.resource_count):

@@ -1217,6 +1217,51 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionF
     EXPECT_EQ(runner.reservations(), 0u);
 }
 
+TEST_F(NativeAdmissionTest, ParkedProgramInputIsCopiedOnceBeforeResumeOrCancel) {
+    for (bool cancel : {true, false}) {
+        SCOPED_TRACE(cancel);
+        auto owner = make_fenced_completion_runner(0);
+        Runner &runner = *owner;
+        ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
+        launched(runner, 0);
+        refuse_after_callback = true;
+        const int previous_callbacks = callbacks;
+        control().uploads.clear();
+        Attempt candidate(runner, 1, 20);
+        std::shared_ptr<void> snapshot;
+        ASSERT_EQ(simpler_allocate_program_input(&runner, candidate.bytes.size(), 64, &snapshot), 0);
+        std::memset(snapshot.get(), 7, candidate.bytes.size());
+        const void *inputs[] = {snapshot.get()};
+        candidate.descriptor.program_inputs = inputs;
+        NativeRunDescriptor parked{};
+        ASSERT_EQ(candidate.prepare(&parked), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(callbacks, previous_callbacks + 1);
+        ASSERT_TRUE(runner.plan(1).plan_stamped);
+        const auto snapshot_copies = [&] {
+            return std::count_if(control().uploads.begin(), control().uploads.end(), [&](const auto &copy) {
+                return copy.second == snapshot.get();
+            });
+        };
+        EXPECT_EQ(snapshot_copies(), 1);
+        runner.retire(0);
+        control().ceiling = std::numeric_limits<size_t>::max();
+        std::fill(candidate.bytes.begin(), candidate.bytes.end(), 9);
+        if (cancel) {
+            ASSERT_EQ(simpler_abort_run_plan_ctx(&runner, 1, &parked), 0);
+            candidate.descriptor.program_inputs = nullptr;
+            refuse_after_callback = false;
+        }
+        ASSERT_EQ(candidate.prepare(), 0);
+        EXPECT_EQ(callbacks, previous_callbacks + (cancel ? 2 : 1));
+        const auto &runtime = *static_cast<NativeRunContext<DeviceRunnerBase> *>(candidate.storage)->runtime;
+        const auto *dst = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
+        ASSERT_EQ(simpler_launch_run(&runner, candidate.storage), 0);
+        EXPECT_EQ(*dst, cancel ? 9 : 7);
+        EXPECT_EQ(snapshot_copies(), 1);
+        ASSERT_EQ(simpler_finalize_run(&runner, candidate.storage), 0);
+    }
+}
+
 TEST_F(NativeAdmissionTest, CloseOwnsTheSavedGraphAfterItsCallback) {
     Runner runner;
     ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);

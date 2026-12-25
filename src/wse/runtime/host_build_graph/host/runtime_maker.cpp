@@ -109,7 +109,6 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     // this and the request, and every per-run resource is built to that grant —
     // so declaring no limit here commits nothing.
     static const PipelineContract contract = {
-        PTO_PIPELINE_CONTRACT_ABI_VERSION,
         3,
         UINT32_MAX,
         {
@@ -1533,6 +1532,7 @@ extern "C" int bind_callable_to_runtime_impl(
     }
     uint64_t h2d_bytes = 0;
     int h2d_tensors = 0;
+    ProgramInputCopies copies(*api);
     for (int i = 0; i < tensor_count; i++) {
         ChipTensor t = orch_args->tensor(i);
 
@@ -1575,7 +1575,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
         const bool needs_copy_in = t.direction() != ArgDirection::OUT;
         if (needs_copy_in) {
-            int rc = api->copy_to_device(dev_ptr, host_ptr, size);
+            const int rc = copies.add(i, dev_ptr, host_ptr, size, &bump);
             if (rc != 0) {
                 LOG_ERROR("Failed to copy tensor %d in to the device", i);
                 return PTO_RUNTIME_ERR_INTERNAL;
@@ -1590,6 +1590,10 @@ extern "C" int bind_callable_to_runtime_impl(
         t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
         always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window");
         device_args.add_tensor(t);
+    }
+    if (copies.flush() != 0) {
+        LOG_ERROR("Failed to copy packed Program inputs to the device");
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     for (int i = 0; i < scalar_count; i++) {
         device_args.add_scalar(orch_args->scalar(i));

@@ -184,7 +184,7 @@ void prime_worker(ChipWorker &worker) {
     g_validate_rc = 0;
     g_destroy_calls = 0;
     worker.initialized_ = true;
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 2, {}};
+    worker.pipeline_contract_ = {0, 2, {}};
     // Sized the way `init` sizes it from the resolved contract. Unsized, every
     // lease names a slot the filter has no row for and is refused as stale, so
     // no run in this case would reach the backend at all.

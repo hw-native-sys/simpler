@@ -103,7 +103,7 @@ TEST(SimRegionBanks, PrepareRoutesEachRegionFromTheContract) {
     };
     for (size_t shape = 0; shape < shapes.size(); ++shape) {
         SCOPED_TRACE(shape);
-        contract = {PTO_PIPELINE_CONTRACT_ABI_VERSION, static_cast<uint32_t>(shapes[shape].size()), 2, {}};
+        contract = {static_cast<uint32_t>(shapes[shape].size()), 2, {}};
         std::copy(shapes[shape].begin(), shapes[shape].end(), contract.resources);
         ASSERT_TRUE(is_valid_pipeline_contract(&contract));
         ASSERT_TRUE(has_serviceable_arena_topology(contract));
@@ -132,7 +132,7 @@ TEST(SimRegionBanks, PrepareRoutesEachRegionFromTheContract) {
 }
 
 TEST(SimRegionBanksTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable) {
-    contract = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
+    contract = {0, 1, {}};
     ASSERT_TRUE(is_valid_pipeline_contract(&contract));
     PreparableRunner runner;
     ASSERT_TRUE(runner.stand_up());

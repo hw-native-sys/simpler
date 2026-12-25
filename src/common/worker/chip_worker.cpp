@@ -12,6 +12,7 @@
 #include "chip_worker.h"
 #include "common/execution_gate.h"
 #include "comm_teardown_error.h"
+#include "native_call_arguments.h"
 #include "queued_submission.h"
 #include "native_submission_state.h"
 
@@ -330,7 +331,7 @@ void ChipWorker::init(
             throw std::invalid_argument("borrowed initialization does not support SDMA or simulator options");
         }
     }
-    pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
+    pipeline_contract_ = {0, 1, {}};
 
     if (!sim_context_path.empty()) {
         load_sim_context(sim_context_path);
@@ -388,6 +389,7 @@ void ChipWorker::init(
         release_gm_range_fn_ = module->optional<ReleaseGmRangeFn>("release_gm_range_ctx");
         copy_to_device_ctx_fn_ = module->required<CopyToDeviceCtxFn>("copy_to_device_ctx");
         copy_from_device_ctx_fn_ = module->required<CopyFromDeviceCtxFn>("copy_from_device_ctx");
+        allocate_program_input_ = module->optional<decltype(allocate_program_input_)>("simpler_allocate_program_input");
         get_runtime_size_fn_ = module->required<GetRuntimeSizeFn>("get_runtime_size");
         get_runtime_alignment_fn_ = module->required<GetRuntimeAlignmentFn>("get_runtime_alignment");
         simpler_init_fn_ = module->required<SimplerInitFn>("simpler_init");
@@ -1040,6 +1042,7 @@ void ChipWorker::finalize() {
 }
 
 void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
+    allocate_program_input_ = nullptr;
     quiesce_host_uses_fn_ = nullptr;
     simpler_init_fn_ = nullptr;
     destroy_device_context_fn_ = nullptr;
@@ -1171,7 +1174,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     runtime_storage_alignment_ = 0;
     runtime_module_.reset();
     pipeline_generations_.reset();
-    pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
+    pipeline_contract_ = {0, 1, {}};
     initialized_ = false;
     device_id_ = -1;
     if (device_owner_reserved_) {
@@ -1201,7 +1204,8 @@ int32_t ChipWorker::register_callable(const void *callable, size_t callable_size
     validate_execution_context();
     if (register_callable_v2_fn_ == nullptr)
         throw std::runtime_error("runtime does not support versioned callable registration");
-    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(callable, callable_size, signature_capacity());
+    RegisteredCallableArtifacts artifacts =
+        RegisteredCallableArtifacts::capture(callable, callable_size, signature_capacity());
     require_callable_calendar_pgo_support(*static_cast<const ChipCallable *>(callable));
     auto registration = [&] {
         int32_t id = -1;
@@ -1228,7 +1232,8 @@ void ChipWorker::register_callable(int32_t callable_id, const void *callable) {
             ": callable ID is already registered in the host artifact table"
         );
     }
-    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture_unsized(callable, signature_capacity());
+    RegisteredCallableArtifacts artifacts =
+        RegisteredCallableArtifacts::capture_unsized(callable, signature_capacity());
     require_callable_calendar_pgo_support(*static_cast<const ChipCallable *>(callable));
     auto registration = [&] {
         const int rc = register_callable_fn_(device_ctx_, callable_id, callable);
@@ -1298,9 +1303,9 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run(
     if (lease.reserved != 0 || lease.generation == 0 || lease.slot_id >= pipeline_contract_.pipeline_depth) {
         throw std::runtime_error("native-run pipeline lease is outside the runtime PipelineContract");
     }
-    ChipRunArgs snapshot{};
+    std::shared_ptr<const NativeCallArguments> snapshot;
     try {
-        snapshot = snapshot_args(args);
+        snapshot = std::make_shared<const NativeCallArguments>(snapshot_args(args));
     } catch (const std::bad_alloc &) {
         throw RunPreparationRefused("native-run argument allocation failed before preparation");
     }
@@ -1415,9 +1420,10 @@ uint64_t ChipWorker::append_joined_comm_spans(std::vector<CallerDeviceSpan> &spa
 }
 
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
-    int32_t callable_id, ChipRunArgs args, const CallConfig &config, PipelineSlotLease lease, uint64_t run_id,
-    uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool admit_pipeline_generation,
-    NativeRunProvenance provenance, SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt
+    int32_t callable_id, std::shared_ptr<const NativeCallArguments> call, const CallConfig &config,
+    PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
+    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
+    ChipWorkerNativeRun *waiting_attempt
 ) {
     validate_execution_process();
     require_ccu_run_admission();
@@ -1449,7 +1455,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
                 );
             }
             const auto &entry = run.entry_;
-            entry->args = std::move(args.storage);
+            entry->call = std::move(call);
             auto &cache = runtime_bufs_[slot_id];
             entry->storage = cache.data() != nullptr ?
                                  std::move(cache) :
@@ -1509,16 +1515,26 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         const auto prepared = prepared_ccu_workspaces_.find(dispatch_id);
         if (prepared != prepared_ccu_workspaces_.end()) ccu_workspace = prepared->second;
     }
-    const NativeRunDescriptor descriptor{slot_id,        region_banks_for_slot(slot_id).image,
-                                         run_id,         lease.generation,
-                                         dispatch_id,    accepted_state,
-                                         accepted_value, pipeline_depth() > 1 ? 1u : 0u,
-                                         provenance,     args.storage_bytes,
-                                         ccu_workspace,  waiting_attempt ? prepared.get() : nullptr};
+    const NativeRunDescriptor descriptor{
+        slot_id,
+        region_banks_for_slot(slot_id).image,
+        run_id,
+        lease.generation,
+        dispatch_id,
+        accepted_state,
+        accepted_value,
+        pipeline_depth() > 1 ? 1u : 0u,
+        provenance,
+        prepared->call->args.storage_bytes,
+        ccu_workspace,
+        waiting_attempt ? prepared.get() : nullptr,
+        prepared->call->program_inputs()
+    };
     if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
         throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
     }
-    const int rc = prepare(device_ctx_, run_storage, callable_id, prepared->args.get(), &config, &descriptor);
+    const int rc =
+        prepare(device_ctx_, run_storage, callable_id, prepared->call->args.storage.get(), &config, &descriptor);
     if (rc != 0) {
         const bool released = consume_released_preparation(run_storage, prepared->storage.size(), device_ctx_);
         if (rc == PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE) {
@@ -1600,6 +1616,26 @@ void ChipWorker::submit_native_run_to_caller(const ChipWorkerNativeRun &run, voi
     if (rc != 0) throw std::runtime_error("caller-stream submission failed with code " + std::to_string(rc));
     std::lock_guard<std::mutex> lock(native_run_mu_);
     lease.entry->phase = NativeRunPhase::CALLER_SUBMITTED;
+}
+
+void ChipWorker::capture_program_inputs(int32_t callable_id, NativeCallArguments &call) const {
+    if (execution_environment_ && execution_environment_->borrowed) return;
+    const auto found = callable_artifacts_.find(callable_id);
+    if (found == callable_artifacts_.end()) return;
+    try {
+        call.capture_inputs(found->second.signature, [this, &call](size_t bytes) -> std::shared_ptr<void> {
+            if (!allocate_program_input_) return {std::malloc(bytes), &std::free};
+            call.module = runtime_module_;
+            std::shared_ptr<void> lease;
+            const int rc = allocate_program_input_(device_ctx_, bytes, RetainedTempBump::kAlignment, &lease);
+            if (rc != 0) throw RunPreparationRefused("Program input allocation failed with code " + std::to_string(rc));
+            return lease;
+        });
+    } catch (const std::bad_alloc &) {
+        throw RunPreparationRefused("Program input snapshot allocation failed");
+    } catch (const std::invalid_argument &e) {
+        throw RunPreparationRefused(e.what());
+    }
 }
 
 int ChipWorker::signature_capacity() const {
@@ -1733,7 +1769,7 @@ void ChipWorker::retire_native_run_locked(const std::shared_ptr<NativeRunEntry> 
     // Copies of the handle may outlive this worker. Return or free the
     // carrier on the cleanup thread, leaving only immutable diagnostics.
     entry->phase = NativeRunPhase::RETIRED;
-    entry->args.reset();
+    entry->call.reset();
     auto &cache = runtime_bufs_[entry->slot_id];
     if (cache.data() == nullptr) cache = std::move(entry->storage);
     else entry->storage = RuntimeStorage{};

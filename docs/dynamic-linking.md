@@ -3,6 +3,12 @@
 This document describes how shared libraries are loaded, symbols are resolved,
 and per-thread state is managed across simulation and onboard platforms.
 
+Build and deploy the Worker and host runtime together. They share the
+`PipelineContract` and `NativeRunDescriptor` layouts defined in
+[`runtime_c_api.h`](../src/common/worker/runtime_c_api.h). Rebuild both
+when either layout changes. Before creating a context, the Worker checks
+the runtime's resource declaration and pipeline depth.
+
 ## SO Loading Hierarchy
 
 ### Simulation

@@ -30,7 +30,6 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     // Runs deliver separate arguments. AICPU stream ordering lets them
     // share the worker's heap, shared memory and runtime arena.
     static const PipelineContract contract = {
-        PTO_PIPELINE_CONTRACT_ABI_VERSION,
         6,
         UINT32_MAX,
         {

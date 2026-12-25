@@ -43,8 +43,10 @@
 #include "common/host_api.h"
 
 #include "utils/host_tensor_transfers.h"
+#include "utils/program_tensor_args.h"
 #include "utils/retained_temp_bump.h"
 #include "utils/retained_temp_transfer.h"
+#include "worker/native_call_arguments.h"
 
 namespace {
 
@@ -1663,4 +1665,196 @@ TEST(RetainedTempTransferTest, ForkBeforePoolInitAllowsChildToClaimAndRunParalle
 #if defined(__linux__)
     EXPECT_EQ(wait_for_zero_transfer_copy_threads(), ThreadWaitResult::kZero);
 #endif
+}
+
+namespace {
+ChipTensor program_input(int32_t &value, TensorArgType tag = TensorArgType::INPUT) {
+    ChipTensor tensor{};
+    tensor.buffer = {reinterpret_cast<uintptr_t>(&value), sizeof(value)};
+    tensor.shapes[0] = tensor.strides[0] = tensor.ndims = 1;
+    tensor.dtype = DataType::INT32;
+    tensor.address_space = AddressSpace::HOST;
+    tensor.transfer = TensorTransfer::H2D;
+    tensor.tag = tag;
+    return tensor;
+}
+
+TEST(ProgramInputSnapshot, AdjacentInputsUseOneSynchronousCopy) {
+    TransferFixture fx;
+    auto api = fx.api();
+    int32_t submitted[] = {7, 9, 11, 13};
+    int32_t device[5] = {};
+    int32_t original = 19;
+    const void *inputs[] = {submitted, submitted + 1, submitted + 2, submitted + 3, nullptr};
+    api.set_program_inputs(inputs);
+    ProgramInputCopies copies(api);
+    const int arena = 0;
+    ASSERT_EQ(copies.add(0, device, &original, sizeof(int32_t)), 0);
+    ASSERT_EQ(copies.add(1, device + 1, &original, sizeof(int32_t)), 0);
+    ASSERT_EQ(copies.add(2, device + 2, &original, sizeof(int32_t), &arena), 0);
+    ASSERT_EQ(fx.h2d_records.size(), 1u);
+    EXPECT_EQ(fx.h2d_records[0].bytes, 2 * sizeof(int32_t));
+    EXPECT_EQ(fx.h2d_records[0].src, submitted);
+    ASSERT_EQ(copies.add(3, device + 4, &original, sizeof(int32_t), &arena), 0);
+    ASSERT_EQ(copies.add(4, device + 3, &original, sizeof(int32_t)), 0);
+    ASSERT_EQ(copies.flush(), 0);
+    EXPECT_EQ(fx.h2d_calls, 4);
+    EXPECT_EQ(std::vector<int32_t>(device, device + 5), (std::vector<int32_t>{7, 9, 11, 19, 13}));
+}
+
+TEST(ProgramInputSnapshot, CopyErrorStopsBeforeNextSource) {
+    TransferFixture fx;
+    fx.fail_h2d_on = 1;
+    auto api = fx.api();
+    int32_t submitted[] = {7, 0, 9};
+    int32_t device[2] = {};
+    const void *inputs[] = {submitted, submitted + 2};
+    api.set_program_inputs(inputs);
+    ProgramInputCopies copies(api);
+    ASSERT_EQ(copies.add(0, device, submitted, sizeof(int32_t)), 0);
+    EXPECT_EQ(copies.add(1, device + 1, submitted, sizeof(int32_t)), fx.h2d_error_rc);
+    EXPECT_EQ(copies.flush(), 0);
+    EXPECT_EQ(fx.h2d_calls, 1);
+    EXPECT_EQ(device[1], 0);
+}
+
+TEST(ProgramInputSnapshot, SparseLargeArgumentListKeepsTensorIndices) {
+    int32_t originals[17]{};
+    originals[16] = 7;
+    ChipStorageTaskArgs args;
+    std::vector<ArgDirection> directions(17, ArgDirection::OUT);
+    directions.back() = ArgDirection::IN;
+    for (size_t i = 0; i + 1 < directions.size(); ++i)
+        args.add_tensor(program_input(originals[i], TensorArgType::OUTPUT_EXISTING));
+    args.add_tensor(program_input(originals[16]));
+    NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(args));
+    call.capture_inputs(directions, [](size_t bytes) {
+        return std::shared_ptr<void>(std::malloc(bytes), &std::free);
+    });
+    originals[16] = 9;
+    ASSERT_NE(call.program_inputs(), nullptr);
+    for (size_t i = 0; i + 1 < directions.size(); ++i)
+        EXPECT_EQ(call.program_inputs()[i], nullptr);
+    EXPECT_EQ(*static_cast<const int32_t *>(call.program_inputs()[16]), 7);
+}
+
+TEST(ProgramInputSnapshot, ImmutablePackSurvivesRetryAndLeavesDestinationsIntact) {
+    int32_t inout = 11, in = 7, out = 3;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(inout, TensorArgType::INOUT));
+    args.add_tensor(program_input(out, TensorArgType::OUTPUT_EXISTING));
+    args.add_tensor(program_input(in));
+    NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(args));
+    call.capture_inputs({}, [](size_t bytes) {
+        return std::shared_ptr<void>(std::malloc(bytes), &std::free);
+    });
+    ASSERT_NE(call.program_inputs(), nullptr);
+    EXPECT_EQ(call.program_inputs()[1], nullptr);
+    EXPECT_EQ(call.args.tensors[0].data_as<void>(), &inout);
+    EXPECT_EQ(call.args.tensors[1].data_as<void>(), &out);
+    EXPECT_EQ(call.args.tensors[2].data_as<void>(), &in);
+    in = 9;
+    inout = 13;
+    TransferFixture fx;
+    HostApi api = fx.api();
+    api.set_program_inputs(call.program_inputs());
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        std::vector<simpler::host_transfer::StagedTempArg> staged{
+            {0, &inout, nullptr, sizeof(inout), true, true},
+            {1, &out, nullptr, sizeof(out), false, true},
+            {2, &in, nullptr, sizeof(in), true, false}
+        };
+        RetainedTempBump bump;
+        ASSERT_EQ(bump.begin_status(&api, 3 * kAlign), 0);
+        ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, staged), 0);
+        ASSERT_EQ(fx.h2d_calls, attempt);
+        EXPECT_EQ(fx.h2d_records.back().src, call.program_inputs()[2]);
+        EXPECT_EQ(fx.staging_acquires.load(), 0);
+        EXPECT_EQ(*static_cast<int32_t *>(staged[0].dev_ptr), 11);
+        EXPECT_EQ(*static_cast<int32_t *>(staged[2].dev_ptr), 7);
+        EXPECT_EQ(static_cast<uint8_t *>(staged[2].dev_ptr)[sizeof(in)], 0);
+    }
+}
+
+TEST(ProgramInputSnapshot, FailedAllocationRefusesCaptureAndNeverReadsAnOutput) {
+    int32_t in = 7;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(in, TensorArgType::OUTPUT_EXISTING));
+    const auto refuse = [](size_t) -> std::shared_ptr<void> {
+        return {};
+    };
+    NativeCallArguments output(ChipRunArgs::capture<ChipStorageTaskArgs>(args));
+    output.capture_inputs({}, refuse);
+    EXPECT_EQ(output.program_inputs(), nullptr);
+    args.tensor(0).tag = TensorArgType::INPUT;
+    NativeCallArguments input(ChipRunArgs::capture<ChipStorageTaskArgs>(args));
+    EXPECT_THROW(input.capture_inputs({}, refuse), std::bad_alloc);
+    args.tensor(0).buffer.size = 1;
+    NativeCallArguments invalid(ChipRunArgs::capture<ChipStorageTaskArgs>(args));
+    EXPECT_THROW(invalid.capture_inputs({}, refuse), std::invalid_argument);
+}
+
+TEST(ProgramInputSnapshot, RejectsInvalidInvocationBeforeAllocatingAnyInput) {
+    int32_t first = 7, second = 9;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(first));
+    args.add_tensor(program_input(second));
+    const auto expect_rejected = [&](const std::vector<ArgDirection> &signature) {
+        NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(args));
+        const auto allocate = [](size_t) -> std::shared_ptr<void> {
+            ADD_FAILURE() << "attempted to allocate before validating all arguments";
+            return {};
+        };
+        EXPECT_THROW(call.capture_inputs(signature, allocate), std::invalid_argument);
+        EXPECT_EQ(call.program_inputs(), nullptr);
+    };
+    expect_rejected({ArgDirection::IN, ArgDirection::OUT});
+    args.tensor(1).address_space = AddressSpace::DEVICE;
+    expect_rejected({});
+    args.tensor(1) = program_input(first, TensorArgType::INOUT);
+    expect_rejected({});
+}
+}  // namespace
+
+TEST(ProgramInputSnapshot, LimitIsPerTensorAndIndependentOfParallelPacking) {
+    std::vector<int32_t> source(kProgramInputMaxTensorBytes / sizeof(int32_t) + 1, 7);
+    auto small = program_input(source[0]);
+    small.shapes[0] = source.size() - 1;
+    small.buffer.size = source.size() * sizeof(int32_t);
+    auto large = small;
+    ++large.shapes[0];
+    auto device = small;
+    device.address_space = AddressSpace::DEVICE;
+    device.transfer = TensorTransfer::NONE;
+    ChipStorageTaskArgs args;
+    for (auto tensor : {large, small, device})
+        args.add_tensor(tensor);
+    NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(args));
+    call.capture_inputs({ArgDirection::IN, ArgDirection::IN, ArgDirection::IN}, [](size_t bytes) {
+        EXPECT_EQ(bytes, kProgramInputMaxTensorBytes);
+        return std::shared_ptr<void>(std::malloc(bytes), &std::free);
+    });
+    ASSERT_NE(call.program_inputs(), nullptr);
+    EXPECT_EQ(call.program_inputs()[0], nullptr);
+    EXPECT_EQ(call.program_inputs()[2], nullptr);
+    ASSERT_NE(call.program_inputs()[1], nullptr);
+    source[0] = 9;
+    EXPECT_EQ(*static_cast<const int32_t *>(call.program_inputs()[1]), 7);
+}
+
+TEST(ProgramInputSnapshot, MixedStagingNeverPacksAMutableAlias) {
+    int32_t raw = 5, next = 9, captured = 7;
+    TransferFixture fx;
+    HostApi api = fx.api();
+    const void *inputs[] = {nullptr, &captured};
+    api.set_program_inputs(inputs);
+    std::vector<simpler::host_transfer::StagedTempArg> args{
+        {0, &raw, nullptr, sizeof(raw), true, false}, {1, &next, nullptr, sizeof(next), true, false}
+    };
+    RetainedTempBump bump;
+    ASSERT_EQ(bump.begin_status(&api, 2 * kAlign), 0);
+    ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+    EXPECT_EQ(*static_cast<int32_t *>(args[0].dev_ptr), 5);
+    EXPECT_EQ(*static_cast<int32_t *>(args[1].dev_ptr), 7);
+    EXPECT_EQ(fx.staging_acquires.load(), 0);
 }

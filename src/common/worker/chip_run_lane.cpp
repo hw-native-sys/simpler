@@ -12,6 +12,7 @@
 #include "chip_run_lane.h"
 
 #include "chip_worker.h"
+#include "native_call_arguments.h"
 #include "credit_call_gate.h"
 
 #include <unistd.h>
@@ -46,10 +47,10 @@ struct ChipRunState {
     enum class Phase : uint8_t { QUEUED, PREPARED, LAUNCHED, ENDED, CALLER_SUBMITTED, TERMINAL };
 
     explicit ChipRunState(ChipRunArgs submitted) :
-        args(std::move(submitted)) {}
+        call(std::make_shared<NativeCallArguments>(std::move(submitted))) {}
 
     int32_t callable_id{0};
-    const ChipRunArgs args;
+    const std::shared_ptr<NativeCallArguments> call;
     CallConfig config{};
     PipelineSlotLease lease{};
     uint64_t run_id{0};
@@ -403,7 +404,7 @@ struct ChipRunLaneState {
 
     void prepare(const std::shared_ptr<ChipRunState> &run) {
         run->native_run = worker->prepare_native_run_on_slot(
-            run->callable_id, run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
+            run->callable_id, run->call, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,
             run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_,
             &run->waiting_attempt
@@ -426,15 +427,14 @@ struct ChipRunLaneState {
      * here has to remove the queued entry rather than leave it behind, and `release_device_spans`
      * discharges whatever this identity did establish, which after a throw here is nothing.
      *
-     * `ChipRunArgs` carries no direction tags. The borrow covers every span the run
-     * may access, regardless of whether the run reads or writes it.
+     * The borrow covers every span the run may access, regardless of whether the run reads or writes it.
      * A direct eager Kernel validates the entire backing range, including offsets
      * and strides. Its external application addresses precede the mandatory domain views.
      */
     void borrow_device_spans(const std::shared_ptr<ChipRunState> &run, bool kernel_eager = false) {
         std::vector<ChipWorker::CallerDeviceSpan> spans;
-        for (int32_t i = 0; i < run->args.count; ++i) {
-            const auto tensor = run->args.tensors[i];
+        for (int32_t i = 0; i < run->call->args.count; ++i) {
+            const auto tensor = run->call->args.tensors[i];
             if (!tensor.is_device_memory()) continue;
             const uint64_t bytes = kernel_eager ? tensor.buffer.size : tensor.nbytes();
             if (bytes == 0) continue;
@@ -503,7 +503,11 @@ struct ChipRunLaneState {
      * readers are still live or revoke an existing last-use proof.
      */
     void release_device_spans(const std::shared_ptr<ChipRunState> &run, bool proven_done) noexcept {
-        if (proven_done) run->caller_last_use_proven = true;
+        if (proven_done) {
+            run->caller_last_use_proven = true;
+            // A completed handle or exception can outlive the input snapshot.
+            run->call->storage.reset();
+        }
         if (run->caller_references_live) release_caller_references(run, proven_done);
         if (run->owner == ChipRunOwner::FrameworkObserver && run->native_context_destroyed &&
             run->caller_last_use_proven) {
@@ -835,8 +839,8 @@ struct ChipRunLaneState {
 
     static bool joinable_shape(const ChipRunState &run) {
         if (run.join_storage_ready) return true;
-        for (int32_t i = 0; i < run.args.count; ++i) {
-            if (run.args.tensors[i].is_device_memory()) return false;
+        for (int32_t i = 0; i < run.call->args.count; ++i) {
+            if (run.call->args.tensors[i].is_device_memory()) return false;
         }
         return true;
     }
@@ -2028,6 +2032,7 @@ ChipRun ChipRunLane::submit(
     ++state_->direct_generation;
 
     auto run = std::make_shared<ChipRunState>(state_->worker->snapshot_args(args));
+    state_->worker->capture_program_inputs(callable_id, *run->call);
     run->callable_id = callable_id;
     run->config = config;
     run->lease = PipelineSlotLease{slot_id, 0, state_->direct_generation};

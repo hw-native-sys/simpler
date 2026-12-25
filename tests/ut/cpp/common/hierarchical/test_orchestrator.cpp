@@ -176,6 +176,28 @@ struct OrchestratorFixture : public ::testing::Test {
         return a;
     }
 
+    static Tensor host_byte(uint8_t &value, uint64_t id = 42) {
+        auto view = single_tensor_args(id, TensorArgType::INPUT).tensor(0);
+        view.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+        view.buffer.identity.generation = 1;
+        view.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
+        const auto address = reinterpret_cast<uintptr_t>(&value);
+        view.buffer.body_len = sizeof(address);
+        std::memcpy(view.buffer.body, &address, sizeof(address));
+        return view;
+    }
+
+    static ProgramHostInputs host_inputs() {
+        return {
+            [](int32_t ring) {
+                auto id = identity_for(1000 + ring);
+                id.generation = 1;
+                return id;
+            },
+            {}
+        };
+    }
+
     // Helper: a TaskArgs holding row `row` of a `rows`-row backing keyed by `buffer_id` — one
     // UINT8 element per row, so row r is exactly byte r. The rank-major slice `x[r]` that
     // distributed codegen hands each worker.
@@ -370,6 +392,141 @@ TEST_F(OrchestratorFixture, HostControlAliasesAreCheckedWithinEachChipCallBefore
     }
 }
 
+TEST_F(OrchestratorFixture, BroadcastGroupSharesHostAndUploadValueUntilDispatch) {
+    uint8_t value = 7;
+    const auto source = host_byte(value);
+    TaskArgs args;
+    args.add_tensor(source, TensorArgType::INPUT, TensorTransfer::NONE);
+    args.add_tensor(source, TensorArgType::INPUT, TensorTransfer::H2D);
+    auto submit = [&] {
+        return orch.submit_next_level_group(C(1), {args, args}, cfg, {1, 0}, {}, {}, {}, host_inputs()).task_slot;
+    };
+    // No scheduler is running. Overwrite the original twice before either rank can read it.
+    const auto first = submit();
+    value = 9;
+    const auto second = submit();
+    value = 11;
+    auto check = [&](TaskSlot slot, uint8_t expected) {
+        const auto &state = S(slot);
+        const auto *base = static_cast<const uint8_t *>(allocator.heap_base(state.ring_idx));
+        ASSERT_EQ(state.task_args_list.size(), 2u);
+        const auto &control = state.task_args_list.front().tensor(0);
+        EXPECT_FALSE(control.buffer == source.buffer);
+        for (const auto &member : state.task_args_list) {
+            for (int i = 0; i < 2; ++i) {
+                const auto &view = member.tensor(i);
+                EXPECT_EQ(view.buffer, control.buffer);
+                ASSERT_EQ(view.byte_offset, control.byte_offset);
+                ASSERT_LT(view.byte_offset, allocator.heap_size(state.ring_idx));
+                EXPECT_EQ(base[view.byte_offset], expected);
+            }
+        }
+    };
+    check(first, 7);
+    check(second, 9);
+}
+
+TEST_F(OrchestratorFixture, MixedHostAndUploadAliasOnlyRebindsTheReader) {
+    uint8_t values[] = {7, 7, 7, 7};
+    for (int variant = 0; variant < 4; ++variant) {
+        const int reader = variant % 2;
+        const auto source = host_byte(values[variant], 42 + variant);
+        TaskArgs args;
+        args.add_tensor(
+            source, reader == 0 ? TensorArgType::INPUT : TensorArgType::INOUT,
+            variant < 2 ? TensorTransfer::NONE : TensorTransfer::H2D
+        );
+        args.add_tensor(
+            source, reader == 1 ? TensorArgType::INPUT : TensorArgType::INOUT,
+            variant < 2 ? TensorTransfer::H2D : TensorTransfer::NONE
+        );
+        for (int i = 0; i < 2; ++i)
+            args.set_storage_reference(i, source.buffer.identity, 0, 0, 1);
+        const auto task = orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs());
+        const auto &bound = S(task.task_slot).task_args;
+        EXPECT_EQ(bound.tensor(1 - reader).buffer, source.buffer);
+        EXPECT_FALSE(bound.tensor(reader).buffer == source.buffer);
+        EXPECT_NE(bound.storage_reference(1 - reader), nullptr);
+        EXPECT_EQ(bound.storage_reference(reader), nullptr);
+    }
+}
+
+TEST_F(OrchestratorFixture, SnapshotCannotHideAWritableUploadAlias) {
+    uint8_t value = 7;
+    TaskArgs args;
+    args.add_tensor(host_byte(value), TensorArgType::INPUT);
+    args.add_tensor(host_byte(value), TensorArgType::INOUT);
+    EXPECT_THROW(orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs()), std::invalid_argument);
+    EXPECT_EQ(allocator.active_count(), 0);
+}
+
+TEST_F(OrchestratorFixture, HostInputOverHeapCapacityRejectsBeforePublication) {
+    std::vector<uint8_t> input((1U << 20) + 1, 7);
+    auto view = host_byte(input.front());
+    view.shapes[0] = static_cast<uint32_t>(input.size());
+    view.buffer.nbytes = input.size();
+    TaskArgs args;
+    args.add_tensor(view);
+    EXPECT_THROW(orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs()), std::runtime_error);
+    EXPECT_EQ(allocator.active_count(), 0);
+    TaskSlot slot;
+    EXPECT_FALSE(rq.try_pop(slot));
+}
+
+TEST_F(OrchestratorFixture, ManualHostWriterDefersSnapshotWithoutPublishingAutomaticEdges) {
+    uint8_t value = 7;
+    const auto view = host_byte(value);
+    TaskArgs writes;
+    writes.add_tensor(view, TensorArgType::INOUT, /*no_dep=*/true);
+    const auto producer = orch.submit_next_level(C(1), writes, cfg, 0, {}, {}, {}, host_inputs());
+    EXPECT_TRUE(map_hits(tm, run_id, TensorKey::local_host(view.buffer.identity), tensor_footprint(view)).empty());
+    TaskArgs args;
+    args.add_tensor(view, TensorArgType::INPUT);
+    args.add_dep(producer);
+    const auto task = orch.submit_next_level(C(2), args, cfg, 0, {}, {}, {}, host_inputs());
+    EXPECT_EQ(S(task.task_slot).state.load(), TaskState::PENDING);
+    EXPECT_EQ(S(task.task_slot).task_args.tensor(0).buffer, view.buffer);
+}
+
+TEST_F(OrchestratorFixture, SnapshotChecksTheCopiedSpanIncludingStrideGapsInEitherOrder) {
+    uint8_t storage[] = {5, 7, 10, 11};
+    auto column = host_byte(storage[0]);
+    column.buffer.nbytes = sizeof(storage);
+    column.ndims = 2;
+    column.shapes[0] = 2;
+    column.shapes[1] = 1;
+    column.strides[0] = 2;
+    column.strides[1] = 1;
+    auto dense = host_byte(storage[0]);
+    dense.buffer.nbytes = sizeof(storage);
+    dense.shapes[0] = 3;
+    auto gap = column;
+    gap.shapes[0] = 1;
+    gap.byte_offset = 1;
+    ASSERT_EQ(tensor_overlap(tensor_footprint(column), tensor_footprint(gap)), TensorOverlap::NONE);
+
+    TaskArgs writes;
+    writes.add_tensor(gap, TensorArgType::OUTPUT_EXISTING);
+    orch.submit_next_level(C(1), writes, cfg, 0);
+    const auto before = allocator.heap_top(0);
+    for (bool reverse : {false, true}) {
+        GroupTaskArgs plan;
+        plan.tensors.push_back({{column}, false, TensorArgType::INPUT, TensorTransfer::NONE, 0, 0, "column"});
+        plan.tensors.push_back({{dense}, false, TensorArgType::INPUT, TensorTransfer::H2D, 0, 0, "dense"});
+        if (reverse) std::swap(plan.tensors[0], plan.tensors[1]);
+        auto args = plan.resolve(0, {0, 1}, {});
+        const auto task = orch.submit_next_level(C(2), args, cfg, 0, {}, {}, {}, host_inputs());
+        EXPECT_EQ(S(task.task_slot).state.load(), TaskState::PENDING);
+        for (int i = 0; i < 2; ++i)
+            EXPECT_EQ(S(task.task_slot).task_args.tensor(i).buffer, column.buffer);
+        const auto prepared = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "9a805ff1");
+        ASSERT_TRUE(prepared);
+        const auto group = orch.submit_next_level_group(C(2), *prepared, cfg, {}, {}, host_inputs());
+        EXPECT_EQ(S(group.task_slot).state.load(), TaskState::PENDING);
+        EXPECT_EQ(allocator.heap_top(0), before);
+    }
+}
+
 TEST_F(OrchestratorFixture, SharedTemplateRejectsReadOnlyInoutBeforeDispatch) {
     auto tensor = single_tensor_args(22, TensorArgType::INPUT).tensor(0);
     tensor.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
@@ -556,6 +713,21 @@ TEST_F(GroupTemplatePoolTest, FailedPayloadReservationLeavesTheMailboxUntouched)
     EXPECT_EQ(mailbox, before);
     EXPECT_NO_THROW(manager.check_control_payloads_retired());
     manager.stop();
+}
+
+TEST_F(OrchestratorFixture, FailedTemplateReservationReleasesHostSnapshotSlot) {
+    uint8_t value = 7;
+    GroupTaskArgs plan;
+    plan.tensors.push_back({{host_byte(value)}, false, TensorArgType::INPUT, std::nullopt, 0, 0, "source"});
+    const auto prepared = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    ReservationProbe probe(1);
+    EXPECT_THROW(orch.submit_next_level_group(C(1), *prepared, cfg, {}, {}, host_inputs()), std::runtime_error);
+    EXPECT_EQ(probe.attempts, 1);
+    ASSERT_NE(probe.path.find("sp-9a805ff1-g-"), std::string::npos);
+    EXPECT_EQ(::access(probe.path.c_str(), F_OK), -1);
+    EXPECT_EQ(errno, ENOENT);
+    EXPECT_EQ(allocator.active_count(), 0);
 }
 #endif
 

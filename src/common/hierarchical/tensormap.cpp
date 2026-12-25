@@ -29,24 +29,45 @@ void TensorMap::lookup_locked(
     auto it = run->second.find(key);
     if (it == run->second.end()) return;
     for (const Entry &entry : it->second) {
-        if (tensor_overlap(view, entry.view) != TensorOverlap::NONE) out.push_back(entry.producer);
+        if (!entry.no_dep && tensor_overlap(view, entry.view) != TensorOverlap::NONE) out.push_back(entry.producer);
+    }
+}
+
+void TensorMap::lookup_host_writes(
+    RunId run_id, const CanonicalIdentity &id, TensorByteRange bytes, std::vector<TaskSlot> &out
+) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    drain_retirements();
+    auto run = writers_.find(run_id);
+    if (run == writers_.end()) return;
+    auto it = run->second.find(TensorKey::local_host(id));
+    if (it == run->second.end()) return;
+    for (const Entry &entry : it->second) {
+        if (bytes.overlaps(entry.view.range())) out.push_back(entry.producer);
     }
 }
 
 void TensorMap::insert(RunId run_id, TensorKey key, const TensorFootprint &view, TaskSlot producer) {
     std::lock_guard<std::mutex> lk(mu_);
     drain_retirements();
-    insert_locked(run_id, key, view, producer);
+    insert_locked(run_id, key, view, producer, false);
 }
 
-void TensorMap::insert_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, TaskSlot producer) {
+void TensorMap::insert_locked(
+    RunId run_id, const TensorKey &key, const TensorFootprint &view, TaskSlot producer, bool no_dep
+) {
     std::vector<Entry> &entries = writers_[run_id][key];
+    // A manually ordered write neither replaces nor is replaced by a DAG producer.
+    if (no_dep) {
+        entries.push_back(Entry{view, producer, true});
+        return;
+    }
     // A write leaves an earlier producer standing only for the bytes it does not reach, so an
     // entry it covers whole is dead and one it only reaches into is not. Dropping the latter too
     // would lose the dependency a consumer of those outside bytes must still take.
     size_t kept = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
-        if (tensor_overlap(view, entries[i].view) == TensorOverlap::COVERED) continue;
+        if (!entries[i].no_dep && tensor_overlap(view, entries[i].view) == TensorOverlap::COVERED) continue;
         entries[kept++] = entries[i];
     }
     entries.resize(kept);

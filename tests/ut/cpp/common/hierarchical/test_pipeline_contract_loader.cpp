@@ -48,7 +48,6 @@ public:
 
 PipelineContract program_contract() {
     return {
-        PTO_PIPELINE_CONTRACT_ABI_VERSION,
         6,
         2,
         {
@@ -111,13 +110,6 @@ TEST(PipelineContractLoader, MissingOrMisclassifiedStreamsRejectBeforeCreatingCo
         contract.resources[index].resource_class = PTO_PIPELINE_DELIVERED;
         expect_factory_admission(contract, 0, "host runtime returned a PipelineContract this build cannot accept");
     }
-}
-
-TEST(PipelineContractLoader, MissingPerCallDirectionSupportRejectsBeforeCreatingContext) {
-    auto contract = program_contract();
-    contract.abi_version = 2;
-    EXPECT_FALSE(is_valid_pipeline_contract(&contract));
-    expect_factory_admission(contract, 0, "host runtime returned a PipelineContract this build cannot accept");
 }
 
 TEST(PipelineContractLoader, LegalProgramDeclarationReachesRealFactoryCall) {

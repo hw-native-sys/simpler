@@ -36,7 +36,6 @@ static_assert(
 // one scratch region, and the two execution handles.
 PipelineContract accepted_contract() {
     PipelineContract c{};
-    c.abi_version = PTO_PIPELINE_CONTRACT_ABI_VERSION;
     c.resource_count = 4;
     c.pipeline_depth = 1;
     c.resources[0] = {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, 0};
@@ -58,14 +57,6 @@ TEST(PipelineContract, AcceptsAnEmptyResourceList) {
     PipelineContract c = accepted_contract();
     c.resource_count = 0;
     EXPECT_TRUE(is_valid_pipeline_contract(&c));
-}
-
-TEST(PipelineContract, RejectsAnotherAbiVersion) {
-    PipelineContract c = accepted_contract();
-    c.abi_version = PTO_PIPELINE_CONTRACT_ABI_VERSION + 1;
-    EXPECT_FALSE(is_valid_pipeline_contract(&c));
-    c.abi_version = 0;
-    EXPECT_FALSE(is_valid_pipeline_contract(&c));
 }
 
 TEST(PipelineContract, AcceptsPooledHeapAndRuntimeImage) {
@@ -156,7 +147,6 @@ TEST(PipelineContract, RejectsAResourceCountPastTheFilledEntries) {
     for (uint32_t filled :
          {static_cast<uint32_t>(PTO_PIPELINE_GM_HEAP), static_cast<uint32_t>(PTO_PIPELINE_TASK_ARGS)}) {
         PipelineContract c{};
-        c.abi_version = PTO_PIPELINE_CONTRACT_ABI_VERSION;
         c.pipeline_depth = 1;
         c.resources[0] = {filled, PTO_PIPELINE_DELIVERED, 0};
 
@@ -177,7 +167,6 @@ TEST(PipelineContract, AcceptsARepeatedKind) {
 
 TEST(PipelineContract, AcceptsEveryKindOnce) {
     PipelineContract c{};
-    c.abi_version = PTO_PIPELINE_CONTRACT_ABI_VERSION;
     c.pipeline_depth = 1;
     c.resource_count = PTO_PIPELINE_AICORE_STREAM;
     for (uint32_t kind = PTO_PIPELINE_GM_HEAP; kind <= PTO_PIPELINE_AICORE_STREAM; ++kind) {
@@ -190,7 +179,7 @@ TEST(PipelineContract, AcceptsEveryKindOnce) {
 // can live beside a per-run delivered one. The old equal-copy-count rule
 // described one bank carrying all three, not region-granular selection.
 TEST(PipelineContract, AcceptsArenaKindsThatDisagreeOnCopyCount) {
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 2, 2, {}};
+    PipelineContract c{2, 2, {}};
     c.resources[0] = {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, 0};
     c.resources[1] = {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_DELIVERED, 0};
     ASSERT_TRUE(is_valid_pipeline_contract(&c));
@@ -209,7 +198,7 @@ TEST(PipelineContract, AcceptsArenaKindsThatDisagreeOnCopyCount) {
 // Each region's own class selects its bank; a missing kind names no region and
 // keeps bank zero.
 TEST(PipelineContract, SelectsEachArenaBankFromItsOwnClass) {
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 3, 4, {}};
+    PipelineContract c{3, 4, {}};
     c.resources[0] = {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, 0};
     c.resources[1] = {PTO_PIPELINE_GM_SM, PTO_PIPELINE_DELIVERED, 0};
     c.resources[2] = {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_DELIVERED, 0};
@@ -223,7 +212,7 @@ TEST(PipelineContract, SelectsEachArenaBankFromItsOwnClass) {
 }
 
 TEST(PipelineContract, MissingArenaKindKeepsBankZero) {
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 2, 4, {}};
+    PipelineContract c{2, 4, {}};
     c.resources[0] = {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_DELIVERED, 0};
     c.resources[1] = {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_DELIVERED, 0};
     ASSERT_TRUE(is_valid_pipeline_contract(&c));
@@ -237,7 +226,7 @@ TEST(PipelineContract, MissingArenaKindKeepsBankZero) {
 // A stream or a reported region is not an arena region: it has no bank to
 // select for `setup_static_arena`.
 TEST(PipelineContract, RejectsArenaKindWithNonArenaClass) {
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 1, 2, {}};
+    PipelineContract c{1, 2, {}};
     c.resources[0] = {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_REPORTED, 0};
     ASSERT_TRUE(is_valid_pipeline_contract(&c));
     EXPECT_FALSE(has_serviceable_arena_topology(c));
@@ -249,7 +238,7 @@ TEST(PipelineContract, RejectsArenaKindWithNonArenaClass) {
 // Only the first entry of a kind is ever read, so a second one is a silent
 // misdeclaration for the kinds that select a bank.
 TEST(PipelineContract, RejectsARepeatedArenaKind) {
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 2, 2, {}};
+    PipelineContract c{2, 2, {}};
     c.resources[0] = {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_DELIVERED, 0};
     c.resources[1] = {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_DELIVERED, 0};
     ASSERT_TRUE(is_valid_pipeline_contract(&c));
@@ -258,7 +247,7 @@ TEST(PipelineContract, RejectsARepeatedArenaKind) {
 
 // A repeated stream kind still selects nothing, so it stays legal.
 TEST(PipelineContract, AcceptsARepeatedNonArenaKind) {
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 2, 2, {}};
+    PipelineContract c{2, 2, {}};
     c.resources[0] = {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0};
     c.resources[1] = {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0};
     ASSERT_TRUE(is_valid_pipeline_contract(&c));
@@ -266,7 +255,7 @@ TEST(PipelineContract, AcceptsARepeatedNonArenaKind) {
 }
 
 PipelineContract kernel_contract() {
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 6, 2, {}};
+    PipelineContract c{6, 2, {}};
     for (uint32_t kind = PTO_PIPELINE_GM_HEAP; kind <= PTO_PIPELINE_RUNTIME_IMAGE; ++kind) {
         c.resources[kind - 1] = {kind, PTO_PIPELINE_SCRATCH, 4096};
     }
@@ -294,7 +283,7 @@ TEST(PipelineContract, KernelByteRulesAreModeSpecific) {
 
 TEST(PipelineContract, KernelPerRunImagesMayBeSizedAtBind) {
     constexpr uint32_t kDeclaredDepth = 3;
-    PipelineContract c{PTO_PIPELINE_CONTRACT_ABI_VERSION, 4, kDeclaredDepth, {}};
+    PipelineContract c{4, kDeclaredDepth, {}};
     c.resources[0] = {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_DELIVERED, 0};
     c.resources[1] = {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_DELIVERED, 0};
     c.resources[2] = {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0};
@@ -376,7 +365,6 @@ TEST(PipelineContract, StreamServiceabilityDoesNotChangeStructuralRules) {
 
 TEST(PipelineContract, CommonKernelAdmissionDoesNotRequireTmrResourceSet) {
     const PipelineContract c{
-        PTO_PIPELINE_CONTRACT_ABI_VERSION,
         4,
         1,
         {

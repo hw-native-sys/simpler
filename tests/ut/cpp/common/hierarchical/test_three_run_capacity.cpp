@@ -183,7 +183,7 @@ void prime_worker(ChipWorker &worker, uint32_t depth) {
     g_finalize_fails_slot = kNoFailingSlot;
     g_releases.clear();
     worker.initialized_ = true;
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, depth, {}};
+    worker.pipeline_contract_ = {0, depth, {}};
     // One generation per granted set, as `init` sizes it: an unsized filter has no entry for
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.
