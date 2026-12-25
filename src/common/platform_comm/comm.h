@@ -216,7 +216,11 @@ void comm_bind_sdma_workspace(CommHandle h, const void *owner);
  *                       HCCL operations like HcclBarrier.  Sim backend
  *                       ignores it.
  * @param rootinfo_path  Filesystem path used to exchange root info between
- *                       ranks (rank 0 writes, others read).
+ *                       ranks (rank 0 writes, others read). For multi-rank
+ *                       A2/A3 teardown, all ranks must be able to create
+ *                       markers in the same local directory and map rank
+ *                       0's arrival marker with read/write MAP_SHARED
+ *                       access. Do not truncate the marker while mapped.
  * @return Opaque handle, or NULL on failure.
  */
 CommHandle comm_init(int rank, int nranks, void *stream, const char *rootinfo_path);
@@ -509,6 +513,14 @@ int comm_global_domain_unmap(uint64_t domain_id);
  * Synchronize all ranks.
  *
  * Blocks until every rank in the communicator has called comm_barrier().
+ * Onboard A2/A3 and A5 also restore the caller's ACL context and confirm
+ * barrier completion on the caller's stream before returning success.
+ * A2/A3 also checks stream completion after a failed HCCL submission
+ * before returning the original submission error.
+ * If context restoration or stream synchronization fails, A2/A3 returns
+ * COMM_RECLAMATION_UNCONFIRMED and A5 returns the original ACL error.
+ * COMM_RECLAMATION_UNCONFIRMED forbids further use or destruction of the
+ * communicator and requires retaining its stream, device context and runtime.
  *
  * @param h  Handle from comm_init().
  * @return 0 on success, non-zero on failure.

@@ -80,7 +80,7 @@ class _RankProcessCase:
     def put(self, result):
         self.results.put(result)
 
-    def rank_entry(self, rank, nranks, device_id, bins, rootinfo_path, result_queue):
+    def rank_entry(self, rank, nranks, device_id, bins, rootinfo_path, result_queue, platform):
         with self.entered_counts.get_lock():
             self.entered_counts[rank] += 1
         if self.ignore_term:
@@ -361,8 +361,10 @@ def test_unconfirmed_reap_keeps_rootinfo_and_original_failure(rank_case, capsys)
     assert "controlled reap proof failure" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("fail_copy", (False, True))
-def test_rank_entry_flushes_native_boundaries_without_changing_result(monkeypatch, capsys, fail_copy):
+@pytest.mark.parametrize(
+    ("platform", "failure"), [("a2a3", None), ("a2a3", "memcpy"), ("a2a3", "barrier"), ("a5", "barrier")]
+)
+def test_rank_entry_flushes_native_boundaries_without_changing_result(monkeypatch, capsys, platform, failure):
     class RecordingStderr(io.StringIO):
         def __init__(self):
             super().__init__()
@@ -393,7 +395,7 @@ def test_rank_entry_flushes_native_boundaries_without_changing_result(monkeypatc
 
         def copy_from(self, destination, source, size):
             assert stderr.flushed.endswith("phase=memcpy rootinfo=owned-rootinfo] before\n")
-            if fail_copy:
+            if failure == "memcpy":
                 raise RuntimeError("controlled native copy failure")
             context = comm_test._CommContext()
             context.rankId = 0
@@ -404,7 +406,8 @@ def test_rank_entry_flushes_native_boundaries_without_changing_result(monkeypatc
             ctypes.memmove(destination, ctypes.addressof(context), size)
 
         def comm_barrier(self, comm):
-            pass
+            if failure == "barrier":
+                raise RuntimeError("controlled barrier failure")
 
         def comm_destroy(self, comm):
             pass
@@ -417,28 +420,33 @@ def test_rank_entry_flushes_native_boundaries_without_changing_result(monkeypatc
     monkeypatch.setitem(sys.modules, interface.__name__, interface)
     results = mp.get_context("fork").Queue()
     try:
-        comm_test._rank_entry(0, 2, 5, {}, "owned-rootinfo", results)
+        comm_test._rank_entry(0, 2, 5, {}, "owned-rootinfo", results, platform)
         result = results.get(timeout=5)
     finally:
         results.close()
         results.join_thread()
     lines = stderr.getvalue().splitlines()
     phases = ["create", "init", "comm_init", "alloc", "query_base", "query_size", "memcpy"]
-    if not fail_copy:
-        phases += ["barrier", "destroy", "finalize"]
+    if failure != "memcpy":
+        phases.append("barrier")
+    if failure is None or platform == "a5":
+        phases += ["destroy", "finalize"]
     assert len(lines) == 2 * len(phases)
     for i, phase in enumerate(phases):
         prefix = f"[comm-lifecycle pid={os.getpid()} rank=0 device=5 phase={phase} rootinfo=owned-rootinfo]"
         assert lines[2 * i] == prefix + " before"
-        expected = " failed" if fail_copy and phase == "memcpy" else " after"
+        expected = " failed" if phase == failure else " after"
         assert lines[2 * i + 1] == prefix + expected
-    assert result["ok"] is not fail_copy
-    if fail_copy:
-        assert result["stage"] == "memcpy"
+    assert result["ok"] == (failure is None or platform == "a5")
+    if failure == "memcpy":
+        assert result["stage"] == failure
         assert "controlled native copy failure" in result["error"]
+    elif failure == "barrier" and platform == "a2a3":
+        assert result["stage"] == "barrier"
+        assert "controlled barrier failure" in result["error"]
     else:
         assert result["stage"] == "finalize"
-        assert result["barrier_ok"] is True
+        assert result["barrier_ok"] == (failure is None)
         assert result["peer_windows"] == [0x2000, 0x3000]
 
 

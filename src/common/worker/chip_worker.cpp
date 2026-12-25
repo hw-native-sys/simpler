@@ -2930,12 +2930,19 @@ bool ChipWorker::host_ddr_mapping_supported() const noexcept {
            runtime_module_->optional<void *>("host_ddr_unmap_ctx") != nullptr;
 }
 
+void ChipWorker::validate_new_memory_request() const {
+    if (!initialized_) throw std::runtime_error("ChipWorker not initialized; call init() first");
+    // A caller may still hold a window address. Keep cleanup and in-flight completion paths available.
+    if (comm_cleanup_unconfirmed_) require_comm_cleanup_confirmed();
+    validate_execution_context();
+}
+
 uint64_t ChipWorker::map_host_ddr(uint64_t host, uint64_t bytes) {
     if (!initialized_ || !host_ddr_mapping_supported())
         throw std::runtime_error("Host mapping requires an initialized onboard runtime with Host mapping support");
     if (!host || !bytes || host > UINT64_MAX - bytes)
         throw std::invalid_argument("Host mapping requires a nonempty address range");
-    validate_execution_context();
+    validate_new_memory_request();
     std::lock_guard<std::mutex> lock(host_ddr_mutex_);
     auto [it, inserted] = host_ddr_mappings_.try_emplace(host, HostDdrMapping{bytes});
     if (!inserted) {
@@ -2972,10 +2979,7 @@ void ChipWorker::unmap_host_ddr(uint64_t host) {
 }
 
 uint64_t ChipWorker::malloc(size_t size) {
-    if (!initialized_) {
-        throw std::runtime_error("ChipWorker not initialized; call init() first");
-    }
-    validate_execution_context();
+    validate_new_memory_request();
     if (has_fixed_memory_windows())
         throw UnsupportedRuntimeOperation("fixed-memory platform: use get_base_addr() instead of malloc()");
     void *ptr = device_malloc_ctx_fn_(device_ctx_, size);
@@ -2996,7 +3000,7 @@ void ChipWorker::adopt_shared_buffer(
     if (!supports_shareable_storage()) {
         throw std::runtime_error("shared allocation adoption requires an initialized onboard program owner");
     }
-    validate_execution_context();
+    validate_new_memory_request();
     std::lock_guard<std::mutex> lock(pending_storage_mu_);
     auto adopt = runtime_module_->required<decltype(&device_adopt_caller_buffer_ctx)>("device_adopt_caller_buffer_ctx");
     const int status =
@@ -3085,10 +3089,7 @@ void ChipWorker::release_caller_device_borrow(uint64_t borrow_id, bool keep) noe
 }
 
 void ChipWorker::copy_to(uint64_t dst, uint64_t src, size_t size) {
-    if (!initialized_) {
-        throw std::runtime_error("ChipWorker not initialized; call init() first");
-    }
-    validate_execution_context();
+    validate_new_memory_request();
     int rc =
         copy_to_device_ctx_fn_(device_ctx_, reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), size);
     if (rc != 0) {
@@ -3097,10 +3098,7 @@ void ChipWorker::copy_to(uint64_t dst, uint64_t src, size_t size) {
 }
 
 void ChipWorker::copy_from(uint64_t dst, uint64_t src, size_t size) {
-    if (!initialized_) {
-        throw std::runtime_error("ChipWorker not initialized; call init() first");
-    }
-    validate_execution_context();
+    validate_new_memory_request();
     int rc =
         copy_from_device_ctx_fn_(device_ctx_, reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), size);
     if (rc != 0) {
@@ -3126,6 +3124,7 @@ uint64_t ChipWorker::comm_alloc_windows(uint64_t comm_handle, size_t win_size) {
     comm_join_unsupported_ = true;
     advance_comm_join_generation();
     int rc = comm_alloc_windows_fn_(reinterpret_cast<void *>(comm_handle), win_size, &device_ctx);
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (rc != 0) {
         throw std::runtime_error("comm_alloc_windows failed with code " + std::to_string(rc));
     }
@@ -3182,6 +3181,7 @@ uint64_t ChipWorker::comm_derive_context(
         reinterpret_cast<void *>(comm_handle), rank_ids.data(), rank_ids.size(), domain_rank, window_offset,
         window_size, &device_ctx
     );
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (rc != 0) {
         throw std::runtime_error("comm_derive_context failed with code " + std::to_string(rc));
     }
@@ -3787,6 +3787,7 @@ void ChipWorker::comm_global_domain_unmap(uint64_t domain_id) {
 void ChipWorker::comm_barrier(uint64_t comm_handle) {
     require_comm_cleanup_confirmed();
     int rc = comm_barrier_fn_(reinterpret_cast<void *>(comm_handle));
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (rc != 0) {
         throw std::runtime_error("comm_barrier failed with code " + std::to_string(rc));
     }
