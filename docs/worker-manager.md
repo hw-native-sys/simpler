@@ -25,52 +25,11 @@ For where dispatched tasks come from, see [scheduler.md](scheduler.md).
 
 ## 1. `WorkerManager`
 
-```cpp
-class WorkerManager {
-public:
-    // Registration (before init). `granted_sets` sizes the endpoint's run-state
-    // table; request frames have a separate fixed count. `mailbox_bytes` is the
-    // extent the caller mapped, checked against the grant before the entry is
-    // installed.
-    void add_next_level(void *mailbox, size_t mailbox_bytes,
-                        int child_pid = -1,
-                        uint32_t granted_sets = 1);
-    void add_next_level_at(int32_t worker_id, void *mailbox,
-                           size_t mailbox_bytes, int child_pid = -1,
-                           uint32_t granted_sets = 1);
-    void add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
-    void add_sub(void *mailbox, size_t mailbox_bytes, int child_pid = -1);
-
-    // Lifecycle
-    void start(Ring *ring, OnCompleteFn on_complete,
-               OnAcceptFn on_accept);              // creates all endpoint lanes
-    void stop_workers();                            // marks lanes stopping
-    void stop();
-
-    // Scheduler API
-    void progress();
-    WorkerThread *get_worker_by_id(WorkerType type, int32_t worker_id) const;
-    std::vector<int32_t> next_level_worker_ids() const;
-    WorkerThread *pick_idle_sub_excluding(
-        const std::vector<WorkerThread *> &exclude) const;
-
-private:
-    struct LocalNextLevelEntry {
-        int32_t worker_id;
-        void *mailbox;
-        int child_pid;
-        uint32_t granted_sets;
-    };
-    struct LocalSubEntry {
-        void *mailbox;
-        int child_pid;
-    };
-    std::vector<LocalNextLevelEntry> next_level_entries_;
-    std::vector<LocalSubEntry> sub_entries_;
-    std::vector<std::unique_ptr<WorkerThread>> next_level_threads_;
-    std::vector<std::unique_ptr<WorkerThread>> sub_threads_;
-};
-```
+`WorkerManager::start` binds the parent Ring and the callbacks for
+staging, acceptance, physical END and terminal delivery. The Scheduler
+calls `progress()` to advance the lanes. Stable worker IDs select targets
+through `get_worker_by_id`. See the
+[manager interface](../src/common/hierarchical/worker_manager.h).
 
 The root assigns logical NEXT_LEVEL IDs. Both local mailboxes and Direct MPI
 route each ID to the matching child endpoint.
@@ -103,55 +62,28 @@ endpoint, per forked child), but it does not own a thread or dispatch queue.
 The single Scheduler thread submits work and owns activation, acceptance,
 completion, and shutdown progress across every lane.
 
-```cpp
-struct WorkerDispatch {
-    TaskSlot task_slot;
-    int32_t  group_index = 0;    // 0 for non-group; 0..N-1 for group members
-    uint64_t dispatch_id = 0;    // assigned by WorkerThread on submission
-    bool prepare_only = false;   // stage for the FIFO successor
-};
+`WorkerDispatch` identifies a task slot and a member index. Each lane
+assigns a dispatch ID before submission. The endpoint reads the slot's
+run ID, lease, callable, configuration and arguments. The mailbox frame
+names a run-state entry by index and generation. This entry retains the
+dispatch identity after the frame is reusable.
 
-class WorkerThread {
-public:
-    void start(Ring *ring,
-               const std::function<void(WorkerCompletion)> &on_complete,
-               const std::function<void(WorkerDispatch)> &on_accept,
-               std::unique_ptr<WorkerEndpoint> endpoint);
-    void stop();
-    void dispatch(WorkerDispatch d);          // submit on the active lane
-    void dispatch_prepared(WorkerDispatch d); // submit on the staged lane
-    bool activate_prepared(RunId run_id);
-    void progress();                          // called only by Scheduler
-    bool idle() const;                        // active lane is free
-    bool can_stage() const;                   // capacity for a staged dispatch
-    bool busy() const;                        // some lane owns work
-    const WorkerEndpointCaps &caps() const;
-    int32_t worker_id() const;
+| Event | Scheduler action |
+| ----- | ---------------- |
+| FRAME_STAGED | Record the preparation disposition. Count a chip toward its Group's preparation barrier once it reports NATIVE_PREPARED. |
+| ACCEPTED | Mark this dispatch as accepted into the native queue. The next Group still needs room on each target. |
+| ENDED | Return execution capacity once. Host results can still be pending. |
+| COMPLETED | Settle the member's outcome and any remaining execution credit. The Scheduler aggregates Group results and propagates failures. |
 
-private:
-    Ring *ring_;                       // reads slot state via ring->slot_state(id)
-    std::unique_ptr<WorkerEndpoint> endpoint_;
-    std::atomic<uint32_t> inflight_;            // awaiting terminal delivery
-    std::atomic<uint32_t> execution_inflight_;  // using execution capacity
-    std::vector<LaneState> lanes_;              // active and staged identities
-};
-```
+An endpoint with only a terminal report returns its execution capacity
+at that point. A route failure with unconfirmed execution stops dispatch
+and retains the affected run's resources for teardown.
 
-Every endpoint is progress-driven: Scheduler submission publishes work,
-forwards a latched activation when supported, and polls monotonic
-`FRAME_STAGED`, `ACCEPTED`, and `COMPLETED` events. The lanes retain each task's identity and preparation disposition.
-`execution_inflight_` tracks physical execution capacity. `inflight_` tracks
-tasks awaiting final delivery. The Python facade starts the child loops
-in `python/simpler/worker.py`.
-
-`WorkerDispatch` begins with `{task_slot, group_index}`. `WorkerThread` assigns
-`dispatch_id` under the lane lock before endpoint submission and sets
-`prepare_only` for staged successors awaiting activation. A submission
-failure terminalizes that identity exactly once. The endpoint reads the
-run ID, lease, callable, config and argument source from
-`ring->slot_state(task_slot)`. The request frame
-names a run-state entry by index and generation. The entry holds the dispatch
-identity through completion, even after the frame has been reused.
+A local Group publication error stops further members immediately. A
+rejected member with no published frame fails locally. If the endpoint
+already owns the frame, it reports the error synchronously to the
+Scheduler and still owes a terminal event. This preserves the lane's
+capacity accounting during peer cancellation.
 
 The endpoint reserves one active lane and sizes its staging capacity
 from the endpoint grant.
@@ -312,8 +244,10 @@ successor: IDLE -> PREPARE_READY -> FRAME_STAGED -> ACTIVATE
 `FRAME_STAGED` means that the child validated the dispatch, resolved the
 callable and retained an immutable snapshot. The child reports whether
 it could prepare a native run. An entry marked `NATIVE_PREPARED` may
-receive early activation if the orchestrator authorizes its entire FIFO
-prefix. A validated-only entry waits for ordinary head activation.
+receive early activation if the Scheduler authorizes its FIFO prefix.
+A validated-only CHIP entry waits for native preparation. A nested
+orchestration callback can activate after validation to build the run
+whose chip tasks will report their own preparation.
 
 A local multi-chip group stages even on direct dispatch. Each chip
 can run Host orchestration as soon as its request arrives. The parent
@@ -566,11 +500,11 @@ fork across many dispatches.
 
 ### 5.2 Why slot pool on parent heap, not shm?
 
-The scheduling state (TaskSlotState.fanin_count, fanout_consumers,
-fanout_mu) is parent-only — Scheduler and Orchestrator read/write it, but
-children never do. Putting the slot in shm would force cross-process atomics
-and shm-safe containers for no benefit. See
-[task-flow.md](task-flow.md) §11 for full rationale.
+The builder fills a parent slot and transfers it to the Scheduler by
+command. The Scheduler alone attaches dependencies and updates published
+execution state. Endpoint progress uses the prepared payload and a
+per-member preparation counter. Children see the mailbox and any shared
+payload, never the parent's DAG. See [task-flow.md](task-flow.md) §11.
 
 ### 5.3 Why one progress owner for every child?
 
