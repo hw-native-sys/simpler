@@ -330,6 +330,39 @@ FakeHostApi *g_fake = nullptr;
 OrchContext *g_orch_runtime = nullptr;
 void capture_orch_bind(OrchContext *ctx) { g_orch_runtime = ctx; }
 void set_outer_bucket(uint64_t bucket) { g_orch_runtime->ops->set_outer_calendar_hash(g_orch_runtime, bucket); }
+void early_resolve_graph_chain_orch_entry(const ChipTaskArgs &) {
+    ++g_fake->orchestration_count;
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    GraphTaskArgs boundary;
+    auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    boundary.add_input(input);
+    auto graph = orch.graph_begin(0x544, boundary);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+    simpler::hbg::Tensor cur = graph.params->tensor(0).ref();
+    TensorCreateInfo outputs[4] = {
+        TensorCreateInfo(shape, 1, DataType::UINT32),
+        TensorCreateInfo(shape, 1, DataType::UINT32),
+        TensorCreateInfo(shape, 1, DataType::UINT32),
+        TensorCreateInfo(shape, 1, DataType::UINT32),
+    };
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    for (int i = 0; i < 4; ++i) {
+        CoreTaskArgs task;
+        task.add_input(cur);
+        task.add_output(outputs[i]);
+        task.set_allow_early_resolve(true);
+        TaskOutputTensors out = orch.submit_task(kernels, task);
+        ASSERT_TRUE(out.task_id().is_valid());
+        cur = out.get_ref(0);
+    }
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
 void recording_orch_entry(const ChipTaskArgs &) {
     ++g_fake->orchestration_count;
     auto &orch = *g_orch_runtime->orchestrator;
@@ -8105,6 +8138,43 @@ TEST_F(HbgCalendarStorageTest, SyncMixTrainingAndCacheHitLogsSelectedVariantAndR
 }
 
 #endif
+
+TEST_F(HbgBindLedgerTest, RecordedGraphHeapCompactionFollowsRuntimeEarlyDispatchPolicy) {
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    eps_ = {early_resolve_graph_chain_orch_entry, capture_orch_bind};
+
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
+    const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
+    const uint64_t entries[] = {0x1000};
+    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
+
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_GE(fake_.graph_image_bytes, sizeof(GraphImageHeader) + sizeof(Graph));
+    const auto *base = reinterpret_cast<const std::byte *>(fake_.graph_staging.data() + fake_.graph_image_offset);
+    GraphImageHeader framing{};
+    std::memcpy(&framing, base, sizeof(framing));
+    ASSERT_EQ(framing.magic, GRAPH_IMAGE_OBJECT_MAGIC);
+    ASSERT_EQ(framing.graph_key, 0x544u);
+    ASSERT_GE(framing.graph_image_bytes, sizeof(Graph));
+    ASSERT_GE(fake_.graph_image_bytes, sizeof(GraphImageHeader) + framing.graph_image_bytes);
+    const auto *recorded_graph = reinterpret_cast<const Graph *>(base + sizeof(GraphImageHeader));
+    ASSERT_EQ(framing.graph_image_bytes, recorded_graph->total_bytes);
+    ASSERT_EQ(recorded_graph->task_count, 4);
+#if __has_include("scheduler/wire_types.h")
+    EXPECT_EQ(recorded_graph->required_heap, 2u * PACKED_OUTPUT_ALIGN);
+#else
+    EXPECT_EQ(recorded_graph->required_heap, 4u * PACKED_OUTPUT_ALIGN);
+#endif
+    const auto *tasks = graph_image_array<GraphSubTask>(*recorded_graph, recorded_graph->off_sub_tasks, 4);
+    ASSERT_NE(tasks, nullptr);
+    for (int32_t i = 1; i < 4; ++i) {
+        EXPECT_NE(tasks[i].ed_flags & ED_FLAG_CANDIDATE, 0);
+    }
+}
 
 TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurrentRegistration) {
     Runtime runtime;

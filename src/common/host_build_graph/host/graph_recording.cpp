@@ -156,7 +156,7 @@ T *graph_image_section(std::byte *image, uint32_t offset) {
 // before changing those addresses, including tensors used only by a predicate.
 bool compact_graph_heap(
     const GraphRecording &recording, Graph &recorded_graph, GraphSubTask *tasks, uint64_t *sub_task_offsets,
-    simpler::hbg::TensorData *tensors, GraphPredicate *predicates
+    simpler::hbg::TensorData *tensors, GraphPredicate *predicates, bool respect_early_dispatch
 ) {
     using simpler::hbg::HeapBuffer;
     if (recorded_graph.required_heap == 0) return true;
@@ -214,7 +214,10 @@ bool compact_graph_heap(
     }
 
     uint64_t peak = 0;
-    if (!pack_graph_heap(buffers, fanins, ed_flags, peak)) return false;
+    if (!pack_graph_heap(
+            buffers, fanins, ed_flags, peak, simpler::hbg::kDefaultHeapPlannerMaxConflictChecks, respect_early_dispatch
+        ))
+        return false;
 
     visit_operands([&](simpler::hbg::TensorData &tensor, int32_t) {
         if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return true;
@@ -502,7 +505,9 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
 //
 // The calendar cache can key on the serialized image. Initialize alignment
 // gaps, struct padding and unused tensor dimensions before writing the fields.
-bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std::byte *image) {
+bool graph_pack_image(
+    const GraphRecording &recording, Graph recorded_graph, std::byte *image, bool respect_early_dispatch
+) {
     if (image == nullptr) return false;
     always_assert(
         reinterpret_cast<uintptr_t>(image) % GRAPH_IMAGE_OBJECT_ALIGN == 0 &&
@@ -642,7 +647,10 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         return false;
     }
     recorded_graph.required_heap = required_heap;
-    if (!compact_graph_heap(recording, recorded_graph, tasks, sub_task_offsets, tensors, predicates)) return false;
+    if (!compact_graph_heap(
+            recording, recorded_graph, tasks, sub_task_offsets, tensors, predicates, respect_early_dispatch
+        ))
+        return false;
     for (int32_t i = 0; i < recording.task_count; ++i)
         fanout_offsets[i + 1] += fanout_offsets[i];
     for (int32_t i = 0; i < recording.task_count; ++i) {

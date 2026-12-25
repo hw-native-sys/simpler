@@ -65,13 +65,13 @@ HeapBuffer *find_heap_buffer(std::vector<HeapBuffer> &buffers, uint64_t addr);
 const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint64_t addr);
 
 // Pack recorded Graph internal buffers using exact DAG completion order without
-// adding any dependencies. Respects early-dispatch verdicts carried in ed_flags.
-// Keep the original live buffer offsets when placement exhausts its check budget
-// or would grow the heap.
+// adding any dependencies. Respects early-dispatch verdicts carried in ed_flags
+// when respect_early_dispatch is true. Keep the original live buffer offsets
+// when placement exhausts its check budget or would grow the heap.
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
     const std::vector<uint8_t> &ed_flags, uint64_t &peak_out,
-    uint64_t max_conflict_checks = kDefaultHeapPlannerMaxConflictChecks
+    uint64_t max_conflict_checks = kDefaultHeapPlannerMaxConflictChecks, bool respect_early_dispatch = true
 );
 
 // Perform exact pure-DAG tensor-heap lifetime analysis and physical offset reuse on a
