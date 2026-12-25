@@ -35,9 +35,18 @@ struct Work {
     uint32_t group_count, pe_rank[PE_PER_CORE];
     SyncCondition block_join;
     bool started, execute, joined;
-    uint32_t tensor_count, scalar_count;
-    uint64_t tensors_offset;
-    // A calendar row carries kernel scalars or a Communication record, never both.
+    // Kernel and communication rows are mutually exclusive. Communication
+    // operands are compact transfers, never retained kernel Tensor arguments.
+    union {
+        uint32_t tensor_count;
+        uint32_t move_count;
+    };
+    uint32_t scalar_count;
+    union {
+        uint64_t tensors_offset;
+        uint64_t strides_offset;
+    };
+    // Kernel scalars or an array of Communication records.
     uint64_t parameters_offset;
 };
 static_assert(sizeof(Work) == 88 && std::is_standard_layout_v<Work> && std::is_trivially_copyable_v<Work>);

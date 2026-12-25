@@ -10,6 +10,7 @@
  */
 #include "device_runner.h"
 #include "dma_trace.h"
+#include "communication_records.h"
 #include "hardware_defaults.h"
 #include "barrier_trace.h"
 #include <cstdlib>
@@ -58,6 +59,9 @@ bool write_calendar(
     for (uint64_t i = 0; i < word_count; ++i) {
         if (words[i].role == WseSyncRole::COMPLETION) completions[words[i].task] = &words[i];
     }
+    const wse::CommunicationRecords records(descriptor);
+    std::ofstream plan(directory / "wse_plan.jsonl");
+    if (!records.write_plan(plan, descriptor) || !plan.flush()) return false;
     std::ofstream out(directory / "calendar.json");
     out << "{\"pe_start_ns\":" << pe_start_ns << ",\"cores\":[";
     for (uint32_t core = 0; core < descriptor.calendar_core_count; ++core) {
@@ -92,24 +96,36 @@ bool write_calendar(
                 out << ",\"sync_waits\":[";
                 const auto &node = nodes[row.task];
                 const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
+                const auto &block = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset)[row.block];
+                std::vector<WseWaitRef> arrival_waits;
                 bool first_sync = true;
-                for (uint32_t j = 0; j < node.wait_count; ++j) {
-                    if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY) continue;
-                    if (!completions[waits[j]]) return false;
-                    if (!first_sync) out << ',';
-                    first_sync = false;
-                    wse::write_sync_word(out, *completions[waits[j]]);
-                }
-                bool first_arrival = true;
-                for (uint32_t j = 0; j < node.wait_count; ++j) {
-                    const auto &producer = descriptor.communication(nodes[waits[j]]);
-                    if (producer.kind != WseCommKind::WRITE_WITH_NOTIFY) continue;
-                    if (first_arrival) out << "],\"arrival_waits\":[";
-                    else out << ',';
-                    first_arrival = false;
-                    out << "{\"task\":" << waits[j] << ",\"core\":" << producer.dst_core
-                        << ",\"counter\":" << producer.transfer.notify_address << ",\"target\":" << producer.target
-                        << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
+                auto visit = [&](WseWaitRef ref) {
+                    const auto &producer = records.tasks[ref.task];
+                    if (ref.arrival != UINT32_MAX) {
+                        arrival_waits.push_back(ref);
+                    } else if (!producer.arrivals.empty() && !completions[ref.task]) {
+                        for (uint32_t id = 0; id < producer.arrivals.size(); ++id)
+                            arrival_waits.push_back({ref.task, id});
+                    } else {
+                        if (!completions[ref.task]) return false;
+                        if (!first_sync) out << ',';
+                        first_sync = false;
+                        wse::write_sync_word(out, *completions[ref.task]);
+                    }
+                    return true;
+                };
+                auto refs = [&](const auto &owner) {
+                    const auto *list = reinterpret_cast<const WseWaitRef *>(base + owner.wait_refs_offset);
+                    for (uint32_t j = 0; j < owner.wait_ref_count; ++j)
+                        if (!visit(list[j])) return false;
+                    return true;
+                };
+                for (uint32_t j = 0; j < node.wait_count; ++j)
+                    if (!visit({waits[j], UINT32_MAX})) return false;
+                if (!refs(node) || !refs(block)) return false;
+                for (size_t j = 0; j < arrival_waits.size(); ++j) {
+                    out << (j ? "," : "],\"arrival_waits\":[");
+                    records.write_wait(out, arrival_waits[j]);
                 }
                 out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
             }
@@ -150,20 +166,29 @@ bool write_calendar(
     for (uint64_t ref = 0; ref < descriptor.graph.task_count; ++ref) {
         const auto &node = nodes[ref];
         if (!node.comm_index) continue;
-        const auto &comm = descriptor.communication(node);
-        if (!first_transfer) out << ',';
-        first_transfer = false;
-        const auto &t = comm.transfer;
-        const auto *block = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
-        const char *kind = comm.kind == WseCommKind::ALIAS      ? "alias" :
-                           comm.kind == WseCommKind::LOCAL_COPY ? "local_copy" :
-                                                                  "write_with_notify";
-        out << "{\"task\":" << ref << ",\"kind\":\"" << kind << "\",\"src_core\":" << block->core_id
-            << ",\"pe\":" << block->thread_pes[0] << ",\"dst_core\":" << comm.dst_core << ",\"src\":" << t.src
-            << ",\"dst\":" << t.dst << ",\"rows\":" << t.rows << ",\"row_bytes\":" << t.row_bytes
-            << ",\"src_pitch\":" << t.src_stride_bytes << ",\"dst_pitch\":" << t.dst_stride_bytes
-            << ",\"counter\":" << t.notify_address << ",\"generation\":" << comm.generation
-            << ",\"target\":" << comm.target << "}";
+        uint32_t offset = 0;
+        const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
+        for (uint32_t b = 0; b < node.block_plan_count; ++b) {
+            const auto *block = &blocks[b];
+            for (uint32_t m = 0; m < block->move_count; ++m) {
+                const auto &comm = descriptor.communication(node, offset++);
+                if (!first_transfer) out << ',';
+                first_transfer = false;
+                const auto &t = comm.transfer;
+
+                const char *kind = comm.kind == WseCommKind::ALIAS      ? "alias" :
+                                   comm.kind == WseCommKind::LOCAL_COPY ? "local_copy" :
+                                                                          "write_with_notify";
+                out << "{\"task\":" << ref << ",\"kind\":\"" << kind << "\",\"src_core\":" << block->core_id
+                    << ",\"pe\":" << block->thread_pes[0] << ",\"dst_core\":" << comm.dst_core << ",\"src\":" << t.src
+                    << ",\"dst\":" << t.dst << ",\"rows\":" << t.rows << ",\"row_bytes\":" << t.row_bytes
+                    << ",\"src_pitch\":" << t.src_stride_bytes << ",\"dst_pitch\":" << t.dst_stride_bytes
+                    << ",\"counter\":" << t.notify_address << ",\"generation\":" << comm.generation
+                    << ",\"block\":" << b << ",\"move\":" << m << ",\"arrival\":" << comm.arrival
+                    << ",\"previous\":" << comm.previous << ",\"previous_arrival\":" << comm.previous_arrival
+                    << ",\"target\":" << comm.target << "}";
+            }
+        }
     }
     out << "],\"groups\":[";
     const auto *groups = reinterpret_cast<const WseGroupPlan *>(base + descriptor.groups_offset);
@@ -258,14 +283,19 @@ static void record_dispatch(const WseGraphDescriptor &graph, uint64_t start) {
             for (uint32_t b = 0; b < node.block_plan_count; ++b)
                 kernels += blocks[b].thread_num;
         } else if (node.comm_index) {
-            const auto &plan = graph.communication(node);
-            if (plan.kind == WseCommKind::LOCAL_COPY) ++copies;
-            else if (plan.kind == WseCommKind::ALIAS) ++aliases;
-            else {
-                ++pushes;
-                requests += plan.transfer.rows;
-                bytes += plan.transfer.rows * plan.transfer.row_bytes;
-            }
+            const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
+            uint32_t offset = 0;
+            for (uint32_t b = 0; b < node.block_plan_count; ++b)
+                for (uint32_t m = 0; m < blocks[b].move_count; ++m) {
+                    const auto &plan = graph.communication(node, offset++);
+                    if (plan.kind == WseCommKind::LOCAL_COPY) ++copies;
+                    else if (plan.kind == WseCommKind::ALIAS) ++aliases;
+                    else {
+                        ++pushes;
+                        requests += plan.transfer.rows;
+                        bytes += plan.transfer.rows * plan.transfer.row_bytes;
+                    }
+                }
         }
     }
     wse_memory_dispatch(start, graph.expected_tasks, kernels, copies, aliases, pushes, requests, bytes);
@@ -677,7 +707,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         std::ofstream trace(std::filesystem::path(config.output_prefix) / "wse_events.jsonl");
         const auto &identity = active.prepared->identity;
-        const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor->nodes_address);
+        const wse::CommunicationRecords records(*descriptor);
         trace << "{\"dispatch_id\":" << identity.dispatch_id << ",\"slot\":" << identity.pipeline_slot
               << ",\"run_generation\":" << identity.generation << ",\"pe_start_ns\":" << pe_start_ns
               << ",\"expected_tasks\":" << active_run_->expected
@@ -699,11 +729,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
                       << ",\"task\":" << e.task << ",\"block\":" << e.block << ",\"value\":" << e.value;
                 if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
                     e.kind == WseEventKind::COMM_ARRIVED) {
-                    const auto &comm = descriptor->communication(nodes[e.task]);
-                    trace << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
-                          << ",\"target\":" << comm.target;
-                    if (e.kind != WseEventKind::COMM_ARRIVED)
-                        trace << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
+                    records.event(trace, e);
                 }
                 if (e.monotonic_ns) trace << ",\"monotonic_ns\":" << e.monotonic_ns;
                 trace << "}\n";

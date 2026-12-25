@@ -228,6 +228,8 @@ int main() {
     d.comm_offset = offsetof(Wire, transfer);
     d.comm_count = 1;
     wire.nodes[0].comm_index = 1;
+    wire.nodes[0].arrival_count = 1;
+    wire.blocks[0].move_count = 1;
     wire.transfer = {
         WseCommKind::WRITE_WITH_NOTIFY,
         1,

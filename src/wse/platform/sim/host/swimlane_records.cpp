@@ -10,6 +10,7 @@
  */
 #include "swimlane_records.h"
 #include "dma_trace.h"
+#include "communication_records.h"
 #include "calendar_sync_records.h"
 #include "host/raii_scope_guard.h"
 #include <atomic>
@@ -74,6 +75,21 @@ void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
         const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
         for (uint32_t j = 0; j < node.wait_count; ++j)
             out << (j ? "," : "") << waits[j];
+        bool first = true;
+        auto append = [&](const auto &owner, uint32_t b) {
+            const auto *refs = reinterpret_cast<const WseWaitRef *>(base + owner.wait_refs_offset);
+            for (uint32_t j = 0; j < owner.wait_ref_count; ++j) {
+                out << (first ? "],\"wait_refs\":[" : ",") << "{\"task\":" << refs[j].task;
+                first = false;
+                if (refs[j].arrival != UINT32_MAX) out << ",\"arrival\":" << refs[j].arrival;
+                if (b != UINT32_MAX) out << ",\"block\":" << b;
+                out << '}';
+            }
+        };
+        append(node, UINT32_MAX);
+        const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
+        for (uint32_t b = 0; b < node.block_plan_count; ++b)
+            append(blocks[b], b);
         out << "]}";
     }
 }
@@ -171,7 +187,7 @@ bool write_swimlane_records(
     out << "],\n\"pe_records\":[";
     bool first = true;
     const uint32_t lanes = cores * WSE_PE_PER_CORE;
-    const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
+    const CommunicationRecords comm_records(descriptor);
     for (uint32_t lane = 0; lane <= lanes + 1; ++lane) {
         uint64_t count = 0;
         const bool receiver = lane > lanes;
@@ -192,11 +208,7 @@ bool write_swimlane_records(
             else out << ",\"core_id\":" << e.core << ",\"pe_id\":" << e.pe;
             if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
                 e.kind == WseEventKind::COMM_ARRIVED) {
-                const auto &comm = descriptor.communication(nodes[e.task]);
-                out << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
-                    << ",\"target\":" << comm.target;
-                if (receiver) out << ",\"bytes\":" << e.value;
-                else out << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
+                comm_records.event(out, e);
             } else if (e.kind != WseEventKind::TASK_DONE) out << ",\"block_idx\":" << e.block;
             if (e.kind >= WseEventKind::READ_ROW && e.kind <= WseEventKind::RETIRE_ROW)
                 out << ",\"duration_ns\":" << e.value;

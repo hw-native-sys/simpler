@@ -242,10 +242,10 @@ payload for the dispatch. This lets a transfer-only graph export without
 inventing a kernel interval. Both detailed and summary exports check each
 dispatch separately. Missing expected observations fail coverage.
 
-An unrolled repeat into the same destination slice may set
+For a single transfer, an unrolled repeat to the same slice may set
 `WseCommSpec::previous_round` to the previous transfer's `task_id()`.
-This continues the counter and waits for prior readers. All other remote
-transfers receive separate counters. Use an ordinary tracked view for each
+This continues the counter and waits for prior readers. Other single-transfer
+calls receive separate counters for remote writes. Use an ordinary tracked view for each
 managed endpoint. Hand-written DMA must own separate counters, release its
 tickets before managed DMA uses the same PE, and finish producing its data
 before the compute kernel returns. A kernel's first DMA submission or
@@ -260,16 +260,64 @@ declares its scratch space as a graph tensor. The planner places the
 the scheduler's independent notification word. A deployment that already
 reserved all remaining SRAM cannot also allocate a separate pool there.
 
-At swimlane level 2 or higher, each remote transfer has a single visibility
-event on the destination Core's Receiver track. Each source DMA engine
-links its final payload write to that event, which then links to the PEs
+### Multiple deliveries in one communication task
+
+Rebuild WSE orchestration libraries for ABI v3.
+
+Use `WseCommTaskSpec` to submit several sending Blocks as one task. Each
+Block names the source Core and issuing PE. Its moves execute in declaration
+order. Use different Blocks for different input dependencies, even on the
+same PE. A PE still issues one calendar row at a time.
+
+In the following example each input holds 16 FP32 values. Core 0 sends the
+first half of a row and Core 36 sends the second. The pool on Core 72 must
+hold the 128-byte result and one four-byte notification word. The root has
+already called `rt_wse_bind_sram`.
+
+```cpp
+const uint32_t shape[]{32};
+auto row = rt_wse_tensor(72, TensorCreateInfo(shape, 1, DataType::FLOAT32));
+if (rt_is_fatal()) return;
+WseCommTaskSpec spec;
+const auto ready = spec.arrival(row);
+spec.copy(spec.block(0), args.tensor(0).ref(), row.slice(0, 0, 16), ready);
+spec.copy(spec.block(36), args.tensor(1).ref(), row.slice(0, 16, 32), ready);
+const auto result = rt_submit_wse_comm_task(spec);
+if (rt_is_fatal()) return;
+```
+
+Each arrival describes one or more destination views on one Core. Moves must
+cover those views exactly once. Only remote payload bytes contribute to the
+notification threshold. Local copies and in-place contributions also have to
+finish before the receiver can use the result.
+
+A reader declaring `add_input(row)` automatically waits for the corresponding
+arrival. Use `result.arrived(ready)` in the next launch's `arrivals` list
+for an explicit dependency, or `result.task_id()` to wait for all deliveries.
+An ordinary multi-Block compute invocation waits for the union of its inputs.
+Separate invocations can consume separate arrivals independently.
+
+Collective moves leave `previous_round` unset. The Host reuses a word only
+when existing dependencies order every new remote sender after the previous
+arrival and the cumulative byte count fits. Storage remains protected until
+its readers finish, including forwarding transfers.
+
+See the [two-receiver example](../../../tests/st/wse/host_build_graph/write_notify/collective/kernels/orchestration.cpp).
+With an output prefix, `wse_plan.jsonl` lists each task and its arrivals,
+`calendar.json` gives the per-Block waits and transfers, and
+`wse_events.jsonl` records submission, visibility and source ticket release.
+Use the task and arrival IDs to join one publication to all contributing
+segments. A single local copy or alias uses the ordinary task completion.
+
+At swimlane level 2 or higher, each remote arrival has one visibility event
+on the destination Core's Receiver track. Every contributing DMA links its
+final payload write to that event, which then links to the PEs
 that consume the data. In the five-task example, four requests share one
 1024-byte threshold and another request satisfies a 2048-byte threshold.
 Only PEs 2 and 3 run the consumer. Source ticket release is a separate event.
 
-Use `calendar.json` to check bound views and waits. Join the events in
-`wse_events.jsonl` to the DMA swimlane by issuing Core and request ID within
-one dispatch. The simulator records the final counter values in ascending
+Join the events in `wse_events.jsonl` to the DMA swimlane by issuing Core
+and request ID within one dispatch. The simulator records the final counter values in ascending
 address order in `wse_sram.json` after DMA drains. On successful completion,
 WSE matches the native pool locations to the allocations held by this run.
 It writes the pool identities and the reservations present at submission

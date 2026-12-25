@@ -43,6 +43,14 @@ inline bool tensor_span(const Tensor &tensor, uint64_t &address, uint64_t &bytes
     bytes = (last - tensor.start_offset + 1) * width;
     return true;
 }
+// A strided Tensor names its live rows, not the padding between them.
+inline bool matches_dma_view(const Tensor &v, uint64_t rows, uint64_t width, uint64_t pitch) {
+    if (v.is_contiguous) return true;
+    const uint64_t unit = get_element_size(v.dtype);
+    return v.ndims == 2 && v.strides[1] == 1 && rows == v.shapes[0] && width == v.shapes[1] * unit &&
+           pitch == v.strides[0] * unit;
+}
+
 // Both callers have checked that each pitched extent fits its Tensor.
 // Advance the earlier row until the two sorted sets intersect or one is exhausted.
 inline bool local_copy_overlaps(uint64_t src, uint64_t dst, const DmaTransfer &t) {

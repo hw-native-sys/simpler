@@ -19,6 +19,7 @@
 
 struct WseBlockArguments {
     WseBlockPlan plan{};
+    std::vector<WseWaitRef> waits;
     std::vector<simpler::hbg::Tensor> tensors;
     std::vector<uint64_t> scalars;
     std::vector<int32_t> scalar_parameters;
@@ -28,7 +29,10 @@ struct WseGroupDefinition {
     std::vector<wse::GroupEndpoint> members;
 };
 struct WseKernelLaunch {
-    WseCommPlan comm{};
+    std::vector<WseCommPlan> moves;
+    std::vector<WseWaitRef> waits;
+    uint32_t arrival_count{};
+    bool collective{};
     std::vector<uint32_t> groups;
     std::vector<WseBlockArguments> blocks;
 };
@@ -59,5 +63,7 @@ struct WseLaunchState {
 };
 
 namespace wse {
+void append_arrivals(std::vector<WseWaitRef> &, const std::vector<WseArrivalRef> &, const WseLaunchRecords &);
+void unique_waits(std::vector<WseWaitRef> &);
 void bind_ops(OrchContext *, WseOrchOps &, WseLaunchState &);
 }  // namespace wse

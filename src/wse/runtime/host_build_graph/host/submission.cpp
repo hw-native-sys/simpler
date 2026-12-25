@@ -167,7 +167,14 @@ TaskOutputTensors submit_impl(
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
-        if (comm) captured.comm = *comm;
+        if (comm) {
+            captured.moves.push_back(*comm);
+            captured.arrival_count = 1;
+        }
+        if (!launch.arrivals.empty()) {
+            if (!managed) throw std::invalid_argument("WSE arrival dependencies require graph pools");
+            wse::append_arrivals(captured.waits, launch.arrivals, state.launches);
+        }
         if (managed) {
             require_auto(ctx);
             if (args.predicate().op != PredicateOp::NONE || args.allow_early_resolve())
@@ -220,6 +227,7 @@ TaskOutputTensors submit_impl(
                 first_block = b;
             }
             block.plan.core_id = where.core_id;
+            block.plan.move_count = comm ? 1 : 0;
             block.plan.thread_num = where.thread_pes.empty() ? launch.thread_num : where.thread_pes.size();
             uint32_t mask = 0;
             for (uint32_t t = 0; t < block.plan.thread_num; ++t) {
@@ -268,7 +276,9 @@ TaskOutputTensors submit_impl(
                 }
             }
             if (managed && collect_accesses)
-                state.sram.track_block(*input, captured.comm, orch.task_allocator.active_count(), b, deps);
+                state.sram.track_block(
+                    *input, comm ? *comm : WseCommPlan{}, orch.task_allocator.active_count(), b, deps, captured.waits
+                );
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());
             block.scalar_parameters.assign(input->scalar_count(), -1);
@@ -287,6 +297,7 @@ TaskOutputTensors submit_impl(
             }
         }
         if (managed) {
+            wse::unique_waits(captured.waits);
             std::sort(deps.begin(), deps.end());
             deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
         }
@@ -363,6 +374,41 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
     return result;
 }
 
+uint32_t sram_owner(OrchContext *ctx, const simpler::hbg::Tensor &v) {
+    try {
+        return launch_state(ctx).sram.owner(v);
+    } catch (const std::exception &e) {
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+        return UINT32_MAX;
+    }
+}
+
+WseCommResult submit_collective(OrchContext *ctx, const WseCommTaskSpec &spec) {
+    auto &orch = *ctx->orchestrator;
+    try {
+        require_auto(ctx);
+        auto &state = launch_state(ctx);
+        WseKernelLaunch launch;
+        state.sram.collective(spec, launch, state.launches, orch.task_allocator.active_count());
+        CoreTaskArgs args;
+        args.launch_spec.set_block_num(launch.blocks.size());
+        const DepInputs controls{0, nullptr, nullptr, static_cast<int32_t>(spec.after.size()), spec.after.data()};
+        auto result = wse::submit_placed_task(&orch, INVALID_KERNEL_ID, args, controls);
+        if (orch.is_fatal() || !result.task_id().is_valid()) return {};
+        const auto count = launch.arrival_count;
+        std::lock_guard lock(state.launches_mutex);
+        state.launches.ordinary.emplace(result.task_id().local_id(), std::move(launch));
+        return {result.task_id(), count};
+    } catch (const std::exception &e) {
+        std::fprintf(
+            stderr, "WSE collective task %d rejected: %s\n", static_cast<int>(orch.task_allocator.active_count()),
+            e.what()
+        );
+        orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+        return {};
+    }
+}
+
 TaskOutputTensors submit_comm(OrchContext *ctx, const CoreTaskArgs &args, const WseCommSpec &spec) {
     try {
         require_auto(ctx);
@@ -391,6 +437,8 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     ops.define_group = define_group;
     ops.submit_wse = submit;
     ops.submit_comm = submit_comm;
+    ops.sram_owner = sram_owner;
+    ops.submit_collective = submit_collective;
     ops.bind_sram = bind_sram;
     ops.tensor = create_tensor;
     ops.launch_state = &state;

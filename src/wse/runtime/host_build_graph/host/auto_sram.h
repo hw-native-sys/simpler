@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "launch.h"
@@ -17,9 +18,11 @@
 #include "../common/launch_spec.h"
 
 struct WseLaunchRecords;
+struct WseKernelLaunch;
 
 namespace wse {
 struct SramView;
+class DeliveryOrder;
 // A logical root is identified by a bind-local key, never by its eventual SRAM slot.
 class AutoSram {
 public:
@@ -36,10 +39,15 @@ public:
     void bind(int32_t external_tensors);
     bool active() const { return !pools_.empty(); }
     simpler::hbg::Tensor create(uint32_t core, const TensorCreateInfo &info);
-    std::pair<uint32_t, WseCommPlan>
-    communication(const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records);
+    std::pair<uint32_t, WseCommPlan> communication(
+        const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records, bool collective = false
+    );
+    uint32_t owner(const simpler::hbg::Tensor &view) const;
+    void collective(const WseCommTaskSpec &, WseKernelLaunch &, const WseLaunchRecords &, int32_t task);
+    void allocate_counters(DeliveryOrder &, WseLaunchRecords &);
     void track_block(
-        const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, size_t block_id, std::vector<TaskId> &deps
+        const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, size_t block_id, std::vector<TaskId> &deps,
+        std::vector<WseWaitRef> &waits, uint32_t arrival = UINT32_MAX
     );
     void finalize(OrchestratorState &orch, WseLaunchRecords &records, int32_t count);
 
@@ -59,9 +67,19 @@ private:
         int32_t task, version;
         bool write, manual;
         size_t block;
+        uint32_t arrival{UINT32_MAX};
+        bool alias{};
+    };
+    struct Interval {
+        std::optional<Access> writer;
+        // In-place publication does not overwrite bytes. Sibling senders
+        // need the prior producer, even if the alias was declared first.
+        std::optional<Access> alias_origin;
+        std::vector<Access> readers;
     };
     struct OrderCheck {
-        int32_t before, after;
+        WseWaitRef before;
+        uint32_t after, block;
         uint64_t begin, end;
     };
     const std::vector<SramAllocation> &windows_;
@@ -72,12 +90,15 @@ private:
     int32_t pool_count_;
     std::map<uint32_t, Pool> pools_;
     std::map<uint64_t, Root> roots_;
-    std::map<uint64_t, std::vector<Access>> history_;
+    std::map<uint64_t, std::map<uint64_t, Interval>> history_;
+    std::vector<Access> external_transfers_;
     std::vector<OrderCheck> order_checks_;
     std::vector<Access> untracked_;
     std::map<uint64_t, uint32_t> next_round_;
     SramView resolve(const simpler::hbg::Tensor &tensor) const;
     bool external_input(uint64_t start, uint64_t bytes, bool write) const;
-    void access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps);
+    void access(
+        uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps, std::vector<WseWaitRef> &waits
+    );
 };
 }  // namespace wse
