@@ -25,8 +25,6 @@
 
 namespace {
 
-thread_local const Scheduler *current_scheduler = nullptr;
-
 bool is_failure(EndpointOutcome outcome) {
     return outcome == EndpointOutcome::TASK_FAILURE || outcome == EndpointOutcome::ENDPOINT_FAILURE;
 }
@@ -166,7 +164,9 @@ void Scheduler::stop() {
 // Endpoint completion callback
 // =============================================================================
 
-bool Scheduler::on_scheduler_thread() const noexcept { return current_scheduler == this; }
+bool Scheduler::on_scheduler_thread() const noexcept {
+    return scheduler_id_.load(std::memory_order_relaxed) == std::this_thread::get_id();
+}
 
 void Scheduler::worker_done(WorkerCompletion completion) {
     if (!on_scheduler_thread() && running()) {
@@ -344,7 +344,7 @@ void Scheduler::notify_ready() {
 // =============================================================================
 
 void Scheduler::run() {
-    current_scheduler = this;
+    scheduler_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
     if (cfg_.transport_progress) cfg_.transport_progress->scheduler_started();
     uint64_t observed_wake_generation = 0;
     std::deque<std::function<void()>> local;
@@ -456,7 +456,7 @@ void Scheduler::run() {
         if (cfg_.transport_progress) cfg_.transport_progress->post();
     }
     if (cfg_.transport_progress) cfg_.transport_progress->scheduler_stopped();
-    current_scheduler = nullptr;
+    scheduler_id_.store(std::thread::id{}, std::memory_order_relaxed);
 }
 
 // =============================================================================

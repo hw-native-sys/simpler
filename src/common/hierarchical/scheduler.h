@@ -191,6 +191,9 @@ private:
     uint64_t wake_generation_{0};
 
     std::thread sched_thread_;
+    // The loop publishes its own ID. Reading sched_thread_ during start or
+    // join would race the owner of the std::thread object.
+    std::atomic<std::thread::id> scheduler_id_{std::thread::id{}};
     enum class DispatchMode { RUNNING, CONTROL_ONLY, STOPPING };
     std::atomic<DispatchMode> dispatch_mode_{DispatchMode::RUNNING};
     std::atomic<bool> running_{false};
