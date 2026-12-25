@@ -130,8 +130,6 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
 
         def build_and_run(orch, _args, cfg):
             nonlocal domain_handle
-            if runtime == "host_build_graph":
-                cfg.outer_calendar_hash = 0
             domain = orch.allocate_domain(
                 name="global-tload-mixed-l3",
                 members=members,

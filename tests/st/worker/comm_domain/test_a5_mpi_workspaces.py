@@ -100,8 +100,6 @@ def test_native_mpi_host_mte(st_platform, st_device_ids, require_mpi, runtime):
         domains = []
 
         def read_peer(orch, _args, config):
-            if runtime == _HBG:
-                config.outer_calendar_hash = 0
             domain = orch.get_or_allocate_domain(
                 name="host_mte",
                 members=members,
