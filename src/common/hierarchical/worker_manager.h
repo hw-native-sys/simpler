@@ -1292,6 +1292,9 @@ public:
 
     bool any_busy() const;
     bool any_sub_busy() const;
+    bool mpi_sub_pool() const {
+        return !sub_threads_.empty() && sub_threads_.front()->caps().kind == WorkerEndpointKind::MPI_SUB;
+    }
     size_t cohort_prepare_worker_count() const;
     bool has_staged_run(RunId run_id) const;
     void cancel_staged_run(RunId run_id);
@@ -1376,6 +1379,8 @@ public:
     );
 
 private:
+    void validate_sub_transport(WorkerEndpointKind kind) const;
+
     GroupTemplatePool *templates_;
     struct LocalNextLevelEntry {
         int32_t worker_id{-1};

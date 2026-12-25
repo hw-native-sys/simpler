@@ -295,6 +295,8 @@ class _RankFailureDrain:
         self._peer: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self.requested = threading.Event()
+        # A failed rank exits without MPI_Finalize. MPI may still access a posted frame until process exit.
+        self.interrupted_transfer: tuple[object, object] | None = None
         self._on_failure: Callable[[], None] | None = None
         self._transport_error: Callable[[], str] | None = None
 

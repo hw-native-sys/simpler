@@ -55,6 +55,8 @@
 #include "ring.h"
 #include "mpi_direct_transport.h"
 #include "orchestrator.h"
+#include "remote_endpoint.h"
+#include "remote_wire.h"
 #include "types.h"
 #include "worker.h"
 #include "worker_manager.h"
@@ -338,6 +340,7 @@ inline void bind_worker(nb::module_ &m) {
     nb::exception<DeviceLeaseControlNotSent>(m, "_DeviceLeaseControlNotSent", PyExc_RuntimeError);
     nb::exception<DeviceLeaseReplyPending>(m, "_DeviceLeaseReplyPending", PyExc_RuntimeError);
     nb::exception<DeviceLeaseRejected>(m, "_DeviceLeaseRejected", PyExc_RuntimeError);
+    m.def("_sub_host_staging_bytes", &RemoteL3Endpoint::sub_host_staging_bytes);
     m.attr("_REMOTE_DEVICE_LEASE_RETRY") = remote_l3::DEVICE_LEASE_RETRY;
     m.attr("_REMOTE_FRAME_HEADER_BYTES") = remote_l3::FRAME_HEADER_BYTES;
     m.attr("_REMOTE_MAX_FRAME_PAYLOAD_BYTES") = remote_l3::MAX_FRAME_PAYLOAD_BYTES;

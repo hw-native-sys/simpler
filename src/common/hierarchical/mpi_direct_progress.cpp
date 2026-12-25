@@ -10,6 +10,7 @@
  */
 #include "mpi_direct_progress.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <thread>
@@ -127,8 +128,8 @@ void MpiDirectProgress::bootstrap(double timeout_s) {
 void MpiDirectProgress::drain(double timeout_s) {
     drive_until(timeout_s, "MPI shutdown drain", [this] {
         std::lock_guard lock(parent_mu_);
-        return sends_.empty() && shutdown_pending_.empty() && receive_ == MPI_REQUEST_NULL &&
-               hub_->pending_frame_bytes() == 0 && !parent_outbound_;
+        return sends_.empty() && shutdown_pending_.empty() && receive_count_ == 0 && hub_->pending_frame_bytes() == 0 &&
+               !parent_outbound_;
     });
 }
 
@@ -178,9 +179,10 @@ void MpiDirectProgress::post() noexcept {
     }
 }
 
-void MpiDirectProgress::handle_receive() {
-    const auto tag = static_cast<MpiDirectTag>(source_.MPI_TAG);
-    const auto source = source_.MPI_SOURCE;
+void MpiDirectProgress::handle_receive(Receive &frame) {
+    auto &bytes = frame.buffer();
+    const auto tag = static_cast<MpiDirectTag>(frame.source.MPI_TAG);
+    const auto source = frame.source.MPI_SOURCE;
     if (source == parent_rank_) {
         {
             std::lock_guard lock(parent_mu_);
@@ -189,38 +191,60 @@ void MpiDirectProgress::handle_receive() {
             // may arrive together when the preceding request retires.
             const size_t limit = tag == MpiDirectTag::HEALTH ? 1 : 2;
             if (inbound.size() >= limit) throw std::runtime_error("MPI parent sent overlapping commands");
-            inbound.emplace_back(static_cast<int>(tag), std::move(incoming_));
+            // A small parent command must not take the large child receive buffer with it.
+            if (bytes.size() < bytes.capacity() / 2) inbound.emplace_back(static_cast<int>(tag), bytes);
+            else inbound.emplace_back(static_cast<int>(tag), std::move(bytes));
         }
         parent_cv_.notify_all();
         return;
     }
     const auto shutdown = shutdown_pending_.find(source);
-    if (tag == MpiDirectTag::LIFECYCLE && shutdown != shutdown_pending_.end() && shutdown->second == incoming_) {
+    if (tag == MpiDirectTag::LIFECYCLE && shutdown != shutdown_pending_.end() && shutdown->second == bytes) {
         shutdown_pending_.erase(shutdown);
         return;
     }
-    hub_->deliver(source, tag, incoming_);
+    hub_->deliver_native(source, tag, bytes);
     if (tag == MpiDirectTag::LIFECYCLE) children_ready_.insert(source);
 }
 
-void MpiDirectProgress::receive_one() {
-    if (receive_ == MPI_REQUEST_NULL) {
+void MpiDirectProgress::poll_receives() {
+    if (receive_count_ < receives_.size()) {
+        auto &next = receives_[receive_count_];
         MPI_Message message = MPI_MESSAGE_NULL;
         int found = 0;
-        check_mpi(MPI_Improbe(MPI_ANY_SOURCE, MPI_ANY_TAG, comm_, &found, &message, &source_), "MPI_Improbe");
-        if (!found) return;
-        int length = 0;
-        check_mpi(MPI_Get_count(&source_, MPI_BYTE, &length), "MPI_Get_count");
-        if (length < static_cast<int>(remote_l3::FRAME_HEADER_BYTES) ||
-            length > static_cast<int>(remote_l3::FRAME_HEADER_BYTES + remote_l3::MAX_FRAME_PAYLOAD_BYTES)) {
-            throw std::runtime_error("MPI frame length is outside the SLR3 bounds");
+        check_mpi(MPI_Improbe(MPI_ANY_SOURCE, MPI_ANY_TAG, comm_, &found, &message, &next.source), "MPI_Improbe");
+        if (found) {
+            int length = 0;
+            check_mpi(MPI_Get_count(&next.source, MPI_BYTE, &length), "MPI_Get_count");
+            if (length < static_cast<int>(remote_l3::FRAME_HEADER_BYTES) ||
+                length > static_cast<int>(remote_l3::FRAME_HEADER_BYTES + remote_l3::MAX_FRAME_PAYLOAD_BYTES)) {
+                throw std::runtime_error("MPI frame length is outside the SLR3 bounds");
+            }
+            // Short acknowledgements must not shrink a completed chunk buffer.
+            // Otherwise resize zeroes the full chunk again before MPI overwrites it.
+            next.use_small = length <= 4096;
+            auto &bytes = next.buffer();
+            bytes.resize(static_cast<size_t>(length));
+            check_mpi(MPI_Imrecv(bytes.data(), length, MPI_BYTE, &message, &next.request), "MPI_Imrecv");
+            ++receive_count_;
         }
-        incoming_.resize(static_cast<size_t>(length));
-        check_mpi(MPI_Imrecv(incoming_.data(), length, MPI_BYTE, &message, &receive_), "MPI_Imrecv");
     }
-    int done = 0;
-    check_mpi(MPI_Test(&receive_, &done, MPI_STATUS_IGNORE), "MPI_Test receive");
-    if (done) handle_receive();
+    // An earlier frame blocks only its own source. Keep each route's MPI ordering,
+    // including across tags, even if a later small message completes first.
+    auto end = receives_.begin() + receive_count_;
+    for (auto it = receives_.begin(); it != end; ++it) {
+        if (std::any_of(receives_.begin(), it, [&](const Receive &prior) {
+                return prior.source.MPI_SOURCE == it->source.MPI_SOURCE;
+            }))
+            continue;
+        int done = 0;
+        check_mpi(MPI_Test(&it->request, &done, MPI_STATUS_IGNORE), "MPI_Test receive");
+        if (!done) continue;
+        handle_receive(*it);
+        std::rotate(it, it + 1, end);
+        --receive_count_;
+        break;
+    }
 }
 
 void MpiDirectProgress::poll() noexcept {
@@ -234,13 +258,13 @@ void MpiDirectProgress::poll() noexcept {
                 continue;
             }
             if (send->ticket) {
-                hub_->complete_outbound(send->ticket);
+                hub_->complete_native_outbound(send->ticket, std::move(send->bytes));
             } else {
                 parent_send_in_flight_ = false;
             }
             send = sends_.erase(send);
         }
-        receive_one();
+        poll_receives();
         hub_->check_health(health_timeout_s_);
     } catch (const std::exception &error) {
         transport_failure(error.what());

@@ -15,20 +15,23 @@ import ctypes
 import hashlib
 import importlib
 import logging
+import mmap
 import os
 import socket
 import struct
 import time
 import traceback
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from functools import partial
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Callable
 
 from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeLaunch, _DeviceLeaseReplyPending
 
 from ._callable_args import borrow_arguments
+from ._host_exports import _create_memfd
 from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
 from ._registration_scope import require_synchronous_callback, validate_child_orchestration
 from ._shared_memory import SharedMemoryAttachment
@@ -446,29 +449,102 @@ def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], N
     return first_error
 
 
-_STAGE_COMMANDS = frozenset(
+_CHUNK_COMMANDS = frozenset(
     (
-        ControlName.CONNECT_HOST_FD,
-        ControlName.IMPORT_HOST_FD,
-        ControlName.RELEASE_HOST_FD,
         ControlName.OPEN_HOST_STAGE,
         ControlName.WRITE_HOST_STAGE,
         ControlName.READ_HOST_STAGE,
         ControlName.CLOSE_HOST_STAGE,
     )
 )
+_SUB_CHUNK_COMMANDS = _CHUNK_COMMANDS.union(
+    (ControlName.OPEN_SUB_INOUT, ControlName.CLOSE_SUB_INOUT, ControlName.TAKE_SUB_CHUNK)
+)
+_STAGE_COMMANDS = _CHUNK_COMMANDS.union(
+    (ControlName.CONNECT_HOST_FD, ControlName.IMPORT_HOST_FD, ControlName.RELEASE_HOST_FD)
+)
 _STAGE_VIEW = struct.Struct("<IQI")
 _FD_META = struct.Struct("<QB")
 _STAGE_CHUNK = struct.Struct("<QIQI")
 
 
+@cache
+def _fallocate():
+    # The descriptor comes from memfd_create. Keep the mapping and its file
+    # size stable while returning acknowledged pages to the kernel.
+    fn = ctypes.CDLL(None).fallocate
+    fn.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _punch_hole(fd: int, offset: int, length: int) -> bool:
+    keep_size = 1
+    punch_hole = 2
+    return _fallocate()(fd, keep_size | punch_hole, offset, length) == 0
+
+
+class _PrivateHostImage:
+    """Private SUB storage, including any untransmitted leading gap."""
+
+    def __init__(self, size: int, initial: memoryview | None = None):
+        self.fd: int | None = None
+        if size <= STAGE_CHUNK_BYTES:
+            self.storage = memoryview(bytearray(size if initial is None else initial))
+        else:
+            self.storage = memoryview(self._map(size))
+        self.base = ctypes.addressof(ctypes.c_char.from_buffer(self.storage))
+
+    def _map(self, size: int) -> mmap.mmap:
+        if size >= 128 << 20:
+            try:
+                _fallocate()
+                fd = _create_memfd()
+                try:
+                    os.ftruncate(fd, size)
+                    mapping = mmap.mmap(fd, size)
+                    weakref.finalize(self, os.close, fd)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self.fd = fd
+                return mapping
+            except (AttributeError, OSError):
+                pass  # The result remains readable without early reclamation.
+        return mmap.mmap(-1, size, access=mmap.ACCESS_COPY)
+
+
 @dataclass
 class _StageView:
-    backing: Buffer
+    backing: Buffer | _PrivateHostImage
     size: int
     direction: int
     offset: int
     written: int = 0
+    taken: int = 0
+    released: int = 0
+
+    def read(self, offset: int, size: int, *, take: bool) -> bytes | memoryview:
+        if take:
+            self._take(offset, size)
+        elif offset < self.taken:
+            raise ValueError("SUB result prefix already consumed")
+        start = self.offset + offset
+        if isinstance(self.backing, _PrivateHostImage):
+            return self.backing.storage[start : start + size]
+        return ctypes.string_at(self.backing.base + start, size)
+
+    def _take(self, offset: int, size: int) -> None:
+        if not isinstance(self.backing, _PrivateHostImage) or offset != self.taken:
+            raise ValueError("invalid SUB result cursor")
+        # The next ordered request acknowledges the preceding synchronous send.
+        # Only discard complete pages strictly before the requested range.
+        end = (self.offset + offset) // mmap.PAGESIZE * mmap.PAGESIZE
+        if offset and end > self.released and self.backing.fd is not None:
+            # Even a refused hint leaves the data owned until CLOSE.
+            _punch_hole(self.backing.fd, self.released, end - self.released)
+            self.released = end
+        self.taken += size
 
 
 class _HostImports:
@@ -526,7 +602,7 @@ class _HostImports:
     def stage_batch(self, frame: Frame, *, reject: bool) -> StageAck:
         # A refused batch must still consume its remaining socket packets.
         # Undo only newly imported keys. Failed rollback fails the endpoint.
-        data = frame.payload
+        data = bytes(frame.payload)
         imported = []
         stride = HOST_FD_KEY.size + _FD_META.size
         for offset in range(0, len(data), stride):
@@ -621,39 +697,32 @@ class _ForwardHostPool:
         self.nbytes -= slot.nbytes
 
 
-class _HostStage:
+class _ChunkStage:
     """One ordered MPI endpoint owns one temporary set until readback or abort."""
 
-    def __init__(self, worker: Worker, local: bool, *, forward: bool = False):
-        self.worker = worker
-        self.local = local
-        self.fd = _HostImports(worker, local)
-        self.pool = None
-        if forward and worker.level == 3 and worker._mpi_host_links:  # noqa: SLF001
-            self.pool = _ForwardHostPool(worker)
+    def __init__(self):
         self.token = 0
         self.views: dict[int, _StageView] = {}
         self.used = False
         self.complete = False
         self.retained = False
+        self.single_inout = False
 
     def close(self) -> None:
-        if self.retained:
-            return
-        while self.views:
-            index = next(iter(self.views))
-            backing = self.views[index].backing
-            if self.pool is None:
-                self.worker.release_buffer(backing)
-            else:
-                self.pool.release(backing, reuse=self.complete)
-            del self.views[index]
+        self.views.clear()
+        self.single_inout = False
 
-    def _open(self, token: int, data: bytes) -> bytes:
+    def _allocate(self, index: int, size: int, direction: int) -> None:
+        self.views[index] = _StageView(_PrivateHostImage(size), size, direction, 0)
+
+    def _begin(self, token: int) -> None:
         if token <= self.token or self.views:
             raise ValueError("stale or busy Host stage")
         self.token = token
         self.used = self.complete = False
+
+    def _open(self, token: int, data: bytes | memoryview) -> bytes:
+        self._begin(token)
         count = struct.unpack_from("<I", data, 8)[0]
         if not 0 < count <= MAX_TENSORS:
             raise ValueError("invalid Host stage count")
@@ -671,22 +740,105 @@ class _HostStage:
                 or direction not in (1, 2, 3)
             ):
                 raise ValueError("invalid Host stage extent or direction")
-            if self.pool is not None:
-                access = _ACCESS_MODES[direction]
-                buf, reused = self.pool.acquire(size, access)
-            else:
-                buf = self.worker.create_buffer(size)
-                reused = False
-            self.views[index] = _StageView(buf, size, direction, 0)
-            # Reserve space before the rank can fault pages into a sparse mapping.
-            if hasattr(os, "posix_fallocate") and hasattr(buf.shm, "_fd"):
-                os.posix_fallocate(getattr(buf.shm, "_fd"), 0, size)
-            if reused and direction == 2:
-                # Output-only stages have no upload to overwrite a previous result.
-                ctypes.memset(buf.base, 0, size)
+            self._allocate(index, size, direction)
         if pos != len(data):
             raise ValueError("trailing Host stage data")
         return b""
+
+    def _close_sub_inout(self, data: bytes | memoryview) -> memoryview:
+        if len(data) != 8 or not self.single_inout or not self.complete or self.retained:
+            raise ValueError("invalid SUB result close")
+        view = self.views[0]
+        # The slice owns the returned storage through the synchronous send.
+        result = view.backing.storage[view.offset : view.offset + view.size]
+        self.close()
+        return result
+
+    def control(self, command: ControlName, data: bytes | memoryview) -> bytes | memoryview:
+        token = struct.unpack_from("<Q", data)[0]
+        if command == ControlName.OPEN_HOST_STAGE:
+            return self._open(token, data)
+        if command == ControlName.OPEN_SUB_INOUT:
+            size = len(data) - 8
+            if not 0 < size <= STAGE_CHUNK_BYTES:
+                raise ValueError("invalid SUB input size")
+            self._begin(token)
+            image = _PrivateHostImage(size, memoryview(data)[8:])
+            self.views[0] = _StageView(image, size, 3, offset=0, written=size)
+            self.single_inout = True
+            return b""
+        if token != self.token or not token:
+            raise ValueError("Host stage generation mismatch")
+        if command == ControlName.CLOSE_HOST_STAGE:
+            if len(data) != 8:
+                raise ValueError("invalid Host stage close")
+            self.close()
+            # An abandoned Run still owns its views until Worker teardown.
+            return b"\x01" if self.retained else b""
+        if command == ControlName.CLOSE_SUB_INOUT:
+            return self._close_sub_inout(data)
+        if self.single_inout:
+            raise ValueError("expected SUB result or abort")
+        _, index, offset, size = _STAGE_CHUNK.unpack_from(data)
+        view = self.views[index]
+        if not 0 < size <= STAGE_CHUNK_BYTES or offset + size > view.size:
+            raise ValueError("invalid Host stage chunk")
+        if command == ControlName.WRITE_HOST_STAGE:
+            if self.used or not view.direction & 1 or offset != view.written or len(data) != _STAGE_CHUNK.size + size:
+                raise ValueError("invalid Host stage upload")
+            if isinstance(view.backing, _PrivateHostImage):
+                view.backing.storage[offset : offset + size] = memoryview(data)[_STAGE_CHUNK.size :]
+            else:
+                ctypes.memmove(view.backing.base + offset, bytes(data[_STAGE_CHUNK.size :]), size)
+            view.written += size
+            return b""
+        if (
+            command not in (ControlName.READ_HOST_STAGE, ControlName.TAKE_SUB_CHUNK)
+            or not self.complete
+            or not view.direction & 2
+            or len(data) != _STAGE_CHUNK.size
+        ):
+            raise ValueError("invalid Host stage readback")
+        return view.read(offset, size, take=command == ControlName.TAKE_SUB_CHUNK)
+
+
+class _HostStage(_ChunkStage):
+    def __init__(self, worker: Worker, local: bool, *, forward: bool = False):
+        super().__init__()
+        self.worker = worker
+        self.local = local
+        self.fd = _HostImports(worker, local)
+        self.pool = None
+        if forward and worker.level == 3 and worker._mpi_host_links:  # noqa: SLF001
+            self.pool = _ForwardHostPool(worker)
+
+    def close(self) -> None:
+        if self.retained:
+            return
+        while self.views:
+            index = next(iter(self.views))
+            backing = self.views[index].backing
+            assert not isinstance(backing, _PrivateHostImage)
+            if self.pool is None:
+                self.worker.release_buffer(backing)
+            else:
+                self.pool.release(backing, reuse=self.complete)
+            del self.views[index]
+
+    def _allocate(self, index: int, size: int, direction: int) -> None:
+        if self.pool is not None:
+            access = _ACCESS_MODES[direction]
+            buf, reused = self.pool.acquire(size, access)
+        else:
+            buf = self.worker.create_buffer(size)
+            reused = False
+        self.views[index] = _StageView(buf, size, direction, 0)
+        # Reserve space before the rank can fault pages into a sparse mapping.
+        if hasattr(os, "posix_fallocate") and hasattr(buf.shm, "_fd"):
+            os.posix_fallocate(getattr(buf.shm, "_fd"), 0, size)
+        if reused and direction == 2:
+            # Output-only stages have no upload to overwrite a previous result.
+            ctypes.memset(buf.base, 0, size)
 
     def control(self, command: ControlName, data: bytes, *, reject_import: bool = False) -> bytes:
         if command == ControlName.CONNECT_HOST_FD:
@@ -698,30 +850,11 @@ class _HostStage:
         if command == ControlName.RELEASE_HOST_FD:
             self.fd.release(data)
             return b""
-        token = struct.unpack_from("<Q", data)[0]
-        if command == ControlName.OPEN_HOST_STAGE:
-            return self._open(token, data)
-        if token != self.token or not token:
-            raise ValueError("Host stage generation mismatch")
-        if command == ControlName.CLOSE_HOST_STAGE:
-            if len(data) != 8:
-                raise ValueError("invalid Host stage close")
-            self.close()
-            # An abandoned Run still owns its views until Worker teardown.
-            return b"\x01" if self.retained else b""
-        _, index, offset, size = _STAGE_CHUNK.unpack_from(data)
-        view = self.views[index]
-        if not 0 < size <= STAGE_CHUNK_BYTES or offset + size > view.size:
-            raise ValueError("invalid Host stage chunk")
-        if command == ControlName.WRITE_HOST_STAGE:
-            if self.used or not view.direction & 1 or offset != view.written or len(data) != _STAGE_CHUNK.size + size:
-                raise ValueError("invalid Host stage upload")
-            ctypes.memmove(view.backing.base + offset, data[_STAGE_CHUNK.size :], size)
-            view.written += size
-            return b""
-        if not self.complete or not view.direction & 2 or len(data) != _STAGE_CHUNK.size:
-            raise ValueError("invalid Host stage readback")
-        return ctypes.string_at(view.backing.base + offset, size)
+        if command not in _CHUNK_COMMANDS:
+            raise ValueError("unsupported Host stage command")
+        result = super().control(command, data)
+        assert isinstance(result, bytes)
+        return result
 
     def bind(self, args: RemoteTaskArgsWire, chip: ChipCallable | None = None) -> None:
         staged = {
@@ -734,7 +867,7 @@ class _HostStage:
         self.used = True
         for index, desc in staged.items():
             v = self.views[index]
-            if desc.generation != self.token or desc.nbytes != v.size:
+            if desc.generation != self.token or desc.nbytes != v.size or desc.inline_payload_offset:
                 raise ValueError("stale or incomplete Host stage")
             tensor = args.tensors[index]
             meta = decode_host_inline_l3_args(desc.flags & ~HOST_STAGED, tensor.buffer.address_space)
@@ -1561,7 +1694,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             trace_task("stage_received", token, queued=len(staged) + 1)
             # Invalid wire lengths cannot establish a staging identity. Only
             # descriptor errors on a decoded task can wait for ACTIVATE.
-            wire = decode_task_payload(frame.payload)
+            wire = decode_task_payload(bytes(frame.payload))
             try:
                 task = prepare(wire)
             except Exception as exc:  # noqa: BLE001 -- activate reports the task's own descriptor rejection
@@ -1690,6 +1823,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 prior_token = stage.token
                 try:
                     control = decode_control(frame.payload)
+                    command_bytes = bytes(control.command_bytes)
                     if task_admission_closed and control.control_name not in (
                         ControlName.IMPORT_HOST_FD,
                         ControlName.CLOSE_HOST_STAGE,
@@ -1705,15 +1839,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     if control.control_name in _STAGE_COMMANDS:
                         if inner_worker.level != 2 and not forward_mapped_host:
                             raise ValueError("Host stages require Direct MPI L2 or L3")
-                        result = stage.control(
-                            control.control_name, control.command_bytes, reject_import=task_admission_closed
-                        )
+                        result = stage.control(control.control_name, command_bytes, reject_import=task_admission_closed)
                         _control_result_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
                         received_at = time.monotonic()
-                        registration, target = _prepare_register_callable(control.command_bytes, manifest)
+                        registration, target = _prepare_register_callable(command_bytes, manifest)
                         digest, kind, registry = (
                             registration.digest,
                             registration.callable_kind,
@@ -1728,7 +1860,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.COMMIT_REGISTER_CALLABLE:
-                        digest, kind, registry = _decode_digest_command(control.command_bytes)
+                        digest, kind, registry = _decode_digest_command(command_bytes)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
                             if kind != CallableKind.PYTHON_IMPORT:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE target/kind mismatch")
@@ -1752,7 +1884,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.ABORT_REGISTER_CALLABLE:
-                        digest, kind, registry = _decode_digest_command(control.command_bytes)
+                        digest, kind, registry = _decode_digest_command(command_bytes)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
                             prepared_dispatcher.pop(digest, None)
                         else:
@@ -1761,7 +1893,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.UNREGISTER_CALLABLE:
-                        digest, kind, registry = _decode_digest_command(control.command_bytes)
+                        digest, kind, registry = _decode_digest_command(command_bytes)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
                             if kind != CallableKind.PYTHON_IMPORT:
                                 raise ValueError("UNREGISTER_CALLABLE target/kind mismatch")
@@ -1773,7 +1905,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.PREPARE_CALLABLE:
-                        digest, kind, registry = _decode_digest_command(control.command_bytes)
+                        digest, kind, registry = _decode_digest_command(command_bytes)
                         if registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER:
                             if inner_worker.level != 2 or (registry, kind, digest) not in inner_handles:
                                 raise KeyError("PREPARE_CALLABLE names an unregistered CHIP callable")
@@ -1802,7 +1934,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     ):
                         if inner_worker.level != 2:
                             raise ValueError("device allocation requires an L2 endpoint")
-                        (nbytes,) = struct.unpack("<Q", control.command_bytes)
+                        (nbytes,) = struct.unpack("<Q", command_bytes)
                         exportable = control.control_name == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
                         buf = inner_worker._malloc_device_buffer(
                             0,
@@ -1832,7 +1964,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     elif control.control_name == ControlName.LEASE_L2_DEVICE_BUFFER:
                         if inner_worker.level != 2:
                             raise ValueError("lease operations require a Direct MPI L2")
-                        buffer_id, generation, token, retain = _MPI_LEASE_REQUEST.unpack(control.command_bytes)
+                        buffer_id, generation, token, retain = _MPI_LEASE_REQUEST.unpack(command_bytes)
                         entry = buffers.get(_buffer_key(buffer_id, generation))
                         if entry is None or entry.released or retain not in (0, 1):
                             raise ValueError("invalid Direct MPI device lease request")
@@ -1845,19 +1977,19 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     elif control.control_name == ControlName.RETIRE_L3_DEVICE_EXPORT:
                         if inner_worker.level != 3:
                             raise ValueError("forwarded retirement requires a Direct MPI L3 endpoint")
-                        token, operation = _REMOTE_EXPORT_RETIRE.unpack_from(control.command_bytes)
+                        token, operation = _REMOTE_EXPORT_RETIRE.unpack_from(command_bytes)
                         if operation not in (0, 1):
                             raise ValueError("forwarded retirement operation must be RETIRE (0) or ACK (1)")
                         inner_worker._retire_forwarded_device_export(  # noqa: SLF001
-                            token, control.command_bytes[_REMOTE_EXPORT_RETIRE.size :], acknowledge=bool(operation)
+                            token, command_bytes[_REMOTE_EXPORT_RETIRE.size :], acknowledge=bool(operation)
                         )
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.ALLOC_REMOTE_BUFFER:
-                        if len(control.command_bytes) != 8:
+                        if len(command_bytes) != 8:
                             raise ValueError("ALLOC_REMOTE_BUFFER payload must be uint64 nbytes")
-                        (nbytes,) = struct.unpack("<Q", control.command_bytes)
+                        (nbytes,) = struct.unpack("<Q", command_bytes)
                         if nbytes == 0:
                             raise ValueError("ALLOC_REMOTE_BUFFER nbytes must be non-zero")
                         buffer_id = next_buffer_id
@@ -1905,9 +2037,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             payload,
                         )
                     elif control.control_name == ControlName.FREE_REMOTE_BUFFER:
-                        if len(control.command_bytes) != 20:
+                        if len(command_bytes) != 20:
                             raise ValueError("FREE_REMOTE_BUFFER payload must be worker_id, buffer_id, generation")
-                        owner_worker_id, buffer_id, generation = struct.unpack("<iQQ", control.command_bytes)
+                        owner_worker_id, buffer_id, generation = struct.unpack("<iQQ", command_bytes)
                         if int(owner_worker_id) != worker_id:
                             raise ValueError("FREE_REMOTE_BUFFER worker mismatch")
                         key = _buffer_key(buffer_id, generation)
@@ -1924,9 +2056,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.COPY_TO_REMOTE:
-                        owner_worker_id, buffer_id, generation, offset, size, data = _copy_command_header(
-                            control.command_bytes
-                        )
+                        owner_worker_id, buffer_id, generation, offset, size, data = _copy_command_header(command_bytes)
                         if owner_worker_id != worker_id:
                             raise ValueError("COPY_TO_REMOTE worker mismatch")
                         key = _buffer_key(buffer_id, generation)
@@ -1949,9 +2079,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.COPY_FROM_REMOTE:
-                        owner_worker_id, buffer_id, generation, offset, size, data = _copy_command_header(
-                            control.command_bytes
-                        )
+                        owner_worker_id, buffer_id, generation, offset, size, data = _copy_command_header(command_bytes)
                         if data:
                             raise ValueError("COPY_FROM_REMOTE request must not carry data bytes")
                         if owner_worker_id != worker_id:
@@ -1980,7 +2108,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             payload,
                         )
                     elif control.control_name == ControlName.EXPORT_BUFFER:
-                        request = decode_export_buffer_request(control.command_bytes)
+                        request = decode_export_buffer_request(command_bytes)
                         if request.owner_worker_id != worker_id:
                             raise ValueError("EXPORT_BUFFER worker mismatch")
                         key = _buffer_key(request.buffer_id, request.generation)
@@ -2025,7 +2153,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             payload,
                         )
                     elif control.control_name == ControlName.IMPORT_BUFFER:
-                        request = decode_import_buffer_request(control.command_bytes)
+                        request = decode_import_buffer_request(command_bytes)
                         if request.importer_worker_id != worker_id:
                             raise ValueError("IMPORT_BUFFER worker mismatch")
                         export_desc = request.export_desc
@@ -2091,7 +2219,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             payload,
                         )
                     elif control.control_name == ControlName.RELEASE_IMPORT:
-                        request = decode_release_import_request(control.command_bytes)
+                        request = decode_release_import_request(command_bytes)
                         if request.importer_worker_id != worker_id:
                             raise ValueError("RELEASE_IMPORT worker mismatch")
                         key = (request.owner_worker_id, request.buffer_id, request.generation, request.import_id)
@@ -2107,7 +2235,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.COMMITTED_DEVICE_MEMORY:
-                        if inner_worker.level != 2 or control.command_bytes:
+                        if inner_worker.level != 2 or command_bytes:
                             raise ValueError("committed_device_memory requires an L2 endpoint and no payload")
                         result = struct.pack("<Q", inner_worker.committed_device_memory())
                         _control_result_reply(
@@ -2119,12 +2247,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         cw = inner_worker._chip_worker  # noqa: SLF001 -- the command loop owns this L2
                         assert cw is not None
                         if control.control_name == ControlName.DEVICE_MEMORY_INFO:
-                            if control.command_bytes:
+                            if command_bytes:
                                 raise ValueError("device_memory_info does not take a payload")
                             info = inner_worker.device_memory_info()
                             result = struct.pack("<QQ", info.free_bytes, info.total_bytes)
                         else:
-                            (timeout_ms,) = struct.unpack("<Q", control.command_bytes)
+                            (timeout_ms,) = struct.unpack("<Q", command_bytes)
                             if not 0 < timeout_ms < 2**31:
                                 raise ValueError("flush_diagnostics requires a positive int32 timeout budget")
                             cw.flush_diagnostics(timeout_ms)
@@ -2133,7 +2261,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name == ControlName.COMM_INIT:
-                        command = decode_comm_init(control.command_bytes)
+                        command = decode_comm_init(command_bytes)
                         manifest_profile = str(manifest.get("comm_profile", GLOBAL_DOMAIN_PROFILE_SIM))
                         if command.cluster_id != str(manifest.get("cluster_id", "")):
                             raise ValueError("COMM_INIT cluster_id does not match the session manifest")
@@ -2179,13 +2307,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if not manifest.get("local_mpi_chip"):
                             raise ValueError("native communication requires a co-located MPI L2")
                         result = inner_worker._mpi_native_domain_control(  # noqa: SLF001
-                            control.control_name, control.command_bytes, register_domain_buffers, revoke_domain_buffers
+                            control.control_name, command_bytes, register_domain_buffers, revoke_domain_buffers
                         )
                         _control_result_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name == ControlName.ALLOC_DOMAIN:
-                        command = decode_domain_command(control.command_bytes)
+                        command = decode_domain_command(command_bytes)
                         if not any(
                             init.profile == command.profile and init.members == command.members
                             for init in global_comm_inits.values()
@@ -2252,7 +2380,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         else:
                             raise ValueError("ALLOC_DOMAIN phase is not supported")
                     elif control.control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
-                        command = decode_release_command(control.command_bytes)
+                        command = decode_release_command(command_bytes)
                         revoke_domain_buffers(command.domain_id, command.generation)
                         inner_worker._release_global_domain_node(  # noqa: SLF001
                             command, unmap_only=control.control_name == ControlName.UNMAP_DOMAIN
@@ -2267,7 +2395,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             "",
                         )
                     elif control.control_name == ControlName.COPY_TO_DOMAIN:
-                        command = decode_copy_command(control.command_bytes, include_data=True)
+                        command = decode_copy_command(command_bytes, include_data=True)
                         inner_worker._copy_global_domain_node(command, copy_to_device=True)  # noqa: SLF001
                         _control_reply(
                             conn,
@@ -2279,7 +2407,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             "",
                         )
                     elif control.control_name == ControlName.COPY_FROM_DOMAIN:
-                        command = decode_copy_command(control.command_bytes, include_data=False)
+                        command = decode_copy_command(command_bytes, include_data=False)
                         result = inner_worker._copy_global_domain_node(command, copy_to_device=False)  # noqa: SLF001
                         _control_result_reply(
                             conn,
@@ -2356,7 +2484,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     prepared = take_staged(task_token)
                     trace_task("activated", task_token, queued=len(staged))
                 else:
-                    prepared = prepare(decode_task_payload(frame.payload))
+                    prepared = prepare(decode_task_payload(bytes(frame.payload)))
                 if isinstance(prepared, Exception):
                     raise prepared
                 task = prepared.wire

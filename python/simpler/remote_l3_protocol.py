@@ -148,6 +148,9 @@ class ControlName(enum.IntEnum):
     IMPORT_HOST_FD = 48
     RELEASE_HOST_FD = 49
     ALLOC_SHARED_L2_DEVICE_BUFFER = 50
+    OPEN_SUB_INOUT = 51
+    CLOSE_SUB_INOUT = 52
+    TAKE_SUB_CHUNK = 53
 
 
 class RemoteRegistryTarget(enum.IntEnum):
@@ -192,7 +195,7 @@ class FrameHeader:
 @dataclass(frozen=True)
 class Frame:
     header: FrameHeader
-    payload: bytes
+    payload: bytes | memoryview
 
 
 @dataclass(frozen=True)
@@ -255,7 +258,7 @@ class TaskPayloadWire:
 class ControlPayload:
     control_name: ControlName
     control_version: int
-    command_bytes: bytes
+    command_bytes: bytes | memoryview
 
 
 @dataclass(frozen=True)
@@ -435,27 +438,27 @@ def _validate_import_result_identity(result: ImportBufferResult) -> None:
         raise ValueError("remote_wire: import result requires live imported buffer identity")
 
 
-def encode_frame(header: FrameHeader, payload: bytes) -> bytes:
-    if len(payload) > MAX_FRAME_PAYLOAD_BYTES:
+def _frame_header(header: FrameHeader, size: int) -> bytes:
+    if size > MAX_FRAME_PAYLOAD_BYTES:
         raise ValueError("remote_wire: frame payload exceeds maximum")
     if header.flags & ~FRAME_FLAGS_KNOWN:
         raise ValueError("remote_wire: unknown frame flags")
-    return (
-        MAGIC
-        + struct.pack(
-            "<IQiQII",
-            int(header.frame_type),
-            int(header.session_id),
-            int(header.worker_id),
-            int(header.sequence),
-            len(payload),
-            int(header.flags),
-        )
-        + payload
+    return MAGIC + struct.pack(
+        "<IQiQII",
+        int(header.frame_type),
+        int(header.session_id),
+        int(header.worker_id),
+        int(header.sequence),
+        size,
+        int(header.flags),
     )
 
 
-def decode_frame(data: bytes) -> Frame:
+def encode_frame(header: FrameHeader, payload: bytes) -> bytes:
+    return _frame_header(header, len(payload)) + payload
+
+
+def decode_frame(data: bytes | memoryview) -> Frame:
     if len(data) < FRAME_HEADER_BYTES:
         raise ValueError("remote_wire: truncated frame header")
     if data[:4] != MAGIC:
@@ -473,7 +476,7 @@ def decode_frame(data: bytes) -> Frame:
         raise ValueError("remote_wire: frame payload length mismatch")
     return Frame(
         FrameHeader(frame_type, int(session_id), int(worker_id), int(sequence), int(payload_bytes), int(flags)),
-        data[FRAME_HEADER_BYTES:],
+        data[FRAME_HEADER_BYTES:] if frame_type == FrameType.CONTROL else bytes(data[FRAME_HEADER_BYTES:]),
     )
 
 
@@ -598,7 +601,7 @@ def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int, address_spac
                 or desc.remote_addr
                 or desc.rkey_or_token
                 or desc.offset
-                or desc.inline_payload_offset
+                or desc.inline_payload_offset + desc.nbytes > MAX_STAGE_BYTES
                 or desc.inline_payload_len
                 or not 0 < desc.nbytes <= MAX_STAGE_BYTES
             ):
@@ -712,17 +715,23 @@ def encode_completion(
     return struct.pack("<QiI", int(sequence), int(error_code), len(data)) + data + report + host_writeback
 
 
-def decode_control(data: bytes) -> ControlPayload:
-    reader = _Reader(data)
-    control_name = ControlName(reader.u32())
-    control_version = reader.u32()
+_CONTROL_HEADER = struct.Struct("<III")
+
+
+def decode_control(data: bytes | memoryview) -> ControlPayload:
+    if len(data) < _CONTROL_HEADER.size:
+        raise ValueError("remote_wire: truncated control header")
+    name, control_version, command_len = _CONTROL_HEADER.unpack_from(data)
+    control_name = ControlName(name)
     if control_version == 0:
         raise ValueError("remote_wire: control version must be non-zero")
-    command_len = reader.u32()
     if command_len > MAX_FRAME_PAYLOAD_BYTES:
         raise ValueError("remote_wire: control payload too large")
-    command_bytes = reader.raw(command_len, "control payload")
-    reader.done("control")
+    command_bytes = data[_CONTROL_HEADER.size :]
+    if len(command_bytes) != command_len:
+        raise ValueError("remote_wire: control payload length mismatch")
+    if control_name not in (ControlName.WRITE_HOST_STAGE, ControlName.OPEN_SUB_INOUT):
+        command_bytes = bytes(command_bytes)
     return ControlPayload(control_name, control_version, command_bytes)
 
 
@@ -989,6 +998,26 @@ def decode_release_import_request(data: bytes) -> ReleaseImportRequest:
     return request
 
 
+def _control_reply_header(
+    sequence: int,
+    control_name: ControlName,
+    control_version: int,
+    error_code: int,
+    error_message: str,
+    result_size: int,
+) -> bytes:
+    msg = error_message.encode("utf-8")
+    if len(msg) > MAX_ERROR_BYTES:
+        raise ValueError("remote_wire: control reply error message too long")
+    if result_size > MAX_FRAME_PAYLOAD_BYTES:
+        raise ValueError("remote_wire: control reply result too large")
+    return (
+        struct.pack("<QIIiI", int(sequence), int(control_name), int(control_version), int(error_code), len(msg))
+        + msg
+        + struct.pack("<I", result_size)
+    )
+
+
 def encode_control_reply(
     sequence: int,
     control_name: ControlName,
@@ -997,14 +1026,13 @@ def encode_control_reply(
     error_message: str,
     result_bytes: bytes = b"",
 ) -> bytes:
-    msg = error_message.encode("utf-8")
-    if len(msg) > MAX_ERROR_BYTES:
-        raise ValueError("remote_wire: control reply error message too long")
-    if len(result_bytes) > MAX_FRAME_PAYLOAD_BYTES:
-        raise ValueError("remote_wire: control reply result too large")
-    return (
-        struct.pack("<QIIiI", int(sequence), int(control_name), int(control_version), int(error_code), len(msg))
-        + msg
-        + struct.pack("<I", len(result_bytes))
-        + result_bytes
+    prefix = _control_reply_header(
+        sequence, control_name, control_version, error_code, error_message, len(result_bytes)
     )
+    return prefix + result_bytes
+
+
+def stage_read_reply_prefix(header: FrameHeader, name: ControlName, size: int) -> bytes:
+    """SLR3 headers preceding a successful stage readback."""
+    reply = _control_reply_header(header.sequence, name, 1, 0, "", size)
+    return _frame_header(header, len(reply) + size) + reply
