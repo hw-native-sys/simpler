@@ -4521,28 +4521,17 @@ NB_MODULE(_task_interface, m) {
     nb::class_<RuntimeEnv>(m, "RuntimeEnv")
         .def(
             "__init__",
-            [set_ring_values](RuntimeEnv *self, nb::handle window, nb::handle heap, nb::handle deps, bool sdma_cmo) {
+            [set_ring_values](RuntimeEnv *self, nb::handle window, nb::handle heap, nb::handle deps) {
                 RuntimeEnv env{};
                 set_ring_values(env.ring_task_window, window, "ring_task_window");
                 set_ring_values(env.ring_heap, heap, "ring_heap");
                 set_ring_values(env.ring_dep_pool, deps, "ring_dep_pool");
-                env.sdma_cmo = sdma_cmo;
                 new (self) RuntimeEnv(env);
             },
-            nb::kw_only(), nb::arg("ring_task_window") = 0, nb::arg("ring_heap") = 0, nb::arg("ring_dep_pool") = 0,
-            nb::arg("sdma_cmo") = false
+            nb::kw_only(), nb::arg("ring_task_window") = 0, nb::arg("ring_heap") = 0, nb::arg("ring_dep_pool") = 0
         )
         .def(nb::init<const RuntimeEnv &>())
         .def("validate", &RuntimeEnv::validate)
-        .def_prop_rw(
-            "sdma_cmo",
-            [](const RuntimeEnv &self) {
-                return self.sdma_cmo != 0;
-            },
-            [](RuntimeEnv &self, bool value) {
-                self.sdma_cmo = value;
-            }
-        )
         .def_prop_rw(
             "ring_task_window",
             [get_ring_values](const RuntimeEnv &self) {
@@ -4576,7 +4565,6 @@ NB_MODULE(_task_interface, m) {
             append_ring_values(os, "ring_task_window", false, self.ring_task_window);
             append_ring_values(os, "ring_heap", true, self.ring_heap);
             append_ring_values(os, "ring_dep_pool", true, self.ring_dep_pool);
-            if (self.sdma_cmo) os << ", sdma_cmo=True";
             os << ")";
             return os.str();
         });
@@ -4886,8 +4874,8 @@ NB_MODULE(_task_interface, m) {
             // ChipWorker cross-thread-safe: init/finalize still run on the owning
             // thread (enforced by Worker.close()).
             nb::call_guard<nb::gil_scoped_release>(),
-            "Bind the runtime library and attach to device_id. Ring capacities and the A5 CMO request "
-            "are fixed for the lifetime of this worker. "
+            "Bind the runtime library and attach to device_id. The runtime_env capacity "
+            "is fixed for the lifetime of this worker. "
             "Owned A2/A3 and A5 program contexts provision SDMA during initialization. "
             "borrowed_context_generation selects the already-current caller RTS context; it must be nonzero. "
             "The caller keeps that context current and alive through successful finalize. Failed rollback "

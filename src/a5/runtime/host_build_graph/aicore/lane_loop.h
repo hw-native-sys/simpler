@@ -260,7 +260,7 @@ inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t
 
 inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_record(
     __gm__ PercounterControl *control, int block_idx, uint64_t group_offset, uint64_t entries_offset,
-    uint64_t generation, uint32_t cluster_count
+    uint64_t generation
 ) {
     using pto2::resident::AsyncGroupData;
     const uint64_t lane = static_cast<uint64_t>(block_idx);
@@ -279,8 +279,6 @@ inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_r
     record->reservation_begin = 0;
     record->reservation_written = 0;
     record->state = pto2::resident::AsyncPublicationState::OPEN;
-    record->sdma_guards_offset = control->sdma_guards_offset;
-    record->sdma_guard_count = cluster_count;
     record->entries_offset = entries_offset;
     for (uint64_t offset = 0; offset < sizeof(AsyncGroupData); offset += 64)
         dcci(reinterpret_cast<__gm__ uint8_t *>(record) + offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
@@ -339,9 +337,8 @@ percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_i
 #endif
 }
 
-inline __aicore__ PercounterLaneBinding percounter_prepare_lane_binding(
-    __gm__ PercounterControl *control, int block_idx, uint32_t cluster_count, uint32_t previous
-) {
+inline __aicore__ PercounterLaneBinding
+percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx, uint32_t previous) {
     const uint64_t worker = static_cast<uint64_t>(block_idx);
     const uint64_t group_offset = control->async_groups_offset + worker * sizeof(pto2::resident::AsyncGroupData);
     const uint64_t entries_offset =
@@ -351,8 +348,7 @@ inline __aicore__ PercounterLaneBinding percounter_prepare_lane_binding(
     const uint64_t generation = aicore_lifecycle_next_start(previous) + 1U;
     PercounterLaneBinding binding{};
     if (control->async_groups_offset >= sizeof(PercounterControl)) {
-        binding.group =
-            percounter_init_async_record(control, block_idx, group_offset, entries_offset, generation, cluster_count);
+        binding.group = percounter_init_async_record(control, block_idx, group_offset, entries_offset, generation);
     }
     binding.group_offset = group_offset;
     binding.entries_offset = entries_offset;
@@ -1051,8 +1047,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     // read is valid until START publishes this invocation's binding.
     if (valid_control && !packet_calendar) {
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
-        if constexpr (!Empty)
-            binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters), previous);
+        if constexpr (!Empty) binding = percounter_prepare_lane_binding(control, block_idx, previous);
 
         if constexpr (early) {
             SchedulerClusterCoordinate coordinate{-1, -1};
@@ -1099,9 +1094,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         if (packet_calendar || control->graph_invocation_count != 0)
             percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
         if constexpr (!Empty) {
-            if (packet_calendar)
-                binding =
-                    percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters), previous);
+            if (packet_calendar) binding = percounter_prepare_lane_binding(control, block_idx, previous);
             cfg.argument_base = percounter_launch_argument_base(*control);
         }
 #if defined(__CCE_AICORE__)

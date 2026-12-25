@@ -963,10 +963,7 @@ capacity = RuntimeEnv(ring_task_window=[128, 64, 32, 16], ring_heap=8 << 20, rin
 worker.init(runtime_env=capacity)
 ```
 
-On an owned A5 Program Worker, `RuntimeEnv(sdma_cmo=True)` requests
-[full-width CCE prefetch queues](../../comm-domain.md#a5-local-l2-prefetch).
-This boolean defaults to `False`. The ISA workspace remains available in
-either case. The option applies to device-owning chip descendants too.
+An owned A5 Program Worker initializes the [SDMA prefetch workspace](../../comm-domain.md#a5-local-l2-prefetch) automatically.
 
 Each ring field takes a scalar broadcast to four rings or a sequence of four integers.
 Zero and omitted entries select runtime defaults. The worker validates every
@@ -979,7 +976,7 @@ object leave that worker unchanged. Create a new worker to change its settings.
 An automatically launched worker tree passes these settings to chip descendants.
 For independently launched Direct MPI executors, set `runtime_env` in each
 device-owning `executor_ranks` entry before launch. If the controller passes
-`runtime_env`, all ring values and `sdma_cmo` must match those entries.
+`runtime_env`, all ring values must match those entries.
 
 | Runtime | Task window | Heap | Dependency pool |
 | ------- | ----------- | ---- | --------------- |

@@ -2680,11 +2680,11 @@ int DeviceRunnerBase::configure_aicore_op_timeout() {
     return 0;
 }
 
-int DeviceRunnerBase::ensure_device_initialized(bool sdma_cmo) {
+int DeviceRunnerBase::ensure_device_initialized() {
     if (execution_mode_latch().is_kernel()) {
         return validate_kernel_context_ready();
     }
-    return initialize_program_device(sdma_cmo);
+    return initialize_program_device();
 }
 
 int DeviceRunnerBase::validate_kernel_context_ready() {
@@ -2696,7 +2696,7 @@ int DeviceRunnerBase::validate_kernel_context_ready() {
     return enter_run_thread();
 }
 
-int DeviceRunnerBase::initialize_program_device(bool sdma_cmo) {
+int DeviceRunnerBase::initialize_program_device() {
     // Attach the current thread to the device (device_id_ was set in
     // attach_current_thread() during simpler_init) and create the persistent
     // AICPU/AICore streams. Streams live for the DeviceRunner's lifetime and
@@ -2756,7 +2756,7 @@ int DeviceRunnerBase::initialize_program_device(bool sdma_cmo) {
 
     // Before the AICPU init launch: that launch is what publishes the workspace
     // addresses, and it happens once.
-    rc = ensure_dma_workspace_provisioned(sdma_cmo);
+    rc = ensure_dma_workspace_provisioned();
     if (rc != 0) return rc;
 
     rc = ensure_aicpu_initialized(stream_aicpu_);
@@ -3599,20 +3599,26 @@ std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
     return state;
 }
 
-int DeviceRunnerBase::ensure_dma_workspace_provisioned(bool sdma_cmo) {
+int DeviceRunnerBase::ensure_dma_workspace_provisioned() {
     if constexpr (std::string_view{SIMPLER_PLATFORM_NAME} == "a6") return 0;
     if (dma_workspace_handle_ != nullptr) {
         return dma_workspace_failed_ ? COMM_RECLAMATION_UNCONFIRMED : 0;
     }
-    const uint32_t required_mask = sdma_workspace_mask(sdma_cmo);
+    const uint32_t required_mask = dma_workspace_supported_mask();
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
         dma_workspace_addr_[kind] = 0;
 
     // The provisioned addresses are stable for the Worker's life.
-    int rc = dma_workspace_provision(
-        required_mask, dma_workspace_addr_, DMA_WORKSPACE_KIND_COUNT, &dma_workspace_handle_,
-        timeout_config_.stream_sync_timeout_ms
-    );
+    int rc =
+        dma_workspace_provision(required_mask, dma_workspace_addr_, DMA_WORKSPACE_KIND_COUNT, &dma_workspace_handle_);
+    if (rc == 0) {
+        rc = dma_workspace_channel_count(dma_workspace_addr_[DMA_WORKSPACE_SDMA], &sdma_channel_count_);
+    }
+    const uint32_t lanes = static_cast<uint32_t>(max_block_dim_) * PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    if (rc == 0 && sdma_channel_count_ < lanes) {
+        LOG_ERROR("SDMA workspace has %u channels for %u AIVs", sdma_channel_count_, lanes);
+        rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    }
     if (rc != 0) {
         LOG_ERROR("dma workspace: mask=0x%x failed: %d", required_mask, rc);
         for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
@@ -3653,7 +3659,7 @@ int DeviceRunnerBase::launch_sdma_warmup_kernel(const void *binary, size_t size)
         LOG_WARN("sdma warmup: no warmup ELF supplied; the first TPREFETCH_ASYNC will pay the cold control path");
         return 0;
     }
-    const uint32_t channel_count = dma_workspace_channel_count(dma_workspace_handle_);
+    const uint32_t channel_count = sdma_channel_count_;
     const uint64_t workspace = dma_workspace_addr_[DMA_WORKSPACE_SDMA];
     if (channel_count == 0 || workspace == 0) {
         LOG_INFO("sdma warmup: no channels or no workspace address; skipping");
@@ -4143,6 +4149,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // the SDMA warmup ELF's separate handle.
     aicore_bin_handle_ = nullptr;
     sdma_warmup_bin_handle_ = nullptr;
+    sdma_channel_count_ = 0;
     sdma_warmed_ = false;
     aicpu_runtime_registered_ = false;
     // RTS registration is retired above; CANN may retain the immutable SO.

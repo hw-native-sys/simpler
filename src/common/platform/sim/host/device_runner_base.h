@@ -565,7 +565,7 @@ public:
         aicore_kernel_binary_ = std::move(aicore_kernel_binary);
     }
 
-    int ensure_dma_workspace_provisioned(bool sdma_cmo);
+    int ensure_dma_workspace_provisioned();
     int device_id() const { return device_id_; }
 
     /**

@@ -37,7 +37,7 @@ extern "C" __global__[aicore] void validation_window_0_mix_aic(uint64_t address)
     auto &image = *reinterpret_cast<__gm__ WindowImage *>(address);
     auto *control = &image.control;
     LaneConfig cfg{};
-    const auto binding = percounter_prepare_lane_binding(control, 0, 1, 0);
+    const auto binding = percounter_prepare_lane_binding(control, 0, 0);
     percounter_prepare_lane_context(cfg, control, 0, binding, {0, 0}, 1, PLATFORM_AIV_CORES_PER_BLOCKDIM);
     const auto *base = reinterpret_cast<const __gm__ uint8_t *>(address);
     CalendarLocalCall calls[3];

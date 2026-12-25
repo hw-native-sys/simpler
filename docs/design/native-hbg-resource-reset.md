@@ -59,7 +59,7 @@ Calendar placement is independent of the relocation count. For an eligible
 `packet_calendar_offset` locates `CalendarLaunch` relative to the start of
 the shared-memory image. Completion targets and bound Calendar rows follow it.
 Before START the AICPU leader validates the layout, initializes the GM
-`PercounterControl`, clears SDMA guards and binds the delivered tables.
+`PercounterControl` and binds the delivered tables.
 The task image and Calendar require no separate H2D or D2D copy.
 
 A zero offset selects a Calendar in scheduler storage. For caller-owned

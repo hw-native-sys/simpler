@@ -22,7 +22,7 @@ no warm-up step and use the same automatic token pool during cold pytest runs.
 
 For standalone pytest functions, the tool runs each selected
 `@pytest.mark.precompile(prepare=...)` callback once per invocation.
-The [A5 CMO example](../comm-domain.md#a5-local-l2-prefetch) loads the
+The [A5 SDMA prefetch example](../comm-domain.md#a5-local-l2-prefetch) loads the
 prepared callables and inputs from disk on hardware. A failed callback
 stops preparation. Use pytest to run these functions.
 

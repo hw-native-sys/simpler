@@ -104,6 +104,7 @@ bool BuildAsyncSession(sdk_boundary::Scratch &, uint8_t *workspace, AsyncSession
     session.valid = true;
     session.contextGm = workspace;
     session.cfg.sdma.queueNum = 2;
+    session.rt.sdma.channelCount = 2;
     session.rt.sdma.postDoneBase = sdk_boundary::missing_records ? nullptr : sdk_boundary::records;
     completion_records = sdk_boundary::records;
     session.tmpBufAddr = sdk_boundary::wait_scratch;

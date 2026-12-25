@@ -33,7 +33,6 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _ChipRunCancelledBeforeLaunch,
     _ChipWorker,
 )
-from simpler._runtime_env import pack_runtime_env, unpack_runtime_env
 from simpler.buffer import Buffer
 from simpler.task_interface import (
     ArgDirection,
@@ -118,15 +117,6 @@ class TestCallConfig:
 
 
 class TestRuntimeEnv:
-    def test_sdma_cmo_request_survives_worker_startup_transport(self):
-        env = RuntimeEnv(sdma_cmo=True)
-        snapshot = RuntimeEnv(env)
-        env.sdma_cmo = False
-        assert RuntimeEnv().sdma_cmo is False
-        assert snapshot.sdma_cmo is True
-        restored = unpack_runtime_env(pack_runtime_env(snapshot))
-        assert restored is not None and restored.sdma_cmo is True
-
     def test_runtime_env_defaults_and_roundtrip(self):
         env = RuntimeEnv()
         # Each resource reads back as a 4-entry list; unset = all zeros.

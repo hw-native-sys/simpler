@@ -6573,8 +6573,6 @@ class Worker:
 
     Owned A2/A3 and A5 program Workers initialize one ISA SDMA workspace per
     device. Domains request peer access separately via ``workspace_engines=("sdma",)``.
-    On A5, ``init(runtime_env=RuntimeEnv(sdma_cmo=True))`` also provisions private
-    queues for local CCE prefetch.
 
     ``disable_pgo=True`` disables online Calendar PGO for A5 HBG Workers
     (including simulation) and A6 HBG L2 Workers. It is a temporary DFX option for
@@ -10224,9 +10222,8 @@ class Worker:
         trigger startup.
 
         Args:
-            runtime_env: Ring capacities and the A5 CMO request are fixed at
-                startup for this worker and its chip descendants. Owned A5 Program
-                workers allocate requested CMO queues during initialization.
+            runtime_env: Ring capacities are fixed at startup for this worker
+                and its chip descendants.
                 For independent MPI launches, match all supplied settings in
                 each device-owning executor rank before launch.
             borrowed_context_generation: Direct onboard L2 only. Nonzero caller-managed

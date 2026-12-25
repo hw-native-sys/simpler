@@ -27,21 +27,11 @@ TEST(CallConfig, WireLayoutMatchesConstant) {
 
 TEST(RuntimeEnv, RingArraysMatchTheInitializationLayout) {
     constexpr auto group = RUNTIME_ENV_RING_COUNT * sizeof(uint64_t);
-    EXPECT_EQ(sizeof(RuntimeEnv), 3 * group + sizeof(uint64_t));
-    EXPECT_EQ(offsetof(RuntimeEnv, sdma_cmo), 3 * group);
+    EXPECT_EQ(sizeof(RuntimeEnv), 3 * group);
     EXPECT_EQ(offsetof(RuntimeEnv, ring_task_window), 0u);
     EXPECT_EQ(offsetof(RuntimeEnv, ring_heap), group);
     EXPECT_EQ(offsetof(RuntimeEnv, ring_dep_pool), 2 * group);
     EXPECT_GE(alignof(RuntimeEnv), alignof(uint64_t));
-}
-
-TEST(RuntimeEnv, CmoQueuesRequireAnExplicitRequest) {
-    RuntimeEnv env;
-    EXPECT_EQ(env.sdma_cmo, 0u);
-    env.sdma_cmo = 1;
-    EXPECT_NO_THROW(env.validate());
-    env.sdma_cmo = 2;
-    EXPECT_THROW(env.validate(), std::invalid_argument);
 }
 
 TEST(RuntimeEnv, DefaultsAreUnset) {

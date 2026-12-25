@@ -146,6 +146,8 @@ struct Control {
     std::vector<void *> registration_streams;
     size_t async_memset_calls{0};
     size_t fail_async_memset{0};
+    uint32_t sdma_channels{2};
+    int sdma_query_rc{0};
     int stream_sync_rc{0};
     std::function<void()> stream_sync_hook;
     std::vector<void *> observed_streams;

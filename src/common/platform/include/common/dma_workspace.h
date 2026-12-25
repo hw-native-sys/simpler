@@ -28,9 +28,3 @@ enum DmaWorkspaceKind {
     DMA_WORKSPACE_SDMA = 0,  // PTO-ISA async-SDMA: TPREFETCH_ASYNC / TGET_ASYNC / TPUT_ASYNC
     DMA_WORKSPACE_KIND_COUNT = 1,
 };
-
-#ifdef __cplusplus
-// The first word of this Worker-owned prefix is the private CMO address (zero when disabled).
-// The ISA view starts at its usual device alignment and excludes the prefix.
-inline constexpr unsigned kA5SdmaPrefixBytes = 512;
-#endif

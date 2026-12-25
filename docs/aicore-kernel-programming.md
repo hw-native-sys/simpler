@@ -222,11 +222,12 @@ URMA and RDMA workspaces belong to their communication domains. Read them
 from the corresponding `CommContext` with `comm_workspace<CommWorkspaceKind::URMA>(*ctx)`
 or `comm_workspace<CommWorkspaceKind::RDMA>(*ctx)`.
 
-On A5, [full-width CCE prefetch](comm-domain.md#a5-local-l2-prefetch)
-uses `simpler::TPREFETCH_ASYNC(src, ctx)` with the same Worker SDMA
-address and PTO context. Wait explicitly on the issuing AIV. The CMO
-wait covers only its private queue. Wait separately for dependent ISA
-transfers. Only ISA events support deferred completion.
+On A5, [local prefetch](comm-domain.md#a5-local-l2-prefetch) uses
+`pto::TPREFETCH_ASYNC(src, ctx)`. Check `event.valid()` on hardware and
+wait on the issuing AIV. The default session uses UB bytes `[0, 256)`
+and sync ID 0. Keep the source alive until completion, including after a
+poll timeout. Use one active session per queue when combining prefetch
+and peer transfers.
 
 Every event submitted through the ISA workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion
@@ -337,10 +338,10 @@ lanes read zero from `get_subblockid()`. They computed the same heads and
 left half of the output unwritten. Use `get_sub_block_id(args)` for the
 logical lane, even when the hardware ID appears to match.
 
-Physical resources have a different owner. On A5 the [local CCE prefetch
+Physical resources have a different owner. On A5 the [native SDMA
 implementation](comm-domain.md#a5-local-l2-prefetch) uses
 `get_block_idx() * get_subblockdim() + get_subblockid()` to select the
-issuing AIV's private queue. Its full-width test compares the task width
+issuing AIV's queue. Its full-width test compares the task width
 with the hardware launch width, `get_block_num() * get_subblockdim()`.
 The input and output offsets still use `get_block_idx(args)`.
 

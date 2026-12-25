@@ -1181,7 +1181,6 @@ inline int publish_calendar_state(
             launch->workspace_bytes = allocation_size;
             launch->async_groups_offset = layout.async_groups_offset;
             launch->async_entries_offset = layout.async_entries_offset;
-            launch->sdma_guards_offset = layout.sdma_guards_offset;
             launch->argument_base_field = control->argument_base_field;
             launch->mix_task_count = control->mix_task_count;
             std::copy_n(control->max_sync_blocks, 3, launch->max_sync_blocks);

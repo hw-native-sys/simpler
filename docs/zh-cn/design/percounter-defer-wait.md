@@ -19,7 +19,13 @@ A5 `percounter` 的 kernel 可以登记完成条件后返回。物理 lane 继�
 | 检查者 | 到达依赖边界的 Core 可以领取完成记录；phase 退出也会检查剩余登记 |
 | 用户要求 | kernel 返回后不再修改本次登记；通知必须有可推进的实际生产者 |
 
-CPU 和设备共用当前记录格式。SDMA 共享通道的提交由同一物理簇的互斥字串行化。
+CPU 和设备共用当前记录格式。A5 上每个物理 AIV 使用自己的 SDMA 队列。
+ISA 按 `get_block_idx() * get_subblockdim() + get_subblockid()` 选组。
+同簇两个 AIV 可以同时提交，队尾和 post ID 保存在 Worker 的 ISA 工作区中。
+[双卡队列测试](../../../tests/st/a5/host_build_graph/sdma_queue_reuse/)按物理 AIV 核对完成地址，
+分三轮各提交 33、33、1 次，检查复用 64 个槽后序号依然连续。
+[同簇测试](../../../tests/st/a5/host_build_graph/sdma_shared_channel/)还检查了同核
+[本地预取](../../comm-domain.md#a5-local-l2-prefetch)结束后 GET 能接续它的序号。
 
 ## 数据与资源
 

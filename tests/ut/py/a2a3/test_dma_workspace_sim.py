@@ -42,15 +42,3 @@ def test_reinitialize_sim_worker_on_same_device(runtime):
             worker.init()
         finally:
             worker.close()
-
-
-@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-def test_sim_worker_rejects_sdma_cmo(runtime):
-    from simpler.task_interface import RuntimeEnv
-
-    worker = _make_sim_worker(runtime)
-    try:
-        with pytest.raises(RuntimeError, match="simpler_init failed with code -1001"):
-            worker.init(runtime_env=RuntimeEnv(sdma_cmo=True))
-    finally:
-        worker.close()

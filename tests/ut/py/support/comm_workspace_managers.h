@@ -12,6 +12,7 @@
 
 #include <acl/acl_base.h>
 
+#include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <new>
@@ -99,8 +100,9 @@ public:
     static uint32_t QueryDeviceAivCount() { return workspace_fixture::device_aiv_count; }
     static aclError GetWorkspaceSize(
         uint32_t, uint64_t *size, UrmaLayout layout = UrmaLayout::PER_PEER, uint32_t aivs = kUrmaAutoAivCount,
-        uint32_t jetties = 1
+        uint32_t jetties = 1, bool share_cq = false
     ) {
+        assert(!share_cq);
         workspace_fixture::sized_jetties = jetties;
         workspace_fixture::sized_aivs = aivs;
         if (workspace_fixture::zero_size_engine == 1) {
@@ -113,8 +115,10 @@ public:
     bool Init(
         void *, uint32_t, uint32_t ranks, void *, uint64_t, void *addr, uint64_t size,
         UrmaLayout layout = UrmaLayout::PER_PEER, uint32_t aivs = kUrmaAutoAivCount, uint32_t jetties = 1,
-        uint32_t depth = 0, const char * = kDefaultSharedTagPrefix, UrmaCqConsumer consumer = UrmaCqConsumer::AivSelf
+        uint32_t depth = 0, const char * = kDefaultSharedTagPrefix, bool share_cq = false,
+        UrmaCqConsumer consumer = UrmaCqConsumer::AivSelf
     ) {
+        assert(!share_cq);
         workspace_fixture::initialized_jetties = jetties;
         workspace_fixture::initialized_sq_depth = depth;
         workspace_fixture::initialized_aivs = aivs;

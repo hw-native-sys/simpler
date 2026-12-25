@@ -993,7 +993,6 @@ TEST_F(FailedInitBarrier, NonLastParticipantExitsBoundedlyWithUrmaBeforeLastArri
 
 struct CalendarLaunchWorkspace {
     simpler::percounter::PercounterControl control;
-    pto2::resident::AsyncSdmaSubmissionGuard guard;
     pto2::resident::AsyncGroupData groups[PLATFORM_CORES_PER_BLOCKDIM];
     DeferredCompletionEntry entries[PLATFORM_CORES_PER_BLOCKDIM * simpler::percounter::PERCOUNTER_ASYNC_CAPACITY];
 };
@@ -1007,7 +1006,6 @@ struct alignas(128) PacketCalendar {
 
     void init(uint64_t argument_base_field, uint32_t &done, uint64_t target) {
         launch.workspace_bytes = sizeof(CalendarLaunchWorkspace);
-        launch.sdma_guards_offset = offsetof(CalendarLaunchWorkspace, guard);
         launch.async_groups_offset = offsetof(CalendarLaunchWorkspace, groups);
         launch.async_entries_offset = offsetof(CalendarLaunchWorkspace, entries);
         launch.argument_base_field = argument_base_field;
@@ -1053,7 +1051,7 @@ TEST(CalendarLaunchBinding, RestoresWorkspaceAndBorrowsCalendarAndSinks) {
     auto *control = &workspace.control;
     ASSERT_TRUE(bind_calendar_launch(&runtime, control));
     EXPECT_EQ(control->lane_error, 0U);
-    EXPECT_EQ(workspace.guard.word, 0U);
+    EXPECT_EQ(control->async_groups_offset, offsetof(CalendarLaunchWorkspace, groups));
     EXPECT_EQ(control->requires_mix_init, 1U);
     EXPECT_EQ(control->argument_base_field, launch.argument_base_field);
     ASSERT_EQ(calendar_header_at(control), &packet.data.calendar);
@@ -1072,7 +1070,7 @@ TEST(CalendarLaunchBinding, RestoresWorkspaceAndBorrowsCalendarAndSinks) {
     --bootstrap.packet_calendar_offset;
     EXPECT_FALSE(bind_calendar_launch(&runtime, control));
     ++bootstrap.packet_calendar_offset;
-    launch.sdma_guards_offset = 0;
+    launch.async_groups_offset = sizeof(*control) - alignof(pto2::resident::AsyncGroupData);
     EXPECT_FALSE(bind_calendar_launch(&runtime, control));
 }
 

@@ -63,8 +63,11 @@ void release_provider_state() {
 }
 }  // namespace native_admission_transport
 extern "C" {
-// The CPU transport has no device SDMA channels to warm up.
-uint32_t dma_workspace_channel_count(const void *) { return 0; }
+int dma_workspace_channel_count(uint64_t, uint32_t *count) {
+    const auto &state = native_admission_transport::control();
+    *count = state.sdma_channels;
+    return state.sdma_query_rc;
+}
 int rtMalloc(void **out, uint64_t bytes, uint32_t, uint16_t) {
     auto &c = native_admission_transport::control();
     ++c.allocations;

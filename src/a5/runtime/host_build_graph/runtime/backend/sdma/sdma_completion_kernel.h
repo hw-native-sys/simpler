@@ -18,10 +18,8 @@
 
 #include "async_kernel_api.h"
 #include "sdma_completion_registration.h"
-#include "sdma_submission_guard.h"
 #include "comm/async/backends/sdma/submit.h"
 #include "host_build_graph/completion_types.h"
-#include "common/platform_config.h"
 #include "host_build_graph/runtime_status.h"
 
 #ifndef __aicore__
@@ -34,64 +32,6 @@
 // Re-exposed PTO-ISA constant so examples / callers don't need to include
 // <pto/comm/async/sdma/sdma_types.hpp> just to spell their scratch tile.
 inline constexpr uint32_t SDMA_SCRATCH_ALIGNMENT = pto::comm::sdma::UB_ALIGN_SIZE;
-
-namespace pto2::detail {
-
-inline __aicore__ uint32_t sdma_cluster_channel_group() { return static_cast<uint32_t>(get_block_idx()); }
-
-namespace {
-
-class SdmaSubmissionScope {
-public:
-    __aicore__ SdmaSubmissionScope() = default;
-    SdmaSubmissionScope(const SdmaSubmissionScope &) = delete;
-    SdmaSubmissionScope &operator=(const SdmaSubmissionScope &) = delete;
-
-    inline __aicore__ bool acquire(AsyncCtx &ctx) {
-        guard_ = resident::sdma_submission_guard(ctx.resident, sdma_cluster_channel_group());
-        if (guard_ == nullptr) return false;
-        const uint64_t start = get_sys_cnt();
-        constexpr uint64_t timeout = UINT64_C(5) * PLATFORM_PROF_SYS_CNT_FREQ;
-        for (;;) {
-            const auto result = resident::sdma_try_acquire(*guard_);
-            if (result == resident::SdmaGuardResult::ACQUIRED) {
-                owned_ = true;
-                return true;
-            }
-            if (result == resident::SdmaGuardResult::FAILED || get_sys_cnt() - start >= timeout) {
-                defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-                return false;
-            }
-        }
-    }
-
-    inline __aicore__ bool release(bool success, __gm__ uint8_t *workspace) {
-        if (!owned_) return guard_ == nullptr;
-        if (success) {
-            // SDK PersistSqTails mirrors its MTE3 metadata update with scalar
-            // stores. Clean those lines before another AIV changes the same SQ.
-            // A later session's full-cache maintenance must not write back an
-            // older owner's dirty tail over a newer committed value.
-            pipe_barrier(PIPE_ALL);
-            dcci(workspace, cache_line_t::ENTIRE_DATA_CACHE, dcci_dst_t::CACHELINE_OUT);
-            dsb((mem_dsb_t)0);
-        }
-        owned_ = false;
-        return resident::sdma_release(*guard_, success);
-    }
-
-    inline __aicore__ ~SdmaSubmissionScope() {
-        if (owned_) (void)resident::sdma_release(*guard_, false);
-    }
-
-private:
-    __gm__ resident::AsyncSdmaSubmissionGuard *guard_{nullptr};
-    bool owned_{false};
-};
-
-}  // namespace
-
-}  // namespace pto2::detail
 
 // SdmaRequestDescriptor bundles everything send_request_entry needs to drive
 // one SDMA transfer + completion registration. It is a template because the
@@ -147,10 +87,8 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
         return false;
     }
     if (source_bytes == 0) return true;
+    if (!pto2::resident::detail::valid(ctx.resident)) return false;
     simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
-    if (writer.error_code() != SIMPLER_ERROR_NONE) return false;
-    pto2::detail::SdmaSubmissionScope submission;
-    if (!submission.acquire(ctx)) return false;
     // A5 SDMA TPUT copies through the MTE fallback and returns no record, so it
     // must not be held back by resident-group condition capacity.
     const auto request =
@@ -160,20 +98,6 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
                 simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
             ) :
             simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
-    pto::comm::AsyncSession session;
-    const bool session_ok = pto::comm::BuildAsyncSession(
-        desc.scratch, desc.workspace, session, desc.sync_id, {pto::comm::sdma::kDefaultSdmaBlockBytes, 0, 1},
-        pto2::detail::sdma_cluster_channel_group()
-    );
-    bool registered = false;
-    if (session_ok) {
-        registered = !simpler::comm::async::submit_request(writer, request, session).failed();
-    } else {
-        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    }
-    if (!submission.release(registered, desc.workspace)) {
-        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        return false;
-    }
-    return registered;
+    // The ISA builds a fresh session on the issuing AIV's queue, shared with its local prefetches.
+    return !simpler::comm::async::submit_request(writer, request).failed();
 }

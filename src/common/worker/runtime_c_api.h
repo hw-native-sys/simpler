@@ -924,9 +924,7 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
  *
  * Returns 0 on success, PTO_RUNTIME_ERR_INVALID_ARGUMENT for invalid
  * capacities, PTO_RUNTIME_ERR_INVALID_STATE for a live or kernel context,
- * PTO_RUNTIME_ERR_UNSUPPORTED for an unsupported CMO request, and a
- * nonzero status on attach or provisioning failure. The private A5 CMO
- * query preserves device errors from STARS submission and synchronization.
+ * and a nonzero status on attach or provisioning failure.
  */
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
@@ -1585,8 +1583,7 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * Structural argument errors and invalid worker capacities return
  * PTO_RUNTIME_ERR_INVALID_ARGUMENT. Invalid generated resource contracts or
  * C++ exceptions during admission return PTO_RUNTIME_ERR_INTERNAL.
- * Simulated variants and valid CMO requests return PTO_RUNTIME_ERR_UNSUPPORTED
- * without claiming the context. Only an owned Program Worker can request CMO.
+ * Simulated variants return PTO_RUNTIME_ERR_UNSUPPORTED and establish nothing.
  * Both onboard runtimes retain the validated capacities and resource
  * contract. HBG determines per-run image sizes at bind time.
  */

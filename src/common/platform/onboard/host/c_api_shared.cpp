@@ -1170,7 +1170,7 @@ int simpler_init(
     // cached rtFuncHandle on LoadAicpuOp and the preinstall file both live until
     // ~DeviceRunner.
     try {
-        rc = runner->ensure_device_initialized(env.sdma_cmo != 0);
+        rc = runner->ensure_device_initialized();
         if (rc == 0 && runtime_initialize_worker) {
             const HostApi api(runner, 0, 0, &g_host_api_ops);
             rc = runtime_initialize_worker(&api, layout.get());
@@ -3796,8 +3796,6 @@ int simpler_kernel_mode_init(
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-
-    if (runtime_env->sdma_cmo) return PTO_RUNTIME_ERR_UNSUPPORTED;
 
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
     // A same-mode latch is idempotent, but initialization is not. Reject

@@ -458,12 +458,9 @@ inline bool bind_calendar_launch(Runtime *runtime, PercounterControl *control) {
     if (launch->sink_count > count) return false;
     const uint64_t rows = CalendarLaunch::rows_offset(launch->sink_count);
     const auto workers = static_cast<uint32_t>(runtime->get_worker_count());
-    const uint64_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
-    using Guard = pto2::resident::AsyncSdmaSubmissionGuard;
     if (workers > SCHEDULER_WORKER_CAPACITY || workers == 0 || launch->calendar_bytes < sizeof(CalendarHeader) ||
         !calendar_span<uint8_t>(rows, launch->calendar_bytes, bytes - offset) ||
-        launch->sdma_guards_offset < sizeof(*control) ||
-        !calendar_span<Guard>(launch->sdma_guards_offset, clusters, launch->async_groups_offset) ||
+        launch->async_groups_offset < sizeof(*control) ||
         !calendar_span<pto2::resident::AsyncGroupData>(
             launch->async_groups_offset, workers, launch->async_entries_offset
         ) ||
@@ -482,14 +479,10 @@ inline bool bind_calendar_launch(Runtime *runtime, PercounterControl *control) {
     control->image_bytes = launch->workspace_bytes;
     control->async_groups_offset = launch->async_groups_offset;
     control->async_entries_offset = launch->async_entries_offset;
-    control->sdma_guards_offset = launch->sdma_guards_offset;
     control->sink_count = launch->sink_count;
     control->packet_sinks = reinterpret_cast<uint64_t>(launch + 1);
     control->packet_calendar = reinterpret_cast<uint64_t>(base + rows);
     control->packet_calendar_bytes = launch->calendar_bytes;
-    auto *guards = percounter_region<Guard>(control, launch->sdma_guards_offset);
-    std::memset(guards, 0, clusters * sizeof(Guard));
-    cache_flush_range(guards, clusters * sizeof(Guard));
     cache_flush_range(control, sizeof(*control));
     return true;
 }

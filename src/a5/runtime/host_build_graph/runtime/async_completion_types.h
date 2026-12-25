@@ -39,21 +39,15 @@ struct alignas(ASYNC_RECORD_ALIGNMENT) AsyncGroupData {
     uint64_t generation;
     int64_t task_ref;
     uint64_t entries_offset;
-    uint64_t sdma_guards_offset;
+    uint64_t reserved0;
 
     uint32_t block_index;
     uint32_t subtask_slot;
     uint32_t entries_bytes;
-    uint32_t sdma_guard_count;
+    uint32_t reserved1;
     uint16_t capacity;
     // Only the failed lane writes this tail. Its scratch survives until AICPU shutdown.
     KernelErrorDetail kernel_error_detail;
-};
-
-// SDK session creation and SQ/post-id updates share one writer per physical
-// cluster. Both AIV lanes use the same default channel group.
-struct alignas(ASYNC_RECORD_ALIGNMENT) AsyncSdmaSubmissionGuard {
-    volatile uint64_t word;
 };
 
 struct AsyncReservation {
@@ -71,13 +65,10 @@ constexpr inline __aicore__ uint32_t async_group_entry_bytes(uint32_t capacity) 
 
 static_assert(sizeof(AsyncGroupData) == 128 && alignof(AsyncGroupData) == ASYNC_RECORD_ALIGNMENT);
 static_assert(offsetof(AsyncGroupData, count) == 0 && offsetof(AsyncGroupData, state) == 24);
-static_assert(offsetof(AsyncGroupData, sdma_guards_offset) == 56 && offsetof(AsyncGroupData, entries_offset) == 48);
+static_assert(offsetof(AsyncGroupData, entries_offset) == 48 && offsetof(AsyncGroupData, block_index) == 64);
+static_assert(offsetof(AsyncGroupData, capacity) == 80);
 static_assert(std::is_standard_layout_v<AsyncGroupData> && std::is_trivially_copyable_v<AsyncGroupData>);
 static_assert(sizeof(AsyncReservation) == 24);
-static_assert(sizeof(AsyncSdmaSubmissionGuard) == 64);
-static_assert(
-    std::is_standard_layout_v<AsyncSdmaSubmissionGuard> && std::is_trivially_copyable_v<AsyncSdmaSubmissionGuard>
-);
 static_assert(async_group_entry_bytes(1) == 64 && async_group_entry_bytes(64) == 2048);
 
 }  // namespace pto2::resident

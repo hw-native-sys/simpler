@@ -13,9 +13,10 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "pto/comm/async_common/sdma_constants.hpp"
+
 // These lifecycle fixtures never request SDMA. Fail if that assumption changes.
 namespace pto::comm::sdma {
-inline constexpr uint32_t kSdmaMaxChannelGroups = 48;
 class SdmaWorkspaceManager {
 public:
     static int GetWorkspaceSize(uint64_t *) { throw std::logic_error("SDMA is outside this lifecycle fixture"); }
