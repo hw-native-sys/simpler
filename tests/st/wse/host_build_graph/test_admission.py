@@ -173,9 +173,9 @@ def test_wse_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drai
     check.argtypes = [ctypes.c_uint32] * 2
     check.restype = ctypes.c_bool
     size = library.wse_size()
-    assert check(2, size)
-    assert not check(1, size)
-    assert not check(2, size - 1)
+    assert check(5, size)
+    assert not any(check(version, size) for version in range(1, 5))
+    assert not check(5, size - 1)
 
     # A library can implement the common table exactly and still lack WSE callbacks.
     source.write_text(

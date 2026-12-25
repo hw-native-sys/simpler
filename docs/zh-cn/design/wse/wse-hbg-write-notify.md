@@ -45,9 +45,72 @@ Python 负责部署和提交，详见 [Worker 用法](../../../../src/wse/docs/s
 4. **声明搬运。** `CoreTaskArgs` 依次添加 `add_input(src)` 和 `add_output(dst)`，可通过 `set_dependencies` 添加控制前驱。调用 `rt_submit_wse_comm_task(args, spec)`，默认由源核 PE 0 提交，可显式指定 `spec.pe`。连续等长视图可省略 `spec`。多行搬运以 `rows` 指定行数，`row_bytes`、`src_pitch` 和 `dst_pitch` 的单位均为字节。同图内展开连续轮次时，将上一笔写的 `task_id()` 传给 `spec.previous_round`。Host 校验同一落地切片和累加门限，并保留前一轮的读者。
 5. **回收与诊断。** 应用通过 `run.wait()` 等待本次运行。配置独立的 `output_prefix` 后，模拟器在 DMA 排空后保存计数器终值，WSE 在成功完成时自动将提交时的分配快照写入 `wse_sram.json`，随后释放图池。等待超时会保留图池，直到确认执行结束。无法确认完成时关闭失效的 Worker，再在同一 Device 重新初始化。
 
-受管图支持直接提交、形状和搬运长度在绑定时确定、无条件执行的 Task。需要由 Simpler 跟踪的区域不能通过 `NO_DEP` 或 `manual_dep` 与通信端点重叠。参与受管图的手写 DMA 必须管理好自己的私有计数器，并在同一 PE 切回框架提交前释放所占的 ticket。Host 只能检查已声明的等待关系，无法从任意 kernel 的 C++ 控制流中推导隐藏等待。
+受管图支持直接提交、形状和搬运长度在绑定时确定、无条件执行的 Task。需要由 Simpler 跟踪的区域不能通过 `NO_DEP` 或 `manual_dep` 与通信端点重叠。使用私有计数器的 DMA 由算子管理计数器。所有核内 DMA 都要在同一 PE 切回框架提交前释放所占的 ticket。Host 只能检查已声明的等待关系，无法从任意 kernel 的 C++ 控制流中推导隐藏等待。
 
 独立通信 Task 表达一次从源视图到目的视图的搬运。复杂 AllGather 需要编排层先拆出各次搬运。每个片段的提交、通知和等待由 Simpler 生成。InCore 算子仍可调用集合通信原语或自行管理 DMA。每次物理搬运只交给一条路径执行。
+
+### InCore 生产者声明数据就绪
+
+生产者通过 DMA 写入受管 SRAM 时，可以把通知绑定到逻辑 Tensor。以下示例中，Core 6 的计算 Task 将 1024 字节分两次写入 Core 2，两个消费者继续使用普通的 `add_input`。
+
+```cpp
+// Host 编排。部署时已为 Core 2 配置图池。
+rt_wse_bind_sram(3);
+const uint32_t shape[]{1024};
+TensorCreateInfo info(shape, 1, DataType::UINT8);
+auto x = rt_wse_tensor(2, info, DepMode::DATA_DRIVEN);
+CoreTaskArgs a, b, c;
+a.add_input(args.tensor(0).ref());
+a.add_output(x);
+b.add_input(x);
+b.add_output(args.tensor(1).ref());
+c.add_input(x);
+c.add_output(args.tensor(2).ref());
+rt_submit_wse_task(0, a, {.placement = {{6}}});
+rt_submit_wse_task(1, b, {.placement = {{2, {0}}}});
+rt_submit_wse_task(2, c, {.placement = {{2, {1}}}});
+```
+
+```cpp
+// InCore 生产者，包含 <wse/dma.h>。本例输入、输出均为 UINT8。
+const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
+const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
+const auto src = input.buffer.addr + input.start_offset;
+auto first = wse::write_with_notify(args, output, src, 512);
+auto second = wse::write_with_notify(args, output, src + 512, 512, 512);
+wse::dma_wait_source(args, first);
+wse::dma_wait_source(args, second);
+```
+
+- 编排只需在创建 Tensor 时选择模式。省略模式默认使用 `DepMode::AUTO`，同一个生产者接口提交普通 DMA，消费者按原有完成条件调度。编排库需要按 WSE ABI v5 重编。
+- 生产者传入原始输出参数的引用，最后两个参数分别是传输字节数和相对于输出 View 起点的目的字节偏移，偏移默认值为 0。每个连续输出 View 由一个 Block 写入。算子负责让每个最终输出字节恰好参与一次通知，中间写入不计数。仅凭总字节数无法识别重复写入掩盖的缺口。
+- Simpler 为每个数据驱动输出 View 绑定目标 Core 内独立的 Counter ID，每次提交在执行前初始化。Runtime 按读取的实际字节范围，等待与其相交的所有输出 View 各自完整到达。生产者 Block 退出时，WSEsim 校验实收字节数，漏发通知会报告错误。
+- 数据到达只允许读取。显式控制前驱、其他普通输入、同一 PE 的队列顺序和存储复用约束继续生效。生产者可以在读者执行时继续处理其他输出。另一个生产轮次需要新的逻辑 Tensor。
+
+同一个 Tensor 可以由多个 Task 分片写入。下面的两个生产者分别向 Core 2 写入 512 字节，消费者使用普通的 `add_input` 读取完整的 1024 字节。这里假定两个输入分别位于 Core 6 和 Core 7，生产 Kernel 对各自的输出 View 调用一次 `write_with_notify`，传输 512 字节，目的偏移均为 0。
+
+```cpp
+rt_wse_bind_sram(3);
+const uint32_t full[]{1024}, half[]{512}, zero[]{0};
+auto x = rt_wse_tensor(2, TensorCreateInfo(full, 1, DataType::UINT8), DepMode::DATA_DRIVEN);
+auto left = x.view(half, zero);
+auto right = x.view(half, half);
+
+CoreTaskArgs a, b, reader;
+a.add_input(args.tensor(0).ref());
+a.add_output(left);
+b.add_input(args.tensor(1).ref());
+b.add_output(right);
+reader.add_input(x);
+reader.add_output(args.tensor(2).ref());
+rt_submit_wse_task(0, a, {.placement = {{6}}});
+rt_submit_wse_task(0, b, {.placement = {{7}}});
+rt_submit_wse_task(1, reader, {.placement = {{2}}});
+```
+
+整读等待两个计数器各自达到 512 字节。若改为 `reader.add_input(right)`，则只等待右半片。若由一个生产者声明整块输出并分两次 DMA 写入，右半片读者也要等这个输出的 1024 字节全部就绪。输出区间重叠或读取范围存在未写入的字节时，Host 拒绝提交，不会自动降级为 Task 完成依赖。
+
+在 [WSEsim 测试](../../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py) 中，`calendar.json` 的 PE 行通过 `tensor_waits` 记录生产 Task、Block、输出参数下标、目标 Core、计数器和字节门限。
 
 ### K216 Query 分发
 
@@ -161,9 +224,17 @@ Core 6  [生产 X6][提交 6→2][GEMM X6·W6][等 X2@6][GEMM X2·W6]
 
 例如两个专家各输出 4 KiB。若共用一个计数器，A 到 1536 B、B 到 2560 B 就可能错误放行只需要 A 的读者。首版为 A 和 B 分别等待 4096 B。每个目标区间的覆盖由框架保证，计数器只判断总量。
 
+### 每核 Counter 资源
+
+每个目标 Core 独立从 0 开始分配 Counter ID。Host 按输出 View 所在的 Core 绑定 `(core, counter_id)`，整张图的通知表下标只用来关联读者和生产者。数据驱动输出和受管跨核通信共用同一核的配额。例如，Core 2 和 Core 3 的首个输出都可使用本核 ID 0。之后发给 Core 2 的新通信使用该核 ID 1。显式 `previous_round` 校验目标核、目标区域和代次后继续使用原 ID。
+
+`hardware.notify_counters_per_core` 支持统一整数或长度为 `core_count` 的逐核数组。每核可配 0 到 4096 个，省略时使用 12 位编码的上限 4096。容量为 0 时该核不能申请受管通知。某核配额用完会拒绝提交，其他核的空闲编号不能借用。编号在本次提交内有效，随图池一起回收。算子自行管理的私有 DMA 计数器不占用这些编号。
+
+在 `calendar.json` 的 `tensor_waits` 和 `arrival_waits` 中，通过 `core` 和 `counter_id` 确认归属，`counter` 是本次运行解析出的模拟地址。`wse_sram.json` 的 `hbg_pools` 按核记录容量 `counter_capacity`、实际申请数 `counter_count` 和按本核 ID 索引的终值 `counter_values`。
+
 ### wsesim 的映射边界
 
-[现有 DmaTransfer](../../../../src/wse/platform/include/wse/dma_types.h) 具有行数、行距和 `notify_address`，适合作为功能模拟接口。模拟后端需将 `(dst_core, counter_id)` 映射到目的核应用 SRAM 内对齐且隔离的 `uint32_t`。若设备允许 `counter_id=0`，也要映射到非零地址，模拟器用 `notify_address=0` 表示关闭计数。每个模拟计数器用 4 B，硬件按 SHA 条目核算。第 2 节的 X 在目的核占用 3072 B，两条通信分别占用一个模拟计数器，共 8 B。顺序等待时只需一条活动订阅和一个 SPR。
+[现有 DmaTransfer](../../../../src/wse/platform/include/wse/dma_types.h) 具有行数、行距和 `notify_address`，适合作为功能模拟接口。[模拟后端](../../../../src/wse/runtime/host_build_graph/runtime/sim_counter_bindings.h)在装载图时将 `(dst_core, counter_id)` 映射到目的核图池末尾预留的 `uint32_t` 数组。`counter_id=0` 对应数组中的第一个字，模拟器用 `notify_address=0` 表示关闭计数。每个模拟计数器用 4 B，硬件按 SHA 条目核算。第 2 节的 X 在目的核占用 3072 B，两条通信分别占用一个模拟计数器，共 8 B。顺序等待时只需一条活动订阅和一个 SPR。
 
 - [DmaEngine](../../../../src/wse/platform/sim/host/dma_engine.cpp) 每次复制后用 release 原子加有效字节。4096 B 复制步长仅用于模拟推进。使用一条带 stride 的模拟请求可验证功能，评估硬件提交压力时要按实际连续段数建模。
 - [dma_subscribe](../../../../src/wse/platform/include/wse/dma.h) 当前只保存地址和绝对门限，[wait_counter](../../../../src/wse/platform/include/wse/dma_counter.h) 可重复检查字节数。受管路径使用相同的绝对累计门限。Host 每轮只累加一次有效字节数，接收端以 acquire 读取计数器，达到门限后从等待列表中摘除该项并发布就绪。每个在途传输有独立的等待记录，不对物理 SPR 数量作假设。

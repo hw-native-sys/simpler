@@ -71,7 +71,9 @@ def _check_rounds(path, mode):
             assert transfer["kind"] == "write_with_notify"
             assert transfer["generation"] == round_id
             assert transfer["target"] == (round_id + 1) * width
-            assert counters.setdefault(part, transfer["counter"]) == transfer["counter"]
+            assert transfer["counter_id"] == next(w["counter_id"] for w in waits if w["counter"] == transfer["counter"])
+            binding = transfer["counter_id"], transfer["counter"]
+            assert counters.setdefault(part, binding) == binding
             if round_id:
                 (pool,) = (p for p in report["hbg_pools"] if p["core"] == 72)
                 start = pool["base"] + pool["bytes"] - pool["counter_bytes"]

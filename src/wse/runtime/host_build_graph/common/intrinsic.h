@@ -83,6 +83,9 @@ struct LocalContext {
     uint64_t task_ref{};
     wse::BlockGroupPort block_group{};
     const std::atomic<bool> *run_failed{};
+    uint32_t output_mask{};
+    // Indexed by the original tensor argument slot. Null on ordinary Blocks.
+    const uint64_t *output_counters{};
 };
 
 static __aicore__ inline int32_t get_core_id(__gm__ int64_t *) { return get_core_id(); }

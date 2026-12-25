@@ -12,6 +12,7 @@
 #include "dma_engine.h"
 #include "pe_executor.cpp"  // NOLINT(bugprone-suspicious-include): observe a live scheduler check under its lock.
 #include <cassert>
+#include <cstring>
 #include <future>
 #include <thread>
 
@@ -82,7 +83,7 @@ void trial(
 ) {
     const bool success = mode == Trial::RETRY;
     const auto &t = wire.transfer.transfer;
-    const auto *counter = reinterpret_cast<const uint32_t *>(t.notify_address);
+    const auto *counter = reinterpret_cast<const uint32_t *>(wire.pool.base + wire.pool.bytes - sizeof(uint32_t));
     auto *dst = reinterpret_cast<uint8_t *>(t.dst);
     std::fill_n(dst, total, 0xff);
     reads = 0;
@@ -98,9 +99,27 @@ void trial(
         ports[0].submit = Rejection::submit;
     }
     char error[256]{};
-    auto *run = wse_create_run_with_gm_windows_v3(
-        &wire.descriptor, 2, regions, 2, 1, windows.data(), windows.size(), &binding, 3, error, sizeof(error), ports
-    );
+    auto create = [&] {
+        return wse_create_run_with_gm_windows_v4(
+            &wire.descriptor, 2, regions, 2, 1, windows.data(), windows.size(), &binding, 3, error, sizeof(error), ports
+        );
+    };
+    if (success) {
+        // A binding must name an issued ID in the destination Core's pool.
+        wire.pool.counter_capacity = 0;
+        assert(!create() && std::strstr(error, "invalid WSE Core counter pool"));
+        wire.pool.counter_capacity = 1;
+        wire.transfer.counter_id = 1;
+        assert(!create() && std::strstr(error, "unbound WSE Core counter ID"));
+        wire.transfer.counter_id = 0;
+        wire.transfer.dst_core = 0;
+        assert(!create() && std::strstr(error, "unbound WSE Core counter ID"));
+        wire.transfer.dst_core = 1;
+        wire.transfer.transfer.notify_address = reinterpret_cast<uintptr_t>(counter);
+        assert(!create() && std::strstr(error, "physical notification address"));
+        wire.transfer.transfer.notify_address = 0;
+    }
+    auto *run = create();
     if (!run) throw std::runtime_error(error);
     uint64_t n = 0;
     const auto *sections = wse_memory_sections(run, &n);
@@ -223,18 +242,18 @@ int main() {
     d.pe_calendar_row_count = 3;
     d.pool_offset = offsetof(Wire, pool);
     d.pool_count = 1;
-    wire.pool = {1, windows[1].base + 1024, 1024, 4};
-    const auto counter = wire.pool.base + wire.pool.bytes - 4;
+    wire.pool = {1, windows[1].base + 1024, 1024, 1, 1};
     d.comm_offset = offsetof(Wire, transfer);
     d.comm_count = 1;
     wire.nodes[0].comm_index = 1;
     wire.transfer = {
         WseCommKind::WRITE_WITH_NOTIFY,
         1,
-        {windows[1].base, windows[0].base, rows, row_bytes, row_bytes, row_bytes, counter},
+        {windows[1].base, windows[0].base, rows, row_bytes, row_bytes, row_bytes, 0},
         total,
         0,
-        UINT32_MAX
+        UINT32_MAX,
+        0
     };
     wire.nodes[1].entry = reinterpret_cast<uintptr_t>(reader);
     wire.nodes[1].wait_count = 1;

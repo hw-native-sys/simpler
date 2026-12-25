@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
                                     if (event->phase == wse::BarrierEventPhase::ARRIVE) ++c.arrivals;
                                     if (event->phase == wse::BarrierEventPhase::RELEASE) ++c.releases;
                                 }};
-    execution = wse_create_run_with_gm_windows_v3(
+    execution = wse_create_run_with_gm_windows_v4(
         &d, core_count, regions, core_count, 1, nullptr, 0, &binding, 3, error, sizeof(error), nullptr, nullptr, 0,
         nullptr, &trace
     );

@@ -103,8 +103,10 @@ bound Graph invocations. Each kernel Block occupies one row on its assigned
 Core. Among Blocks with the same earliest start, the Host favors the longest
 remaining dependency path, then the lower task and Block IDs. The functional
 simulator assigns each row a unit cost. Graph enter and exit nodes carry
-dependencies and occupy zero rows. All Blocks of a producer must retire before
-a dependent task can start, even when their Cores differ.
+dependencies and occupy zero rows. A task completion dependency waits for
+every producer Block. A [data-driven output](sram.md#data-driven-kernel-outputs)
+allows an ordinary reader to start once that output has arrived, even if
+the writer is still computing.
 
 The WSE planner adapts the Host scheduling policy from
 [A5 HBG #3262](https://github.com/hw-native-sys/simpler/pull/3262).

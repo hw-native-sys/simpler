@@ -30,6 +30,26 @@ inline DmaEvent dma_submit(const int64_t *args, const DmaTransfer &transfer) {
     return port.submit(port.engine, get_pe_id(), transfer);
 }
 
+// Only writes contributing to the final output use this helper. Both offsets
+// and lengths are in bytes. AUTO outputs use the same DMA without a counter.
+inline DmaEvent
+write_with_notify(const int64_t *args, const Tensor &output, uint64_t src, uint64_t bytes, uint64_t dst_offset = 0) {
+    const auto *local = reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
+    // The executor packs this Block's Tensor arguments contiguously. Match
+    // the descriptor itself, never a data address that another view may alias.
+    const auto address = reinterpret_cast<uintptr_t>(&output);
+    const auto slot = (address - static_cast<uintptr_t>(args[0])) / sizeof(Tensor);
+    if (!local || slot >= 32 || !(local->output_mask & (uint32_t{1} << slot)) ||
+        static_cast<uintptr_t>(args[slot]) != address)
+        throw std::invalid_argument("WSE write_with_notify requires an original output argument");
+    uint64_t dst = 0, extent = 0;
+    if (!bytes || !output.is_contiguous || !tensor_span(output, dst, extent) || dst_offset > extent ||
+        bytes > extent - dst_offset)
+        throw std::out_of_range("WSE write_with_notify exceeds a contiguous output");
+    const uint64_t counter = local->output_counters ? local->output_counters[slot] : 0;
+    return dma_submit(args, {dst + dst_offset, src, 1, bytes, 0, 0, counter});
+}
+
 inline bool dma_test(const int64_t *args, DmaEvent event) {
     const auto &port = dma_port(args);
     return port.test(port.engine, event);

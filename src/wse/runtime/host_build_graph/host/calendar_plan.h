@@ -100,7 +100,10 @@ struct TaskState {
 // Select the earliest runnable Block across Core calendars, breaking ties by
 // the longest remaining dependency path. One unit occupies its assigned Core
 // for the entire Block. A successor's data is ready after the final Block.
-inline bool build_core_calendar(const std::vector<CalendarTask> &tasks, uint32_t core_count, CoreCalendar &out) {
+inline bool build_core_calendar(
+    const std::vector<CalendarTask> &tasks, uint32_t core_count, CoreCalendar &out,
+    const std::vector<WseTensorNotify> &notifications = {}, const std::vector<WseTensorWait> &tensor_waits = {}
+) {
     using namespace calendar_detail;
     if (!core_count || core_count > MAX_CORE_COUNT || tasks.size() > INT32_MAX) return false;
     std::vector<TaskState> states(tasks.size());
@@ -126,6 +129,15 @@ inline bool build_core_calendar(const std::vector<CalendarTask> &tasks, uint32_t
         }
         for (uint32_t core : task.block_cores)
             occupancy[core] = 0;
+    }
+    // Queue the writer before any reader, including on a shared PE. An
+    // arrival does not prove completion for Group or storage reuse.
+    for (const auto &wait : tensor_waits) {
+        if (wait.notify_index >= notifications.size() || wait.consumer >= states.size()) return false;
+        const auto writer = notifications[wait.notify_index].producer;
+        if (writer >= wait.consumer || states[wait.consumer].pending_waits == UINT32_MAX) return false;
+        states[writer].successors.push_back(wait.consumer);
+        ++states[wait.consumer].pending_waits;
     }
     for (size_t id = tasks.size(); id-- > 0;) {
         uint32_t tail = 0;

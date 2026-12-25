@@ -32,12 +32,12 @@ struct TaskRecord {
 struct Work {
     TaskRecord *task;
     uint32_t block, thread_num;
-    uint32_t group_count, pe_rank[PE_PER_CORE];
+    uint32_t group_count, pe_rank[PE_PER_CORE], output_mask;
     SyncCondition block_join;
-    bool started, execute, joined;
+    bool started, execute, joined, has_notify;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset;
-    // A calendar row carries kernel scalars or a Communication record, never both.
+    // Kernel scalars followed by an optional counter table, or a Communication record.
     uint64_t parameters_offset;
 };
 static_assert(sizeof(Work) == 88 && std::is_standard_layout_v<Work> && std::is_trivially_copyable_v<Work>);

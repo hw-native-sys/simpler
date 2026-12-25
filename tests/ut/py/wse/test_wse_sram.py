@@ -313,6 +313,8 @@ def test_sram_default_config_generation(tmp_path):
     assert "4096ULL,8192ULL," in header and "1024ULL,1024ULL," in header
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 0ULL" in header
     assert "DEVICES_PER_GM_DOMAIN = 3" in header
+    assert "DEFAULT_NOTIFY_COUNTERS[] = {4096ULL,4096ULL," in header
+    config["hardware"]["notify_counters_per_core"] = [0, 1, 8] + [4096] * 37
     config["hardware"]["global_memory_bytes"] = 4096
     path.write_text(json.dumps(config))
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
@@ -320,6 +322,13 @@ def test_sram_default_config_generation(tmp_path):
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 4096ULL" in header
     assert "DEFAULT_KERNEL_SYNC_BYTES = 96ULL" in header
     assert "DEFAULT_CALENDAR_SYNC_BYTES = 32ULL" in header
+    assert "DEFAULT_NOTIFY_COUNTERS[] = {0ULL,1ULL,8ULL,4096ULL," in header
+    for invalid in (4097, -1, [1] * 39, [1] * 39 + [4097]):
+        config["hardware"]["notify_counters_per_core"] = invalid
+        path.write_text(json.dumps(config))
+        rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
+        assert rejected.returncode != 0 and "notify_counters_per_core" in rejected.stderr
+    config["hardware"]["notify_counters_per_core"] = 2
     for key in ("devices_per_gm_domain", "kernel_sync_sram_bytes", "calendar_sync_sram_bytes"):
         size = config["hardware"].pop(key)
         path.write_text(json.dumps(config))

@@ -1,0 +1,273 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Tensor notifications unblock ordinary readers independently of kernel completion."""
+
+import json
+import os
+from contextlib import ExitStack
+from functools import cache
+from pathlib import Path
+
+import pytest
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, TensorArgType
+
+from simpler_setup.environment import PROJECT_ROOT
+from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.build_profile import build_profile
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_config
+
+pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
+
+
+@cache
+def _program(platform):
+    return build_callable(
+        platform,
+        Path(__file__).parent / "kernels",
+        "tensor_notify.cpp",
+        [D.IN, D.OUT, D.OUT, D.OUT, D.SCALAR, D.SCALAR, D.SCALAR],
+        [
+            ("notify_producer.cpp", [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR]),
+            ("copy.cpp", [D.IN, D.OUT]),
+            ("notify_gate.cpp", [D.SCALAR]),
+        ],
+        pools=((2, 4096),),
+    )
+
+
+def _args(buffers, *scalars):
+    args = TaskArgs()
+    for index, buffer in enumerate(buffers):
+        tag = TensorArgType.INPUT if not index else TensorArgType.OUTPUT_EXISTING
+        args.add_tensor(buffer.tensor((1024,), DataType.UINT8), tag)
+    for value in scalars:
+        args.add_scalar(value)
+    return args
+
+
+def _check_trace(path, mode):
+    driven = mode != 0
+    mixed = mode == 8
+    cal = json.loads((path / "calendar.json").read_text())
+    rows = [pe[0] for pe in cal["pes"][2]]
+    b, c, _, d = rows
+    assert [r["task"] for r in rows] == [1, 2, 3, 4]
+    assert cal["waits"][1:3] == ([[], []] if driven else [[0], [0]])
+    # Both the explicit control and an ordinary output of the same writer must wait for completion.
+    assert cal["waits"][4] == [0]
+    (pool,) = json.loads((path / "wse_sram.json").read_text())["hbg_pools"]
+    counters = 1 if mixed else 2 if driven else 0
+    assert pool["counter_bytes"] == counters * 4
+    assert pool["counter_values"] == [1024] * counters
+    capture = json.loads((path / "chip_swimlane_records.json").read_text())
+    sends = [r for r in capture["dma_records"] if r["phase"] == "submit"]
+    assert len(sends) == 3
+    _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
+    begin = {e["task"]: e["seq"] for e in events if e["kind"] == 16}
+    end = {e["task"]: e["seq"] for e in events if e["kind"] == 17}
+    assert end[0] < begin[4]
+    if not driven:
+        assert all("tensor_waits" not in r for r in rows)
+        assert all("notify_bytes" not in r for r in sends)
+        assert end[0] < min(begin[1], begin[2])
+        return
+    assert max(end[1], end[2]) < end[0]
+    writes = [r["last_write_ns"] for r in capture["dma_records"] if "last_write_ns" in r]
+    reads = [e["monotonic_ns"] for e in events if e["kind"] == 16 and e["task"] in (1, 2)]
+    assert max(writes[:2]) <= min(reads)
+    if not mixed:
+        assert max(reads) < writes[2]
+    assert not b["sync_waits"] and not c["sync_waits"]
+    assert b["tensor_waits"] == c["tensor_waits"]
+    (x,) = b["tensor_waits"]
+    assert (x["slot"], x["target"]) == (1, 1024)
+    assert [s["notify_bytes"] for s in sends[:2]] == [512, 512]
+    assert sends[0]["dst_counter_offset"] == sends[1]["dst_counter_offset"]
+    if mixed:
+        assert "tensor_waits" not in d and "notify_bytes" not in sends[2]
+    else:
+        (y,) = d["tensor_waits"]
+        assert (y["slot"], y["target"]) == (2, 1024)
+        assert x["counter"] != y["counter"] and sends[2]["notify_bytes"] == 1024
+        assert sends[1]["dst_counter_offset"] != sends[2]["dst_counter_offset"]
+
+
+def test_tensor_notify(tmp_path, st_platform, st_device_ids):
+    with ExitStack() as stack:
+        gate = os.pipe()
+        for fd in gate:
+            stack.callback(os.close, fd)
+        worker = stack.enter_context(
+            Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
+        )
+        worker.init()
+        handle = worker.register(_program(st_platform))
+        memory = worker.device_memory()
+        buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2, 2)]
+        # Ordinary, driven, replay, mixed outputs and a run without recording.
+        for run, mode in enumerate((0, 1, 1, 8, 1)):
+            data = bytearray((i * 13 + run) % 251 for i in range(1024))
+            worker.copy_to(buffers[0], data)
+            path = tmp_path / str(run)
+            path.mkdir()
+            args = _args(buffers, mode, *(gate if mode else (0, 0)))
+            # Arrival progress must also work with both tracing and capture disabled.
+            if run == 4:
+                worker.submit(handle, args).wait(timeout=30)
+            else:
+                worker.submit(handle, args, capture_config(path)).wait(timeout=30)
+                _check_trace(path, mode)
+            for output, expected in zip(buffers[1:], (data, data[512:], data), strict=True):
+                actual = bytearray(len(expected))
+                worker.copy_from(actual, output)
+                assert actual == expected
+        memory.free_local(buffers)
+        worker.unregister(handle)
+
+
+@pytest.mark.parametrize("limited", [False, pytest.param(True, marks=pytest.mark.manual(["wsesim"]))])
+def test_notify_counter_ownership(tmp_path, st_platform, st_device_ids, limited, monkeypatch, capfd):
+    if limited:
+        config = json.loads((PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())
+        config["hardware"].update(core_count=8, notify_counters_per_core=[0, 0, 2, 1, 0, 0, 0, 0])
+        path = tmp_path / "limits.json"
+        path.write_text(json.dumps(config))
+        profile = build_profile(path, tmp_path / "runtime")
+        monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
+
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "counter_ownership.cpp",
+        [D.IN, D.OUT, D.OUT, D.OUT, D.SCALAR],
+        [
+            ("notify_producer.cpp", [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR]),
+            ("copy.cpp", [D.IN, D.OUT]),
+        ],
+        pools=((2, 4096), (3, 4096)),
+    )
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        memory = worker.device_memory()
+        buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 3, 2)]
+        data = bytearray((i * 13) % 251 for i in range(1024))
+        worker.copy_to(buffers[0], data)
+        handle = worker.register(program)
+        if limited:
+            # Core 3 has no second slot and cannot borrow the free slot on Core 2.
+            with pytest.raises(RunPreparationRefused):
+                worker.submit(handle, _args(buffers, 3), capture_config(tmp_path)).wait(timeout=30)
+            assert "counters exhausted on Core 3 capacity=1" in capfd.readouterr().err
+            assert not (tmp_path / "wse_events.jsonl").exists()
+        worker.submit(handle, _args(buffers, 2), capture_config(tmp_path)).wait(timeout=30)
+        for output in buffers[1:]:
+            actual = bytearray(len(data))
+            worker.copy_from(actual, output)
+            assert actual == data
+        memory.free_local(buffers)
+        worker.unregister(handle)
+
+    calendar = json.loads((tmp_path / "calendar.json").read_text())
+    pools = {p["core"]: p for p in json.loads((tmp_path / "wse_sram.json").read_text())["hbg_pools"]}
+    (x,) = calendar["pes"][2][0][0]["tensor_waits"]
+    (y,) = calendar["pes"][3][0][0]["tensor_waits"]
+    (z,) = calendar["pes"][2][1][0]["arrival_waits"]
+    assert [(w["core"], w["counter_id"]) for w in (x, y, z)] == [(2, 0), (3, 0), (2, 1)]
+    assert len({w["counter"] for w in (x, y, z)}) == 3
+    for core, count in ((2, 2), (3, 1)):
+        pool = pools[core]
+        assert pool["counter_count"] == count <= pool["counter_capacity"]
+        if limited:
+            assert pool["counter_capacity"] == count
+        assert pool["counter_values"] == [1024] * count
+    for wait in (x, y, z):
+        pool = pools[wait["core"]]
+        assert wait["counter"] == pool["base"] + pool["bytes"] - pool["counter_bytes"] + 4 * wait["counter_id"]
+
+
+def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "split_notify.cpp",
+        [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR, D.SCALAR, D.SCALAR],
+        [
+            ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+            ("copy.cpp", [D.IN, D.OUT, D.IN]),
+            ("notify_gate.cpp", [D.SCALAR]),
+        ],
+        pools=((2, 4096),),
+    )
+    with ExitStack() as stack:
+        start, finish = os.pipe(), os.pipe()
+        for fd in (*start, *finish):
+            stack.callback(os.close, fd)
+        worker = stack.enter_context(
+            Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
+        )
+        worker.init()
+        handle = worker.register(program)
+        memory = worker.device_memory()
+        buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2)]
+        data = bytearray((i * 13) % 251 for i in range(1024))
+        worker.copy_to(buffers[0], data)
+        args = _args(buffers, *start, *finish)
+        worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=30)
+        for output, expected in zip(buffers[1:], (data[512:], data), strict=True):
+            actual = bytearray(len(expected))
+            worker.copy_from(actual, output)
+            assert actual == expected
+        memory.free_local(buffers)
+        worker.unregister(handle)
+
+    cal = json.loads((tmp_path / "calendar.json").read_text())
+    assert cal["waits"][:4] == [[], [], [], []]
+    part, whole = (pe[0] for pe in cal["pes"][2][:2])
+    assert not part["sync_waits"] and not whole["sync_waits"]
+    (right,) = part["tensor_waits"]
+    both = whole["tensor_waits"]
+    assert right["task"] == 0 and right in both
+    assert sorted(w["task"] for w in both) == [0, 1]
+    assert len({w["counter"] for w in both}) == 2
+    assert {(w["core"], w["counter_id"]) for w in both} == {(2, 0), (2, 1)}
+    assert all(w["target"] == 512 for w in both)
+    (pool,) = json.loads((tmp_path / "wse_sram.json").read_text())["hbg_pools"]
+    assert pool["counter_values"] == [512, 512]
+
+    _, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
+    end = {e["task"]: e["monotonic_ns"] for e in events if e["kind"] == 17}
+    begins = {e["task"]: e["monotonic_ns"] for e in events if e["kind"] == 16}
+    capture = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
+    writes = {d["pe_id"]: d["last_write_ns"] for d in capture["dma_records"] if "last_write_ns" in d}
+    assert writes[0] <= begins[2] <= end[2] <= writes[1] <= begins[3]
+    assert end[3] <= min(end[0], end[1])
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        pytest.param(2, "expected=1024 actual=512", id="short"),
+        pytest.param(3, "requires an original output argument", id="input"),
+        pytest.param(4, "requires an original output argument", id="copy"),
+        pytest.param(5, "exceeds a contiguous output", id="overflow"),
+        pytest.param(6, "unwritten data-driven WSE Tensor", id="gap"),
+        pytest.param(7, "overlapping data-driven WSE outputs", id="overlap"),
+    ],
+)
+def test_reject_invalid_notify(tmp_path, st_platform, st_device_ids, capfd, mode, reason):
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        handle = worker.register(_program(st_platform))
+        memory = worker.device_memory()
+        buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2, 2)]
+        with pytest.raises(RunPreparationRefused if mode in (6, 7) else RuntimeError):
+            worker.submit(handle, _args(buffers, mode, 0, 0), capture_config(tmp_path)).wait(timeout=30)
+        assert reason in capfd.readouterr().err
