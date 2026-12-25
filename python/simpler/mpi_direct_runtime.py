@@ -471,12 +471,21 @@ def _supports_l2_staging(topology: MpiDirectTopology, spec: MpiDirectExecutorSpe
     )
 
 
+def _supports_l3_staging(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec) -> bool:
+    if spec.level != 3 or topology.controller_level != 4:
+        return False
+    chips = [child for child in topology.children_of(spec.rank) if child.level == 2]
+    return bool(chips) and all(_supports_l2_staging(topology, child) for child in chips)
+
+
 def _make_hub(topology: MpiDirectTopology, rank: int, session_id: int):
     from _task_interface import _MpiDirectTransportHub  # noqa: PLC0415
 
     hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
     children = topology.children_of(rank)
     chips = sum(_supports_l2_staging(topology, spec) for spec in children)
+    schedulers = sum(_supports_l3_staging(topology, spec) for spec in children)
+    scheduler_limit = min(2, mpi_staging_limit(schedulers, topology.max_pending_frame_bytes)) if schedulers else 0
     # Co-located L3s share Host memory, but not their hubs' receipt queues.
     limit = 0
     if chips:
@@ -489,6 +498,8 @@ def _make_hub(topology: MpiDirectTopology, rank: int, session_id: int):
     for spec in children:
         if limit and _supports_l2_staging(topology, spec):
             hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile, limit)
+        elif scheduler_limit and _supports_l3_staging(topology, spec):
+            hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile, scheduler_limit)
         else:
             hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile)
     return hub
@@ -783,6 +794,14 @@ class _ExecutorChannel:
         ):
             raise RuntimeError("invalid MPI peer cancellation")
         return decoded
+
+    def poll_parent_stage(self) -> Frame | None:
+        """Only the nested scheduler owns MPI receives while a child run is active."""
+        if self._health_error is not None:
+            raise RuntimeError("executor heartbeat failed") from self._health_error
+        assert self._parent_progress is not None
+        received = self._parent_progress.receive_from_parent(0.0)
+        return self._decode_request(*received) if received is not None else None
 
     def _poll_command(self) -> bytes | None:
         with self._mpi_mu:
@@ -1281,6 +1300,15 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["task_scope"] = cast("Callable[[Any], contextlib.AbstractContextManager[Any]]", task_scope)
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
+        if parent_progress is not None and _supports_l3_staging(topology, spec):
+            # Startup hooks own invocation state through delivery. A hook
+            # shared by two parent requests cannot overlap its invocations.
+            assert worker._orch is not None  # noqa: SLF001
+            depth = worker._orch._o._admissible_depth  # noqa: SLF001
+            siblings_on_host = sum(rank.host == spec.host for rank in siblings)
+            budget = mpi_staging_limit(siblings_on_host, topology.max_pending_frame_bytes, executor=True)
+            manifest["staging_grant"] = min(2, depth, budget) if hook_state is None else 1
+            kwargs["poll_staging"] = True
         if spec.level == 2 and supports_direct_mpi(spec.platform, spec.runtime):
             if spec.platform == "a2a3" and failure is not None:
                 # Device recovery can outlast the controller's command deadline.

@@ -242,6 +242,7 @@ void Orchestrator::collect_run_resources(
     // disjointness. Same-run dependencies still use the live TensorMap.
     if (retired_begin_.run_id == run->id) return;
     if (worker_type == WorkerType::NEXT_LEVEL && worker_ids.size() > 1) run->has_next_level_group = true;
+    if (!remote_sidecars.empty() && remote_sidecars.front().stage_bytes) run->has_chunked_transfer = true;
     if (worker_type != WorkerType::NEXT_LEVEL || callable.kind != CallableKind::CHIP_CALLABLE ||
         callable.target_namespace != TargetNamespace::LOCAL_CHIP || !remote_sidecars.empty()) {
         run->native_resources_complete = false;
@@ -1004,6 +1005,16 @@ RunId Orchestrator::preparation_ordered_run_id() const {
     return run->id;
 }
 
+bool Orchestrator::can_stage_child_run(RunId run_id, int32_t worker_id) const {
+    std::lock_guard<std::mutex> lk(runs_mu_);
+    // A child graph receives real arguments and can run Host code. Do not
+    // even hand off the second frame until the first graph has been accepted.
+    if (run_fifo_.size() < 2 || run_fifo_[1] != run_id) return false;
+    const auto candidate = runs_.find(run_id);
+    return candidate != runs_.end() && candidate->second->single_subtree == worker_id &&
+           launchable_prefix_size_locked() >= 2;
+}
+
 bool Orchestrator::can_stage_run_on_worker(RunId run_id, int32_t worker_id) const {
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto candidate = runs_.find(run_id);
@@ -1123,6 +1134,15 @@ RunId Orchestrator::held_enqueue_prefix_locked(std::vector<RunId> *grants) const
 }
 
 bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, size_t index) const {
+    if (successor.single_subtree) {
+        // The L3 serializes graph construction and owns L2 admission. It
+        // can queue a second Run without publishing the first Run's result.
+        if (index != 1 || !manager_ || !comm_execution_fences_.empty() || successor.has_chunked_transfer) return false;
+        const auto &first = *runs_.at(run_fifo_.front());
+        if (first.has_chunked_transfer || first.single_subtree != successor.single_subtree) return false;
+        const auto *child = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, *successor.single_subtree);
+        return child && child->caps().supports_frame_staging;
+    }
     if (successor.has_next_level_group || !comm_execution_fences_.empty()) {
         const auto first = run_fifo_.empty() ? runs_.end() : runs_.find(run_fifo_.front());
         // The child FIFO orders adjacent runs with one call per chip. Runtime lifetime

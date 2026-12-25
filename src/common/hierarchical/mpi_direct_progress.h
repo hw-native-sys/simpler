@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <list>
 #include <optional>
 #include <unordered_set>
@@ -84,8 +85,8 @@ private:
     // Only the MPI owner sends them and advances child routes.
     std::mutex parent_mu_;
     std::condition_variable parent_cv_;
-    std::optional<std::pair<int, Bytes>> parent_inbound_;
-    std::optional<std::pair<int, Bytes>> parent_health_inbound_;
+    std::deque<std::pair<int, Bytes>> parent_inbound_;
+    std::deque<std::pair<int, Bytes>> parent_health_inbound_;
     std::optional<std::pair<int, Bytes>> parent_outbound_;
     bool parent_send_in_flight_{false};
 };

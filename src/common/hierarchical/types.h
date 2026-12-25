@@ -185,6 +185,7 @@ struct RunState {
     bool resource_sealed{false};
     bool resources_complete{false};
     bool native_resources_complete{true};
+    bool has_chunked_transfer{false};
 
     RunId id{INVALID_RUN_ID};
     // Written only while holding both the Orchestrator's `runs_mu_` and this

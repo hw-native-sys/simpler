@@ -907,9 +907,13 @@ bool WorkerThread::authorize_staged_launch(RunId run_id) {
     if (staged_index >= lanes_.size()) return false;
     LaneState &staged = lane_at(staged_index);
     if (staged.dispatch_id == 0) return false;
-    // Validated-only frames have no prepared work to launch. Wait for the
-    // child to report native preparation or for the run to reach the head.
-    if (staged.preparation_disposition != MailboxPreparationDisposition::NATIVE_PREPARED) return false;
+    // An L3 frame contains a graph callback. Its activation builds a Run,
+    // whose L2 tasks still require their own native preparation receipts.
+    if (staged.preparation_disposition != MailboxPreparationDisposition::NATIVE_PREPARED) {
+        if (staged.preparation_disposition != MailboxPreparationDisposition::VALIDATED_ONLY) return false;
+        const auto *task = ring_->slot_state(staged.task_slot);
+        if (!task || task->callable.kind == CallableKind::CHIP_CALLABLE) return false;
+    }
     if (staged.activation_requested) return false;
     staged.activation_requested = true;
     return true;

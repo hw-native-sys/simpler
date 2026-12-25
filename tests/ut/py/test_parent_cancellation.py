@@ -74,6 +74,31 @@ def check_peer_exit(worker, nodes, remote):
             _marker(token, name).unlink(missing_ok=True)
 
 
+def test_mailbox_cancellation_targets_the_requested_entry_after_graph_build():
+    requested = set()
+    watcher = MailboxCancellation(requested.__contains__)
+    worker, orch = object(), Mock()
+    delivered = threading.Event()
+    orch._request_parent_cancel.side_effect = lambda _run: delivered.set()
+    try:
+        with watcher.watch(1) as first, watcher.watch(2) as second:
+            with first.activate(worker):
+                assert bind_parent_run(worker, orch, 16) is first
+            with second.activate(worker):
+                assert bind_parent_run(worker, orch, 17) is second
+            assert bind_parent_run(worker, orch, 18) is None
+            requested.add(1)
+            assert delivered.wait(2)
+            orch._request_parent_cancel.assert_called_once_with(16)
+            delivered.clear()
+            requested.add(2)
+            assert delivered.wait(2)
+            orch._request_parent_cancel.assert_called_with(17)
+            assert orch._request_parent_cancel.call_count == 2
+    finally:
+        watcher.close()
+
+
 def test_local_nested_running_graph_receives_parent_failure():
     with Worker(level=4, num_sub_workers=0) as worker:
         nodes = [worker.add_worker(Worker(level=3, num_sub_workers=1)) for _ in range(2)]

@@ -80,14 +80,25 @@ class ParentCancellation:
             self._binding = (orch, run_id)
 
     @contextlib.contextmanager
-    def scope(self, worker):
+    def activate(self, worker):
+        """Associate graph construction with this request until the callback returns."""
         token = _current_parent.set((worker, self))
         try:
             yield
         finally:
             _current_parent.reset(token)
-            with self._lock:
-                self._binding = None
+
+    def close(self):
+        with self._lock:
+            self._binding = None
+
+    @contextlib.contextmanager
+    def scope(self, worker):
+        try:
+            with self.activate(worker):
+                yield
+        finally:
+            self.close()
 
 
 class SessionCancellation:
@@ -124,14 +135,18 @@ class SessionCancellation:
         active[1].request()
 
     @contextlib.contextmanager
-    def task(self, sequence, worker):
-        cancel = ParentCancellation()
+    def task(self, sequence, worker, submitted: ParentCancellation | None = None):
+        # An early launch already bound this request to its inner run by
+        # staging token. Its ordered sequence takes over the same binding.
+        cancel = submitted or ParentCancellation()
         with self._lock:
             self._active = (sequence, cancel)
             pending = self._pending == sequence
         try:
             if pending:
-                raise ParentTaskCancelled
+                if submitted is None:
+                    raise ParentTaskCancelled
+                cancel.request()
             with cancel.scope(worker):
                 yield cancel
         finally:
@@ -143,44 +158,47 @@ class SessionCancellation:
 
 
 class MailboxCancellation:
-    """One watcher per nested worker. The parent owns the entry again after task returns."""
+    """Watch each live entry through its child run's last access."""
 
     def __init__(self, load_requested):
         self._load_requested = load_requested
         self._cv = threading.Condition()
-        self._active = None
+        self._active: dict[int, ParentCancellation] = {}
         self._closed = False
         self._watcher = threading.Thread(target=self._watch, name="simpler-parent-cancel", daemon=True)
         self._watcher.start()
 
     @contextlib.contextmanager
     def task(self, addr, worker):
+        with self.watch(addr) as cancel, cancel.activate(worker):
+            yield
+
+    @contextlib.contextmanager
+    def watch(self, addr):
         cancel = ParentCancellation()
         with self._cv:
             if self._load_requested(addr):
                 raise ParentTaskCancelled
-            self._active = (addr, cancel)
+            self._active[addr] = cancel
             self._cv.notify()
         try:
-            with cancel.scope(worker):
-                yield
+            yield cancel
         finally:
             with self._cv:
-                self._active = None
-                self._cv.notify()
+                self._active.pop(addr, None)
+            cancel.close()
 
     def _watch(self):
         while True:
             with self._cv:
-                self._cv.wait_for(lambda: self._active is not None or self._closed)
+                self._cv.wait_for(lambda: self._active or self._closed)
                 if self._closed:
                     return
-                assert self._active is not None
-                addr, cancel = self._active
-                if not self._load_requested(addr):
+                addr = next((key for key in self._active if self._load_requested(key)), None)
+                if addr is None:
                     self._cv.wait(0.01)
                     continue
-                self._active = None
+                cancel = self._active.pop(addr)
             try:
                 cancel.request()
             except BaseException:  # noqa: BLE001 -- one failed delivery must not terminate this mailbox's watcher.

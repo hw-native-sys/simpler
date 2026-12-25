@@ -87,10 +87,13 @@ MpiDirectProgress::receive_from_parent(double timeout_s, bool health) {
     std::unique_lock lock(parent_mu_);
     auto &inbound = health ? parent_health_inbound_ : parent_inbound_;
     parent_cv_.wait_for(lock, std::chrono::duration<double>(timeout_s), [this, &inbound] {
-        return failed_.load(std::memory_order_acquire) || inbound.has_value();
+        return failed_.load(std::memory_order_acquire) || !inbound.empty();
     });
     rethrow_failure();
-    return std::exchange(inbound, std::nullopt);
+    if (inbound.empty()) return std::nullopt;
+    auto frame = std::move(inbound.front());
+    inbound.pop_front();
+    return frame;
 }
 
 bool MpiDirectProgress::request_scheduler_abort() {
@@ -200,8 +203,11 @@ void MpiDirectProgress::handle_receive() {
         {
             std::lock_guard lock(parent_mu_);
             auto &inbound = tag == MpiDirectTag::HEALTH ? parent_health_inbound_ : parent_inbound_;
-            if (inbound) throw std::runtime_error("MPI parent sent overlapping commands");
-            inbound.emplace(static_cast<int>(tag), std::move(incoming_));
+            // LAUNCH of a staged callback and ACTIVATE of its result lane
+            // may arrive together when the preceding request retires.
+            const size_t limit = tag == MpiDirectTag::HEALTH ? 1 : 2;
+            if (inbound.size() >= limit) throw std::runtime_error("MPI parent sent overlapping commands");
+            inbound.emplace_back(static_cast<int>(tag), std::move(incoming_));
         }
         parent_cv_.notify_all();
         return;

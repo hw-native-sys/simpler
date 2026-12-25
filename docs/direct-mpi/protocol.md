@@ -150,6 +150,11 @@ grant enables capacity reporting on successful completions. A staging route
 requires both the capability bit and a positive grant. Both fields must be
 zero on routes that did not request staging.
 
+An L4 and its child L3 use the same bit and grant to negotiate
+[callback staging](#two-l4-requests-to-the-same-l3). The L3 grant
+includes the active request and is capped at two. It is local to that route.
+Each L2 continues to report its own device capacity to its L3.
+
 ## TASK Payload
 
 ```text
@@ -412,17 +417,42 @@ Rules:
   next-level worker. For remote workers, ownership is resolved through the
   remote sidecar, not through a local pointer alone.
 
+## Two L4 requests to the same L3
+
+An L3 with staging-capable L2 children can negotiate up to two parent
+requests. Both L4 graphs must close with one ordinary call to the same
+child. A single slot, a startup hook returning a state object, direct control,
+diagnostics or a chunked parent transfer keeps the calls ordered through
+completion.
+
+The L3 builds graphs serially. After submitting the first graph it sends
+`TASK_PROGRESS` and continues receiving staging commands while waiting for
+the result. A `TASK_STAGE` receipt on this route covers the callback frame
+only. `TASK_LAUNCH` may build the next graph if capacity still permits it.
+Only L2 can attest native preparation and device submission.
+
+The staging token owns the child Run, its callable arguments and cancellation
+binding. `TASK_ACTIVATE` takes over that Run for ordered reply and writeback.
+If the grant narrowed or cleanup intervened, activation submits the deferred
+graph once. A cancellation signals its Run immediately. Retirement that
+depends on the front Run waits until the front result has been published.
+The parent can receive the first result while the second kernel is executing.
+If the second callback still holds the graph lock, writeback completes
+before replying and the second submission takes ownership of a single
+pending cleanup for the first request's private Host copies. Activation
+or cancellation joins that submission and runs the cleanup. Cleanup errors
+retain the original sequence number.
+
 ## Direct MPI L2 staging
 
-An A3 L3 rank with an upstream MPI parent handles one parent request at
-a time. Once graph submission closes, independent ready tasks within that
+Once graph submission closes, independent ready tasks within that
 Run can share a device queue. Each route promotes its oldest dispatch token
 after its predecessor completes. Early launch requires both the predecessor's
 launch receipt and the head's native preparation receipt. The L4 request
 completes after all of its child tasks and writebacks drain.
 
-Groups, domain bindings, chunked transfers and overlapping writable Host
-views keep their ordinary dispatch order. The per-route window accounts for
+Within a single graph, groups, domain bindings, chunked transfers and
+overlapping writable Host views keep their ordinary dispatch order. The per-route window accounts for
 the subtree grant and current device capacity. Each L3 budgets Host memory
 across colocated controllers and tracks receipts on its own hub.
 
@@ -434,11 +464,11 @@ Progress reports use the active command sequence on the reply tag.
 | Frame | Value | Payload and ordering |
 | ----- | ----- | -------------------- |
 | `TASK_STAGE` | 12 | TASK payload for a ready successor. The executor returns a staging receipt. |
-| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means natively prepared, 3 confirms cancellation, 4 means queued for promotion, 5 confirms an FD import and 6 rejects it. |
-| `TASK_PROGRESS` | 16 | Empty for actual native launch of the active task. A little-endian `uint64` token reports a validated successor promoted to native preparation. |
+| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means ready for launch (native preparation on L2, callback admission on L3), 3 confirms cancellation, 4 means queued for promotion, 5 confirms an FD import and 6 rejects it. |
+| `TASK_PROGRESS` | 16 | Empty for native launch on L2 or graph submission on L3. A little-endian `uint64` token reports a validated successor promoted to native preparation. |
 | `TASK_PREPARE` | 15 | Empty. Promote the queued head after its predecessor's activation and return another receipt. |
 | `TASK_IMPORT_FD` | 17 | One to eight 29-byte `IMPORT_HOST_FD` records. Pair each record with one socket packet in order. A rejected batch rolls back new mappings. |
-| `TASK_LAUNCH` | 14 | Empty. Authorize early submission of the natively prepared head in device order. No separate reply. |
+| `TASK_LAUNCH` | 14 | Empty. Authorize the prepared L2 task or the next L3 graph in FIFO order. No separate reply. |
 | `TASK_ACTIVATE` | 9 | Little-endian `uint64` dispatch token. The head returns its result and writeback via the ordered COMPLETION. |
 | `TASK_CANCEL` | 10 | Empty. Retire the token without writeback and acknowledge only after safe retirement. |
 

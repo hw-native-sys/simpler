@@ -8,9 +8,11 @@
 # -----------------------------------------------------------------------------------------------------------
 """A node hook retires invocation state only after the real command loop drains."""
 
+import contextlib
 import ctypes
 import socket
 import struct
+import threading
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
@@ -18,6 +20,7 @@ from unittest.mock import Mock
 import pytest
 from _task_interface import _ChipRunCancelledBeforeLaunch
 from simpler import mpi_direct_runtime, remote_l3_session
+from simpler._parent_cancel import SessionCancellation, bind_parent_run
 from simpler.callable_identity import CallableHandle
 from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
 from simpler.task_interface import CallConfig, TaskArgs
@@ -28,6 +31,199 @@ def _channel(commands, replies):
     return Mock(
         receive_frame=Mock(side_effect=commands),
         send_frame=lambda header, payload: replies.append(Frame(header, payload)),
+    )
+
+
+def _nested_commands(outcome):
+    def command(kind, sequence, payload=b""):
+        return Frame(FrameHeader(kind, 1, 3, sequence), payload)
+
+    commands = [command(FrameType.TASK, 16, b"16")]
+    staging = [command(FrameType.TASK_STAGE, 41, b"17")]
+    if outcome == "late_launch":
+        commands.append(command(FrameType.TASK_LAUNCH, 41))
+    elif outcome not in ("cancel_before", "serial"):
+        staging.append(command(FrameType.TASK_LAUNCH, 41))
+    if outcome in ("cancel_before", "cancel_after", "cancel_binding"):
+        staging.append(command(FrameType.TASK_CANCEL, 41))
+    elif outcome != "shutdown":
+        commands.append(command(FrameType.TASK_ACTIVATE, 17, struct.pack("<Q", 41)))
+    commands.append(command(FrameType.SHUTDOWN, 18))
+    return commands, staging
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "success",
+        "feedback",
+        "front_failed",
+        "next_failed",
+        "cancel_before",
+        "cancel_after",
+        "cancel_binding",
+        "cleanup_failed",
+        "handoff",
+        "shutdown",
+        "serial",
+        "narrow",
+        "late_launch",
+    ],
+)
+def test_mpi_nested_child_owns_each_run_until_ordered_reply(monkeypatch, outcome):
+    digest = bytes.fromhex("ab" * 32)
+    session = SessionCancellation()
+    replies = []
+    events = []
+    cleanup_errors = []
+    worker = Mock(level=3, _mpi_host_links=())
+    worker._can_submit_dispatched.side_effect = [outcome != "serial", outcome != "narrow"]
+    worker._defer_abandoned_input_release.return_value = False
+    command_thread = threading.current_thread()
+    entered = threading.Event()
+    cancel_seen = threading.Event()
+    delivered = threading.Event()
+    early = outcome not in ("cancel_before", "serial", "narrow", "late_launch")
+    cancel_while_building = outcome in ("cancel_after", "handoff", "shutdown")
+
+    def cancel(run_id):
+        events.append(("cancel", run_id))
+        cancel_seen.set()
+
+    def release(buffer):
+        events.append(("release", buffer))
+        if buffer == 16 and outcome == "cleanup_failed":
+            raise RuntimeError("private copy busy")
+
+    worker.release_buffer.side_effect = release
+    orch = Mock()
+    orch._request_parent_cancel.side_effect = cancel
+
+    commands, staging = _nested_commands(outcome)
+
+    def submit(_fn, args, _cfg):
+        run_id = args.scalar(0)
+        assert (threading.current_thread() is command_thread) == (run_id == 16 or not early)
+        if run_id == 17 and outcome == "cancel_binding":
+            entered.set()
+            assert delivered.wait(5)
+        events.append(("entry", run_id))
+        bind_parent_run(worker, orch, run_id)
+        if run_id == 17:
+            entered.set()
+            if early and outcome != "success":
+                # The application releases the second kernel only once it
+                # receives the first result. Simulate its TaskCompletion.wait().
+                assert delivered.wait(5)
+            if cancel_while_building:
+                assert cancel_seen.wait(5)
+            events.append(("built", run_id))
+            if outcome == "next_failed":
+                raise RuntimeError("callback failed")
+        run = Mock(finalized=False, _finalization_abandoned=False)
+
+        def wait():
+            assert not staging
+            run.finalized = True
+            events.append(("terminal", run_id))
+            if run_id == 16 and outcome == "front_failed":
+                raise RuntimeError("first run failed")
+            if run_id == 17 and cancel_while_building:
+                raise RuntimeError("second run cancelled")
+
+        run.wait.side_effect = wait
+        return run
+
+    def materialize(wire, *_args, **_kwargs):
+        args = TaskArgs()
+        args.add_scalar(wire.idx)
+        return args, [wire.idx]
+
+    @contextlib.contextmanager
+    def borrow(_worker, args, _refs, _installed):
+        try:
+            yield
+        finally:
+            events.append(("unborrow", args.scalar(0)))
+
+    def send(header, payload):
+        replies.append(Frame(header, payload))
+        if header.frame_type == FrameType.COMPLETION:
+            events.append(("reply", header.sequence))
+            if header.sequence == 16:
+                delivered.set()
+                if outcome == "handoff":
+                    session.request(17)
+
+    def wait_any(runs, timeout):
+        if early and (not staging or staging[0].header.frame_type == FrameType.TASK_CANCEL):
+            assert entered.wait(5)
+        return None if staging else runs[0]
+
+    worker.wait_any.side_effect = wait_any
+    worker._submit_dispatched.side_effect = submit
+    conn = Mock(receive_frame=Mock(side_effect=commands), poll_parent_stage=lambda: staging.pop(0), send_frame=send)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_task_payload",
+        lambda payload: SimpleNamespace(
+            callable_digest=digest, args=SimpleNamespace(idx=int(payload), callable_refs=()), config=CallConfig()
+        ),
+    )
+    monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
+    monkeypatch.setattr(remote_l3_session, "borrow_arguments", borrow)
+    monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, worker: prefix)
+    remote_l3_session._run_command_loop(
+        conn,
+        {"session_id": 1, "worker_id": 3, "staging_grant": 2},
+        worker,
+        manifest_dispatch_registry={digest: lambda *args: None},
+        cancellation=session,
+        cleanup_errors=cleanup_errors,
+        poll_staging=True,
+        forward_mapped_host=True,
+    )
+    _check_nested_events(outcome, events, replies, cleanup_errors)
+
+
+def _check_nested_events(outcome, events, replies, cleanup_errors):
+    cancelled = outcome in ("cancel_before", "cancel_after", "cancel_binding")
+    cancel_while_building = outcome in ("cancel_after", "handoff", "shutdown")
+    assert [value for op, value in events if op == "entry"] == ([16] if outcome == "cancel_before" else [16, 17])
+    if outcome in ("serial", "narrow", "late_launch"):
+        assert events.index(("reply", 16)) < events.index(("entry", 17))
+    elif outcome == "cancel_binding":
+        assert events.index(("reply", 16)) < events.index(("entry", 17)) < events.index(("release", 16))
+        assert ("built", 17) not in events
+        assert ("terminal", 17) not in events
+    elif outcome != "cancel_before":
+        assert events.index(("entry", 17)) < events.index(("terminal", 16))
+        if outcome != "success":
+            assert events.index(("reply", 16)) < events.index(("built", 17)) < events.index(("release", 16))
+    if outcome not in ("cancel_before", "cancel_binding", "next_failed"):
+        assert events.index(("reply", 16)) < events.index(("terminal", 17)) < events.index(("unborrow", 17))
+        assert events.index(("unborrow", 17)) < events.index(("release", 17))
+    assert events.index(("terminal", 16)) < events.index(("unborrow", 16)) < events.index(("reply", 16))
+    assert sorted(value for op, value in events if op == "unborrow") == (
+        [16] if outcome == "cancel_before" else [16, 17]
+    )
+    assert sorted(value for op, value in events if op == "release") == [16, 17]
+    if outcome == "cleanup_failed":
+        (failure,) = cleanup_errors
+        assert "sequence=16" in str(failure)
+        assert str(failure.__cause__) == "private copy busy"
+    else:
+        assert not cleanup_errors
+    if cancel_while_building:
+        assert events.index(("cancel", 17)) < events.index(("built", 17))
+    assert [value for op, value in events if op == "cancel"] == ([17] if cancel_while_building else [])
+    statuses = [struct.unpack_from("<Qi", f.payload) for f in replies if f.header.frame_type == FrameType.COMPLETION]
+    assert statuses == [(16, int(outcome == "front_failed"))] + (
+        [] if cancelled or outcome == "shutdown" else [(17, int(outcome in ("next_failed", "handoff")))]
+    )
+    stages = [f.payload[0] for f in replies if f.header.frame_type == FrameType.TASK_STAGE_ACK]
+    assert stages == [StageAck.VALIDATED if outcome == "serial" else StageAck.PREPARED] + (
+        [StageAck.CANCELLED] if cancelled else []
     )
 
 

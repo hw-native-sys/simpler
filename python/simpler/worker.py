@@ -86,6 +86,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
@@ -2516,6 +2517,91 @@ def _reexport_args_from_mailbox(buf, worker: Worker) -> tuple[TaskArgs, list[byt
 _PARENT_LIVENESS_POLL_INTERVAL = 1000
 
 
+class _NestedMailboxRun:
+    """A child invocation owns its entry and borrowed handles until result delivery."""
+
+    def __init__(
+        self,
+        worker: Worker,
+        entry: memoryview,
+        submit: Callable[[contextlib.ExitStack], RunHandle],
+        relay: Callable[[], None],
+        staged: bool,
+    ):
+        self.worker = worker
+        self.entry = entry[:]
+        self.addr = _buffer_field_addr(entry, 0)
+        self.generation = _mailbox_load_u64(self.addr + _OFF_ENTRY_GENERATION)
+        self.identity = _read_run_entry_identity(entry)
+        self.submit = submit
+        self.relay = relay
+        self.staged = staged
+        self.owners = contextlib.ExitStack()
+        self.build: Future[RunHandle] | None = None
+        self.run: RunHandle | None = None
+
+    def publish(self) -> None:
+        if self.staged:
+            # The L3 callback has not run. Only the incoming frame has been decoded.
+            _mailbox_store_i32(self.addr + _OFF_ENTRY_PREPARATION_DISPOSITION, _VALIDATED_ONLY)
+            _mailbox_store_i32(self.addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
+
+    def _check_identity(self) -> None:
+        if (
+            _mailbox_load_u64(self.addr + _OFF_ENTRY_GENERATION) != self.generation
+            or _read_run_entry_identity(self.entry) != self.identity
+        ):
+            raise _RequestHeaderInvalid("stale nested run-state entry")
+
+    def progress(self, active: int, builder: ThreadPoolExecutor) -> bool:
+        """Return true only after this invocation's terminal state is visible."""
+        if self.run is None and self.build is None:
+            if self.staged:
+                state = _mailbox_load_i32(self.addr + _OFF_ENTRY_STATE)
+                if state == _CANCEL_STAGED:
+                    return self._finish(1, "predecessor failed before launch")
+                if state != _ACTIVATE:
+                    return False
+            if not self.worker._can_submit_dispatched(active):
+                return False
+            self._check_identity()
+        if self.run is None:
+            try:
+                if active and self.build is None:
+                    # The receiver must deliver the front result even when
+                    # the next callback waits on its own TaskCompletion.
+                    self.build = builder.submit(self.submit, self.owners)
+                if self.build is not None and not self.build.done():
+                    return False
+                self.run = self.build.result() if self.build is not None else self.submit(self.owners)
+            except Exception as exc:  # noqa: BLE001 -- failures belong to this request.
+                return self._finish(1, _format_exc("child_worker level=3", exc))
+            _mailbox_store_i32(self.addr + _OFF_ENTRY_ACCEPTED, _TASK_ACCEPTED)
+            # Request semantic observation once. The nonblocking done probe alone
+            # does not request copyback from execution-only endpoints.
+            self.worker.wait_any((self.run,), timeout=0)
+        if not self.run.done:
+            return False
+        try:
+            self.run.result()
+        except Exception as exc:  # noqa: BLE001 -- report through this run's entry.
+            return self._finish(1, _format_exc("child_worker level=3", exc))
+        return self._finish(0, "")
+
+    def _finish(self, code: int, message: str) -> bool:
+        self._check_identity()
+        self.owners.close()
+        self.relay()
+        _write_entry_error(self.entry, code, message)
+        _mailbox_store_i32(self.addr + _OFF_ENTRY_STATE, _TASK_DONE if code == 0 else _TASK_FAILED)
+        self.entry.release()
+        return True
+
+    def close(self) -> None:
+        self.owners.close()
+        self.entry.release()
+
+
 def _run_mailbox_loop(
     buf,
     state_addr: int,
@@ -2537,11 +2623,9 @@ def _run_mailbox_loop(
     own entry *before* its DONE state, so the parent never observes completion
     without the matching error report.
 
-    One outstanding run at a time — that is this loop's contract, and it is why a
-    child that may hold several uses the staged loop instead. The transport is
-    still the split one: a submission arrives on a request frame, the payload is
-    read out of it, and everything about the run is published into the run-state
-    entry that frame's header names.
+    A nested L3 with multiple slots returns a pending invocation instead.
+    Its request frame is reusable once decoded. Its run-state entry stays
+    live through activation, device execution and result delivery.
 
     `on_shutdown()` runs on SHUTDOWN before the loop exits, for children that
     own a nested Worker; per-child resource teardown that must survive an
@@ -2568,9 +2652,7 @@ def _run_mailbox_loop(
         for index in range(MAILBOX_REQUEST_FRAMES)
     ]
     frame_addrs = [mailbox_addr + (1 + index) * MAILBOX_FRAME_SIZE for index in range(MAILBOX_REQUEST_FRAMES)]
-    # What this mapping can address, which is this loop's whole interest in the count: it holds one
-    # run, so the grant does not bound it, but an index past the table is a store past the end of
-    # the shared region.
+    pending: list[_NestedMailboxRun] = []
     live_entry_count = (len(buf) - MAILBOX_RUN_ENTRY_TABLE_OFFSET) // MAILBOX_RUN_ENTRY_STRIDE
 
     def serve_one_request(frame_index: int) -> None:
@@ -2601,13 +2683,18 @@ def _run_mailbox_loop(
         ]
         try:
             if _mailbox_load_i32(entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED):
-                code, msg = 1, "parent dispatch failed before task entry (peer error 108)"
+                result = 1, "parent dispatch failed before task entry (peer error 108)"
             else:
-                code, msg = handle_task(frame_buf, entry_buf)
+                result = handle_task(frame_buf, entry_buf)
             # The payload is consumed, so the frame is the parent's again — before this run's own
             # result is published, because the two are independent and because the terminal state
             # is this side's last access to the entry the ACK is written through.
             _return_request_frame(frame_addr, entry_addr, frame_generation)
+            if isinstance(result, _NestedMailboxRun):
+                pending.append(result)
+                result.publish()
+                return
+            code, msg = result
             # rc and text first, the terminal state last: the parent is the
             # entry's sole accessor from the instant it observes that state.
             _write_entry_error(entry_buf, code, msg)
@@ -2615,52 +2702,64 @@ def _run_mailbox_loop(
         finally:
             entry_buf.release()
 
+    # No thread starts until a second callback overlaps a live predecessor.
+    builder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simpler-child-graph")
+
+    def progress_pending() -> None:
+        active = 0
+        for invocation in tuple(pending):
+            if invocation.progress(active, builder):
+                pending.remove(invocation)
+            elif invocation.run is None:
+                break  # No later callback can overtake this activation.
+            else:
+                active += 1
+
     try:
         while True:
             state = _mailbox_load_i32(state_addr)
             if state == _SHUTDOWN or _mailbox_load_i32(shutdown_addr) == _SHUTDOWN_REQUESTED:
-                if on_shutdown is not None:
-                    on_shutdown()
                 break
+            if pending:
+                progress_pending()
             served = False
             for frame_index in range(MAILBOX_REQUEST_FRAMES):
                 if _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE) in (_TASK_READY, _PREPARE_READY):
-                    try:
-                        serve_one_request(frame_index)
-                    except _RequestHeaderInvalid as header_error:
-                        # Bounded and endpoint-wide: this loop cannot attribute the header to a run
-                        # and will not charge it to one. Stopping is what gives the parent a
-                        # terminal for everything it still holds. See _RequestHeaderInvalid.
-                        _write_error(buf, 1, f"{str(header_error)}")
-                        _mailbox_store_i32(_buffer_field_addr(buf, _OFF_SHUTDOWN), _SHUTDOWN_REQUESTED)
-                        if on_shutdown is not None:
-                            on_shutdown()
-                        return
+                    serve_one_request(frame_index)
                     served = True
                     break
             if served:
-                pass
-            elif state == _CONTROL_REQUEST:
+                continue
+            if state == _CONTROL_REQUEST and not pending:
                 sub_cmd = struct.unpack_from("Q", buf, _OFF_CALLABLE)[0]
                 code, msg = handle_control(int(sub_cmd))
                 _write_error(buf, code, msg)
                 _mailbox_store_i32(state_addr, _CONTROL_DONE)
-            else:
-                liveness_countdown -= 1
-                if liveness_countdown <= 0:
-                    liveness_countdown = _PARENT_LIVENESS_POLL_INTERVAL
-                    # Comparing against the pid captured at entry rather than
-                    # testing for pid 1: a subreaper (container init, systemd
-                    # user session) adopts orphans instead of init, so the pid
-                    # changes but never becomes 1. A live parent's pid cannot
-                    # change, so this cannot fire spuriously.
-                    if os.getppid() != parent_pid:
-                        if on_shutdown is not None:
-                            on_shutdown()
-                        break
+                continue
+            liveness_countdown -= 1
+            if liveness_countdown <= 0:
+                liveness_countdown = _PARENT_LIVENESS_POLL_INTERVAL
+                # Comparing against the pid captured at entry rather than
+                # testing for pid 1: a subreaper (container init, systemd
+                # user session) adopts orphans instead of init, so the pid
+                # changes but never becomes 1. A live parent's pid cannot
+                # change, so this cannot fire spuriously.
+                if os.getppid() != parent_pid:
+                    break
+    except _RequestHeaderInvalid as header_error:
+        # An invalid entry identity cannot be attributed to any outstanding run.
+        _write_error(buf, 1, str(header_error))
+        _mailbox_store_i32(shutdown_addr, _SHUTDOWN_REQUESTED)
     finally:
-        for frame_buf in frame_bufs:
-            frame_buf.release()
+        try:
+            builder.shutdown(wait=True)
+            if on_shutdown is not None:
+                on_shutdown()
+        finally:
+            for invocation in pending:
+                invocation.close()
+            for frame_buf in frame_bufs:
+                frame_buf.release()
 
 
 def _sub_worker_loop(
@@ -5046,13 +5145,14 @@ def _child_worker_loop(
     inner_worker: Worker,
     global_node: _GlobalNodeRuntime | None = None,
     control_path: str | None = None,
+    granted_sets: int = 1,
 ) -> None:
     """Runs in forked child process. Any-level Worker as child of its parent.
 
     Polls the unified mailbox for (callable digest, config, args_blob). Looks
-    up the orchestration function in the L2-side registry, then delegates to
-    ``inner_worker._run_dispatched(orch_fn, args, cfg)`` which opens its own scope,
-    runs the orch function, and drains. Also services CONTROL_REQUEST
+    up the orchestration function in the child registry. Multi-slot L3 children
+    build graphs in dispatch order and deliver each child Run independently.
+    Also services CONTROL_REQUEST
     so the L4 parent's dynamic register/unregister broadcasts cascade
     into the inner Worker (see docs section 7).
     """
@@ -5069,7 +5169,12 @@ def _child_worker_loop(
     ):
         core_swimlane_children.extend(inner_worker._chip_shms)
 
-    def handle_task(task_buf, _entry_buf) -> tuple[int, str]:
+    def relay_swimlane() -> None:
+        if core_swimlane_children and any(_child_used_a5_core_swimlane(shm) for shm in core_swimlane_children):
+            _mailbox_store_i32(state_addr + _OFF_A5_CORE_SWIMLANE_USED, 1)
+            core_swimlane_children.clear()
+
+    def handle_task(task_buf, _entry_buf) -> tuple[int, str] | _NestedMailboxRun:
         digest = _read_task_digest(task_buf)
         cid = identity_table.get(digest)
         orch_fn = registry.get(int(cid)) if cid is not None else None
@@ -5082,6 +5187,16 @@ def _child_worker_loop(
             args, refs = _reexport_args_from_mailbox(task_buf, inner_worker)
             cfg = _read_config_from_mailbox(task_buf, level_worker=inner_worker)
             cancel_addr = _buffer_field_addr(_entry_buf, _OFF_ENTRY_PEER_CANCEL_REQUESTED)
+            if granted_sets > 1:
+
+                def submit(owners: contextlib.ExitStack) -> RunHandle:
+                    cancel = owners.enter_context(parent_cancel.watch(cancel_addr))
+                    owners.enter_context(borrow_arguments(inner_worker, args, refs, parent_chips))
+                    with cancel.activate(inner_worker):
+                        return inner_worker._submit_dispatched(orch_fn, args, cfg)
+
+                staged = _mailbox_load_i32(_buffer_field_addr(task_buf, _OFF_STATE)) == _PREPARE_READY
+                return _NestedMailboxRun(inner_worker, _entry_buf, submit, relay_swimlane, staged)
             with (
                 parent_cancel.task(cancel_addr, inner_worker),
                 borrow_arguments(inner_worker, args, refs, parent_chips),
@@ -5090,9 +5205,8 @@ def _child_worker_loop(
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc(f"child_worker level={inner_worker.level}", e)
         finally:
-            if core_swimlane_children and any(_child_used_a5_core_swimlane(shm) for shm in core_swimlane_children):
-                _mailbox_store_i32(state_addr + _OFF_A5_CORE_SWIMLANE_USED, 1)
-                core_swimlane_children.clear()
+            if granted_sets == 1:
+                relay_swimlane()
         return 0, ""
 
     def handle_control(sub_cmd: int) -> tuple[int, str]:  # noqa: PLR0912
@@ -5541,6 +5655,7 @@ class _RunResources:
     local_memory: _RunLocalMemory | None = None
     remote_slot_refs: list[_RemoteSlotRefClaim | RemoteBufferHandle] = field(default_factory=list)
     live_domains: dict[str, CommDomainHandle] = field(default_factory=dict)
+    parent_dispatch: bool = False
     request_domains: set[CommDomainHandle] = field(default_factory=set)
     ccu_domains: dict[int, CommDomainHandle] = field(default_factory=dict)
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
@@ -10872,7 +10987,7 @@ class Worker:
                 assert buf is not None
                 _close_fork_child_fds(self._config.get("fork_child_close_fds", ()))
 
-                def _setup(inner=inner_worker):
+                def _setup(inner=inner_worker, startup_buf=buf):
                     # Propagate the fork-constant runtime capacities and the shared
                     # startup deadline so the inner subtree comes up within the
                     # parent's remaining budget. INIT_READY is published only
@@ -10899,7 +11014,12 @@ class Worker:
                             callable_kind=("PYTHON_SERIALIZED", "PYTHON_IMPORT"),
                             target_namespace="LOCAL_PYTHON",
                         )
-                        return (*tables, parent_chips)
+                        grant = 1
+                        if self.level == 4 and inner.level == 3 and inner._chip_run_resource_set_counts:
+                            assert inner._orch is not None
+                            grant = min(_BOOTSTRAP_SETS, inner._orch._o._admissible_depth)
+                        _CHIP_STARTUP_FMT.pack_into(startup_buf, _OFF_PIPELINE_LEASE, grant, 0)
+                        return (*tables, parent_chips, grant)
                     except BaseException:
                         with contextlib.suppress(BaseException):
                             inner.close()
@@ -10911,10 +11031,11 @@ class Worker:
                     _setup,
                     lambda tables, b=buf, inner=inner_worker, node=global_node, path=child_path: _child_worker_loop(
                         b,
-                        *tables,
+                        *tables[:-1],
                         inner,
                         node,
                         path,
+                        granted_sets=tables[-1],
                     ),
                     make_group_leader=self._is_startup_root,
                 )
@@ -10970,8 +11091,12 @@ class Worker:
         _require_matching_pids(self._next_level_shms, self._next_level_pids, "next_level")
         for idx, shm in enumerate(self._next_level_shms):
             worker_id = self._next_level_worker_ids[idx]
+            assert shm.buf is not None
+            grant, _ = _CHIP_STARTUP_FMT.unpack_from(shm.buf, _OFF_PIPELINE_LEASE)
+            if not 1 <= grant <= self._mailbox_granted_sets:
+                raise RuntimeError(f"next-level worker {worker_id} published invalid run-slot grant {grant}")
             dw.add_next_level_worker_at(
-                worker_id, _native_mailbox_addr(dw, shm), _mailbox_extent(shm), self._next_level_pids[idx]
+                worker_id, _native_mailbox_addr(dw, shm), _mailbox_extent(shm), self._next_level_pids[idx], grant
             )
 
         _require_matching_pids(self._sub_shms, self._sub_pids, "sub")
@@ -12096,6 +12221,19 @@ class Worker:
                         raise creation_error from cleanup_error
                 raise
 
+    def _owns_dispatched_domain(self, handle: CommDomainHandle) -> bool:
+        # A remote L3 has no submitting user thread outside its callback.
+        # Each bound dispatch supplies its own lifetime for child-owned windows.
+        resources = self._building_run_resources
+        return (
+            self.level == 3
+            and resources is not None
+            and resources.parent_dispatch
+            and _callback_frame_for(self) is not None
+            and self._live_global_domains.get(handle.name) is handle
+            and not handle.borrowed
+        )
+
     @staticmethod
     def _check_domain_request(handle: CommDomainHandle, *, allow_idle: bool = False) -> None:
         with handle._request_lock:
@@ -12219,7 +12357,7 @@ class Worker:
             or self._config.get("platform") != "a2a3"
             or self._config.get("runtime") != "host_build_graph"
             or session is None
-            or session.topology.controller_level != 3
+            or session.topology.controller_level != (4 if resources.parent_dispatch else 3)
             or resources.requires_ordered_cleanup
             or resources.live_domains
             or resources.ccu_domains
@@ -12228,8 +12366,9 @@ class Worker:
         ):
             return None
         domain = next(iter(resources.live_global_domains.values()))
-        # Idle windows may also be pinned for L2 teardown. Only an active request
-        # for this Worker's owned Device window supplies an execution lifetime.
+        # Idle windows may also be pinned for L2 teardown. Require actual
+        # use by a bound parent dispatch or a standalone L3 request. The
+        # child owns its window and pins the exact generation for each Run.
         if (
             domain not in resources.request_domains
             or self._live_global_domains.get(domain.name) is not domain
@@ -12297,7 +12436,7 @@ class Worker:
 
     def _use_domain(self, handle, *, config=None, _allow_idle_request=False) -> None:
         handle._require_ready()
-        self._check_domain_request(handle, allow_idle=_allow_idle_request)
+        self._check_domain_request(handle, allow_idle=_allow_idle_request or self._owns_dispatched_domain(handle))
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
         if resources is not None:
             self._record_domain_use(handle, resources)
@@ -12317,7 +12456,7 @@ class Worker:
         with resources.domain_lock:
             table = resources.live_domains if local else resources.live_global_domains
             table[handle.name] = handle
-            if handle._request_owner is not None:
+            if handle._request_owner is not None or self._owns_dispatched_domain(handle):
                 resources.request_domains.add(handle)
             if not handle.retain_after_run:
                 resources.requires_ordered_cleanup = True
@@ -15557,7 +15696,7 @@ class Worker:
         # Request admission is serialized with submission. Check every owner
         # before publishing the first use, including domains only named by scalars.
         for handle in domains:
-            self._check_domain_request(handle)
+            self._check_domain_request(handle, allow_idle=self._owns_dispatched_domain(handle))
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
         # A failed earlier run can concurrently revoke retained domains at its fence.
         with self._hierarchical_start_cv:
@@ -17793,11 +17932,21 @@ class Worker:
             raise
         self._teardown_delegated_fatal_if_safe()
 
+    def _can_submit_dispatched(self, active: int) -> bool:
+        """Keep polling outstanding results while a narrowed grant or ordered cleanup blocks admission."""
+        if not active:
+            return True
+        assert self._orch is not None
+        return active < self._orch._o._admissible_depth and self._cleanup_bearing_predecessor() is None
+
+    def _submit_dispatched(self, graph: Callable, args, config) -> RunHandle:
+        """Build one parent dispatch and keep its result owned by the receiving endpoint."""
+        with self._submission_lease():
+            return self._submit_locked(graph, args, config)
+
     def _run_dispatched(self, graph: Callable, args, config) -> None:
         """Execute the orchestration resolved by the parent-facing dispatch registry."""
-        with self._submission_lease():
-            run = self._submit_locked(graph, args, config)
-        run.wait()
+        self._submit_dispatched(graph, args, config).wait()
 
     def prepare_submission(
         self, callable, args=None, config=None, *, caller_stream: int, keepalive: tuple[Any, ...] = ()
@@ -18688,6 +18837,7 @@ class Worker:
             with _callback_run(run_id, self), contextlib.ExitStack() as domain_uses:
                 domain_uses.callback(self._use_domains_for_identities, resources.touched_identities)
                 handle._parent_task = bind_parent_run(self, self._orch, run_id)
+                resources.parent_dispatch = handle._parent_task is not None
                 if _host_spans_active():
                     graph_start_ns = time.monotonic_ns()
                     try:

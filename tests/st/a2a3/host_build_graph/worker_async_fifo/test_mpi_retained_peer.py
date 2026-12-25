@@ -14,6 +14,7 @@ from itertools import product
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
 from simpler.worker import Worker
@@ -150,77 +151,89 @@ def test_mpi_same_domain_peer_network1(
             print(json.dumps({"mpi_direct_cleanup": report}))
 
 
+def _allocate_peer(orch, network_host):
+    # Each slot has distinct storage. Sharing a domain does not entitle
+    # callers to overwrite data another rank might still be reading.
+    buffers = [CommBufferSpec(f"payload{s}", "float32", PEER_COUNT, _NBYTES) for s in range(2)]
+    buffers.extend(CommBufferSpec(f"gate{s}", "int64", 32, 256) for s in range(2))
+    # Separate cache lines hold A's completion and B's observation of that completion.
+    buffers.append(CommBufferSpec("order", "int64", 32, 256))
+    if network_host:
+        buffers.extend(CommBufferSpec(f"result{s}", "float32", PEER_COUNT, _NBYTES) for s in range(2))
+    return orch.allocate_domain(
+        name="peer",
+        members=_RANKS,
+        window_size=sum(b.nbytes for b in buffers),
+        buffers=buffers,
+        retain_after_run=True,
+    )
+
+
+def _initialize_peer(orch, domain, network_host):
+    for rank in _RANKS:
+        orch.copy_to_domain(domain, rank, bytes(256), buffer="order")
+    for slot, rank in product(range(2), _RANKS):
+        orch.copy_to_domain(domain, rank, payload(slot, rank), buffer=f"payload{slot}")
+        orch.copy_to_domain(domain, rank, bytes(256), buffer=f"gate{slot}")
+        if network_host:
+            orch.copy_to_domain(domain, rank, bytes(_NBYTES), buffer=f"result{slot}")
+
+
+def _submit_peer(orch, handle, cfg, domain, slot, submission, outputs, markers):
+    # A group's logical order may change between slots. Each domain rank
+    # still belongs to the same worker and keeps its own output and gate.
+    ranks = list(reversed(_RANKS)) if slot and submission != "single" else list(_RANKS)
+    buffers = [domain.member(rank).buffers for rank in ranks]
+    payloads = [b[f"payload{slot}"].tensor((PEER_COUNT,), DataType.FLOAT32) for b in buffers]
+    results = [outputs[rank] for rank in ranks]
+    gates = [b[f"gate{slot}"].tensor((32,), DataType.INT64) for b in buffers]
+    order = [b["order"].tensor((32,), DataType.INT64) for b in buffers]
+    markers = [markers[rank] for rank in ranks]
+    if submission == "spmd":
+        template = SpmdTaskArgs()
+        template.add_tensor(payloads)
+        template.add_tensor(results, TensorArgType.OUTPUT_EXISTING)
+        template.add_tensor(gates, TensorArgType.INOUT)
+        template.add_tensor(order, TensorArgType.INOUT)
+        template.add_domain_context(domain)
+        template.add_scalar(markers)
+        orch.submit_next_level_group(handle, template, cfg, workers=ranks)
+        return
+
+    members = []
+    for index, rank in enumerate(ranks):
+        args = TaskArgs()
+        args.add_tensor(payloads[index])
+        args.add_tensor(results[index], TensorArgType.OUTPUT_EXISTING)
+        args.add_tensor(gates[index], TensorArgType.INOUT)
+        args.add_tensor(order[index], TensorArgType.INOUT)
+        args.add_domain_context(domain, rank)
+        args.add_scalar(markers[index])
+        if submission == "single":
+            orch.submit_next_level(handle, args, cfg, worker=rank)
+        else:
+            members.append(args)
+    if members:
+        orch.submit_next_level_group(handle, members, cfg, workers=ranks)
+
+
 def _exercise_peer_reads(worker, handle, submissions, network_host=None):
     domains = []
     outputs = {}
 
     def allocate(orch, *_):
-        # Each slot has distinct storage. Sharing a domain does not entitle
-        # callers to overwrite data another rank might still be reading.
-        buffers = [CommBufferSpec(f"payload{s}", "float32", PEER_COUNT, _NBYTES) for s in range(2)]
-        buffers.extend(CommBufferSpec(f"gate{s}", "int64", 32, 256) for s in range(2))
-        # Separate cache lines hold A's completion and B's observation of that completion.
-        buffers.append(CommBufferSpec("order", "int64", 32, 256))
-        if network_host:
-            buffers.extend(CommBufferSpec(f"result{s}", "float32", PEER_COUNT, _NBYTES) for s in range(2))
-        domains.append(
-            orch.allocate_domain(
-                name="peer",
-                members=_RANKS,
-                window_size=sum(b.nbytes for b in buffers),
-                buffers=buffers,
-                retain_after_run=True,
-            )
-        )
+        domains.append(_allocate_peer(orch, network_host))
 
     def initialize(orch, *_):
-        for rank in _RANKS:
-            orch.copy_to_domain(domain, rank, bytes(256), buffer="order")
-        for slot, rank in outputs:
-            orch.copy_to_domain(domain, rank, payload(slot, rank), buffer=f"payload{slot}")
-            orch.copy_to_domain(domain, rank, bytes(256), buffer=f"gate{slot}")
-            if network_host:
-                orch.copy_to_domain(domain, rank, bytes(_NBYTES), buffer=f"result{slot}")
+        _initialize_peer(orch, domain, network_host)
 
     def graph(slot, *, warmup=False):
         submission = submissions[slot]
 
         def submit(orch, _args, cfg):
-            # A group's logical order may change between slots. Each domain rank
-            # still belongs to the same worker and keeps its own output and gate.
-            ranks = list(reversed(_RANKS)) if slot and submission != "single" else list(_RANKS)
-            buffers = [domain.member(rank).buffers for rank in ranks]
-            payloads = [b[f"payload{slot}"].tensor((PEER_COUNT,), DataType.FLOAT32) for b in buffers]
-            results = [outputs[slot, rank].tensor((PEER_COUNT,), DataType.FLOAT32) for rank in ranks]
-            gates = [b[f"gate{slot}"].tensor((32,), DataType.INT64) for b in buffers]
-            order = [b["order"].tensor((32,), DataType.INT64) for b in buffers]
-            markers = [0 if warmup else signals.marker(slot, rank) for rank in ranks]
-            if submission == "spmd":
-                template = SpmdTaskArgs()
-                template.add_tensor(payloads)
-                template.add_tensor(results, TensorArgType.OUTPUT_EXISTING)
-                template.add_tensor(gates, TensorArgType.INOUT)
-                template.add_tensor(order, TensorArgType.INOUT)
-                template.add_domain_context(domain)
-                template.add_scalar(markers)
-                orch.submit_next_level_group(handle, template, cfg, workers=ranks)
-                return
-
-            members = []
-            for index, rank in enumerate(ranks):
-                args = TaskArgs()
-                args.add_tensor(payloads[index])
-                args.add_tensor(results[index], TensorArgType.OUTPUT_EXISTING)
-                args.add_tensor(gates[index], TensorArgType.INOUT)
-                args.add_tensor(order[index], TensorArgType.INOUT)
-                args.add_domain_context(domain, rank)
-                args.add_scalar(markers[index])
-                if submission == "single":
-                    orch.submit_next_level(handle, args, cfg, worker=rank)
-                else:
-                    members.append(args)
-            if members:
-                orch.submit_next_level_group(handle, members, cfg, workers=ranks)
+            results = [outputs[slot, rank].tensor((PEER_COUNT,), DataType.FLOAT32) for rank in _RANKS]
+            markers = [0 if warmup else signals.marker(slot, rank) for rank in _RANKS]
+            _submit_peer(orch, handle, cfg, domain, slot, submission, results, markers)
 
         return submit
 
@@ -275,3 +288,94 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
             for output in outputs.values():
                 worker.release_buffer(output)
     assert domain.freed
+
+
+def _nested_peer(orch, args, cfg):
+    if not args.scalar_count():
+        _initialize_peer(orch, _allocate_peer(orch, False), False)
+        return
+    slot = args.scalar(0)
+    domain = orch.get_domain("peer")
+    outputs = [args.tensor(rank) for rank in _RANKS]
+    markers = [args.scalar(2 + rank) for rank in _RANKS]
+    _submit_peer(orch, args.handle(0), cfg, domain, slot, _SUBMISSIONS[args.scalar(1)], outputs, markers)
+
+
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.platforms(["a2a3"])
+@pytest.mark.runtime("host_build_graph")
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=_peer_read)
+@pytest.mark.manual(["a2a3"])
+@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.parametrize("submission", _SUBMISSIONS)
+def test_mpi_two_root_requests_one_subtree(st_platform, st_device_ids, require_mpi, monkeypatch, submission):
+    require_mpi(native=True, default_mpich=True)
+    fabric.require_a3_fabric(st_device_ids[0])
+    chip = _peer_read(st_platform)
+    _observe_ranks(monkeypatch, Path(__file__).parent)
+    leaves = [WorkerSpec(2, device_id=int(device)) for device in st_device_ids]
+    tree = WorkerSpec(4, children=[WorkerSpec(3, worker_id=7, name="decode", children=leaves)])
+    with (
+        device_gate_environment(),
+        Worker(tree, platform=st_platform, runtime="host_build_graph", transport="mpi") as root,
+    ):
+        handle = root.register(chip)
+        decode = root.register(_nested_peer, kind="orch", level=3)
+        target = root.child("decode").topology
+
+        def parent(orch, params, cfg):
+            args = TaskArgs()
+            if params is not None:
+                slot = params.scalar(0)
+                args.add_handle(handle)
+                for rank in _RANKS:
+                    result = outputs[slot, rank].tensor((PEER_COUNT,), DataType.FLOAT32)
+                    args.add_tensor(result, TensorArgType.OUTPUT_EXISTING)
+                args.add_scalar(slot)
+                args.add_scalar(_SUBMISSIONS.index(submission))
+                for rank in _RANKS:
+                    args.add_scalar(0 if params.scalar(1) else signals.marker(slot, rank))
+            orch.submit_next_level(decode, args, cfg, worker=target)
+
+        entry = root.register(parent, kind="orch")
+        root.init()
+        outputs = {(slot, rank): root.create_buffer(_NBYTES) for slot in range(2) for rank in _RANKS}
+
+        def submit(slot, warmup=False):
+            params = TaskArgs()
+            params.add_scalar(slot)
+            params.add_scalar(int(warmup))
+            return root.submit(entry, params)
+
+        def verify(slot):
+            for rank in _RANKS:
+                with outputs[slot, rank].host_view() as view:
+                    assert view == payload(slot, 1 - rank), (slot, rank)
+                    view[:] = bytes(_NBYTES)
+
+        # Allocate and initialize the retained window on the child L3.
+        root.run(entry)
+        with PeerGates("127.0.0.1", (submission, submission)) as signals:
+            for slot in range(2):
+                submit(slot, warmup=True).result(timeout=30)
+                verify(slot)
+            first = submit(0)
+            signals.await_launch(0)
+            signals.await_entry(0)
+            second = submit(1)
+            signals.await_launch(1)
+            assert not first.done and not second.done
+            signals.release(0)
+            signals.await_entry(1)
+            first.result(timeout=6)
+            signals.await_verification(0)
+            verify(0)
+            assert not second.done
+            signals.release(1)
+            second.result(timeout=30)
+            signals.await_verification(1)
+            verify(1)
+        for output in outputs.values():
+            root.release_buffer(output)
