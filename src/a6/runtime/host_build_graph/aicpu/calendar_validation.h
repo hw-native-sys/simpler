@@ -63,12 +63,22 @@ inline bool validate_calendar_static_header(const Runtime *runtime, PercounterCo
         return false;
     const auto &header = *calendar_header_at(control);
     cache_invalidate_range(&header, sizeof(header));
-    if (header.barrier_count != 0 || header.worker_count > PLATFORM_MAX_CORES ||
-        header.worker_count > SCHEDULER_WORKER_CAPACITY || header.source_bytes < sizeof(header) ||
-        header.execution_bytes != header.source_bytes || header.execution_bytes > calendar_capacity(control) ||
-        header.lanes_offset < sizeof(header) ||
+    if (header.worker_count > PLATFORM_MAX_CORES || header.worker_count > SCHEDULER_WORKER_CAPACITY ||
+        header.source_bytes < sizeof(header) || header.execution_bytes != header.source_bytes ||
+        header.execution_bytes > calendar_capacity(control) || header.lanes_offset < sizeof(header) ||
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
         return false;
+    if (header.barrier_count != 0) {
+        if (header.barrier_kinds_offset < sizeof(header) ||
+            !calendar_span<CalendarBarrierKind>(header.barrier_kinds_offset, header.barrier_count, header.source_bytes))
+            return false;
+        const auto *kinds = reinterpret_cast<const CalendarBarrierKind *>(
+            reinterpret_cast<const uint8_t *>(&header) + header.barrier_kinds_offset
+        );
+        cache_invalidate_range(kinds, sizeof(*kinds) * header.barrier_count);
+        for (uint32_t i = 0; i < header.barrier_count; ++i)
+            if (kinds[i] < CalendarBarrierKind::Cube || kinds[i] > CalendarBarrierKind::VectorToMix) return false;
+    }
     return header.worker_count != 0 && header.worker_count == static_cast<uint32_t>(runtime->get_worker_count()) &&
            header.boundary_count == 0 && header.boundary_graphs_offset == 0 && header.graph_order_offset == 0 &&
            header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 && header.progress_notify == 0 &&

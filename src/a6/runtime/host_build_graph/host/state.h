@@ -374,6 +374,7 @@ inline int publish_calendar_state(
         }
         if (!input.inline_completed) {
             input.sync_start = slot.task_attrs.requires_sync_start();
+            input.barrier_resources_available = true;
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
@@ -943,6 +944,8 @@ inline int publish_calendar_state(
         LOG_ERROR("A6 HBG calendar: state layout overflow");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    // Partial waves use local relay flags even for a pure Cube or Vector plan.
+    layout.requires_mix_init |= calendar.barrier_count != 0;
     constexpr uint64_t alignment = 128;
     if (calendar_header.execution_bytes > SIZE_MAX - alignment ||
         layout.total_size > SIZE_MAX - alignment - calendar_header.execution_bytes)
@@ -1295,9 +1298,9 @@ inline int publish_calendar_state(
     );
     const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
                                calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
-    if (has_idle_tail && graph.invocations.empty() && (layout.profiling_level == 0 || layout.profiling_level == 2) &&
-        dump_offset == 0 && !api->pmu_enabled() && !calendar.has_task_timing &&
-        std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
+    if (has_idle_tail && calendar.barrier_count == 0 && graph.invocations.empty() &&
+        (layout.profiling_level == 0 || layout.profiling_level == 2) && dump_offset == 0 && !api->pmu_enabled() &&
+        !calendar.has_task_timing && std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
             return input.sample;
         })) {
         // An all-empty calendar encodes zero and uses the full worker path.

@@ -200,12 +200,10 @@ inline constexpr bool calendar_row_prefetchable(uint16_t flags) {
     return (flags & synchronized) != 0 && (flags & non_call) == 0;
 }
 
-inline constexpr uint16_t CALENDAR_EXEC_SEPARATE_INPUT = CALENDAR_EXEC_BARRIER_RECEIVE | CALENDAR_EXEC_INPUT_FOLLOWER;
-
 struct alignas(16) CalendarExecutionRow {
     // A SyncAll row encodes a wait-table offset and boundary ordinal in the
     // first two words, then the next phase's sequence base and the wait count.
-    uint32_t dispatch_and_barriers;  // The aligned binding offset also carries the barrier kinds and release flag.
+    uint32_t dispatch_and_barriers;  // The aligned binding offset also carries the barrier kinds and prefix flags.
     uint32_t mix_delta;              // Join tag or delta, helper begin, or local progress ordinal.
     uint16_t block_index;
     uint16_t block_count;
@@ -342,7 +340,7 @@ static_assert(std::is_trivially_copyable_v<CalendarWait> && std::is_standard_lay
 struct alignas(CALENDAR_PREFETCH_LINE_BYTES) CalendarDispatch {
     uint64_t kernel_entry;
     uint64_t args_address;
-    uint64_t done_add_cmd;  // One-based HSCB group in [1, completion_groups].
+    uint64_t done_add_cmd;  // One-based HSCB group, or zero for a completion covered by HWTS.
     uint32_t waits_offset;
     uint32_t extra_offset;
     uint64_t prefetch_word{0};
@@ -362,15 +360,10 @@ static_assert(sizeof(CalendarDispatchLine) == 128);
 
 inline constexpr uint32_t CALENDAR_BARRIER_TAG_MASK = 3;
 inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;
-// With no entry, Cube can prefetch the next binding across its MIX exit.
-inline constexpr uint32_t CALENDAR_CUBE_LATE_RELEASE = 1U << 4;
-// With an entry tag, the same bit encodes a preceding MIX wait. Both
-// cases allow speculative prefetch. The next row determines permission.
+// A prefix adds a barrier before the entry wait. Its default kind is MIX.
 inline constexpr uint32_t CALENDAR_MIX_PREFIX = 1U << 4;
 // On Vector lanes bit 5 qualifies the prefix as a Vector generation.
 inline constexpr uint32_t CALENDAR_VECTOR_PREFIX = 1U << 5;
-// On a Vector with no prefix this bit marks a passive hardware arrival.
-inline constexpr uint32_t CALENDAR_VECTOR_LOOKAHEAD = 1U << 5;
 inline constexpr uint32_t CALENDAR_RELAY_SLOT_SHIFT = 30;
 inline constexpr uint32_t CALENDAR_RELAY_PREFIX_SLOT = 0;
 inline constexpr uint32_t CALENDAR_RELAY_ENTRY_SLOT = 1;
@@ -379,7 +372,7 @@ inline constexpr uint32_t CALENDAR_RELAY_EXIT_SLOT = 2;
 inline constexpr uint32_t CALENDAR_CUBE_EXIT_TOKEN = CALENDAR_RELAY_EXIT_SLOT << CALENDAR_RELAY_SLOT_SHIFT;
 static_assert(UINT32_MAX / sizeof(CalendarExecutionRow) < (1U << CALENDAR_RELAY_SLOT_SHIFT));
 inline constexpr uint32_t CALENDAR_DISPATCH_OFFSET_MASK = ~(static_cast<uint32_t>(alignof(CalendarDispatch)) - 1);
-static_assert((CALENDAR_DISPATCH_OFFSET_MASK & (CALENDAR_CUBE_LATE_RELEASE | CALENDAR_VECTOR_PREFIX)) == 0);
+static_assert((CALENDAR_DISPATCH_OFFSET_MASK & (CALENDAR_MIX_PREFIX | CALENDAR_VECTOR_PREFIX)) == 0);
 
 #if defined(__CCE_AICORE__)
 __aicore__
@@ -396,20 +389,6 @@ __aicore__
     if (tag == 2) return cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector;
     if (tag == 3) return cube == entry ? CalendarBarrierKind::VectorToMix : CalendarBarrierKind::CubeToMix;
     return CalendarBarrierKind::None;
-}
-
-#if defined(__CCE_AICORE__)
-__aicore__
-#endif
-    inline constexpr bool calendar_has_prefix(uint32_t barriers, bool cube) {
-    return (barriers & CALENDAR_MIX_PREFIX) && (!cube || (barriers & CALENDAR_BARRIER_TAG_MASK));
-}
-
-#if defined(__CCE_AICORE__)
-__aicore__
-#endif
-    inline constexpr bool calendar_can_defer_mix_exit(uint32_t barriers, bool cube, bool peer_release) {
-    return !(barriers & CALENDAR_BARRIER_TAG_MASK) && !calendar_has_prefix(barriers, cube) && !peer_release;
 }
 
 struct CalendarExecutionExtra {

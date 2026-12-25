@@ -96,6 +96,7 @@ static int resource_release_calls;
 static int bind_thread_error;
 static int context_token;
 static thread_local rtContext_t current_rts_context;
+static thread_local bool borrowed_collector_thread;
 static int destroy_stream_error;
 static std::unordered_map<void *, size_t> live_allocations;
 static bool capture;
@@ -542,7 +543,8 @@ extern "C" rtError_t rtMemcpy(void *dst, uint64_t, const void *src, uint64_t byt
         std::memcpy(dst, src, bytes);
         return 0;
     }
-    ++copies;
+    // Background collector polls are independent of the caller's copy sequence.
+    if (!borrowed_collector_thread) ++copies;
     if (fail_result_initialization && kind == RT_MEMCPY_HOST_TO_DEVICE &&
         bytes == sizeof(NativeInvocationResultStorage))
         return -785;
@@ -667,7 +669,11 @@ extern "C" aclError aclrtSynchronizeDeviceWithTimeout(int32_t) {
     return sync_error;
 }
 extern "C" rtError_t rtSetDevice(int32_t) {
-    assert(owned_close_active);
+    if (!owned_close_active) {
+        // Only a newly spawned collector thread may bind its own context.
+        assert(std::strcmp(get_platform(), "a6") == 0 && !current_rts_context);
+        borrowed_collector_thread = true;
+    }
     if (bind_thread_error != 0) return bind_thread_error;
     current_rts_context = &context_token;
     return 0;
@@ -2369,6 +2375,7 @@ public:
     ) override {
         *out = std::make_unique<PreparedExecution>(identity, runtime, config, slot);
         (*out)->resources_owned = true;
+        if ((*out)->dfx.chip_swimlane_enabled()) (*out)->num_aicore = runtime.get_worker_count();
         int rc = ensure_device_run_result_region(identity, (*out)->kernel_args, (*out)->dfx);
         return rc == 0 ? init_runtime_args_with_metadata(runtime, (*out)->kernel_args, slot_persistent_args(slot)) : rc;
     }
@@ -2773,18 +2780,55 @@ static int check_capture_submission(bool borrowed, int fault) {
         runner.install_host_effect(ArgDirection::INOUT);
         host_effect_target = &effects;
         host_effect_calls = 0;
-        for (auto flag :
-             {&CallConfig::enable_pmu, &CallConfig::enable_chip_swimlane, &CallConfig::enable_core_swimlane}) {
-            CallConfig unsupported = config;
-            unsupported.*flag = 1;
-            std::snprintf(unsupported.output_prefix, sizeof(unsupported.output_prefix), "unsupported_capture");
-            assert(prepare(&runner, storage, 1, &args, &unsupported, &descriptor) == PTO_RUNTIME_ERR_UNSUPPORTED);
+        const auto expect_refusal = [&](const CallConfig &unsupported, int error = PTO_RUNTIME_ERR_UNSUPPORTED) {
+            assert(prepare(&runner, storage, 1, &args, &unsupported, &descriptor) == error);
             assert(host_effect_calls == 0 && effects == 0);
             assert(runner.capture_collectors_idle());
+            assert(private_upload_streams.empty());
             assert(consume_released_preparation(storage, get_runtime_size(), &runner));
             ++descriptor.run_id;
             ++descriptor.dispatch_id;
             assert(!std::filesystem::exists(unsupported.output_prefix));
+        };
+        CallConfig diagnostics = config;
+        std::snprintf(diagnostics.output_prefix, sizeof(diagnostics.output_prefix), "unsupported_capture");
+        for (auto flag : {&CallConfig::enable_pmu, &CallConfig::enable_core_swimlane}) {
+            CallConfig unsupported = diagnostics;
+            unsupported.*flag = 1;
+            expect_refusal(unsupported);
+        }
+        CallConfig missing_prefix = config;
+        missing_prefix.enable_chip_swimlane = 2;
+        expect_refusal(missing_prefix, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        for (int level : {-1, 5}) {
+            CallConfig invalid = diagnostics;
+            invalid.enable_chip_swimlane = level;
+            expect_refusal(invalid, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        }
+        if (borrowed) {
+            CallConfig profiled = diagnostics;
+            profiled.enable_scope_stats = 1;
+            expect_refusal(profiled);
+            profiled.enable_chip_swimlane = 2;
+            expect_refusal(profiled);
+            profiled.enable_scope_stats = 0;
+            if (SIMPLER_DFX) {
+                std::snprintf(profiled.output_prefix, sizeof(profiled.output_prefix), "caller_chip_capture");
+                config = profiled;
+            } else {
+                expect_refusal(profiled);
+            }
+        } else {
+            CallConfig profiled = config;
+            profiled.enable_chip_swimlane = 2;
+            std::snprintf(profiled.output_prefix, sizeof(profiled.output_prefix), "chip_capture");
+            assert(prepare(&runner, storage, 1, &args, &profiled, &descriptor) == 0);
+            assert(host_effect_calls == 1 && effects == 1);
+            const auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(storage);
+            assert(state->prepared_execution->dfx.chip_swimlane_level == ChipSwimlaneLevel::SCHEDULE_TIMING);
+            assert(simpler_finalize_run(&runner, storage) == 0);
+            ++descriptor.run_id;
+            ++descriptor.dispatch_id;
         }
     }
     if (!borrowed) {
@@ -2796,7 +2840,10 @@ static int check_capture_submission(bool borrowed, int fault) {
     }
     const auto prior_exchanges = capture_mode_exchanges;
     assert(prepare(&runner, storage, 1, &args, &config, &descriptor) == 0);
-    if (a6) assert(host_effect_calls == 1 && effects == 1);
+    if (a6) {
+        const int expected_calls = borrowed ? 1 : 2;
+        assert(host_effect_calls == expected_calls && effects == expected_calls);
+    }
     std::vector<void *> expected_uploads;
     const bool snapshot =
         PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT && std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0;
@@ -2888,11 +2935,12 @@ static int check_capture_submission(bool borrowed, int fault) {
         sync_error_stream = nullptr;
     }
     assert(simpler_finalize_run(&runner, storage) == rc);
+    if (config.enable_chip_swimlane) assert(simpler_flush_diagnostics_ctx(&runner, 5000, nullptr, 0) == 0);
     assert(retained.expired());
     assert(copyback_calls == copyback_count);
     std::fprintf(stderr, "caller-owned run: last-use finalization and retry passed\n");
     assert(simpler_unregister_callable(&runner, 1) == 0);
-    assert((borrowed ? runner.finish_common() : finalize_device(&runner)) == 0);
+    assert((config.enable_chip_swimlane ? finalize_device(&runner) : runner.finish_common()) == 0);
     std::free(storage);
     assert(live_allocations == allocations_before);
     owned_close_active = false;

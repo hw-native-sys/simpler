@@ -2030,8 +2030,24 @@ static int prepare_native_run(
         // attempt owns a validated carrier. Successful cleanup supplies the
         // release marker the worker needs to keep its lane usable.
         if constexpr (std::string_view{SIMPLER_PLATFORM_NAME} == "a6") {
-            if (config->enable_pmu > 0 || config->enable_core_swimlane != 0 || config->enable_chip_swimlane != 0) {
-                LOG_ERROR("A6 does not support Core Swimlane, Chip Swimlane or PMU collection");
+            if (config->enable_pmu > 0 || config->enable_core_swimlane != 0) {
+                LOG_ERROR("A6 does not support Core Swimlane or PMU collection");
+                return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_UNSUPPORTED, thread_attached);
+            }
+            if (config->enable_chip_swimlane != 0) {
+                const auto level = static_cast<ChipSwimlaneLevel>(config->enable_chip_swimlane);
+                if (level < ChipSwimlaneLevel::TASK_TIMING || level > ChipSwimlaneLevel::ORCH_PHASES ||
+                    !config->output_prefix_set()) {
+                    LOG_ERROR("A6 Chip Swimlane requires level 1-4 and a nonempty output prefix");
+                    return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INVALID_ARGUMENT, thread_attached);
+                }
+                if (independent_preparation && !runner->supports_caller_swimlane()) {
+                    LOG_ERROR("A6 caller-owned Chip Swimlane requires a DFX-enabled build");
+                    return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_UNSUPPORTED, thread_attached);
+                }
+            }
+            if (independent_preparation && config->enable_scope_stats != 0 && !runner->supports_caller_scope_stats()) {
+                LOG_ERROR("A6 does not support Scope Stats on caller-owned streams");
                 return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_UNSUPPORTED, thread_attached);
             }
         }

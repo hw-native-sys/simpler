@@ -109,11 +109,10 @@ def test_a6_calendar_submission_contract():
         worker.register(target)
         cfg = CallConfig()
         worker._validate_chip_submit_config(cfg)
-        for flag, message in (
-            ("enable_core_swimlane", "Core Swimlane"),
-            ("enable_chip_swimlane", "Chip Swimlane"),
-            ("enable_pmu", "PMU"),
-        ):
+        for level in (1, 2, 3, 4):
+            cfg.enable_chip_swimlane = level
+            worker._validate_chip_submit_config(cfg)
+        for flag, message in (("enable_core_swimlane", "Core Swimlane"), ("enable_pmu", "PMU")):
             setattr(cfg, flag, True)
             with pytest.raises(ValueError, match=message):
                 worker._validate_chip_submit_config(cfg)

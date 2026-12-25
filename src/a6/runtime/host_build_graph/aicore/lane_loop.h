@@ -124,16 +124,9 @@ inline __aicore__ void
 percounter_confirm_l2_wait(const LaneConfig &cfg, uint64_t begin, PercounterWaitSource source, uint32_t rounds = 0) {
     if constexpr (TaskProfileCompilation<>::enabled) {
         if (cfg.profile_level != 2 || begin == 0) return;
-        const uint64_t ready = get_sys_cnt_aicore();
-        // A row can acquire a hardware barrier and then check one or more input counters.
-        if (cfg.profile_wait.detail == 0) {
-            cfg.profile_wait.begin = begin;
-        } else if (source == PercounterWaitSource::WaitCalendarBarrier ||
-                   source == PercounterWaitSource::AdvanceCalendarBarrier) {
-            // This interval includes an earlier check and cannot be assigned to one barrier call.
-            source = PercounterWaitSource::HardwareBarrier;
-        }
-        cfg.profile_wait.ready = ready;
+        // Earlier HWTS waits have their own handoff events. The row describes only the final input check.
+        cfg.profile_wait.ready = get_sys_cnt_aicore();
+        cfg.profile_wait.begin = begin;
         cfg.profile_wait.detail = static_cast<uint32_t>(source) |
                                   (rounds < (1U << (32 - WAIT_ROUNDS_SHIFT)) ? rounds << WAIT_ROUNDS_SHIFT : 0);
     }
@@ -222,18 +215,10 @@ inline __aicore__ uint64_t percounter_l2_begin(const LaneConfig &cfg) {
     return 0;
 }
 
-template <bool Bounded = false>
-inline __aicore__ void
-percounter_l2_interval(const LaneConfig &cfg, PercounterTaskEventKind kind, uint64_t entry, uint64_t begin) {
-    if constexpr (Bounded) {
-        const auto end = get_sys_cnt_aicore();
-        auto &record = cfg.task_events[cfg.task_event_count++];
-        record.cycles = begin;
-        record.entry = entry;
-        record.detail = end;
-        record.kind = kind;
-        record.wait_detail = 0;
-    } else if constexpr (task_profile_compiled) {
+inline __aicore__ void percounter_record_barrier_interval(
+    const LaneConfig &cfg, PercounterTaskEventKind kind, uint64_t entry, uint64_t begin
+) {
+    if constexpr (task_profile_compiled) {
         if (begin != 0) percounter_record_task_event(cfg, kind, entry, begin, get_sys_cnt_aicore());
     }
 }
@@ -428,18 +413,35 @@ percounter_fail_kernel(const LaneConfig &cfg, const __gm__ CalendarDispatch &dis
     );
 }
 
+template <typename OnReturn>
 inline __aicore__ bool percounter_run_task(
     const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarDispatch &dispatch, uint64_t entry,
-    __gm__ CalendarTiming *calendar_timing, bool inputs_ordered
+    __gm__ CalendarTiming *calendar_timing, bool inputs_ordered, OnReturn &&on_return
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::ExecuteLane, entry);
+    const bool profile = cfg.profile != nullptr || cfg.profile_buffer != nullptr;
+    const uint64_t receive_time = profile ? get_sys_cnt_aicore() : 0;
     if (!inputs_ordered) percounter_memory_barrier();
+    __gm__ ChipSwimlaneAicoreTaskRecord *record = nullptr;
+    if (cfg.profile != nullptr) {
+        record = chip_swimlane_aicore_wait_task_record(cfg.profile_head, cfg.profile);
+        if (record == nullptr) {
+            percounter_fail(cfg, SchedulerGraphResult::TIMEOUT);
+            return false;
+        }
+    }
     auto *slot = call.timing_slot;
     const uint64_t start_time = get_sys_cnt_aicore();
     if (cfg.work_window.start_cycle == 0) cfg.work_window.start_cycle = start_time;
+    if constexpr (profile_compiled) {
+        if (cfg.scalar != nullptr) ++cfg.scalar->depth;
+    }
     init_incore_registers();
     call.kernel(call.arguments);
-    const uint64_t kernel_end = slot != nullptr ? get_sys_cnt_aicore() : 0;
+    const uint64_t kernel_end = profile || slot != nullptr ? get_sys_cnt_aicore() : 0;
+    if constexpr (profile_compiled) {
+        if (cfg.scalar != nullptr) --cfg.scalar->depth;
+    }
     // Finish writing kernel outputs before any completion can be published.
     {
         ProfileScope fence_scope(cfg.scalar, ProfilePhase::OutputFence, entry);
@@ -450,9 +452,12 @@ inline __aicore__ bool percounter_run_task(
     // Never publish completion for a kernel that reported a device error.
     const auto error = percounter_ssbuf_load_field(&cfg.lane_context->kernel_error);
     if (__builtin_expect(error != 0, false)) {
+        // The stream count must cover only successfully written records.
+        if (record != nullptr) --cfg.profile->slot_within_buf;
         percounter_fail_kernel(cfg, dispatch, error);
         return false;
     }
+    on_return();
     if (slot != nullptr && kernel_end > start_time) {
         if (start_time < slot->dispatch_cycle) slot->dispatch_cycle = start_time;
         if (kernel_end > slot->finish_cycle) slot->finish_cycle = kernel_end;
@@ -461,7 +466,41 @@ inline __aicore__ bool percounter_run_task(
         calendar_timing->start = start_time;
         calendar_timing->end = end_time;
     }
+    if (profile) {
+        cfg.pending_task.kernel_end = kernel_end;
+        cfg.pending_task.entry = entry;
+        cfg.pending_task.finish = end_time;
+        cfg.pending_task.dispatch = receive_time;
+        cfg.pending_task.start = start_time;
+        const TaskId token = TaskId::make_global(static_cast<int32_t>(dispatch.profile_task_id));
+        TaskId::assign(cfg.pending_task.task_token, token);
+        cfg.pending_stream_record = record;
+        cfg.pending_task_valid = true;
+    }
     return true;
+}
+
+inline __aicore__ void percounter_record_completion(
+    const LaneConfig &cfg, uint64_t entry, bool control, bool credited, bool at_kernel_return
+) {
+    if constexpr (task_profile_compiled) {
+        const uint64_t issued = percounter_task_event_clock(cfg);
+        if (cfg.profile_level == 2) {
+            if (!control) {
+                cfg.profile_completion_event = (issued << 2) | (uint64_t{at_kernel_return} << 1) | uint64_t{credited};
+                return;
+            }
+            // Control rows have no kernel interval to carry their input wait.
+            if (cfg.profile_wait.detail != 0) {
+                if (auto *event = percounter_record_task_event(
+                        cfg, PercounterTaskEventKind::SkippedRowWait, entry, cfg.profile_wait.begin,
+                        cfg.profile_wait.ready
+                    ))
+                    event->wait_detail = cfg.profile_wait.detail;
+            }
+        }
+        percounter_record_task_event(cfg, PercounterTaskEventKind::CompletionIssue, entry, issued, credited);
+    }
 }
 
 inline __aicore__ void percounter_clear_mix_signal() {

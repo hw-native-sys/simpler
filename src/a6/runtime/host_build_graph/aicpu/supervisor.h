@@ -83,6 +83,7 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     ClusterMask active[PLATFORM_NUM_DIES]{};
     int32_t aic_count = 0;
     int32_t aiv_count = 0;
+    bool barrier_topology_ordered = true;
     const bool use_topology_summary = lifecycle.has_valid_topology_summary();
     if (use_topology_summary) {
         for (int32_t t = 0; t < lifecycle.aicpu_thread_num(); ++t) {
@@ -98,12 +99,16 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
                 active[die] |= summary.active_die_mask[die];
             aic_count += summary.aic_count;
             aiv_count += summary.aiv_count;
+            barrier_topology_ordered &= summary.barrier_topology_ordered;
         }
     } else {
         for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
             // A silent core's slot is zero-initialized, so its type reads as AIC.
             // Counting it would make an incomplete cluster look like a whole one.
-            if (!lifecycle.core_reported(i)) continue;
+            if (!lifecycle.core_reported(i)) {
+                barrier_topology_ordered = false;
+                continue;
+            }
             const uint64_t protocol = lifecycle.reported_protocol(i);
             if (protocol != SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL) {
                 LOG_ERROR("A6 HBG calendar: worker %d reported incompatible bootstrap protocol %" PRIu64, i, protocol);
@@ -118,6 +123,8 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
             worker_clusters[i] = static_cast<uint8_t>(cluster);
             active[cluster / PLATFORM_AICORE_PER_DIE] |= ClusterMask{1} << (cluster % PLATFORM_AICORE_PER_DIE);
             const CoreType reported_type = lifecycle.core_type(i);
+            const CoreType expected_type = static_cast<uint32_t>(i) < clusters ? CoreType::AIC : CoreType::AIV;
+            if (reported_type != expected_type) barrier_topology_ordered = false;
             if (reported_type == CoreType::AIC) {
                 ++aic_count;
             } else if (reported_type == CoreType::AIV) {
@@ -155,8 +162,10 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         }
         for (int32_t t = 0; t < lifecycle.aicpu_thread_num(); ++t) {
             const auto &summary = lifecycle.partition_summary(t);
-            for (int32_t i = summary.lo; i < summary.hi; ++i)
-                control->dispatch_replica_by_worker[i] = replica_by_cluster[summary.worker_clusters[i - summary.lo]];
+            for (int32_t i = summary.lo; i < summary.hi; ++i) {
+                worker_clusters[i] = summary.worker_clusters[i - summary.lo];
+                control->dispatch_replica_by_worker[i] = replica_by_cluster[worker_clusters[i]];
+            }
         }
     } else {
         for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
@@ -171,17 +180,36 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         "calendar dispatch reader masks (die 0, die 1): %" PRIx64 "/%" PRIx64 ", %" PRIx64 "/%" PRIx64,
         uint64_t{active[0] ^ upper[0]}, uint64_t{upper[0]}, uint64_t{active[1] ^ upper[1]}, uint64_t{upper[1]}
     );
-    control->cluster_count = static_cast<uint64_t>(aic_count);
-    // Publish the configured timeout for AICPU supervision and bounded lane startup waits.
-    control->scheduler_timeout_cycles = scheduler_timeout_cycles;
-    control->groups_ready = 0;
-    cache_flush_range(control, sizeof(*control));
     const auto *calendar = calendar_header_at(control);
     cache_invalidate_range(calendar, sizeof(*calendar));
     if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM) {
         LOG_ERROR("A6 HBG calendar: invalid execution image or worker topology");
         return -1;
     }
+    if (calendar->barrier_count != 0) {
+        if (calendar->worker_count != static_cast<uint32_t>(lifecycle.core_count()) || !barrier_topology_ordered ||
+            runtime->dev.scheduler_bootstrap.calendar_worker_limits != 0 || !control->requires_mix_init) {
+            LOG_ERROR(
+                "A6 HBG calendar: HWTS requires the full ordered launch topology and initialized cluster signals"
+            );
+            return -1;
+        }
+        // SSBUF relays address a logical pair. Physical clusters can be sparse on either die.
+        for (int32_t i = 0; i < aic_count; ++i) {
+            if (worker_clusters[i] != worker_clusters[i + aic_count]) {
+                LOG_ERROR(
+                    "A6 HBG calendar: HWTS pair %d spans physical clusters %u and %u", i,
+                    static_cast<unsigned>(worker_clusters[i]), static_cast<unsigned>(worker_clusters[i + aic_count])
+                );
+                return -1;
+            }
+        }
+    }
+    control->cluster_count = static_cast<uint64_t>(aic_count);
+    // Publish the configured timeout for AICPU supervision and bounded lane startup waits.
+    control->scheduler_timeout_cycles = scheduler_timeout_cycles;
+    control->groups_ready = 0;
+    cache_flush_range(control, sizeof(*control));
     wmb();
     LOG_INFO("A6 HBG calendar: topology %d clusters x %d AIV", aic_count, PLATFORM_AIV_CORES_PER_BLOCKDIM);
     return 0;

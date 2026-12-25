@@ -40,6 +40,7 @@ public:
         bool populated{false};
         bool discovery_valid{false};
         bool topology_valid{false};
+        bool barrier_topology_ordered{false};
         uint8_t worker_clusters[kMaxWorkers]{};
     };
 
