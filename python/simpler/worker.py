@@ -10833,7 +10833,7 @@ class Worker:
         session = self._mpi_direct_session
         if (
             self.level != 3
-            or self._config.get("platform") != "a2a3"
+            or self._config.get("platform") not in ("a2a3", "a5")
             or self._config.get("runtime") != "host_build_graph"
             or session is None
             or session.topology.controller_level != (4 if resources.parent_dispatch else 3)

@@ -55,19 +55,19 @@ For a successor, local and Direct MPI L2 groups can stage while the active lanes
 Each target must have a free staged lane and request frame. Earlier tasks
 for that target must already be published.
 
-On A5, [ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
+On local A5 workers, [ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
 requires matching chip sets, acceptance of every predecessor dispatch
 without a known error, and native preparation on every successor chip.
 Member order can differ across runs. In each run, `workers[i]` receives
 `args_list[i]`.
 
-A standalone A3 Direct MPI L3 using `host_build_graph` applies the same
-acceptance and preparation checks to adjacent runs with one task per
-participating chip. Singles, explicit groups and `SpmdTaskArgs` groups can
-alternate within a retained Device domain request. A group requiring
-chunked Host staging or even one first-use Host FD stays at the FIFO head
-until normal dispatch. The scheduler checks the entire group before it
-reserves any target for early preparation.
+On A3 and A5, a Direct MPI L3 using `host_build_graph` applies the same
+checks to adjacent runs with one task per participating chip. Each L2
+must have staging capacity for the successor. Singles, explicit groups
+and `SpmdTaskArgs` groups can alternate within a retained Device domain
+request. A group that needs chunked Host staging or a first-use Host FD
+stays at the FIFO head until normal dispatch. The scheduler checks the
+entire group before it reserves any target for early preparation.
 
 ## Invariants
 

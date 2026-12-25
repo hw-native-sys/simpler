@@ -195,19 +195,24 @@ unconfirmed cleanup obligation remains tracked for `Worker.close()`.
 Follow the [two caller obligations](#caller-responsibilities-for-asynchronous-runs)
 regardless of the admission policy.
 
-**Ordered activation on A5.** Adjacent local L3 runs with retained resources
-can queue early when they target the same set of chips and submit one
-call per chip with no pending dependencies or diagnostics. Calls can be
-submitted individually or through `submit_next_level_group`. L3 compares
-the chip sets while preserving each group's argument order. Every
+**Ordered activation on local A5 workers.** Adjacent L3 runs with
+retained resources can queue early when they target the same set of
+chips and submit one call per chip with no pending dependencies or
+diagnostics. Submit calls individually or through
+`submit_next_level_group`. L3 compares the chip sets while preserving
+each group's argument order. Every
 participating chip must accept the predecessor and prepare the successor
 for native launch. A recorded predecessor error prevents early activation.
 No declaration is needed, even when both runs read the same Device or
 local Host window.
 
-**Ordered activation on A3 Direct MPI.** A standalone L3 using
-`host_build_graph` can enqueue two adjacent runs that reuse one retained
+**Ordered activation on A3 and A5 Direct MPI.** With `host_build_graph`,
+a standalone L3 can enqueue two adjacent runs that reuse one retained
 Fabric Device domain within the same `with domain.request():` scope.
+Every participating L2 must negotiate staging capacity for a successor.
+A5 requires a common valid superpod ID even when all L2s run on one host.
+Use separate payloads and outputs for the two slots or explicitly wait
+for every reader before reusing storage.
 For two L4 submissions to the same L3, create and initialize the retained
 domain in that L3 first. Each dispatched callback can use
 `orch.get_domain(name)`. The L3 pins its own window for each Run through
@@ -231,12 +236,12 @@ predecessor runs. Remaining imports use the ordered path at activation.
 If any group member still needs to import a shared Host FD, the entire
 group waits for normal FIFO dispatch.
 
-As on A5, the predecessor must have finished submitting, every participating
-chip must have accepted its task, and all successor tasks must be natively
-prepared. A known error prevents early launch. This MPI path excludes
-extra domains, communication workspaces,
-chunked Host staging, diagnostics and unresolved dependencies. Explicit
-success dependencies keep their existing ordering.
+As with local workers, the predecessor must have finished submitting.
+Every participating chip must have accepted its task and all successor
+tasks must be natively prepared. A known error prevents early launch.
+This MPI path excludes extra domains, communication workspaces, chunked
+Host staging, diagnostics and unresolved dependencies. Explicit success
+dependencies keep their existing ordering.
 
 Each chip executes the successor after its own preceding operation.
 A peer may still be reading the predecessor's data on another chip.
@@ -552,6 +557,12 @@ peer data on both devices and deferred domain reclamation. On each chip the
 first kernel publishes a completion word after its final store. The next
 kernel records that word before its first peer load. The L2 checks this
 record even if it polls after both kernels finish.
+
+On A5, the same peer-read test offers manual cases for two local cards
+and for one card per host in the same superpod. Local cases check the
+allocated devices before launching. Network1 requires a compatible pair
+of hosts and checks each rank's output and cleanup.
+
 Both L4 examples also accept A5 machines in the same superpod. The
 [compute and exchange test](../examples/workers/l4/compute_then_tload_mixed_l3/README.md)
 uses one device per host and verifies peer reads at byte offset 2048 in two
@@ -1529,7 +1540,7 @@ consuming callback.
 
 The host can build the next graph while the device still uses the previous
 one. A multi-rank global domain normally keeps the whole-parent execution
-fence. [Ordered A3 Direct MPI activation](#declaring-domains-for-early-enqueue)
+fence. [Ordered A3 and A5 Direct MPI activation](#declaring-domains-for-early-enqueue)
 can enqueue the next run before its predecessor returns. This guarantees
 per-chip order only. A peer may still read a prior window after its owner
 finishes. Use separate payloads and outputs for in-flight slots or wait for

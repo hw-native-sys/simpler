@@ -272,6 +272,10 @@ this marker's scope.
 Mark Direct MPI parameters with `direct_mpi`. Add `requires_capability("a3_fabric")`
 only when the transfer needs A3 Fabric. For example, `local-mte-mpi` in
 `test_a3_host_source_domain.py` uses Direct MPI without Fabric and must run on A2.
+For local A5 Fabric Device domains, use `requires_capability("a5_fabric")`.
+The probe checks that all allocated devices report the same valid superpod
+ID. A failed ACL query fails the test. Do not apply a local capability
+marker to Network1 cases with remote devices.
 Keep independent native RDMA cases required and leave mailbox controls unmarked.
 
 | Allocation | Explicit Fabric requirement | L3 scene with `mpi_platforms=("a3",)` | Host-source peer reads |

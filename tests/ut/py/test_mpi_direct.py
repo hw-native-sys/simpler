@@ -664,6 +664,61 @@ def test_a5_native_rdma_requires_tmr(transport):
         assert domain(tmr, "rdma").workspace_engines == ("rdma",)
 
 
+@pytest.mark.parametrize(
+    "pods, skip",
+    [([0, 0], False), ([2, 2], False), ([2, 3], True), ([-1, -1], True), ([0xFFFFFFFF, 0xFFFFFFFF], True)],
+)
+def test_a5_fabric_requires_one_valid_superpod(monkeypatch, pods, skip):
+    from simpler_setup import hardware  # noqa: PLC0415
+
+    probe = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(pods)))
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert hardware.unsupported_reason("a5_fabric", "a5sim", [4, 7]) is None
+    probe.assert_not_called()
+    properties = []
+    with hardware.record_hardware(properties):
+        reason = hardware.unsupported_reason("a5_fabric", "a5", [4, 7])
+    assert reason == (hardware.REQUIREMENTS["a5_fabric"].reason if skip else None)
+    assert properties == [("hardware_probe", "superpod_id=" + json.dumps({"4": pods[0], "7": pods[1]}))]
+    assert probe.call_args.args[0][-3:] == ["--superpod", "4", "7"]
+
+
+@pytest.mark.parametrize(
+    "rc, output", [(1, "[-1, -1]"), (0, "[2]"), (0, "[0, false]"), (0, "[-2, -2]"), (0, "[2, 4294967296]")]
+)
+def test_a5_fabric_rejects_failed_or_malformed_probe(monkeypatch, rc, output):
+    from simpler_setup import hardware  # noqa: PLC0415
+
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], rc, output)))
+    with pytest.raises(RuntimeError, match="A5 SuperPoD"):
+        hardware.unsupported_reason("a5_fabric", "a5", [4, 7])
+
+
+@pytest.mark.parametrize("rc", [0, 37])
+def test_a5_fabric_checks_each_allocated_device(monkeypatch, capsys, rc):
+    import runpy  # noqa: PLC0415
+
+    probe = Path(__file__).resolve().parents[3] / "simpler_setup/probe_host_link.py"
+    acl = Mock()
+    acl.aclInit.return_value = acl.aclFinalize.return_value = 0
+
+    def query(device, attr, result):
+        assert attr == 405
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_int64))[0] = 0xFFFFFFFF if device == 4 else 0
+        return 0 if device == 4 else rc
+
+    acl.aclrtGetDeviceInfo.side_effect = query
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: acl)
+    monkeypatch.setattr(sys, "argv", [str(probe), "--superpod", "4", "7"])
+    if rc:
+        with pytest.raises(RuntimeError, match="device=7, rc=37"):
+            runpy.run_path(str(probe), run_name="__main__")
+    else:
+        runpy.run_path(str(probe), run_name="__main__")
+        assert json.loads(capsys.readouterr().out) == [0xFFFFFFFF, 0]
+    acl.aclFinalize.assert_called_once_with()
+
+
 @pytest.mark.parametrize("capabilities, skip", [([1, 1], False), ([0, 1], True), ([1, 0], True), ([0, 0], True)])
 def test_host_sdma_mapping_is_independent_of_fabric(monkeypatch, capabilities, skip):
     from simpler_setup import hardware  # noqa: PLC0415

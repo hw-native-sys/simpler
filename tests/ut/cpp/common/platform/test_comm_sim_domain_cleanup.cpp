@@ -22,6 +22,17 @@ int unlink_calls = 0;
 int unlink_failures = 0;
 int unmap_calls = 0;
 int unmap_failures = 0;
+int open_calls = 0;
+int open_error = 0;
+
+int fault_shm_open(const char *name, int flags, mode_t mode) {
+    ++open_calls;
+    if (open_error != 0) {
+        errno = open_error;
+        return -1;
+    }
+    return shm_open(name, flags, mode);
+}
 
 int fault_shm_unlink(const char *name) {
     ++unlink_calls;
@@ -44,10 +55,12 @@ int fault_munmap(void *address, size_t size) {
 }
 }  // namespace
 
-// Only cleanup syscalls are intercepted; allocation and backing are real POSIX shm.
+// The backing is real POSIX shm; faults affect only the selected syscall.
+#define shm_open fault_shm_open
 #define shm_unlink fault_shm_unlink
 #define munmap fault_munmap
 #include "platform_comm/comm_sim.cpp"
+#undef shm_open
 #undef munmap
 #undef shm_unlink
 
@@ -66,6 +79,82 @@ TEST(CommSimConfig, ThreeFieldNativeConfigAllocatesWithoutRdmaOptions) {
     EXPECT_EQ(size, 128U);
     EXPECT_EQ(comm_release_domain_windows(handle, 1, 1, 0), 0);
     EXPECT_EQ(comm_destroy(handle), 0);
+}
+
+TEST(CommSimGlobalDomain, FreshAllocationExportsItsBackingAndReclaimsIt) {
+    CommGlobalDomainDescriptor descriptor{};
+    uint64_t base = 0;
+    ASSERT_EQ(comm_global_domain_prepare(0x4011, 0, 1, 64, COMM_GLOBAL_DOMAIN_PROFILE_SIM_SHM, &descriptor, &base), 0);
+    const std::string name(reinterpret_cast<const char *>(descriptor.handle), descriptor.handle_size);
+    const int fd = shm_open(name.c_str(), O_RDONLY, 0600);
+    ASSERT_GE(fd, 0);
+    *reinterpret_cast<char *>(base) = 'd';
+    char observed = 0;
+    EXPECT_EQ(pread(fd, &observed, 1, 0), 1);
+    EXPECT_EQ(observed, 'd');
+    close(fd);
+    EXPECT_EQ(comm_global_domain_release(0x4011), 0);
+    EXPECT_EQ(shm_open(name.c_str(), O_RDONLY, 0600), -1);
+    EXPECT_EQ(errno, ENOENT);
+}
+
+TEST(CommSimGlobalDomain, ExistingNameDoesNotPreventAllocationOrLoseItsBacking) {
+    constexpr uint64_t domain = 0x4012;
+    const std::string identity = std::to_string(domain) + ":0";
+    const auto occupied = make_shm_name(static_cast<uint32_t>(getpid()), hash_id(identity.c_str()));
+    const int fd = shm_open(occupied.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(ftruncate(fd, 1), 0);
+    const char marker = 'x';
+    ASSERT_EQ(pwrite(fd, &marker, 1, 0), 1);
+
+    CommGlobalDomainDescriptor descriptor{};
+    uint64_t base = 0;
+    const int rc = comm_global_domain_prepare(domain, 0, 1, 64, COMM_GLOBAL_DOMAIN_PROFILE_SIM_SHM, &descriptor, &base);
+    EXPECT_EQ(rc, 0);
+    if (rc == 0) {
+        const std::string allocated(reinterpret_cast<const char *>(descriptor.handle), descriptor.handle_size);
+        EXPECT_NE(allocated, occupied);
+        EXPECT_NE(base, 0U);
+        EXPECT_EQ(comm_global_domain_release(domain), 0);
+    }
+    char observed = 0;
+    EXPECT_EQ(pread(fd, &observed, 1, 0), 1);
+    EXPECT_EQ(observed, marker);
+    const int reopened = shm_open(occupied.c_str(), O_RDWR, 0600);
+    EXPECT_GE(reopened, 0);
+    if (reopened >= 0) close(reopened);
+    close(fd);
+    EXPECT_EQ(shm_unlink(occupied.c_str()), 0);
+}
+
+TEST(CommSimGlobalDomain, PermissionFailureDoesNotRetryOrRemoveAnyBacking) {
+    CommGlobalDomainDescriptor descriptor{};
+    uint64_t base = 0;
+    open_calls = unlink_calls = 0;
+    open_error = EACCES;
+    const int rc = comm_global_domain_prepare(0x4013, 0, 1, 64, COMM_GLOBAL_DOMAIN_PROFILE_SIM_SHM, &descriptor, &base);
+    open_error = 0;
+    EXPECT_EQ(rc, -1);
+    EXPECT_EQ(open_calls, 1);
+    EXPECT_EQ(unlink_calls, 0);
+    EXPECT_EQ(base, 0U);
+    EXPECT_EQ(global_domain_allocations.count(0x4013), 0U);
+}
+
+TEST(CommSimGlobalDomain, RepeatedCollisionsStopWithoutClaimingOrRemovingBacking) {
+    CommGlobalDomainDescriptor descriptor{};
+    uint64_t base = 0;
+    open_calls = unlink_calls = 0;
+    open_error = EEXIST;
+    const int rc = comm_global_domain_prepare(0x4014, 0, 1, 64, COMM_GLOBAL_DOMAIN_PROFILE_SIM_SHM, &descriptor, &base);
+    open_error = 0;
+    EXPECT_EQ(rc, -1);
+    EXPECT_GT(open_calls, 1);
+    EXPECT_LE(open_calls, 64);
+    EXPECT_EQ(unlink_calls, 0);
+    EXPECT_EQ(base, 0U);
+    EXPECT_EQ(global_domain_allocations.count(0x4014), 0U);
 }
 
 class CommSimDomainCleanupTest : public ::testing::Test {

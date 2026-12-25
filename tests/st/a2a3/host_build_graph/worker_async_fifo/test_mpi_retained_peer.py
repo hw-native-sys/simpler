@@ -28,6 +28,15 @@ from tests.st.a2a3.host_build_graph.worker_async_fifo.mpi_peer_gate import PEER_
 _NBYTES = PEER_COUNT * 4
 _RANKS = (0, 1)
 _SUBMISSIONS = ("single", "group", "spmd")
+_LOCAL_SUBMISSIONS = [
+    pytest.param(
+        form,
+        id=form if platform == "a2a3" else f"{platform}-{form}",
+        marks=[pytest.mark.platforms([platform]), pytest.mark.requires_capability(capability)],
+    )
+    for platform, capability in (("a2a3", "a3_fabric"), ("a5", "a5_fabric"))
+    for form in _SUBMISSIONS
+]
 
 
 def _peer_read(platform, *, cache_only=False):
@@ -58,16 +67,30 @@ def _observe_ranks(monkeypatch, directory):
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(paths))
 
 
+def _check_cleanup(capfd, roles):
+    reports = [
+        json.loads(line)["mpi_direct_cleanup"]
+        for line in capfd.readouterr().out.splitlines()
+        if line.startswith('{"mpi_direct_cleanup":')
+    ]
+    assert sorted((r["rank"], r["role"]) for r in reports) == list(enumerate(roles)), reports
+    assert all(r["cleanup"] == "succeeded" for r in reports), reports
+    with capfd.disabled():
+        for report in reports:
+            print(json.dumps({"mpi_direct_cleanup": report}))
+    return reports
+
+
 @scene_level(SceneTestLevel.NODE)
-@pytest.mark.platforms(["a2a3"])
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
 @pytest.mark.precompile(prepare=_peer_read)
-@pytest.mark.manual(["a2a3"])
-@pytest.mark.requires_capability("a3_fabric")
-@pytest.mark.parametrize("submission", _SUBMISSIONS)
-def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, require_mpi, monkeypatch, submission):
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("submission", _LOCAL_SUBMISSIONS)
+def test_mpi_same_domain_peer_enqueue_and_result(
+    st_platform, st_device_ids, require_mpi, monkeypatch, submission, capfd
+):
     require_mpi(native=True, default_mpich=True)
     chip = _peer_read(st_platform)
     _observe_ranks(monkeypatch, Path(__file__).parent)
@@ -84,10 +107,12 @@ def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, req
         worker.init()
         verify_l2_transport(worker, "mpi", 2)
         _exercise_peer_reads(worker, handle, (submission, submission))
+    _check_cleanup(capfd, ("L3", "L2", "L2"))
 
 
 @scene_level(SceneTestLevel.NETWORK1)
-@pytest.mark.platforms(["a2a3"])
+@pytest.mark.platforms(["a2a3", "a5"])
+@pytest.mark.manual(["a5"])
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
@@ -127,7 +152,6 @@ def test_mpi_same_domain_peer_network1(
             platform=st_platform,
             runtime="host_build_graph",
             transport="mpi",
-            comm_profile="a3-fabric-v1",
             mpi_python_executable=rank_python,
             startup_timeout_s=st_network1_peer.session_timeout_s,
             session_timeout_s=st_network1_peer.session_timeout_s,
@@ -138,13 +162,7 @@ def test_mpi_same_domain_peer_network1(
         verify_l2_transport(worker, "mpi", 2)
         _exercise_peer_reads(worker, handle, submissions, network_host=host)
 
-    reports = [
-        json.loads(line)["mpi_direct_cleanup"]
-        for line in capfd.readouterr().out.splitlines()
-        if line.startswith('{"mpi_direct_cleanup":')
-    ]
-    assert sorted((r["rank"], r["role"]) for r in reports) == [(0, "L3"), (1, "L2"), (2, "L2")], reports
-    assert all(r["cleanup"] == "succeeded" for r in reports), reports
+    reports = _check_cleanup(capfd, ("L3", "L2", "L2"))
     # Emit only after both rounds of peer reads and all three ranks have been checked.
     receipt = {
         "case": "test_mpi_same_domain_peer_network1",
@@ -153,9 +171,6 @@ def test_mpi_same_domain_peer_network1(
         "cleanup": {str(r["rank"]): r["cleanup"] for r in reports},
     }
     Path(st_network1_logs, "network1-result.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
-    with capfd.disabled():
-        for report in reports:
-            print(json.dumps({"mpi_direct_cleanup": report}))
 
 
 def _allocate_peer(orch, network_host):
@@ -309,15 +324,13 @@ def _nested_peer(orch, args, cfg):
 
 
 @scene_level(SceneTestLevel.NODE)
-@pytest.mark.platforms(["a2a3"])
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
 @pytest.mark.precompile(prepare=_peer_read)
-@pytest.mark.manual(["a2a3"])
-@pytest.mark.requires_capability("a3_fabric")
-@pytest.mark.parametrize("submission", _SUBMISSIONS)
-def test_mpi_two_root_requests_one_subtree(st_platform, st_device_ids, require_mpi, monkeypatch, submission):
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("submission", _LOCAL_SUBMISSIONS)
+def test_mpi_two_root_requests_one_subtree(st_platform, st_device_ids, require_mpi, monkeypatch, submission, capfd):
     require_mpi(native=True, default_mpich=True)
     chip = _peer_read(st_platform)
     _observe_ranks(monkeypatch, Path(__file__).parent)
@@ -385,3 +398,4 @@ def test_mpi_two_root_requests_one_subtree(st_platform, st_device_ids, require_m
             verify(1)
         for output in outputs.values():
             root.release_buffer(output)
+    _check_cleanup(capfd, ("L4", "L3", "L2", "L2"))
