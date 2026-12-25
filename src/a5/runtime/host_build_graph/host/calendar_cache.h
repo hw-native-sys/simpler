@@ -645,28 +645,37 @@ ranked_calendar_options(uint64_t window = 0, bool backfill = false, uint32_t vec
 
 inline constexpr uint64_t CALENDAR_COHORT_LAUNCH_GAP_CYCLES = PLATFORM_PROF_SYS_CNT_FREQ / 1'000'000;
 
+inline bool calendar_allows_training_variant(std::string_view name, bool has_start_cohorts) {
+    // Synchronized MIX automatic training evaluates whole-wave submission only.
+    return !has_start_cohorts || name == "submission";
+}
+
 struct CalendarTrainingVariant {
     const char *name;
     CalendarPlacementOptions placement;
+    bool score_phase_moves{false};
+
+    bool applies_to(const std::vector<TaskInput> &tasks, uint32_t clusters, bool has_start_cohorts) const {
+        if (!calendar_allows_training_variant(name, has_start_cohorts)) return false;
+        if (!placement.independent_mix_blocks) return true;
+        return std::any_of(tasks.begin(), tasks.end(), [&](const auto &task) {
+            return calendar_can_split_mix(task, calendar_barrier_kind(task, clusters));
+        });
+    }
 };
 
 inline constexpr CalendarTrainingVariant calendar_training_variants[] = {
-    {"submission", {}},
-    {"wait_aware", ranked_calendar_options()},
+    {"submission", {}, true},
+    {"wait_aware", ranked_calendar_options(), true},
     {"backfill", ranked_calendar_options(20000, true)},
     {"vector_2", ranked_calendar_options(20000, true, 2)},
-    {"vector_4", ranked_calendar_options(20000, true, 4)},
+    {"vector_4", ranked_calendar_options(20000, true, 4), true},
     {"vector_8", ranked_calendar_options(20000, true, 8)},
     {"vector_16", ranked_calendar_options(20000, true, 16)},
     {"vector_4_early", ranked_calendar_options(0, false, 4)},
     {"vector_8_early", ranked_calendar_options(0, false, 8)},
+    {"mix_blocks", {.independent_mix_blocks = true}, true},
 };
-
-inline bool calendar_allows_training_variant(std::string_view name, bool has_start_cohorts) {
-    // Synchronized MIX automatic training evaluates whole-wave submission only;
-    // split-wave and other ranked placements are excluded from this path.
-    return !has_start_cohorts || name == "submission";
-}
 
 inline CalendarPlacementOptions
 calendar_training_placement_options(CalendarPlacementOptions options, bool reserve_mix_cohort_start) {
@@ -856,7 +865,7 @@ inline bool optimize_sampled_phase(
     };
     CalendarResourceIndex resource_index;
     for (const auto &variant : calendar_training_variants) {
-        if (!calendar_allows_training_variant(variant.name, has_start_cohorts)) continue;
+        if (!variant.applies_to(tasks, cluster_count, has_start_cohorts)) continue;
         auto candidate = std::make_shared<CalendarPlan>();
         auto options = calendar_training_placement_options(variant.placement, has_start_cohorts);
         options.resource_index = &resource_index;

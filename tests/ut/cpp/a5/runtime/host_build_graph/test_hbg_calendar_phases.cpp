@@ -1165,6 +1165,82 @@ TEST(CalendarPhases, CohortGuardUsesAggregateStartAndCompletionAndTracksLastComp
     EXPECT_EQ(max_done->task, 0U);
 }
 
+TEST(CalendarPhases, SampledMixReusesAnIdleClusterInsteadOfWaitingForOneBusyVector) {
+    constexpr uint32_t clusters = 32;
+    const auto phase = wave_phase({vector_wave(1), mix_wave(clusters)});
+    auto cold = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, cold.get(), {.stable_mix_blocks = true}));
+    std::vector<CalendarRowCost> costs(1 + 3 * clusters, {4000, 0});
+    costs[0] = {12000, 0};
+    const auto baseline = evaluate_static_calendar(phase.tasks, clusters, *cold, costs);
+    ASSERT_TRUE(baseline);
+    EXPECT_EQ(baseline->zero_cycles, 16000U);
+
+    PhaseOptimizationResult opt;
+    ASSERT_TRUE(
+        optimize_sampled_phase(phase, clusters, cold, costs, nullptr, 0, std::chrono::steady_clock::now(), &opt)
+    );
+    EXPECT_LT(opt.selected_cycles, opt.baseline_cycles);
+    const auto &plan = *opt.selected;
+    const auto replay = evaluate_static_calendar(phase.tasks, clusters, plan, costs);
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(replay->zero_cycles, 12000U);
+    EXPECT_EQ(plan.joins.size(), clusters);
+    uint32_t used_clusters = 0;
+    for (uint32_t cube = 0; cube < clusters; ++cube)
+        used_clusters += plan.indices[cube] != plan.indices[cube + 1];
+    EXPECT_EQ(used_clusters, clusters - 1);
+    ASSERT_TRUE(plan.prepared);
+    EXPECT_FALSE(plan.prepared->layout.has_entry(1));
+    const auto boundary = calendar_event_costs.barrier_entry_cycles + calendar_event_costs.barrier_exit_cycles;
+    EXPECT_EQ(calendar_phase_detail::score_ordinary_phase(phase, clusters, costs), opt.selected_cycles + boundary);
+}
+
+TEST(CalendarPhases, SampledMixKeepsFullWidthWhenConsumerWaitCostsMoreThanClusterReuseSaves) {
+    constexpr uint32_t clusters = 3;
+    const auto phase = wave_phase({vector_wave(1), mix_wave(clusters), cube_wave(1, {1})});
+    std::vector<CalendarRowCost> costs(phase.execution_rows, {4000, 0});
+    costs.front() = {4100, 0};
+    costs.back() = {50, 0};
+    CalendarPlan split;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &split, {.independent_mix_blocks = true}));
+    CalendarProtocol protocol;
+    ASSERT_TRUE(prepare_calendar_protocol(phase, split, clusters, protocol));
+    EXPECT_FALSE(protocol.layout.has_entry(1));
+    EXPECT_EQ(protocol.layout.barrier_waits.task_fanins[2], std::vector<int32_t>{1});
+    EXPECT_TRUE(protocol.layout.polls_task_fanins[2]);
+    uint64_t split_cycles = 0;
+    ASSERT_TRUE(
+        evaluate_calendar_protocol(phase, clusters, split, costs, calendar_event_costs, &split_cycles, true, &protocol)
+    );
+
+    auto cold = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, cold.get()));
+    PhaseOptimizationResult opt;
+    ASSERT_TRUE(
+        optimize_sampled_phase(phase, clusters, cold, costs, nullptr, 0, std::chrono::steady_clock::now(), &opt)
+    );
+    const auto split_replay = evaluate_static_calendar(phase.tasks, clusters, split, costs);
+    const auto selected = evaluate_static_calendar(phase.tasks, clusters, *opt.selected, costs);
+    ASSERT_TRUE(split_replay && selected);
+    EXPECT_LT(split_replay->zero_cycles, selected->zero_cycles);
+    EXPECT_GT(split_cycles, opt.selected_cycles);
+}
+
+TEST(CalendarPhases, IndependentMixPlacementKeepsSynchronizedBlocksOnDistinctClusters) {
+    constexpr uint32_t clusters = 3;
+    const auto phase = wave_phase({vector_wave(1), mix_wave(clusters, {}, true)});
+    std::vector<CalendarRowCost> costs(phase.execution_rows, {4000, 0});
+    costs.front() = {12000, 0};
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, costs, &plan, {.independent_mix_blocks = true}));
+    for (uint32_t cube = 0; cube < clusters; ++cube)
+        EXPECT_EQ(plan.indices[cube + 1] - plan.indices[cube], 1U);
+    const auto replay = evaluate_static_calendar(phase.tasks, clusters, plan, costs);
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(replay->zero_cycles, 16000U);
+}
+
 TEST(CalendarPhases, AutoTrainingUsesSubmissionForSynchronizedMix) {
     for (const auto &variant : calendar_training_variants) {
         EXPECT_STRNE(variant.name, "split_independent_waves");
