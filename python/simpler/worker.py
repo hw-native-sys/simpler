@@ -416,6 +416,7 @@ from .task_interface import (
     _required_remote_access_for_tag,
     _start_host_log_writer,
     _validate_host_control_access,
+    _validate_window_inputs,
     _Worker,
     mailbox_size,
 )
@@ -424,6 +425,7 @@ from .teardown_report import (
     decode_teardown_report,
     encode_teardown_report_payload,
 )
+from .window_source import decode_window_source
 from .worker_chip_orch_comm import (
     WorkerChipOrchRegion,
     worker_chip_orch_region_desc_from_local_views,
@@ -2782,6 +2784,12 @@ def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_han
         host_shm_name = ""
         if len(req_buf) >= tail_offset + _CTRL_SHM_NAME_BYTES:
             host_shm_name = _read_shm_name(req_buf, tail_offset)
+        source_args = {}
+        payload = bytes(req_buf[tail_offset + _CTRL_SHM_NAME_BYTES :])
+        if any(payload):
+            if not mailbox or host_shm_name or workspace_mask != 2:  # URMA only
+                raise ValueError("invalid native domain window source")
+            source_args = decode_window_source(payload)
         retain_host = struct.unpack_from("<I", req_buf, _DOMAIN_RETAIN_HOST_OFFSET)[0]
         if retain_host and (retain_host != 1 or not mailbox or not host_shm_name or workspace_mask):
             raise ValueError("invalid native Host domain retention request")
@@ -2811,6 +2819,7 @@ def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_han
             _buffer_field_addr(reply_buf, _OFF_DOMAIN_REPLY_COMMITTED),
             workspace_mask=workspace_mask,
             **({"host_shm_name": host_shm_name} if host_shm_name else {}),
+            **source_args,
             **({"retain_after_run": True} if retain_host else {}),
             urma_jetties_per_aiv=urma_jetties,
             urma_sq_depth=urma_sq_depth,
@@ -4059,6 +4068,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             release_request_frame(frame_index, entry_addr, frame_generation)
             return staged
 
+        def validate_operands(target, args):
+            # Dependency tags stay with the sender. Recheck the direction before resolving addresses.
+            if chip_platform == "a5" and (slots := args._readonly_window_slots()):
+                _validate_window_inputs(target, slots)
+            _validate_host_control_access(target, args)
+            Worker._validate_map_aliases(target, args)
+
         def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
             run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
             # The bytes were decoded into the wire TaskArgs while the frame was still held; those
@@ -4078,8 +4094,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if registration not in registrations:
                         registrations.append(registration)
                 staged.ccu_binding = ChipCcuRunSet(cw, base_comm_handle, registrations, dispatch_id, dispatch_id)
-            _validate_host_control_access(registry.get(staged.cid), args)
-            Worker._validate_map_aliases(registry.get(staged.cid), args)
+            validate_operands(registry.get(staged.cid), args)
             if staged.config.output_prefix:
                 _bind_host_log_session_directory()
             # Reserve before native admission; uncertain completion retains the use.
@@ -11795,8 +11810,24 @@ class Worker:
             raise ValueError(f"Native MPI domains support at most {GLOBAL_DOMAIN_MAX_BUFFER_REFS} buffers per rank")
 
     def _domain_config(  # noqa: PLR0912 -- validate domain topology and platform-specific engines
-        self, members, window_size, buffers, retain_after_run, workspace_engines=(), memory_source=AddressSpace.DEVICE
+        self,
+        members,
+        window_size,
+        buffers,
+        retain_after_run,
+        workspace_engines=(),
+        memory_source=AddressSpace.DEVICE,
+        sources=None,
     ) -> DomainConfig:
+        if sources is not None:
+            if self.level != 3 or self._config.get("platform") != "a5":
+                raise ValueError("window sources require an onboard A5 L3 domain")
+            if not isinstance(sources, Mapping):
+                raise TypeError("sources must map member IDs to WindowSource objects")
+            slots = {self._next_level_slot(key): value for key, value in sources.items()}
+            if len(slots) != len(sources):
+                raise ValueError("sources contain duplicate member IDs")
+            sources = slots
         if self.level == 3:
             ids = tuple(self._config.get("device_ids", ()))
             members = tuple(self._next_level_slot(member) for member in members)
@@ -11808,6 +11839,8 @@ class Worker:
             _validate_global_device_ranks("Worker.global_device_ranks", ranks, len(ids))
             topology = (self._config.get("platform"), ids, ranks or tuple(range(len(ids))))
             if remote_members.intersection(members):
+                if sources is not None:
+                    raise ValueError("window sources require local mailbox L2 workers")
                 nodes = self._resolved_global_nodes()
                 topology = (
                     self._global_cluster_id,
@@ -11845,7 +11878,7 @@ class Worker:
         else:
             raise RuntimeError("communication domains require an L3+ Worker")
         config = DomainConfig.capture(
-            members, window_size, buffers, retain_after_run, topology, workspace_engines, memory_source
+            members, window_size, buffers, retain_after_run, topology, workspace_engines, memory_source, sources
         )
         runtime = self._config.get("runtime")
         if (
@@ -11921,7 +11954,7 @@ class Worker:
             handle._initializing = False
             frame.initializing_domain = False
 
-    def _comm_domain(  # noqa: PLR0912 -- domain creation, reuse and optional native CCU binding
+    def _comm_domain(  # noqa: PLR0912, PLR0913 -- domain creation, reuse and optional native CCU binding
         self,
         *,
         name,
@@ -11934,8 +11967,11 @@ class Worker:
         memory_source=AddressSpace.DEVICE,
         initializer=None,
         bindings=None,
+        sources=None,
     ):
         _check_domain_initializer_context(self, "allocate_domain")
+        if sources is not None and (initializer is not None or bindings is not None):
+            raise ValueError("sources cannot be combined with an initializer or bindings")
         if bindings is not None:
             if (
                 window_size is not None
@@ -11974,7 +12010,7 @@ class Worker:
             if not name:
                 raise ValueError("domain name must be non-empty")
             config = self._domain_config(
-                members, window_size, buffers, retain_after_run, workspace_engines, memory_source
+                members, window_size, buffers, retain_after_run, workspace_engines, memory_source, sources
             )
             mixed = (
                 self.level == 3
@@ -12732,7 +12768,9 @@ class Worker:
         buffer_count = len(buffers)
         req_size = _DOMAIN_REQ_HEADER.size + buffer_count * 8 + len(workers) * 4
         host_names = {}
-        if memory_source == AddressSpace.HOST:
+        if config.sources:
+            req_size += _CTRL_SHM_NAME_BYTES + max(len(source.payload) for source in config.sources)
+        elif memory_source == AddressSpace.HOST:
             # Host windows belong to this startup tree even before allocation replies arrive.
             kind = "a3" if self._config.get("platform") == "a2a3" else "h"
             prefix = f"{kind}-{os.getpgrp():x}-"
@@ -12755,7 +12793,7 @@ class Worker:
         contexts: dict[int, ChipDomainContext] = {}
         previous_ordered_cleanup = resources.requires_ordered_cleanup
 
-        def allocate(staged_shms: _SharedMemoryOwner) -> CommDomainHandle:  # noqa: PLR0912 -- ordered allocation and rollback
+        def allocate(staged_shms: _SharedMemoryOwner) -> CommDomainHandle:  # noqa: PLR0912, PLR0915 -- ordered allocation and rollback
             nonlocal handle
             request_shms: dict[int, SharedMemory] = {}
             reply_shms: dict[int, SharedMemory] = {}
@@ -12796,7 +12834,12 @@ class Worker:
                         struct.pack_into(f"<{buffer_count}Q", req_buf, nbytes_off, *[int(b.nbytes) for b in buffers])
                     rank_ids_off = nbytes_off + buffer_count * 8
                     struct.pack_into(f"<{len(workers)}I", req_buf, rank_ids_off, *[base_ranks[w] for w in workers])
-                    if chip_idx in host_names:
+                    if config.sources:
+                        # Leave the optional POSIX name empty. The payload follows it.
+                        start = rank_ids_off + len(workers) * 4 + _CTRL_SHM_NAME_BYTES
+                        payload = config.sources[worker_to_rank[chip_idx]].payload
+                        req_buf[start : start + len(payload)] = payload
+                    elif chip_idx in host_names:
                         struct.pack_into("<I", req_buf, _DOMAIN_RETAIN_HOST_OFFSET, retain_host)
                         host_name_offset = rank_ids_off + len(workers) * 4
                         struct.pack_into("32s", req_buf, host_name_offset, host_names[chip_idx].encode("ascii"))
@@ -12875,8 +12918,14 @@ class Worker:
                                 for spec, (desc, key, generation) in zip(buffers, records)
                             }
                         else:
+                            access = (
+                                config.sources[worker_to_rank[chip_idx]].access
+                                if config.sources
+                                else AccessMode.READWRITE
+                            )
                             named_buffers = {
-                                b.name: self._domain_slice(ptrs[i], b.nbytes, chip_idx) for i, b in enumerate(buffers)
+                                b.name: self._domain_slice(ptrs[i], b.nbytes, chip_idx, access=access)
+                                for i, b in enumerate(buffers)
                             }
                         if host_mapping is not None:
                             for backing in named_buffers.values():
@@ -13421,7 +13470,9 @@ class Worker:
                 mapping.close()
             handle._host_mappings.clear()
 
-    def _domain_slice(self, ptr: int, size: int, worker_id: int) -> Buffer:
+    def _domain_slice(
+        self, ptr: int, size: int, worker_id: int, *, access: AccessMode = AccessMode.READWRITE
+    ) -> Buffer:
         identity = self._burn_buffer_identity()
         return wrap_vmm_window(
             ptr,
@@ -13430,6 +13481,7 @@ class Worker:
             int(identity.buffer_id),
             f"L{self.level}",
             generation=int(identity.generation),
+            access=access,
             owner_worker_id=self._next_level_id(worker_id),
         )
 
@@ -15157,12 +15209,11 @@ class Worker:
                 f"Worker.{api}: {identity} is not a live device allocation on this worker "
                 f"(never allocated here, already freed, or its domain was released)"
             )
-        self._use_domains_for_identities({identity}, provenance_locked=True)
-        if isinstance(handle.shm, HostBufferMapping) and capability in (
-            BufferCapability.COPY_TO,
-            BufferCapability.COPY_FROM,
-        ):
-            raise ValueError(f"Worker.{api}: use Buffer.shm.buf for CPU copies of Host-source domain buffers")
+        domains = self._domains_for_identities({identity}, provenance_locked=True)
+        self._use_domains(domains)
+        if capability in (BufferCapability.COPY_TO, BufferCapability.COPY_FROM):
+            for domain in domains:
+                domain._require_device_copy()
         if identity in self._mpi_device_allocations or identity in self._mpi_native_slices_live:
             granted = {BufferCapability.COPY_TO, BufferCapability.COPY_FROM}
         else:
@@ -15411,6 +15462,9 @@ class Worker:
 
     def _prepare_local_spmd(self, plan, workers, contexts, context_domains, chip):
         """Authorize a shared template while the callback owns its backing resources."""
+        # Expand file inputs so each member's tag and callable direction are checked before dispatch.
+        if self._config.get("platform") == "a5" and plan._has_readonly_window:
+            return None
         resources = self._building_run_resources
         if resources is None:
             return None
@@ -17136,12 +17190,20 @@ class Worker:
         if session is not None and worker_id in session.unavailable_workers:
             raise RuntimeError(f"Direct MPI worker {self._next_level_id(worker_id)} is unavailable for this session")
 
-    def _prepare_child_resources(self, args, worker_id, local_mappings, *, device_target=True, mpi_chip=False):
+    def _prepare_child_resources(
+        self, args, worker_id, local_mappings, *, callable_handle, device_target=True, mpi_chip=False
+    ):
         self._require_child_available(worker_id)
         if mpi_chip and self.level == 3:
             self._retain_mpi_chip_domains(worker_id)
         if args is None:
             return
+        # Validate all members (including expanded SPMD arguments) before any dispatch.
+        if device_target and self._config.get("platform") == "a5" and (slots := args._readonly_window_slots()):
+            if any(args.tag(i) != TensorArgType.INPUT for i in slots):
+                raise ValueError("read-only window requires an INPUT tag")
+            target = self._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
+            _validate_window_inputs(target, slots)
         has_map = args._has_map()
         frame = _callback_frame_for(self)
         if not device_target or self.level != 3 or frame is None:

@@ -479,7 +479,7 @@ public:
     );
     /// Allocate a fresh per-rank window for a subset identified by `rank_ids`.
     /// Only participating ranks call this with the same `allocation_id`.
-    /// A nonempty `host_shm_name` selects Host backing. Only retained Host domains
+    /// A nonempty `host_shm_name` or a file range selects Host backing. Only retained Host domains
     /// with all rank windows mapped and no auxiliary workspaces can join runs.
     /// Returns (device_ctx, local_window_base, actual_window_size).
     /// ownership_flag records cleanup responsibility, including an unpublished allocation
@@ -488,7 +488,7 @@ public:
         uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids, uint32_t domain_rank,
         size_t window_size, uint32_t workspace_mask = 0, uint64_t *ownership_flag = nullptr,
         const std::string &host_shm_name = {}, const CommWorkspaceConfig *workspace_config = nullptr,
-        bool retain_after_run = false
+        bool retain_after_run = false, const CommHostFile *file = nullptr
     );
     bool communication_cleanup_confirmed() const noexcept {
         return !comm_cleanup_unconfirmed_ && !ccu_cleanup_unconfirmed_ && unconfirmed_ccu_run_count_ == 0;
@@ -716,6 +716,7 @@ private:
         void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t, uint32_t, const char *, uint64_t *, uint64_t *,
         size_t *, const CommWorkspaceConfig *
     );
+    using CommAllocFileDomainWindowsFn = decltype(&comm_alloc_file_domain_windows);
     using CommReleaseDomainWindowsFn = int (*)(void *, uint64_t, size_t, uint32_t);
     using CommQueryDomainFabricHandleFn = int (*)(void *, uint64_t, uint8_t *, size_t);
     using CommRegisterCcuCallableFn = int (*)(
@@ -911,6 +912,7 @@ private:
     CommDeriveContextFn comm_derive_context_fn_ = nullptr;
     CommAllocDomainWindowsFn comm_alloc_domain_windows_fn_ = nullptr;
     CommAllocHostDomainWindowsFn comm_alloc_host_domain_windows_fn_ = nullptr;
+    CommAllocFileDomainWindowsFn comm_alloc_file_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_release_domain_windows_fn_ = nullptr;
     CommQueryDomainFabricHandleFn comm_query_domain_fabric_handle_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_abort_domain_windows_fn_ = nullptr;

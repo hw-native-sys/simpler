@@ -137,6 +137,12 @@ from .comm_domain import CommDomainRef, normalize_workspace_engines, seal_host_m
 from .comm_endpoints import DEVICE_AICPU
 
 
+def _validate_window_inputs(target: ChipCallable | None, slots: list[int]) -> None:
+    for i in slots:
+        if target is None or i >= target.sig_count or target.sig(i) != ArgDirection.IN:
+            raise ValueError(f"argument {i}: read-only window requires an explicit IN direction")
+
+
 def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -> None:
     """Check callable-side host access before descriptors become address-only PODs."""
     if not args._has_host_control():
@@ -1507,6 +1513,13 @@ class CommDomainHandle:
         self._require_live()
         if self._initializing:
             raise RuntimeError(f"CommDomainHandle({self.name!r}) is initializing")
+
+    def _require_device_copy(self) -> None:
+        config = self._config
+        if config is not None and config.sources:
+            raise ValueError("device copies are unavailable for file-backed Host windows")
+        if (config.memory_source if config is not None else self.memory_source) == AddressSpace.HOST:
+            raise ValueError("use Buffer.shm.buf for CPU copies of Host-source domain buffers")
 
     def _require_live(self) -> None:
         if self._initialization_failed:

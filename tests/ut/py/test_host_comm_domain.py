@@ -22,9 +22,12 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
-from simpler.buffer import AddressSpace, buffer_reference, wrap_vmm_window
+from simpler import FileSource, WindowSource
+from simpler.buffer import AccessMode, AddressSpace, buffer_reference, wrap_vmm_window
 from simpler.comm_domain import DomainConfig, HostBufferMapping
+from simpler.orchestrator import Orchestrator
 from simpler.task_interface import CommDomainHandle
+from simpler.window_source import decode_window_source
 from simpler.worker import Worker
 
 
@@ -82,6 +85,97 @@ def test_pcie_first_device_does_not_mask_second_device_error(monkeypatch, rc, li
         runpy.run_path(str(probe), run_name="__main__")
     assert [call.args[0] for call in acl.aclrtGetDeviceInfo.call_args_list] == [2, 7]
     acl.aclFinalize.assert_called_once_with()
+
+
+def test_file_sources_follow_members_and_snapshot_identity(tmp_path):
+    path = tmp_path / "table.bin"
+    path.write_bytes(bytes(256))
+
+    class WritableClaim(FileSource):
+        access = AccessMode.READWRITE
+
+    source = WritableClaim(path, offset=72, nbytes=128)
+    assert isinstance(source, WindowSource)
+    sources = {1: FileSource(path, nbytes=128), 0: source}
+
+    def capture(size=None):
+        return DomainConfig.capture([0, 1], size, [], True, (), ("urma",), AddressSpace.HOST, sources=sources)
+
+    original = capture()
+    assert original.window_size == 128
+    assert not original.difference(capture(128))
+    assert original.sources[0].access == AccessMode.READ
+    args = [decode_window_source(item.payload + bytes(32)) for item in original.sources]
+    assert [arg["host_file_offset"] for arg in args] == [72, 0]
+    assert args[0]["host_file_path"] == str(path.resolve())
+    assert args[0]["host_file_inode"] == path.stat().st_ino
+    sources[0] = sources[1]
+    assert original.difference(capture()).startswith("sources:")
+    sources[0] = source
+    path.rename(tmp_path / "old.bin")
+    path.write_bytes(bytes(256))
+    assert original.difference(capture()).startswith("sources:")
+
+
+def test_file_sources_reject_invalid_requests(tmp_path):
+    path = tmp_path / "table.bin"
+    path.write_bytes(bytes(256))
+    source = FileSource(path, nbytes=128)
+
+    def capture(sources, size=None, engines=("urma",), space=AddressSpace.HOST):
+        return DomainConfig.capture([0, 1], size, [], True, (), engines, space, sources=sources)
+
+    valid = {0: source, 1: source}
+    for bad in ({}, {0: source}, {**valid, 2: source}, {0: source, 2: source}):
+        with pytest.raises(ValueError, match="members"):
+            capture(bad)
+    for bad in ([source, source], {0: source, 1: (path, 0, 128)}):
+        with pytest.raises(TypeError, match="sources"):
+            capture(bad)
+    with pytest.raises(ValueError, match="window_size"):
+        capture(valid, 64)
+    with pytest.raises(ValueError, match="nbytes"):
+        capture({0: source, 1: FileSource(path, nbytes=64)})
+    with pytest.raises(ValueError, match="HOST"):
+        capture(valid, space=AddressSpace.DEVICE)
+    with pytest.raises(ValueError, match="URMA"):
+        capture(valid, engines=())
+    for offset, length in ((-1, 128), (129, 128), (0, 0), (0, 65)):
+        with pytest.raises(ValueError):
+            capture(dict.fromkeys(valid, FileSource(path, offset=offset, nbytes=length)))
+    with pytest.raises(ValueError, match="regular file"):
+        capture(dict.fromkeys(valid, FileSource(tmp_path, nbytes=128)))
+    data = capture(valid).sources[0].payload
+    for bad in (data[:2], data[:-1], b"X" + data[1:], data + b"X"):
+        with pytest.raises(ValueError, match="source"):
+            decode_window_source(bad)
+
+
+def test_file_sources_resolve_public_worker_ids(tmp_path):
+    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[4, 5])
+    worker._next_level_slots = {17: 0, 42: 1}
+    path = tmp_path / "weights.bin"
+    path.write_bytes(bytes(256))
+    sources = {42: FileSource(path, offset=128, nbytes=128), 17: FileSource(path, nbytes=128)}
+    config = worker._domain_config([17, 42], None, [], True, ("urma",), AddressSpace.HOST, sources)
+    assert config.members == (0, 1)
+    assert [decode_window_source(src.payload)["host_file_offset"] for src in config.sources] == [0, 128]
+    with pytest.raises(ValueError, match="unknown NEXT_LEVEL"):
+        worker._domain_config([17, 42], None, [], True, ("urma",), AddressSpace.HOST, {4: sources[17], 5: sources[42]})
+    worker._mpi_direct_worker_ids = [1]
+    with pytest.raises(ValueError, match="local mailbox"):
+        worker._domain_config([17, 42], None, [], True, ("urma",), AddressSpace.HOST, sources)
+
+
+def test_sources_exclude_initialization_and_gm_bindings():
+    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0])
+    orch = Orchestrator(Mock(), worker)
+    for allocate in (orch.allocate_domain, orch.get_or_allocate_domain):
+        source = FileSource("unused", nbytes=128)
+        with pytest.raises(ValueError, match="sources cannot be combined"):
+            allocate(name="table", members=[0], sources={0: source}, bindings={})
+        with pytest.raises(ValueError, match="sources cannot be combined"):
+            allocate(name="table", members=[0], sources={0: source}, initializer=Mock())
 
 
 def test_memory_source_is_part_of_reuse_identity():

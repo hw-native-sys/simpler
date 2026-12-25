@@ -1,8 +1,8 @@
 # A5 Host-source Device communication domains
 
 An A5 L3 Worker can create a Device communication domain whose per-rank windows
-live in Host DDR. Each L2 owns a separate Host allocation. The L3 CPU can fill
-those allocations directly. With `workspace_engines=()`, each requesting Device maps the local
+live in Host DDR. By default each L2 owns a separate Host allocation that the L3 CPU can fill
+directly. A5 Host URMA also accepts existing file ranges. With `workspace_engines=()`, each requesting Device maps the local
 and peer Host windows for synchronous MTE reads. Selecting
 `workspace_engines=("urma",)` registers the table for asynchronous URMA reads
 and publishes the local Host DDR device mapping in `windowsIn[rankId]`. Peer slots stay zero. Host UBMEM
@@ -61,6 +61,60 @@ successfully transfers Host windows
 does not use that query or a SoC allowlist. It attempts Host registration and
 URMA initialization directly; their errors still fail allocation through the
 normal abort/rollback path. Transfer failures remain errors during execution.
+
+## Use existing files as windows
+
+Inside an A5 L3 orchestration callback, pass a mapping from member IDs to
+`WindowSource` objects. The supported implementation is `FileSource`.
+Keys use the same worker IDs as `members`. Dictionary order and physical device
+numbers do not determine which file a member opens.
+
+```python
+from simpler import FileSource
+from simpler.task_interface import AddressSpace, CommBufferSpec
+
+table = orch.get_or_allocate_domain(
+    name="engram",
+    members=[0, 1],
+    memory_source=AddressSpace.HOST,
+    workspace_engines=("urma",),
+    sources={
+        0: FileSource("/data/rank0.bin", offset=72, nbytes=32768),
+        1: FileSource("/data/rank1.bin", offset=72, nbytes=32768),
+    },
+    buffers=[CommBufferSpec("table", "float32", 8192, 32768)],
+    retain_after_run=True,
+)
+```
+
+File windows require local mailbox L2 workers. Direct MPI is unsupported.
+Each source covers exactly one window. The common positive `nbytes` must be a
+multiple of 64 and determines `window_size`. An explicit size must match.
+`offset` defaults to zero and can start inside a page. Buffer offsets are
+relative to the selected range. Here the first byte of `table` is file byte 72.
+The L2 maps and registers whole pages with ACL. URMA exposes the logical
+interval. `mapping_size` and `actual_window_size` report its length. Each
+member needs one contiguous range. Use separate domains for disjoint files.
+No table-sized POSIX shared memory or source HBM copy is created.
+The output and communication workspace remain separate.
+
+The owner opens a writable regular file with `O_RDWR` and uses
+`MAP_SHARED` with `PROT_READ | PROT_WRITE`. Treat the input as read-only.
+Keep the file and its contents stable
+until `handle.freed` is true or the Worker confirms cleanup. A callback can
+call `release()` while reads are pending. Do not modify, replace or truncate
+the file at that point.
+Reuse checks the resolved path, device, inode, offset and logical length. It cannot
+detect in-place edits to the contents. Release drops the registration and
+mapping and leaves the file in place.
+
+File-backed buffers have `access=AccessMode.READ` and `shm=None`. They require
+an `INPUT` tag and an explicit `IN` argument in the callable signature.
+The local `windowsOut` address is zero. Software checks cannot prevent a
+kernel that writes through an input pointer from changing the file. Omit
+`initializer` and `bindings`. For CPU initialization of a new allocation,
+omit `sources` and use the example below.
+See the [two-device file GET example](../examples/a5/tensormap_and_ringbuffer/host_comm_domain/file_get.py).
 
 ## Create and retain a table
 
@@ -144,7 +198,7 @@ domain instance, not once per process or model name.
 
 As with Device-source domains, sizes must satisfy the domain's alignment
 requirements. `CommBufferSpec` slices share the rank's physical allocation.
-`buf.shm` is a borrowed Python `SharedMemory` mapping. Its `.buf` exposes the
+For runtime-allocated Host tables, `buf.shm` is a borrowed Python `SharedMemory` mapping. Its `.buf` exposes the
 entire rank window, including page-alignment padding; use `buffer_range(name)`
 to select a named slice. All named buffers on a rank share that mapping.
 `buffer.tensor(...)` already names the selected slice through
@@ -304,13 +358,16 @@ failure policy.
 
 Call `domain.release()` after the final use, or let `Worker.close()` release it.
 Do not wrap a retained domain in `with` unless leaving that scope should release
-it. CPU memoryviews and arrays must not be used to race Device readers or writers;
+it. File windows have no L3 CPU view. The runtime unmaps them after pending
+reads drain and leaves the files in place.
+
+For runtime-allocated Host windows, keep CPU writes ordered against Device access.
 `.shm.buf` is an addressable CPU view, not a synchronization operation. L2 owns
 creation and unlink; L3 only borrows the mapping and does not register Python
 resource-tracker ownership. Use `domain.release()`, not `buf.close()` or
 `buf.shm.unlink()`.
 
-Host windows use the owning Worker's `sp-<token>-h-<pgid>-...` namespace. Worker
+Runtime-allocated Host windows use the owning Worker's `sp-<token>-h-<pgid>-...` namespace. Worker
 teardown also unlinks orphan windows left by an abruptly terminated L2,
 including allocations that never returned a reply. Other Worker trees are
 outside that namespace and are not swept.

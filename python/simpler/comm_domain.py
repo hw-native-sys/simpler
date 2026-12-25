@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import operator
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from multiprocessing import resource_tracker
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING
 from _task_interface import AddressSpace
 
 from ._host_exports import HostSharedMemory, seal_host_mappings  # noqa: F401 -- shared public cleanup helper
+from .window_source import WindowSource, _WindowBinding
 from .workspace_config import (
     CcuConfig,
     RdmaConfig,
@@ -48,6 +50,24 @@ class CommDomainRef:
             raise ValueError("invalid communication domain reference")
 
 
+def _capture_sources(members, sources, memory_source, engines):
+    if not isinstance(sources, Mapping):
+        raise TypeError("sources must map member IDs to WindowSource objects")
+    if set(sources) != set(members):
+        raise ValueError("sources must cover exactly the domain members")
+    bindings = []
+    for member in members:
+        source = sources[member]
+        if not isinstance(source, WindowSource):
+            raise TypeError(f"sources[{member}] must be a WindowSource")
+        if source.address_space != memory_source:
+            raise ValueError(f"sources[{member}] requires memory_source={source.address_space.name}")
+        bindings.append(source._capture(engines))
+    if len({binding.nbytes for binding in bindings}) != 1:
+        raise ValueError("all sources must have the same nbytes")
+    return tuple(bindings)
+
+
 @dataclass(frozen=True)
 class DomainConfig:
     members: tuple
@@ -58,6 +78,7 @@ class DomainConfig:
     workspace_engines: tuple[str, ...] = ()
     memory_source: AddressSpace = AddressSpace.DEVICE
     workspace_configs: tuple[tuple[str, WorkspaceEngineConfig], ...] = ()
+    sources: tuple[_WindowBinding, ...] = ()
 
     @classmethod
     def capture(
@@ -69,6 +90,7 @@ class DomainConfig:
         topology,
         workspace_engines=(),
         memory_source=AddressSpace.DEVICE,
+        sources=None,
     ):
         snapshot = tuple(
             (
@@ -82,9 +104,18 @@ class DomainConfig:
             for b in buffers
         )
         members = tuple(members)
-        window_size = operator.index(window_size)
         if not members or len(members) > 64 or len(set(members)) != len(members):
             raise ValueError("domain members must contain 1 to 64 distinct chips")
+        configs = normalize_workspace_configs(workspace_engines)
+        names = tuple(name for name, _ in configs)
+        bindings = ()
+        if sources is not None:
+            bindings = _capture_sources(members, sources, memory_source, names)
+            if window_size is None:
+                window_size = bindings[0].nbytes
+            elif operator.index(window_size) != bindings[0].nbytes:
+                raise ValueError("window_size must match source nbytes")
+        window_size = operator.index(window_size)
         if window_size <= 0:
             raise ValueError("domain window_size must be positive")
         if window_size % 64:
@@ -101,10 +132,16 @@ class DomainConfig:
             raise ValueError("domain buffers exceed window_size")
         if memory_source not in (AddressSpace.HOST, AddressSpace.DEVICE):
             raise ValueError("domain memory_source must be AddressSpace.HOST or AddressSpace.DEVICE")
-        configs = normalize_workspace_configs(workspace_engines)
-        names = tuple(name for name, _ in configs)
         return cls(
-            members, window_size, snapshot, bool(retain_after_run), tuple(topology), names, memory_source, configs
+            members,
+            window_size,
+            snapshot,
+            bool(retain_after_run),
+            tuple(topology),
+            names,
+            memory_source,
+            configs,
+            bindings,
         )
 
     def urma_config(self) -> UrmaConfig:

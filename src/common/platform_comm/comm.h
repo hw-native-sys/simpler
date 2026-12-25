@@ -374,6 +374,20 @@ int comm_alloc_host_domain_windows(
 #endif
 );
 
+// Borrowed only for the duration of a synchronous L2 allocation call.
+typedef struct CommHostFile {
+    const char *path;
+    uint64_t offset;
+    uint64_t device;
+    uint64_t inode;
+} CommHostFile;
+
+int comm_alloc_file_domain_windows(
+    CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, size_t rank_count, uint32_t domain_rank,
+    size_t window_size, uint32_t workspace_mask, const CommHostFile *file, uint64_t *device_ctx_out,
+    uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config
+);
+
 /* Register/cache all callable kernels for a rank topology, independently of window allocation.
  * collective_id is assigned once by the parent across all participating ranks.
  * The returned registration_id is rank-local. The communicator owns registration

@@ -574,6 +574,11 @@ Every submitted argument list must satisfy two conditions.
   checks the grant in `add_tensor`. Changing a tag or replacing a view forces a
   new check at submit. A child writing through a read-only copy-on-write
   backing would otherwise silently lose its writes.
+  On A5, read-only `VMM_WINDOW` operands such as `FileSource` require an
+  `INPUT` tag and a declared `IN` argument. The Worker checks both before
+  dispatch, including each expanded SPMD member. The chip process checks
+  the signature again before resolving addresses. The A5 restriction does
+  not apply to WSE shared GM bindings.
 - **Write overlap within one task.** Each `OUTPUT`, `OUTPUT_EXISTING` or
   `INOUT` must be disjoint from every later argument on the same backing,
   including `INPUT` and `NO_DEP`. A read-only H2D input may overlap a

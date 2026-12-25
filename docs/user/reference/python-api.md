@@ -564,14 +564,20 @@ At L3 and above, the Worker calls the registered function as
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
 | `submit_next_level_group(callable_handle, args_list, config=None, *, workers, ccu_bindings=None, completion=None) -> TaskHandle` | Select workers by ID or topology node. Submit one group DAG node from a list of `TaskArgs` or one L3 CHIP [`SpmdTaskArgs`](#spmdtaskargs) template |
 | `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |
-| `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
-| `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
+| `allocate_domain(*, name, members, window_size=None, buffers=(), retain_after_run=False, workspace_engines=(), memory_source=AddressSpace.DEVICE, initializer=None, bindings=None, sources=None)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
+| `get_or_allocate_domain(*, name, members, window_size=None, buffers=(), retain_after_run=False, workspace_engines=(), memory_source=AddressSpace.DEVICE, initializer=None, bindings=None, sources=None)` | Reuse the same live handle after full configuration validation, or create it |
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
 | `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. With `exportable=True`, the owner tries Fabric V2 and falls back to local IPC when unsupported. Release exports before freeing the buffer. |
 | `export_child_buffer(buffer)` / `release_child_export(exported)` | Lease an exportable allocation to a trusted consumer and confirm retirement |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
+
+For A5 Host URMA, `sources` maps every member ID to a `simpler.WindowSource`.
+Use `simpler.FileSource(path, nbytes=..., offset=0)` for a writable file range.
+Equal lengths determine `window_size`. Omit `initializer` and `bindings`.
+See [file-backed windows](../../a5-host-comm-domain.md#use-existing-files-as-windows)
+for access and lifetime requirements.
 
 Create a fresh `simpler.task_interface.TaskCompletion` for each submission whose
 result is needed inside the callback. After successful submission, `.done` reports
