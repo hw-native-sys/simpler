@@ -914,6 +914,8 @@ class _FakeChipRun:
         return not self.terminal
 
     def abandon(self) -> None:
+        if self.terminal:
+            return
         if self._launched:
             raise RuntimeError("cannot abandon a launched fake ChipRun")
         self._lane._finish(self)
@@ -2254,6 +2256,330 @@ def test_ccu_validation_failure_rejects_remaining_frames_before_native_submit(
     harness.cw.prepare_ccu_run_set.assert_called_once()
     assert validate.call_count == int(not fail_prepare)
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "state",
+    [worker_mod._TASK_READY, worker_mod._PREPARE_READY, worker_mod._ACTIVE_PREPARE_READY],
+    ids=["direct", "promoted", "cohort"],
+)
+@pytest.mark.parametrize("released", [True, False], ids=["rollback-complete", "rollback-unconfirmed"])
+def test_ccu_rejected_prepare_never_starts_missions(ccu_run_frames, monkeypatch, state, released):
+    harness = ccu_run_frames
+    cw = harness.cw
+    reason = "native preparation rejected"
+    error = worker_mod.RunPreparationRefused if released else RuntimeError
+    cw.prepare_errors[(0, 11)] = error(reason)
+    if not released:
+        monkeypatch.setattr(_FakeChipRun, "_owner_recovery_required", property(lambda _run: True))
+    # A single member can receive TASK_READY directly while a SubWorker is busy.
+    harness.publish(0, 1, state=state)
+    harness.start()
+    if state == worker_mod._PREPARE_READY:
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+    harness.wait_state(0, worker_mod._TASK_FAILED)
+    offset = harness._entry_offset(0) + worker_mod._OFF_ENTRY_ERROR_TEXT
+    assert reason.encode() in bytes(harness.buf[offset : offset + MAILBOX_ERROR_MSG_SIZE])
+    assert not cw.launched[0].is_set()
+    assert _mailbox_load_i32(harness.accepted_addr(0)) == 0
+    assert [call.args[-1] for call in cw.control_ccu_run_set.call_args_list] == ([7] if released else [])
+
+
+def _track_ccu_failure(harness, monkeypatch, index, *, fail_release=False):
+    from unittest.mock import Mock
+
+    imports = worker_mod.ImportRegistry
+    mapped = set()
+    terminals = []
+    store = worker_mod._mailbox_store_i32
+
+    def release(identity):
+        if fail_release:
+            raise RuntimeError("mapping failed")
+        mapped.remove(identity.slot_id)
+
+    def with_host_mappings(context):
+        registry = imports(context)
+        registry.host_mappings = SimpleNamespace(
+            acquire=lambda identity, _: mapped.add(identity.slot_id),
+            release=release,
+            require_closed=lambda: None,
+        )
+        return registry
+
+    def observe(address, value):
+        if address == harness.state_addr(index) and value in (worker_mod._TASK_DONE, worker_mod._TASK_FAILED):
+            terminals.append((value, harness.cw.admission_stopped, index in mapped))
+        store(address, value)
+
+    harness.cw.reclaim_stopped_ccu_owners = Mock()
+    monkeypatch.setattr(worker_mod, "ImportRegistry", with_host_mappings)
+    monkeypatch.setattr(worker_mod, "_mailbox_store_i32", observe)
+    return terminals
+
+
+def _check_ccu_recovery(harness, index, terminals, *, mapping_retained=True):
+    harness.wait_state(index, worker_mod._TASK_FAILED)
+    offset = harness._entry_offset(index) + worker_mod._OFF_ENTRY_ERROR_TEXT
+    message = bytes(harness.buf[offset : offset + MAILBOX_ERROR_MSG_SIZE]).split(b"\0", 1)[0].decode()
+    assert not harness.cw.launched[index].is_set()
+    assert _mailbox_load_i32(harness.accepted_addr(index)) == 0
+    harness.cw.reclaim_stopped_ccu_owners.assert_not_called()
+    _mailbox_store_i32(harness.mailbox_addr + worker_mod._OFF_CCU_PEERS_STOPPED, 1)
+    harness.stop()
+    assert terminals == [(worker_mod._TASK_FAILED, True, mapping_retained)], message
+    harness.cw.reclaim_stopped_ccu_owners.assert_called_once_with()
+    return message
+
+
+def _cancel_after_retry(harness, monkeypatch, command, error):
+    cw = harness.cw
+    terminals = _track_ccu_failure(harness, monkeypatch, 1)
+    args = iter([TaskArgs(), TaskArgs().with_ccu_bindings([(8, 17, 0)])])
+    monkeypatch.setattr(worker_mod, "read_args_from_blob", lambda *_: next(args))
+    store = worker_mod._mailbox_store_i32
+    observe = _FakeChipRun._raise_if_failed
+    waiting = []
+
+    def publish_successor(address, value):
+        store(address, value)
+        if address == harness.state_addr(0) and value == worker_mod._TASK_ENDED:
+            state = worker_mod._TASK_READY if command == "peer" else worker_mod._ACTIVE_PREPARE_READY
+            harness.publish(1, 2, state=state, run_id=6)
+
+    def observe_predecessor(run):
+        if run.submission.slot_id == 0:
+            # Strong observation releases the quota and retries the successor before its next poll.
+            (successor,) = waiting
+            assert cw._runs == [successor]
+            successor.error = error
+            cw._finish(successor)
+            if command == "peer":
+                _mailbox_store_i32(successor.peer_cancel_address, 1)
+            elif command == "staged":
+                _mailbox_store_i32(harness.state_addr(1), worker_mod._CANCEL_STAGED)
+            else:
+                struct.pack_into("=Q", harness.buf, harness._entry_offset(1) + worker_mod._OFF_ENTRY_RUN_ID, 7)
+                _mailbox_store_i32(harness.state_addr(1), worker_mod._ACTIVATE)
+        observe(run)
+
+    def wait_for_quota(run):
+        waiting.append(run)
+        request = harness.mailbox_addr + harness._entry_offset(0) + worker_mod._OFF_ENTRY_OBSERVATION_REQUESTED
+        _mailbox_store_i32(request, 1)
+
+    monkeypatch.setattr(worker_mod, "_mailbox_store_i32", publish_successor)
+    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(lambda r: r.submission.slot_id == 0 and r.terminal))
+    monkeypatch.setattr(_FakeChipRun, "_prepare_front", wait_for_quota)
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", observe_predecessor)
+    harness.publish(0, 1)
+    cw.completed[0].set()
+    harness.start()
+    return terminals
+
+
+@pytest.mark.parametrize("command", ["peer", "staged", "stale"])
+@pytest.mark.parametrize("cleanup", ["rollback-unconfirmed", "discard-failed", "released"])
+def test_ccu_cancel_after_failed_retry_preserves_error(ccu_run_frames, monkeypatch, command, cleanup):
+    harness = ccu_run_frames
+    cw = harness.cw
+    if cleanup == "rollback-unconfirmed":
+        monkeypatch.setattr(_FakeChipRun, "_owner_recovery_required", property(lambda r: r.submission.slot_id == 1))
+        error = RuntimeError("native rollback unconfirmed")
+    else:
+        error = worker_mod.RunPreparationRefused("original preparation refusal")
+    if cleanup == "discard-failed":
+        cw.control_ccu_run_set.side_effect = RuntimeError("CCU discard unconfirmed")
+
+    terminals = _cancel_after_retry(harness, monkeypatch, command, error)
+    message = _check_ccu_recovery(harness, 1, terminals, mapping_retained=cleanup != "released")
+    assert str(error) in message
+    if cleanup == "discard-failed":
+        assert "CCU discard unconfirmed" in message.split(str(error), 1)[1]
+    operations = [call.args[-1] for call in cw.control_ccu_run_set.call_args_list]
+    assert operations == ([] if cleanup == "rollback-unconfirmed" else [7])
+
+
+def test_ccu_native_peer_cancel_does_not_fence_lane(ccu_run_frames, monkeypatch):
+    from _task_interface import _ChipRunCancelledBeforeLaunch
+
+    harness = ccu_run_frames
+    terminals = _cancel_after_retry(harness, monkeypatch, "peer", _ChipRunCancelledBeforeLaunch("peer cancelled"))
+    harness.wait_state(1, worker_mod._TASK_FAILED)
+    harness.stop()
+    assert terminals == [(worker_mod._TASK_FAILED, False, False)]
+    assert not harness.cw.launched[1].is_set()
+    assert [call.args[-1] for call in harness.cw.control_ccu_run_set.call_args_list] == [7]
+    harness.cw.reclaim_stopped_ccu_owners.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["direct", "cohort", "delayed"])
+def test_ccu_prepare_and_discard_errors_reach_parent_once(ccu_run_frames, monkeypatch, path):
+    harness = ccu_run_frames
+    cw = harness.cw
+    terminals = _track_ccu_failure(harness, monkeypatch, 0)
+    cw.prepare_errors[(0, 11)] = worker_mod.RunPreparationRefused("original preparation refusal")
+    cw.control_ccu_run_set.side_effect = RuntimeError("CCU discard unconfirmed")
+    if path == "delayed":
+        # A resource wait arms a retry by the progress loop.
+        monkeypatch.setattr(_FakeChipRun, "_prepare_front", lambda run: setattr(run, "prepare_at_front", True))
+    harness.publish(0, 1, state=worker_mod._ACTIVE_PREPARE_READY if path == "cohort" else worker_mod._TASK_READY)
+    harness.start()
+    message = _check_ccu_recovery(harness, 0, terminals)
+    assert "original preparation refusal" in message
+    assert "CCU discard unconfirmed" in message.split("original preparation refusal", 1)[1]
+    assert [call.args[-1] for call in cw.control_ccu_run_set.call_args_list] == [7]
+
+
+@pytest.mark.parametrize("path", ["direct", "cohort", "ordered", "poll"])
+def test_ccu_native_cancel_preserves_ended_predecessor(ccu_run_frames, monkeypatch, path):
+    from _task_interface import _ChipRunCancelledBeforeLaunch
+
+    harness = ccu_run_frames
+    cw = harness.cw
+    terminals = _track_ccu_failure(harness, monkeypatch, 1)
+    args = iter([TaskArgs(), TaskArgs().with_ccu_bindings([(8, 17, 0)])])
+    monkeypatch.setattr(worker_mod, "read_args_from_blob", lambda *_: next(args))
+    store = worker_mod._mailbox_store_i32
+    prepare = cw._prepare
+
+    def publish_successor(address, value):
+        store(address, value)
+        if address == harness.state_addr(0) and value == worker_mod._TASK_ENDED:
+            # A has returned its execution quota but still owns its result entry.
+            state = {"cohort": worker_mod._ACTIVE_PREPARE_READY, "ordered": worker_mod._PREPARE_READY}
+            harness.publish(1, 2, state=state.get(path, worker_mod._TASK_READY), run_id=6)
+        if path == "ordered" and address == harness.state_addr(1) and value == worker_mod._FRAME_STAGED:
+            _mailbox_store_i32(address + worker_mod._OFF_ENTRY_PREPARE_ORDERED, 1)
+
+    def native_prepare(run):
+        if run.submission.slot_id == 0:
+            return prepare(run)
+        assert _mailbox_load_i32(harness.state_addr(0)) == worker_mod._TASK_ENDED
+        assert not _mailbox_load_i32(run.peer_cancel_address)
+        _mailbox_store_i32(run.peer_cancel_address, 1)
+        request = harness.mailbox_addr + harness._entry_offset(0) + worker_mod._OFF_ENTRY_OBSERVATION_REQUESTED
+        _mailbox_store_i32(request, 1)
+        raise _ChipRunCancelledBeforeLaunch("peer failed before launch")
+
+    monkeypatch.setattr(worker_mod, "_mailbox_store_i32", publish_successor)
+    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(lambda r: r.submission.slot_id == 0 and r.terminal))
+    monkeypatch.setattr(cw, "_prepare", native_prepare)
+    if path == "poll":
+        monkeypatch.setattr(_FakeChipRun, "_prepare_front", lambda run: setattr(run, "prepare_at_front", True))
+    harness.publish(0, 1)
+    cw.completed[0].set()
+    harness.start()
+    harness.wait_state(1, worker_mod._TASK_FAILED)
+    try:
+        assert terminals == [(worker_mod._TASK_FAILED, False, False)]
+        harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        _mailbox_store_i32(harness.mailbox_addr + worker_mod._OFF_CCU_PEERS_STOPPED, 1)
+        harness.stop()
+    assert not cw.launched[1].is_set()
+    assert _mailbox_load_i32(harness.accepted_addr(1)) == 0
+    assert [call.args[-1] for call in cw.control_ccu_run_set.call_args_list] == [7]
+    cw.reclaim_stopped_ccu_owners.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["rollback", "discard", "mapping", "after-begin"])
+def test_ccu_native_cancel_requires_confirmed_cleanup(ccu_run_frames, monkeypatch, fault):
+    from _task_interface import _ChipRunCancelledBeforeLaunch
+
+    harness = ccu_run_frames
+    cw = harness.cw
+    terminals = _track_ccu_failure(harness, monkeypatch, 0, fail_release=fault == "mapping")
+    cancellation = _ChipRunCancelledBeforeLaunch("native peer cancellation")
+    if fault == "after-begin":
+
+        def cancel_at_activation(run):
+            run.error = cancellation
+            cw._finish(run)
+            raise cancellation
+
+        monkeypatch.setattr(_FakeChipRun, "activate", cancel_at_activation)
+    else:
+        cw.prepare_errors[(0, 11)] = cancellation
+    if fault == "rollback":
+        monkeypatch.setattr(_FakeChipRun, "_owner_recovery_required", property(lambda _run: True))
+    if fault == "discard":
+        cw.control_ccu_run_set.side_effect = RuntimeError("discard failed")
+
+    harness.publish(0, 1, state=worker_mod._ACTIVE_PREPARE_READY if fault == "mapping" else worker_mod._TASK_READY)
+    harness.start()
+    message = _check_ccu_recovery(harness, 0, terminals)
+    assert "native peer cancellation" in message
+    if fault in ("mapping", "discard"):
+        assert f"{fault} failed" in message.split("native peer cancellation", 1)[1]
+    operations = [call.args[-1] for call in cw.control_ccu_run_set.call_args_list]
+    assert operations == {"rollback": [], "discard": [7], "mapping": [7], "after-begin": [1]}[fault]
+
+
+def test_ccu_mailbox_keeps_both_native_error_codes(ccu_run_frames, monkeypatch):
+    harness = ccu_run_frames
+    error = worker_mod.RunPreparationRefused(
+        "prepare_native_run failed with code -1000 (run_id=6 slot=1 generation=11 dispatch_id=2)"
+    )
+    harness.cw.control_ccu_run_set.side_effect = RuntimeError("CCU run-set control failed: -6")
+    terminals = _cancel_after_retry(harness, monkeypatch, "stale", error)
+    message = _check_ccu_recovery(harness, 1, terminals)
+    assert "stale activation identity" in message
+    assert "-1000" in message
+    assert "CCU run-set control failed: -6" in message.split("-1000", 1)[1]
+
+
+def test_ccu_run_waits_for_native_preparation(ccu_run_frames, monkeypatch):
+    harness = ccu_run_frames
+    cw = harness.cw
+    waiting = threading.Event()
+    release = threading.Event()
+    launch_front = cw._launch_front
+
+    def held_prepare():
+        if cw._runs and not release.is_set():
+            run = cw._runs[0]
+            if run.activated or getattr(run, "prepare_at_front", False):
+                waiting.set()
+            return
+        launch_front()
+
+    monkeypatch.setattr(cw, "_launch_front", held_prepare)
+    cw.control_ccu_run_set.side_effect = lambda _comm, _run, op: cw.events.append(("ccu", op)) or 0
+    harness.publish(0, 1)
+    harness.start()
+    try:
+        assert waiting.wait(5)
+        assert not cw.launched[0].is_set()
+        cw.control_ccu_run_set.assert_not_called()
+    finally:
+        release.set()
+    assert cw.launched[0].wait(5)
+    cw.completed[0].set()
+    harness.wait_state(0, worker_mod._TASK_DONE)
+    phases = [event[0] for event in cw.events if event[0] in ("prepare", "launch_enter") or event == ("ccu", 1)]
+    assert phases == ["prepare", "ccu", "launch_enter"]
+
+
+def test_ccu_cancel_during_prepare_discards_without_launch(ccu_run_frames, monkeypatch):
+    harness = ccu_run_frames
+    cw = harness.cw
+    prepare = cw._prepare
+
+    def cancel_peer(run):
+        prepare(run)
+        _mailbox_store_i32(run.peer_cancel_address, 1)
+
+    monkeypatch.setattr(cw, "_prepare", cancel_peer)
+    harness.publish(0, 1)
+    cw.completed[0].set()
+    harness.start()
+    harness.wait_state(0, worker_mod._TASK_FAILED)
+    assert cw.prepared[0].is_set()
+    assert cw.finalized[0].is_set()
+    assert not cw.launched[0].is_set()
+    assert [call.args[-1] for call in cw.control_ccu_run_set.call_args_list] == [7]
 
 
 @pytest.mark.parametrize("with_successor", [False, True], ids=["poisoned", "pending-successor"])

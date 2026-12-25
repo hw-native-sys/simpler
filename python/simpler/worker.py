@@ -82,6 +82,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     WorkerType,
     _CallArgumentSnapshot,
     _ChipRun,
+    _ChipRunCancelledBeforeLaunch,
     _CompletionCallbackThread,
     _decode_buffer_descriptor_wire,
     _DeviceBufferInUse,
@@ -2339,7 +2340,13 @@ def _read_error_msg(buf) -> str:
     return raw.decode("utf-8", "replace")
 
 
+class _PreparationCleanupError(RuntimeError):
+    """Two causes share one bounded mailbox slot."""
+
+
 def _format_exc(prefix: str, exc: BaseException) -> str:
+    if isinstance(exc, _PreparationCleanupError):
+        return f"{exc} ({prefix})"
     return f"{prefix}: {type(exc).__name__}: {exc}"
 
 
@@ -3895,7 +3902,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # progress loop delivers it once if rollback released every use.
                 return (
                     not self.prepare_ordered
-                    and self.ccu_binding is None
+                    and not self.uses_ccu
                     and not self.chip_run.lane_poisoned
                     and not self.chip_run._owner_recovery_required
                     and self.chip_run.done()
@@ -4081,9 +4088,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
                 if getattr(staged, "prepare_front", False):
                     staged.chip_run._prepare_front()
-            except (RunPreparationRefused, _UnadmittedAllocationError):
-                if import_registry.host_mappings is not None:
-                    import_registry.host_mappings.release(staged.identity)
+            except Exception as error:
+                if settle_before_launch(staged, error):
+                    return
                 raise
             if (
                 staged.config.enable_core_swimlane
@@ -4109,20 +4116,72 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.ccu_binding.discard()
                 staged.ccu_binding = None
 
+        def settle_before_launch(
+            staged: _StagedRun,
+            error: Exception | None,
+            cancel_message: str = "peer failed in the same run before activation",
+        ) -> bool:
+            """Consume a proven local cancellation. Other failures remain the caller's to report."""
+            run = staged.chip_run
+            if error is not None and (run is None or staged.ccu_binding is None):
+                # An ordinary submission or one without a handle needs an explicit refusal.
+                if not isinstance(error, (RunPreparationRefused, _UnadmittedAllocationError)):
+                    return False
+                needs_recovery = False
+            else:
+                needs_recovery = run._owner_recovery_required
+            if staged.ccu_binding is not None and (
+                staged.ccu_binding.started
+                or staged.native_activated
+                or needs_recovery
+                or (run is not None and (run.launched or run.lane_poisoned))
+            ):
+                if error is None:
+                    raise RuntimeError("CCU cancellation requires native owner recovery")
+                return False
+
+            try:
+                discard_unlaunched_ccu(staged)
+                if not needs_recovery and import_registry.host_mappings is not None:
+                    import_registry.host_mappings.release(staged.identity)
+            except Exception as cleanup:
+                if error is None:
+                    raise
+                # The mailbox carries one string. Keep both causes ahead of optional context.
+                raise _PreparationCleanupError(f"{type(error).__name__}: {error}; cleanup: {cleanup}") from error
+
+            if error is not None and not isinstance(error, _ChipRunCancelledBeforeLaunch):
+                return False
+            staged.cancelled_before_launch = True
+            staged_runs.pop(staged.index, None)
+            fail_run(staged, cancel_message)
+            return True
+
+        def abandon_before_launch(staged: _StagedRun, reason: str) -> None:
+            staged.chip_run.abandon()
+            if staged.ccu_binding is not None:
+                # A failed retry may already be terminal, even after a successful rollback.
+                try:
+                    staged.chip_run._raise_if_failed()
+                except Exception as error:
+                    if not settle_before_launch(staged, error, reason):
+                        raise
+                    return
+            settle_before_launch(staged, None, reason)
+
         def close_ccu_admission() -> None:
             nonlocal ccu_terminal_requested
             ccu_terminal_requested = True
             cw._fence_chip_run_lane()
 
+        def cancel_before_activation(staged: _StagedRun) -> bool:
+            if not _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED):
+                return False
+            abandon_before_launch(staged, "peer failed in the same run before activation")
+            return True
+
         def activate_run(staged: _StagedRun) -> bool:
-            if _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED):
-                staged.chip_run.abandon()
-                discard_unlaunched_ccu(staged)
-                if import_registry.host_mappings is not None and not staged.chip_run._owner_recovery_required:
-                    import_registry.host_mappings.release(staged.identity)
-                staged.cancelled_before_launch = True
-                fail_run(staged, "peer failed in the same run before activation")
-                staged_runs.pop(staged.index, None)
+            if cancel_before_activation(staged):
                 return True
             for previous in staged_runs.values():
                 if (
@@ -4132,6 +4191,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 ):
                     return False
             if staged.ccu_binding is not None:
+                # Direct activation grants permission before the Host orchestration has necessarily run.
+                if staged.published_disposition != _NATIVE_PREPARED:
+                    if not staged.prepare_ordered and not request_ordered_preparation(staged):
+                        return True
+                    if staged.published_disposition != _NATIVE_PREPARED:
+                        return False
+                    if cancel_before_activation(staged):
+                        return True
                 staged.ccu_binding.begin()
                 staged.ccu_started = True
             try:
@@ -4171,6 +4238,18 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if _publish_native_promotion(staged.entry_addr, staged.entry_buf, staged.identity, disposition):
                 staged.published_disposition = disposition
 
+        def request_ordered_preparation(staged: _StagedRun) -> bool:
+            """Return False only if cancellation has handed the entry back to its parent."""
+            try:
+                staged.chip_run._prepare_front()
+            except Exception as error:
+                if staged.uses_ccu and settle_before_launch(staged, error):
+                    return False
+                raise
+            staged.prepare_ordered = True
+            republish_native_preparation(staged)
+            return True
+
         def publish_completed_run(staged: _StagedRun, ccu_error: Exception | None = None) -> tuple[int, str]:
             code = 0
             msg = ""
@@ -4180,17 +4259,24 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     raise ccu_error
                 finish_ccu_run(staged)
             except Exception as e:  # noqa: BLE001
-                # Physical END may have finished the local missions before observation
-                # reports the failure. Keep the lane fenced for peer-coordinated cleanup.
+                if staged.uses_ccu and not staged.native_activated:
+                    if settle_before_launch(staged, e):
+                        return 1, str(e)
+                elif (
+                    import_registry.host_mappings is not None
+                    and not staged.ccu_started
+                    and not staged.chip_run._owner_recovery_required
+                ):
+                    import_registry.host_mappings.release(staged.identity)
+                # A late failure after physical END still requires peer-coordinated cleanup.
                 if staged.uses_ccu:
                     close_ccu_admission()
                     terminal_staged_runs.append(staged)
                 code = 1
                 msg = _format_exc(f"chip_process dev={device_id}: chip run", e)
-            if import_registry.host_mappings is not None and (
-                code == 0 or (not staged.ccu_started and not staged.chip_run._owner_recovery_required)
-            ):
-                import_registry.host_mappings.release(staged.identity)
+            else:
+                if import_registry.host_mappings is not None:
+                    import_registry.host_mappings.release(staged.identity)
             if code == 0 and on_task_done_success is not None:
                 try:
                     code, msg = on_task_done_success()
@@ -4245,9 +4331,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if not staged.prepare_ordered:
                     # The held grant follows native acceptance of every
                     # earlier parent; frame consumption alone is insufficient.
-                    staged.chip_run._prepare_front()
-                    staged.prepare_ordered = True
-                    republish_native_preparation(staged)
+                    if not request_ordered_preparation(staged):
+                        return True
                 staged.enqueued_held = staged.chip_run._enqueue_held()
                 if staged.enqueued_held:
                     # Preserve FRAME_STAGED and any concurrent ACTIVATE or CANCEL command.
@@ -4274,15 +4359,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         shutdown_message = f"chip_process dev={device_id}: stale staged cancellation"
                         return False
                     try:
-                        staged.chip_run.abandon()
-                        discard_unlaunched_ccu(staged)
-                        if import_registry.host_mappings is not None and not staged.chip_run._owner_recovery_required:
-                            import_registry.host_mappings.release(staged.identity)
+                        abandon_before_launch(staged, "predecessor failed before launch")
                     except Exception as e:
                         shutdown_message = _format_exc("chip run cancellation", e)
                         return False
-                    fail_run(staged, "predecessor failed before launch")
-                    staged_runs.pop(staged.index, None)
                     continue
                 if (
                     not staged.prepare_ordered
@@ -4297,9 +4377,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         shutdown_message = f"chip_process dev={device_id}: stale preparation authorization"
                         return False
                     try:
-                        staged.chip_run._prepare_front()
-                        staged.prepare_ordered = True
-                        republish_native_preparation(staged)
+                        if not request_ordered_preparation(staged):
+                            continue
                     except Exception as error:
                         if staged.preparation_failure_is_local():
                             continue
@@ -4307,23 +4386,20 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         return False
                 if not enqueue_held_if_authorized(staged, entry_state):
                     return False
-                if staged.native_activated or (entry_state != _ACTIVATE and not staged.activated):
+                if (
+                    staged.native_activated
+                    or staged.cancelled_before_launch
+                    or (entry_state != _ACTIVATE and not staged.activated)
+                ):
                     continue
                 if _read_run_entry_identity(staged.entry_buf) != staged.identity:
                     stale_message = f"chip_process dev={device_id}: stale activation identity"
                     try:
-                        staged.chip_run.abandon()
-                        discard_unlaunched_ccu(staged)
-                        # TERMINAL abandon can return with unresolved preparation cleanup.
-                        if import_registry.host_mappings is not None and not staged.chip_run._owner_recovery_required:
-                            import_registry.host_mappings.release(staged.identity)
+                        abandon_before_launch(staged, stale_message)
                     except Exception as e:  # noqa: BLE001
-                        stale_message += "; " + _format_exc("chip run abandonment", e)
-                        shutdown_message = stale_message
+                        shutdown_message = _format_exc(stale_message, e)
                         broke_on_activation = True
                         break
-                    fail_run(staged, stale_message)
-                    staged_runs.pop(staged.index, None)
                     continue
                 try:
                     staged.activated = True
@@ -4636,7 +4712,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         shutdown_message = f"chip_process dev={device_id}: parent exited"
                         break
         finally:
-            if ccu_terminal_requested or any(staged.ccu_binding is not None for staged in staged_runs.values()):
+            if ccu_terminal_requested or any(staged.uses_ccu for staged in staged_runs.values()):
                 ccu_terminal_requested = True
                 # A local CCU failure can arrive before the parent checks producer completion.
                 # Hand back frames while keeping every native owner until the

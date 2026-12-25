@@ -20,6 +20,7 @@
 #include <utility>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <vector>
 #include "device_runner_base.h"
 #include "host/kernel_pipeline_contract.h"
@@ -57,7 +58,7 @@ inline RuntimeEnv test_runtime_env() {
     return env;
 }
 inline int callbacks = 0;
-inline bool omit_outer_calendar_hash = false;
+inline std::optional<uint64_t> outer_calendar_hash = 0;
 inline bool refuse_after_callback = false;
 inline std::function<void()> callback_hook;
 extern thread_local bool refuse_next_host_allocation;
@@ -330,7 +331,7 @@ protected:
         ASSERT_EQ(control().bytes, 0u);
         control() = {};
         callbacks = 0;
-        omit_outer_calendar_hash = false;
+        outer_calendar_hash = 0;
         refuse_after_callback = false;
         callback_hook = {};
         refuse_next_host_allocation = false;
