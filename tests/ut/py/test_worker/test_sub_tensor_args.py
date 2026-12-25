@@ -313,3 +313,54 @@ def test_make_tensor_arg_remints_when_an_address_is_reused_at_a_different_size()
     ref = w.make_tensor_arg(t, shapes=(64,), dtype=_F32)
     assert ref.buffer.nbytes == 256  # the live storage, not the stale 32
     assert ref.buffer.identity.buffer_id != 999  # and a fresh identity, not the stale one
+
+
+def test_make_tensor_arg_freezes_descriptor_and_enforces_rank_limits():
+    w = Worker(level=3, num_sub_workers=0)
+    t = torch.zeros(2, 8, dtype=torch.float32)
+    base = int(t.untyped_storage().data_ptr())
+
+    r_size = w.make_tensor_arg(t, shapes=t.shape, dtype=_F32)
+    handle = w._fork_tensor_handles[base]  # noqa: SLF001
+    assert handle._descriptor is not None  # noqa: SLF001
+
+    r_tuple = w.make_tensor_arg(t, shapes=(2, 8), dtype=_F32)
+    r_gen = w.make_tensor_arg(t, shapes=(s for s in (2, 8)), dtype=_F32)  # pyright: ignore[reportArgumentType]
+    assert r_size == r_tuple == r_gen
+
+    r_strided = w.make_tensor_arg(t, shapes=(2, 4), dtype=_F32, strides=(8, 1))
+    assert r_strided.shapes == (2, 4)
+    assert r_strided.strides == (8, 1)
+    assert r_strided.buffer == r_size.buffer
+
+    # Reused address with a different backing size must remint and freeze the new handle.
+    w._fork_tensor_handles[base] = wrap_fork_inherited(  # noqa: SLF001
+        base, 16, w._owner_instance_id, buffer_id=777, access=AccessMode.READ
+    )
+    r_reminted = w.make_tensor_arg(t, shapes=t.shape, dtype=_F32)
+    assert r_reminted.buffer.nbytes == 64
+    assert r_reminted.buffer.identity.buffer_id != 777
+    assert w._fork_tensor_handles[base]._descriptor is not None  # noqa: SLF001
+
+    # Manually injected closed handle must still raise ValueError.
+    closed_handle = wrap_fork_inherited(base, 64, w._owner_instance_id, buffer_id=888, access=AccessMode.READ)
+    closed_handle.freeze_descriptor()
+    closed_handle.close()
+    w._fork_tensor_handles[base] = closed_handle  # noqa: SLF001
+    with pytest.raises(ValueError, match="released"):
+        w.make_tensor_arg(t, shapes=t.shape, dtype=_F32)
+
+    # A tuple subclass whose __len__ lies must still be normalized to a plain tuple before L2 rank checks.
+    class _LyingTuple(tuple):
+        def __len__(self) -> int:
+            return 1
+
+    lying_6d = _LyingTuple((1, 1, 1, 1, 1, 1))
+    t_6d = torch.zeros((1, 1, 1, 1, 1, 1), dtype=torch.float32)
+    w_l2 = Worker(level=2, num_sub_workers=0)
+    with pytest.raises(ValueError, match="ndims"):
+        w_l2.make_tensor_arg(t_6d, shapes=lying_6d, dtype=_F32)
+    w_l3 = Worker(level=3, num_sub_workers=0)
+    assert w_l3.make_tensor_arg(t_6d, shapes=lying_6d, dtype=_F32).shapes == (1, 1, 1, 1, 1, 1)
+    t_8d = torch.zeros((1,) * 8, dtype=torch.float32)
+    assert w_l3.make_tensor_arg(t_8d, shapes=(1,) * 8, dtype=_F32).shapes == (1,) * 8

@@ -40,6 +40,7 @@ from simpler.buffer import (
     AccessMode,
     AddressSpace,
     BackendKind,
+    Buffer,
     BufferCapability,
     BufferDescriptor,
     CanonicalIdentity,
@@ -1724,3 +1725,146 @@ def test_shared_fd_close_failure_retains_mapping_for_retry():
     finally:
         registry.close()
         backing.close()
+
+
+def test_buffer_tensor_validation_and_dtype_wire_values():
+    backing = wrap_device_malloc(0x1000, 64, mint_owner_instance_id(), 1, "L2")
+    t_enum = backing.tensor((4,), DataType.FLOAT32)
+    t_int = backing.tensor((4,), int(DataType.FLOAT32.value))
+    assert t_enum == t_int
+    assert t_enum == Tensor(backing, shapes=(4,), dtype=DataType.FLOAT32)
+    assert backing.tensor((4,), DataType.FLOAT32, strides=None) == Tensor(
+        backing, shapes=(4,), dtype=DataType.FLOAT32, strides=None
+    )
+
+    for bad_dtype in (-1, 256):
+        with pytest.raises(RuntimeError):
+            backing.tensor((4,), bad_dtype)
+        with pytest.raises(RuntimeError):
+            Tensor(backing, shapes=(4,), dtype=bad_dtype)
+
+    # bool and int subclasses must keep exact parity with Tensor(backing, ...).
+    class _IntSub(int):
+        pass
+
+    assert backing.tensor((4,), False) == Tensor(backing, shapes=(4,), dtype=False)
+    assert backing.tensor((4,), DataType.UINT8, byte_offset=_IntSub(0)) == Tensor(
+        backing, shapes=(4,), dtype=DataType.UINT8, byte_offset=_IntSub(0)
+    )
+    assert backing.tensor((4,), DataType.UINT8, byte_offset=True) == Tensor(
+        backing, shapes=(4,), dtype=DataType.UINT8, byte_offset=True
+    )
+
+    class _RejectingSource:
+        def validate(self, identity, descriptor):
+            raise ValueError(f"tampered descriptor for {identity}")
+
+        def close(self, identity):
+            pass
+
+    def _assert_same_error(buf, shapes, dtype, *, strides: object = None, byte_offset: object = 0):
+        expected_exc = None
+        try:
+            Tensor(buf, shapes=shapes, dtype=dtype, strides=strides, byte_offset=byte_offset)
+        except Exception as exc:  # noqa: BLE001
+            expected_exc = type(exc)
+        assert expected_exc is not None, f"expected Tensor() to fail for {(shapes, dtype, strides, byte_offset)!r}"
+        with pytest.raises(expected_exc):
+            buf.tensor(shapes, dtype, strides=strides, byte_offset=byte_offset)
+
+    # Compare Buffer.tensor() against Tensor(Buffer, ...) across rejecting-source, closed,
+    # frozen-open, and frozen-closed states for None shapes/dtype, valid strides=None,
+    # malformed non-None arguments, and invalid byte_offset values.
+    backing._source_registration = (_RejectingSource(), backing.identity)  # noqa: SLF001
+    for args_case in (
+        ((4,), DataType.FLOAT32, None, 0),
+        (None, DataType.UINT8, None, 0),
+        ((1,), None, None, 0),
+        ("invalid", DataType.UINT8, None, 0),
+        ((1,), "invalid", None, 0),
+        ((1,), DataType.UINT8, "invalid", 0),
+        ((1,), DataType.UINT8, None, "invalid"),
+        ((1,), DataType.UINT8, None, -1),
+        ((1,), DataType.UINT8, None, 1 << 64),
+    ):
+        _assert_same_error(backing, args_case[0], args_case[1], strides=args_case[2], byte_offset=args_case[3])
+
+    backing._source_registration = None  # noqa: SLF001
+    backing.close()
+    for args_case in (
+        ((4,), DataType.FLOAT32, None, 0),
+        (None, DataType.UINT8, None, 0),
+        ((1,), None, None, 0),
+        ("invalid", DataType.UINT8, None, 0),
+        ((1,), "invalid", None, 0),
+        ((1,), DataType.UINT8, "invalid", 0),
+        ((1,), DataType.UINT8, None, "invalid"),
+        ((1,), DataType.UINT8, None, -1),
+        ((1,), DataType.UINT8, None, 1 << 64),
+    ):
+        _assert_same_error(backing, args_case[0], args_case[1], strides=args_case[2], byte_offset=args_case[3])
+
+    frozen = wrap_device_malloc(0x2000, 64, mint_owner_instance_id(), 2, "L2")
+    frozen.freeze_descriptor()
+    assert frozen.tensor((4,), DataType.FLOAT32) == Tensor(frozen, shapes=(4,), dtype=DataType.FLOAT32)
+    for args_case in (
+        (None, DataType.UINT8, None, 0),
+        ((1,), None, None, 0),
+        ((1,), DataType.UINT8, None, "invalid"),
+        ((1,), DataType.UINT8, None, -1),
+        ((1,), DataType.UINT8, None, 1 << 64),
+    ):
+        _assert_same_error(frozen, args_case[0], args_case[1], strides=args_case[2], byte_offset=args_case[3])
+    frozen.close()
+    for args_case in (
+        ((4,), DataType.FLOAT32, None, 0),
+        (None, DataType.UINT8, None, 0),
+        ((1,), None, None, 0),
+        ((1,), DataType.UINT8, None, "invalid"),
+    ):
+        _assert_same_error(frozen, args_case[0], args_case[1], strides=args_case[2], byte_offset=args_case[3])
+
+    # Subclasses and unbound calls must preserve Tensor(self, ...) parity instead of trusting
+    # custom to_descriptor() return values or assuming self is an exact Buffer.
+    class _ValidBufferSub(Buffer):
+        pass
+
+    class _NoneDescBufferSub(Buffer):
+        def to_descriptor(self):
+            return None  # type: ignore[return-value]
+
+    class _FakeDesc:
+        def tensor(self, shapes, dtype, strides=None, byte_offset=0):
+            return ("forged", shapes, dtype, strides, byte_offset)
+
+    class _ForgingBufferSub(Buffer):
+        def to_descriptor(self):
+            return _FakeDesc()  # type: ignore[return-value]
+
+    def _make_sub(cls, addr: int, buf_id: int):
+        tmpl = wrap_device_malloc(addr, 64, mint_owner_instance_id(), buf_id, "L2")
+        return cls(
+            identity=tmpl.identity,
+            address_space=tmpl.address_space,
+            access=tmpl.access,
+            backend_kind=tmpl.backend_kind,
+            nbytes=tmpl.nbytes,
+            body=tmpl.body,
+            base=tmpl.base,
+        )
+
+    valid_sub = _make_sub(_ValidBufferSub, 0x3000, 3)
+    assert valid_sub.tensor((4,), DataType.FLOAT32) == Tensor(valid_sub, shapes=(4,), dtype=DataType.FLOAT32)
+
+    none_sub = _make_sub(_NoneDescBufferSub, 0x4000, 4)
+    _assert_same_error(none_sub, (4,), DataType.FLOAT32)
+
+    forging_sub = _make_sub(_ForgingBufferSub, 0x5000, 5)
+    _assert_same_error(forging_sub, (4,), DataType.FLOAT32)
+
+    with pytest.raises(TypeError):
+        Buffer.tensor(123, (4,), DataType.FLOAT32)  # type: ignore[arg-type]
+    valid_desc = valid_sub.to_descriptor()
+    assert Buffer.tensor(valid_desc, (4,), DataType.FLOAT32) == Tensor(  # type: ignore[arg-type]
+        valid_desc, shapes=(4,), dtype=DataType.FLOAT32
+    )

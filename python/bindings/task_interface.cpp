@@ -2172,9 +2172,10 @@ void region_vmm_test_set_unmap_already_gone() {
 
 // The int wire value of a dtype given either a DataType enumerator or its int value. The nanobind
 // DataType enum is not arithmetic, so a caller holding one has only `.value`; accept both forms.
-// The enumerator is tried first as a type check: `hasattr` costs an attribute lookup, and on an int
-// it costs a raised-and-cleared AttributeError as well.
+// Exact Python int and DataType are checked before `hasattr`, which raises and clears an
+// AttributeError on plain ints.
 uint8_t datatype_wire_value(nb::handle dtype) {
+    if (PyLong_CheckExact(dtype.ptr())) return nb::cast<uint8_t>(dtype);
     if (nb::isinstance<DataType>(dtype)) return static_cast<uint8_t>(nb::cast<DataType>(dtype));
     if (nb::hasattr(dtype, "value")) return nb::cast<uint8_t>(nb::getattr(dtype, "value"));
     return nb::cast<uint8_t>(dtype);
@@ -3691,6 +3692,20 @@ NB_MODULE(_task_interface, m) {
             }
         );
 
+    // Held as a weakref so the module globals own the Python callback without forming a
+    // C++-captured reference cycle across TaskArgs and simpler.task_interface.
+    auto remote_add_tensor_hook = std::make_shared<nb::object>();
+    m.def(
+        "_register_remote_add_tensor_hook",
+        [remote_add_tensor_hook](nb::handle hook) {
+            if (!hook.is_none() && !PyCallable_Check(hook.ptr())) {
+                throw nb::type_error("_register_remote_add_tensor_hook requires a callable or None");
+            }
+            *remote_add_tensor_hook = hook.is_none() ? nb::object() : nb::weakref(hook);
+        },
+        nb::arg("hook").none(), "Register the Python handler invoked by TaskArgs.add_tensor for non-Tensor arguments."
+    );
+
     // --- TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags) ---
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
@@ -3786,17 +3801,35 @@ NB_MODULE(_task_interface, m) {
 
         .def(
             "add_tensor",
-            [](TaskArgs &self, const Tensor &t, TensorArgType tag, nb::object transfer) {
-                // Python Tensor construction and mailbox decoding validate the read-only view.
-                if constexpr (TaskArgs::kFullValidation) validate_tensor(t);
-                check_access_subset(t.buffer, tag);
-                const auto request = transfer.is_none() ?
-                                         legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)) :
-                                         nb::cast<TensorTransfer>(transfer);
-                self.add_tensor(t, tag, request);
+            [remote_add_tensor_hook](
+                nb::handle self_obj, nb::handle tensor_obj, TensorArgType tag, nb::handle transfer
+            ) {
+                TaskArgs *self = nullptr;
+                if (!nb::try_cast<TaskArgs *>(self_obj, self) || self == nullptr) {
+                    throw nb::type_error("TaskArgs.add_tensor requires a TaskArgs instance");
+                }
+                const Tensor *t = nullptr;
+                if (!tensor_obj.is_none() && nb::try_cast<const Tensor *>(tensor_obj, t) && t != nullptr) {
+                    // Python Tensor construction and mailbox decoding validate the read-only view.
+                    if constexpr (TaskArgs::kFullValidation) validate_tensor(*t);
+                    check_access_subset(t->buffer, tag);
+                    const auto request =
+                        transfer.is_none() ?
+                            legacy_tensor_transfer(static_cast<AddressSpace>(t->buffer.address_space)) :
+                            nb::cast<TensorTransfer>(transfer);
+                    self->add_tensor(*t, tag, request);
+                    return;
+                }
+                nb::object hook = *remote_add_tensor_hook ? (*remote_add_tensor_hook)() : nb::none();
+                if (!hook.is_none()) {
+                    hook(self_obj, tensor_obj, tag, transfer);
+                    return;
+                }
+                throw nb::type_error("TaskArgs.add_tensor requires a Tensor");
             },
-            nb::arg("t"), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(), nb::arg("transfer") = nb::none(),
-            "Add a Tensor arg (the self-describing wire view built by Buffer.tensor) with an "
+            nb::arg("tensor").none(), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(),
+            nb::arg("transfer") = nb::none(),
+            "Add a Tensor arg (the self-describing wire view built by Buffer.tensor) or RemoteTensorRef with an "
             "optional TensorArgType tag (default INPUT) and transfer (default HOST/H2D, DEVICE/NONE)."
         )
 

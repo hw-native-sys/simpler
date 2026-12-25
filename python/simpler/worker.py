@@ -17405,6 +17405,7 @@ class Worker:
                 access=AccessMode.READWRITE if shared else AccessMode.READ,
                 backend_kind=BackendKind.FORK_SHM if shared else BackendKind.FORK_COW,
             )
+            handle.freeze_descriptor()
             self._fork_tensor_handles[base] = handle
         return handle.tensor(shapes=shapes, dtype=dtype, strides=strides, byte_offset=byte_offset)
 

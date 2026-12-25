@@ -30,22 +30,24 @@ Requires torch >= 2.3 (for ``torch.uint16`` / ``torch.uint32``).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from simpler.task_interface import ChipTensor, DataType
 
-_TORCH_DTYPE_MAP = None
+_TORCH_DTYPE_MAP: dict[Any, Any] | None = None
+_TORCH_DTYPE_INT_MAP: dict[Any, int] | None = None
+_TORCH_SIZE_TYPE: type[Any] | None = None
 
 
 def _ensure_torch_map():
-    global _TORCH_DTYPE_MAP
-    if _TORCH_DTYPE_MAP is not None:
+    global _TORCH_DTYPE_MAP, _TORCH_DTYPE_INT_MAP, _TORCH_SIZE_TYPE
+    if _TORCH_DTYPE_MAP is not None and _TORCH_DTYPE_INT_MAP is not None and _TORCH_SIZE_TYPE is not None:
         return
     import torch  # pyright: ignore[reportMissingImports]
     from simpler.task_interface import DataType
 
-    _TORCH_DTYPE_MAP = {
+    dtype_map: dict[Any, Any] = {
         torch.float32: DataType.FLOAT32,
         torch.float16: DataType.FLOAT16,
         torch.int32: DataType.INT32,
@@ -69,7 +71,12 @@ def _ensure_torch_map():
     ):
         _torch_dt = getattr(torch, _torch_dt_name, None)
         if _torch_dt is not None:
-            _TORCH_DTYPE_MAP[_torch_dt] = _sim_dt
+            dtype_map[_torch_dt] = _sim_dt
+    dtype_int_map = {torch_dt: int(sim_dt.value) for torch_dt, sim_dt in dtype_map.items()}
+    size_type = torch.Size
+    _TORCH_SIZE_TYPE = size_type
+    _TORCH_DTYPE_MAP = dtype_map
+    _TORCH_DTYPE_INT_MAP = dtype_int_map
 
 
 def torch_dtype_to_datatype(dt) -> DataType:
@@ -127,13 +134,17 @@ def make_tensor_arg(worker, tensor):
     ``share_memory_()`` tensors allocated before ``worker.init()`` (fork-inherited). A contiguous CPU
     tensor is required (as for ``make_chip_tensor_arg``).
     """
-    _ensure_torch_map()
-    dt = _TORCH_DTYPE_MAP.get(tensor.dtype)  # pyright: ignore[reportOptionalMemberAccess]
-    if dt is None:
+    dtype_map = _TORCH_DTYPE_INT_MAP
+    if dtype_map is None:
+        _ensure_torch_map()
+        dtype_map = _TORCH_DTYPE_INT_MAP
+    dt_int = dtype_map.get(tensor.dtype)  # pyright: ignore[reportOptionalMemberAccess]
+    if dt_int is None:
         raise ValueError(f"Unsupported tensor dtype: {tensor.dtype}")
     if tensor.device.type != "cpu":
         raise ValueError(f"make_tensor_arg requires a CPU tensor, got device={tensor.device}.")
     if not tensor.is_contiguous():
         raise ValueError("make_tensor_arg requires a contiguous tensor; call tensor.contiguous() first.")
-    shapes = tuple(int(s) for s in tensor.shape)
-    return worker.make_tensor_arg(tensor, shapes=shapes, dtype=int(dt.value))
+    shape = tensor.shape
+    shapes = tuple(shape) if type(shape) is _TORCH_SIZE_TYPE else tuple(int(s) for s in shape)
+    return worker.make_tensor_arg(tensor, shapes=shapes, dtype=dt_int)
