@@ -37,26 +37,19 @@ _KERNELS = _ROOT / "tests/support/a5/host_build_graph/spmd/kernels"
 _STALL_MS = 2500
 _TIMEOUT_MS = 2000
 _SIM_TIMEOUT_MS = 10000
+# Bounded A5 stalls require 507018. The nonreturning watchdog can also report a
+# runtime error (507000) or stream timeout (507046). Accepting every code from
+# requires_device_reset() would mask unrelated faults.
+_A5_FATAL_RESET_CODES = frozenset({507000, 507018, 507046})
 _SHAPES = [(mask, lane) for mask in (1, 2, 4, 3, 5, 6, 7) for lane in range(3) if mask & (1 << lane)]
 _TICKET_SHAPES = ((1, 0), (2, 1), (4, 2), (6, 1), (7, 0), (7, 1), (7, 2))
 # The exhaustive mask/lane sweep is about silicon behaviour, and each case here
 # holds a device for its own process because a failed run poisons it. A
 # simulator covers standalone Vector and the full MIX.
 _SIM_SHAPES = frozenset({(4, 2), (7, 0)})
-# The nonreturning kernel exercises the watchdog on each failed lane in PR CI.
-# Other timeout modes select their own representative shapes below.
-_PER_PR_SHAPES = frozenset({(1, 0), (4, 2), (7, 1)})
 
 
-def _onboard_shape_params(shapes):
-    """Shapes for a case the simulator cannot carry: only the Per-PR tier varies."""
-    return [
-        pytest.param(mask, lane, marks=[] if (mask, lane) in _PER_PR_SHAPES else [pytest.mark.manual(["a5"])])
-        for mask, lane in shapes
-    ]
-
-
-def _shape_params(shapes, per_pr):
+def _shape_params(shapes, per_pr=()):
     params = []
     for mask, lane in shapes:
         marks = [] if (mask, lane) in _SIM_SHAPES else [pytest.mark.platforms(["a5"])]
@@ -72,7 +65,6 @@ def _shape_params(shapes, per_pr):
 
 
 pytestmark = [
-    pytest.mark.manual(["a5"]),
     pytest.mark.platforms(["a5sim", "a5"]),
     pytest.mark.device_count(1),
     pytest.mark.runtime("host_build_graph"),
@@ -226,12 +218,13 @@ def _check_failed_capture(raw, root_id, blocks, mask, lane, *, nonreturning=Fals
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("mask,lane", _shape_params(_SHAPES, {(7, 1)}))
+@pytest.mark.parametrize("mask,lane", _shape_params(_SHAPES))
 @pytest.mark.parametrize("blocks", (1, 2))
 def test_bounded_kernel_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, blocks, monkeypatch):
     _exercise_failure(st_platform, st_device_ids, mask, lane, blocks, monkeypatch, _STALL_MS)
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.parametrize("mask,lane", [(2, 1), (7, 2)])
 def test_native_graph_failure_does_not_release_exit(st_platform, st_device_ids, mask, lane, monkeypatch):
     timeout_ms = _SIM_TIMEOUT_MS if st_platform.endswith("sim") else _TIMEOUT_MS
@@ -280,8 +273,9 @@ def test_native_graph_failure_does_not_release_exit(st_platform, st_device_ids, 
 
 
 @pytest.mark.platforms(["a5"])
+@pytest.mark.manual(["a5"])
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("mask,lane", _onboard_shape_params(_SHAPES))
+@pytest.mark.parametrize("mask,lane", _SHAPES)
 def test_nonreturning_kernel_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, monkeypatch):
     # The simulator has no STARS watchdog; a non-returning kernel would wedge it.
     assert st_platform == "a5"
@@ -290,7 +284,7 @@ def test_nonreturning_kernel_timeout_keeps_failed_run_contained(st_platform, st_
     _exercise_failure(st_platform, st_device_ids, mask, lane, 2, monkeypatch, -1)
 
 
-@pytest.mark.parametrize("mask,lane", _shape_params(_TICKET_SHAPES, {(7, 1)}))
+@pytest.mark.parametrize("mask,lane", _shape_params(_TICKET_SHAPES))
 def test_large_ticket_claim_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, monkeypatch):
     # 257 exceeds twice every supported single-chip claimant population.
     _exercise_failure(st_platform, st_device_ids, mask, lane, 257, monkeypatch, _STALL_MS)
@@ -330,7 +324,8 @@ def _check_two_wave_topology(raw, blocks, mask, required):
     assert blocks == len(clusters) * _lane_positions_per_cluster(mask) * 2
 
 
-@pytest.mark.parametrize("mask,lane", _shape_params(_TICKET_SHAPES, {(4, 2), (7, 1)}))
+# Per-PR exercises a bounded AIV stall with all three MIX lanes active across two waves.
+@pytest.mark.parametrize("mask,lane", _shape_params(_TICKET_SHAPES, per_pr={(7, 1)}))
 def test_two_wave_ticket_claim_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, monkeypatch):
     _exercise_failure(
         st_platform,
@@ -481,6 +476,8 @@ def _retain_completion_proof(
     artifacts, stage, buffers, *, failed, call=None, free_outcome=None, close_returned=None, native_error=None
 ):
     """Take a best-effort snapshot of this process's existing completion diagnostics."""
+    if call and call.get("recovery"):
+        stage = f"recovery-{stage}"
     row = {
         "stage": stage,
         "pid": os.getpid(),
@@ -575,13 +572,37 @@ def _assert_resubmit_refused(worker, handle, args, config):
     assert worker.scheduler_mode_publish_count == rejected_count
 
 
+def _checked_failure_code(error, platform, *, nonreturning):
+    match = re.search(r"\b(?:finalize_native_run|wait_native_run_completion) failed with code (-?\d+)\b", str(error))
+    assert match is not None, str(error)
+    code = int(match[1])
+    if nonreturning and platform == "a5":
+        assert code == -100 or code in _A5_FATAL_RESET_CODES, str(error)
+    else:
+        assert code == (-100 if platform.endswith("sim") else 507018), str(error)
+    return code
+
+
+def _assert_fatal_free_refused(worker, memory, buffers):
+    """A fatal A5 context retains caller storage until reset even after all borrows end."""
+    committed = worker.committed_device_memory()
+    assert committed >= sum(buffer.nbytes for buffer in buffers)
+    for buffer in reversed(buffers):
+        expected = f"free: releasing device address {int(buffer.base):#x} failed with code -1000"
+        with pytest.raises(RuntimeError) as refusal:
+            memory.free(buffer)
+        actual = str(refusal.value)
+        assert actual == expected, f"unexpected free refusal: expected {expected!r}, got {actual!r}"
+        assert worker.committed_device_memory() == committed, "refused free changed committed storage"
+
+
 def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and cleanup paths
     platform, device_id, artifacts, mask, lane, blocks, stall_ms, *, recovery, two_wave=False, native_graph=False
 ):
     """Drive one Worker over this case and return its evidence rows.
 
     Returned bounded SIM faults use their joined-producer release check.
-    This test qualifies successful free from this call's owned RTS evidence.
+    Onboard faults require this call's own RTS evidence before testing release policy.
     Unavailable diagnostics fail qualification without deciding runtime policy.
     Onboard recovery uses the fresh process `_recovery_pass` spawns.
     """
@@ -592,6 +613,7 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
     worker = Worker(WorkerSpec(2, device_id=int(device_id)), platform=platform, runtime="host_build_graph")
     buffers = []
     failed = False
+    free_outcome = None
     run_in_flight = False
     evidence = []
     healthy_root = None
@@ -622,16 +644,12 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
             proof_call.update(stall_ms=duration, capture=str(prefix), host_invocation=None)
             started = time.monotonic()
             run_in_flight = True
+            failure_code = None
             if duration:
                 failed = True
-                if nonreturning:
-                    codes = r"(-100|507(046|018|000))"
-                else:
-                    codes = "-100" if platform.endswith("sim") else "507018"
-                with pytest.raises(
-                    RuntimeError, match=rf"(finalize_native_run|wait_native_run_completion) failed with code {codes}\b"
-                ) as error:
+                with pytest.raises(RuntimeError) as error:
                     worker.run(handle, args, config)
+                failure_code = _checked_failure_code(error.value, platform, nonreturning=nonreturning)
             else:
                 worker.run(handle, args, config)
                 run_in_flight = False
@@ -716,13 +734,17 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                         .get("last_use", {})
                         .get("complete", False)
                     )
-                if joined_sim or own_wait_complete:
+                if not (joined_sim or own_wait_complete):
+                    pytest.fail("owned RTS last-use evidence unavailable; buffers retained until close")
+                if platform == "a5" and failure_code in _A5_FATAL_RESET_CODES:
+                    _assert_fatal_free_refused(worker, memory, buffers)
+                    free_outcome = "refused"
+                else:
                     while buffers:
                         memory.free(buffers[-1])
                         buffers.pop()
                     run_in_flight = False
-                else:
-                    pytest.fail("owned RTS last-use evidence unavailable; buffers retained until close")
+                    free_outcome = "released"
             else:
                 _check_successful_capture(raw)
             evidence.append(
@@ -745,7 +767,9 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                 for buffer in buffers:
                     memory.free(buffer)
         finally:
-            _retain_completion_proof(artifacts, "before-close", buffers, failed=failed, call=proof_call)
+            _retain_completion_proof(
+                artifacts, "before-close", buffers, failed=failed, call=proof_call, free_outcome=free_outcome
+            )
             closing = time.monotonic()
             close_returned = False
             try:
@@ -759,6 +783,7 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                     buffers,
                     failed=failed or not close_returned,
                     call=proof_call,
+                    free_outcome=free_outcome,
                     close_returned=close_returned,
                 )
             if evidence:

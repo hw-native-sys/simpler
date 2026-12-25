@@ -294,17 +294,8 @@ def test_nonreturning_probe_is_hardware_only_and_covers_each_executing_lane(nati
     assert platforms == [["a5"]]
     shapes = [mark.args[1] for mark in test.pytestmark if mark.name == "parametrize"]
     assert len(shapes) == 1
-    entries = shapes[0]
-    assert sorted(entry.values for entry in entries) == [
-        (mask, lane) for mask in range(1, 8) for lane in range(3) if mask & (1 << lane)
-    ]
-    # The sweep keeps every shape; what the tiering decides is which of them a
-    # PR waits for. An unmarked entry is Per-PR, and every other one carries
-    # exactly the a5 manual mark that defers it to the daily sweep.
-    assert {entry.values for entry in entries if not entry.marks} == native._PER_PR_SHAPES
-    for entry in entries:
-        if entry.marks:
-            assert [(mark.name, mark.args[0]) for mark in entry.marks] == [("manual", ["a5"])]
+    assert sorted(shapes[0]) == [(mask, lane) for mask in range(1, 8) for lane in range(3) if mask & (1 << lane)]
+    assert [mark.args[0] for mark in test.pytestmark if mark.name == "manual"] == [["a5"]]
 
 
 @pytest.mark.parametrize("returned", (False, True))
@@ -481,6 +472,8 @@ def test_partial_buffer_release_does_not_retry_a_confirmed_free(native, monkeypa
         ("a5", -100, None, AssertionError),
         ("a5", 507011, None, AssertionError),
         ("a5", 507015, None, AssertionError),
+        ("a5", 507000, None, AssertionError),
+        ("a5", 507046, None, AssertionError),
         ("a5", 0, None, pytest.fail.Exception),
         ("a5sim", 507018, None, AssertionError),
         ("a5", 507018, "missing", FileNotFoundError),
@@ -561,6 +554,9 @@ def _check_fault_buffer_policy(
         def device_memory(self):
             return SimpleNamespace(malloc=self._malloc, free=self._free)
 
+        def committed_device_memory(self):
+            return sum(buffer.nbytes for buffer in allocations if buffer not in freed)
+
         def _malloc(self, size):
             if owned_wait_case is not None:
                 buffer = SimpleNamespace(identity=("controlled-owner", size), base=size * 4096, nbytes=size)
@@ -611,6 +607,13 @@ def _check_fault_buffer_policy(
                 raise RuntimeError("still in use by a submitted run")
             if fail_second_free and len(free_calls) == 2:
                 raise RuntimeError("controlled free refused")
+            if owned_wait_case is not None and "free_code" in owned_wait_case:
+                if damage == "lost-allocation":
+                    freed.append(buffer)
+                address = buffer.base + int(damage == "wrong-address")
+                raise RuntimeError(
+                    f"free: releasing device address {address:#x} failed with code {owned_wait_case['free_code']}"
+                )
             freed.append(buffer)
 
         def close(self):
@@ -716,10 +719,14 @@ def _check_fault_buffer_policy(
             platform, owned_wait_case["device"] if owned_wait_case else 0, tmp_path, 7, 0, 1, stall_ms, recovery=False
         )
         released = (platform == "a5sim" and stall_ms > 0) or (
-            owned_wait_case is not None and owned_wait_case.get("allow_free", True)
+            owned_wait_case is not None
+            and "free_code" not in owned_wait_case
+            and owned_wait_case.get("allow_free", True)
         )
         assert rows[-1]["borrowed_buffers_kept"] is not released
         assert len(freed) == (2 if released else 0)
+        if not released:
+            assert close_snapshots == [tuple(allocations)]
     assert len(free_calls) == 2 and free_calls[0] is not free_calls[1]
     assert events[-1] == "close"
     assert (
@@ -899,9 +906,57 @@ _OWNED_WAIT_CASES = [
 ]
 
 
-@pytest.mark.parametrize("case", _OWNED_WAIT_CASES, ids=["bounded", "nonreturning"])
-def test_owned_rts_wait_proof_releases_fault_buffers(native, monkeypatch, tmp_path, case):
-    _check_fault_buffer_policy(native, monkeypatch, tmp_path, "a5", case["stall_ms"], owned_wait_case=case)
+def test_nonreturning_accepts_stream_timeout_at_wait(native):
+    error = RuntimeError("wait_native_run_completion failed with code 507046")
+    assert native._checked_failure_code(error, "a5", nonreturning=True) == 507046
+
+
+@pytest.mark.parametrize("code", [507047, 5070460])
+def test_nonreturning_rejects_unexpected_wait_code(native, monkeypatch, tmp_path, code):
+    case = _OWNED_WAIT_CASES[1]
+    error = f"wait_native_run_completion failed with code {code} (run_id=0 slot=0 generation=2 dispatch_id=0)"
+    with pytest.raises(AssertionError, match=f"failed with code {code}"):
+        _check_fault_buffer_policy(
+            native, monkeypatch, tmp_path, "a5", case["stall_ms"], owned_wait_case={**case, "expected_error": error}
+        )
+
+
+@pytest.mark.parametrize(
+    "case,code",
+    [
+        pytest.param(_OWNED_WAIT_CASES[0], 507018, id="bounded"),
+        *[pytest.param(_OWNED_WAIT_CASES[1], code, id=f"nonreturning-{code}") for code in (507000, 507018, 507046)],
+    ],
+)
+def test_fatal_a5_retains_storage_despite_completed_borrows(native, monkeypatch, tmp_path, case, code):
+    error = case["expected_error"].replace("507018", str(code))
+    fault = {
+        **case,
+        "expected_error": error,
+        "rows": case["rows"].replace("rc=507018", f"rc={code}"),
+        "free_code": -1000,
+    }
+    _check_fault_buffer_policy(native, monkeypatch, tmp_path, "a5", case["stall_ms"], owned_wait_case=fault)
+    before = json.loads((tmp_path / "proof-after-close.json").read_text())
+    assert before["close_returned"] and before["free_outcome"] == "refused"
+    assert len(before["buffers"]) == 2
+    recovery = native._retain_completion_proof(tmp_path, "after-close", [], failed=False, call={"recovery": True})
+    assert recovery["log"] != before["log"]
+    assert json.loads((tmp_path / "proof-after-close.json").read_text()) == before
+
+
+@pytest.mark.parametrize(
+    "damage,expected",
+    [
+        ("wrong-address", r"^unexpected free refusal: expected .* -1000.*got .* -1000"),
+        ("wrong-code", r"^unexpected free refusal: expected .* -1000.*got .* -1003"),
+        ("lost-allocation", "refused free changed committed storage"),
+    ],
+)
+def test_fatal_a5_requires_exact_refusal_and_preserved_storage(native, monkeypatch, tmp_path, damage, expected):
+    case = {**_OWNED_WAIT_CASES[0], "free_code": -1003 if damage == "wrong-code" else -1000}
+    with pytest.raises(AssertionError, match=expected):
+        _check_fault_buffer_policy(native, monkeypatch, tmp_path, "a5", 2500, owned_wait_case=case, damage=damage)
 
 
 def _damaged_wait_case(damage):
@@ -984,15 +1039,17 @@ def test_unavailable_logs_do_not_determine_runtime_free_policy(native, monkeypat
     _check_fault_buffer_policy(native, monkeypatch, tmp_path, "a5", case["stall_ms"], owned_wait_case=case)
 
 
-def test_qualified_proof_still_requires_free_success(native, monkeypatch, tmp_path):
-    case = copy.deepcopy(_OWNED_WAIT_CASES[0])
-    case["allow_free"] = False
-    with pytest.raises(RuntimeError, match="still in use"):
+def test_fatal_a5_rejects_successful_individual_free(native, monkeypatch, tmp_path):
+    case = _OWNED_WAIT_CASES[0]
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
         _check_fault_buffer_policy(native, monkeypatch, tmp_path, "a5", case["stall_ms"], owned_wait_case=case)
 
 
-def test_owned_proof_partial_free_does_not_retry_a_confirmed_free(native, monkeypatch, tmp_path):
-    case = _OWNED_WAIT_CASES[0]
+@pytest.mark.parametrize("fail_second_free", [False, True])
+def test_nonfatal_completed_wait_releases_each_buffer_once(native, monkeypatch, tmp_path, fail_second_free):
+    case = copy.deepcopy(_OWNED_WAIT_CASES[1])
+    case["expected_error"] = case["expected_error"].replace("507018", "-100")
+    case["rows"] = case["rows"].replace("rc=507018", "rc=0")
     _check_fault_buffer_policy(
-        native, monkeypatch, tmp_path, "a5", case["stall_ms"], owned_wait_case=case, fail_second_free=True
+        native, monkeypatch, tmp_path, "a5", case["stall_ms"], owned_wait_case=case, fail_second_free=fail_second_free
     )

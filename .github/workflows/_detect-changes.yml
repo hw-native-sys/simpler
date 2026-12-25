@@ -274,6 +274,8 @@ jobs:
           A5_FIXTURES+='|^tests/st/(automatic_reported_fatal|runtime_fatal_codes/kernels/aiv/kernel_async_completion_invalid)\.cpp$'
           # The HBG DMA workspace CPU test includes the full-width prefetch kernel.
           A5_CPU_FIXTURES='^examples/a5/host_build_graph/prefetch_full_width/kernels/aiv/kernel_prefetch_copy[.]cpp$'
+          # test_runtime_failure_fixture.py imports the resident failure scene.
+          A5_CPU_FIXTURES+='|^tests/st/a5/host_build_graph/resident_failure/test_resident_failure[.]py$'
           a5_fixture_changes=$(printf '%s\n' "$CODE" | grep -E "$A5_FIXTURES|$A5_CPU_FIXTURES" || true)
           if [ -n "$UT_REMAINING" ] || [ -n "$a5_fixture_changes" ]; then
             echo "ut_affected=true" >> "$GITHUB_OUTPUT"

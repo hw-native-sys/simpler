@@ -10,7 +10,7 @@ Design principles:
 2. **Runner matches hardware tier** — no-hardware PR jobs run on `[self-hosted, cpu]`, with Ubuntu/macOS coverage in Daily; platform-specific tests run on self-hosted runners with the matching label (`a2a3`, `a5`).
 3. **Select architecture and execution requirements independently** — CPU and SDK UT use `--ut-arches`. Device UT use `requires_hardware` with the matching `--platform`. CTest targets carry both architecture and execution labels.
 4. **sim = no hardware** — `a2a3sim`/`a5sim`/`wsesim` PR jobs run on the self-hosted CPU pool alongside unit tests.
-5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. The packaged offline tools under `simpler_setup/tools/wse/` belong to WSE. The shared swimlane converter still selects all platforms. The CPU `ut` job covers shared contracts on every platform. WSE-only changes skip both hardware UT jobs. Changes confined to `tests/st/` or `examples/` skip UT unless a unit test uses the changed files. The A5 HBG workspace CPU test includes the [full-width prefetch kernel](../examples/a5/host_build_graph/prefetch_full_width/kernels/aiv/kernel_prefetch_copy.cpp). Changing only that kernel selects A5 scene and CPU tests without requiring hardware or SDK unit tests. Changes confined to `tests/ut/` or `tools/` skip scene tests, except that the shared MPI setup inputs
+5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. The packaged offline tools under `simpler_setup/tools/wse/` belong to WSE. The shared swimlane converter still selects all platforms. The CPU `ut` job covers shared contracts on every platform. WSE-only changes skip both hardware UT jobs. Changes confined to `tests/st/` or `examples/` skip UT unless a unit test uses the changed files. The A5 HBG workspace CPU test includes the [full-width prefetch kernel](../examples/a5/host_build_graph/prefetch_full_width/kernels/aiv/kernel_prefetch_copy.cpp). The A5 CPU failure tests import the [resident failure scene](../tests/st/a5/host_build_graph/resident_failure/test_resident_failure.py). Changing either file alone selects A5 scene and CPU tests without requiring hardware or SDK unit tests. Changes confined to `tests/ut/` or `tools/` skip scene tests, except that the shared MPI setup inputs
    `tools/ci/direct-mpi-requirements.txt` and `tools/ci/verify_direct_mpi.py` select both suites. Changes to shared infrastructure such as the root `conftest.py`, `pyproject.toml`, `simpler_setup/` or `tests/lint/` select both suites.
 6. **Non-code PRs automatically run pre-commit and docs, and nothing else** — `detect-changes` sets `non_code_only` when *no* changed file falls outside the `NON_CODE` set. Skipping the UT jobs is riskless there because nothing in that set can change what the code does, and each member already has its own gate: markdownlint inside `pre-commit` reads the markdown, `docs.yml` (unconditional on every PR) builds the site with `--strict`, and `pre-commit` itself is ungated so a `.pre-commit-config.yaml` change is fully exercised by it.
 
@@ -497,10 +497,15 @@ onboard and A5 Sim retain their Per-PR executions.
 The A5 predicate scenes exercise dispatch and skip of multi-block tasks.
 `mix_predicated_dispatch` checks the per-role outputs and dependent retirement
 witness, with a 32-cluster MIX case in the onboard Daily sweep.
-A5 onboard PRs retain the slot-1 shape for each timeout mode, both block
-counts for bounded failures, all three failed-lane positions for the
-nonreturning watchdog, and both lane capacities for two-wave ticket claims.
-Daily covers the full mask and failed-lane matrix.
+A5 onboard Per-PR runs one HBG `resident_failure` case,
+`test_two_wave_ticket_claim_timeout_keeps_failed_run_contained[7-1]`.
+It stalls AIV lane 1 in a three-lane MIX, checks that the failed worker
+refuses resubmission, and verifies recovery in a fresh process.
+With a profiling capture, the test confirms that the run has finished using
+both buffers and checks that the worker refuses to free each one.
+If an aborted core leaves no capture, the test verifies the abort and
+retained borrows without attempting individual frees.
+Daily selects all 52 cases, including the nonreturning kernel watchdog tests.
 The A5 HBG and TMR early-enqueue suites run in Daily. To run either directory
 locally on A5 hardware, pass `--manual include` to pytest.
 The A2/A3 onboard Per-PR main sweep keeps small paged-attention and batch-attention

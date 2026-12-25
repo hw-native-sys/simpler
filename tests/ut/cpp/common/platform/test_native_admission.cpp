@@ -10133,6 +10133,60 @@ TEST_F(NativeAdmissionTest, OrdinaryCallerRecordsRetireAtClose) {
 }
 
 #ifdef CONTEXT_ARCH_A5
+TEST_F(NativeAdmissionTest, CallerFreeAfterLastUseDependsOnDeviceHealth) {
+    for (bool poisoned : {false, true}) {
+        SCOPED_TRACE(poisoned);
+        GateRecoveryRunner runner;
+        void *first = device_malloc_ctx(&runner, 512);
+        void *second = device_malloc_ctx(&runner, 1024);
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        const CallerBufferSpan spans[] = {
+            {reinterpret_cast<uint64_t>(first), 512}, {reinterpret_cast<uint64_t>(second), 1024}
+        };
+        constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+        ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, spans, 2, id), 0);
+        size_t free_calls = 0;
+        control().free_hook = [&](void *ptr) {
+            if (ptr == first || ptr == second) ++free_calls;
+            return 0;
+        };
+        EXPECT_EQ(device_free_caller_buffer_ctx(&runner, first), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(free_calls, 0U);
+
+        device_release_caller_buffers_ctx(&runner, id, 0);
+        EXPECT_EQ(runner.caller_buffer_borrow_count(), 0U);
+        EXPECT_EQ(runner.caller_buffer_retained_count(), 0U);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), 1536U);
+        if (poisoned) runner.recover_device_or_mark_unusable(507018);
+        EXPECT_EQ(runner.can_accept_run(), !poisoned);
+        for (void *buffer : {first, second}) {
+            EXPECT_EQ(device_free_caller_buffer_ctx(&runner, buffer), poisoned ? PTO_RUNTIME_ERR_INTERNAL : 0);
+        }
+        EXPECT_EQ(free_calls, poisoned ? 0U : 2U);
+        EXPECT_EQ(runner.caller_buffer_count(), poisoned ? 2U : 0U);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), poisoned ? 1536U : 0U);
+
+        if (poisoned) {
+            EXPECT_EQ(finalize_device(&runner), -992);
+            EXPECT_FALSE(runner.terminal_reset_confirmed());
+            EXPECT_EQ(runner.caller_buffer_count(), 2U);
+            EXPECT_EQ(committed_device_memory_ctx(&runner), 1536U);
+            EXPECT_EQ(free_calls, 0U);
+            runner.reset_succeeds = true;
+        }
+        EXPECT_EQ(finalize_device(&runner), 0);
+        if (poisoned) {
+            EXPECT_TRUE(runner.terminal_reset_confirmed());
+        }
+        EXPECT_EQ(runner.caller_buffer_count(), 0U);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+        EXPECT_EQ(free_calls, poisoned ? 0U : 2U);
+        control().free_hook = {};
+        native_admission_transport::release_provider_state();
+    }
+}
+
 TEST_F(NativeAdmissionTest, OrdinaryCallerFatalFreeStopsAdmission) {
     GateRecoveryRunner runner;
     auto &c = control();
