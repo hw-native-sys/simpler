@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <future>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -145,6 +146,7 @@ TEST(AicpuAffinityTls, ResidentThreadsKeepOwnedSlotsAcrossRotatingCohorts) {
             const auto entry = platform_aicpu_entry_gate_filter(
                 allowed, 2, 2,
                 {[](void *) -> int32_t {
+                     EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1);
                      return 0;
                  },
                  nullptr}
@@ -235,6 +237,7 @@ TEST(AicpuAffinityTls, NativeFailurePreservesCallbackIdentityAndNextLaunchRecove
             results[i] = platform_aicpu_entry_gate_filter(
                 allowed, 2, 2,
                 {[](void *context) -> int32_t {
+                     EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1);
                      ++*static_cast<std::atomic<int> *>(context);
                      return 0;
                  },
@@ -417,34 +420,61 @@ TEST(AicpuAffinityTls, InvalidCallbackStillReleasesItsRecordWithoutFinishing) {
     EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1);
 }
 
-TEST(AicpuAffinityTls, RecordPoolExhaustionIsReportedAndRecovers) {
-    // The pool is process-wide per provider. Release any record this thread
-    // still holds, then fill every slot with a distinct resident thread.
-    ASSERT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
-    constexpr int kPool = simpler::kAffinityRecordPoolSize;
-    std::vector<int32_t> cells(kPool, 0);
+namespace {
+template <typename Probe>
+void with_held_records(int count, Probe probe) {
     std::atomic<int> attempted{0};
-    std::atomic<int> bound{0};
-    std::atomic<bool> release{false};
+    std::promise<void> release;
+    const auto released = release.get_future().share();
     std::vector<std::thread> holders;
-    holders.reserve(kPool);
-    for (int i = 0; i < kPool; ++i) {
-        holders.emplace_back([&, i] {
-            if (platform_aicpu_affinity_bind_thread(&cells[i]) == 0) bound.fetch_add(1, std::memory_order_release);
+    holders.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        holders.emplace_back([&attempted, released, i] {
+            int32_t cell = i;
+            EXPECT_EQ(platform_aicpu_affinity_bind_thread(&cell), 0);
             attempted.fetch_add(1, std::memory_order_release);
-            while (!release.load(std::memory_order_acquire)) {}
-            platform_aicpu_affinity_bind_thread(nullptr);
+            released.wait();
+            EXPECT_EQ(platform_aicpu_affinity_thread_idx(), i);
+            EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
         });
     }
-    while (attempted.load(std::memory_order_acquire) < kPool) {}
-    const int bound_count = bound.load(std::memory_order_acquire);
-    int32_t extra = 0;
-    const int exhausted = platform_aicpu_affinity_bind_thread(&extra);
-    release.store(true, std::memory_order_release);
+    while (attempted.load(std::memory_order_acquire) < count) {}
+    probe();
+    release.set_value();
     for (auto &holder : holders)
         holder.join();
-    EXPECT_EQ(bound_count, kPool);
-    EXPECT_EQ(exhausted, ENOSPC);
+}
+}  // namespace
+
+TEST(AicpuAffinityTls, RecordPoolExhaustionIsReportedAndRecovers) {
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
+    int32_t extra = 0;
+    with_held_records(simpler::kAffinityRecordPoolSize, [&] {
+        EXPECT_EQ(platform_aicpu_affinity_bind_thread(&extra), ENOSPC);
+    });
     EXPECT_EQ(platform_aicpu_affinity_bind_thread(&extra), 0);
     EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
+}
+
+TEST(AicpuAffinityTls, FailedUnbindRetainsRecordUntilRetry) {
+    int32_t original = 7;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&original), 0);
+    with_held_records(simpler::kAffinityRecordPoolSize - 1, [&] {
+        fail_binding = true;
+        EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), ENOMEM);
+        EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1);
+        EXPECT_EQ(original, 7);
+
+        auto contender = [](int expected) {
+            int32_t cell = 11;
+            EXPECT_EQ(platform_aicpu_affinity_bind_thread(&cell), expected);
+            EXPECT_EQ(platform_aicpu_affinity_thread_idx(), expected == 0 ? 11 : -1);
+            EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
+        };
+        std::thread(contender, ENOSPC).join();
+        EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
+        fail_nonnull_binding = true;
+        std::thread(contender, ENOMEM).join();
+        std::thread(contender, 0).join();
+    });
 }
