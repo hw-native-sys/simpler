@@ -3117,6 +3117,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
     virtual std::vector<uint32_t> endpoint_capacities() const { return {endpoint0_capacity(), 2}; }
     virtual uint32_t granted_sets() const { return 2; }
     virtual bool supports_cohort_prepare() const { return false; }
+    virtual bool independent_subtrees_enabled() const { return false; }
     virtual bool early_launch_enabled() const { return false; }
     virtual WorkerEndpointKind endpoint_kind() const { return WorkerEndpointKind::LOCAL_MAILBOX; }
 
@@ -3179,6 +3180,12 @@ struct ProgressSchedulerFixture : public ::testing::Test {
         scheduler_config.can_stage_run_on_worker_cb = [this](RunId run_id, int32_t worker_id) {
             return orchestrator.can_stage_run_on_worker(run_id, worker_id);
         };
+        if (independent_subtrees_enabled()) {
+            orchestrator.set_scheduler_loop_mutex(&scheduler.loop_mutex());
+            scheduler_config.independent_subtrees_cb = [this](RunId head) {
+                return orchestrator.activate_independent_subtrees(head);
+            };
+        }
         if (early_launch_enabled()) {
             scheduler_config.early_launch_runs_cb = [this] {
                 return orchestrator.early_launch_run_ids();
@@ -3213,6 +3220,196 @@ struct ProgressSchedulerFixture : public ::testing::Test {
         allocator.shutdown();
     }
 };
+
+struct SubtreeSchedulerFixture : public ProgressSchedulerFixture {
+    bool independent_subtrees_enabled() const override { return true; }
+    std::vector<uint32_t> endpoint_capacities() const override { return {1, 1}; }
+
+    CallableIdentity child() {
+        auto callable = C(42);
+        callable.kind = CallableKind::PYTHON_SERIALIZED;
+        callable.target_namespace = TargetNamespace::LOCAL_PYTHON;
+        return callable;
+    }
+
+    std::pair<RunId, TaskSlot> submit(int32_t target, bool held = false, std::vector<uint64_t> domains = {}) {
+        const auto run = orchestrator.begin_run(held);
+        const auto task = orchestrator.submit_next_level(child(), TaskArgs{}, config, target);
+        orchestrator.seal_run_resources(run, domains);
+        orchestrator.close_run_submission(run);
+        return {run, task.task_slot};
+    }
+
+    void finish(RunId run, const WorkerDispatch &dispatch, DeterministicProgressEndpoint &endpoint) {
+        endpoint.emit(WorkerProgressKind::ACCEPTED, dispatch);
+        endpoint.emit(WorkerProgressKind::COMPLETED, dispatch);
+        ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+        orchestrator.release_run(run);
+    }
+};
+
+TEST_F(SubtreeSchedulerFixture, ReclaimsEachIndependentTaskAndIsolatesItsFailure) {
+    const auto [slow, pinned] = submit(0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    for (size_t i = 0; i < 8; ++i) {
+        const auto [fast, slot] = submit(1);
+        ASSERT_TRUE(endpoint1->wait_submitted(i + 1));
+        const auto dispatch = endpoint1->submitted().at(i);
+        ASSERT_EQ(dispatch.task_slot, slot);
+        EXPECT_FALSE(dispatch.prepare_only);
+        if (i == 2) {
+            endpoint1->emit(WorkerProgressKind::ACCEPTED, dispatch);
+            endpoint1->emit_failure(dispatch, "decode failed");
+            EXPECT_THROW(orchestrator.wait_run_for(fast, 3.0), std::runtime_error);
+            ASSERT_TRUE(orchestrator.run_failed(fast));
+            orchestrator.release_run(fast);
+        } else {
+            finish(fast, dispatch, *endpoint1);
+        }
+        EXPECT_FALSE(orchestrator.run_done(slow));
+        ASSERT_NE(allocator.slot_state(pinned), nullptr);
+        EXPECT_EQ(allocator.slot_state(pinned)->run_id, slow);
+        EXPECT_EQ(allocator.slot_state(slot), nullptr);
+        EXPECT_EQ(allocator.active_count(), 1);
+    }
+    finish(slow, endpoint0->submitted().front(), *endpoint0);
+    EXPECT_EQ(allocator.active_count(), 0);
+    EXPECT_EQ(terminals.load(), 9);
+}
+
+struct ThreeRunSubtreeSchedulerFixture : public SubtreeSchedulerFixture {
+    uint32_t granted_sets() const override { return 3; }
+};
+
+TEST_F(ThreeRunSubtreeSchedulerFixture, ChecksTheNonHeadTargetAndWakesItsSuccessor) {
+    const auto slow = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto first = submit(1).first;
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    const auto next = submit(1).first;
+    EXPECT_TRUE(orchestrator.activate_independent_subtrees(slow).empty());
+    EXPECT_FALSE(orchestrator.run_activation_authorized(next));
+    finish(first, endpoint1->submitted().front(), *endpoint1);
+    ASSERT_TRUE(endpoint1->wait_submitted(2));
+    finish(next, endpoint1->submitted().back(), *endpoint1);
+    EXPECT_FALSE(orchestrator.run_done(slow));
+    finish(slow, endpoint0->submitted().front(), *endpoint0);
+}
+
+TEST_F(SubtreeSchedulerFixture, InheritsHeadWithoutResubmittingTheAlreadyRunningChild) {
+    const auto first = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto second = submit(1).first;
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    finish(first, endpoint0->submitted().front(), *endpoint0);
+    EXPECT_EQ(orchestrator.active_run_id(), second);
+    const auto third = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    finish(third, endpoint0->submitted().back(), *endpoint0);
+    finish(second, endpoint1->submitted().front(), *endpoint1);
+    EXPECT_EQ(endpoint1->submitted().size(), 1u);
+}
+
+TEST_F(SubtreeSchedulerFixture, PredecessorFailureCancelsOnlyTheHeldChild) {
+    const auto slow = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto [held, slot] = submit(1, true);
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        EXPECT_TRUE(orchestrator.activate_independent_subtrees(slow).empty());
+        EXPECT_FALSE(orchestrator.run_activation_authorized(held));
+    }
+    orchestrator.resolve_held_run(held, false);
+    EXPECT_THROW(orchestrator.wait_run_for(held, 3.0), std::runtime_error);
+    orchestrator.release_run(held);
+    EXPECT_EQ(allocator.slot_state(slot), nullptr);
+    EXPECT_TRUE(endpoint1->submitted().empty());
+    EXPECT_FALSE(orchestrator.run_done(slow));
+    finish(slow, endpoint0->submitted().front(), *endpoint0);
+}
+
+TEST_F(SubtreeSchedulerFixture, RechecksIndependentDispatchWhenTheLastGateOpens) {
+    const auto slow = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    for (int i = 0; i < 2; ++i) {
+        if (i == 1) orchestrator.set_comm_execution_fence(42, true);
+        const auto fast = submit(1, i == 0).first;
+        const auto before = preparable_run_query_count.load();
+        scheduler.notify_ready();
+        ASSERT_TRUE(wait_for_preparable_scan(before));
+        EXPECT_EQ(endpoint1->submitted().size(), static_cast<size_t>(i));
+        if (i == 0) orchestrator.resolve_held_run(fast, true);
+        else orchestrator.set_comm_execution_fence(42, false);
+        ASSERT_TRUE(endpoint1->wait_submitted(i + 1));
+        finish(fast, endpoint1->submitted().back(), *endpoint1);
+    }
+    finish(slow, endpoint0->submitted().front(), *endpoint0);
+}
+
+TEST_F(SubtreeSchedulerFixture, CancellationKeepsAPublishedTaskUntilTheEndpointReturns) {
+    const auto slow = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto [fast, slot] = submit(1);
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    const auto dispatch = endpoint1->submitted().front();
+    orchestrator.request_parent_cancel(fast);
+    EXPECT_FALSE(orchestrator.run_done(fast));
+    EXPECT_THROW(orchestrator.release_run(fast), std::logic_error);
+    ASSERT_NE(allocator.slot_state(slot), nullptr);
+    EXPECT_EQ(allocator.active_count(), 2);
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, dispatch);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, dispatch);
+    EXPECT_THROW(orchestrator.wait_run_for(fast, 3.0), std::runtime_error);
+    orchestrator.release_run(fast);
+    EXPECT_EQ(allocator.slot_state(slot), nullptr);
+    EXPECT_FALSE(orchestrator.run_done(slow));
+    finish(slow, endpoint0->submitted().front(), *endpoint0);
+}
+
+TEST_F(SubtreeSchedulerFixture, ShutdownDrainsBothEndpointsBeforeReclaimingTheirSlots) {
+    const auto first = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto second = submit(1).first;
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    scheduler.request_stop();
+    manager.stop_workers();
+    scheduler.stop();
+    EXPECT_EQ(terminals.load(), 2);
+    EXPECT_THROW(orchestrator.wait_run_for(second, 3.0), std::runtime_error);
+    EXPECT_THROW(orchestrator.wait_run_for(first, 3.0), std::runtime_error);
+    orchestrator.release_run(second);
+    orchestrator.release_run(first);
+    EXPECT_EQ(allocator.active_count(), 0);
+}
+
+TEST_F(SubtreeSchedulerFixture, SameTargetDomainsAndGroupDispatchRetainFifoOrder) {
+    const auto first = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto same = submit(0).first;
+    EXPECT_TRUE(orchestrator.activate_independent_subtrees(first).empty());
+    finish(first, endpoint0->submitted().front(), *endpoint0);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    const auto shared = submit(1, false, {19}).first;
+    EXPECT_TRUE(orchestrator.activate_independent_subtrees(same).empty());
+    finish(same, endpoint0->submitted().back(), *endpoint0);
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    finish(shared, endpoint1->submitted().front(), *endpoint1);
+
+    const auto slow = submit(0).first;
+    ASSERT_TRUE(endpoint0->wait_submitted(3));
+    const auto group = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(child(), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    orchestrator.seal_run_resources(group, {});
+    orchestrator.close_run_submission(group);
+    EXPECT_TRUE(orchestrator.activate_independent_subtrees(slow).empty());
+    EXPECT_FALSE(orchestrator.run_activation_authorized(group));
+    finish(slow, endpoint0->submitted().back(), *endpoint0);
+    ASSERT_TRUE(endpoint0->wait_submitted(4));
+    ASSERT_TRUE(endpoint1->wait_submitted(2));
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().back());
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted().back());
+    finish(group, endpoint1->submitted().back(), *endpoint1);
+}
 
 struct CapacityOneProgressSchedulerFixture : public ProgressSchedulerFixture {
     uint32_t endpoint0_capacity() const override { return 1; }

@@ -146,6 +146,14 @@ Direct MPI 用 `health_timeout_s` 限制等待对端心跳的时间，默认沿�
 
 逻辑 ID 的作用范围是同一父节点下的同类子节点。选择设备、分配远端内存或提交任务时，可以传入 `worker.topology` 中的直属子节点或它的逻辑 ID。编排函数内用 `orch.topology` 查询当前调度节点的子树。来自另一次解析、另一棵树或其他父节点的节点对象即使编号相同也不能混用。组发时目标与参数按传入顺序逐项配对。
 
+### 独立的 L4 请求
+
+例如，L4 根节点为请求 A 提交 Prefill，又为 KV 数据已就绪的请求 B 提交 Decode。使用 Local Mailbox 或 Direct MPI 时，Decode 可以在 Prefill 仍运行时完成并归还执行容量。`root.wait_any([prefill, decode])` 可以先返回 Decode 的句柄。调用该句柄的 `result()` 成功后才能读取输出。
+
+根节点仍串行构图。独立派发要求后轮和所有在先的在途轮次都已结束构图，每轮仅包含一次普通 L3 调用。后轮的目标子节点必须与所有在先轮次的目标不同，且有足够的执行资源。涉及组发、直接控制、隐式或显式通信域访问、诊断任务或未解除的成功依赖时，不启用这项优化。同一子节点的调用保持有序。
+
+应用应使用独立缓冲区，或[安排跨轮冲突访问的先后顺序](../execution-model.md#who-establishes-ordering)。如果 Decode 的设备任务依赖 Prefill 成功，提交时传入 `success_predecessor=prefill`。如果 Host 编排需要读取 Prefill 的输出，应等 Prefill 成功后再提交 Decode。
+
 ### 根据 Buffer 的所有者重新选卡
 
 `Buffer.owner_worker_id` 给出分配设备在当前 L3 下的逻辑 ID。示例中第一个声明的节点 ID 为 25，对应 3 号卡。ID 为 7 的节点对应 1 号卡。传入 0 或 1 都会被拒绝。

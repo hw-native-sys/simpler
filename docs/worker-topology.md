@@ -180,6 +180,14 @@ With Direct MPI, `worker.init()` starts an internal supervisor that launches all
 
 A logical ID belongs to one parent and one kind of child. Use the direct child from `worker.topology` or its ID to select memory and submit tasks. Inside the callback, `orch.topology` describes that scheduler's own subtree. A node from a separate resolution, a sibling tree or a different parent is invalid even if its number matches. Group submissions pair targets and arguments in the supplied order.
 
+### Independent L4 requests
+
+Suppose an L4 root submits Prefill for one request and Decode for another whose KV data is ready. With Local Mailbox or Direct MPI, Decode can finish and return its execution capacity while Prefill is still running. `root.wait_any([prefill, decode])` can return the Decode handle first. Call its `result()` before reading the output.
+
+The root still builds one graph at a time. For independent dispatch, the candidate and all earlier outstanding runs must have closed their graphs, each with one ordinary L3 call. The candidate must target a different child from every earlier run and have capacity to execute. Groups, direct control, implicit or explicit communication domain use, diagnostics and unresolved success dependencies exclude this optimization. Calls to the same child stay ordered.
+
+Use independent buffers or [order conflicting accesses across runs](execution-model.md#who-establishes-ordering). If Decode needs Prefill to succeed, pass `success_predecessor=prefill` for device execution. If the Host callback reads Prefill's output, wait for Prefill to succeed before submitting Decode.
+
 ### Select a device by its Buffer owner
 
 `Buffer.owner_worker_id` identifies the allocating chip under this L3. Here ID 25 selects device 3, the first child declared. ID 7 selects device 1. Neither 0 nor 1 names a child.

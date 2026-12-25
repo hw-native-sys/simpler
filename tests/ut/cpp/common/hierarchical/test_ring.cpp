@@ -51,6 +51,42 @@ TEST(Ring, SlotAllocGrowsPastLegacyWindow) {
     EXPECT_EQ(a.active_count(), 2048);
 }
 
+TEST(Ring, SlotOnlyTasksRetireIndependentlyOfAnOlderSlab) {
+    Ring ring;
+    ring.init(kSmallHeap);
+    auto held = ring.alloc(HEAP_ALIGN);
+    for (int i = 0; i < 256; ++i) {
+        auto task = ring.alloc();
+        ASSERT_EQ(ring.active_count(), 2);
+        ring.release(task.slot);
+        ring.release(task.slot);
+        ASSERT_EQ(ring.active_count(), 1);
+    }
+    auto next = ring.alloc(HEAP_ALIGN);
+    ASSERT_EQ(ring.slot_state(next.slot)->ring_slot_idx, 1);
+    ring.release(next.slot);
+    EXPECT_EQ(ring.heap_tail(0), 0u);
+    ring.release(held.slot);
+    EXPECT_EQ(ring.heap_tail(0), 2 * HEAP_ALIGN);
+    EXPECT_EQ(ring.active_count(), 0);
+}
+
+TEST(Ring, SlotOnlyTaskHoldsItsOwnLifetimeWithoutPinningHeapSpace) {
+    Ring ring;
+    ring.init(kSmallHeap);
+    auto held = ring.alloc();
+    auto slab = ring.alloc(HEAP_ALIGN);
+    ring.release(slab.slot);
+    EXPECT_EQ(ring.heap_tail(0), HEAP_ALIGN);
+    EXPECT_EQ(ring.active_count(), 1);
+    EXPECT_THROW(ring.reset_to_empty(), std::logic_error);
+    ring.shutdown();
+    EXPECT_EQ(ring.alloc().slot, INVALID_SLOT);
+    ring.release(held.slot);
+    EXPECT_EQ(ring.active_count(), 0);
+    ring.reset_to_empty();
+}
+
 TEST(Ring, HeapSlabsAreAlignedAndDistinct) {
     Ring a;
     a.init(kSmallHeap, kQuickTimeoutMs);

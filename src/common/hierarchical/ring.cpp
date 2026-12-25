@@ -53,6 +53,7 @@ void Ring::init_shared(uint64_t heap_bytes, const std::vector<int> &fds, uint32_
     {
         std::lock_guard<std::mutex> lk(slots_mu_);
         next_task_id_ = 0;
+        live_slot_only_ = 0;
         slot_states_.clear();
     }
     shutdown_.store(false, std::memory_order_relaxed);
@@ -175,7 +176,7 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
     // already exists in another ring).
     void *heap_ptr = nullptr;
     uint64_t heap_end = 0;
-    int32_t ring_slot_idx = 0;
+    int32_t ring_slot_idx = kSlotOnly;
     {
         std::unique_lock<std::mutex> rlk(ring.mu);
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
@@ -207,8 +208,10 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
 
         // Capture the in-ring FIFO position BEFORE releasing ring.mu so
         // concurrent allocs on the same ring get strictly ordered positions.
-        ring_slot_idx = ring.last_alive + static_cast<int32_t>(ring.positions.size());
-        ring.positions.push_back({heap_end, false});
+        if (aligned != 0) {
+            ring_slot_idx = ring.last_alive + static_cast<int32_t>(ring.positions.size());
+            ring.positions.push_back({heap_end, false});
+        }
     }
 
     // --- Phase 2: assign a global task id and park the slot state ---
@@ -223,6 +226,7 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
         ++next_task_id_;
         s->ring_idx = ring_idx;
         s->ring_slot_idx = ring_slot_idx;
+        if (ring_slot_idx == kSlotOnly) ++live_slot_only_;
     }
     return AllocResult{task_id, heap_ptr, heap_end, ring_idx};
 }
@@ -240,6 +244,12 @@ void Ring::release(TaskSlot slot) {
         if (it == slot_states_.end()) return;
         ring_idx = it->second.ring_idx;
         ring_slot_idx = it->second.ring_slot_idx;
+        if (ring_slot_idx == kReleasedSlotOnly) return;
+        if (ring_slot_idx == kSlotOnly) {
+            it->second.ring_slot_idx = kReleasedSlotOnly;
+            --live_slot_only_;
+            return;
+        }
     }
 
     HeapRing &ring = rings_[static_cast<size_t>(ring_idx)];
@@ -282,6 +292,9 @@ void Ring::retire_consumed(TaskSlot first, TaskSlot end) {
 void Ring::reset_to_empty() {
     std::lock_guard<std::mutex> slk(slots_mu_);
 
+    if (live_slot_only_ != 0) {
+        throw std::logic_error("Ring::reset_to_empty: slot-only tasks still live");
+    }
     // Validate: every ring must be fully drained. Checking each ring under
     // its own mu_ is the cheapest way to stay race-free with in-flight
     // releases — we take the locks one at a time (no nesting between rings).
@@ -315,23 +328,18 @@ void Ring::reset_to_empty() {
 // ---------------------------------------------------------------------------
 
 int32_t Ring::active_count() const {
-    // total_allocated - total_released. Reads the two halves under separate
-    // critical sections to avoid nesting locks (reset_to_empty holds
-    // slots_mu_ while iterating each ring's mu, so a reader that nested
-    // them the other way could deadlock). A concurrent alloc between the
-    // reads can make the number off by a couple — acceptable for a
-    // monitoring accessor.
-    int32_t total_tasks;
+    // Slot-only tasks are counted individually. Each outstanding slab
+    // keeps its heap position until all earlier slabs have been released.
+    int32_t count;
     {
         std::lock_guard<std::mutex> slk(slots_mu_);
-        total_tasks = next_task_id_;
+        count = live_slot_only_;
     }
-    int32_t total_released = 0;
     for (const HeapRing &r : rings_) {
         std::lock_guard<std::mutex> rlk(r.mu);
-        total_released += r.last_alive;
+        count += static_cast<int32_t>(r.positions.size());
     }
-    return total_tasks - total_released;
+    return count;
 }
 
 int32_t Ring::next_task_id() const {

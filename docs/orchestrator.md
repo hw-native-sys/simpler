@@ -174,11 +174,16 @@ The active head can dispatch tasks while its callback is still building.
 A successor can stage an eligible single or a local group with `prepare_only`.
 A group needs [ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
 on every participating chip to enqueue before FIFO promotion.
-Early activation requires every earlier run to close submission and all
+Early activation of staged work requires every earlier run to close submission and all
 its dispatches to reach acceptance without error. Both the scheduler and
 explicit observers consult this same contiguous prefix. The backend checks
 whether it can enqueue the successor and order its execution behind the
 predecessor. Physical retirement still controls FIFO head promotion.
+
+An [independent L4 request](worker-topology.md#independent-l4-requests)
+can use a different child's active lane without waiting for the FIFO
+head's dispatch receipts. It enters `EXECUTING` with its own lease and can
+retire before the head.
 
 Python direct-control calls inside a callback must precede its first task
 submission and wait for that run to hold the FIFO head. Ownerless control
@@ -603,7 +608,8 @@ of deadlocking.
 **Alignment**: every heap allocation is rounded up to `HEAP_ALIGN = 1024 B`
 (matches L2's `PACKED_OUTPUT_ALIGN`, Strict-3).
 
-**Each heap ring reclaims in FIFO order.** An allocation appends the
+**Each heap ring reclaims in FIFO order.** A task requiring no heap
+bytes takes only a task slot. A nonempty allocation appends the
 heap end offset and a release flag to that ring's `positions` deque.
 `release(slot)` marks the position at `ring_slot_idx - last_alive`,
 removes the released prefix and advances the ring's heap tail. Inner
@@ -612,7 +618,8 @@ scopes can reclaim space independently of outer scopes on other rings.
 **Run completion and compaction.** Every committed slot increments
 `RunState.active_tasks`. The transition to `CONSUMED` decrements the
 owning run's count exactly once. The run fence requires closed submission
-and a zero count. `release_run()` may reset the entire ring only when
+and a zero count. `release_run()` can retire a consumed independent L4
+task's slot while earlier runs remain live. It can reset the entire ring only when
 no registered runs or live slots remain.
 
 A resident callback can submit a Group with a fresh `TaskCompletion` in
@@ -664,7 +671,7 @@ Scope solves two concerns at once:
 
 `fanout_total` counts retaining consumers and scope references. A terminal
 task reaches `CONSUMED` when `fanout_released >= fanout_total + 1`, including
-the task's own release (§8). This marks its heap position released. Actual
+the task's own release (§8). This releases its heap position, if any. Actual
 heap reuse follows FIFO order, and slot metadata follows the retirement
 rules in §5.
 

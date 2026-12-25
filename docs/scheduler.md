@@ -41,7 +41,9 @@ this function. A directed task keeps its target even after waiting in PENDING.
 
 Each `ReadyQueue` is a mutex-protected non-blocking FIFO partitioned by
 `run_id`. Ordinary group, single and SUB dispatch share one active-head
-snapshot per pass. When a partition empties it is removed.
+snapshot per pass. L4 can then dispatch a ready single from an
+[independent request](worker-topology.md#independent-l4-requests) on
+another child's active lane. When a partition empties it is removed.
 
 For staging, the scheduler scans consecutive leased successors in FIFO
 order. A `prepare_only` task can stage only after earlier tasks targeting
@@ -59,7 +61,7 @@ A task with an unsatisfied dependency requests result delivery for its run.
 This lets the producer release its dependent task even when a staged
 successor keeps the endpoint busy after physical END.
 
-Cross-run early activation requires all preceding submissions to close and all
+Early activation of staged work requires all preceding submissions to close and all
 their dispatches to reach acceptance without error. The scheduler offers
 the entire authorized prefix to the endpoints. Only natively prepared
 work can activate early.
@@ -114,7 +116,12 @@ while (true) {
     dispatch_next_level_singles(reserved_workers);
     dispatch_sub_ready();
     dispatch_targeted_sub_ready();
-    if (scan_preparable) dispatch_preparable_next_level();
+    if (scan_preparable) {
+        for (auto run : eligible_independent_subtrees()) {
+            dispatch_next_level_singles({}, run, /*verify_group_barrier=*/false);
+        }
+        dispatch_preparable_next_level();
+    }
     authorize_eligible_staged_launches();
 
     if (stop_requested && all workers are idle) {
@@ -126,9 +133,9 @@ while (true) {
 ```
 
 `loop_mutex` covers completion and dispatch slot access.
-`Orchestrator::release_run` uses the same mutex during optional globally
-quiescent compaction, preventing slot removal while the Scheduler holds a
-reference.
+`Orchestrator::release_run` uses the same mutex to retire a completed
+independent request's slot or compact a quiescent ring. Neither can
+remove a slot while the Scheduler holds a reference.
 
 ## 3. Directed NEXT_LEVEL dispatch
 
