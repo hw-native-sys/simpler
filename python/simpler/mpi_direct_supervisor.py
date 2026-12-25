@@ -14,6 +14,7 @@ import argparse
 import base64
 import contextlib
 import json
+import math
 import os
 import secrets
 import select
@@ -275,6 +276,16 @@ def _drain_failed_startup(
             proc.wait(timeout=max(0.0, deadline - time.monotonic()))
 
 
+def _joined_startup_deadline(control: socket.socket, deadline: float) -> float:
+    confirmation = _gate_recv(control, deadline)
+    if confirmation.get("state") != "joined":
+        raise RuntimeError("the application did not confirm its MPI communicator")
+    limit = confirmation.get("startup_deadline")
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit):
+        raise ValueError("invalid MPI Worker startup deadline")
+    return min(deadline, limit)
+
+
 def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness and rank failure messages
     topology: MpiDirectTopology,
     token: str,
@@ -286,6 +297,8 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
 ) -> None:
     deadline = time.monotonic() + topology.startup_timeout_s
     peers: dict[int, socket.socket] = {}
+    ready_at: dict[int, float] = {}
+    root_deadline = deadline
     bootstrapped: set[int] = set()
     failure: Exception | None = None
     first_rank = int(external is not None)
@@ -337,6 +350,8 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                     break
                 if message.get("state") != "ready":
                     raise _StartupGateRankFailure(f"rank {rank} sent invalid startup state")
+                if external is not None:
+                    ready_at[rank] = time.monotonic()
                 peers[rank] = peer
             except _StartupGateRankFailure:
                 with contextlib.suppress(OSError):
@@ -359,9 +374,9 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                     response["mpi_port"] = mpi_port
                 for peer_rank in sorted(peers):
                     _gate_send(peers[peer_rank], response)
-                if external is not None and _gate_recv(external[0], deadline).get("state") != "joined":
-                    failure = RuntimeError("the application did not confirm its MPI communicator")
-            except (OSError, ValueError) as exc:
+                if external is not None:
+                    root_deadline = _joined_startup_deadline(external[0], deadline)
+            except (OSError, RuntimeError, ValueError) as exc:
                 failure = exc
         if failure is not None:
             _drain_failed_startup(topology, token, listener, proc, peers, failure, first_rank)
@@ -369,7 +384,10 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
         if external is not None:
             for rank in sorted(peers):
                 try:
-                    _gate_send(peers[rank], {"token": token, "state": "initialize_l2"})
+                    # The rank starts this interval before sending READY. Measuring
+                    # it on receipt charges transit conservatively across hosts.
+                    budget = max(0.0, root_deadline - ready_at[rank])
+                    _gate_send(peers[rank], {"token": token, "state": "initialize_l2", "startup_budget_s": budget})
                 except OSError as exc:
                     raise _DeviceAdmissionFailure(f"could not admit MPI Worker rank {rank}") from exc
     except BaseException as exc:
@@ -434,6 +452,17 @@ def _wait_for_runtime_failure(
             if remaining <= 0 or select.select([control], [], [], min(0.1, remaining))[0]:
                 receiver.request_failure(f"{ledger.snapshot()[0].role} application cleanup was not confirmed")
                 break
+        # Executor reports are acknowledged synchronously before those processes
+        # exit. Only the application (outside mpirun) can still be finishing.
+        unconfirmed = [
+            rank
+            for rank, report in ledger.snapshot().items()
+            if report.sequence != 2
+            or report.cleanup != "succeeded"
+            or report.command != ("observed" if rank else "not_observed")
+        ]
+        if unconfirmed:
+            receiver.request_failure(f"MPI Worker shutdown not confirmed for ranks {unconfirmed}")
     return status or int(receiver.wait_for_failure(0))
 
 

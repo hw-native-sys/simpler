@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import secrets
 import struct
 import sys
@@ -131,14 +132,21 @@ class Registration:
         assert self.program.payload is not None
         return self.program.payload
 
-    def _envelope(self, paths: list[Path]) -> bytes:
+    def _direct_payload(self, worker: Worker, slot: int) -> bytes:
+        if self.kind == "chip" and slot in worker._mpi_direct_worker_ids:
+            return worker._mpi_chip_payload(worker._mpi_direct_worker_specs[slot], self.program.digest)
+        return self._blob()
+
+    def _envelope(self, worker: Worker, paths: list[Path], *, deadline: float | None) -> bytes:
         # A loan identifies this acquisition, even if a second registration
         # of the same program has identical targets.
-        header = json.dumps([self.kind, self.targeted, paths], separators=(",", ":")).encode()
-        return secrets.token_bytes(16) + struct.pack("<I", len(header)) + header + self._blob()
+        blob = self._blob()
+        remaining = worker._registration_remaining(deadline)
+        header = json.dumps([self.kind, self.targeted, paths, remaining], separators=(",", ":")).encode()
+        return secrets.token_bytes(16) + struct.pack("<I", len(header)) + header + blob
 
     @classmethod
-    def receive(cls, worker: Worker, payload: bytes) -> Registration:
+    def receive(cls, worker: Worker, payload: bytes, *, received_at: float) -> tuple[Registration, float | None]:
         from .callable_identity import (  # noqa: PLC0415
             build_python_serialized_descriptor,
             compute_callable_hashid,
@@ -151,8 +159,14 @@ class Registration:
         )
 
         size = struct.unpack_from("<I", payload, 16)[0]
-        kind, targeted, paths = json.loads(payload[20 : 20 + size])
+        kind, targeted, paths, remaining = json.loads(payload[20 : 20 + size])
         blob = payload[20 + size :]
+        deadline = None
+        if remaining is not None:
+            if type(remaining) not in (int, float) or not 0 < remaining < math.inf:
+                raise ValueError("invalid subtree startup budget")
+            # A READY child can still receive a startup registration from its parent.
+            deadline = min(worker._startup_deadline, received_at + remaining)
         if not paths or kind not in ("chip", "orch", "sub") or type(targeted) is not bool:
             raise ValueError("invalid subtree registration")
         for path in paths:
@@ -178,7 +192,7 @@ class Registration:
             program = _CallableRegistration(
                 fn, "PYTHON_SERIALIZED", "LOCAL_PYTHON", descriptor, hashid, hashid_to_digest(hashid), descriptor, blob
             )
-        return cls._route(worker, worker.topology, kind, program, paths, targeted)
+        return cls._route(worker, worker.topology, kind, program, paths, targeted), deadline
 
     def check_submission(self, api: str, targets: tuple[int, ...]) -> tuple[int, ...]:
         if not self.direct:
@@ -214,7 +228,8 @@ class Registration:
         *,
         install: bool,
         staged: dict[_MpiKey, bytes],
-        envelope: bytes | None = None,
+        payload: bytes | None = None,
+        timeout_s: float | None = None,
     ) -> None:
         from .worker import (  # noqa: PLC0415
             _CTRL_PY_IMPORT_REGISTER,
@@ -232,9 +247,6 @@ class Registration:
             if install:
                 # Only a confirmed direct chip commit permits a decrement.
                 staged[key] = digest
-                payload = envelope if token is not None else self.program.payload
-                if key[1] == "REMOTE_CHIP_WORKER":
-                    payload = worker._mpi_chip_payload(worker._mpi_direct_worker_specs[slot], digest)
                 result = native.remote_prepare_register(*key, payload, digest)
             elif key in staged:
                 result = native.remote_abort_register(*key, digest)
@@ -255,15 +267,20 @@ class Registration:
             pool = WorkerType.SUB
             slot = worker._subworker_slot(slot)
             command = _CTRL_PY_REGISTER if install else _CTRL_PY_UNREGISTER
-        payload = (envelope if token is not None else self._blob()) if install else None
         results = native.broadcast_control_all(
-            pool, command, payload, digest, timeout_s=worker._py_control_timeout_s, workers=[slot]
+            pool,
+            command,
+            payload,
+            digest,
+            timeout_s=worker._py_control_timeout_s if timeout_s is None else timeout_s,
+            workers=[slot],
         )
         if len(results) != 1 or not results[0].ok:
             raise RuntimeError(f"{pool.name}[{slot}]: {results[0].error_message if results else 'no control reply'}")
 
-    def publish(self, worker: Worker) -> None:
+    def publish(self, worker: Worker, *, deadline: float | None = None) -> None:
         """Each parent prepares every new MPI target before committing any of them."""
+
         digest = self.program.digest
         counts = worker._direct_registrations
         staged: dict[_MpiKey, bytes] = {}
@@ -272,27 +289,35 @@ class Registration:
                 if self.kind != "sub":
                     worker._require_child_available(slot)
                 key = (self.kind, slot, digest)
-                counts[key] = counts.get(key, 0) + 1
+                previous = counts.get(key, 0)
+                worker._registration_remaining(deadline)
+                # Copying and hashing a chip image can exhaust the remaining budget.
+                payload = None if previous else self._direct_payload(worker, slot)
+                timeout_s = worker._registration_timeout(deadline, subworker=self.kind == "sub")
+                counts[key] = previous + 1
                 self.acquired.append(slot)
-                if counts[key] == 1:
-                    self._control(worker, slot, None, install=True, staged=staged)
+                if payload is not None:
+                    self._control(worker, slot, None, install=True, staged=staged, payload=payload, timeout_s=timeout_s)
             for slot, paths in self.branches.items():
                 worker._require_child_available(slot)
-                payload = self._envelope(paths)
+                worker._registration_remaining(deadline)
+                payload = self._envelope(worker, paths, deadline=deadline)
                 token = hashlib.sha256(payload).digest()
+                timeout_s = worker._registration_timeout(deadline)
                 # A lost install reply still requires a release for this exact loan.
                 self.references[slot] = token
-                self._control(worker, slot, token, install=True, staged=staged, envelope=payload)
+                self._control(worker, slot, token, install=True, staged=staged, payload=payload, timeout_s=timeout_s)
             if staged:
-                self._commit(worker, staged)
+                self._commit(worker, staged, deadline)
         except BaseException as error:
             self.release(worker, staged=staged, rollback=error)
             raise
 
-    def _commit(self, worker: Worker, staged: dict[_MpiKey, bytes]) -> None:
+    def _commit(self, worker: Worker, staged: dict[_MpiKey, bytes], deadline: float | None) -> None:
         native = worker._worker
         assert native is not None
         for key, digest in tuple(staged.items()):
+            worker._registration_remaining(deadline, "commit callable")
             direct_chip = key[1] == "REMOTE_CHIP_WORKER"
             if not direct_chip:
                 # A scheduler can release an attempted commit by its unique loan or dispatcher key.

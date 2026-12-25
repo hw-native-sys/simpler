@@ -16,6 +16,7 @@ import contextlib
 import ctypes
 import importlib
 import json
+import math
 import os
 import runpy
 import socket
@@ -211,7 +212,7 @@ def _pre_mpi_gate(
     deadline: float | None = None,
     cleanup: Callable[[], bool] | None = None,
     join: Callable[[str], None] | None = None,
-) -> None:
+) -> float | None:
     deadline = time.monotonic() + float(timeout_s) if deadline is None else deadline
     last_error: BaseException | None = None
     join_started = False
@@ -222,6 +223,7 @@ def _pre_mpi_gate(
         try:
             with socket.create_connection((host, int(port)), timeout=min(remaining, 1.0)) as sock:
                 sock.settimeout(max(1.0, remaining))
+                ready_at = time.monotonic()
                 _gate_send(
                     sock,
                     {
@@ -259,7 +261,12 @@ def _pre_mpi_gate(
                             _gate_recv(sock, cleanup_deadline)
                 if state != expected:
                     raise RuntimeError(str(response.get("error") or "MPI startup gate rejected rank"))
-                return
+                if join_started:
+                    budget = response.get("startup_budget_s")
+                    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 <= budget < math.inf:
+                        raise ValueError("invalid MPI Worker startup budget")
+                    return ready_at + budget
+                return None
         except (OSError, TimeoutError, ConnectionError) as exc:
             if join_started:
                 raise
@@ -489,8 +496,11 @@ def _rank_settings(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec | No
             runtime=spec.runtime if spec else topology.controller_runtime,
             comm_profile=spec.comm_profile if spec else topology.controller_comm_profile,
         )
-    if topology.heap_ring_size is not None and (spec is None or spec.level >= 3):
-        settings["heap_ring_size"] = topology.heap_ring_size
+    if spec is None or spec.level >= 3:
+        if topology.heap_ring_size is not None:
+            settings["heap_ring_size"] = topology.heap_ring_size
+        if topology.py_control_timeout_s is not None:
+            settings["py_control_timeout_s"] = topology.py_control_timeout_s
     return settings
 
 
@@ -1500,10 +1510,10 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             raise RuntimeError("joined MPI executor rank does not match the topology")
 
     def gate(error=None, *, cleanup=cleanup_startup):
-        nonlocal gate_started
+        nonlocal gate_started, deadline
         gate_started = True
         gate_options = {"join": join_executor} if external_controller else {}
-        _pre_mpi_gate(
+        root_deadline = _pre_mpi_gate(
             startup_host,
             startup_port,
             startup_token,
@@ -1514,6 +1524,8 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             cleanup=lambda: report_startup_cleanup(cleanup),
             **gate_options,
         )
+        if root_deadline is not None:
+            deadline = min(deadline, root_deadline)
 
     def configure_direct_worker(candidate):
         hub = _make_hub(topology, rank, session_id)

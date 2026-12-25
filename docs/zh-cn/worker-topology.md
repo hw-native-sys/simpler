@@ -124,7 +124,15 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
 | 单机 `"auto"` | 在 Linux 上，带设备的 A2/A3 L3 在两种受支持的运行时均默认使用 MPI。纯 CPU 的 L3 仅在显式指定 A2/A3 平台时采用该默认值。其他本地树使用 Mailbox。 |
 | 跨机、MPI 启动准备或指定 `mpi_python_executable` | 整棵树必须使用 Direct MPI，`"auto"` 会选择它。 |
 
-根节点统一配置，默认值为 `platform="a2a3"`、`runtime="tensormap_and_ringbuffer"`、`transport="auto"`、`startup_timeout_s=120` 和 `session_timeout_s=30`。超时以秒为单位，会话超时适用于 MPI。Direct MPI 使用平台默认的 `comm_profile`。各级调度节点继承 `heap_ring_size`。芯片启动时继承 `collect_across_runs`、适用于 A5 host_build_graph 的 `disable_pgo` 和传给 `init()` 的 `runtime_env`。在 A2/A3 和 A5 真机上，每个自主管理上下文的设备节点都会准备 [SDMA 工作区](../comm-domain.md#sdma-workspace-and-peer-access)。
+根节点统一配置，默认值为 `platform="a2a3"`、`runtime="tensormap_and_ringbuffer"`、`transport="auto"`、`startup_timeout_s=120` 和 `session_timeout_s=30`。超时以秒为单位，会话超时适用于 MPI。Direct MPI 使用平台默认的 `comm_profile`。各级调度节点继承根节点的 `heap_ring_size` 和 `py_control_timeout_s`。芯片启动时继承 `collect_across_runs`、适用于 A5 host_build_graph 的 `disable_pgo` 和传给 `init()` 的 `runtime_env`。在 A2/A3 和 A5 真机上，每个自主管理上下文的设备节点都会准备 [SDMA 工作区](../comm-domain.md#sdma-workspace-and-peer-access)。
+
+Direct MPI 用 `health_timeout_s` 限制等待对端心跳的时间，默认沿用 `session_timeout_s`。`heartbeat_interval_s` 默认为 1 秒和失联时限一半中的较小值。两个参数都必须是有限正数，心跳间隔必须小于失联时限。例如，`Worker(pod, transport="mpi", session_timeout_s=120, health_timeout_s=10, heartbeat_interval_s=0.25)` 允许会话操作等待 120 秒，同时在 10 秒未收到心跳时判定失联。
+
+启动时限覆盖 L2 预加载、`init()` 前注册的程序和调度节点在启动钩子中注册的程序。Direct MPI 在启动握手时为每个 rank 设置本地截止时间。这个时间可能比根节点的截止时间略早，提前量为该 rank 的就绪消息到达 Supervisor 所用的时间。调度器还会逐层向子节点传递剩余时间。消息传输、排队和从准备到提交之间的等待都会消耗启动时间。
+
+时限耗尽后，各级调度器停止下发新的注册请求和提交请求。已下发的同步请求可以稍后完成，但根 Worker 不能在超时后进入 READY 状态。超时后仍可回滚。回滚和 `init()` 成功后的动态注册各自使用独立的超时设置。
+
+`py_control_timeout_s` 限制等待 Mailbox 或 MPI SubWorker 控制回复的时间，单位为秒，默认为 30，必须是有限正数。启动时，Mailbox 注册取该值和剩余启动时间中的较小值。调度器向 MPI SubWorker 发出注册请求后，仍按 `py_control_timeout_s` 等待回复，因为等待超时会关闭回滚所需的共享 MPI 通道。
 
 使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列，`startup_hook` 接收 `simpler.startup_preparation` 中的 `NodeStartupHook`。每个非根调度节点先安装归档，再执行一次准备函数。根节点、芯片和 SubWorker 跳过准备。准备函数可返回带 `close()` 方法的对象，用于释放资源。
 

@@ -201,14 +201,14 @@ def test_remote_inner_chip_callable_payload_validates_descriptor_and_context():
         payload,
     )
 
-    got_digest, got_kind, got_registry, got_target = _prepare_register_callable(
+    prepared, got_target = _prepare_register_callable(
         command,
         {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"},
     )
 
-    assert got_digest == digest
-    assert got_kind == CallableKind.CHIP_CALLABLE
-    assert got_registry == RemoteRegistryTarget.INNER_L3_WORKER
+    assert prepared.digest == digest
+    assert prepared.callable_kind == CallableKind.CHIP_CALLABLE
+    assert prepared.target_registry == RemoteRegistryTarget.INNER_L3_WORKER
     assert isinstance(got_target, ChipCallable)
 
 
@@ -248,7 +248,7 @@ def test_remote_dispatcher_dynamic_register_hashid_matches_manifest_path():
         _REMOTE_NOOP_ORCH_TARGET.encode("utf-8"),
     )
 
-    got_digest, got_kind, got_registry, got_target = _prepare_register_callable(
+    prepared, got_target = _prepare_register_callable(
         command,
         {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"},
     )
@@ -267,10 +267,10 @@ def test_remote_dispatcher_dynamic_register_hashid_matches_manifest_path():
         }
     )
 
-    assert got_digest == digest
-    assert got_kind == CallableKind.PYTHON_IMPORT
-    assert got_registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER
-    assert installed == {got_digest: got_target}
+    assert prepared.digest == digest
+    assert prepared.callable_kind == CallableKind.PYTHON_IMPORT
+    assert prepared.target_registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER
+    assert installed == {prepared.digest: got_target}
 
 
 def test_remote_inner_chip_callable_rejects_staged_blob_without_negotiation():
@@ -2358,7 +2358,8 @@ def test_attached_l4_aborts_prepare_without_releasing_installed_chips(startup):
     worker = _attached_mpi_l4()
     native = MagicMock()
 
-    def prepare(worker_id, _registry, _kind, _payload, digest):
+    def prepare(worker_id, _registry, _kind, payload, digest):
+        assert payload[0] == int(startup)
         if not startup:
             assert worker._callable_transaction_lock(digest).locked()
         if worker_id == 2:
@@ -2375,6 +2376,7 @@ def test_attached_l4_aborts_prepare_without_releasing_installed_chips(startup):
         worker._lifecycle = worker_mod._Lifecycle.READY
     with pytest.raises(RuntimeError, match="prepare failed"):
         if startup:
+            worker._startup_deadline = worker_mod._monotonic() + 30
             worker._publish_initial_mpi_direct_callables()
         else:
             worker.register(chip)
@@ -2424,6 +2426,7 @@ def test_declared_l4_releases_chip_registry_on_last_handle():
     first = worker.register(initial)
     duplicate = worker.register(initial)
     worker._worker = native
+    worker._startup_deadline = worker_mod._monotonic() + 30
     worker._publish_initial_mpi_direct_callables()
     worker._lifecycle = worker_mod._Lifecycle.READY
     worker.unregister(first)
@@ -2476,6 +2479,7 @@ def test_initial_mpi_direct_register_rollback_aborts_only_uncommitted_workers():
     worker._worker = fake  # type: ignore[assignment]
 
     with pytest.raises(RuntimeError, match="commit failed"):
+        worker._startup_deadline = worker_mod._monotonic() + 30
         worker._publish_initial_mpi_direct_callables()
 
     assert fake.aborted == [1]

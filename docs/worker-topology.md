@@ -147,7 +147,26 @@ Entering the block leaves startup explicit. `init()` waits for the whole tree an
 | Single host, `"auto"` | On Linux, an A2/A3 L3 with devices defaults to MPI for either supported runtime. A CPU-only L3 uses that default when the A2/A3 platform is explicit. Other local trees use Mailbox. |
 | Multiple hosts, MPI preparation or `mpi_python_executable` | Requires Direct MPI for the entire tree. `"auto"` selects it. |
 
-Set options once on the root. The defaults are `platform="a2a3"`, `runtime="tensormap_and_ringbuffer"`, `transport="auto"`, `startup_timeout_s=120` and `session_timeout_s=30`. The session timeout applies to MPI. The platform supplies the default `comm_profile`, which Direct MPI requires. Schedulers inherit `heap_ring_size`. Chip startup inherits `collect_across_runs`, `disable_pgo` for A5 host-built graphs, and the `runtime_env` passed to `init()`. Each owned onboard A2/A3 or A5 chip prepares its [SDMA workspace](comm-domain.md#sdma-workspace-and-peer-access).
+Set options once on the root. The defaults are `platform="a2a3"`, `runtime="tensormap_and_ringbuffer"`, `transport="auto"`, `startup_timeout_s=120` and `session_timeout_s=30`. The session timeout applies to MPI. The platform supplies the default `comm_profile`, which Direct MPI requires. Schedulers inherit `heap_ring_size` and `py_control_timeout_s` from the root. Chip startup inherits `collect_across_runs`, `disable_pgo` for A5 host-built graphs, and the `runtime_env` passed to `init()`. Each owned onboard A2/A3 or A5 chip prepares its [SDMA workspace](comm-domain.md#sdma-workspace-and-peer-access).
+
+For Direct MPI, `health_timeout_s` limits how long a peer may go without a heartbeat. It defaults to `session_timeout_s`. The default `heartbeat_interval_s` is the smaller of one second and half the health timeout. Both values must be positive and finite, and the interval must be shorter than the health timeout. For example, `Worker(pod, transport="mpi", session_timeout_s=120, health_timeout_s=10, heartbeat_interval_s=0.25)` allows a 120-second session operation while detecting a lost heartbeat after 10 seconds.
+
+The startup deadline covers L2 uploads and programs registered before `init()` or
+by a scheduler's startup hook. Direct MPI bounds each rank's local deadline during
+the startup handshake. The bound can expire early by the time it takes the rank's
+ready message to reach the supervisor. Each scheduler also forwards the remaining
+time to its children. Transport, queueing and the wait between prepare and commit
+consume the startup budget. Once it expires, each scheduler stops issuing
+registration and commit requests. In-flight synchronous requests can finish
+later, but the root cannot enter READY after the deadline. Rollback remains
+available and uses its own timeout, as do dynamic registrations after `init()`.
+
+`py_control_timeout_s` limits the wait for a Mailbox or MPI SubWorker control
+reply to a positive, finite number of seconds (default 30). During startup,
+Mailbox registrations use the shorter of this limit and the remaining startup
+time. Once a scheduler sends a registration to an MPI SubWorker, it waits up
+to `py_control_timeout_s` for the reply. A reply timeout would close the shared
+MPI channel needed for rollback.
 
 For Direct MPI, pass a sequence of `StartupArtifactSpec` objects from `simpler.startup_artifacts` as `startup_artifacts` and an optional `NodeStartupHook` from `simpler.startup_preparation` as `startup_hook`. Each non-root scheduler installs the archives before calling its hook once. The root, chips and SubWorkers skip preparation. A hook may return an object with a `close()` method to release its resources.
 

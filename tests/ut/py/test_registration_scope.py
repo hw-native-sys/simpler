@@ -42,9 +42,10 @@ def _program(*args):
     pass
 
 
-def _mpi_parent(spec):
+def _mpi_parent(spec, *, ready=True):
     worker = Worker(spec, platform="a2a3sim", transport="mpi")
-    worker._lifecycle = _Lifecycle.READY
+    if ready:
+        worker._lifecycle = _Lifecycle.READY
     native = Mock()
     worker._worker = native
     for command in (
@@ -59,6 +60,38 @@ def _mpi_parent(spec):
 
 def _chip():
     return ChipCallable.build(signature=[], func_name="x", binary=b"x", children=[])
+
+
+@pytest.mark.parametrize("expire_at", [0, 1, None], ids=["first", "second", "in-time"])
+def test_chip_payload_must_be_ready_before_startup_deadline(monkeypatch, expire_at):
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+    worker, native = _mpi_parent(spec, ready=False)
+    grant = worker._registration_for(worker.register(_chip()))
+    assert grant is not None
+    now = 0.0
+    build = worker._mpi_chip_payload
+
+    def build_payload(spec, digest):
+        nonlocal now
+        payload = build(spec, digest)
+        now = 12.0 if spec.worker_id == expire_at else 1.0
+        return payload
+
+    monkeypatch.setattr("simpler.worker._monotonic", lambda: now)
+    monkeypatch.setattr(worker, "_mpi_chip_payload", build_payload)
+    if expire_at is None:
+        grant.publish(worker, deadline=10.0)
+        assert [call.args[0] for call in native.remote_commit_register.call_args_list] == [0, 1]
+        native.remote_abort_register.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError, match="register callable.*deadline"):
+            grant.publish(worker, deadline=10.0)
+        native.remote_commit_register.assert_not_called()
+        assert [call.args[0] for call in native.remote_abort_register.call_args_list] == list(range(expire_at))
+        assert not worker._direct_registrations
+    attempted = 2 if expire_at is None else expire_at
+    assert [call.args[0] for call in native.remote_prepare_register.call_args_list] == list(range(attempted))
+    native.remote_unregister.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["chip", "orch", "subtree"])

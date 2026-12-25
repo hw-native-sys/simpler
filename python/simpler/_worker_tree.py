@@ -182,10 +182,23 @@ def resolve_launch_plan(spec: WorkerSpec, config: dict[str, Any]) -> tuple[Worke
         raise TypeError("collect_across_runs must be a bool")
     if config.get("startup_hook") is not None and not isinstance(config["startup_hook"], NodeStartupHook):
         raise TypeError("startup_hook must be a NodeStartupHook")
-    for name, default in (("startup_timeout_s", 120.0), ("session_timeout_s", 30.0)):
-        value = config.setdefault(name, default)
+    config.setdefault("startup_timeout_s", 120.0)
+    config.setdefault("session_timeout_s", 30.0)
+    for name in (
+        "startup_timeout_s",
+        "session_timeout_s",
+        "health_timeout_s",
+        "heartbeat_interval_s",
+        "py_control_timeout_s",
+    ):
+        if name not in config or (name == "health_timeout_s" and config[name] is None):
+            continue
+        value = config[name]
         if type(value) not in (int, float) or not (value > 0 and math.isfinite(value)):
             raise ValueError(f"Worker {name} must be a positive finite number of seconds")
+    health_timeout = config.get("health_timeout_s") or config["session_timeout_s"]
+    if config.get("heartbeat_interval_s", 0) >= health_timeout:
+        raise ValueError("heartbeat_interval_s must be shorter than the effective health_timeout_s")
     if spec.host is not None and not IPv4Address(spec.host).is_loopback and _source_address(spec.host) != spec.host:
         raise ValueError(f"root host {spec.host} must be a local address of the application process")
     plan = WorkerPlan.resolve(spec, config)

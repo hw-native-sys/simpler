@@ -359,7 +359,7 @@ from .orchestrator import (
     _check_domain_initializer_context,
     direct_control,
 )
-from .remote_l3_protocol import DIRECT_MPI_TRANSPORT_PROFILE
+from .remote_l3_protocol import DIRECT_MPI_TRANSPORT_PROFILE, encode_inner_registration
 from .task_interface import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     MAILBOX_ARGS_CAPACITY,
@@ -5098,12 +5098,13 @@ def _child_worker_loop(
     def handle_control(sub_cmd: int) -> tuple[int, str]:  # noqa: PLR0912
         try:
             if sub_cmd == REGISTER_SUBTREE:
+                received_at = _monotonic()
                 token = _read_control_digest(buf)
                 with _ctrl_payload(buf, what="subtree registration") as raw:
                     payload = bytes(raw)
                 if token in parent_chips or hashlib.sha256(payload).digest() != token:
                     raise ValueError("invalid subtree registration token")
-                parent_chips[token] = inner_worker._install_subtree(token, payload)
+                parent_chips[token] = inner_worker._install_subtree(token, payload, received_at=received_at)
             elif sub_cmd == UNREGISTER_SUBTREE:
                 token = _read_control_digest(buf)
                 inner_worker._unregister_subtree(token, parent_chips.pop(token, None))
@@ -7300,6 +7301,17 @@ class Worker:
             raise TimeoutError(f"{what}: startup deadline exceeded")
         return remaining
 
+    def _registration_remaining(self, deadline: float | None, what: str = "register callable") -> float | None:
+        """Only startup registrations share the tree's deadline."""
+        return None if deadline is None else self._remaining_until(deadline, what)
+
+    def _registration_timeout(self, deadline: float | None, *, subworker: bool = False) -> float:
+        remaining = self._registration_remaining(deadline)
+        # Timing out an MPI SubWorker reply closes the shared transport needed for rollback.
+        if remaining is None or (subworker and self._mpi_subworker_specs):
+            return self._py_control_timeout_s
+        return min(self._py_control_timeout_s, remaining)
+
     def _mpi_chip_payload(self, spec: MpiDirectExecutorSpec, digest: bytes) -> bytes:
         from .remote_l3_protocol import (  # noqa: PLC0415
             ChipCallableBlobLocation,
@@ -7503,7 +7515,7 @@ class Worker:
             if any(child.level == 0 for child in session.topology.children_of(spec.rank))
         )
 
-    def _register_nested_mpi_python(self, digest: bytes, payload: bytes) -> None:
+    def _register_nested_mpi_python(self, digest: bytes, payload: bytes, *, deadline: float | None = None) -> None:
         targets = self._nested_mpi_subworker_parents()
         if not targets:
             return
@@ -7511,13 +7523,16 @@ class Worker:
         prepared: list[int] = []
         commit_attempted: set[int] = set()
         registry, kind = "INNER_L3_WORKER", "PYTHON_SERIALIZED"
+        payload = encode_inner_registration(payload, startup=deadline is not None)
         try:
             for worker_id in targets:
+                self._registration_remaining(deadline)
                 prepared.append(worker_id)
                 result = self._worker.remote_prepare_register(worker_id, registry, kind, payload, digest)
                 if not result.ok:
                     raise RuntimeError(result.error_message)
             for worker_id in prepared:
+                self._registration_remaining(deadline, "commit callable")
                 commit_attempted.add(worker_id)
                 result = self._worker.remote_commit_register(worker_id, registry, kind, digest)
                 if not result.ok:
@@ -7552,13 +7567,15 @@ class Worker:
         if not self._mpi_direct_worker_specs:
             return
         assert self._worker is not None
+        deadline = self._startup_deadline
         for state in self._startup_dispatch_targets():
+            self._registration_remaining(deadline)
             if state.target_namespace == "LOCAL_CHIP":
                 # L4 shares one inner registration across its handles. L3 releases
                 # one registration on each direct L2 for every handle it drops.
                 copies = 1 if self._uses_mpi_inner_chip_registry() else state.ref_count
                 for _ in range(copies):
-                    self._publish_mpi_chip(state.digest)
+                    self._publish_mpi_chip(state.digest, deadline=deadline)
                 continue
             if self.level == 3:
                 continue
@@ -7573,7 +7590,7 @@ class Worker:
                     continue
                 assert state.python_payload is not None
                 for _ in range(state.ref_count):
-                    self._register_nested_mpi_python(state.digest, state.python_payload)
+                    self._register_nested_mpi_python(state.digest, state.python_payload, deadline=deadline)
                 continue
             else:
                 continue
@@ -7581,6 +7598,7 @@ class Worker:
             committed: list[int] = []
             try:
                 for worker_id in targets:
+                    self._registration_remaining(deadline)
                     result = self._worker.remote_prepare_register(
                         worker_id, target_registry, callable_kind, registration.payload, state.digest
                     )
@@ -7588,6 +7606,7 @@ class Worker:
                         raise RuntimeError(result.error_message)
                     prepared.append(worker_id)
                 for worker_id in targets:
+                    self._registration_remaining(deadline, "commit callable")
                     result = self._worker.remote_commit_register(
                         worker_id, target_registry, callable_kind, state.digest
                     )
@@ -8955,10 +8974,10 @@ class Worker:
         )
         return self._acquire_registration(registration)
 
-    def _install_subtree(self, token: bytes, payload: bytes) -> CallableHandle:
-        registration = Registration.receive(self, payload)
+    def _install_subtree(self, token: bytes, payload: bytes, *, received_at: float) -> CallableHandle:
+        registration, deadline = Registration.receive(self, payload, received_at=received_at)
         try:
-            return self._acquire_registration(registration)
+            return self._acquire_registration(registration, deadline=deadline)
         except BaseException as error:
             # The parent's compensating release names the loan even when no handle was returned.
             with self._registry_lock:
@@ -8972,7 +8991,7 @@ class Worker:
         elif token in self._failed_subtree_installs:
             raise RuntimeError(f"REGISTER_CLEANUP_UNCERTAIN: {self._failed_subtree_installs.pop(token)}")
 
-    def _acquire_registration(self, registration: Registration) -> CallableHandle:
+    def _acquire_registration(self, registration: Registration, *, deadline: float | None = None) -> CallableHandle:
         def reserve():
             with self._registry_lock:
                 handle, _ = self._install_registration_locked(registration.program, grant=registration)
@@ -8988,7 +9007,7 @@ class Worker:
         with self._operation_lease("register"), self._registration_transaction(registration.program):
             handle = reserve()
             try:
-                registration.publish(self)
+                registration.publish(self, deadline=deadline)
             except BaseException:
                 with self._registry_lock:
                     self._release_handle_locked(handle)
@@ -9130,14 +9149,15 @@ class Worker:
         with self._operation_lease("register"), self._callable_transaction_lock(reg.digest):
             return self._post_start_register_l2(reg, reg.target)
 
-    def _register_ready(self, reg: _CallableRegistration) -> CallableHandle:
+    def _register_ready(self, reg: _CallableRegistration, *, deadline: float | None = None) -> CallableHandle:
         """Keep provisional references private until all child controls finish."""
         with self._operation_lease("register"), self._registration_transaction(reg):
+            self._registration_remaining(deadline)
             if reg.target_namespace == "REMOTE_TASK_DISPATCHER":
                 return self._post_start_register_remote(reg)
             if reg.target_namespace == "LOCAL_CHIP":
-                return self._post_start_register_chip(reg, reg.target)
-            return self._post_start_register_python(reg)
+                return self._post_start_register_chip(reg, reg.target, deadline=deadline)
+            return self._post_start_register_python(reg, deadline=deadline)
 
     def _registration_transaction(self, program: _CallableRegistration | CallableHandle, *, unregister=False):
         if program.target_namespace == "LOCAL_PYTHON" and self._python_unregister_pending(program.digest):
@@ -9160,7 +9180,9 @@ class Worker:
         with self._registry_lock:
             return self._callable_transaction_locks.setdefault(digest, threading.Lock())
 
-    def _post_start_register_chip(self, reg: _CallableRegistration, target: ChipCallable) -> CallableHandle:
+    def _post_start_register_chip(
+        self, reg: _CallableRegistration, target: ChipCallable, *, deadline: float | None
+    ) -> CallableHandle:
         """Publish a post-READY L3+ ChipCallable and broadcast it to the chip /
         next-level children via C++ after Host-side slot allocation.
 
@@ -9172,7 +9194,7 @@ class Worker:
         with self._registry_lock:
             handle, is_new = self._install_registration_locked(reg)
         try:
-            self._post_init_register(target, handle.digest, is_new=is_new)
+            self._post_init_register(target, handle.digest, is_new=is_new, deadline=deadline)
         except BaseException:
             with self._registry_lock:
                 self._release_handle_locked(handle)
@@ -9232,7 +9254,7 @@ class Worker:
             worker_types.append(WorkerType.NEXT_LEVEL)
         return worker_types
 
-    def _post_start_register_python(self, reg: _CallableRegistration) -> CallableHandle:
+    def _post_start_register_python(self, reg: _CallableRegistration, *, deadline: float | None) -> CallableHandle:
         worker_types = self._python_worker_types()
         if not worker_types and not self._nested_mpi_subworker_parents():
             raise RuntimeError(
@@ -9248,6 +9270,7 @@ class Worker:
                 digest=handle.digest,
                 payload=reg.payload,
                 selected=reg.eligible_worker_ids,
+                deadline=deadline,
             )
             errors = self._control_errors(results)
             if errors:
@@ -9259,7 +9282,7 @@ class Worker:
             if reg.kind == "PYTHON_SERIALIZED" and not reg.eligible_worker_ids and self._nested_mpi_subworker_parents():
                 assert reg.payload is not None
                 try:
-                    self._register_nested_mpi_python(handle.digest, reg.payload)
+                    self._register_nested_mpi_python(handle.digest, reg.payload, deadline=deadline)
                 except BaseException:
                     cleanup_errors = self._cleanup_control_successes(results, _CTRL_PY_UNREGISTER, handle.digest)
                     if cleanup_errors:
@@ -9272,7 +9295,7 @@ class Worker:
             raise
         return handle
 
-    def _register_child_mpi_python(self, payload: bytes, digest: bytes) -> CallableHandle:
+    def _register_child_mpi_python(self, payload: bytes, digest: bytes, *, deadline: float | None) -> CallableHandle:
         descriptor = build_python_serialized_descriptor(payload)
         _validate_descriptor_digest(expected=digest, descriptor=descriptor, context="MPI L3 Python callable")
         reg = _CallableRegistration(
@@ -9285,7 +9308,7 @@ class Worker:
             payload_digest=descriptor,
             payload=payload,
         )
-        return self._register_ready(reg)
+        return self._register_ready(reg, deadline=deadline)
 
     @staticmethod
     def _format_remote_control_exception(worker_id: int, exc: BaseException) -> str:
@@ -9420,6 +9443,7 @@ class Worker:
         digest: bytes | None = None,
         payload: bytes | None = None,
         selected: tuple[int, ...] = (),
+        deadline: float | None = None,
     ) -> list[Any]:
         if not worker_types:
             return []
@@ -9433,7 +9457,7 @@ class Worker:
                 int(sub_cmd),
                 payload,
                 digest,
-                timeout_s=self._py_control_timeout_s,
+                timeout_s=self._registration_timeout(deadline, subworker=worker_type == WorkerType.SUB),
                 **({"workers": [self._subworker_slot(i) for i in selected]} if selected else {}),
             )
             all_results.extend(results)
@@ -9458,9 +9482,12 @@ class Worker:
         payload: bytes | None = None,
         selected: tuple[int, ...] = (),
         strict: bool,
+        deadline: float | None = None,
     ) -> list[str]:
         errors = self._control_errors(
-            self._broadcast_py_control_results(worker_types, sub_cmd, digest=digest, payload=payload, selected=selected)
+            self._broadcast_py_control_results(
+                worker_types, sub_cmd, digest=digest, payload=payload, selected=selected, deadline=deadline
+            )
         )
         if errors and strict:
             raise RuntimeError(
@@ -9491,7 +9518,9 @@ class Worker:
             "unregister unused callables before registering more"
         )
 
-    def _register_child_chip(self, target: ChipCallable, *, digest: bytes) -> CallableHandle:
+    def _register_child_chip(
+        self, target: ChipCallable, *, digest: bytes, deadline: float | None = None
+    ) -> CallableHandle:
         """Acquire a handle owned by the parent control channel."""
         if not isinstance(target, ChipCallable):
             raise TypeError("_register_child_chip: target must be a ChipCallable")
@@ -9503,7 +9532,7 @@ class Worker:
         handle = self._register_into_snapshot_or_wait(reg)
         if handle is not None:
             return handle
-        return self._register_ready(reg)
+        return self._register_ready(reg, deadline=deadline)
 
     def _register_child_python_import(self, target_path: str, *, digest: bytes) -> CallableHandle:
         module, qualname = parse_python_import_target(target_path)
@@ -9603,7 +9632,7 @@ class Worker:
                 "Chip registration cleanup incomplete (hash=%s): %s", _format_digest(digest), "; ".join(errors)
             )
 
-    def _post_init_register(self, target: ChipCallable, digest: bytes, *, is_new: bool) -> None:
+    def _post_init_register(self, target: ChipCallable, digest: bytes, *, is_new: bool, deadline: float | None) -> None:
         """Publish a chip registration to the same child registries used at startup."""
         if not getattr(self, "_hierarchical_started", False):
             return
@@ -9613,7 +9642,7 @@ class Worker:
         if self.level >= 4 and not is_new:
             return
         if self._mpi_direct_worker_ids:
-            self._publish_mpi_chip(digest)
+            self._publish_mpi_chip(digest, deadline=deadline)
             return
         if self.level >= 4:
             if self._mailbox_chip_targets:
@@ -9644,7 +9673,7 @@ class Worker:
                 with self._registry_lock:
                     self._uncertain_hashids.add(digest)
 
-    def _publish_mpi_chip(self, digest: bytes) -> None:
+    def _publish_mpi_chip(self, digest: bytes, *, deadline: float | None = None) -> None:
         """Publish a chip identity to all eligible Direct MPI children as one transaction."""
         assert self._worker is not None
         inner = self._uses_mpi_inner_chip_registry()
@@ -9656,13 +9685,18 @@ class Worker:
             for spec in self._mpi_chip_targets():
                 worker_id = spec.worker_id
                 self._require_child_available(worker_id)
+                self._registration_remaining(deadline)
                 payload = self._mpi_chip_payload(spec, digest)
+                if inner:
+                    payload = encode_inner_registration(payload, startup=deadline is not None)
+                self._registration_remaining(deadline)
                 # PREPARE can take effect before its reply reaches us.
                 prepared.append(worker_id)
                 result = self._worker.remote_prepare_register(worker_id, registry, "CHIP_CALLABLE", payload, digest)
                 if not result.ok:
                     raise RuntimeError(result.error_message)
             for worker_id in prepared:
+                self._registration_remaining(deadline, "commit callable")
                 # A lost COMMIT reply can leave an L3 install visible. A direct L2,
                 # however, may own earlier references that rollback must preserve.
                 if inner:
@@ -10476,6 +10510,7 @@ class Worker:
         # does not pay the H2D upload cost.
         for cid, target in self._callable_registry.items():
             if isinstance(target, ChipCallable):
+                self._registration_remaining(self._startup_deadline)
                 self._chip_worker.register_callable(cid, target)
 
     def _uses_exec_chip(self) -> bool:
@@ -10954,7 +10989,7 @@ class Worker:
         self._connect_mpi_host_links(deadline)
         if self.spec is not None:
             for registration in self._scoped_handles.values():
-                registration.publish(self)
+                registration.publish(self, deadline=deadline)
         else:
             self._publish_initial_mpi_direct_callables()
             self._publish_initial_mpi_subworker_callables()
@@ -10978,6 +11013,7 @@ class Worker:
                     payload=state.python_payload,
                     selected=state.eligible_worker_ids,
                     strict=True,
+                    deadline=self._startup_deadline,
                 )
 
     def _await_children_ready(self, shms, pids, kind: str, deadline: float) -> None:
