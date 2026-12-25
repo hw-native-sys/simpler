@@ -11,7 +11,7 @@
 ``chip_swimlane_records.json``.
 
 Re-uses ``vector_example`` as a known-good 5-task AIV-only workload. When the
-``--enable-chip-swimlane`` flag is on, the helper in :mod:`_swimlane_validate`
+``--enable-chip-swimlane`` flag is on, the helper in :mod:`simpler_setup._swimlane_validate`
 asserts schema, runs the converter / sched_overhead tool smokes, and fires a
 differential gate over Pop / Fanout / Fanin. These manual cases are excluded
 from the default ``pytest tests/st`` invocation; use ``--manual include`` to
@@ -28,8 +28,7 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
-
-from ._swimlane_validate import validate_perf_artifact
+from simpler_setup._swimlane_validate import validate_perf_artifact
 
 KERNELS_BASE = "../../../../../../examples/a5/tensormap_and_ringbuffer/vector_example/kernels"
 # example_orchestration.cpp issues 5 submit_task calls.

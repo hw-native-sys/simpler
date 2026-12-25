@@ -12,7 +12,7 @@
 Companion to ``test_chip_swimlane.py``. vector_example is AIV-only and emits
 one perf row per ``task_id`` — the dedup branch in
 ``compute_dag_stats_from_deps`` (and the matching dedup in the oracle
-inside :mod:`_swimlane_validate`) sits idle. ``chained_mix_orch.cpp`` runs
+inside :mod:`simpler_setup._swimlane_validate`) sits idle. ``chained_mix_orch.cpp`` runs
 3 MIX tasks where each step's output feeds the next step's input, so
 the workload produces *both*:
 
@@ -32,10 +32,9 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup._swimlane_validate import validate_perf_artifact
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
 from simpler_setup.tools.dfx_output import single_execution_directory
-
-from ._swimlane_validate import validate_perf_artifact
 
 _MATMUL_SIZE = 128
 _TILE_ELEMS = _MATMUL_SIZE * _MATMUL_SIZE
