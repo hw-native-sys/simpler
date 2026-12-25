@@ -171,13 +171,22 @@ protected:
         return orch.sm_header->tasks.get_slot_state_by_task_id(id.local_id());
     }
 
+    const Graph *published_graph_by_key(uint64_t key) {
+        for (const GraphHostImage &entry : graph_host_images(*graph_state)) {
+            if (entry.graph_key != key) continue;
+            EXPECT_NE(entry.object_offset, GRAPH_NO_OBJECT_OFFSET) << "the staging arena is sized to hold this image";
+            return reinterpret_cast<const Graph *>(
+                graph_staging.data() + entry.object_offset + sizeof(GraphImageHeader)
+            );
+        }
+        return nullptr;
+    }
+
     const Graph *published_graph() {
         const std::vector<GraphHostImage> published = graph_host_images(*graph_state);
         EXPECT_EQ(published.size(), 1u);
         if (published.empty()) return nullptr;
-        const GraphHostImage &entry = published.front();
-        EXPECT_NE(entry.object_offset, GRAPH_NO_OBJECT_OFFSET) << "the staging arena is sized to hold this image";
-        return reinterpret_cast<const Graph *>(graph_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
+        return published_graph_by_key(published.front().graph_key);
     }
 };
 
@@ -359,4 +368,58 @@ TEST_F(HbgGraphEdQualificationTest, OnlyRequestedSuccessorMarksItsGraphPredecess
     EXPECT_NE(slot_of(second).ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER, 0);
     EXPECT_NE(slot_of(third).ed_flags & ED_FLAG_GRAPH_PRESTAGE, 0);
     EXPECT_EQ(slot_of(third).ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER, 0);
+}
+
+TEST_F(HbgGraphEdQualificationTest, HeapRespectEarlyDispatchFalseCompactsCandidateChainAndKeepsWireFlags) {
+    auto record_chain = [&](uint64_t key) -> const Graph * {
+        GraphTaskArgs boundary_args;
+        const simpler::hbg::Tensor caller = boundary_tensor();
+        const simpler::hbg::Tensor boundary = begin_body(key, boundary_args, caller);
+        const simpler::hbg::Tensor t0 = record_task(boundary, /*flagged=*/true);
+        const simpler::hbg::Tensor t1 = record_task(t0, /*flagged=*/true);
+        const simpler::hbg::Tensor t2 = record_task(t1, /*flagged=*/true);
+        (void)record_task(t2, /*flagged=*/true);
+        EXPECT_TRUE(orch.graph_end());
+        orch.graph_commit();
+        orch.end_scope();
+        return published_graph_by_key(key);
+    };
+
+    ASSERT_TRUE(graph_state->heap_respect_early_dispatch);
+    const Graph *conservative = record_chain(0x6ED0D001);
+    ASSERT_NE(conservative, nullptr);
+    ASSERT_EQ(conservative->task_count, 4);
+    EXPECT_EQ(conservative->required_heap, 4u * PACKED_OUTPUT_ALIGN);
+
+    graph_state->heap_respect_early_dispatch = false;
+    const Graph *compacted = record_chain(0x6ED0D002);
+    ASSERT_NE(compacted, nullptr);
+    ASSERT_EQ(compacted->task_count, 4);
+    EXPECT_EQ(compacted->required_heap, 2u * PACKED_OUTPUT_ALIGN);
+
+    const auto *cons_tasks = graph_image_array<GraphSubTask>(*conservative, conservative->off_sub_tasks, 4);
+    const auto *comp_tasks = graph_image_array<GraphSubTask>(*compacted, compacted->off_sub_tasks, 4);
+    const auto *offsets = graph_image_array<uint64_t>(*compacted, compacted->off_sub_task_offsets, 4);
+    const auto *tensors =
+        graph_image_array<simpler::hbg::TensorData>(*compacted, compacted->off_tensors, compacted->tensor_arg_count);
+    ASSERT_NE(cons_tasks, nullptr);
+    ASSERT_NE(comp_tasks, nullptr);
+    ASSERT_NE(offsets, nullptr);
+    ASSERT_NE(tensors, nullptr);
+
+    EXPECT_NE(offsets[0], offsets[1]);
+    EXPECT_NE(offsets[1], offsets[2]);
+    EXPECT_NE(offsets[2], offsets[3]);
+    EXPECT_EQ(offsets[0], offsets[2]);
+    EXPECT_EQ(offsets[1], offsets[3]);
+    for (int32_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(comp_tasks[i].ed_flags, cons_tasks[i].ed_flags);
+        ASSERT_EQ(comp_tasks[i].tensor_count, 2);
+        if (i > 0) {
+            EXPECT_NE(comp_tasks[i].ed_flags & ED_FLAG_CANDIDATE, 0);
+            EXPECT_EQ(tensors[comp_tasks[i].tensor_offset].buffer.addr, offsets[i - 1]);
+        }
+        EXPECT_EQ(tensors[comp_tasks[i].tensor_offset + 1].buffer.addr, offsets[i]);
+    }
+    EXPECT_NE(comp_tasks[3].ed_flags & ED_FLAG_GRAPH_FRONTIER, 0);
 }

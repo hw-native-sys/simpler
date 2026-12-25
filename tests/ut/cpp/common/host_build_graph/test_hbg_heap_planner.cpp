@@ -1297,6 +1297,50 @@ TEST_F(HbgHeapPlannerTest, GraphHeapWaitsForAllReadersAcrossAncestryWords) {
     EXPECT_EQ(peak, kBufferBytes);
 }
 
+TEST_F(HbgHeapPlannerTest, PackGraphHeapRespectEarlyDispatchPolicy) {
+    auto make_chain_buffers = []() {
+        std::vector<simpler::hbg::HeapBuffer> buffers(4);
+        for (int32_t i = 0; i < 4; ++i) {
+            buffers[i].vaddr = static_cast<uint64_t>(i) * kBufferBytes;
+            buffers[i].vsize = kBufferBytes;
+            buffers[i].users = {i};
+            if (i + 1 < 4) buffers[i].users.push_back(i + 1);
+        }
+        return buffers;
+    };
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {2}};
+    const std::vector<uint8_t> ed_flags{0, ED_FLAG_CANDIDATE, ED_FLAG_CANDIDATE, ED_FLAG_CANDIDATE};
+
+    auto conservative = make_chain_buffers();
+    uint64_t conservative_peak = 0;
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(conservative, fanins, ed_flags, conservative_peak));
+    EXPECT_EQ(conservative_peak, 4 * kBufferBytes);
+
+    auto relaxed = make_chain_buffers();
+    uint64_t relaxed_peak = 0;
+    ASSERT_TRUE(
+        simpler::hbg::pack_graph_heap(
+            relaxed, fanins, ed_flags, relaxed_peak, simpler::hbg::kDefaultHeapPlannerMaxConflictChecks,
+            /*respect_early_dispatch=*/false
+        )
+    );
+    EXPECT_EQ(relaxed_peak, 2 * kBufferBytes);
+    EXPECT_NE(relaxed[0].new_offset, relaxed[1].new_offset);
+    EXPECT_NE(relaxed[1].new_offset, relaxed[2].new_offset);
+    EXPECT_NE(relaxed[2].new_offset, relaxed[3].new_offset);
+    EXPECT_EQ(relaxed[0].new_offset, relaxed[2].new_offset);
+    EXPECT_EQ(relaxed[1].new_offset, relaxed[3].new_offset);
+
+    auto mismatched = make_chain_buffers();
+    uint64_t mismatched_peak = 0;
+    EXPECT_FALSE(
+        simpler::hbg::pack_graph_heap(
+            mismatched, fanins, {0, ED_FLAG_CANDIDATE}, mismatched_peak,
+            simpler::hbg::kDefaultHeapPlannerMaxConflictChecks, /*respect_early_dispatch=*/false
+        )
+    );
+}
+
 TEST_F(HbgHeapPlannerTest, MultiMinimalUsersIntersectsCompletionAncestors) {
     // Inline-allocated buffer has two unordered readers (left, right), so common_comp_anc
     // must intersect both readers' completion ancestors:
