@@ -64,15 +64,15 @@ public:
             entry.seq.store(0, std::memory_order_relaxed);
     }
 
-    static void dispatch(SchedulerContext &context, int owner = 0) {
+    static int dispatch(SchedulerContext &context, int owner = 0) {
         if (context.drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) {
             context.handle_drain_mode(owner);
-            return;
+            return 0;
         }
         bool progress = false, pushed = false;
         auto &tracker = context.core_trackers_[owner];
         context.dispatch_ready_tasks(owner, tracker, false, progress, pushed);
-        (void)context.try_early_dispatch(owner, tracker, false, progress, pushed);
+        return context.try_early_dispatch(owner, tracker, false, progress, pushed);
     }
 
     static int poll(SchedulerContext &context, int owner = 0) {
@@ -419,6 +419,63 @@ TEST(IdleDeadlines, WorkResumingBeforeConfirmationCancelsTheStall) {
     deadlines.reset();
     EXPECT_EQ(deadlines.observe(1, 2), IdleDecision::Poll);
 }
+
+class EarlySyncStartLocalOwner : public EarlyDispatchDeferredCompletion,
+                                 public testing::WithParamInterface<KernelKind> {};
+
+TEST_P(EarlySyncStartLocalOwner, StagesAllBlocksLocallyBeforeProducerCompletion) {
+    configure_clusters(2);
+    constexpr int aivs[] = {1, 2, 4, 5};
+    const bool pending = GetParam() == KernelKind::Aiv;
+    const TaskId producer = submit(GetParam(), pending ? 4 : 1, true);
+    dispatch();
+    if (pending) {
+        for (int id : aivs)
+            ack(id);
+    } else {
+        ack(0);
+    }
+
+    CoreTaskArgs args;
+    args.launch_spec.set_block_num(4);
+    args.launch_spec.set_require_sync_start(true);
+    args.set_dependencies(&producer, 1);
+    const TaskId consumer = orch->submit_task(kernels(KernelKind::Aiv), args).task_id();
+    ASSERT_TRUE(consumer.is_valid());
+    auto *cohort = slot(consumer);
+
+    // Two schedulers can each finish a dummy batch before either reaches early dispatch.
+    const TaskId first = orch->submit_dummy_task(CoreTaskArgs{}).task_id();
+    const TaskId second = submit_guard(first);
+    ASSERT_EQ(complete_dummies(), 1);
+    ASSERT_EQ(complete_dummies(), 1);
+    ASSERT_GE(slot(second)->task_state.load(), CHIP_TASK_COMPLETED);
+    ASSERT_EQ(cohort->next_block_idx.load(), 0);
+
+    ASSERT_EQ(MixAdmissionTestPeer::dispatch(*context), 4);
+    ASSERT_EQ(MixAdmissionTestPeer::drain_pending(*context), 0);
+
+    ASSERT_EQ(cohort->payload->early_dispatch_state.load(), EARLY_DISPATCH_STAGING);
+    ASSERT_EQ(cohort->payload->early_dispatch_launch_state.load(), EARLY_DISPATCH_LAUNCH_NONE);
+    for (int id : aivs) {
+        ASSERT_EQ(pending ? core(id).pending_slot_state : core(id).running_slot_state, cohort);
+    }
+
+    if (pending) {
+        for (int id : aivs)
+            conditions[id] = MAKE_FIN_VALUE(core(id).running_reg_task_id);
+        ASSERT_EQ(poll(), 1);
+    } else {
+        finish(producer);
+    }
+    ASSERT_EQ(cohort->payload->early_dispatch_launch_state.load(), EARLY_DISPATCH_LAUNCH_COMPLETE);
+    for (int id : aivs)
+        ASSERT_EQ(core(id).running_slot_state, cohort);
+    finish(consumer);
+    orch->end_scope();
+}
+
+INSTANTIATE_TEST_SUITE_P(LocalSlots, EarlySyncStartLocalOwner, testing::Values(KernelKind::Aic, KernelKind::Aiv));
 
 TEST_F(EarlyDispatchDeferredCompletion, ReadyWorkPrefersAnIdlePeerBeforeLocalPending) {
     using Peer = MixAdmissionTestPeer;

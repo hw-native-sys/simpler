@@ -16,7 +16,7 @@ import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -39,6 +39,21 @@ def _connect(connection, address):
             assert monotonic() < deadline
             sleep(0.05)
     connection.settimeout(20)
+
+
+@contextmanager
+def _rank_zero_gate(directory, mode):
+    gate, entered = directory / "release", directory / "entered"
+    os.mkfifo(gate)
+    if mode in ("crash", "bad-route"):
+        yield {"gate": str(gate)}, None, None
+        return
+    os.mkfifo(entered)
+    with (
+        os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
+        os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
+    ):
+        yield {"gate": str(gate), "entered": str(entered)}, started, release
 
 
 @pytest.mark.parametrize("mode", ["normal", "early-exit", "disconnect", "failure", "crash", "bad-route"])
@@ -97,14 +112,7 @@ def test_independent_client_dispatches_compute_and_rank_tasks_in_one_mpi_run(tmp
                     assert json.loads(stream.readline())["status"] == "accepted"
             assert draining.wait(10)
         else:
-            gate = tmp_path / "release"
-            os.mkfifo(gate)
-            writer = (
-                nullcontext(None)
-                if mode in ("crash", "bad-route")
-                else os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0)
-            )
-            with writer as release:
+            with _rank_zero_gate(tmp_path, mode) as (gate_params, started, release):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                     _connect(connection, address)
                     with connection.makefile("rwb") as stream:
@@ -115,7 +123,7 @@ def test_independent_client_dispatches_compute_and_rank_tasks_in_one_mpi_run(tmp
                                 params["values"] = [2, 3]
                             else:
                                 params["rank"] = 99 if mode == "bad-route" and rank == 0 else rank
-                                params.update(gate=str(gate)) if rank == 0 else params.update(fail=mode == "failure")
+                                params.update(gate_params if rank == 0 else {"fail": mode == "failure"})
                             target = 0 if kind == "compute" else (99 if mode == "bad-route" and rank == 0 else rank + 1)
                             identity = dict(request_id="A", task_id=rank, task_type=kind, target_instance=target)
                             stream.write(json.dumps(dict(identity, parameters=params)).encode() + b"\n")
@@ -140,6 +148,9 @@ def test_independent_client_dispatches_compute_and_rank_tasks_in_one_mpi_run(tmp
                 if release is not None:
                     try:
                         assert draining.wait(10), "client EOF did not enter the accepted-task drain"
+                        # Draining can start before rank 0 opens its end of the release FIFO.
+                        assert started is not None
+                        assert select.select([started], [], [], 10)[0] and started.read(1) == b"x"
                         assert not (tmp_path / "0").exists()
                     finally:
                         release.write(b"x")
