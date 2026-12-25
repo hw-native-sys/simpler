@@ -82,6 +82,24 @@ protected:
         EXPECT_EQ(aclFinalize(), ACL_SUCCESS);
     }
 
+    void launch(WindowImage &run) {
+        ASSERT_EQ(aclrtMemcpy(image, sizeof(run), &run, sizeof(run), ACL_MEMCPY_HOST_TO_DEVICE), ACL_SUCCESS);
+        rtArgsEx_t args{};
+        args.args = &image;
+        args.argsSize = sizeof(image);
+        rtTaskCfgInfo_t cfg{};
+        cfg.schemMode = RT_SCHEM_MODE_BATCH;
+        in_flight = true;
+        for (auto &slot : counters)
+            ASSERT_EQ(aclrtCntNotifyReset(slot.handle, stream), ACL_SUCCESS);
+        ASSERT_EQ(rtKernelLaunchWithHandleV2(binary, 0, 1, &args, nullptr, stream, &cfg), RT_ERROR_NONE);
+        // The lane reports an ordinary validation failure. The enclosing test kernel
+        // returns normally, so all three records can be read even in the failing case.
+        ASSERT_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS) << aclGetRecentErrMsg();
+        in_flight = false;
+        ASSERT_EQ(aclrtMemcpy(&run, sizeof(run), image, sizeof(run), ACL_MEMCPY_DEVICE_TO_HOST), ACL_SUCCESS);
+    }
+
     aclrtContext context{};
     aclrtStream stream{};
     std::vector<char> elf;
@@ -92,6 +110,38 @@ protected:
     bool initialized{};
     bool in_flight{};
 };
+
+TEST_F(ValidationWindow, OnlyNonterminalFullMixExitPreventsStaging) {
+    for (uint32_t exit_row : {0U, 1U}) {
+        SCOPED_TRACE(exit_row);
+        WindowImage run{};
+        run.control.image_bytes = sizeof(run);
+        run.control.task_count = 2;
+        run.control.calendar_offset = offsetof(WindowImage, calendar);
+        auto &calendar = run.calendar;
+        calendar.header.source_bytes = calendar.header.execution_bytes = sizeof(calendar);
+        calendar.header.worker_count = std::size(calendar.lanes);
+        calendar.header.lanes_offset = offsetof(LaunchCalendar, lanes);
+        calendar.header.barrier_kinds_offset = offsetof(LaunchCalendar, barrier);
+        calendar.header.barrier_count = 1;
+        calendar.barrier = CalendarBarrierKind::Mix;
+        for (auto &lane : calendar.lanes) {
+            lane.rows_offset = offsetof(LaunchCalendar, rows);
+            lane.row_count = lane.business_end = std::size(calendar.rows);
+            lane.dispatch_replica_stride = sizeof(calendar.replicas[0]);
+        }
+        for (uint32_t i = 0; i < std::size(calendar.rows); ++i) {
+            auto &row = calendar.rows[i];
+            row.flags = CALENDAR_EXEC_WINDOW | CALENDAR_EXEC_ZERO_MIX_DELTA;
+            row.block_count = PLATFORM_NUM_DIES;
+            row.dispatch_and_barriers = offsetof(LaunchCalendar, replicas) + i * sizeof(CalendarDispatch);
+        }
+        calendar.rows[exit_row].dispatch_and_barriers |= 1U << CALENDAR_BARRIER_EXIT_SHIFT;
+        run.staged = UINT32_MAX;
+        ASSERT_NO_FATAL_FAILURE(launch(run));
+        EXPECT_EQ(run.staged, exit_row == 1);
+    }
+}
 
 TEST_F(ValidationWindow, FailedMiddleCallWithholdsDoneAndStopsBeforeConsumer) {
     for (bool fail : {false, true}) {
@@ -113,21 +163,7 @@ TEST_F(ValidationWindow, FailedMiddleCallWithholdsDoneAndStopsBeforeConsumer) {
             run.counter[i] = counters[i].address;
             run.dispatch[i].done_add_cmd = a5_soc_sram_add_address(run.counter[i]);
         }
-        ASSERT_EQ(aclrtMemcpy(image, sizeof(run), &run, sizeof(run), ACL_MEMCPY_HOST_TO_DEVICE), ACL_SUCCESS);
-        rtArgsEx_t args{};
-        args.args = &image;
-        args.argsSize = sizeof(image);
-        rtTaskCfgInfo_t cfg{};
-        cfg.schemMode = RT_SCHEM_MODE_BATCH;
-        in_flight = true;
-        for (auto &slot : counters)
-            ASSERT_EQ(aclrtCntNotifyReset(slot.handle, stream), ACL_SUCCESS);
-        ASSERT_EQ(rtKernelLaunchWithHandleV2(binary, 0, 1, &args, nullptr, stream, &cfg), RT_ERROR_NONE);
-        // The lane reports an ordinary validation failure. The enclosing test kernel
-        // returns normally, so all three records can be read even in the failing case.
-        ASSERT_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS) << aclGetRecentErrMsg();
-        in_flight = false;
-        ASSERT_EQ(aclrtMemcpy(&run, sizeof(run), image, sizeof(run), ACL_MEMCPY_DEVICE_TO_HOST), ACL_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(launch(run));
         ASSERT_EQ(run.bound, 3U);
         EXPECT_EQ(run.completed, !fail);
         for (int i = 0; i < 3; ++i) {

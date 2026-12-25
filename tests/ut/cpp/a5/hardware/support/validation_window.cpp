@@ -38,6 +38,23 @@ extern "C" __global__[aicore] void validation_window_0_mix_aic(uint64_t address)
     auto *control = &image.control;
     LaneConfig cfg{};
     const auto binding = percounter_prepare_lane_binding(control, 0, 0);
+    if (control->calendar_offset) {
+        // Model one cluster per die so the executing cube always has a local replica.
+        cfg.control = control;
+        cfg.cluster_count = PLATFORM_NUM_DIES;
+        cfg.cluster_index = get_physical_core_id() / (PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM);
+        for (auto &replica : image.calendar.replicas) {
+            for (auto &dispatch : replica) {
+                dispatch.kernel_entry = reinterpret_cast<uint64_t>(forward_index);
+                dispatch.args_address = reinterpret_cast<uint64_t>(&image.payload[0]);
+            }
+        }
+        CalendarLaunchWindow window;
+        image.staged = percounter_stage_launch_window(cfg, binding, cfg.cluster_index, window);
+        dcci(&image.staged, SINGLE_CACHE_LINE, CACHELINE_OUT);
+        dsb(DSB_DDR);
+        return;
+    }
     percounter_prepare_lane_context(cfg, control, 0, binding, {0, 0}, 1, PLATFORM_AIV_CORES_PER_BLOCKDIM);
     const auto *base = reinterpret_cast<const __gm__ uint8_t *>(address);
     CalendarLocalCall calls[3];

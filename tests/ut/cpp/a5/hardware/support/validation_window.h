@@ -15,6 +15,14 @@
 #include "scheduler/wire_types.h"
 
 namespace simpler::percounter {
+struct LaunchCalendar {
+    CalendarHeader header;
+    CalendarBarrierKind barrier;
+    CalendarLane lanes[PLATFORM_NUM_DIES * PLATFORM_CORES_PER_BLOCKDIM];
+    CalendarExecutionRow rows[2];
+    CalendarDispatch replicas[CALENDAR_DISPATCH_REPLICAS][2];
+};
+
 struct WindowImage {
     struct alignas(64) KernelArgs {
         uint64_t args[3];
@@ -33,5 +41,7 @@ struct WindowImage {
     int64_t values[4];
     uint32_t bound;
     uint32_t completed;
+    uint32_t staged;
+    LaunchCalendar calendar;
 };
 }  // namespace simpler::percounter
