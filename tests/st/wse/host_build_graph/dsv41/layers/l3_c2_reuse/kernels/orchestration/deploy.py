@@ -11,7 +11,8 @@
 
 import numpy as np
 
-from .....common.deployment import SOURCE_REVISION
+from .....common import fixed_global_regions as storage
+from .....common.deployment import SOURCE_REVISION, require_die
 from .....operators.sparse_attn import program as attention
 from .....operators.sparse_attn.kernels.orchestration import deploy as paged
 from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
@@ -56,6 +57,17 @@ def selection(incoming, source):
         selection_counts=tuple(scan.frames[t, 0].count for t in range(8)),
         table=np.frombuffer(source.page_bytes, "<u4"),
     )
+
+
+def admit_host_pool(worker, devices, offset, pool):
+    """Check a planned Host upload before a new SRAM binding retires the current batch."""
+    if isinstance(pool, dict):
+        return  # Resident cache reads retain their producer through the existing lease.
+    if type(offset) is not int or offset < 0 or offset % 64:
+        raise ValueError("attention GM offset must be a nonnegative aligned byte offset")
+    memories = require_die(worker, devices)
+    region = storage.global_region("attention pool", memories, devices, offset, np.asarray(pool).nbytes)
+    storage.preflight(worker, (region,), replacing=True)
 
 
 def prepare_attention(binding, inputs, front, sources):

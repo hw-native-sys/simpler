@@ -9,7 +9,7 @@
 
 """One native C1 cache writer, index projection, selection, attention and expert chain."""
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from simpler.wse import SramBinding
@@ -27,6 +27,7 @@ from ..l0_swa.kernels.orchestration.deploy import output_bindings
 from ..l0_swa.program import build_backbone, compile_children, create_binding
 from ..l2_c2_full.kernels.orchestration import cache_producers
 from ..l2_c2_full.program import _abort_updates
+from ..l3_c2_reuse.kernels.orchestration.deploy import admit_host_pool
 from ..l3_c2_reuse.program import register_layer
 from ..retirement import deployment
 from .kernels.orchestration import deploy as planner
@@ -128,16 +129,26 @@ def _submit(binding, prepared, handle, permit):
 
 def run_indexed(binding, inputs, source, prepare, **kwargs):
     """Hold the candidate and cache writers until the entire device chain has retired."""
+    if "pool_offset" in kwargs:
+        admit_host_pool(binding.worker, binding.device_ids, kwargs["pool_offset"], inputs["attention"]["pool"])
+    else:
+        admit_host_pool(binding.worker, binding.device_ids, binding.next_global_offset, inputs["incoming"]["pool"])
+    retirement = ExitStack()
     with SramBinding(binding.worker) as batch:
+        batch.callback(retirement.close)
         binding.batch = batch
         prepared = binding.indexed = prepare(binding, inputs, **kwargs)
         handle = register_layer(binding, prepared.tasks, source, children=binding.built["children"])
     publication = prepare_publication(binding, prepared, inputs)
+    if prepared.cache is not None:
+        retirement.callback(publication.retire_batch)
     scan = prepared.scan
     with publication.held.writer(scan.fixed_writes) if publication else nullcontext() as permit:
         _submit(binding, prepared, handle, permit)
     if publication is not None:
         publication.seal()
+        if prepared.cache is not None:
+            prepared.cache.sources.main.replaceable = True
     indexed_outputs(binding, inputs)
 
 
@@ -196,9 +207,13 @@ def prepare_contract(binding, inputs):
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
+    return pool_offset(inputs, binding.next_global_offset)
+
+
+def pool_offset(inputs, default):
     offset = inputs["attention"].get("pool_offset")
     if offset is None:
-        offset = binding.next_global_offset
+        offset = default
     if type(offset) is not int or offset < 0 or offset % 64:
         raise ValueError("L20 pool_offset must be a nonnegative GM byte offset aligned to 64")
     return offset

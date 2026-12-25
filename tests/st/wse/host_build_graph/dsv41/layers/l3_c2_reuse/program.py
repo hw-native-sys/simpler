@@ -74,6 +74,7 @@ def register_layer(binding, tasks, source, *, children=None):
 
 def execute_reuse(binding, inputs, sources, *, observe_dispatch=False):
     worker = binding.worker
+    planner.admit_host_pool(worker, binding.device_ids, binding.next_global_offset, sources["pool"])
     with SramBinding(worker) as batch:
         binding.batch = batch
         tasks = planner.prepare(binding, inputs, sources)

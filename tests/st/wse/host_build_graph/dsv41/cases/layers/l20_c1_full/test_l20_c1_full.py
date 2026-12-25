@@ -32,7 +32,8 @@ pytestmark = [
 def test_explicit_pool_offset(request, wse_layer_worker, st_device_ids, tmp_path):
     offset = 0x1000000
     built = program.build(build_dir=tmp_path / "build", k_postprocess="four_pe")
-    binding, _, _, _, _, evidence = run_with_worker(
+    original = set(wse_layer_worker._fixed_allocations)
+    binding, inputs, _, _, _, evidence = run_with_worker(
         wse_layer_worker,
         "l20_c1_full",
         tmp_path / "layer",
@@ -71,6 +72,24 @@ def test_explicit_pool_offset(request, wse_layer_worker, st_device_ids, tmp_path
         }
     _check_production_topk_padding_membership_and_ties()
     _check_combined_fp4_budget()
+    worker = wse_layer_worker
+    live = set(worker._fixed_allocations)
+    invalid = dict(
+        vars(inputs),
+        attention=dict(
+            inputs.attention, pool_offset=worker.device_memory(worker_id=0).get_base_addr(memory="global").nbytes
+        ),
+    )
+    options = dict(built=built, build_dir=tmp_path / "build", device_ids=st_device_ids)
+    with pytest.raises(ValueError, match="exceeds a selected home GM window"):
+        program.deploy(worker, invalid, **options)
+    assert set(worker._fixed_allocations) == live
+    binding.candidate_publication.held.require_published(worker)
+    replacement = program.deploy(worker, inputs, **options)
+    assert binding.candidate_publication.owner is None
+    replacement.batch.close()
+    replacement.batch.close()
+    assert set(worker._fixed_allocations) == original
 
 
 def _check_production_topk_padding_membership_and_ties():
