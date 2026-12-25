@@ -280,6 +280,26 @@ def test_root_requires_a_supervisor_watch_before_start(ledger, monkeypatch):
         root.close()
 
 
+def test_watch_thread_start_failure_releases_subscription(ledger, monkeypatch):
+    reporter = _RankCleanupReporter("127.0.0.1", 12345, "token", ledger.snapshot()[0])
+    watch = _RankFailureDrain(reporter)
+    peers = []
+
+    def subscribe(peer, *, deadline):
+        peers.append(peer)
+        return True
+
+    def fail_start(thread):
+        raise RuntimeError("cannot start watch thread")
+
+    monkeypatch.setattr(watch, "_subscribe", subscribe)
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    with pytest.raises(RuntimeError, match="cannot start watch thread"):
+        watch.start(watch_deadline=time.monotonic() + 2)
+    assert peers[0].fileno() == -1
+    watch.close()
+
+
 @pytest.mark.parametrize("accept_errno", [errno.ECONNABORTED, errno.EMFILE])
 def test_receiver_recovers_from_transient_accept_error(ledger, accept_errno):
     receiver = _CleanupReceiver("127.0.0.1", "token", ledger)

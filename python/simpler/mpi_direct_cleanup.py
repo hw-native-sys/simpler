@@ -319,10 +319,16 @@ class _RankFailureDrain:
                 raise RuntimeError(f"MPI Worker could not subscribe to supervisor failures: {exc}") from exc
         self._peer = peer
         self._transport_error = transport_error
-        self._thread = threading.Thread(
-            target=self._watch, args=(watch_deadline is not None,), name="simpler-mpi-failure", daemon=True
-        )
-        self._thread.start()
+        try:
+            thread = threading.Thread(
+                target=self._watch, args=(watch_deadline is not None,), name="simpler-mpi-failure", daemon=True
+            )
+            thread.start()
+        except BaseException:
+            self._peer = None
+            peer.close()
+            raise
+        self._thread = thread
 
     def _subscribe(self, peer: socket.socket, *, deadline: float | None = None) -> bool:
         return self._reporter._connect(  # noqa: SLF001 -- same authenticated cleanup channel

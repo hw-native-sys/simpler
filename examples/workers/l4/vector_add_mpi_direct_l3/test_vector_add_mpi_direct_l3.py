@@ -469,7 +469,7 @@ def test_declarative_l4_starts_mpi_tree_and_writes_host_output(st_platform, st_d
     stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=st_device_ids[0])])
     with Worker(WorkerSpec(4, children=[stage]), platform=st_platform, transport="mpi") as worker:
         launch = worker._owned_mpi_launch
-        _run_l4_host_tasks(worker, _build_chip_callable(st_platform, RUNTIME), [(0, 0)], host_cases())
+        _run_l4_host_tasks(worker, _build_chip_callable(st_platform, RUNTIME), host_cases())
     _check_clean_shutdown(launch, capfd)
 
 
@@ -481,7 +481,18 @@ def _routed_vector_add(orch, args, cfg):
     session = orch._worker._mpi_direct_session
     expected_chip = session.topology.executor_for_rank(args.scalar(2))
     assert session.parent_rank == expected_chip.parent_rank
-    owner = expected_chip.worker_id
+    owner = args.scalar(0)
+    assert orch.topology.worker_id == args.scalar(1)
+    assert expected_chip.public_worker_id == owner
+    assert orch._next_level_slot(owner) == expected_chip.worker_id
+    chip = next(child for child in orch.topology.workers if child.worker_id == owner)
+    assert chip.host == expected_chip.host
+    assert chip.device_id == args.scalar(3)
+    assert chip.global_device_rank == args.scalar(4)
+    assert orch._worker._config["runtime"] == expected_chip.runtime == RUNTIME
+    assert orch._worker._config["platform"] == expected_chip.platform == session.topology.controller_platform
+    assert orch._worker._config["collect_across_runs"] == expected_chip.collect_across_runs
+    assert expected_chip.collect_across_runs == session.topology.collect_across_runs
     if not args.tensor_count():
         orch.free(_intermediates.pop(owner))
         return
@@ -494,20 +505,21 @@ def _routed_vector_add(orch, args, cfg):
     first.add_tensor(args.tensor(0), TensorArgType.INPUT)
     first.add_tensor(args.tensor(1), TensorArgType.INPUT)
     first.add_tensor(intermediate, TensorArgType.OUTPUT_EXISTING)
-    orch.submit_next_level(args.handle(0), first, cfg, worker=args.scalar(0))
+    orch.submit_next_level(args.handle(0), first, cfg, worker=owner)
     second = TaskArgs()
     second.add_tensor(intermediate, TensorArgType.INPUT)
     second.add_tensor(args.tensor(1), TensorArgType.INPUT)
     second.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
     second.add_handle(args.handle(0))
-    second.add_scalar(args.scalar(0))
+    second.add_scalar(owner)
     remote_l3_vector_orch(orch, second, cfg)
 
 
-def _run_l4_host_tasks(worker, program, routes, cases):
+def _run_l4_host_tasks(worker, program, cases):
     chip = worker.register(program)
     topology = worker._owned_mpi_launch.topology
-    nodes = topology.children_of(0)
+    routes = [(node, device) for node in worker.topology.workers for device in node.workers]
+    ranks = {spec.global_device_ranks[0]: spec.rank for spec in topology.executors if spec.level == 2}
     target = worker.register(f"{_SCENE_MODULE}:_routed_vector_add", kind="orch", level=3)
     worker.init()
     buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
@@ -520,10 +532,7 @@ def _run_l4_host_tasks(worker, program, routes, cases):
     for iteration in range(2):
         if iteration:
             # Keep the same program live through independent leaf registrations.
-            handles = []
-            for node, device in routes:
-                stage = worker.child(worker.topology.workers[node])
-                handles.append(stage.child(stage.topology.workers[device]).register(program))
+            handles = [worker.child(node).child(device).register(program) for node, device in routes]
             worker.unregister(chip)
         for index, (node, device) in enumerate(routes):
             lhs, rhs, sentinel, golden = cases[2 * iteration + index]
@@ -533,13 +542,14 @@ def _run_l4_host_tasks(worker, program, routes, cases):
                     view[:] = value
                 direction = TensorArgType.OUTPUT if position == 2 else TensorArgType.INPUT
                 task.add_tensor(buffer.tensor((ELEMENTS,), DataType.FLOAT32), direction)
-            expected = topology.children_of(nodes[node].rank)[device]
             release = TaskArgs()
             for request in (task, release):
                 request.add_handle(handles[index])
-                request.add_scalar(device)
-                request.add_scalar(node)
-                request.add_scalar(expected.rank)
+                request.add_scalar(device.worker_id)
+                request.add_scalar(node.worker_id)
+                request.add_scalar(ranks[device.global_device_rank])
+                request.add_scalar(device.device_id)
+                request.add_scalar(device.global_device_rank)
             worker.run(graph_entry, args=task)
             worker.run(graph_entry, args=release)
             with buffers[2].host_view() as view:
@@ -551,9 +561,30 @@ def _run_l4_host_tasks(worker, program, routes, cases):
 
 def _check_clean_shutdown(launch, capfd):
     assert launch._proc is not None and launch._proc.returncode == 0
-    reports = {row["rank"]: _decode_cleanup_report(row) for row in _cleanup_rows(capfd.readouterr().out)}
+    output = capfd.readouterr().out
+    reports = {row["rank"]: _decode_cleanup_report(row) for row in _cleanup_rows(output)}
     _check_cleanup_reports(launch.topology, reports)
     assert reports[0].session_id == launch.session_id
+    return output
+
+
+@pytest.fixture
+def observe_l2_init(tmp_path, monkeypatch, require_mpi):
+    launcher = require_mpi(native=True, default_mpich=True)
+    observer = _SCENE_MODULE.rsplit(".", 1)[0] + "._observed_rank"
+    # The supervisor runs in a separate process. Redirect its rank module while
+    # preserving MPICH's arguments and each host's configured Python wrapper.
+    wrapper = tmp_path / "mpirun"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"sys.argv[0] = {launcher!r}\n"
+        "if 'simpler.mpi_direct_runtime' in sys.argv:\n"
+        f"    sys.argv[sys.argv.index('simpler.mpi_direct_runtime')] = {observer!r}\n"
+        "os.execv(sys.argv[0], sys.argv)\n"
+    )
+    wrapper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
 
 
 def _check_l4_compute(
@@ -570,41 +601,65 @@ def _check_l4_compute(
     startup_timeout_s=120,
 ):
     local_device, remote_device = devices
-    local = WorkerSpec(2, device_id=local_device)
-    peer = WorkerSpec(2, host=remote_host, device_id=remote_device)
+    # Declare the larger ID first. Global device rank zero lives on the peer,
+    # even though the MPI launch groups the root host's executors first.
+    local = WorkerSpec(2, worker_id=19, device_id=local_device)
+    peer = WorkerSpec(2, worker_id=1, host=remote_host, device_id=remote_device)
     if split_l3:
-        children = [WorkerSpec(3, children=[local]), WorkerSpec(3, host=remote_host, children=[peer])]
-        routes = [(0, 0), (1, 0)]
+        children = [
+            WorkerSpec(3, worker_id=25, children=[local]),
+            WorkerSpec(3, worker_id=7, host=remote_host, children=[peer]),
+        ]
     else:
-        children = [WorkerSpec(3, children=[local, peer])]
-        routes = [(0, 0), (0, 1)]
+        children = [WorkerSpec(3, worker_id=7, children=[local, peer])]
     with Worker(
         WorkerSpec(4, host=local_host, children=children),
         platform=platform,
         transport="mpi",
         mpi_python_executable=mpi_python_executable,
         startup_timeout_s=startup_timeout_s,
+        collect_across_runs=True,
     ) as worker:
         launch = worker._owned_mpi_launch
         assert launch is not None
-        nodes = launch.topology.children_of(0)
-        assert [node.host for node in nodes] == ([local_host, remote_host] if split_l3 else [local_host])
+        assert launch.topology.hosts == (local_host,) * 3 + (remote_host,) * (2 if split_l3 else 1)
+        assert launch.topology.controller_platform == platform
+        assert launch.topology.collect_across_runs
+        assert str(launch.topology.worker_topology()) == str(worker.topology)
         assert [
-            (node.worker_id, chip.worker_id, chip.host, chip.device_ids[0])
-            for node in nodes
-            for chip in launch.topology.children_of(node.rank)
-        ] == [(*routes[0], local_host, local_device), (*routes[1], remote_host, remote_device)]
-        _run_l4_host_tasks(worker, program, routes, cases)
-    _check_clean_shutdown(launch, capfd)
+            (node.worker_id, node.host, chip.worker_id, chip.host, chip.device_id, chip.global_device_rank)
+            for node in worker.topology.workers
+            for chip in node.workers
+        ] == [
+            (25 if split_l3 else 7, local_host, 19, local_host, local_device, 1),
+            (7, remote_host if split_l3 else local_host, 1, remote_host, remote_device, 0),
+        ]
+        _run_l4_host_tasks(worker, program, cases)
+    output = _check_clean_shutdown(launch, capfd)
+    observed = [json.loads(line)["mpi_l2_init"] for line in output.splitlines() if line.startswith('{"mpi_l2_init":')]
+    assert sorted(observed, key=lambda row: row["rank"]) == [
+        {
+            "rank": spec.rank,
+            "worker_id": spec.public_worker_id,
+            "host": spec.host,
+            "device_id": spec.device_ids[0],
+            "global_device_rank": spec.global_device_ranks[0],
+            "runtime": RUNTIME,
+            "platform": platform,
+            "collect_across_runs": True,
+        }
+        for spec in launch.topology.executors
+        if spec.level == 2
+    ]
 
 
 @pytest.mark.platforms(["a5sim"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
+@pytest.mark.usefixtures("observe_l2_init")
 @pytest.mark.parametrize("split_l3", [True, False], ids=["two-l3", "one-l3"])
-def test_declarative_l4_compute(st_platform, st_device_ids, split_l3, require_mpi, capfd):
-    require_mpi(native=True, default_mpich=True)
+def test_declarative_l4_compute(st_platform, st_device_ids, split_l3, capfd):
     program = _build_chip_callable(st_platform, RUNTIME)
     _check_l4_compute(st_platform, program, host_cases(), capfd, st_device_ids, split_l3=split_l3)
 
@@ -616,6 +671,7 @@ def test_declarative_l4_compute(st_platform, st_device_ids, split_l3, require_mp
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.precompile(prepare=prepare)
 @pytest.mark.direct_mpi
+@pytest.mark.usefixtures("observe_l2_init")
 @pytest.mark.parametrize("split_l3", [True, False], ids=["two-l3", "one-l3"])
 def test_network1_declarative_l4_compute(
     st_platform,
@@ -623,12 +679,10 @@ def test_network1_declarative_l4_compute(
     st_network1_peer,
     st_network1_remote_device_ids,
     st_network1_logs,
-    require_mpi,
     network1_mpi,
     split_l3,
     capfd,
 ):
-    require_mpi(native=True, default_mpich=True)
     local_host, mpi_python = network1_mpi
     _check_l4_compute(
         st_platform,
