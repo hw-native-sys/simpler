@@ -3022,7 +3022,7 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedAfterUrmaDrainFailureIsIrrec
 
     const auto outcome = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(outcome.fault, ChipWorker::FinalizeFault::Failed);
-    EXPECT_EQ(outcome.rc, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
+    EXPECT_EQ(outcome.result.code, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
     EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
     EXPECT_FALSE(worker.has_retryable_comm_deferral());
 }
@@ -3052,7 +3052,7 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedWithSdkFirstErrorBlocksDomai
 
     const auto outcome = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(outcome.fault, ChipWorker::FinalizeFault::Failed);
-    EXPECT_EQ(outcome.rc, -4371);
+    EXPECT_EQ(outcome.result.code, -4371);
     EXPECT_EQ(worker.native_runs_.count(entry), 1u);
     EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
     EXPECT_FALSE(worker.has_retryable_comm_deferral());
@@ -3065,6 +3065,40 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedWithSdkFirstErrorBlocksDomai
     } catch (const std::runtime_error &) {}
     EXPECT_EQ(published_failures, 1);
     owners.release(23, false);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, DeviceCodeMatchingUrmaControlDoesNotIsolateAnIntactRun) {
+    grant();
+    worker.device_ctx_ = &owners;
+    worker.wait_run_fn_ = [](void *, void *) {
+        return 507018;
+    };
+    worker.finalize_with_origin_fn_ = [](void *, void *, char *, size_t) {
+        return SimplerFinalizeResult{SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED, 1, 0};
+    };
+    const auto entry = launched_run(407);
+    const auto outcome = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
+    EXPECT_EQ(outcome.result.code, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
+    EXPECT_TRUE(outcome.result.device_failure);
+    EXPECT_FALSE(outcome.context_destroyed);
+    EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
+    EXPECT_TRUE(worker.has_retryable_comm_deferral());
+
+    worker.wait_run_fn_ = [](void *, void *) {
+        ADD_FAILURE() << "retry must reuse the observed wait";
+        return 0;
+    };
+    worker.finalize_with_origin_fn_ = [](void *, void *storage, char *, size_t) {
+        std::memset(storage, 0, sizeof(kNativeRunContextMagic));
+        return SimplerFinalizeResult{SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED, 1, 0};
+    };
+    const auto retry = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
+    EXPECT_EQ(retry.result.code, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
+    EXPECT_TRUE(retry.result.device_failure);
+    EXPECT_TRUE(retry.context_destroyed);
+    EXPECT_TRUE(worker.native_runs_.empty());
+    EXPECT_FALSE(worker.has_retryable_comm_deferral());
+    EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
 }
 
 TEST_F(ChipWorkerDomainOwnersTest, DirectRunContextRefusalRemainsRetryable) {
@@ -3084,13 +3118,13 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunContextRefusalRemainsRetryable) {
 
     const auto first = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(first.fault, ChipWorker::FinalizeFault::Failed);
-    EXPECT_EQ(first.rc, PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(first.result.code, PTO_RUNTIME_ERR_INVALID_STATE);
     EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
     EXPECT_TRUE(worker.has_retryable_comm_deferral());
 
     const auto second = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(second.fault, ChipWorker::FinalizeFault::None);
-    EXPECT_EQ(second.rc, 0);
+    EXPECT_EQ(second.result.code, 0);
     EXPECT_TRUE(second.context_destroyed);
     EXPECT_EQ(worker.native_runs_.count(entry), 0u);
     EXPECT_FALSE(worker.has_irrecoverable_comm_failure());

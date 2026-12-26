@@ -945,6 +945,119 @@ TEST(ChipRunLaneTest, BoundedSuccessorDefersFailedPredecessorCleanup) {
     }
 }
 
+TEST(ChipRunLaneTest, FinalizeWithoutOriginReturnsNoReplacementPermission) {
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.finalize_with_origin_fn_ = nullptr;
+    ChipStorageTaskArgs args{};
+    auto run = worker.prepare_native_run(1, &args, CallConfig{}, PipelineSlotLease{0, 0, 1}, 1, 1);
+    worker.launch_native_run(run);
+    g_wait_rc[0] = 507018;
+    g_finalize_rc[0] = -200302;
+    SimplerFinalizeResult result{0, 1, 1};
+    EXPECT_THROW(worker.finalize_native_run_impl(run, nullptr, nullptr, &result), std::runtime_error);
+    EXPECT_EQ(result.code, -200302);
+    EXPECT_FALSE(result.device_failure);
+    EXPECT_FALSE(result.replace_wait_error);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, DeviceCodeMatchingHostControlIsStillAProgramFailure) {
+    for (int code :
+         {SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION, SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION,
+          SIMPLER_NATIVE_RUN_CANCELLED}) {
+        SCOPED_TRACE(code);
+        ChipWorker worker;
+        prime_worker(worker);
+        ChipStorageTaskArgs args{};
+        auto run = worker.prepare_native_run(1, &args, CallConfig{}, PipelineSlotLease{0, 0, 1}, 1, 1);
+        worker.launch_native_run(run);
+        if (code == SIMPLER_NATIVE_RUN_CANCELLED) run.entry_->phase = ChipWorker::NativeRunPhase::ENQUEUED_HELD;
+        g_finalize_rc[0] = code;
+        worker.finalize_with_origin_fn_ = [](void *ctx, void *storage, char *detail, size_t capacity) {
+            const int rc = finalize_run(ctx, storage, detail, capacity);
+            std::memset(storage, 0, sizeof(kNativeRunContextMagic));
+            return SimplerFinalizeResult{rc, 1, 0};
+        };
+        try {
+            worker.finalize_native_run(run);
+            FAIL() << "device failure was suppressed";
+        } catch (const CoreSwimlaneCaptureFailed &) {
+            FAIL() << "device failure was classified as a diagnostic";
+        } catch (const std::runtime_error &error) {
+            EXPECT_NE(std::string(error.what()).find("failed with code " + std::to_string(code)), std::string::npos);
+        }
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, OnlyTheAuthorizedWaitErrorChangesAcrossObservers) {
+    enum class Path { Wait, Close, Observe, Deferred };
+    for (Path path : {Path::Wait, Path::Close, Path::Observe, Path::Deferred}) {
+        for (bool with_origin : {false, true}) {
+            SCOPED_TRACE(static_cast<int>(path));
+            SCOPED_TRACE(with_origin);
+            ChipWorker worker;
+            prime_worker(worker);
+            if (with_origin) {
+                worker.finalize_with_origin_fn_ = [](void *ctx, void *storage, char *detail, size_t capacity) {
+                    const int rc = finalize_run(ctx, storage, detail, capacity);
+                    return SimplerFinalizeResult{rc, rc != 0, slot_of(storage) == 0};
+                };
+            }
+            ChipRunLane lane(worker);
+            ChipRun first = submit(lane, 101, 0);
+            g_completion_wait_rc = 507018;
+            g_wait_rc[0] = 507018;
+            g_finalize_rc[0] = -200302;
+            auto check = [&](auto observe) {
+                try {
+                    observe();
+                    ADD_FAILURE() << "expected a run failure";
+                } catch (const std::runtime_error &error) {
+                    const std::string message = error.what();
+                    EXPECT_NE(message.find(with_origin ? "-200302" : "507018"), std::string::npos) << message;
+                    EXPECT_EQ(message.find(with_origin ? "507018" : "-200302"), std::string::npos) << message;
+                }
+            };
+            if (path == Path::Deferred) {
+                ChipRun second = submit(lane, 102, 1);
+                ASSERT_FALSE(first.progress_observation());
+                g_observation_slots.clear();
+                g_observation_rc = 507018;
+                EXPECT_FALSE(second.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(10)));
+                EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{0}));
+                EXPECT_FALSE(first.done());
+                EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 0);
+            } else if (path == Path::Observe) {
+                g_observation_rc = 507018;
+                EXPECT_TRUE(first.progress_observation());
+            } else if (path == Path::Close) {
+                check([&] {
+                    lane.close(true);
+                });
+            }
+            for (int i = 0; i < 2; ++i)
+                check([&] {
+                    (void)first.wait_until(ChipRun::Deadline::max());
+                });
+            if (path != Path::Close) {
+                check([&] {
+                    lane.drain();
+                });
+                check([&] {
+                    lane.close(true);
+                });
+            }
+            EXPECT_NO_THROW(lane.close(false));
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+            worker.finalize();
+        }
+    }
+}
+
 TEST(ChipRunLaneTest, CooperativeObservationExpiryPoisonsWithoutClaimingPhysicalEnd) {
     ChipWorker worker;
     prime_worker(worker);

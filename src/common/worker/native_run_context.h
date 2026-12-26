@@ -21,10 +21,13 @@
 
 #include "call_config.h"
 #include "common/host_api.h"
+#include "common/platform_config.h"
+#include "execution_mode.h"
 #include "native_run_execution.h"
 #include "native_run_phase.h"
 #include "native_run_storage_tag.h"
 #include "runtime_c_api.h"
+#include "runtime_status/run_error.h"
 #include "runtime.h"
 
 class WorkspaceRun;
@@ -87,10 +90,34 @@ struct NativeRunContext {
         return true;
     }
 
+    // A mailbox dispatch has a parent owner. Keep its stream-observation contract.
+    bool use_program_error_policy() const {
+        if (!PLATFORM_PROGRAM_DEVICE_ERROR || caller_prepared || caller_owns_submission ||
+            framework_transfer_eligible || peer_cancel_sent ||
+            runner->execution_mode_latch().latched_mode() != SIMPLER_MODE_PROGRAM)
+            return false;
+        for (const auto byte : descriptor.provenance.owner_instance_id)
+            if (byte != 0) return false;
+        return true;
+    }
+
+    using ExecutionFailure = simpler::runtime_status::ExecutionFailure;
+
+    void record_launch_status(int rc) noexcept {
+        completion_rc = rc;
+        execution_failure = rc != 0 ? ExecutionFailure::Launch : ExecutionFailure::None;
+    }
+
     // A drain may contribute a failure, a proof of physical completion, or both.
     // Preserve each independently across observation and finalization.
+    void record_drain_status(const DrainOutcome &drain) noexcept {
+        if (completion_rc != 0) return;
+        completion_rc = drain.combined();
+        if (drain.device_rc != 0) execution_failure = ExecutionFailure::DeviceDrain;
+    }
+
     void record_drain_outcome(const DrainOutcome &drain) noexcept {
-        if (completion_rc == 0) completion_rc = drain.combined();
+        record_drain_status(drain);
         physical_complete = physical_complete || drain.physical_complete;
     }
 
@@ -117,6 +144,9 @@ struct NativeRunContext {
     uint64_t clock_log_offset{0};
     int completion_rc{-1};
     int core_swimlane_capture_rc{0};
+    // An earlier launch failure owns completion_rc even if the subsequent drain fails.
+    // A diagnostics-only drain does not establish an execution failure either.
+    ExecutionFailure execution_failure{ExecutionFailure::None};
     bool result_observed{false};
     bool physical_complete{false};
     bool execution_retired{false};

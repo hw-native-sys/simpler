@@ -421,6 +421,8 @@ void ChipWorker::init(
         progress_run_observation_fn_ =
             module->required<decltype(progress_run_observation_fn_)>("simpler_progress_run_observation");
         finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_detail");
+        finalize_with_origin_fn_ =
+            module->optional<decltype(finalize_with_origin_fn_)>("simpler_finalize_run_with_origin");
         // A backend without stream observation cannot accept this private owner
         // transfer. It never falls back to ordinary strong finalization.
         transfer_completed_run_fn_ = module->optional<SimplerNativeRunFn>("simpler_transfer_completed_kernel_run");
@@ -1076,6 +1078,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     wait_run_completion_fn_ = nullptr;
     progress_run_observation_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
+    finalize_with_origin_fn_ = nullptr;
     transfer_completed_run_fn_ = nullptr;
     observe_framework_submissions_fn_ = nullptr;
     probe_run_retention_fn_ = nullptr;
@@ -1672,7 +1675,7 @@ bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *conte
     if (outcome.fault == FinalizeFault::Reserved) return false;
     if (outcome.captured) std::rethrow_exception(outcome.captured);
     if (outcome.fault != FinalizeFault::None)
-        throw std::runtime_error("framework native transfer failed with code " + std::to_string(outcome.rc));
+        throw std::runtime_error("framework native transfer failed with code " + std::to_string(outcome.result.code));
     return true;
 }
 
@@ -2122,8 +2125,9 @@ void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
 void ChipWorker::finalize_native_run(const ChipWorkerNativeRun &run) { finalize_native_run_impl(run, nullptr); }
 
 void ChipWorker::finalize_native_run_impl(
-    const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed
+    const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed, SimplerFinalizeResult *result
 ) {
+    if (result != nullptr) *result = {};
     if (no_submission_released != nullptr) *no_submission_released = false;
     if (context_destroyed != nullptr) *context_destroyed = false;
     validate_execution_process();
@@ -2156,16 +2160,19 @@ void ChipWorker::finalize_native_run_impl(
             "finalize_native_run left the run context in an unknown state " + format_native_run_identity(run)
         );
     case FinalizeFault::Failed:
-        if (is_core_swimlane_capture_error(outcome.rc) && outcome.context_destroyed) {
-            const char *message = outcome.rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION ?
+        if (!outcome.result.device_failure && is_core_swimlane_capture_error(outcome.result.code) &&
+            outcome.context_destroyed) {
+            const char *message = outcome.result.code == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION ?
                                       "Core Swimlane capture initialization failed " :
                                       "Core Swimlane capture publication failed ";
             throw CoreSwimlaneCaptureFailed(message + format_native_run_identity(run));
         }
-        throw std::runtime_error(
-            "finalize_native_run failed with code " + std::to_string(outcome.rc) + " " +
+        std::runtime_error failure(
+            "finalize_native_run failed with code " + std::to_string(outcome.result.code) + " " +
             format_native_run_identity(run) + (outcome.detail[0] ? std::string(" ") + outcome.detail : "")
         );
+        if (result != nullptr) *result = outcome.result;
+        throw failure;
     }
 }
 
@@ -2229,7 +2236,7 @@ ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run
                             wait_run_fn_ != nullptr;
 
     bool entered_finalize = false;
-    int finalize_rc = 0;
+    SimplerFinalizeResult result{};
 
     // This call's own wait records its outcome where every other operation records one, and before
     // the teardown below can run. A later call on a retained handle then reads completion and this
@@ -2257,8 +2264,13 @@ ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run
         entered_finalize = true;
         const auto before = read_run_storage_tag(storage);
         try {
-            finalize_rc = transfer ? transfer_completed_run_fn_(device_ctx_, storage) :
-                                     finalize_run_fn_(device_ctx_, storage, outcome.detail, sizeof(outcome.detail));
+            if (transfer) {
+                result.code = transfer_completed_run_fn_(device_ctx_, storage);
+            } else if (finalize_with_origin_fn_ != nullptr) {
+                result = finalize_with_origin_fn_(device_ctx_, storage, outcome.detail, sizeof(outcome.detail));
+            } else {
+                result.code = finalize_run_fn_(device_ctx_, storage, outcome.detail, sizeof(outcome.detail));
+            }
             // A release marker already present at entry is noncanonical for a live run.
             if (before != RunStorageTag::Noncanonical) {
                 outcome.no_submission_released =
@@ -2283,11 +2295,12 @@ ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run
             entry.finalize_reserved = false;
             // A failed observer never touched teardown. A context refusal
             // also leaves the carrier intact and its recorded verdict reusable.
-            const bool intact = !entered_finalize || (tag == RunStorageTag::Canonical && !threw && finalize_rc != 0 &&
-                                                      finalize_rc != SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
+            const bool intact =
+                !entered_finalize || (tag == RunStorageTag::Canonical && !threw && result.code != 0 &&
+                                      (result.device_failure || result.code != SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED));
             if (teardown || !intact) {
                 entry.phase = NativeRunPhase::ISOLATED;
-                if (!threw && finalize_rc == 0 && !persisted) {
+                if (!threw && result.code == 0 && !persisted) {
                     outcome.fault = tag == RunStorageTag::Canonical ? FinalizeFault::NonDestroying :
                                                                       FinalizeFault::UnknownDestruction;
                 }
@@ -2303,11 +2316,12 @@ ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run
     }
 
     if (threw || outcome.fault != FinalizeFault::None) return outcome;
-    if (held && outcome.context_destroyed && finalize_rc == SIMPLER_NATIVE_RUN_CANCELLED) finalize_rc = 0;
-    const int rc = finalize_rc != 0 ? finalize_rc : (persisted ? persisted_rc : 0);
-    if (rc != 0) {
+    if (held && outcome.context_destroyed && !result.device_failure && result.code == SIMPLER_NATIVE_RUN_CANCELLED)
+        result = {};
+    if (result.code == 0 && persisted) result = {persisted_rc, 0, 0};
+    if (result.code != 0) {
         outcome.fault = FinalizeFault::Failed;
-        outcome.rc = rc;
+        outcome.result = result;
     }
     return outcome;
 }

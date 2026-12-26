@@ -41,6 +41,7 @@
 #include "runtime_c_api.h"
 #include "task_args_wire.h"
 #include "native_run_context.h"
+#include "runtime_status/run_error.h"
 
 #include <acl/acl.h>
 #include <dlfcn.h>
@@ -1758,6 +1759,7 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
     const long long trace_start_ns = state->trace_start_ns;
     char trace_attrs[sizeof(state->trace_attrs)];
     std::memcpy(trace_attrs, state->trace_attrs, sizeof(trace_attrs));
+    const bool local_program = state->use_program_error_policy();
     // A failed prepare launched no user tasks. There is no execution status
     // or output to read. Slot-private initialization can still own a pending
     // DMA, whose buffers are independent of these bindings and the workspace.
@@ -1828,10 +1830,10 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
         }
     }
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
-    if (validation_rc != 0) return validation_rc;
-    if (resources_rc != 0) return resources_rc;
-    if (no_device_submission) publish_released_preparation(state, runner);
-    return execution_rc != 0 ? execution_rc : reclaim_rc;
+    if (no_device_submission && validation_rc == 0 && resources_rc == 0) publish_released_preparation(state, runner);
+    return simpler::runtime_status::select_prepare_error(
+        local_program, execution_rc, validation_rc, resources_rc, reclaim_rc, trace_attrs
+    );
 }
 
 static int acquire_urma_run(OnboardNativeRunContext &state, const void *args, bool allow_acquire) {
@@ -2663,8 +2665,8 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
         state->phase.store(NativeRunPhase::Prepared, std::memory_order_release);
         return rc;
     }
+    state->record_launch_status(rc);
     if (rc != 0) {
-        state->completion_rc = rc;
         if (state->active_execution != nullptr) {
             state->phase.store(NativeRunPhase::Running, std::memory_order_release);
         } else {
@@ -2673,7 +2675,6 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
         }
         return rc;
     }
-    state->completion_rc = 0;
     state->phase.store(NativeRunPhase::Running, std::memory_order_release);
     return 0;
 }
@@ -2883,14 +2884,8 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     }
 }
 
-static int advance_native_run_observation(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int *complete, bool cooperative, const char *api
-) {
-    if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    *complete = 0;
+static int observe_native_run(OnboardNativeRunContext *state, int *complete, bool cooperative) {
     try {
-        auto *state = native_run_context(ctx, runtime, api);
-        if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         if (state->caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
         if (state->execution_retired) {
             *complete = 1;
@@ -2920,6 +2915,24 @@ static int advance_native_run_observation(
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+static int advance_native_run_observation(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int *complete, bool cooperative, const char *api
+) try {
+    if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *complete = 0;
+    auto *state = native_run_context(ctx, runtime, api);
+    if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    const int rc = observe_native_run(state, complete, cooperative);
+    // The fence records its own error at the source. An earlier attach, peer or
+    // retirement failure must also keep its place, even when its number is 507018.
+    if (rc != 0) {
+        if (auto *prepared = current_preparation(*state)) prepared->first_observation_error.record(rc, false);
+    }
+    return rc;
+} catch (...) {
+    return PTO_RUNTIME_ERR_INTERNAL;
 }
 
 int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete) {
@@ -2980,8 +2993,8 @@ static int wait_attached_native_run(OnboardNativeRunContext *state) {
     // Defer Core Swimlane errors until graph validation, output delivery and cleanup finish.
     if (drain.physical_complete && drain.device_rc == 0 && is_core_swimlane_capture_error(drain.diagnostics_rc)) {
         state->core_swimlane_capture_rc = drain.diagnostics_rc;
-    } else if (state->completion_rc == 0) {
-        state->completion_rc = drain.combined();
+    } else {
+        state->record_drain_status(drain);
     }
     if (execution_gate_cancelled(state) && state->completion_rc == 0)
         state->completion_rc = SIMPLER_NATIVE_RUN_CANCELLED;
@@ -3125,8 +3138,8 @@ int simpler_probe_run_retention(
 enum class NativeFinalizeMode { StrongObserve, FrameworkTransfer };
 
 static int finalize_native_run(
-    DeviceContextHandle ctx, RuntimeHandle runtime, NativeFinalizeMode mode = NativeFinalizeMode::StrongObserve,
-    char *detail = nullptr, size_t capacity = 0
+    DeviceContextHandle ctx, RuntimeHandle runtime, simpler::runtime_status::ProgramError &error,
+    NativeFinalizeMode mode, char *detail = nullptr, size_t capacity = 0
 ) try {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -3237,9 +3250,20 @@ static int finalize_native_run(
         note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
     }
     state->completion_rc = execution_rc;
+    // Preserve the observation for retry and ownership decisions. Only the caller's report can change.
+    const bool failed_run = launched && execution_rc != 0 && !execution_gate_cancelled(state);
+    const bool local_program = failed_run && state->use_program_error_policy();
+    if (local_program) error = {execution_rc, state->execution_failure};
+    const int event_rc =
+        prepared && prepared->first_observation_error.completion_event ? prepared->first_observation_error.code : 0;
     if (launched && !state->physical_complete) {
         // A cached error is not permission to release a live or unknown reader.
         // Keep the carrier, IO, actual streams and all unresolved cleanup debt.
+        if (error.from_device_drain) {
+            error.select_device_failure(
+                state->runner->device_run_terminal(execution_result(*state)), trace_attrs, event_rc
+            );
+        }
         return execution_rc != 0 ? execution_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
     // Cleanup has begun, including for an unlaunched preparation. A failed
@@ -3257,7 +3281,7 @@ static int finalize_native_run(
         } else if (attach_rc == 0) {
             if (launched && execution_rc == 0) collect_completion_feedback(state);
             // Error detail comes from the original call-owned record.
-            if (launched && execution_rc != 0 && !execution_gate_cancelled(state)) {
+            if (failed_run && (!local_program || error.from_device_drain)) {
                 (void)state->runner->read_device_run_result(execution_result(*state));
                 report_terminal_disagreement(state, execution_rc);
             }
@@ -3282,6 +3306,7 @@ static int finalize_native_run(
                 STRACE("chip.run.validate");
                 const DeviceRunTerminal terminal = state->runner->device_run_terminal(execution_result(*state));
                 if (execution_rc != 0) {
+                    error.select_device_failure(terminal, trace_attrs, event_rc);
                     state->host_api.set_observed_run_status(
                         terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
                     );
@@ -3398,6 +3423,7 @@ static int finalize_native_run(
     if (export_clock_log && !export_host_clock_alignment_log(output_prefix, trace_inv, clock_log_offset)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    error.note_cleanup({reclaim_rc, result_release_rc, core_swimlane_capture_rc, caller_diagnostics_rc});
     if (validation_rc != 0) return validation_rc;
     if (resources_rc != 0) return resources_rc;
     if ((launched || caller_owned || caller_launch_failed) && execution_rc != 0 &&
@@ -3417,7 +3443,8 @@ static int finalize_native_run(
 }
 
 int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
-    const int rc = finalize_native_run(ctx, runtime, NativeFinalizeMode::FrameworkTransfer);
+    simpler::runtime_status::ProgramError error;
+    const int rc = finalize_native_run(ctx, runtime, error, NativeFinalizeMode::FrameworkTransfer);
     if (rc != 0 && ctx != nullptr) {
         auto *runner = static_cast<DeviceRunnerBase *>(ctx);
         if (runner->execution_mode_latch().is_kernel()) runner->kernel_execution_state().poison(rc);
@@ -3436,8 +3463,15 @@ int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_obse
     }
 }
 
+SimplerFinalizeResult
+simpler_finalize_run_with_origin(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
+    simpler::runtime_status::ProgramError error;
+    const int rc = finalize_native_run(ctx, runtime, error, NativeFinalizeMode::StrongObserve, detail, capacity);
+    return error.report(rc);
+}
+
 int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
-    return finalize_native_run(ctx, runtime, NativeFinalizeMode::StrongObserve, detail, capacity);
+    return simpler_finalize_run_with_origin(ctx, runtime, detail, capacity).code;
 }
 
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
@@ -3453,8 +3487,8 @@ int simpler_run(
     rc = simpler_launch_run(ctx, runtime);
     if (rc == 0) rc = simpler_wait_run(ctx, runtime);
     if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return rc;
-    const int finalize_rc = simpler_finalize_run(ctx, runtime);
-    return finalize_rc != 0 ? finalize_rc : rc;
+    const auto result = simpler_finalize_run_with_origin(ctx, runtime, nullptr, 0);
+    return simpler::runtime_status::blocking_run_status(result, rc);
 }
 
 uint64_t get_arena_bank_gm_heap_base_ctx(DeviceContextHandle ctx, uint32_t bank_id) {

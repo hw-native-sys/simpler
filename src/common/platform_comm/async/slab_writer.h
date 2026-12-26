@@ -12,9 +12,10 @@
 #pragma once
 
 #include "platform_comm/async/writer.h"
+#include "runtime_status/completion_error.h"
 
 // Included from a runtime translation unit that has already declared defer_flush,
-// defer_error, and register_completion_condition.
+// and register_completion_condition.
 namespace simpler::comm::async {
 
 template <typename Ctx>
@@ -32,10 +33,7 @@ struct SlabCompletionWriter {
 
     __aicore__ void fail(int32_t error) {
         local_error = error;
-        if (ctx.task_token.is_valid() && ctx.completion_error_code != nullptr &&
-            *ctx.completion_error_code == SIMPLER_ERROR_NONE) {
-            *ctx.completion_error_code = error;
-        }
+        simpler::runtime_status::record_completion_error(ctx, error);
     }
 
     __aicore__ bool reserve(uint32_t upper_bound, CompletionReservation &reservation) {

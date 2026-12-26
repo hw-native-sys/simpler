@@ -72,8 +72,10 @@ original status in both modes; a failed allocation's nonnull output remains
 owned but unusable until checked free succeeds.
 
 Execution progress and normal successful observation perform no private-result
-D2H. An SDK error can request the original call's optional structured detail;
-that detail cannot override the SDK verdict. Only requested result backing admitted for recording
+D2H. After an SDK error the host may read the original call's retained
+record. The raw stream observation stays intact. For a failed local A2/A3
+L2 Program run, finalization reports the signed code from a valid failure
+record. Only requested result backing admitted for recording
 requires the separate replay-evidence read at external-use cleanup. That read
 never becomes an eager progress or ordinary result-observation prerequisite.
 
@@ -620,6 +622,18 @@ stream observer's verdict. Successful Program results require both a
 successful SDK observation and completion of all required output transfers.
 A5 resident target qualification still requires evidence of RTS propagation
 on hardware.
+
+### Local Program error reporting
+
+On A2/A3 a failed execution can report a confirmed per-run device failure
+at finalization. An existing lane exception keeps priority unless it came
+from that run's completion event returning `507018`. Later observations
+cannot change the source of the first error. The Worker distinguishes a
+device code from an equally numbered Host control status. The blocking
+`simpler_run` call logs a device code of `-1006` or `-1008` and returns
+`PTO_RUNTIME_ERR_INTERNAL` to prevent an invalid retry. A partial launch
+failure takes priority over a later drain or cleanup failure. Reporting
+an error neither completes the stream nor releases the carrier.
 
 Physical retirement is separate: poll queries own completion and actual wait
 consumption, and the internal `simpler_wait_run_completion` blocks on those

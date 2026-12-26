@@ -234,31 +234,6 @@ inline Queue *GetQueue(const RdmaInfo *info, uint32_t peer, uint32_t qp) {
 #include "platform_comm/comm_context.h"
 #include "runtime_status/error_codes.h"
 
-// Device operations are scripted above; the completion callback records the
-// real slab writer's registrations so duplicate registration is observable.
-#define PTO_ASYNC_KERNEL_API_H
-using CompletionToken = simpler::comm::async::CompletionToken;
-inline constexpr uint32_t MAX_COMPLETIONS_PER_TASK = 64;
-struct AsyncCtx {
-    struct Token {
-        bool is_valid() const { return true; }
-    } task_token;
-    uint32_t *completion_count;
-    int32_t *completion_error_code;
-    CompletionToken *completion_entries;
-    uint32_t completion_capacity;
-};
-inline bool async_ctx_is_deferred(const AsyncCtx &) { return true; }
-inline bool register_completion_condition(AsyncCtx &ctx, const CompletionToken &token) {
-    if (*ctx.completion_count >= ctx.completion_capacity) return false;
-    ctx.completion_entries[(*ctx.completion_count)++] = token;
-    return true;
-}
-namespace pto2::detail {
-inline void defer_error(AsyncCtx &ctx, int32_t error) { *ctx.completion_error_code = error; }
-inline void defer_flush(AsyncCtx &) {}
-}  // namespace pto2::detail
-#include "platform_comm/async/slab_writer.h"
 #include "backend/rdma/rdma_completion_kernel.h"
 
 namespace {
@@ -746,6 +721,20 @@ TEST(InDieSubmit, PublicTensorEntryRejectsNonzeroQpEvenWhenAvailable) {
         EXPECT_TRUE(g_script.device.empty());
         EXPECT_EQ(world.head, 1u);
     }
+}
+
+TEST(InDieSubmit, SlabAndRequestFailuresShareTheFirstCompletionError) {
+    uint32_t count = 0;
+    int32_t error = SIMPLER_ERROR_NONE;
+    CompletionToken entry{};
+    AsyncCtx ctx{{}, &count, &error, &entry, 1};
+    simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+    writer.fail(SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    writer.fail(SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(writer.error_code(), SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_FALSE(simpler::rdma::fail_request(ctx));
+    EXPECT_EQ(error, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_EQ(count, 0u);
 }
 
 TEST(InDieSubmit, PublicEntriesRegisterEachGetAndPutExactlyOnce) {

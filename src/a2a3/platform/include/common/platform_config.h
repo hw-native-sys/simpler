@@ -22,8 +22,7 @@
  * - Derived: All other limits calculated from base configuration
  */
 
-#ifndef SRC_A2A3_PLATFORM_INCLUDE_COMMON_PLATFORM_CONFIG_H_
-#define SRC_A2A3_PLATFORM_INCLUDE_COMMON_PLATFORM_CONFIG_H_
+#pragma once
 
 #include <cstdint>
 
@@ -110,6 +109,9 @@ constexpr int PLATFORM_STREAM_SYNC_TIMEOUT_MS = 50000;  // 50s (> op-exec 45s)
 
 // Clear spare workers directly during context initialization to avoid a control-stream wait.
 constexpr bool PLATFORM_BATCH_SPARE_WORKER_CLEARS = false;
+
+// Prefer a confirmed per-run failure over a stream error for local Program calls.
+constexpr bool PLATFORM_PROGRAM_DEVICE_ERROR = true;
 
 // =============================================================================
 // Derived Platform Limits
@@ -692,5 +694,3 @@ constexpr uint32_t AICORE_EXIT_NONCE_1 = 0xfffffff2U;
  * Used to indicate that pending_task_ids_ or running_task_ids_ slot is empty.
  */
 constexpr int AICPU_TASK_INVALID = -1;
-
-#endif  // SRC_A2A3_PLATFORM_INCLUDE_COMMON_PLATFORM_CONFIG_H_

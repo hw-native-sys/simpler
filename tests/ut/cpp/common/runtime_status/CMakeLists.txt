@@ -11,3 +11,5 @@
 #
 simpler_ut_runtime_case(tmr test_error_code_names.cpp NO_OBJS)
 simpler_ut_runtime_case(hbg test_error_code_names.cpp NO_OBJS)
+simpler_ut_runtime_case(tmr test_run_error.cpp NO_OBJS SOURCES ${CMAKE_SOURCE_DIR}/support/unified_log_stubs.cpp)
+simpler_ut_runtime_case(hbg test_run_error.cpp NO_OBJS SOURCES ${CMAKE_SOURCE_DIR}/support/unified_log_stubs.cpp)

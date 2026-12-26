@@ -36,6 +36,7 @@
 #include "prepare_callable_common.h"
 #include "task_args_wire.h"
 #include "native_run_context.h"
+#include "runtime_status/run_error.h"
 
 #include <dlfcn.h>
 
@@ -1084,6 +1085,7 @@ static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) 
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
     const long long trace_start_ns = state->trace_start_ns;
+    const bool local_program = state->use_program_error_policy();
     // A prepare that failed produced no device work, so there is no status to
     // read and nothing written to copy back. Whatever bindings its bind got as
     // far as recording are this attempt's, and end with it.
@@ -1102,9 +1104,8 @@ static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) 
     }
     destroy_native_run_context(state);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
-    if (validation_rc != 0) return validation_rc;
-    publish_released_preparation(state, runner);
-    return execution_rc;
+    if (validation_rc == 0) publish_released_preparation(state, runner);
+    return simpler::runtime_status::select_prepare_error(local_program, execution_rc, validation_rc);
 }
 
 int simpler_prepare_run(
@@ -1303,8 +1304,8 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         state->phase.store(NativeRunPhase::Prepared, std::memory_order_release);
         return rc;
     }
+    state->record_launch_status(rc);
     if (rc != 0) {
-        state->completion_rc = rc;
         if (state->active_execution != nullptr) {
             state->phase.store(NativeRunPhase::Running, std::memory_order_release);
         } else {
@@ -1313,7 +1314,6 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         }
         return rc;
     }
-    state->completion_rc = 0;
     state->phase.store(NativeRunPhase::Running, std::memory_order_release);
     return 0;
 }
@@ -1443,15 +1443,26 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
     }
 }
 
+// Simulation can return the device code directly from a completed drain.
+// Keep WAIT_INCOMPLETE exclusive to unobserved waits. The original code and
+// terminal remain available to finalize, including after physical retirement.
+static int observed_wait_status(const SimNativeRunContext &state) {
+    if (state.completion_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && state.physical_complete &&
+        state.execution_failure == SimNativeRunContext::ExecutionFailure::DeviceDrain &&
+        state.use_program_error_policy())
+        return PTO_RUNTIME_ERR_INTERNAL;
+    return state.completion_rc;
+}
+
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     if (phase == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INTERNAL;
-    if (phase == NativeRunPhase::Complete) return state->completion_rc;
+    if (phase == NativeRunPhase::Complete) return observed_wait_status(*state);
     if (state->physical_complete) {
         state->result_observed = true;
-        return state->completion_rc;
+        return observed_wait_status(*state);
     }
     // Bind the calling thread to this runner's simulated device before the
     // drain, so sim's lifecycle entry points carry the same contract as
@@ -1485,11 +1496,12 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     emit_native_run_runner_wall(state);
     collect_completion_feedback(state);
     if (state->physical_complete) state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
-    return state->completion_rc;
+    return observed_wait_status(*state);
 }
 
-int simpler_finalize_run_with_detail(
-    DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity
+static int finalize_native_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, simpler::runtime_status::ProgramError &error, char *detail,
+    size_t capacity
 ) try {
     SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -1542,6 +1554,8 @@ int simpler_finalize_run_with_detail(
         if (state->physical_complete) state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
     }
     if (const int drain_rc = state->check_finalize_drain(launched); drain_rc != 0) return drain_rc;
+    if (launched && execution_rc != 0 && state->use_program_error_policy())
+        error = {execution_rc, state->execution_failure};
     emit_native_run_runner_wall(state);
 
     int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
@@ -1553,6 +1567,7 @@ int simpler_finalize_run_with_detail(
                 if (execution_rc != 0) {
                     const auto terminal =
                         launched ? state->active_execution->prepared->terminal_result() : DeviceRunTerminal{};
+                    error.select_device_failure(terminal, state->trace_attrs);
                     state->host_api.set_observed_run_status(
                         terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
                     );
@@ -1602,6 +1617,17 @@ int simpler_finalize_run_with_detail(
     return PTO_RUNTIME_ERR_INTERNAL;
 }
 
+SimplerFinalizeResult
+simpler_finalize_run_with_origin(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
+    simpler::runtime_status::ProgramError error;
+    const int rc = finalize_native_run(ctx, runtime, error, detail, capacity);
+    return error.report(rc);
+}
+
+int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
+    return simpler_finalize_run_with_origin(ctx, runtime, detail, capacity).code;
+}
+
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     return simpler_finalize_run_with_detail(ctx, runtime, nullptr, 0);
 }
@@ -1615,8 +1641,8 @@ int simpler_run(
     rc = simpler_launch_run(ctx, runtime);
     if (rc == 0) rc = simpler_wait_run(ctx, runtime);
     if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return rc;
-    int finalize_rc = simpler_finalize_run(ctx, runtime);
-    return finalize_rc != 0 ? finalize_rc : rc;
+    const auto result = simpler_finalize_run_with_origin(ctx, runtime, nullptr, 0);
+    return simpler::runtime_status::blocking_run_status(result, rc);
 }
 
 // Sim prepares under the exclusive execution claim: `simpler_prepare_run` takes
