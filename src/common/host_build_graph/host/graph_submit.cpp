@@ -376,7 +376,7 @@ bool graph_submit_outer(
     // handful of non-Graph tasks. It dispatches no kernel of its own and the
     // sub-DAG it replays owns no task slots, so what is captured is its boundary:
     // the args it consumes and the edges those produce.
-    const bool capture_dep_graph = dep_gen_host_graph_enabled();
+    const bool capture_dep_graph = !orch->suppress_diagnostics && dep_gen_host_graph_enabled();
     if (capture_dep_graph) {
         const std::array<int32_t, SUBTASK_SLOT_COUNT> kernel_ids_capture{
             INVALID_KERNEL_ID,
@@ -552,7 +552,7 @@ TaskOutputTensors graph_record_submit_sub_task(
     OrchestratorState *orch, const CoreTaskArgs &args, LaneMask active_mask, TaskAttrs task_attrs,
     int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id
 ) {
-    ORCH_PHASE_START();
+    ORCH_PHASE_START_IF(!orch->suppress_diagnostics);
     TaskOutputTensors result;
     GraphRecording &recording = *active_graph_recording(orch);
 
@@ -871,7 +871,10 @@ GraphScopeResult OrchestratorState::graph_begin(
     }
     simpler::hbg::CalendarResourceSubmission submission;
     if (resources.count && !submission.prepare(*this, nullptr, resources)) return rejected;
-    ORCH_PHASE_START_SPANNING(active_graph().entry != nullptr ? active_graph().entry->submit_idx : g_orch_submit_idx);
+    ORCH_PHASE_START_SPANNING_IF(
+        !this->suppress_diagnostics,
+        active_graph().entry != nullptr ? active_graph().entry->submit_idx : g_orch_submit_idx
+    );
     const GraphScopeResult result = graph_begin_inner(graph_key, args, calendar_hint);
     if (resources.count && !result.has_error) submission.finish(*this, nullptr, result.task_id.local_id());
     ORCH_PHASE_END_SPANNING(HostPhaseKind::OrchGraphBegin, graph_key);
@@ -905,7 +908,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
     auto graph_it = state->graphs.find(graph_key);
     if (graph_it != state->graphs.end()) {
         TaskId submitted = TaskId::invalid();
-        ORCH_PHASE_START();
+        ORCH_PHASE_START_IF(!orch->suppress_diagnostics);
         if (graph_submit_recorded(
                 orch, state, graph_from_cache_record(*state, graph_it->second), graph_it->second, args, calendar_hint,
                 &submitted
@@ -913,10 +916,12 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
             result.task_id = submitted;
             ORCH_PHASE_END(HostPhaseKind::OrchGraphSubmit, TaskId::to_uint64(submitted));
 #if SIMPLER_DFX
-            g_orch_submit_idx++;
+            if (__builtin_expect(!orch->suppress_diagnostics, 1)) {
+                g_orch_submit_idx++;
 #if SIMPLER_ORCH_PROFILING
-            g_orch_submit_count++;
+                g_orch_submit_count++;
 #endif
+            }
 #endif
         } else {
             result.has_error = true;
@@ -949,15 +954,17 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
             return result;
         }
         TaskId submitted = TaskId::invalid();
-        ORCH_PHASE_START();
+        ORCH_PHASE_START_IF(!orch->suppress_diagnostics);
         if (graph_submit_pending(orch, state, graph_key, args, calendar_hint, &submitted)) {
             result.task_id = submitted;
             ORCH_PHASE_END(HostPhaseKind::OrchGraphSubmit, TaskId::to_uint64(submitted));
 #if SIMPLER_DFX
-            g_orch_submit_idx++;
+            if (__builtin_expect(!orch->suppress_diagnostics, 1)) {
+                g_orch_submit_idx++;
 #if SIMPLER_ORCH_PROFILING
-            g_orch_submit_count++;
+                g_orch_submit_count++;
 #endif
+            }
 #endif
         } else {
             result.has_error = true;
@@ -988,7 +995,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
     auto entry = std::make_unique<GraphInflightRecording>();
     entry->graph_key = graph_key;
 #if SIMPLER_DFX
-    entry->submit_idx = g_orch_submit_idx;
+    entry->submit_idx = orch->suppress_diagnostics ? 0u : g_orch_submit_idx;
 #endif
     if (!graph_capture_boundary(entry->boundary, args)) {
         orch->report_fatal(
@@ -1004,7 +1011,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
     state->inflight_count.store(state->inflight.size(), std::memory_order_release);
 
     TaskId submitted = TaskId::invalid();
-    ORCH_PHASE_START();
+    ORCH_PHASE_START_IF(!orch->suppress_diagnostics);
     if (graph_submit_pending(orch, state, graph_key, args, calendar_hint, &submitted)) {
         if (calendar_supported) entry_ptr->boundary.shell_id = submitted.local_id();
         result.recording = true;
@@ -1013,10 +1020,12 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
         result.task_id = submitted;
         ORCH_PHASE_END(HostPhaseKind::OrchGraphSubmit, TaskId::to_uint64(submitted));
 #if SIMPLER_DFX
-        g_orch_submit_idx++;
+        if (__builtin_expect(!orch->suppress_diagnostics, 1)) {
+            g_orch_submit_idx++;
 #if SIMPLER_ORCH_PROFILING
-        g_orch_submit_count++;
+            g_orch_submit_count++;
 #endif
+        }
 #endif
     } else {
         result.has_error = true;
@@ -1125,7 +1134,7 @@ bool OrchestratorState::graph_end() {
         return false;
     }
 
-    ORCH_PHASE_START();
+    ORCH_PHASE_START_IF(!this->suppress_diagnostics);
     std::optional<Graph> layout = graph_layout_image(*recording);
     // The claim is what decides where this thread writes, so it precedes the fill
     // and never moves the arena: a Graph the retained capacity cannot hold is
@@ -1182,7 +1191,10 @@ bool OrchestratorState::graph_end() {
 // Join every recording in flight and back-patch all deferred shells in submit
 // order. Orchestration completion is the only normal-path barrier.
 void OrchestratorState::graph_commit() {
-    ORCH_PHASE_START_SPANNING(active_graph().entry != nullptr ? active_graph().entry->submit_idx : g_orch_submit_idx);
+    ORCH_PHASE_START_SPANNING_IF(
+        !this->suppress_diagnostics,
+        active_graph().entry != nullptr ? active_graph().entry->submit_idx : g_orch_submit_idx
+    );
     graph_commit_inner();
     ORCH_PHASE_END_SPANNING(HostPhaseKind::OrchGraphCommit, 0);
 }
@@ -1197,7 +1209,7 @@ void OrchestratorState::graph_commit_inner() {
         std::unique_lock<std::mutex> lock(state->recording_mutex);
         if (state->inflight.empty()) return;
         {
-            ORCH_PHASE_START();
+            ORCH_PHASE_START_IF(!this->suppress_diagnostics);
             state->recording_cv.wait(lock, [&]() {
                 return !state->any_recording();
             });

@@ -2715,3 +2715,410 @@ TEST(NativeRunOperationLeaseTest, DomainRankArgumentErrorsLeaveReleaseAndAbortRe
         EXPECT_EQ(g_comm_free_calls, 1);
     }
 }
+
+TEST(NativeRunOperationLeaseTest, HeapControlLeaseSerializesWithFinalizeAndSupportsQuery) {
+    // Part 1a: Active probe_heap_bytes_fn_ holds ChipRunLane::state_->mu and HeapControlLease,
+    // blocking finalize() until released (synchronized deterministically via CV, no wall-clock sleep).
+    {
+        struct ProbeGate {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool probe_entered{false};
+            bool probe_release{false};
+            bool finalize_entered_validate{false};
+            std::thread::id probe_tid{};
+            int finalize_calls_seen{-1};
+        };
+        static ProbeGate *g_gate_a = nullptr;
+        ProbeGate gate;
+        g_gate_a = &gate;
+
+        ChipWorker worker;
+        prime(worker);
+        worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+        worker.finalize_device_fn_ = stub_finalize_device;
+        worker.heap_sizing_supported_ = true;
+        worker.validate_execution_context_fn_ = [](void *) -> int {
+            if (g_gate_a != nullptr) {
+                std::lock_guard<std::mutex> lk(g_gate_a->mu);
+                if (g_gate_a->probe_entered && std::this_thread::get_id() != g_gate_a->probe_tid) {
+                    g_gate_a->finalize_entered_validate = true;
+                    g_gate_a->cv.notify_all();
+                }
+            }
+            return 0;
+        };
+        worker.probe_heap_bytes_fn_ = [](void *, int32_t, const void *, SimplerHeapProbeReport *out,
+                                         size_t size) -> int {
+            if (size < sizeof(SimplerHeapProbeReport)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+            {
+                std::unique_lock<std::mutex> lk(g_gate_a->mu);
+                g_gate_a->probe_tid = std::this_thread::get_id();
+                g_gate_a->probe_entered = true;
+                g_gate_a->cv.notify_all();
+                g_gate_a->cv.wait(lk, [] {
+                    return g_gate_a->probe_release;
+                });
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_gate_a->finalize_calls_seen = g_device_finalize_calls;
+            }
+            *out = {};
+            out->schema = HEAP_PROBE_REPORT_SCHEMA;
+            out->required_heap_bytes = 4096;
+            out->configured_heap_bytes = 8192;
+            return 0;
+        };
+        worker.set_heap_capacity_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+
+        ASSERT_TRUE(worker.supports_heap_sizing());
+        ChipStorageTaskArgs args;
+        std::atomic<bool> probe_ok{false};
+        std::thread probe_thread;
+        std::thread finalize_thread;
+        struct CleanupA {
+            ProbeGate *gate;
+            std::thread *t1;
+            std::thread *t2;
+            ProbeGate **slot;
+            ~CleanupA() {
+                {
+                    std::lock_guard<std::mutex> lk(gate->mu);
+                    gate->probe_release = true;
+                    gate->cv.notify_all();
+                }
+                if (t1->joinable()) t1->join();
+                if (t2->joinable()) t2->join();
+                *slot = nullptr;
+            }
+        } cleanup{&gate, &probe_thread, &finalize_thread, &g_gate_a};
+
+        probe_thread = std::thread([&]() {
+            const SimplerHeapProbeReport rep = worker.probe_heap(1, &args);
+            probe_ok.store(
+                rep.required_heap_bytes == 4096 && rep.configured_heap_bytes == 8192, std::memory_order_release
+            );
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate.mu);
+            gate.cv.wait(lk, [&]() {
+                return gate.probe_entered;
+            });
+        }
+
+        std::atomic<bool> finalize_done{false};
+        finalize_thread = std::thread([&]() {
+            worker.finalize();
+            finalize_done.store(true, std::memory_order_release);
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate.mu);
+            gate.cv.wait(lk, [&]() {
+                return gate.finalize_entered_validate;
+            });
+        }
+
+        EXPECT_FALSE(finalize_done.load(std::memory_order_acquire));
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            EXPECT_EQ(g_device_finalize_calls, 0);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(gate.mu);
+            gate.probe_release = true;
+            gate.cv.notify_all();
+        }
+        probe_thread.join();
+        finalize_thread.join();
+        g_gate_a = nullptr;
+
+        EXPECT_TRUE(probe_ok.load(std::memory_order_acquire));
+        EXPECT_TRUE(finalize_done.load(std::memory_order_acquire));
+        EXPECT_EQ(gate.finalize_calls_seen, 0);
+        EXPECT_EQ(g_device_finalize_calls, 1);
+        EXPECT_EQ(g_destroy_context_calls, 1);
+        EXPECT_FALSE(worker.supports_heap_sizing());
+        EXPECT_THROW((void)worker.probe_heap(1, &args), std::runtime_error);
+        EXPECT_THROW(worker.set_heap_capacity(4096), std::runtime_error);
+    }
+
+    // Part 1b: Pause probe_thread inside validate_execution_context_fn_ AFTER ++active_heap_controls_
+    // and BEFORE with_idle_control() locks ChipRunLane::state_->mu, proving finalize() completes
+    // run_lane_->close(), publishes native_runs_closing_ = true, and blocks specifically on
+    // active_heap_controls_ == 0 before resetting run_lane_ or tearing down the device.
+    {
+        struct ValidateGate {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool probe_in_validate{false};
+            bool probe_release{false};
+            std::thread::id probe_tid{};
+        };
+        static ValidateGate *g_gate_b = nullptr;
+        ValidateGate gate;
+        g_gate_b = &gate;
+
+        ChipWorker worker;
+        prime(worker);
+        worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+        worker.finalize_device_fn_ = stub_finalize_device;
+        worker.heap_sizing_supported_ = true;
+        worker.probe_heap_bytes_fn_ = [](void *, int32_t, const void *, SimplerHeapProbeReport *out,
+                                         size_t size) -> int {
+            if (size < sizeof(SimplerHeapProbeReport)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+            *out = {};
+            out->schema = HEAP_PROBE_REPORT_SCHEMA;
+            return 0;
+        };
+        worker.set_heap_capacity_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+        worker.validate_execution_context_fn_ = [](void *) -> int {
+            if (g_gate_b != nullptr) {
+                std::unique_lock<std::mutex> lk(g_gate_b->mu);
+                if (std::this_thread::get_id() == g_gate_b->probe_tid) {
+                    g_gate_b->probe_in_validate = true;
+                    g_gate_b->cv.notify_all();
+                    g_gate_b->cv.wait(lk, [] {
+                        return g_gate_b->probe_release;
+                    });
+                }
+            }
+            return 0;
+        };
+
+        ChipStorageTaskArgs args;
+        std::atomic<bool> probe_refused_closed_lane{false};
+        std::atomic<bool> finalize_done{false};
+        std::thread probe_thread;
+        std::thread finalize_thread;
+        struct CleanupB {
+            ValidateGate *gate;
+            std::thread *t1;
+            std::thread *t2;
+            ValidateGate **slot;
+            ~CleanupB() {
+                {
+                    std::lock_guard<std::mutex> lk(gate->mu);
+                    gate->probe_release = true;
+                    gate->cv.notify_all();
+                }
+                if (t1->joinable()) t1->join();
+                if (t2->joinable()) t2->join();
+                *slot = nullptr;
+            }
+        } cleanup{&gate, &probe_thread, &finalize_thread, &g_gate_b};
+
+        probe_thread = std::thread([&]() {
+            {
+                std::lock_guard<std::mutex> lk(gate.mu);
+                gate.probe_tid = std::this_thread::get_id();
+                gate.cv.notify_all();
+            }
+            try {
+                (void)worker.probe_heap(1, &args);
+            } catch (const std::runtime_error &) {
+                probe_refused_closed_lane.store(true, std::memory_order_release);
+            }
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate.mu);
+            gate.cv.wait(lk, [&]() {
+                return gate.probe_in_validate;
+            });
+        }
+
+        finalize_thread = std::thread([&]() {
+            worker.finalize();
+            finalize_done.store(true, std::memory_order_release);
+        });
+
+        // Wait on the production condition variable until stop_and_cleanup_native_runs() has
+        // closed run_lane_, set native_runs_closing_ = true, and parked on active_heap_controls_ == 0.
+        {
+            std::unique_lock<std::mutex> lk(worker.native_run_mu_);
+            worker.native_run_ops_done_.wait(lk, [&]() {
+                return worker.native_runs_closing_;
+            });
+            EXPECT_EQ(worker.active_heap_controls_, 1u);
+            EXPECT_NE(worker.run_lane_, nullptr);
+        }
+        EXPECT_FALSE(finalize_done.load(std::memory_order_acquire));
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            EXPECT_EQ(g_device_finalize_calls, 0);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(gate.mu);
+            gate.probe_release = true;
+            gate.cv.notify_all();
+        }
+        probe_thread.join();
+        finalize_thread.join();
+        g_gate_b = nullptr;
+
+        EXPECT_TRUE(probe_refused_closed_lane.load(std::memory_order_acquire));
+        EXPECT_TRUE(finalize_done.load(std::memory_order_acquire));
+        EXPECT_EQ(g_device_finalize_calls, 1);
+        EXPECT_EQ(g_destroy_context_calls, 1);
+    }
+
+    // Part 1c: require_heap_sizing_supported preserves ExecutionContextRefused / RuntimeError
+    // over UnsupportedRuntimeOperation across quiesced, foreign-process, and foreign-context states.
+    {
+        ChipWorker worker;
+        prime(worker);
+        worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+        worker.heap_sizing_supported_ = true;
+        worker.probe_heap_bytes_fn_ = [](void *, int32_t, const void *, SimplerHeapProbeReport *, size_t) -> int {
+            return 0;
+        };
+        worker.set_heap_capacity_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+
+        // After quiesce_host_uses(), initialized_ stays true while native_runs_closing_ becomes true.
+        EXPECT_FALSE(worker.quiesce_host_uses());
+        EXPECT_TRUE(worker.initialized_);
+        EXPECT_FALSE(worker.supports_heap_sizing());
+        auto expect_runtime_not_unsupported = [](const auto &fn) {
+            try {
+                fn();
+                FAIL() << "expected std::runtime_error";
+            } catch (const UnsupportedRuntimeOperation &) {
+                FAIL() << "must not misclassify closing/quiesced worker as UnsupportedRuntimeOperation";
+            } catch (const std::runtime_error &) {
+                SUCCEED();
+            }
+        };
+        ChipStorageTaskArgs args;
+        expect_runtime_not_unsupported([&]() {
+            worker.require_heap_sizing_supported("probe_heap");
+        });
+        expect_runtime_not_unsupported([&]() {
+            (void)worker.probe_heap(1, &args);
+        });
+        expect_runtime_not_unsupported([&]() {
+            worker.set_heap_capacity(4096);
+        });
+
+        // Foreign process must throw ExecutionContextRefused (never UnsupportedRuntimeOperation).
+        ChipWorker foreign_worker;
+        prime(foreign_worker);
+        foreign_worker.run_lane_ = std::make_unique<ChipRunLane>(foreign_worker);
+        foreign_worker.heap_sizing_supported_ = true;
+        foreign_worker.probe_heap_bytes_fn_ = worker.probe_heap_bytes_fn_;
+        foreign_worker.set_heap_capacity_fn_ = worker.set_heap_capacity_fn_;
+        const uint64_t foreign_pid = static_cast<uint64_t>(getpid()) + 1u;
+        foreign_worker.execution_environment_ = ChipWorker::ExecutionEnvironment{foreign_pid, 1, 1, 0, false};
+        foreign_worker.execution_process_id_.store(foreign_pid, std::memory_order_release);
+        EXPECT_FALSE(foreign_worker.supports_heap_sizing());
+        EXPECT_THROW(foreign_worker.require_heap_sizing_supported("probe_heap"), ExecutionContextRefused);
+        EXPECT_THROW((void)foreign_worker.probe_heap(1, &args), ExecutionContextRefused);
+        EXPECT_THROW(foreign_worker.set_heap_capacity(4096), ExecutionContextRefused);
+        // Prevent destructor from trying to close a foreign-process lane/worker.
+        foreign_worker.run_lane_.reset();
+        foreign_worker.initialized_ = false;
+        foreign_worker.device_ctx_ = nullptr;
+        foreign_worker.execution_environment_.reset();
+        foreign_worker.execution_process_id_.store(0, std::memory_order_release);
+
+        // Foreign execution context must throw ExecutionContextRefused even when heap_sizing_supported_ is false.
+        ChipWorker bad_ctx_worker;
+        prime(bad_ctx_worker);
+        bad_ctx_worker.run_lane_ = std::make_unique<ChipRunLane>(bad_ctx_worker);
+        bad_ctx_worker.heap_sizing_supported_ = false;
+        g_context_rc = -1;
+        EXPECT_THROW(bad_ctx_worker.require_heap_sizing_supported("probe_heap"), ExecutionContextRefused);
+        g_context_rc = 0;
+    }
+
+    // Part 2: Concurrent race between probe_heap, set_heap_capacity, supports_heap_sizing,
+    // and finalize() across teardown -> clear_runtime_binding() must remain TSan-clean.
+    for (int iter = 0; iter < 10; ++iter) {
+        ChipWorker worker;
+        prime(worker);
+        worker.execution_environment_ =
+            ChipWorker::ExecutionEnvironment{static_cast<uint64_t>(getpid()), 1, 1, 0, false};
+        worker.execution_process_id_.store(static_cast<uint64_t>(getpid()), std::memory_order_release);
+        worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+        worker.finalize_device_fn_ = stub_finalize_device;
+        worker.heap_sizing_supported_ = true;
+        worker.probe_heap_bytes_fn_ = [](void *, int32_t, const void *, SimplerHeapProbeReport *out,
+                                         size_t size) -> int {
+            if (size < sizeof(SimplerHeapProbeReport)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+            *out = {};
+            out->schema = HEAP_PROBE_REPORT_SCHEMA;
+            out->required_heap_bytes = 2048;
+            return 0;
+        };
+        worker.set_heap_capacity_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+
+        std::mutex ready_mu;
+        std::condition_variable ready_cv;
+        bool probe_ready = false;
+        bool sizing_ready = false;
+        std::atomic<bool> stop{false};
+        std::atomic<bool> unexpected_error{false};
+        ChipStorageTaskArgs args;
+        std::thread probe_racer([&]() {
+            bool notified = false;
+            while (!stop.load(std::memory_order_acquire)) {
+                try {
+                    const SimplerHeapProbeReport rep = worker.probe_heap(1, &args);
+                    if (rep.required_heap_bytes != 2048) unexpected_error.store(true, std::memory_order_release);
+                } catch (const std::runtime_error &) {
+                    // Expected once finalize() begins closing the lane / worker.
+                } catch (...) {
+                    unexpected_error.store(true, std::memory_order_release);
+                }
+                if (!notified) {
+                    notified = true;
+                    std::lock_guard<std::mutex> lk(ready_mu);
+                    probe_ready = true;
+                    ready_cv.notify_all();
+                }
+            }
+        });
+        std::thread sizing_racer([&]() {
+            bool notified = false;
+            while (!stop.load(std::memory_order_acquire)) {
+                (void)worker.supports_heap_sizing();
+                try {
+                    worker.set_heap_capacity(4096);
+                } catch (const std::runtime_error &) {
+                    // Expected once finalize() begins closing the lane / worker.
+                } catch (...) {
+                    unexpected_error.store(true, std::memory_order_release);
+                }
+                if (!notified) {
+                    notified = true;
+                    std::lock_guard<std::mutex> lk(ready_mu);
+                    sizing_ready = true;
+                    ready_cv.notify_all();
+                }
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(ready_mu);
+            ready_cv.wait(lk, [&]() {
+                return probe_ready && sizing_ready;
+            });
+        }
+        worker.finalize();
+        stop.store(true, std::memory_order_release);
+        probe_racer.join();
+        sizing_racer.join();
+
+        EXPECT_FALSE(unexpected_error.load(std::memory_order_acquire));
+        EXPECT_FALSE(worker.supports_heap_sizing());
+    }
+}

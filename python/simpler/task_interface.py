@@ -29,6 +29,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import ctypes
+import operator
 import os
 import shutil
 import sys
@@ -86,6 +87,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     DataType,
     DeviceMemoryInfo,
     ExecutionContextRefused,
+    HeapProbeReport,
     ProvenanceTable,
     RunPreparationRefused,
     RuntimeEnv,
@@ -142,6 +144,34 @@ from .comm_endpoints import DEVICE_AICPU
 def _validate_chip_directions(target: ChipCallable | None, args: TaskArgs) -> None:
     """Reject conflicting declarations and insufficient grants before any argument is imported."""
     _ti_module._validate_chip_directions(target, args)
+
+
+def _validate_chip_storage_directions(target: ChipCallable | None, args: ChipStorageTaskArgs) -> None:
+    """Reject missing or conflicting ChipStorageTaskArgs tensor directions against the target callable."""
+    for i in range(args.tensor_count()):
+        direction = args.direction(i)
+        if direction not in (ArgDirection.IN, ArgDirection.OUT, ArgDirection.INOUT):
+            raise ValueError(f"argument {i} requires a tensor direction")
+        if target is not None and i < target.sig_count and direction != target.sig(i):
+            raise ValueError(
+                f"argument {i}: ChipStorageTaskArgs direction {direction.name} "
+                f"conflicts with callable direction {target.sig(i).name}"
+            )
+
+
+def _validate_heap_capacity_bytes(heap_bytes: int, *, api: str) -> int:
+    """Validate an explicit HBG heap capacity byte count across ChipWorker and Worker."""
+    if isinstance(heap_bytes, bool):
+        raise TypeError(f"{api}: heap_bytes must be an integer")
+    try:
+        value = operator.index(heap_bytes)
+    except TypeError as exc:
+        raise TypeError(f"{api}: heap_bytes must be an integer") from exc
+    min_bytes = int(_ti_module._HBG_MIN_HEAP_BYTES)
+    max_bytes = int(_ti_module._HBG_MAX_HEAP_BYTES)
+    if value < min_bytes or value > max_bytes:
+        raise ValueError(f"{api}: heap_bytes={value} must be in [{min_bytes}, {max_bytes}] bytes")
+    return value
 
 
 def _materialize_chip_task_args(
@@ -227,6 +257,7 @@ __all__ = [
     "DataType",
     "DeviceMemoryInfo",
     "ExecutionContextRefused",
+    "HeapProbeReport",
     "CoreSwimlaneCaptureFailed",
     "CommMarkerCleanupError",
     "RunPreparationRefused",
@@ -2641,3 +2672,66 @@ class ChipWorker:
     def device_memory_info(self) -> DeviceMemoryInfo:
         """Device-wide ACL_HBM_MEM free/total byte snapshot."""
         return self._impl.device_memory_info()
+
+    @property
+    def supports_heap_sizing(self) -> bool:
+        """Whether this initialized runtime supports host-only HBG heap probing and pre-commit sizing."""
+        return bool(self._impl.supports_heap_sizing)
+
+    def probe_heap(
+        self,
+        handle: CallableHandle,
+        args: TaskArgs | ChipStorageTaskArgs | None = None,
+    ) -> HeapProbeReport:
+        """Run host-only HBG orchestration and heap planning without committing the device heap."""
+        with self._run_lock:
+            if self._argument_imports is not None:
+                raise RuntimeError("ChipWorker.probe_heap: retained argument mappings require successful finalize()")
+            if not self.initialized:
+                raise RuntimeError("ChipWorker.probe_heap: ChipWorker is not initialized")
+            self._impl._require_heap_sizing_supported("probe_heap")
+            state = self._resolve_handle(handle)
+            if args is None:
+                return self._impl.probe_heap(int(state.slot_id), ChipStorageTaskArgs())
+            if isinstance(args, ChipStorageTaskArgs):
+                _validate_chip_storage_directions(state.target, args)
+                return self._impl.probe_heap(int(state.slot_id), args)
+            if isinstance(args, TaskArgs):
+                _require_data_args(args)
+                if _remote_sidecar_for(args) is not None:
+                    raise TypeError("ChipWorker.probe_heap: remote tensor descriptors are not supported")
+                snap = _ti_module._snapshot_local_task_args(args)
+                _validate_chip_directions(state.target, snap)
+                for i in range(snap.tensor_count()):
+                    if snap.tensor(i).buffer.address_space == AddressSpace.DEVICE:
+                        raise ValueError(
+                            f"ChipWorker.probe_heap: argument {i} is DEVICE; use Worker.probe_heap or "
+                            "ChipStorageTaskArgs for device descriptors"
+                        )
+                    if snap.transfer(i) == TensorTransfer.NONE:
+                        continue
+                    if snap.transfer(i) != TensorTransfer.H2D:
+                        raise ValueError(
+                            f"ChipWorker.probe_heap: argument {i} requires NONE or H2D; "
+                            f"{snap.transfer(i).name} is not supported"
+                        )
+                registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
+                try:
+                    chip_args = _materialize_chip_task_args(snap, registry)
+                    return self._impl.probe_heap(int(state.slot_id), chip_args)
+                finally:
+                    registry.close()
+            raise TypeError("ChipWorker.probe_heap expects TaskArgs, ChipStorageTaskArgs, or None")
+
+    def set_heap_capacity(self, heap_bytes: int) -> None:
+        """Set the HBG GM heap capacity before the first run commits the pool."""
+        with self._run_lock:
+            if self._argument_imports is not None:
+                raise RuntimeError(
+                    "ChipWorker.set_heap_capacity: retained argument mappings require successful finalize()"
+                )
+            if not self.initialized:
+                raise RuntimeError("ChipWorker.set_heap_capacity: ChipWorker is not initialized")
+            self._impl._require_heap_sizing_supported("set_heap_capacity")
+            value = _validate_heap_capacity_bytes(heap_bytes, api="ChipWorker.set_heap_capacity")
+            self._impl.set_heap_capacity(value)

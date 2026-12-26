@@ -127,6 +127,9 @@ struct OrchestratorState final {
     std::vector<simpler::hbg::IndirectTensorUse> indirect_inputs;
     std::vector<int32_t> phase_anchors;
     bool calendar_supported{false};
+    // Suppresses process-global profiling counters, host phase trace records,
+    // and host dependency-graph capture during dry-run heap probes.
+    bool suppress_diagnostics{false};
     simpler::hbg::CalendarContract calendar;
 
     // === ARGUMENT POOLS (host-only) ===

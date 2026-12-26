@@ -24,9 +24,11 @@
 // Worker admission reports failures to the caller. Only runtime binders
 // link the platform log adapter and check platform-specific capacity.
 template <bool LogErrors = false>
-inline int validate_entry_directions(const ChipTensor *tensors, int count, const std::vector<ArgDirection> &signature) {
+inline int
+validate_entry_directions(const ChipTensor *tensors, int count, const ArgDirection *signature, int sig_count) {
     if (count < 0 || (count && !tensors)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    for (int i = 0; i < count && static_cast<size_t>(i) < signature.size(); ++i) {
+    if (sig_count < 0 || (sig_count && !signature)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    for (int i = 0; i < count && i < sig_count; ++i) {
         const auto direction = tensors[i].direction();
         if (direction != ArgDirection::SCALAR && direction == signature[i]) continue;
         if constexpr (LogErrors) {
@@ -38,6 +40,13 @@ inline int validate_entry_directions(const ChipTensor *tensors, int count, const
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     return 0;
+}
+
+template <bool LogErrors = false>
+inline int validate_entry_directions(const ChipTensor *tensors, int count, const std::vector<ArgDirection> &signature) {
+    return validate_entry_directions<LogErrors>(
+        tensors, count, signature.empty() ? nullptr : signature.data(), static_cast<int>(signature.size())
+    );
 }
 
 inline int validate_entry_directions(const PlatformChipArgs *args, const std::vector<ArgDirection> &signature) {

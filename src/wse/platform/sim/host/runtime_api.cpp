@@ -1390,6 +1390,24 @@ size_t committed_device_memory_ctx(DeviceContextHandle ctx) {
     return guarded_runner_call<&WseHostRunner::committed_device_memory>(ctx, 0);
 }
 
+int simpler_probe_heap_bytes_ctx(
+    DeviceContextHandle ctx, int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out, size_t out_bytes
+) {
+    if (ctx == NULL || orch_args == NULL || out == NULL || out_bytes < sizeof(SimplerHeapProbeReport)) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    (void)callable_id;
+    return PTO_RUNTIME_ERR_UNSUPPORTED;
+}
+
+int simpler_set_heap_capacity_ctx(DeviceContextHandle ctx, uint64_t heap_bytes) {
+    if (ctx == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    (void)heap_bytes;
+    return PTO_RUNTIME_ERR_UNSUPPORTED;
+}
+
+int simpler_heap_sizing_supported(void) { return 0; }
+
 int simpler_set_retain_runs_ctx(DeviceContextHandle ctx, int32_t enabled) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     try {

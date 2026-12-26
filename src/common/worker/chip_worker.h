@@ -630,6 +630,10 @@ public:
     uint64_t retained_temp_addr(uint32_t slot_id) const;
     size_t committed_device_memory() const;
     DeviceMemoryInfo device_memory_info() const;
+    bool supports_heap_sizing() const noexcept;
+    void require_heap_sizing_supported(const char *op) const;
+    SimplerHeapProbeReport probe_heap(int32_t callable_id, const ChipStorageTaskArgs *args) const;
+    void set_heap_capacity(uint64_t heap_bytes);
     bool has_fixed_memory_windows() const noexcept { return initialized_ && get_fixed_memory_window_fn_ != nullptr; }
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id, int32_t device_id = -1) const;
     std::pair<uint64_t, uint64_t>
@@ -865,6 +869,28 @@ private:
     using SimplerAbortRunPlanFn = decltype(&simpler_abort_run_plan_ctx);
     using SimplerEnableWorkspaceManagementFn = decltype(&simpler_enable_workspace_management_ctx);
     using SimplerGetWorkspaceReportFn = decltype(&simpler_get_workspace_report_ctx);
+    using SimplerHeapSizingSupportedFn = decltype(&simpler_heap_sizing_supported);
+    using SimplerProbeHeapBytesFn = decltype(&simpler_probe_heap_bytes_ctx);
+    using SimplerSetHeapCapacityFn = decltype(&simpler_set_heap_capacity_ctx);
+    class HeapControlLease {
+    public:
+        HeapControlLease(const ChipWorker *worker, ChipRunLane *lane) noexcept :
+            worker_(worker),
+            lane_(lane) {}
+        HeapControlLease(const HeapControlLease &) = delete;
+        HeapControlLease &operator=(const HeapControlLease &) = delete;
+        HeapControlLease(HeapControlLease &&other) noexcept :
+            worker_(std::exchange(other.worker_, nullptr)),
+            lane_(std::exchange(other.lane_, nullptr)) {}
+        HeapControlLease &operator=(HeapControlLease &&) = delete;
+        ~HeapControlLease() noexcept;
+        ChipRunLane *lane() const noexcept { return lane_; }
+
+    private:
+        const ChipWorker *worker_{nullptr};
+        ChipRunLane *lane_{nullptr};
+    };
+    [[nodiscard]] HeapControlLease acquire_idle_heap_control_lease(const char *op) const;
     SimplerSetWorkspaceBudgetFn set_workspace_budget_fn_ = nullptr;
     SimplerAdmissibleRunResourceSetsFn admissible_run_resource_sets_fn_ = nullptr;
     SimplerAbortRunPlanFn abort_run_plan_fn_ = nullptr;
@@ -874,6 +900,10 @@ private:
     // init entry installs the manager for every caller.
     SimplerEnableWorkspaceManagementFn enable_workspace_management_fn_ = nullptr;
     SimplerGetWorkspaceReportFn get_workspace_report_fn_ = nullptr;
+    SimplerHeapSizingSupportedFn heap_sizing_supported_fn_ = nullptr;
+    SimplerProbeHeapBytesFn probe_heap_bytes_fn_ = nullptr;
+    SimplerSetHeapCapacityFn set_heap_capacity_fn_ = nullptr;
+    bool heap_sizing_supported_{false};
     // Latched when init accepted a budget. A caller protecting teardown reads
     // this, never "the last query worked", so a failed query cannot pass for a
     // context that never had a budget.
@@ -1164,6 +1194,8 @@ private:
     std::unordered_set<std::shared_ptr<NativeRunEntry>> native_runs_;
     mutable std::mutex native_run_mu_;
     bool native_runs_closing_{false};
+    mutable size_t active_heap_controls_{0};
+    std::atomic<uint64_t> execution_process_id_{0};
     /**
      * Retired-but-unobserved entries, and the largest count sampled so far.
      * Counting walks the active runs, so it requires `native_run_mu_` held.
@@ -1172,7 +1204,7 @@ private:
     mutable size_t unobserved_completed_high_water_{0};
     void validate_execution_process() const;
     /** Signalled whenever an operation lease is released or a run entry is removed. */
-    std::condition_variable native_run_ops_done_;
+    mutable std::condition_variable native_run_ops_done_;
 
     // Both entries are reserved together under native_run_mu_. While the
     // lease is held, finalization must wait before touching either carrier.

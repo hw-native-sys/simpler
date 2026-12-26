@@ -619,8 +619,9 @@ static TaskOutputTensors submit_task_common(
     int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id,
     const simpler::hbg::IndirectTensorInput *inputs = nullptr, uint32_t input_count = 0
 ) {
-    ORCH_STEP_START();
-    ORCH_PHASE_START();
+    const bool diag_enabled = !orch->suppress_diagnostics;
+    ORCH_STEP_START_IF(diag_enabled);
+    ORCH_PHASE_START_IF(diag_enabled);
     TaskOutputTensors result;
     OutputLayout layout;
     layout.total_output_size = 0;
@@ -665,7 +666,7 @@ static TaskOutputTensors submit_task_common(
     // is recorded from the dependency path itself, which makes it the runtime's
     // own answer rather than a reconstruction — the sole source of truth for
     // fanout now that the swimlane hot path no longer records it.
-    const bool capture_dep_graph = dep_gen_host_graph_enabled();
+    const bool capture_dep_graph = diag_enabled && dep_gen_host_graph_enabled();
     if (capture_dep_graph) {
         const std::array<int32_t, SUBTASK_SLOT_COUNT> kernel_ids_capture{
             aic_kernel_id,
@@ -836,10 +837,12 @@ static TaskOutputTensors submit_task_common(
 
 #if SIMPLER_DFX
     orch->tasks_submitted++;
+    if (__builtin_expect(diag_enabled, 1)) {
 #if SIMPLER_ORCH_PROFILING
-    g_orch_submit_count++;
+        g_orch_submit_count++;
 #endif
-    g_orch_submit_idx++;
+        g_orch_submit_idx++;
+    }
 #endif
     return result;
 }
@@ -1156,8 +1159,9 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
         );
     }
 
-    ORCH_STEP_START();
-    ORCH_PHASE_START();
+    const bool diag_enabled = !orch->suppress_diagnostics;
+    ORCH_STEP_START_IF(diag_enabled);
+    ORCH_PHASE_START_IF(diag_enabled);
 
     OutputLayout layout;
     layout.total_output_size = 0;
@@ -1293,10 +1297,12 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
 
 #if SIMPLER_DFX
     orch->tasks_submitted++;
+    if (__builtin_expect(diag_enabled, 1)) {
 #if SIMPLER_ORCH_PROFILING
-    g_orch_submit_count++;
+        g_orch_submit_count++;
 #endif
-    g_orch_submit_idx++;
+        g_orch_submit_idx++;
+    }
 #endif
 
     return outputs;
@@ -1314,5 +1320,7 @@ void OrchestratorState::mark_done() {
     }
     orch->scope_stack_top = -1;
     orch->manual_begin_depth = CHIP_MAX_SCOPE_DEPTH;
-    orch_profiling_mark_done();
+    if (!orch->suppress_diagnostics) {
+        orch_profiling_mark_done();
+    }
 }

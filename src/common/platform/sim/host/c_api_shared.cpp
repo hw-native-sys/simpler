@@ -1107,13 +1107,18 @@ static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) 
     return execution_rc;
 }
 
+static simpler::ModuleThreadValue<bool> &sim_prepare_thread_flag() {
+    static simpler::ModuleThreadValue<bool> preparing;
+    return preparing;
+}
+
 int simpler_prepare_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
 ) {
     // The thread owns capture/prepare state even when a recursive call names
     // another runner or disables capture. Hold admission through all cleanup.
-    static simpler::ModuleThreadValue<bool> preparing;
+    auto &preparing = sim_prepare_thread_flag();
     if (preparing.get()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (preparing.try_set(true) != 0) return PTO_RUNTIME_ERR_INTERNAL;
     const auto prepare_scope = RAIIScopeGuard([&]() {
@@ -1742,6 +1747,37 @@ size_t committed_device_memory_ctx(DeviceContextHandle ctx) {
         return 0;
     }
 }
+
+int simpler_probe_heap_bytes_ctx(
+    DeviceContextHandle ctx, int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out, size_t out_bytes
+) {
+    static_assert(
+        std::is_trivially_copyable_v<SimplerHeapProbeReport> && std::is_standard_layout_v<SimplerHeapProbeReport> &&
+        sizeof(SimplerHeapProbeReport) == 56
+    );
+    if (ctx == NULL || orch_args == NULL || out == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (out_bytes < sizeof(SimplerHeapProbeReport)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (!SimDeviceRunnerBase::heap_sizing_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (sim_prepare_thread_flag().get()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    try {
+        return static_cast<SimDeviceRunnerBase *>(ctx)->probe_heap_bytes(callable_id, orch_args, out);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int simpler_set_heap_capacity_ctx(DeviceContextHandle ctx, uint64_t heap_bytes) {
+    if (ctx == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (!SimDeviceRunnerBase::heap_sizing_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (sim_prepare_thread_flag().get()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    try {
+        return static_cast<SimDeviceRunnerBase *>(ctx)->set_heap_capacity(heap_bytes);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int simpler_heap_sizing_supported(void) { return SimDeviceRunnerBase::heap_sizing_supported() ? 1 : 0; }
 
 int simpler_callable_calendar_pgo_opt_out_supported(void) {
     return runtime_calendar_pgo_supported_impl != nullptr && runtime_calendar_pgo_supported_impl() != 0;

@@ -63,7 +63,8 @@ In a `@scene_test`, set `CASES[*]["config"]["runtime_env"]` to select worker
 capacity. The harness groups cases by the consumed ring capacities
 before initialization. TRB uses
 `ring_task_window`, `ring_heap` and `ring_dep_pool`. HBG reads `ring_task_window[0]`
-for graph task capacity and, on A2/A3 and A5, `ring_heap[0]` for heap capacity.
+for graph task capacity and, on A2/A3, A5, and A6, `ring_heap[0]` for initial
+heap capacity (resizable before the first run via `Worker.set_heap_capacity`).
 
 ## Reading the results
 

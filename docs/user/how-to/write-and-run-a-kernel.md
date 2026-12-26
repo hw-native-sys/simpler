@@ -94,7 +94,9 @@ in `CASES`**, not on the decorator. Ordinary cases can omit `"config"`.
 The runtime selects the AICPU thread count.
 The harness passes `runtime_env` to the worker at initialization. TRB reads
 all four rings. HBG uses `ring_task_window[0]` for its graph task table and,
-on A2/A3 and A5, `ring_heap[0]` for its graph heap. See the
+on A2/A3, A5, and A6, `ring_heap[0]` for its initial graph heap (probe and
+adjust before the first run with `Worker.probe_heap` and
+`Worker.set_heap_capacity`). See the
 [Python API reference](../reference/python-api.md#runtimeenv) for details.
 
 ## Option B — the `Worker` API directly
