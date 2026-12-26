@@ -15,12 +15,15 @@
 #include <cstring>
 #include <type_traits>
 
+#include "host/runtime_launch_image.h"
 #include "runtime.h"
 
 TEST(RuntimeWorkersBoundary, DescriptorLengthsExcludeSharedState) {
     const Runtime runtime;
+    RuntimeLaunchImage image;
+    image.prepare(runtime, runtime_launch_entry_args_plan(runtime));
     EXPECT_LE(runtime_device_launch_size(runtime), runtime_device_extent_size(runtime));
-    EXPECT_LE(runtime_device_copy_size(runtime), runtime_device_extent_size(runtime));
+    EXPECT_LE(image.size(), runtime_device_extent_size(runtime));
     EXPECT_EQ(runtime_device_initialized_prefix_size(runtime), sizeof(DeviceRuntimeLaunchDesc));
     EXPECT_EQ(runtime_device_extent_size(runtime), sizeof(DeviceRuntimeLaunchDesc));
     const auto descriptor_begin = reinterpret_cast<uintptr_t>(&runtime.dev);

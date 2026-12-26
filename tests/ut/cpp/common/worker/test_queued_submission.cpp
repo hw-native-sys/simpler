@@ -278,6 +278,62 @@ TEST(NativeSubmissionRefTest, RejectsMissingCallbackBeforeRetaining) {
     EXPECT_EQ(counter.references, 0);
 }
 
+TEST(QueuedSubmissionTest, SnapshotRejectsInvalidCountsBeforeCopyingArguments) {
+    ChipStorageTaskArgs src{};
+    for (auto &tensor : src.tensors_)
+        tensor.address_space = AddressSpace::DEVICE;
+    src.tensors_[0].buffer.addr = 0x1000;
+    src.scalars_[0] = 11;
+
+    const auto expect_rejected = [&](int32_t tensors, int32_t scalars) {
+        SCOPED_TRACE(::testing::Message() << "tensors=" << tensors << ", scalars=" << scalars);
+        src.tensor_count_ = tensors;
+        src.scalar_count_ = scalars;
+        ChipStorageTaskArgs dst{};
+        ChipTensor tensor{};
+        tensor.buffer.addr = 0x2000;
+        dst.add_tensor(tensor);
+        dst.add_scalar(42);
+
+        ASSERT_THROW(dst.copy_from(src), std::invalid_argument);
+        ASSERT_EQ(dst.tensor_count(), 1);
+        ASSERT_EQ(dst.scalar_count(), 1);
+        EXPECT_EQ(dst.tensor(0).buffer.addr, 0x2000u);
+        EXPECT_EQ(dst.scalar(0), 42u);
+        EXPECT_THROW(CallArgumentSnapshot(src, {}), std::invalid_argument);
+    };
+    expect_rejected(-1, 1);
+    expect_rejected(CHIP_MAX_TENSOR_ARGS + 1, 1);
+    expect_rejected(1, -1);
+    expect_rejected(1, CHIP_MAX_SCALAR_ARGS + 1);
+}
+
+TEST(QueuedSubmissionTest, SnapshotOwnsLastOccupiedSlotOfEachArray) {
+    ChipStorageTaskArgs args;
+    ChipTensor tensor{};
+    tensor.address_space = AddressSpace::DEVICE;
+    for (int i = 0; i < CHIP_MAX_TENSOR_ARGS; ++i) {
+        tensor.buffer.addr = 0x1000 + i;
+        args.add_tensor(tensor);
+    }
+    for (int i = 0; i < CHIP_MAX_SCALAR_ARGS; ++i)
+        args.add_scalar(UINT64_MAX - i);
+    const CallArgumentSnapshot snapshot(args, {});
+    const auto run_args = snapshot_chip_args(snapshot.args());
+    args.clear();
+    args.add_scalar(0);
+    const auto &copy = snapshot.args();
+    ASSERT_EQ(copy.tensor_count(), CHIP_MAX_TENSOR_ARGS);
+    ASSERT_EQ(copy.scalar_count(), CHIP_MAX_SCALAR_ARGS);
+    EXPECT_EQ(copy.tensor(CHIP_MAX_TENSOR_ARGS - 1).buffer.addr, 0x1000u + CHIP_MAX_TENSOR_ARGS - 1);
+    EXPECT_EQ(copy.scalar(CHIP_MAX_SCALAR_ARGS - 1), UINT64_MAX - (CHIP_MAX_SCALAR_ARGS - 1));
+    EXPECT_EQ(copy.scalar(0), UINT64_MAX);
+    ASSERT_EQ(run_args->tensor_count(), copy.tensor_count());
+    ASSERT_EQ(run_args->scalar_count(), copy.scalar_count());
+    EXPECT_EQ(run_args->tensor(CHIP_MAX_TENSOR_ARGS - 1).buffer.addr, 0x1000u + CHIP_MAX_TENSOR_ARGS - 1);
+    EXPECT_EQ(run_args->scalar(CHIP_MAX_SCALAR_ARGS - 1), UINT64_MAX - (CHIP_MAX_SCALAR_ARGS - 1));
+}
+
 TEST(QueuedSubmissionTest, NativeHostSnapshotSurvivesProducerMutationAndOwnerDestruction) {
     auto complete = std::make_shared<std::atomic<bool>>(true);
     std::unique_ptr<Submission> queued;
@@ -342,7 +398,10 @@ TEST(QueuedSubmissionTest, HostSnapshotBorrowsDeviceAndWritableHostData) {
         ChipStorageTaskArgs args;
         args.add_tensor(tensor);
         CallArgumentSnapshot snapshot(args, {space == AddressSpace::DEVICE ? ArgDirection::IN : ArgDirection::INOUT});
-        EXPECT_EQ(snapshot.args().tensor(0).buffer.addr, tensor.buffer.addr);
+        CallArgumentSnapshot retained(ChipStorageTaskArgs{}, {});
+        retained = snapshot;
+        EXPECT_EQ(retained.has_writable_host_arguments(), space == AddressSpace::HOST);
+        EXPECT_EQ(retained.args().tensor(0).buffer.addr, tensor.buffer.addr);
     }
 }
 

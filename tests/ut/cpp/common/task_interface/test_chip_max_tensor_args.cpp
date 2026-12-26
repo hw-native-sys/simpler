@@ -47,6 +47,43 @@ TEST(ChipMaxTensorArgs, ChipStorageHoldsCapacity) {
     EXPECT_EQ(args.tensor(255).buffer.addr, 0x1000u + 255);
 }
 
+TEST(ChipMaxTensorArgs, CopyFromLeavesUnusedSlotsUntouched) {
+    ChipStorageTaskArgs dst;
+    dst.add_tensor(make_tensor(0x1000));
+    dst.add_tensor(make_tensor(0x2000));
+    dst.add_scalar(11);
+    dst.add_scalar(22);
+    ChipStorageTaskArgs src{};
+    src.add_tensor(make_tensor(0x3000));
+    src.add_scalar(UINT64_MAX);
+    dst.copy_from(src);
+    ASSERT_EQ(dst.tensor_count(), 1);
+    ASSERT_EQ(dst.scalar_count(), 1);
+    EXPECT_EQ(dst.tensor(0).buffer.addr, 0x3000u);
+    EXPECT_EQ(dst.scalar(0), UINT64_MAX);
+    EXPECT_EQ(dst.tensors_[1].buffer.addr, 0x2000u);
+    EXPECT_EQ(dst.scalars_[1], 22u);
+
+    dst.copy_from(ChipStorageTaskArgs{});
+    EXPECT_EQ(dst.tensor_count(), 0);
+    EXPECT_EQ(dst.scalar_count(), 0);
+    EXPECT_EQ(dst.tensors_[0].buffer.addr, 0x3000u);
+    EXPECT_EQ(dst.scalars_[0], UINT64_MAX);
+}
+
+TEST(ChipMaxTensorArgs, CopyFromIncludesOnlyActiveTags) {
+    using TaggedArgs = TaskArgsTpl<ChipTensor, uint64_t, 2, 1, TensorArgType>;
+    TaggedArgs src, dst;
+    src.add_tensor(make_tensor(0x1000));
+    src.tag(0) = TensorArgType::INOUT;
+    dst.tag(1) = TensorArgType::OUTPUT;
+    dst.copy_from(src);
+    dst.copy_from(dst);
+    ASSERT_EQ(dst.tensor_count(), 1);
+    EXPECT_EQ(dst.tag(0), TensorArgType::INOUT);
+    EXPECT_EQ(dst.tag(1), TensorArgType::OUTPUT);
+}
+
 TEST(ChipMaxTensorArgs, ChipCallableAcceptsCapacity) {
     std::vector<ArgDirection> signature(256, ArgDirection::IN);
     auto buffer = make_chip_callable(

@@ -24,7 +24,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
@@ -40,27 +39,14 @@ namespace simpler::tmr {
  * once, on the host, before orchestration runs; from there inward nothing holds
  * a bare ChipTensor.
  *
- * Member order is the upload contract, not a preference. The scalars and the
- * two counts come first and `tensors_` last, so the bytes a run actually filled
- * are one contiguous range starting at offset 0. The Host snapshot includes
- * the fixed scalar storage and only the occupied tensor slots; onboard encoding
- * emits compact boundary descriptors and occupied scalar bits.
- *
- * This is deliberately not `TaskArgsTpl`: that template puts its tensors first,
- * it is shared with host_build_graph, the mailbox and the task-args wire, and
- * the only thing this needs from it is the six accessors below. Reordering it
- * there to serve one descriptor would move layout under all of them.
- *
- * Slots at or past `tensor_count_` are outside the used prefix. Every
- * consumer is bounded by the counts and must stay so; see
- * `ChipTaskArgs::create_from_entry_storage`.
+ * Simulation keeps the fixed layout. Onboard preparation snapshots the
+ * occupied tensor and scalar ranges separately, then encodes boundary
+ * descriptors and scalar values in the launch packet.
  */
 struct alignas(64) EntryArgsStorage {
     uint64_t scalars_[CHIP_MAX_SCALAR_ARGS];
     int32_t tensor_count_{0};
     int32_t scalar_count_{0};
-    // Last, and 64-byte aligned in its own right: `used_prefix_bytes()` returns
-    // an offset into this array, so its start is the fixed part of that length.
     alignas(64) Tensor tensors_[CHIP_MAX_TENSOR_ARGS];
 
     void add_tensor(const Tensor &t) {
@@ -88,36 +74,16 @@ struct alignas(64) EntryArgsStorage {
         tensor_count_ = 0;
         scalar_count_ = 0;
     }
-
-    /**
-     * Bytes from the start of this object that hold values this object's own
-     * `add_*` calls wrote: everything up to `tensors_`, plus the filled tensor
-     * slots. A count outside [0, CHIP_MAX_TENSOR_ARGS] yields the full object,
-     * so a descriptor whose counts were never set — or were corrupted — is
-     * published whole rather than truncated to a length derived from a bad
-     * value. `add_tensor` already refuses to produce such a count; this is the
-     * arithmetic's own bound, not a second gate.
-     */
-    size_t used_prefix_bytes() const {
-        if (tensor_count_ < 0 || static_cast<size_t>(tensor_count_) > CHIP_MAX_TENSOR_ARGS) {
-            return sizeof(EntryArgsStorage);
-        }
-        return offsetof(EntryArgsStorage, tensors_) + static_cast<size_t>(tensor_count_) * sizeof(Tensor);
-    }
 };
 
 static_assert(
     std::is_standard_layout_v<EntryArgsStorage> && std::is_trivially_copyable_v<EntryArgsStorage>,
-    "EntryArgsStorage travels to the device inside the run descriptor's rtMemcpy"
+    "EntryArgsStorage must retain a fixed, trivially copyable layout"
 );
-// `used_prefix_bytes()` is an offset into `tensors_`, so the array's alignment
-// is what keeps every length it returns a whole number of cache lines.
 static_assert(alignof(Tensor) == 64 && offsetof(EntryArgsStorage, tensors_) % 64 == 0);
-// The tensors are last: a length that stops inside them stops inside the object,
-// and the full count reaches exactly its end. Both halves of the upload contract.
 static_assert(
     offsetof(EntryArgsStorage, tensors_) + CHIP_MAX_TENSOR_ARGS * sizeof(Tensor) == sizeof(EntryArgsStorage),
-    "tensors_ must be the last member, so a count-bounded prefix is contiguous from offset 0"
+    "tensors_ must end the resident entry storage"
 );
 
 }  // namespace simpler::tmr

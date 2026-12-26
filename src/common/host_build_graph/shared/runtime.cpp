@@ -138,17 +138,16 @@ uint64_t Runtime::callable_entry_table_addr() const { return host_.callable_entr
 
 uint32_t Runtime::callable_table_len() const { return dev.callable_table_len_; }
 
-// HBG publishes its fixed descriptor; worker state is a separate allocation.
-size_t runtime_device_copy_size(const Runtime &) { return Runtime::device_image_bytes(); }
-
 // Shared worker state is initialized independently of the descriptor.
 size_t runtime_device_initialized_prefix_size(const Runtime &) { return Runtime::device_initialized_prefix_bytes(); }
 
 size_t runtime_device_extent_size(const Runtime &) { return Runtime::device_extent_bytes(); }
 
-// Tensor arguments use the descriptor route, published on the launch stream.
-// recorded Graphs have their own launch-envelope section, independent of this plan.
-LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &) { return LaunchEntryArgsPlan{}; }
+LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &) {
+    LaunchEntryArgsPlan plan;
+    plan.descriptor_bytes = Runtime::device_image_bytes();
+    return plan;
+}
 
 uint32_t runtime_graph_section_bytes(const Runtime &rt) { return rt.get_graph_section_bytes(); }
 

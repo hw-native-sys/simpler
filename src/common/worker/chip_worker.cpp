@@ -1301,7 +1301,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run(
     if (args == nullptr) throw RunPreparationRefused("prepare_native_run requires task args");
     std::shared_ptr<const ChipStorageTaskArgs> snapshot;
     try {
-        snapshot = std::make_shared<const ChipStorageTaskArgs>(*args);
+        snapshot = snapshot_chip_args(*args);
     } catch (const std::bad_alloc &) {
         throw RunPreparationRefused("native-run argument allocation failed before preparation");
     }

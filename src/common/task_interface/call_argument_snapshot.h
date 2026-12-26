@@ -21,12 +21,22 @@
 #include "tensor_geometry.h"
 #include "task_args.h"
 
+// A user-provided constructor keeps make_shared from zero-filling the unused slots.
+inline std::shared_ptr<const ChipStorageTaskArgs> snapshot_chip_args(const ChipStorageTaskArgs &args) {
+    struct Storage {
+        ChipStorageTaskArgs data;
+        explicit Storage(const ChipStorageTaskArgs &src) { data.copy_from(src); }
+    };
+    auto owner = std::make_shared<Storage>(args);
+    return {owner, &owner->data};
+}
+
 // Owns only call-value bytes. Admission, execution and retirement belong to the caller.
 // Copies retain native storage; no Python object or GIL-dependent destructor is present.
 class CallArgumentSnapshot {
 public:
-    CallArgumentSnapshot(const ChipStorageTaskArgs &args, const std::vector<ArgDirection> &directions) :
-        args_(args) {
+    CallArgumentSnapshot(const ChipStorageTaskArgs &args, const std::vector<ArgDirection> &directions) {
+        args_.copy_from(args);
         for (int32_t i = 0; i < args_.tensor_count(); ++i) {
             auto &tensor = args_.tensor(i);
             if (tensor.address_space != AddressSpace::HOST || tensor.transfer != TensorTransfer::NONE) continue;
@@ -58,6 +68,16 @@ public:
             tensor.buffer.size = bytes;
             storage_.push_back(std::move(storage));
         }
+    }
+
+    CallArgumentSnapshot(const CallArgumentSnapshot &other) { *this = other; }
+    CallArgumentSnapshot &operator=(const CallArgumentSnapshot &other) {
+        if (this == &other) return *this;
+        auto storage = other.storage_;
+        args_.copy_from(other.args_);
+        storage_ = std::move(storage);
+        has_writable_host_arguments_ = other.has_writable_host_arguments_;
+        return *this;
     }
 
     bool has_writable_host_arguments() const { return has_writable_host_arguments_; }

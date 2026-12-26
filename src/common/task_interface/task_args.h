@@ -36,6 +36,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -100,6 +101,18 @@ struct TaskArgsTpl : TensorTagMixin<TensorTag, MaxT> {
     S scalars_[MaxS];
     int32_t tensor_count_{0};
     int32_t scalar_count_{0};
+
+    // Only occupied slots are valid. Keep the default copy operations trivial for the runtime ABI.
+    void copy_from(const TaskArgsTpl &src) {
+        if (static_cast<size_t>(src.tensor_count_) > MaxT || static_cast<size_t>(src.scalar_count_) > MaxS)
+            throw std::invalid_argument("TaskArgs: argument count exceeds capacity");
+        if (this == &src) return;
+        std::copy_n(src.tensors_, src.tensor_count_, tensors_);
+        std::copy_n(src.scalars_, src.scalar_count_, scalars_);
+        if constexpr (!std::is_void_v<TensorTag>) std::copy_n(src.tags_, src.tensor_count_, this->tags_);
+        tensor_count_ = src.tensor_count_;
+        scalar_count_ = src.scalar_count_;
+    }
 
     void add_tensor(const T &t) {
         if (scalar_count_ > 0) throw std::logic_error("TaskArgs: cannot add tensor after scalar");
@@ -215,3 +228,4 @@ struct TaskArgsTpl<T, S, 0, 0, TensorTag> : TensorTagMixin<TensorTag, 0> {
 // container — the materialized form a chip child decodes the L3->L2 Tensor blob into, just before
 // simpler_run.
 using ChipStorageTaskArgs = TaskArgsTpl<ChipTensor, uint64_t, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS>;
+static_assert(std::is_trivially_copyable_v<ChipStorageTaskArgs> && std::is_standard_layout_v<ChipStorageTaskArgs>);

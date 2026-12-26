@@ -703,9 +703,6 @@ inline size_t Runtime::device_extent_bytes() { return sizeof(DeviceRuntimeLaunch
 #pragma GCC diagnostic pop
 #endif
 
-// Descriptor upload length; TMR bounds entry storage by the current tensor count.
-size_t runtime_device_copy_size(const Runtime &rt);
-
 // Fully initialized descriptor bytes. Shared worker state has a separate publication.
 size_t runtime_device_initialized_prefix_size(const Runtime &rt);
 size_t runtime_device_extent_size(const Runtime &rt);
@@ -713,8 +710,8 @@ size_t runtime_device_extent_size(const Runtime &rt);
 // Bytes carried in a Kernel invocation launch package.
 size_t runtime_device_launch_size(const Runtime &rt);
 
-// HBG keeps orchestration arguments on the host and carries recorded Graphs
-// in their own launch section; it has no TMR entry-argument route.
+// The Host snapshot contains only the fixed descriptor. Orchestration arguments
+// stay on the host and recorded Graphs have a separate launch section.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt);
 
 // How many bytes of recorded Graph section this run's descriptor names, or 0

@@ -105,9 +105,9 @@ inline constexpr uint64_t hbg_execution_image_offset(uint64_t descriptor_end) {
 }
 
 /**
- * TMR entry counts and snapshot offsets. HBG has no device-orchestration
- * entry tensors/scalars and reports supported=false. Both runtimes use the
- * same RTS transport. Invalid counts are rejected before allocation.
+ * Host snapshot layout for one launch. HBG captures only its descriptor.
+ * TMR also captures the arguments for device orchestration (supported=true).
+ * Invalid counts are rejected before allocation.
  */
 struct LaunchEntryArgsPlan {
     bool supported{false};
@@ -119,9 +119,13 @@ struct LaunchEntryArgsPlan {
     // publication length, including the shortest.
     size_t control_offset{0};
     size_t generation_offset{0};
-    // Where the values sit inside the descriptor snapshot. Two offsets because
-    // the descriptor's storage keeps its arrays at fixed capacity, so the filled
-    // parts are not adjacent there; the launch package packs them back to back.
-    size_t tensor_offset{0};
-    size_t scalar_offset{0};
+    // Occupied runtime tensors and scalars follow the descriptor in the Host
+    // snapshot. The RTS packet uses smaller boundary tensors and its own offsets.
+    size_t descriptor_bytes{0};
+    size_t tensor_bytes{0};
+
+    size_t tensor_offset() const { return descriptor_bytes; }
+    size_t scalar_offset() const { return descriptor_bytes + tensor_bytes; }
+    size_t scalar_bytes() const { return size_t{scalar_count} * sizeof(uint64_t); }
+    size_t snapshot_bytes() const { return scalar_offset() + scalar_bytes(); }
 };
