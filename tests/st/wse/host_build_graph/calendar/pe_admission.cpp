@@ -21,6 +21,7 @@ struct Wire {
     WseBlockPlan placements[2]{};
     uint32_t indices[3]{0, 1, 1};
     wse::CalendarRow rows[2]{{0, 0, 0}, {0, 1, 0}};
+    wse::UrmaRegistration registration{};
 };
 
 void kernel(int64_t *) {}
@@ -70,13 +71,14 @@ int main() {
         !check_domain(288, 4, false) || !check_domain(36, 0, false) || !check_domain(37, 8, false) ||
         !check_domain(size_t{UINT32_MAX} + 1, UINT32_MAX, false))
         return 1;
-    const auto admit = [&](const char *name) {
+    const auto admit = [&](const char *name, const wse::UrmaPort *port = nullptr) {
         std::vector<WseSyncWord> words;
         wse::HostCalendarSyncLayout layout{sync_region, words};
         auto binding = layout.binding();
         char error[256]{};
         auto *run = wse_create_run_with_gm_windows(
-            &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, error, sizeof(error)
+            &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, error, sizeof(error), nullptr, nullptr, 0, nullptr,
+            nullptr, port
         );
         std::printf("%s %s\n", name, run ? "accepted" : "rejected");
         if (!run) std::fprintf(stderr, "%s\n", error);
@@ -87,6 +89,14 @@ int main() {
     sync_region.runtime_base = sync_region.base + sync_region.capacity;
     sync_region.reserve = 0;
     const uint64_t idle_usage = admit("explicit_core_0");
+    descriptor.urma_count = 1;
+    descriptor.urma_offset = sizeof(wire);
+    admit("truncated_urma_table");
+    descriptor.urma_offset = offsetof(Wire, registration);
+    admit("missing_urma_port");
+    wse::UrmaPort empty{};
+    admit("incomplete_urma_port", &empty);
+    descriptor.urma_offset = descriptor.urma_count = 0;
     sync_region.reserve = sync_region.capacity;
     sync_region.runtime_base = sync_region.base;
     descriptor.nodes_address =

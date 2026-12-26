@@ -282,8 +282,13 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
     return {src, {kind, dst, t, target, generation, previous, counter.id}};
 }
 
+void AutoSram::require_outside_pools(uint64_t start, uint64_t bytes) const {
+    for (const auto &[core, pool] : pools_)
+        require(!overlaps(pool.base, pool.bytes, start, bytes), "fixed operand overlaps WSE graph pool");
+}
+
 // A boundary OUT can be forwarded only after the graph has written the exact run.
-bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
+bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write, bool read_at_entry) const {
     // An explicit boundary view constrains access even inside a writable GM mapping.
     bool touches_boundary = false;
     for (int i = 0; signature_ && i < boundary_.tensor_count() && i < sig_count_; ++i) {
@@ -294,6 +299,7 @@ bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const 
         if (!overlaps(base, length, start, bytes)) continue;
         touches_boundary = true;
         const auto direction = signature_[i];
+        if (read_at_entry && direction == ArgDirection::OUT) continue;
         if (direction != ArgDirection::INOUT && direction != ArgDirection::OUT &&
             (write || direction != ArgDirection::IN))
             continue;
@@ -424,13 +430,7 @@ void AutoSram::track_block(
             storage.version = v.version;
         } else {
             require(v.buffer.addr < logical_base, "foreign WSE logical storage");
-            for (const auto &entry : pools_) {
-                const auto &pool = entry.second;
-                require(
-                    !overlaps(pool.base, pool.bytes, region.address, region.bytes),
-                    "fixed operand overlaps WSE graph pool"
-                );
-            }
+            require_outside_pools(region.address, region.bytes);
             if (v.manual_dep || dir == TensorArgType::NO_DEP) {
                 ranges(v, [&](uint64_t pos, uint64_t size) {
                     const auto start = region.address + pos;
@@ -470,6 +470,13 @@ void AutoSram::track_block(
 }
 
 void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int32_t count) {
+    // URMA exposes the entire window before any producer runs. Notify starts with a write of zero.
+    for (const auto &window : records.urma_windows) {
+        require_outside_pools(window.address, window.bytes);
+        const bool write = window.access != UrmaAccess::Read;
+        const bool read_at_entry = window.access == UrmaAccess::Read || window.access == UrmaAccess::ReadWrite;
+        external_input(window.address, window.bytes, write, read_at_entry);
+    }
     std::vector<std::vector<int32_t>> fanins(count);
     for (int32_t i = 0; i < count; ++i) {
         auto &storage = orch.sm_header->tasks.storage_at(i);

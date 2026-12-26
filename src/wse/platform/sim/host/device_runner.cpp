@@ -10,6 +10,7 @@
  */
 #include "device_runner.h"
 #include "dma_trace.h"
+#include "urma_engine.h"
 #include "hardware_defaults.h"
 #include "sim_counter_bindings.h"
 #include "barrier_trace.h"
@@ -291,6 +292,8 @@ struct DeviceRunner::ActiveRun {
     std::vector<std::thread> pe_threads, core_threads;
     std::unique_ptr<wse::BarrierTrace> trace;
     std::unique_ptr<wse::GroupRun> groups;
+    std::unique_ptr<wse::UrmaEngine> urma;
+    std::atomic<uint32_t> pe_workers_left{0};
     void join() noexcept {
         for (auto *threads : {&pe_threads, &core_threads})
             for (auto &thread : *threads)
@@ -515,9 +518,37 @@ int DeviceRunner::prepare_execution(
         run->trace = std::make_unique<wse::BarrierTrace>(config.output_prefix, native, device_id_);
         trace_port = run->trace->port();
     }
+    wse::UrmaPort urma_port{};
     try {
         run->groups =
             group_service_->prepare(*descriptor, native, config.output_prefix, &trace_port, std::move(admission));
+        if (descriptor->urma_count) {
+            const auto group = sram_.device_group();
+            uint64_t owner = 0;
+            static_assert(sizeof(owner) == sizeof(native.provenance.owner_instance_id));
+            std::memcpy(&owner, native.provenance.owner_instance_id, sizeof(owner));
+            if (!group || !run->groups || !owner || native.provenance.group_size < 2)
+                throw std::invalid_argument("WSE URMA requires a grouped Worker submission");
+            const auto offset = descriptor->urma_offset;
+            using Region = wse::UrmaRegistration;
+            if (offset < sizeof(*descriptor) || offset > descriptor->descriptor_bytes || offset % alignof(Region) ||
+                descriptor->urma_count > (descriptor->descriptor_bytes - offset) / sizeof(Region))
+                throw std::invalid_argument("invalid WSE URMA descriptor table");
+            const auto *regions =
+                reinterpret_cast<const Region *>(reinterpret_cast<const std::byte *>(descriptor) + offset);
+            const auto path = group->directory + "/urma-" + std::to_string(owner) + "-" +
+                              std::to_string(native.run_id) + "-" + std::to_string(native.provenance.task_slot);
+            run->urma = std::make_unique<wse::UrmaEngine>(
+                path, group->devices, device_id_, wse::DEVICES_PER_GM_DOMAIN, allocations, regions,
+                descriptor->urma_count,
+                [this](uint32_t device, int32_t core, uint64_t offset, uint64_t bytes) {
+                    return sram_.map_transfer_source(device, core, offset, bytes);
+                },
+                sram_.window(wse::GLOBAL_MEMORY)
+            );
+            urma_port = run->urma->port();
+            run->pe_workers_left = prepared->num_aicore;
+        }
     } catch (const std::exception &error) {
         LOG_ERROR("WSE group admission rejected: %s", error.what());
         if (config.output_prefix[0]) {
@@ -531,7 +562,8 @@ int DeviceRunner::prepare_execution(
     run->state = create_run_(
         descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), wse::DEVICES_PER_GM_DOMAIN,
         allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
-        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port
+        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port,
+        run->urma ? &urma_port : nullptr
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -584,7 +616,7 @@ int DeviceRunner::prepare_execution(
     run->owner = prepared.get();
     run->expected = descriptor->expected_tasks;
     completion_.reset(prepared->num_aicore + sram_.core_count());
-    if (run->groups) run->groups->prepared();
+    if (run->groups && !run->urma) run->groups->prepared();
     if (capture_memory) {
         // Each published section is one logical Host write to a Core's Runtime Reserve.
         for (uint64_t i = 0; i < section_count; ++i) {
@@ -601,6 +633,7 @@ int DeviceRunner::prepare_execution(
 WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &prepared, WseLaunchPermit permit) {
     auto *run = active_run_.get();
     auto rollback = RAIIScopeGuard([&] {
+        if (run->urma) run->urma->cancel();
         run->startup.cancel();
         run->join();
         uint64_t device_events = 0;
@@ -617,12 +650,17 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
     });
     auto result = wse::launch_transaction(prepared.identity, std::move(permit), [&](LaunchProgressSink &) -> int {
         try {
-            if (run->groups) run->groups->await_ready(prepared.peer_cancel_request);
+            if (run->groups && !run->urma) run->groups->await_ready(prepared.peer_cancel_request);
             for (int worker = 0; worker < prepared.num_aicore; ++worker) {
                 run->pe_threads.push_back(create_thread(
                     [this, run, worker] {
                         if (!run->startup.wait()) return;
-                        completion_.task_finished(execute_pe_(run->state, worker));
+                        int rc = execute_pe_(run->state, worker);
+                        if (run->urma) {
+                            if (rc) run->urma->cancel();
+                            if (--run->pe_workers_left == 0 && !run->urma->finish()) rc = PTO_RUNTIME_ERR_INTERNAL;
+                        }
+                        completion_.task_finished(rc);
                     },
                     "wse-" + std::to_string(worker / WSE_PE_PER_CORE) + "-" + std::to_string(worker % WSE_PE_PER_CORE)
                 ));
@@ -635,6 +673,13 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
                     },
                     "wse-core-" + std::to_string(core)
                 ));
+            }
+            // URMA participants publish readiness only after creating their last thread.
+            if (run->urma) {
+                run->urma->start([&] {
+                    run->groups->prepared();
+                    run->groups->await_ready(prepared.peer_cancel_request);
+                });
             }
         } catch (const std::exception &error) {
             if (run->groups) run->groups->abort(error.what());
@@ -893,6 +938,7 @@ void DeviceRunner::unload_executor() {
     aicore_so_path_.clear();
 }
 int DeviceRunner::finalize() {
+    if (active_run_ && active_run_->urma) active_run_->urma->cancel();
     if (active_run_ && active_run_->groups) active_run_->groups->abort("WSE device context is closing");
     if (active_run_) cancel_run_(active_run_->state);
     cleanup_run();

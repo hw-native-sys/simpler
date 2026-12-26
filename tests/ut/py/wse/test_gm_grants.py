@@ -16,7 +16,7 @@ import pytest
 from simpler_setup.kernel_compiler import KernelCompiler
 
 
-@pytest.mark.parametrize("domain_width,global_bytes", [(4, 16384), (2, 16384), (4, 0)])
+@pytest.mark.parametrize("domain_width,global_bytes", [(1, 16384), (4, 16384), (2, 16384), (4, 0)])
 def test_page_grant_is_read_only_revocable_and_has_no_implicit_foreign_mapping(tmp_path, domain_width, global_bytes):
     compiler = KernelCompiler("wsesim")
     root = compiler.project_root

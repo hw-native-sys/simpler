@@ -584,6 +584,8 @@ bool create_scheduler_state(
     const auto &tensor_waits = launch_records.tensor_waits;
     const auto notify_offset = reserve(notifications.size() * sizeof(WseTensorNotify), alignof(WseTensorNotify));
     const auto tensor_waits_offset = reserve(tensor_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
+    const auto &urma = launch_records.urma_windows;
+    const auto urma_offset = reserve(urma.size() * sizeof(wse::UrmaRegistration), alignof(wse::UrmaRegistration));
     const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
     const auto storage_offset =
         reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
@@ -847,6 +849,9 @@ bool create_scheduler_state(
     descriptor->tensor_waits_offset = tensor_waits_offset;
     descriptor->tensor_wait_count = tensor_waits.size();
     copy_table(tensor_waits_offset, tensor_waits);
+    descriptor->urma_offset = urma_offset;
+    descriptor->urma_count = urma.size();
+    copy_table(urma_offset, urma);
     descriptor->pool_offset = pool_offset;
     descriptor->pool_count = launch_records.pools.size();
     copy_table(pool_offset, launch_records.pools);
