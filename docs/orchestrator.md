@@ -823,7 +823,8 @@ The default no-progress timeout is 10 seconds.
 ## 9. Invariants
 
 1. One builder validates the current submission, updates TensorMap and
-   manages the current scope stack.
+   manages the current scope stack. Local L3 TMR chip submissions on A3/A5
+   must run on the owning Worker's graph callback thread.
 2. A posted task owns its argument storage. Registration passes producer
    IDs across threads without borrowing producer slots.
 3. Only the Scheduler mutates the published DAG, processes completions

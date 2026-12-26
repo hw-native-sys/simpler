@@ -74,6 +74,7 @@ def group():
             list(pool.map(target, items))
 
     parent = ParentHostMappings(
+        owner_instance_id=owner,
         members=(0, 1),
         alive=lambda: True,
         admission=admission,
@@ -270,20 +271,20 @@ def test_parent_records_cleanup_even_when_child_publication_is_unknown(group):
         (_Action.RELEASE, 0),
     ]
     assert not any(chip._map_host_ddr.called for chip in group.chips)
-    with pytest.raises(ValueError, match="retired"):
-        group.children[0].acquire(2, args)
+    with pytest.raises(ValueError, match="Host"):
+        group.parent.acquire(2, args, 0)
 
 
-def test_duplicate_release_is_idempotent_and_retired_backing_refuses_tasks(group):
+def test_duplicate_release_is_idempotent(group):
     args = args_for(group.native)
     accept(group, args)
     retire(group)
-    group.parent.close(group.table.identity)
+    group.table.close()
     for rank, payload in group.state.requests:
         group.children[rank].handle(payload)
     assert all(chip._map_host_ddr.call_count == chip._unmap_host_ddr.call_count == 1 for chip in group.chips)
-    with pytest.raises(ValueError, match="retired"):
-        group.children[0].acquire(2, args)
+    with pytest.raises(ValueError, match="Host"):
+        group.parent.acquire(2, args, 0)
 
 
 def test_quarantined_run_keeps_host_backing_until_children_retire(group):
@@ -421,7 +422,10 @@ def test_invalid_cleanup_control_is_rejected(group, mutation):
 def test_foreign_owner_and_target_are_rejected_before_mapping(group):
     foreign = create_host_shared_buffer(128, mint_owner_instance_id(), 1)
     try:
-        args = args_for(foreign.tensor((4,), DataType.INT32))
+        tensor = foreign.tensor((4,), DataType.INT32)
+        group.parent.acquire(1, args_for(tensor, TensorTransfer.H2D), 0)
+        group.parent.release(1)
+        args = args_for(tensor)
         with pytest.raises(ValueError, match="owned"):
             group.parent.acquire(1, args, 0)
         with pytest.raises(ValueError, match="owned"):

@@ -3731,6 +3731,12 @@ NB_MODULE(_task_interface, m) {
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
         .def(
+            "_copy_for_submit",
+            [](const TaskArgs &self) {
+                return self;
+            }
+        )
+        .def(
             "_with_callable_refs",
             [](const TaskArgs &self, nb::list entries) {
                 if (entries.size() > MAX_CALLABLE_REFERENCES)

@@ -152,6 +152,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _HostBufferRegistry,
     _NativeRegistration,
     _wrap_heap_allocation,
     buffer_reference,
@@ -3359,6 +3360,10 @@ def _ensure_prepared(cw, registry, prepared, cid: int, *, device_id: int) -> Non
     prepared.add(cid)
 
 
+def _supports_local_host_mappings(platform: str | None, runtime: str | None) -> bool:
+    return platform in _L3_HOST_MAP_PLATFORMS and runtime == "tensormap_and_ringbuffer"
+
+
 def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives explicit handler dependencies and carries one control branch per sub-command
     cw: _ChipWorker,
     buf: memoryview,
@@ -3416,12 +3421,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             shared_heap_files=shared_heap_files,
         )
     )
-    if (
-        chip_count >= 1
-        and chip_rank is not None
-        and chip_platform in _L3_HOST_MAP_PLATFORMS
-        and chip_runtime == "tensormap_and_ringbuffer"
-    ):
+    if chip_count >= 1 and chip_rank is not None and _supports_local_host_mappings(chip_platform, chip_runtime):
         import_registry.host_mappings = ChildHostMappings(
             cw,
             import_registry,
@@ -5189,7 +5189,8 @@ def _child_worker_loop(
                 token = _read_control_digest(buf)
                 inner_worker._unregister_subtree(token, subtree_handles.pop(token, None))
             elif sub_cmd == _CTRL_IMPORT_RELEASE:
-                inner_worker._release_import_recursive(_unpack_identity_wire(_read_control_digest(buf)))
+                if warning := inner_worker._release_import_recursive(_unpack_identity_wire(_read_control_digest(buf))):
+                    print(warning, file=sys.stderr, flush=True)
             elif sub_cmd in (_CTRL_PY_REGISTER, _CTRL_PY_IMPORT_REGISTER, _CTRL_PY_UNREGISTER):
                 _handle_py_callable_control(
                     buf,
@@ -5341,12 +5342,10 @@ class _Lifecycle(enum.Enum):
     close() while INITIALIZING cooperatively cancels the in-progress init and
     ultimately reaches CLOSED.
 
-    Admission is decided solely by this state: CLOSED rejects every public
-    live-tree API, permanently (close() is a commitment, not a reversible
-    attempt — it never reverts to READY). "Closing in progress" is NOT a public
-    state: it is a private per-attempt teardown phase (see ``_CloseAttempt``)
-    that drives child teardown off *resource presence* (``_worker``/mailboxes),
-    never off this lifecycle.
+    CLOSED permanently fences new work. Selected continuations and local
+    Host import cleanup remain possible until teardown. Each private
+    ``_CloseAttempt`` tears down children based on the resources still present
+    (``_worker``/mailboxes).
     """
 
     NEW = enum.auto()
@@ -5365,6 +5364,9 @@ class _CloseOutcome:
     cleanup_complete: bool = False
 
 
+_NATIVE_WORKER_CLOSE = ("native", "hierarchical Worker")
+
+
 class CleanupJournal:
     """Post-success resource cleanup journal shared by _teardown_ready_tree
     and _abort_hierarchical. Entries removed only after native free succeeds."""
@@ -5376,11 +5378,12 @@ class CleanupJournal:
     def add(self, kind, identity, cleanup_fn):
         self._entries.append((kind, identity, cleanup_fn))
 
+    def __contains__(self, key: tuple[str, str]) -> bool:
+        return any((entry_kind, entry_identity) == key for entry_kind, entry_identity, _fn in self._entries)
+
     def add_once(self, kind, identity, cleanup_fn):
-        key = (kind, identity)
-        if any((entry_kind, entry_identity) == key for entry_kind, entry_identity, _fn in self._entries):
-            return
-        self.add(kind, identity, cleanup_fn)
+        if (kind, identity) not in self:
+            self.add(kind, identity, cleanup_fn)
 
     def discard(self, kind: str, identity: str) -> None:
         key = (kind, identity)
@@ -5441,6 +5444,22 @@ class CleanupJournal:
     def drive_kinds(self, kinds: set[str]) -> BaseException | None:
         """Drive every retained entry whose resource kind is in ``kinds``."""
         return self.drive({(kind, identity) for kind, identity, _cleanup in self._entries if kind in kinds})
+
+
+class _HostRelease:
+    """One sender. Waiters may acquire wake, but must never make active look busy again."""
+
+    def __init__(self) -> None:
+        self.tid = threading.get_ident()
+        self.active = threading.Lock()
+        self.wake = threading.Lock()
+
+    def wait(self, timeout: float) -> bool:
+        # A waiter interrupted after acquire can only delay the next recheck.
+        if not self.wake.acquire(timeout=timeout):
+            return False
+        self.wake.release()
+        return True
 
 
 class _CloseAttempt:
@@ -5538,6 +5557,10 @@ class _StartupCancelled(BaseException):
 
 class _HeldFifoFull(Exception):
     """Admission needs outer completion of the FIFO head's predecessor."""
+
+
+class _WorkerClosedError(RuntimeError):
+    """An operation lease was refused because close() fenced admission."""
 
 
 class _DomainAdmissionStopped(RuntimeError):
@@ -6766,12 +6789,9 @@ class Worker:
         self._teardown_attempted: bool = False
         self._cancel_token: bool = False
         self._cleanup_journal = CleanupJournal()
-        # Count of in-flight admitted operations (run / buffer / remote-memory)
-        # that passed the READY gate and hold a lease. close() publishes CLOSED
-        # (blocking new leases) and drains this to zero before teardown; if it
-        # does NOT reach zero within the budget, teardown is deferred (the
-        # attempt is marked INCOMPLETE, worker stays CLOSED) — a tree with a live
-        # operation is never destroyed under it. Guarded by _hierarchical_start_cv.
+        # Under _hierarchical_start_mu, each in-flight Host invalidation pins
+        # the transport without granting a lease to start nested work.
+        self._host_releases: dict[CanonicalIdentity, _HostRelease] = {}
         self._active_ops: int = 0
         # Per-thread lease depth. A thread inside a leased operation that calls
         # close() would drain its own never-releasing lease, so close() rejects
@@ -7013,6 +7033,7 @@ class Worker:
         self._device_group_directory: tempfile.TemporaryDirectory | None = None
         self._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(self._owner_instance_id)
         self._buffers: dict[CanonicalIdentity, Buffer] = {}
+        self._host_buffers: _HostBufferRegistry | None = None
         # A nested task sees a fresh descriptor. Only the private backing is
         # registered for teardown and shared with downstream MPI endpoints.
         self._mpi_host_loans: dict[CanonicalIdentity, tuple[Buffer, Buffer]] = {}
@@ -8312,7 +8333,8 @@ class Worker:
                 allow_continuation and self._lifecycle is _Lifecycle.CLOSED and self._lease_depth.get(tid, 0) > 0
             )
             if self._lifecycle is not _Lifecycle.READY and not continued:
-                raise RuntimeError(f"Worker.{api}: requires an initialized (READY) worker") from self._startup_error
+                error = _WorkerClosedError if self._lifecycle is _Lifecycle.CLOSED else RuntimeError
+                raise error(f"Worker.{api}: requires an initialized (READY) worker") from self._startup_error
             session = self._mpi_direct_session
             if session is not None and session.job_failed is not None and session.job_failed():
                 if not (allow_continuation and self._lease_depth.get(tid, 0) > 0):
@@ -8986,11 +9008,11 @@ class Worker:
                     self._chip_worker.unregister_callable(cid)
                 self._release_handle_locked(handle_or_slot)
 
-    def _broadcast_import_release(self, identity: CanonicalIdentity) -> None:
+    def _broadcast_import_release(self, identity: CanonicalIdentity) -> str | None:
         """Ask local children to drop cached shared-memory imports.
 
-        The owner has already closed its Buffer. A slow or dead child is reported
-        as a warning so it does not fail the completed owner-side release.
+        Return a best-effort warning for the caller to emit after releasing
+        ownership. A diagnostic handler may reenter release_buffer().
         """
         if self._worker is None or self._mpi_direct_session is not None:
             return
@@ -9010,13 +9032,13 @@ class Worker:
                     )
                     errors.append(f"{pool.name}[{worker_id}]: {result.error_message}")
         if errors:
-            sys.stderr.write(
+            return (
                 f"Worker.release_buffer(identity={identity}): {len(errors)} children reported errors "
-                f"(continuing best-effort). First error: {errors[0]}\n"
+                f"(continuing best-effort). First error: {errors[0]}"
             )
-            sys.stderr.flush()
+        return None
 
-    def _release_import_recursive(self, identity: CanonicalIdentity) -> None:
+    def _release_import_recursive(self, identity: CanonicalIdentity) -> str | None:
         """Drop ``identity`` from this Worker's own same-process caches, then forward one
         more hop down this Worker's own children, since a NEXT_LEVEL child may itself have
         materialized ``identity`` further down its own tree (chip/SUB leaves, or its own
@@ -9030,7 +9052,7 @@ class Worker:
         if self._chip_import_registry is not None:
             self._chip_import_registry.unregister(identity)
         self._reexport_by_source.pop(identity, None)
-        self._broadcast_import_release(identity)
+        return self._broadcast_import_release(identity)
 
     def _attach_local_worker(self, worker: Worker) -> int:
         worker_id = self._allocate_next_level_worker_id()
@@ -9396,6 +9418,8 @@ class Worker:
 
             platform = self._config["platform"]
             runtime = self._config["runtime"]
+            if _supports_local_host_mappings(platform, runtime):
+                self._host_buffers = _HostBufferRegistry(self._registry_lock, self._buffers)
             builder = RuntimeBuilder(platform)
             binaries = builder.get_binaries(runtime)
 
@@ -10307,8 +10331,9 @@ class Worker:
 
     def _unsafe_to_close_now(self) -> bool:
         tid = threading.get_ident()
-        if tid in self._lease_depth or tid in self._run_finalization_depth:
-            return True
+        with self._hierarchical_start_mu:
+            if tid in self._lease_depth or tid in self._run_finalization_depth or self._owns_host_release_locked(tid):
+                return True
         if id(self) in _held_control_reservations():
             return True
         if _callback_frame_for(self) is not None:
@@ -15771,15 +15796,14 @@ class Worker:
             yield
 
     def _l3_host_mappings(self) -> ParentHostMappings:
-        if (
-            self.level != 3
-            or self._config.get("platform") not in _L3_HOST_MAP_PLATFORMS
-            or self._config.get("runtime") != "tensormap_and_ringbuffer"
+        if self.level != 3 or not _supports_local_host_mappings(
+            self._config.get("platform"), self._config.get("runtime")
         ):
             raise RuntimeError("L3 MAP requires local onboard A3 or A5 tensormap_and_ringbuffer children")
         members = tuple(range(len(self._config.get("device_ids", ()))))
         if not members:
             raise ValueError("L3 MAP requires local chip workers")
+        assert self._host_buffers is not None
         with self._host_group_mutex:
             if self._host_group_mappings is None:
                 native = self._worker
@@ -15793,6 +15817,7 @@ class Worker:
                     )
 
                 self._host_group_mappings = ParentHostMappings(
+                    owner_instance_id=owner_instance_id,
                     members=members,
                     # CLOSED fences new operations; admitted callbacks retain
                     # this exact context until their operation leases drain.
@@ -16151,8 +16176,11 @@ class Worker:
             owner_worker_path=_format_worker_path(int(self.level)),
             generation=int(identity.generation),
         )
-        with self._registry_lock:
-            self._buffers[identity] = buffer
+        if self._host_buffers is not None:
+            self._host_buffers.register(buffer)
+        else:
+            with self._registry_lock:
+                self._buffers[identity] = buffer
         return buffer
 
     def _close_chip_import_registry(self) -> None:
@@ -16204,9 +16232,13 @@ class Worker:
         _check_domain_initializer_context(self, "Worker.release_buffer")
         identity = buffer.identity
         registration = buffer._source_registration
+        host = buffer._host_registration
         if registration is not None:
             source, registered_identity = registration
             if source is not self._device_buffer_source or registered_identity != identity:
+                raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
+        elif host is not None or (self._host_buffers is not None and buffer.backend_kind == BackendKind.POSIX_SHM):
+            if host is None or self._host_buffers is None or not self._host_buffers.owns(host, buffer, identity):
                 raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
         else:
             with self._registry_lock:
@@ -16234,11 +16266,70 @@ class Worker:
                 for touched in self._chip_run_touched_identities.values():
                     if identity in touched:
                         raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight L2 run")
-        buffer.close()
-        self._release_import_recursive(identity)
-        if registration is None:
-            with self._registry_lock:
-                self._buffers.pop(identity, None)
+        self._close_owned_buffer(buffer, identity)
+
+    def _close_owned_buffer(self, buffer: Buffer, identity: CanonicalIdentity) -> None:
+        if (host := buffer._host_registration) is None:
+            buffer.close()
+            if warning := self._release_import_recursive(identity):
+                print(warning, file=sys.stderr, flush=True)
+            if buffer._source_registration is None:
+                with self._registry_lock:
+                    self._buffers.pop(identity, None)
+            return
+
+        try:
+            buffer._close_backing()
+        except _WorkerClosedError:
+            # A concurrent Buffer.close() can finish the backing while import cleanup is still pending.
+            with buffer._host_lock:
+                if not buffer.closed or buffer.shm is not None:
+                    raise
+
+        attempt = _HostRelease()
+        warning = None
+        # Both native locks are held before publication. Unwind drops active before
+        # waking contenders, even if a signal skips all Python bookkeeping.
+        with attempt.wake, attempt.active:
+            while True:
+                with self._hierarchical_start_mu:
+                    if self._teardown_attempted and not host.imports_released:
+                        # A failed pre-transport gate leaves the children serving controls.
+                        # Never send during teardown or after a partial native close.
+                        if self._worker is None:
+                            # Deferred owner buffers can outlive the transport.
+                            host.imports_released = True
+                            break
+                        assert self._close_completion is not None
+                        if not self._close_completion.done or _NATIVE_WORKER_CLOSE in self._cleanup_journal:
+                            raise RuntimeError("release_buffer: transport teardown pending, retry Worker.close()")
+                    pending = self._active_host_releases_locked().get(identity)
+                    if pending is None:
+                        if not host.imports_released:
+                            self._host_releases[identity] = attempt
+                        break
+                    if self._owns_host_release_locked(attempt.tid):
+                        raise RuntimeError("release_buffer: cannot wait for nested Host cleanup")
+                pending.wait(_CLOSE_JOIN_RECHECK_S)
+            if not host.imports_released:
+                warning = self._release_import_recursive(identity)
+                # An interrupted registry removal needs only a local retry.
+                host.imports_released = True
+            assert self._host_buffers is not None
+            self._host_buffers.retire(buffer, identity)
+        if warning:
+            print(warning, file=sys.stderr, flush=True)
+
+    def _active_host_releases_locked(self) -> dict[CanonicalIdentity, _HostRelease]:
+        # Sweep on admission as well as close, so even interrupted senders cost
+        # space proportional to concurrent releases, not historical identities.
+        for identity, attempt in tuple(self._host_releases.items()):
+            if not attempt.active.locked():
+                del self._host_releases[identity]
+        return self._host_releases
+
+    def _owns_host_release_locked(self, tid: int) -> bool:
+        return any(attempt.tid == tid for attempt in self._active_host_releases_locked().values())
 
     def teardown_reports(self) -> dict[int, TeardownReport]:
         """What each reaped chip child observed about its own device teardown.
@@ -17264,13 +17355,7 @@ class Worker:
                 if host_args.transfer(i) == TensorTransfer.MAP
             ]
             return host_args, None, maps
-        supported = (
-            self.level == 3
-            and self._config.get("platform") in _L3_HOST_MAP_PLATFORMS
-            and self._config.get("runtime") == "tensormap_and_ringbuffer"
-            and bool(self._config.get("device_ids", ()))
-        )
-        mappings = self._l3_host_mappings() if has_map or supported else self._host_group_mappings
+        mappings = self._l3_host_mappings() if has_map or self._host_buffers is not None else self._host_group_mappings
         return host_args, mappings, []
 
     def _acquire_l3_host_args(self, run_id, resources, host_args, mappings, mpi_maps):
@@ -17959,8 +18044,8 @@ class Worker:
         """Release this worker's resources. Publicly terminal and retryable.
 
         A permanent commitment, not a reversible attempt: CLOSED is published
-        atomically and never reverts to READY, and the leased live-tree APIs are
-        rejected from then on. Put the call in a ``finally`` — a worker that is
+        atomically and never reverts to READY. Local Host import cleanup can
+        continue until teardown. Put the call in a ``finally`` — a worker that is
         never closed keeps its device held.
 
         - Reentrant ``close()`` from inside a leased operation is rejected.
@@ -17997,9 +18082,7 @@ class Worker:
 
     def _close_impl(self) -> _CloseOutcome:  # noqa: PLR0912, PLR0915 -- one owner linearizes close, drain, teardown and immutable publication
         # close() is a permanent commitment against a resource, not a reversible
-        # attempt: it publishes CLOSED atomically (the sole public admission
-        # fence — the leased live-tree APIs are rejected once CLOSED) and NEVER
-        # reverts to READY. Contract:
+        # attempt: CLOSED fences new work and never reverts to READY. Contract:
         #   - reentrant close() (from inside a leased op) is rejected;
         #   - close() while init() is INITIALIZING latches a cancel token and
         #     waits (bounded) for the init thread to unwind the epoch;
@@ -18033,6 +18116,7 @@ class Worker:
         drain_complete = False
         drain_deadline: float | None = None
         drain_deadline_expired = False
+        import_timeout: TimeoutError | None = None
         prior_framework_error: BaseException | None = None
         forwarded_retirement_error: RuntimeError | None = None
         handles_to_drain: tuple[RunHandle, ...] = ()
@@ -18054,12 +18138,13 @@ class Worker:
                     raise _buffer_export._ExternalExportsActive(
                         "external domain window exports must retire before close"
                     )
-                if threading.get_ident() in self._lease_depth:
+                tid = threading.get_ident()
+                if tid in self._lease_depth or self._owns_host_release_locked(tid):
                     raise RuntimeError(
                         "Worker.close(): cannot be called from within a run() / submit() / create_buffer() / "
-                        "register() / unregister() or other leased Worker operation on this thread"
+                        "register() / unregister() / Host import cleanup or other leased operation on this thread"
                     )
-                if threading.get_ident() in self._run_finalization_depth:
+                if tid in self._run_finalization_depth:
                     raise RuntimeError("Worker.close(): cannot be called from within run finalization on this thread")
                 if self._lifecycle is _Lifecycle.INITIALIZING:
                     if self._init_owner_thread is threading.current_thread():
@@ -18166,9 +18251,8 @@ class Worker:
                     )
                     drain_complete = True
             if drain_complete:
-                # CLOSED prevents new admissions and active operations have
-                # drained, so this is the complete accepted set. Wait outside
-                # the lifecycle CV: handle retirement acquires the same lock.
+                # CLOSED prevents new submissions. Handle retirement acquires
+                # the lifecycle CV, so the wait runs outside it.
                 assert drain_deadline is not None
                 # An unordered L2 snapshot can put a successor ahead of its
                 # predecessor. A finite successor wait cannot finish a failed
@@ -18253,16 +18337,27 @@ class Worker:
                                 "Worker.close(): run fence(s) still in flight after the cleanup budget "
                                 f"({_ROLLBACK_GRACEFUL_TIMEOUT_S}s); teardown deferred (worker stays CLOSED)"
                             )
-                    else:
-                        # Recheck all mappings after admitted runs finish.
-                        self._seal_domain_cpu_exports()
-                        teardown_tree = self._has_live_resources()
-                        # Fence drain makes this close terminal even when the
-                        # run error is the only remaining outcome and no native
-                        # resource needs teardown.
-                        self._teardown_attempted = (
-                            teardown_tree or result is not None or deferred_native_cleanup_error is not None
-                        )
+                while drain_complete:
+                    with self._hierarchical_start_mu:
+                        # Teardown and new import senders must make their claims under the same lock.
+                        pending_release = next(iter(self._active_host_releases_locked().values()), None)
+                        if pending_release is None:
+                            # Recheck all mappings after admitted runs finish.
+                            self._seal_domain_cpu_exports()
+                            teardown_tree = self._has_live_resources()
+                            self._teardown_attempted = (
+                                teardown_tree or result is not None or deferred_native_cleanup_error is not None
+                            )
+                            break
+                    remaining = drain_deadline - _monotonic()
+                    if drain_deadline_expired or remaining <= 0:
+                        drain_complete = False
+                        import_timeout = TimeoutError("Worker.close(): Host cleanup timed out; teardown deferred")
+                        break
+                    interval = min(remaining, _CLOSE_JOIN_RECHECK_S)
+                    if not pending_release.wait(interval) and interval == remaining:
+                        # Recheck ownership once more before reporting a timeout.
+                        drain_deadline_expired = True
             if drain_complete:
                 # Every accepted fence has drained and CLOSED already rejects
                 # admission, so the public lease would only reject this — the
@@ -18306,6 +18401,8 @@ class Worker:
                         result is None or not attempt.transferred_run_error
                     ):
                         result = self._framework_observation_error
+                    if result is None and import_timeout is not None:
+                        result = import_timeout
                     # A successful tree teardown is the reclamation boundary
                     # for abandoned run ownership. Drain it before the residual
                     # inventory: that diagnostic probe is interruptible and an
@@ -18409,6 +18506,9 @@ class Worker:
                 # already done, so the reentrant close() resolves against it
                 # instead of self-deadlocking.
                 del detached_registry
+                if import_timeout is not None and published.error is not import_timeout:
+                    with contextlib.suppress(Exception):
+                        print(f"{import_timeout}. Retry close()", file=sys.stderr, flush=True)
         if attempt is None:
             # A pre-claim failure is local to this call, not a committed outcome.
             if result is not None:
@@ -18423,6 +18523,7 @@ class Worker:
             if (
                 self._lifecycle is not _Lifecycle.CLOSED
                 or self._active_ops
+                or self._active_host_releases_locked()
                 or self._accepted_run_handles
                 or self._abandoned_run_handles
             ):
@@ -19005,8 +19106,8 @@ class Worker:
                     link.close()
                 self._mpi_host_links.clear()
 
-            self._cleanup_journal.add_once("native", "hierarchical Worker", _close_worker)
-            journal_err = self._cleanup_journal.drive({("native", "hierarchical Worker")})
+            self._cleanup_journal.add_once(*_NATIVE_WORKER_CLOSE, _close_worker)
+            journal_err = self._cleanup_journal.drive({_NATIVE_WORKER_CLOSE})
             if journal_err is not None:
                 errors.append(journal_err)
             launch = self._owned_mpi_launch
