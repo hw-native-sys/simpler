@@ -25,6 +25,27 @@ endmacro()
 a5_platform_case(test_core_swimlane_trace_decoder.cpp
     SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/core_swimlane_trace_records.cpp)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(runtime ${SIMPLER_RUNTIMES})
+        simpler_runtime_tag(${runtime} runtime_tag)
+        simpler_ut_includes(a5 ${runtime} host frequency_contract)
+        set(target test_a5_${runtime_tag}_device_frequency)
+        simpler_ut_add_target(NAME ${target}
+            SOURCES test_soc_frequency.cpp
+                    ${SIMPLER_SRC}/a5/platform/onboard/aicpu/soc_frequency.cpp
+                    ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp
+            INCLUDES ${frequency_contract} ${SIMPLER_SRC}/a5/platform/onboard/aicpu
+                     ${CMAKE_CURRENT_SOURCE_DIR}/support/core_swimlane_capture
+            LINK a5_ut_support ${CMAKE_DL_LIBS}
+            LINK_OPTIONS -Wl,--wrap=dlopen -Wl,--wrap=sched_getcpu -Wl,--wrap=sched_getaffinity
+                         -Wl,--wrap=sched_setaffinity -Wl,--wrap=pthread_join
+            LABEL no_hardware TIMEOUT 15)
+        set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
+    endforeach()
+else()
+    simpler_ut_exclude_case(test_soc_frequency.cpp)
+endif()
+
 # a5 CPU_TOPO fallback and affinity selection. Pure logic; packaged fallback
 # entries enforce their own verified SoC, host-architecture and OCCUPY constraints.
 a5_platform_case(test_aicpu_topology_fallback.cpp

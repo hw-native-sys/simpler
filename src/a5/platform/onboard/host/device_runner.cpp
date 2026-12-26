@@ -50,6 +50,7 @@
 #include "host/host_regs.h"  // Register address retrieval
 #include "host/dfx_run_config.h"
 #include "host/host_graph_runs.h"
+#include "host/profiling_copy.h"
 #include "host/raii_scope_guard.h"
 #include "host/run_boundary.h"
 #include "utils/fatal_shutdown_latch.h"
@@ -279,6 +280,8 @@ int DeviceRunner::acquire_scheduler_notifications(
 }
 
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {
+    // mem_alloc_ sweeps the ring after AICPU finalization joins the pollers.
+    frequency_ring_ = nullptr;
     if (abandon_device_resources) {
         run_streams_.abandon();
         scheduler_notifications_.abandon();
@@ -352,12 +355,14 @@ int DeviceRunner::query_aicpu_topology(simpler::a5::AicpuTopology &out, rtStream
     );
 }
 
-int DeviceRunner::acquire_aicpu_launch_state(
-    std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> &out, rtStream_t control_stream
-) {
+int DeviceRunner::acquire_aicpu_launch_state(std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> &out) {
     return aicpu_launch_state_cache_.acquire_launch_state(
         out,
-        [this, control_stream](simpler::a5::AicpuTopology &topology) -> int {
+        [this](simpler::a5::AicpuTopology &topology) -> int {
+            const rtStream_t control_stream =
+                execution_mode_latch().is_kernel() ?
+                    static_cast<rtStream_t>(kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu)) :
+                    stream_aicpu_;
             if (query_aicpu_topology(topology, control_stream) != 0) {
                 LOG_ERROR("AICPU topology probe failed; affinity gate will not launch");
                 return PTO_RUNTIME_ERR_INTERNAL;
@@ -536,12 +541,8 @@ int DeviceRunner::prepare_execution(
     // is the orchestrator. The reachable pool must fit both roles.
     {
         runtime.set_aicpu_allowed_cpu_count(0);
-        const rtStream_t control_stream =
-            execution_mode_latch().is_kernel() ?
-                static_cast<rtStream_t>(kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu)) :
-                stream_aicpu_;
         std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> launch_state;
-        const int plan_rc = acquire_aicpu_launch_state(launch_state, control_stream);
+        const int plan_rc = acquire_aicpu_launch_state(launch_state);
         if (plan_rc != 0 || launch_state == nullptr) {
             return plan_rc != 0 ? plan_rc : PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -2104,6 +2105,32 @@ int DeviceRunner::prepare_collector_storage(const Runtime &runtime, PreparedExec
     return 0;
 }
 
+simpler::dfx::DeviceFrequencyConfig DeviceRunner::get_device_frequency_config() {
+    if (chip_swimlane_collector_.is_initialized()) return {};
+    rtContext_t context = owned_context_;
+    const int rc = context ? 0 : rtCtxGetCurrent(&context);
+    if (rc != 0 || !context) return {};
+
+    std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> state;
+    if (acquire_aicpu_launch_state(state) != 0 || !state) return {};
+    auto config = simpler::dfx::DeviceFrequencyConfig::for_spare_cpu(
+        state->topology.os_schedulable_cpus, state->plan.allowed_cpus,
+        [context, kernel = execution_mode_latch().is_kernel()](void *dst, const void *src, size_t bytes) -> int {
+            if (const int status = rtCtxSetCurrent(context); status != 0) return status;
+            if (!kernel) return profiling_copy_from_device(dst, src, bytes);
+            // A later GLOBAL capture can overlap this writer. Only the diagnostic
+            // ring is read synchronously, with the caller's capture mode untouched.
+            auto mode = ACL_MODEL_RI_CAPTURE_MODE_RELAXED;
+            if (const int status = aclmdlRICaptureThreadExchangeMode(&mode); status != 0) return status;
+            const int status = profiling_copy_from_device(dst, src, bytes);
+            const int restore = aclmdlRICaptureThreadExchangeMode(&mode);
+            return status != 0 ? status : restore;
+        }
+    );
+    config.chip_ring = &frequency_ring_;
+    return config;
+}
+
 int DeviceRunner::init_chip_swimlane(
     int num_aicore, int aicpu_thread_num, int device_id, KernelArgsHelper &kernel_args,
     ChipSwimlaneLevel chip_swimlane_level
@@ -2115,7 +2142,8 @@ int DeviceRunner::init_chip_swimlane(
         return mem_alloc_.free(dev_ptr);
     };
     int rc = chip_swimlane_collector_.initialize(
-        num_aicore, aicpu_thread_num, device_id, chip_swimlane_level, alloc_cb, /*register_cb=*/nullptr, free_cb
+        num_aicore, aicpu_thread_num, device_id, chip_swimlane_level, alloc_cb, /*register_cb=*/nullptr, free_cb,
+        nullptr, simpler::dfx::start_a5_frequency, get_device_frequency_config()
     );
     if (rc == 0) {
         kernel_args.args.chip_swimlane_data_base =

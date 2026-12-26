@@ -187,7 +187,7 @@ private:
         return true;
     }
 
-    // Only the reader performs GM copies. A blocked copy must not hold up
+    // Only the reader copies the END queue. A blocked copy must not hold up
     // callers past their deadline. Ask for a fresh tail after the caller's
     // fence, then wait only for ACKs up to that position.
     bool drain_queue(std::unique_lock<std::mutex> &lock, Clock::time_point deadline, uint64_t *through = nullptr) {

@@ -47,6 +47,7 @@
 #include "utils/elf_build_id.h"
 #include "host/dfx_run_config.h"
 #include "host/host_graph_runs.h"
+#include "common/acl_hal_device.h"
 #include "common/hbg_thread_plan.h"
 #include "host/host_regs.h"  // Register address retrieval
 #include "host/raii_scope_guard.h"
@@ -127,6 +128,11 @@ HalHostUnregisterFn get_halHostUnregister() {
 int unregister_collector_memory(void *dev_ptr, int device_id) {
     HalHostUnregisterFn fn = get_halHostUnregister();
     return fn != nullptr ? fn(dev_ptr, device_id) : PTO_RUNTIME_ERR_INTERNAL;
+}
+
+int unregister_swimlane_memory(void *dev_ptr, int device_id) {
+    const auto driver_id = pto::try_acl_to_hal_device_id(device_id, false);
+    return driver_id ? unregister_collector_memory(dev_ptr, static_cast<int>(*driver_id)) : PTO_RUNTIME_ERR_INTERNAL;
 }
 
 }  // namespace
@@ -1781,7 +1787,10 @@ int DeviceRunner::init_chip_swimlane(
             LOG_ERROR("halHostRegister symbol not found: %s", dlerror());
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        return fn(dev_ptr, size, DEV_SVM_MAP_HOST, device_id, host_ptr);
+        // HAL mappings and the frequency sampler must target the same driver-visible device.
+        const auto driver_id = pto::try_acl_to_hal_device_id(device_id, false);
+        if (!driver_id) return PTO_RUNTIME_ERR_INTERNAL;
+        return fn(dev_ptr, size, DEV_SVM_MAP_HOST, static_cast<int>(*driver_id), host_ptr);
     };
 
     auto free_cb = [this](void *dev_ptr) -> int {
@@ -1790,7 +1799,7 @@ int DeviceRunner::init_chip_swimlane(
 
     int rc = chip_swimlane_collector_.initialize(
         num_aicore, aicpu_thread_num, device_id, chip_swimlane_level, alloc_cb, register_cb, free_cb,
-        unregister_collector_memory
+        unregister_swimlane_memory, simpler::dfx::start_a2a3_frequency
     );
     if (rc != 0) {
         return rc;
@@ -1963,7 +1972,9 @@ int DeviceRunner::finalize_collectors(bool abandon_device_resources) {
     };
 
     if (chip_swimlane_collector_.is_initialized()) {
-        chip_swimlane_collector_.finalize(unregister_cb, free_cb);
+        chip_swimlane_collector_.finalize(
+            abandon_device_resources ? no_op_unregister_cb : unregister_swimlane_memory, free_cb
+        );
     }
     // The one collector whose finalize can discover a failure of its own:
     // retained ArgsDump does its last host sealing here, which is after the

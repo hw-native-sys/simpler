@@ -131,7 +131,7 @@ backward-compatible with the old boolean behavior).
 | Level | Collects | Notes |
 | ----- | -------- | ----- |
 | 0 | Nothing (disabled) | Default when flag is absent |
-| 1 | AICore timing only (start_time_us/end_time_us/task_id/func_id/core_type) | No Scheduler timestamps |
+| 1 | AICore timing and optional device frequency samples | No Scheduler timestamps |
 | 2 | + Scheduler per-task dispatch_time_us, finish_time_us | Producer is identified as `aicpu` or `aicore` |
 | 3 | + scheduler phases (`scheduler_records`) | Does not enable orchestrator collection; an independently enabled HBG Host pool can still export Host records |
 | 4 | + orchestrator phases (Host for HBG, AICPU for TMR) | Full collection |
@@ -140,6 +140,58 @@ L1 groups worker lanes by core type, with AIC first and AIV second.
 Each type is numbered from zero using the complete captured core list, so idle
 cores keep their indices. A 32-AIC, 64-AIV capture shows active lanes from
 `AIC0`–`AIC31` followed by `AIV0`–`AIV63`. Task details retain the global worker ID.
+
+On A3 and A5 hardware, levels 1–4 automatically sample device frequencies.
+Level 0 and simulation leave the sampler off. The optional `soc_frequency`
+object in `chip_swimlane_records.json` stores `[device_cycle, MHz]` pairs.
+The existing `merged_swimlane.json` displays each nonempty series as a
+separate counter under Worker View.
+
+| Counter | Series | Target interval | Host (DCMI) | A5 device |
+| ------- | ------ | --------------- | ----------- | --------- |
+| AI Core MHz | `aicore_mhz` | 1 ms (`period_ns`) | Current frequency (type 7) | HAL `INFO_TYPE_CURRENT_FREQ` |
+| AICPU MHz | `aicpu_mhz` | 10 ms (`slow_period_ns`) | `get_device_aicpu_info` field `cur_freq` | DSMI `dsmi_get_aicpu_info` field `curFreq` |
+| HBM MHz | `hbm_mhz` | 10 ms (`slow_period_ns`) | HBM frequency (type 6) | DSMI `dsmi_get_device_frequency` (type 6) |
+
+A3 uses a shared Host sampler with one polling thread per available source.
+It maps each read's midpoint to device cycles using paired Host and Device
+clock readings. Its history holds 60,000 AI Core samples and 6,000 samples
+each for AICPU and HBM. Up to 4,096 clock pairs map this history to device
+cycles.
+
+A5 uses one logical AICPU outside the scheduler and orchestrator assignments.
+Two reusable threads run on that CPU. One reads AI Core and the other
+reads AICPU and HBM in sequence. They timestamp reads with the device
+counter and write to one 65,536-sample ring per Chip. Sampling continues
+between enabled runs. Each END seals the samples since the previous END,
+so the next trace includes the idle interval at its measured timestamps.
+A launch with sampling disabled or no spare callback pauses both pollers.
+The Host writer discards sealed ranges overwritten before export.
+For a captured kernel, the A5 writer temporarily switches its thread to
+relaxed capture mode for each synchronous ring read and restores the
+previous mode afterward.
+
+A5 falls back to Host polling if setup cannot select a spare CPU or allocate
+the ring. If the selected CPU has an active role at launch, the sampler
+leaves that execution empty. A thread that cannot bind to the selected CPU
+waits for the next execution to retry. Missing interfaces, failed reads and short
+executions can also leave a series empty. Task capture continues.
+
+At teardown, the Host logs one summary if any sampled window had no
+usable points. It counts budget refusals, ring read failures, overwritten
+ranges, and windows with no samples. A short execution and an unavailable
+callback both count as `no_samples` when the device returns no points.
+
+Both samplers start the next poll immediately after an overrun. Host
+sampling keeps points within the execution window. A5 device samples
+before execution move the device trace origin earlier, preserving task
+durations. Counters use `metadata.clock_freq_hz`. Samples before a fixed
+trace origin stay in the raw capture because Perfetto rejects negative
+timestamps. A malformed optional series is omitted independently, so the
+other counters and task lanes remain available. Recorded windows without
+AI Core tasks show the counters in a separate `soc_frequency` process on the
+device timeline. If there are no device intervals, the earliest valid sample
+sets time zero.
 
 For a native L1 or L2 Perfetto file, install `perfetto==0.59.1` and run
 `python -m simpler_setup.tools.swimlane_converter chip_swimlane_records.json -o graph.pftrace`.
@@ -361,7 +413,7 @@ scheduler phase records only at level >= 3, and orchestrator phase
 records only at level >= 4.
 
 The JSON output `"chip_swimlane_level"` field is the captured perf_level:
-`1` = AICore timing only, `2` = +Scheduler per-task dispatch/finish,
+`1` = AICore timing and optional device frequency, `2` = +Scheduler per-task dispatch/finish,
 `3` = +scheduler phases, `4` = +orchestrator phases.
 
 Chip-swimlane collection is disabled when `--rounds > 1` so benchmark
@@ -1393,18 +1445,17 @@ Use this when:
 - A workload is so large that the dep_gen replay validation gate
   would dominate the swimlane run time.
 
-**Low-distortion workflow (minimal capture, names recovered
-offline):** When you want the least possible perturbation — skip the
-`dep_gen` replay overhead on the measured run, and/or use a low
-swimlane perf_level (e.g. level 1, AICore timing only) — run the perf
-capture *without* `--enable-dep-gen`. The resulting trace has no arrows.
+**Recover task names offline.** Use level 1 without `--enable-dep-gen`
+to omit scheduler timestamps and dependency replay. This capture still
+includes frequency polling on supported hardware. For baseline timing,
+run separately with chip swimlane disabled. The resulting trace has no arrows.
 Tasks without captured kernel IDs show `task(<task-id>)`. To recover names and
 arrows afterward, take a `deps.json` from a separate `dep_gen` capture
 of the same topology, drop it next to your `chip_swimlane_records.json`
 (or point `--deps-json` at it), and re-run the converter:
 
 ```bash
-# Low-overhead perf run — no dep_gen, low level.
+# Capture task timings and available frequency samples without dep_gen.
 python test_my_case.py --platform a2a3 --enable-chip-swimlane 1
 
 # Separately (once per topology), capture the graph.
@@ -1911,7 +1962,32 @@ chip swimlane is opt-in and zero-overhead when disabled — without
 `--enable-chip-swimlane` neither host nor device allocates the L2
 perf shared region and the timing-write code paths are skipped.
 
-When enabled, the dominant per-task overhead is:
+Levels 1–4 include frequency sampling. There is no separate frequency
+switch. Host polling can use three threads per device and issue about
+1,200 DCMI calls per second. The first recording can pay a one-time DCMI
+initialization cost. The last recording waits for outstanding calls when
+it releases the sampler. On device failure the collector joins its writer
+and readers, then drops the references held by unpublished recordings
+before reset. The last owner stops and joins the polling threads.
+
+Each retained collector using Host polling reserves about 1.16 MiB for
+samples and clock pairs, even when collectors share one device sampler.
+If this would leave less than the 16 MiB minimum working set, the
+collector disables Host sampling. For either sampling path the writer
+reserves up to 2 MiB from the remaining Host budget before reading a
+window. This covers both the full A5 ring and its decoded points. The
+writer releases this reservation after writing the series. If the budget
+cannot cover the window, the task file is still published without
+`soc_frequency`.
+
+A5 device sampling uses about 1 MiB of device memory per Chip and
+copies the recorded samples to the Host during export. The two polling
+threads target about 1,200 reads per second even between enabled runs.
+The sampler discards results still outstanding at END and joins both
+threads during AICPU shutdown. A spare logical CPU can still share resources with
+other workloads. Include these costs when interpreting end-to-end timings.
+
+The per-task overhead includes the following operations.
 
 - `get_sys_cnt()` reads at task start / end on AICore.
 - Two cache-line writes into the WIP slot.

@@ -66,6 +66,37 @@
 
 namespace {
 
+class DeviceFrequency final : public simpler::dfx::SocFrequency {
+public:
+    using Copy = simpler::dfx::DeviceFrequencyConfig::Copy;
+    DeviceFrequency(const simpler::dfx::FrequencyRing *ring, Copy copy) :
+        ring_(ring),
+        copy_(std::move(copy)) {}
+    simpler::dfx::FrequencyWindow window(uint64_t start, uint64_t end, uint64_t resource) noexcept override try {
+        if (!resource) return {};
+        return simpler::dfx::read_device_frequency(
+            ring_, start, end, resource, [this](void *dst, const void *src, size_t bytes) {
+                const int status = copy_(dst, src, bytes);
+                if (status != 0) warn_once(status);
+                return status;
+            }
+        );
+    } catch (...) {
+        return {{}, {}, {}, simpler::dfx::FrequencyIssue::ReadFailed};
+    }
+
+private:
+    static void warn_once(int rc) {
+        static std::once_flag warned;
+        std::call_once(warned, [rc] {
+            LOG_WARN("ChipSwimlane: failed to read device frequency history (%d)", rc);
+        });
+    }
+
+    const simpler::dfx::FrequencyRing *ring_;
+    Copy copy_;
+};
+
 constexpr size_t extension_charge(size_t payload_size) { return sizeof(std::string) + payload_size + 1; }
 
 std::string linux_boot_clock_domain_id() {
@@ -110,9 +141,13 @@ bool recycled_seed_capacity_is_sufficient(
 void ChipSwimlaneCollector::stop_for_device_failure() {
     stop_run_writer();
     profiling_common::ProfilerBase<ChipSwimlaneCollector, ChipSwimlaneModule>::stop(false);
+    // Publication and shard readers have joined. Keep the failure evidence and
+    // backing, but let the last Host sampler join before any device reset.
+    device_frequency_.reset();
     size_t held = 0;
     uint64_t first_key = 0;
-    for (const auto &bucket : retained_runs_) {
+    for (auto &bucket : retained_runs_) {
+        bucket.pending.frequency.reset();
         const int state = bucket.state.load(std::memory_order_acquire);
         if (state == static_cast<int>(RecordingState::Free) || state == static_cast<int>(RecordingState::Quarantined))
             continue;
@@ -130,6 +165,7 @@ void ChipSwimlaneCollector::stop_for_device_failure() {
 
 void ChipSwimlaneCollector::abandon_after_device_reset() {
     abandon_memory_after_device_reset();
+    device_frequency_.reset();
     perf_shared_mem_dev_ = nullptr;
 }
 
@@ -222,7 +258,8 @@ bool ChipSwimlaneCollector::set_json_extension(
 int ChipSwimlaneCollector::initialize(
     int num_aicore, int aicpu_thread_num, int device_id, ChipSwimlaneLevel chip_swimlane_level,
     const ChipSwimlaneAllocCallback &alloc_cb, ChipSwimlaneRegisterCallback register_cb,
-    const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb
+    const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb,
+    simpler::dfx::SocFrequency::Factory frequency_factory, simpler::dfx::DeviceFrequencyConfig device_frequency
 ) try {
     if (register_cb != nullptr && unregister_cb == nullptr) {
         LOG_ERROR("ChipSwimlane collector registration requires an unregister callback");
@@ -237,6 +274,7 @@ int ChipSwimlaneCollector::initialize(
         return ensure_device_orch_pool(chip_swimlane_level);
     }
     chip_swimlane_level_ = chip_swimlane_level;
+    frequency_factory_ = frequency_factory;
     if (num_aicore <= 0 || num_aicore > PLATFORM_MAX_CORES) {
         LOG_ERROR("Invalid number of AICores: %d (max=%d)", num_aicore, PLATFORM_MAX_CORES);
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -585,6 +623,29 @@ int ChipSwimlaneCollector::initialize(
         PLATFORM_PROF_SCHED_BUFFERS_PER_THREAD, orch_buffer_count, PLATFORM_PROF_ORCH_BUFFERS_PER_THREAD
     );
 
+    // Set up optional sampling only after all required task buffers are ready.
+    std::shared_ptr<DeviceFrequency> device_reader;
+    auto **chip_ring = device_frequency.chip_ring;
+    if (device_frequency.cpu >= 0 && device_frequency.copy && chip_ring) {
+        using simpler::dfx::FrequencyRing;
+        FrequencyRing *ring = *chip_ring;
+        try {
+            if (!ring) ring = static_cast<FrequencyRing *>(alloc_device_buffer(sizeof(FrequencyRing)));
+            const uint64_t cursor = 0;
+            if (*chip_ring || (ring && profiling_copy_to_device(&ring->cursor, &cursor, sizeof(cursor)) == 0 &&
+                               profiling_copy_to_device(&ring->cpu, &device_frequency.cpu, sizeof(ring->cpu)) == 0)) {
+                device_reader = std::make_shared<DeviceFrequency>(ring, std::move(device_frequency.copy));
+                header->frequency_ring = reinterpret_cast<uint64_t>(ring);
+            }
+        } catch (const std::bad_alloc &) {
+            // Host polling can still work without the ring.
+        }
+        if (!device_reader) {
+            if (!*chip_ring) release_one_buffer(ring, nullptr, free_cb);
+            LOG_WARN("ChipSwimlane: frequency ring unavailable, using Host sampling");
+        }
+    }
+
     wmb();
 
     // Push the host-initialized region (header + every pool's primed
@@ -609,6 +670,8 @@ int ChipSwimlaneCollector::initialize(
 
     LOG_INFO("Performance profiling initialized (dynamic buffer mode)");
     guard.commit();
+    device_frequency_ = std::move(device_reader);
+    if (device_frequency_) *chip_ring = reinterpret_cast<simpler::dfx::FrequencyRing *>(header->frequency_ring);
     perf_shared_mem_dev_ = perf_dev_ptr;
     aicore_ring_addr_table_dev_ = rotation_table_dev;
     publish_shared_memory(perf_dev_ptr, perf_host_ptr, total_size);
@@ -2639,7 +2702,7 @@ int ChipSwimlaneCollector::export_swimlane_json() {
 // lookup, func_id resolution against deps.json). Moving the join into Python
 // makes the schema easy to evolve without round-tripping through C++ + a
 // rebuild, and shrinks this file to a pure dump.
-int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
+int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data, FrequencyExport *sampling) {
     auto extension = [&data](ChipSwimlaneExtensionSection section) -> const std::string * {
         const std::string &value = data.json_extensions[static_cast<size_t>(section)];
         return value.empty() ? nullptr : &value;
@@ -2934,6 +2997,39 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     }
     outfile << "\n  },\n";
 
+    constexpr size_t window_bytes = simpler::dfx::frequency::kWindowBytes;
+    const bool requested = data.frequency && data.execution_end;
+    if (requested && sampling && !sampling->budget.charge(window_bytes)) {
+        ++sampling->refused;
+    } else if (requested) {
+        auto refund = RAIIScopeGuard([&] {
+            if (sampling) sampling->budget.credit(window_bytes);
+        });
+        const auto &end = *data.execution_end;
+        const auto window = data.frequency->window(
+            end.start_cycle, end.end_cycle, dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).resource
+        );
+        if (sampling && window.aicore.empty() && window.aicpu.empty() && window.hbm.empty()) {
+            if (window.issue == simpler::dfx::FrequencyIssue::Overwritten) ++sampling->overwritten;
+            else if (window.issue == simpler::dfx::FrequencyIssue::ReadFailed) ++sampling->failed;
+            else ++sampling->empty;
+        }
+        auto write_series = [&outfile](const char *key, const std::vector<simpler::dfx::FrequencyPoint> &points) {
+            outfile << ", \"" << key << "\": [";
+            for (size_t i = 0; i < points.size(); ++i) {
+                if (i) outfile << ", ";
+                outfile << "[" << points[i].cycle << ", " << points[i].mhz << "]";
+            }
+            outfile << "]";
+        };
+        outfile << "  \"soc_frequency\": {\"period_ns\": " << simpler::dfx::SocFrequency::kPeriodNs
+                << ", \"slow_period_ns\": " << simpler::dfx::SocFrequency::kSlowPeriodNs;
+        write_series("aicore_mhz", window.aicore);
+        write_series("aicpu_mhz", window.aicpu);
+        write_series("hbm_mhz", window.hbm);
+        outfile << "},\n";
+    }
+
     // A file owns one execution. Within it (core_id, reg_task_id) joins
     // the compact task rows. Calendar appends block index and block count.
     {
@@ -3193,6 +3289,7 @@ int ChipSwimlaneCollector::finalize(
     // ProfilerBase's set_memory_context handed register_cb == nullptr iff the
     // caller doesn't intend to register, so checking unregister_cb inside
     // release_one_buffer is sufficient — no separate ``was_registered_`` flag.
+    device_frequency_.reset();
     release_one_buffer(perf_shared_mem_dev_, unregister_cb, free_cb);
     LOG_DEBUG("Main shm released");
 
@@ -3325,8 +3422,11 @@ size_t ChipSwimlaneCollector::retained_fixed_overhead() const {
     const size_t buckets = recordings * sizeof(RecordingBucket);
     const size_t tombstones = simpler::dfx::runs::kMaxTombstones * sizeof(uint64_t);
     const size_t recording_metadata = recordings * retained_run_fixed_bytes();
-    return skeleton + counters + views + buckets + tombstones + recording_metadata + sizeof(run_errors_) +
-           simpler::dfx::runs::kWriterScratchBytes;
+    // Each collector reserves one history, even if a peer currently shares its sampler.
+    // This keeps ownership independent when either collector closes first.
+    const size_t history = frequency_factory_ && !device_frequency_ ? simpler::dfx::frequency::kHistoryBytes : 0;
+    return history + skeleton + counters + views + buckets + tombstones + recording_metadata + sizeof(run_errors_) +
+           sizeof(frequency_export_) + simpler::dfx::runs::kWriterScratchBytes;
 }
 
 bool ChipSwimlaneCollector::reserve_artifact_directory(const std::string &output_root, std::string *reserved_dir) {
@@ -3417,7 +3517,14 @@ bool ChipSwimlaneCollector::ensure_retained_runs_ready() {
         );
         return false;
     }
-    const size_t fixed = retained_fixed_overhead();
+    size_t fixed = retained_fixed_overhead();
+    if (frequency_factory_ && !device_frequency_ &&
+        retained_budget_bytes_ < fixed + simpler::dfx::runs::kMinWorkingSetBytes) {
+        // Optional history must never prevent opening a task-only collector.
+        LOG_INFO("ChipSwimlane: Host frequency history would consume the minimum task working set");
+        frequency_factory_ = nullptr;
+        fixed = retained_fixed_overhead();
+    }
     if (!host_budget_.open(retained_budget_bytes_, fixed)) return false;
 
     // Twice the paired bytes `init()` seeded, per kind: one replenishment
@@ -3582,6 +3689,16 @@ void ChipSwimlaneCollector::release_retained_run_resources() {
         LOG_WARN(
             "ChipSwimlane: run %lu storage is held until the collector threads are joined",
             static_cast<unsigned long>(retained_runs_[slot].recording_key.load(std::memory_order_acquire))
+        );
+    }
+    const auto refused = frequency_export_.refused.exchange(0);
+    const auto empty = frequency_export_.empty.exchange(0);
+    const auto failed = frequency_export_.failed.exchange(0);
+    const auto overwritten = frequency_export_.overwritten.exchange(0);
+    if (refused || empty || failed || overwritten) {
+        LOG_INFO(
+            "ChipSwimlane: frequency windows on device %d: budget=%zu no_samples=%zu read_failed=%zu overwritten=%zu",
+            device_id_, refused, empty, failed, overwritten
         );
     }
     host_budget_.close();
@@ -3926,6 +4043,17 @@ bool ChipSwimlaneCollector::begin_run_window(
     auto reservation_guard = RAIIScopeGuard([&] {
         if (!reserved_dir.empty()) (void)::rmdir(reserved_dir.c_str());
     });
+    // Driver initialization and the last release must run outside the admission lock.
+    std::shared_ptr<simpler::dfx::SocFrequency> frequency;
+    if (device_execution_ends && level >= ChipSwimlaneLevel::TASK_TIMING && (device_frequency_ || frequency_factory_)) {
+        frequency = device_frequency_ ? device_frequency_ : frequency_factory_(device_id_);
+        if (!frequency) {
+            static std::once_flag warned;
+            std::call_once(warned, [this] {
+                LOG_WARN("ChipSwimlane: SoC frequency unavailable for device %d", device_id_);
+            });
+        }
+    }
     size_t slot = 0;
     {
         std::unique_lock<std::mutex> lk(retained_mu_);
@@ -4009,6 +4137,7 @@ bool ChipSwimlaneCollector::begin_run_window(
         bucket.pending = RunExport{};
         bucket.pending.output_prefix = frozen_prefix;
         bucket.pending.level = level;
+        bucket.pending.frequency = frequency;
         bucket.pending.armed_recording_key = recording_key;
         bucket.pending.recorded_window = recorded_metadata != nullptr;
         bucket.pending.device_execution_ends = bucket.device_execution_ends;
@@ -4524,6 +4653,7 @@ void ChipSwimlaneCollector::refresh_retained_run_view(int collector_shard) {
 
 void ChipSwimlaneCollector::release_run_slot(size_t slot) {
     RecordingBucket &bucket = retained_runs_[slot];
+    bucket.pending.frequency.reset();
     // Direct output lives outside this reservation. The owning close/publisher
     // keeps the slot non-Free during this empty-directory removal.
     if (bucket.pending.direct_destination && !bucket.artifact_dir.empty()) (void)::rmdir(bucket.artifact_dir.c_str());
@@ -4568,7 +4698,7 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
 int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &path) {
     if (data.direct_destination) {
         data.artifact_path = path;
-        return write_swimlane_json(data);
+        return write_swimlane_json(data, &frequency_export_);
     }
 
     const std::string tmp = path + ".tmp";
@@ -4584,7 +4714,7 @@ int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &
     // must come into existence only through the link below, or a reader could
     // see a half-written artifact under the name that means "complete".
     data.artifact_path = tmp;
-    const int rc = write_swimlane_json(data);
+    const int rc = write_swimlane_json(data, &frequency_export_);
     if (rc != 0) {
         ::unlink(tmp.c_str());
         return rc;
@@ -4922,6 +5052,7 @@ simpler::dfx::PublishResult ChipSwimlaneCollector::publish_execution(const DfxEx
     RunExport &data = *receipt.live;
     data.output_prefix = prepared.output_prefix;
     data.level = prepared.level;
+    data.frequency = prepared.frequency;
     data.num_aicore = prepared.num_aicore;
     data.core_types = prepared.core_types;
     data.core_to_thread = prepared.core_to_thread;

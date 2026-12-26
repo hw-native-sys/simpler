@@ -107,6 +107,172 @@ def _task_row(
     }
 
 
+@pytest.mark.parametrize("level", [1, 2, 3, 4])
+@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("hz", [50_000_000, 1_000_000_000])
+def test_frequency_uses_worker_time_axis(tmp_path, level, recorded, hz):
+    capture = Capture(runtime=TMR_RUNTIME, level=level, clock_freq_hz=hz)
+    origin = 2**46
+    step = hz // 1000
+    add_task = capture.aicore_task if level == 1 else capture.task
+    add_task(task_id=1, start=origin + step, end=origin + 4 * step)
+    if recorded:
+        capture.metadata(collection={"recorded_window": True})
+    raw = capture.build()
+    baseline = sc._decode_perf_data(raw)
+    raw["soc_frequency"] = {
+        "period_ns": 1_000_000,
+        "slow_period_ns": 10_000_000,
+        "aicore_mhz": [[origin, 800], [origin + step, 1650], [origin + 3 * step, 1850]],
+        "aicpu_mhz": [[origin + step, 2000]],
+        "hbm_mhz": [[origin + 2 * step, 1600]],
+    }
+    data = sc._decode_perf_data(raw)
+    assert {key: value for key, value in data.items() if key != "soc_frequency"} == baseline
+
+    def render(decoded):
+        return _trace(
+            decoded["tasks"],
+            tmp_path / "trace.json",
+            runtime_name=TMR_RUNTIME,
+            chip_swimlane_level=level,
+            timeline_metadata=decoded.get("timeline_metadata"),
+            soc_frequency=decoded.get("soc_frequency"),
+        )["traceEvents"]
+
+    original = render(baseline)
+    events = render(data)
+    assert events[: len(original)] == original
+    counters = [e for e in events if e["ph"] == "C"]
+    worker_pid = counters[0]["pid"]
+    workers = [e for e in original if e["ph"] == "X" and e["pid"] == worker_pid]
+    assert len(workers) == 1 and workers[0]["dur"] == pytest.approx(3000)
+    zero = workers[0]["ts"]
+    assert [(e["name"], e["args"]["MHz"]) for e in counters] == [
+        ("AI Core", 1650),
+        ("AI Core", 1850),
+        ("AICPU", 2000),
+        ("HBM", 1600),
+    ]
+    assert [e["ts"] for e in counters] == pytest.approx([zero, zero + 2000, zero, zero + 1000])
+    assert all(e["ts"] >= 0 for e in counters)
+    ranks = {
+        e["tid"]: e["args"]["sort_index"] for e in events if e["pid"] == worker_pid and e["name"] == "thread_sort_index"
+    }
+    assert all(e["pid"] == worker_pid and e["tid"] != workers[0]["tid"] for e in counters)
+    assert (
+        ranks.get(workers[0]["tid"], 0)
+        < ranks[counters[0]["tid"]]
+        < ranks[counters[2]["tid"]]
+        < ranks[counters[3]["tid"]]
+    )
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_frequency_between_runs_precedes_tasks(tmp_path, recorded):
+    capture = Capture(runtime=TMR_RUNTIME, level=1, clock_freq_hz=1_000_000)
+    capture.aicore_task(task_id=1, start=110, end=210)
+    capture.metadata(collection={"recorded_window": recorded, "execution_end": {"sequence": 2, "start_cycle": 100}})
+    raw = capture.build()
+    raw["soc_frequency"] = {"aicore_mhz": [[80, 800], [100, 1650]]}
+    data = sc._decode_perf_data(raw)
+    assert data["soc_frequency"]["AI Core"] == [(0, 800), (20, 1650)]
+    events = _trace(
+        data["tasks"],
+        tmp_path / "trace.json",
+        runtime_name=TMR_RUNTIME,
+        chip_swimlane_level=1,
+        timeline_metadata=data.get("timeline_metadata"),
+        soc_frequency=data["soc_frequency"],
+    )["traceEvents"]
+    assert [(e["ts"], e["dur"]) for e in events if e["ph"] == "X"] == [(30, 100)]
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("rows", [None, [[0, 1650]], [[1, -1]], [[2, 1650], [1, 800]], [[123]], [[2**64, 1650]]])
+def test_bad_frequency_does_not_block_tasks_or_other_counters(rows, recorded):
+    capture = Capture(runtime=TMR_RUNTIME, level=1, clock_freq_hz=1_000_000)
+    capture.aicore_task(task_id=1, start=100, end=200)
+    if recorded:
+        capture.metadata(collection={"recorded_window": True})
+    raw = capture.build()
+    baseline = sc._decode_perf_data(raw)
+    raw["soc_frequency"] = None
+    assert sc._decode_perf_data(raw) == baseline
+    raw["soc_frequency"] = {"aicpu_mhz": rows, "hbm_mhz": [[105, 1600]]}
+    assert sc._decode_perf_data(raw) == {**baseline, "soc_frequency": {"HBM": [(5, 1600)]}}
+
+
+def test_recorded_window_keeps_zero_device_origin_with_later_frequency(tmp_path):
+    capture = Capture(runtime=TMR_RUNTIME, level=2, clock_freq_hz=1_000_000)
+    capture.task(task_id=1, start=50, end=80)
+    capture.metadata(collection={"recorded_window": True})
+    raw = capture.build()
+    raw["scheduler_tasks"]["records"][0][2] = 0
+    raw["soc_frequency"] = {"aicore_mhz": [[30, 1850]]}
+    data = sc._decode_perf_data(raw)
+    assert data["timeline_metadata"]["device_origin_cycles"] == 0
+    trace = _trace(
+        data["tasks"],
+        tmp_path / "trace.json",
+        runtime_name=TMR_RUNTIME,
+        chip_swimlane_level=2,
+        timeline_metadata=data["timeline_metadata"],
+        soc_frequency=data["soc_frequency"],
+    )
+    events = trace["traceEvents"]
+    assert sorted(e["ts"] for e in events if e["ph"] == "X") == [0, 50]
+    assert [e["ts"] for e in events if e["ph"] == "C"] == [30]
+
+
+@pytest.mark.parametrize("scheduler", [False, True])
+def test_recorded_frequency_without_aicore_tasks(tmp_path, scheduler):
+    capture = Capture(runtime=TMR_RUNTIME, level=2, clock_freq_hz=1_000_000)
+    capture.metadata(collection={"recorded_window": True})
+    if scheduler:
+        capture.scheduler_task(reg_task_id=1, dispatch=100, finish=200)
+    raw = capture.build()
+    raw["soc_frequency"] = {"aicore_mhz": [[130, 1650]], "hbm_mhz": [[110, 1600]]}
+    data = sc._decode_perf_data(raw)
+    events = _trace(
+        data["tasks"],
+        tmp_path / "trace.json",
+        timeline_metadata=data["timeline_metadata"],
+        soc_frequency=data["soc_frequency"],
+    )["traceEvents"]
+    assert data["timeline_metadata"]["device_origin_cycles"] == (100 if scheduler else 110)
+    counters = [e for e in events if e["ph"] == "C"]
+    assert [(e["name"], e["args"]["MHz"], e["ts"]) for e in counters] == [
+        ("AI Core", 1650, 30 if scheduler else 20),
+        ("HBM", 1600, 10 if scheduler else 0),
+    ]
+    intervals = [e for e in events if e["ph"] == "X"]
+    assert [e["name"] for e in intervals] == (["scheduler_tasks"] if scheduler else [])
+    assert all(e["pid"] != counters[0]["pid"] for e in intervals)
+
+
+@pytest.mark.parametrize("host_only", [False, True])
+def test_recorded_empty_device_has_no_frequency_lane(tmp_path, host_only):
+    capture = Capture(runtime=TMR_RUNTIME, level=2)
+    capture.metadata(collection={"recorded_window": True})
+    if host_only:
+        capture.host_upload(phase="image", start_ns=100, end_ns=200)
+    data = sc._decode_perf_data(capture.build())
+    output = tmp_path / "trace.json"
+    assert sc._convert_recorded_window(data, tmp_path / "input.json", output) == 0
+    trace = json.loads(output.read_text())
+    assert trace["traceEvents"] == []
+    if host_only:
+        host = json.loads((tmp_path / trace["metadata"]["host_preparation_file"]).read_text())
+        assert all(e["ph"] in ("M", "X") for e in host["traceEvents"])
+
+
+def test_frequency_ignores_absent_and_empty_series():
+    raw = Capture(runtime=TMR_RUNTIME, level=1).build()
+    raw["soc_frequency"] = {"aicore_mhz": [[1000, 1850]], "hbm_mhz": []}
+    assert sc._decode_perf_data(raw)["soc_frequency"] == {"AI Core": [(0, 1850)]}
+
+
 @pytest.mark.parametrize("recorded_window", [False, True])
 @pytest.mark.parametrize(
     "runtime,scheduler_model",
@@ -1479,7 +1645,7 @@ def test_l3_directory_merge_refuses_to_guess_between_look_alike_ranks(tmp_path):
 
 @pytest.mark.parametrize(
     ("level", "description"),
-    [(1, "AICore timing only"), (3, "AICore + Scheduler task timing + scheduler phases")],
+    [(1, "AICore timing + optional frequency"), (3, "AICore + Scheduler task timing + scheduler phases")],
 )
 def test_task_statistics_without_scheduler_timestamps_hides_scheduler_metrics(capsys, level, description):
     tasks = [

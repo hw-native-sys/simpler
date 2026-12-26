@@ -236,6 +236,84 @@ def _is_recorded_window(raw):
     return isinstance(collection, dict) and collection.get("recorded_window") is True
 
 
+def _frequency_rows(raw):
+    """Ignore malformed optional counters without invalidating the task capture."""
+    series = raw.get("soc_frequency")
+    if not isinstance(series, dict):
+        return {}
+    tracks = {}
+    for key, name in (("aicore_mhz", "AI Core"), ("aicpu_mhz", "AICPU"), ("hbm_mhz", "HBM")):
+        rows = series.get(key)
+        if not isinstance(rows, list) or not rows:
+            continue
+        previous = 0
+        for row in rows:
+            if (
+                not isinstance(row, list)
+                or len(row) != 2
+                or type(row[0]) is not int
+                or type(row[1]) is not int
+                or not previous < row[0] < 2**64
+                or not 0 < row[1] < 2**32
+            ):
+                break
+            previous = row[0]
+        else:
+            tracks[name] = rows
+    return tracks
+
+
+def _device_origin(metadata, task_origin, tracks):
+    first = min((rows[0][0] for rows in tracks.values()), default=0)
+    if task_origin is None:
+        return first
+    # A5 keeps sampling between runs. Include the gap on the same device
+    # clock, preserving task durations and ordinary per-run trace origins.
+    end = (metadata.get("collection") or {}).get("execution_end") or {}
+    start = end.get("start_cycle")
+    if type(start) is int and 0 < first < start:
+        return min(task_origin, first)
+    return task_origin
+
+
+def _frequency_times(tracks, to_us):
+    # Perfetto rejects negative timestamps. Preserve the task origin and
+    # leave earlier samples in the raw capture at their measured cycles.
+    result = {}
+    for name, rows in tracks.items():
+        points = [(ts, mhz) for cycle, mhz in rows if 0 <= (ts := to_us(cycle)) < 2**63 / 1000]
+        if points:
+            result[name] = points
+    return result
+
+
+def _append_frequency_tracks(events, tracks, pid):
+    if not tracks:
+        return
+    # L2+ and recorded workers can have a tid without explicit thread ordering.
+    tid = order = 0
+    for event in events:
+        if event["pid"] == pid and "tid" in event:
+            tid = max(tid, event["tid"])
+            if event["ph"] == "M" and event["name"] == "thread_sort_index":
+                order = max(order, event["args"]["sort_index"])
+    for index, (name, points) in enumerate(tracks.items(), 1):
+        track = {"pid": pid, "tid": tid + index}
+        events.append(
+            {
+                **track,
+                "ph": "M",
+                "cat": "__metadata",
+                "name": "thread_sort_index",
+                "args": {"sort_index": order + index},
+            }
+        )
+        # Perfetto joins the counter name and argument key in the JSON importer.
+        events.extend(
+            {**track, "ph": "C", "cat": "frequency", "name": name, "ts": ts, "args": {"MHz": mhz}} for ts, mhz in points
+        )
+
+
 def _l1_worker_lanes(core_types):
     """Map captured worker IDs to type-local names and numeric display order, counting idle cores."""
     lanes = {}
@@ -423,7 +501,9 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
         append(
             host, "host_device_uploads", index, 0, record.get("start_host_ns"), record.get("end_host_ns"), dict(record)
         )
-    return {
+    frequency_rows = _frequency_rows(raw)
+    origin = _device_origin(metadata, min((row["start_raw"] for row in device), default=None), frequency_rows)
+    result = {
         "chip_swimlane_level": level,
         "runtime": runtime,
         "scheduler_model": scheduler_model,
@@ -434,16 +514,20 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
             "recorded_window": True,
             "clock_domain": "device_syscnt_cycles",
             "clock_freq_hz": frequency,
-            "device_origin_cycles": min((row["start_raw"] for row in device), default=0),
+            "device_origin_cycles": origin,
             "host_origin_ns": min((row["start_raw"] for row in host), default=0),
             "cross_domain_latency_available": False,
             "clock_alignment": {"status": "unavailable", "reason": "recorded window has no replay-local Host anchors"},
             "collection": metadata.get("collection"),
         },
     }
+    tracks = _frequency_times(frequency_rows, lambda cycle: (cycle - origin) * 1_000_000 / frequency)
+    if tracks:
+        result["soc_frequency"] = tracks
+    return result
 
 
-def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata):
+def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata, soc_frequency=None):
     metadata = dict(timeline_metadata)
     domain = metadata.get("clock_domain")
     if domain not in ("device_syscnt_cycles", "host_monotonic_ns"):
@@ -455,6 +539,11 @@ def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata):
     if any(population.startswith("host_") != host for population in populations):
         raise ValueError("recorded Host and Device intervals need separate trace files")
     lanes = {name: index + 1 for index, name in enumerate(sorted(populations))}
+    frequency_pid = None
+    if not host and soc_frequency:
+        frequency_pid = lanes.get("aicore_tasks")
+        if frequency_pid is None:
+            frequency_pid = lanes["soc_frequency"] = len(lanes) + 1
     events = [
         {"ph": "M", "cat": "__metadata", "name": "process_name", "pid": pid, "args": {"name": f"{name} [{domain}]"}}
         for name, pid in lanes.items()
@@ -485,6 +574,8 @@ def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata):
                 },
             }
         )
+    if frequency_pid is not None:
+        _append_frequency_tracks(events, soc_frequency, frequency_pid)
     metadata["runtime"] = resolve_runtime(runtime_name)
     trace = {"traceEvents": events, "metadata": metadata}
     if output_path is not None:
@@ -1244,8 +1335,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         for field in lifecycle_cycle_fields:
             _track(int(record.get(field, 0)))
 
-    if base_time_cycles is None:
-        base_time_cycles = 0
+    frequency_rows = _frequency_rows(data)
+    base_time_cycles = _device_origin(metadata, base_time_cycles, frequency_rows)
 
     source_host_origin_ns = host_origin_ns
     if placement is not None and host_origin_ns == 0:
@@ -1549,6 +1640,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             "source_timeline_origin_ns": source_host_origin_ns,
             "timeline_origin_ns": host_origin_ns,
         }
+    if tracks := _frequency_times(frequency_rows, _to_us):
+        out["soc_frequency"] = tracks
     if (saved_alignment is not None or metadata.get("collection")) and "timeline_metadata" not in out:
         out["timeline_metadata"] = {"layout": "device_relative", "cross_domain_latency_available": False}
     if "timeline_metadata" in out:
@@ -2173,7 +2266,7 @@ def print_task_statistics(tasks, func_id_to_name=None, chip_swimlane_level=None)
     print("\n" + "=" * 140)
     print("Task Statistics by Function")
     level_descriptions = {
-        1: "AICore timing only",
+        1: "AICore timing + optional frequency",
         2: "AICore + Scheduler task timing",
         3: "AICore + Scheduler task timing + scheduler phases",
         4: "full collection with orchestrator phases",
@@ -2469,6 +2562,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     graph_rank=0,
     graph_palette=None,
     graph_color_by="graph",
+    soc_frequency=None,
 ):
     """Generate Chrome Trace Event Format JSON from task data.
 
@@ -2503,7 +2597,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     if (timeline_metadata or {}).get("recorded_window"):
         if deps_edges is not None or emit_overhead:
             raise ValueError("recorded windows cannot derive dependency flows or invocation overhead")
-        return _recorded_trace(tasks, output_path, runtime_name, timeline_metadata)
+        return _recorded_trace(tasks, output_path, runtime_name, timeline_metadata, soc_frequency)
     if verbose:
         print("Generating Chrome Trace JSON...")
         print(f"  Tasks: {len(tasks)}")
@@ -4113,6 +4207,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             )
         )
 
+    _append_frequency_tracks(events, soc_frequency, 4)
     trace: dict[str, object] = {"traceEvents": events}
     metadata = dict(timeline_metadata) if timeline_metadata else {}
     # Downstream tools (critical_path) re-format task ids from this trace alone, so it
@@ -5827,6 +5922,7 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             runtime_name=data.get("runtime"),
             scheduler_model=data.get("scheduler_model"),
             timeline_metadata=data.get("timeline_metadata"),
+            soc_frequency=data.get("soc_frequency"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
@@ -5965,7 +6061,7 @@ def _convert_recorded_window(data, input_path, output_path):
         host_timeline = {**timeline, "clock_domain": "host_monotonic_ns", "preparation_only": True}
         _recorded_trace(data["host_preparation"], companion, data["runtime"], host_timeline)
     try:
-        _recorded_trace(data["tasks"], output_path, data["runtime"], timeline)
+        _recorded_trace(data["tasks"], output_path, data["runtime"], timeline, data.get("soc_frequency"))
     except BaseException:
         if data["host_preparation"]:
             companion.unlink(missing_ok=True)
@@ -6083,6 +6179,7 @@ def main():
             runtime_name=data.get("runtime"),
             scheduler_model=data.get("scheduler_model"),
             timeline_metadata=data.get("timeline_metadata"),
+            soc_frequency=data.get("soc_frequency"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
             host_context=_optional_host_context(companion_dir, data["runtime"]),

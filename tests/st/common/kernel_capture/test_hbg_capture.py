@@ -557,7 +557,19 @@ def _convert_retained_swimlane(path):
     assert metadata["clock_alignment"]["status"] == "unavailable"
     assert metadata["collection"] == raw["metadata"]["collection"]
     events = trace["traceEvents"]
-    assert all(event["ph"] in ("M", "X") for event in events)
+    assert all(event["ph"] in ("M", "X", "C") for event in events)
+    counters = [event for event in events if event["ph"] == "C"]
+    origin = metadata["device_origin_cycles"]
+    hz = raw["metadata"]["clock_freq_hz"]
+    series = raw.get("soc_frequency", {})
+    expected = [
+        (name, (cycle - origin) * 1_000_000 / hz, {"MHz": mhz})
+        for key, name in (("aicore_mhz", "AI Core"), ("aicpu_mhz", "AICPU"), ("hbm_mhz", "HBM"))
+        for cycle, mhz in series.get(key, [])
+        if cycle >= origin
+    ]
+    assert all(event["cat"] == "frequency" for event in counters)
+    assert [(event["name"], event["ts"], event["args"]) for event in counters] == expected
     observed = [event for event in events if event["ph"] == "X" and event["args"]["population"] == "aicore_tasks"]
     assert [event["args"]["record_index"] for event in observed] == list(range(len(raw["aicore_tasks"])))
     return raw, trace
@@ -566,6 +578,7 @@ def _convert_retained_swimlane(path):
 def _check_swimlane_preparation(path, raw, trace):
     host = json.loads((path.parent / trace["metadata"]["host_preparation_file"]).read_text())
     assert host["metadata"]["clock_domain"] == "host_monotonic_ns" and host["metadata"]["preparation_only"] is True
+    assert all(event["ph"] in ("M", "X") for event in host["traceEvents"])
     preparation_count = sum(len(stream) for stream in raw.get("host_orchestrator_phases", [])) + len(
         raw.get("host_device_uploads", [])
     )

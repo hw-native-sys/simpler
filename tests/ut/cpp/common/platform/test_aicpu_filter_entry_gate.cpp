@@ -9,6 +9,9 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include "support/aicpu_entry_gate_cases.h"
 TEST(AicpuFilterEntryGate, InitializationPrecedesEverySurvivorAcrossSerialInvocations) {
     entry_gate_test::check_cycles(entry_gate_test::filter);
@@ -38,3 +41,51 @@ TEST(AicpuFilterEntryGate, UntrustedCountDoesNotInitializeOrClaimIdentity) {
     EXPECT_FALSE(result.execute);
     EXPECT_EQ(state.initializations, 0);
 }
+
+#ifdef __linux__
+TEST(AicpuFilterEntryGate, OnlyOneDroppedCallbackOnAnUnassignedCpuCanSample) {
+    cpu_set_t available;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(available), &available), 0);
+    std::vector<int> cpus;
+    for (int i = 0; i < CPU_SETSIZE && cpus.size() < 2; ++i)
+        if (CPU_ISSET(i, &available)) cpus.push_back(i);
+    if (cpus.size() < 2) GTEST_SKIP();
+
+    // Two callbacks on each CPU. One CPU also has an active scheduler.
+    struct Selection {
+        int active, idle;
+        int spare{-1};
+    } selection{cpus[0], cpus[1]};
+    const AicpuEntryGateInitializer select{
+        [](void *data) -> int32_t {
+            auto &state = *static_cast<Selection *>(data);
+            EXPECT_EQ(platform_aicpu_spare_callback(4, state.active), -1);
+            state.spare = platform_aicpu_spare_callback(4, state.idle);
+            return 0;
+        },
+        &selection
+    };
+    std::vector<std::future<int>> workers;
+    for (int cpu : {cpus[0], cpus[0], cpus[1], cpus[1]}) {
+        workers.emplace_back(std::async(std::launch::async, [&, cpu] {
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            CPU_SET(cpu, &mask);
+            EXPECT_EQ(sched_setaffinity(0, sizeof(mask), &mask), 0);
+            const auto result = platform_aicpu_entry_gate_filter(cpus.data(), 1, 4, select);
+            EXPECT_EQ(result.status, 0);
+            const bool spare = result.callback_index == selection.spare;
+            if (spare) {
+                EXPECT_FALSE(result.execute);
+                EXPECT_EQ(cpu, selection.idle);
+            }
+            platform_aicpu_affinity_bind_thread(nullptr);
+            return spare ? 1 : 0;
+        }));
+    }
+    int volunteers = 0;
+    for (auto &worker : workers)
+        volunteers += worker.get();
+    EXPECT_EQ(volunteers, 1);
+}
+#endif

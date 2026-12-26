@@ -223,6 +223,17 @@ static bool filter_gate_impl(
     return survive;
 }
 
+int32_t platform_aicpu_spare_callback(int32_t total, int32_t cpu) {
+    if (cpu < 0 || total <= 0 || total > MAX_GATE_THREADS) return -1;
+    int32_t candidate = -1;
+    for (int32_t i = 0; i < total; ++i) {
+        if (s_filter_thread_cpu[i] != cpu) continue;
+        if (s_filter_thread_exec_idx[i] >= 0) return -1;
+        if (candidate == -1) candidate = i;
+    }
+    return candidate;
+}
+
 int32_t platform_aicpu_affinity_thread_idx() { return affinity_tls_key().value(); }
 
 void platform_aicpu_affinity_set_thread_idx(int32_t idx) {
