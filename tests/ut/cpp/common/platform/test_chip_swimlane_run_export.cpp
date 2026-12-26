@@ -362,3 +362,40 @@ TEST(ChipSwimlaneRunExportTest, HostClockDomainIdOmittedWithoutHostPhaseOrClock)
 
     collector.finalize(nullptr, fixture::fixture_free);
 }
+
+TEST(ChipSwimlaneRunExportTest, FrequencyUsesThePublishedExecutionAtEveryEnabledLevel) {
+    class Frequency final : public simpler::dfx::SocFrequency {
+    public:
+        std::vector<simpler::dfx::FrequencyPoint> window(uint64_t start, uint64_t end) noexcept override {
+            EXPECT_EQ(start, 100u);
+            EXPECT_EQ(end, 200u);
+            return {{125, 800}, {175, 1850}};
+        }
+    };
+
+    ScratchDir scratch("frequency");
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(init_collector(collector), 0);
+    fixture::PhaseBuffers buffers;
+    fixture::populate(collector, buffers, scratch.path);
+    auto data = collector.seal_run_export();
+    simpler::dfx::runs::HostBudget budget;
+    ASSERT_TRUE(budget.open(simpler::dfx::runs::kDefaultBudgetBytes, 0));
+    ChipSwimlaneCollector::FrequencyExport sampling{budget};
+    sampling.sampler = std::make_unique<Frequency>();
+    ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data, &sampling), 0);
+    EXPECT_EQ(read_file(artifact_path(scratch.path)).find("\"soc_frequency\""), std::string::npos);
+    data.execution_end.emplace();
+    data.execution_end->start_cycle = 100;
+    data.execution_end->end_cycle = 200;
+    for (auto level :
+         {ChipSwimlaneLevel::TASK_TIMING, ChipSwimlaneLevel::SCHEDULE_TIMING, ChipSwimlaneLevel::SCHED_PHASES,
+          ChipSwimlaneLevel::ORCH_PHASES}) {
+        data.level = level;
+        ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data, &sampling), 0);
+        const auto json = read_file(artifact_path(scratch.path));
+        EXPECT_NE(json.find("\"period_ns\": 1000000,"), std::string::npos);
+        EXPECT_NE(json.find("\"aicore_mhz\": [[125, 800], [175, 1850]]"), std::string::npos);
+    }
+    collector.finalize(nullptr, fixture::fixture_free);
+}

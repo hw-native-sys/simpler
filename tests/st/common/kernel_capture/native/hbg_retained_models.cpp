@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <thread>
 #include <vector>
 #include "call_config.h"
 #include "runtime_c_api.h"
@@ -273,6 +274,8 @@ int main(int argc, char **argv) {
         // B's final replay follows an eager call with a different frozen dump level.
         if (execute_models) replay_dump(model_b, 1, 5, 2, "argsdump-b-after-eager");
     } else if (execute_models) {
+        // Leave many 1 ms sampling periods between the eager END and B's final replay.
+        if (swimlane) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         replay(model_b, 1, 5, "b-after-a-release");
     }
     check(aclmdlRIDestroy(model_b), "destroy-b");

@@ -63,7 +63,14 @@ def _check_trace(path, raw):
     assert trace["metadata"]["clock_alignment"]["status"] == "unavailable"
     assert trace["metadata"]["collection"] == raw["metadata"]["collection"]
     events = [event for event in trace["traceEvents"] if event["ph"] == "X"]
-    assert all(event["ph"] in ("M", "X") for event in trace["traceEvents"])
+    assert all(event["ph"] in ("M", "X", "C") for event in trace["traceEvents"])
+    origin = trace["metadata"]["device_origin_cycles"]
+    hz = raw["metadata"]["clock_freq_hz"]
+    counters = [event for event in trace["traceEvents"] if event["ph"] == "C"]
+    assert [(e["cat"], e["name"], e["ts"], e["args"]) for e in counters] == [
+        ("frequency", "AI Core", (cycle - origin) * 1_000_000 / hz, {"MHz": mhz})
+        for cycle, mhz in raw.get("soc_frequency", {}).get("aicore_mhz", [])
+    ]
     for population, records in (
         ("aicore_tasks", raw["aicore_tasks"]),
         ("scheduler_tasks", raw.get("scheduler_tasks", {}).get("records", [])),

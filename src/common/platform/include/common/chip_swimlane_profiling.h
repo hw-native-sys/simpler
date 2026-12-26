@@ -688,6 +688,8 @@ static_assert(
         offsetof(ChipSwimlaneDataHeader, num_phase_cores) + sizeof(uint32_t),
     "ChipSwimlaneDataHeader: core_to_thread[] must follow num_phase_cores"
 );
+static_assert(__is_trivially_copyable(ChipSwimlaneDataHeader), "ChipSwimlaneDataHeader must be memcpy-able");
+static_assert(__is_standard_layout(ChipSwimlaneDataHeader), "ChipSwimlaneDataHeader must be standard-layout");
 static_assert(sizeof(ChipSwimlaneDataHeader) % 64 == 0, "ChipSwimlaneDataHeader must be 64-byte aligned");
 
 // =============================================================================

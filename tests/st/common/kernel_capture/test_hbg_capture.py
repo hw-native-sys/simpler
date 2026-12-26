@@ -463,10 +463,10 @@ def check_retained_swimlane(tmp_path, request, replay, level):
     assert 0 < ordinary_end["start_cycle"] < ordinary_end["end_cycle"]
     assert (ordinary_end["status"], ordinary_end["dropped_records"]) == (0, 0)
     assert not (output / "unused").exists()
-    _check_swimlane_executions(output, replay, level, ordinary_end)
+    _check_swimlane_executions(output, replay, level, ordinary_end, require_frequency=platform == "a5")
 
 
-def _check_swimlane_executions(output, replay, level, ordinary_end):
+def _check_swimlane_executions(output, replay, level, ordinary_end, *, require_frequency):
     executions = [(ordinary_end["sequence"], ordinary_end["start_cycle"], ordinary_end["end_cycle"], "eager")]
     recording_keys = {ordinary_end["recording_key"]}
     for leaf, rounds in (("a", 2), ("b", 4)):
@@ -494,6 +494,11 @@ def _check_swimlane_executions(output, replay, level, ordinary_end):
             metadata = raw["metadata"]
             collection = metadata["collection"]
             end = collection["execution_end"]
+            if require_frequency and end["sequence"] > ordinary_end["sequence"]:
+                # Only the final replay has a deliberate idle interval. A short run can have no samples.
+                samples = raw["soc_frequency"]["aicore_mhz"]
+                assert samples and ordinary_end["end_cycle"] <= samples[0][0] < end["start_cycle"]
+                assert samples[-1][0] < end["end_cycle"]
             assert raw["chip_swimlane_level"] == level
             assert "host_invocation" not in collection
             assert collection["recorded_window"] is True and collection["counts_unknown"] is True
@@ -557,7 +562,16 @@ def _convert_retained_swimlane(path):
     assert metadata["clock_alignment"]["status"] == "unavailable"
     assert metadata["collection"] == raw["metadata"]["collection"]
     events = trace["traceEvents"]
-    assert all(event["ph"] in ("M", "X") for event in events)
+    assert all(event["ph"] in ("M", "X", "C") for event in events)
+    counters = [event for event in events if event["ph"] == "C"]
+    origin = metadata["device_origin_cycles"]
+    hz = raw["metadata"]["clock_freq_hz"]
+    samples = raw.get("soc_frequency", {}).get("aicore_mhz", [])
+    assert all(cycle >= origin and mhz > 0 for cycle, mhz in samples)
+    assert all(first[0] < second[0] for first, second in zip(samples[:-1], samples[1:], strict=True))
+    expected = [("AI Core", (cycle - origin) * 1_000_000 / hz, {"MHz": mhz}) for cycle, mhz in samples]
+    assert all(event["cat"] == "frequency" for event in counters)
+    assert [(event["name"], event["ts"], event["args"]) for event in counters] == expected
     observed = [event for event in events if event["ph"] == "X" and event["args"]["population"] == "aicore_tasks"]
     assert [event["args"]["record_index"] for event in observed] == list(range(len(raw["aicore_tasks"])))
     return raw, trace
@@ -566,6 +580,7 @@ def _convert_retained_swimlane(path):
 def _check_swimlane_preparation(path, raw, trace):
     host = json.loads((path.parent / trace["metadata"]["host_preparation_file"]).read_text())
     assert host["metadata"]["clock_domain"] == "host_monotonic_ns" and host["metadata"]["preparation_only"] is True
+    assert all(event["ph"] in ("M", "X") for event in host["traceEvents"])
     preparation_count = sum(len(stream) for stream in raw.get("host_orchestrator_phases", [])) + len(
         raw.get("host_device_uploads", [])
     )

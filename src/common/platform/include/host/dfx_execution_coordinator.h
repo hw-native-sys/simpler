@@ -40,6 +40,7 @@ public:
         if (reader_.joinable()) return true;
         shared_ = {};
         reader_service_.reset_transport();
+        previous_end_ = 0;
         if (device != nullptr && up(device, &shared_, sizeof(shared_)) != 0) return false;
         device_ = device != nullptr ? device : &shared_;
         up_ = std::move(up);
@@ -320,8 +321,14 @@ private:
             [this, &device_field](volatile void *field, size_t bytes) {
                 return up_ ? up_(device_field(field), const_cast<const void *>(field), bytes) : 0;
             },
-            [this](const DfxExecutionEndRecord &end) {
-                return accept(end);
+            [this](DfxExecutionEndRecord end) {
+                // Annotate only the Host copy, in device order, before independent
+                // writers can reorder exports. A busy retry retains the same boundary.
+                if (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ChipSwimlane))
+                    dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).resource = previous_end_;
+                const auto result = accept(end);
+                if (result == Admission::Accepted) previous_end_ = end.end_cycle;
+                return result;
             },
             tail
         );
@@ -360,6 +367,7 @@ private:
     Copy up_;
     Copy down_;
     ExecutionService reader_service_;
+    uint64_t previous_end_{0};
     std::mutex lifecycle_mu_;
     mutable std::mutex mu_;
     std::condition_variable ready_;

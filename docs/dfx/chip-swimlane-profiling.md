@@ -131,7 +131,7 @@ backward-compatible with the old boolean behavior).
 | Level | Collects | Notes |
 | ----- | -------- | ----- |
 | 0 | Nothing (disabled) | Default when flag is absent |
-| 1 | AICore timing only (start_time_us/end_time_us/task_id/func_id/core_type) | No Scheduler timestamps |
+| 1 | AICore timing and optional AI Core frequency samples | No Scheduler timestamps |
 | 2 | + Scheduler per-task dispatch_time_us, finish_time_us | Producer is identified as `aicpu` or `aicore` |
 | 3 | + scheduler phases (`scheduler_records`) | Does not enable orchestrator collection; an independently enabled HBG Host pool can still export Host records |
 | 4 | + orchestrator phases (Host for HBG, AICPU for TMR) | Full collection |
@@ -140,6 +140,32 @@ L1 groups worker lanes by core type, with AIC first and AIV second.
 Each type is numbered from zero using the complete captured core list, so idle
 cores keep their indices. A 32-AIC, 64-AIV capture shows active lanes from
 `AIC0`–`AIC31` followed by `AIV0`–`AIV63`. Task details retain the global worker ID.
+
+On A3 and A5 hardware, levels 1–4 start one Host thread per Chip
+swimlane collector. It targets one AI Core clock sample per millisecond through
+`halGetDeviceInfoByBuff(dev, MODULE_TYPE_AICORE, INFO_TYPE_CURRENT_FREQ, &mhz, &len)`.
+The result is a device-wide reading in MHz. The actual interval can
+exceed the target under load. Use the recorded cycles for timing.
+A level 0 run does not start a sampler. Simulation skips sampling.
+
+The optional `soc_frequency` object in `chip_swimlane_records.json` stores
+`period_ns` and `aicore_mhz` pairs of `[device_cycle, MHz]`. The Host maps
+each call's midpoint to device cycles using `halGetDeviceInfo` with
+`MODULE_TYPE_SYSTEM` and `INFO_TYPE_SYS_COUNT`. The first execution keeps
+samples from its start up to its END. Sampling continues between runs.
+The next execution includes samples from the previous END up to its own
+END, so a trace can show the idle interval before the first task.
+
+The converter places the AI Core counter in Worker View on the task
+timeline. If a sample precedes the display origin, the converter moves
+the origin to that sample. With Host clock alignment, this moves the Host and
+device timelines together. A multi-Rank trace uses the earliest time
+across all Ranks and the dispatcher. Clock anchors and task durations
+stay unchanged. An explicit `timeline_origin_ns` stays fixed and excludes
+samples before that origin. Recorded windows without AI Core tasks use a
+separate `soc_frequency` lane. Missing, invalid or overwritten samples
+leave gaps. The converter never fills a gap with zero or an estimated
+frequency. A short execution can have no samples at all.
 
 For a native L1 or L2 Perfetto file, install `perfetto==0.59.1` and run
 `python -m simpler_setup.tools.swimlane_converter chip_swimlane_records.json -o graph.pftrace`.
@@ -361,7 +387,7 @@ scheduler phase records only at level >= 3, and orchestrator phase
 records only at level >= 4.
 
 The JSON output `"chip_swimlane_level"` field is the captured perf_level:
-`1` = AICore timing only, `2` = +Scheduler per-task dispatch/finish,
+`1` = AICore timing and optional AI Core frequency, `2` = +Scheduler per-task dispatch/finish,
 `3` = +scheduler phases, `4` = +orchestrator phases.
 
 Chip-swimlane collection is disabled when `--rounds > 1` so benchmark
@@ -1393,18 +1419,17 @@ Use this when:
 - A workload is so large that the dep_gen replay validation gate
   would dominate the swimlane run time.
 
-**Low-distortion workflow (minimal capture, names recovered
-offline):** When you want the least possible perturbation — skip the
-`dep_gen` replay overhead on the measured run, and/or use a low
-swimlane perf_level (e.g. level 1, AICore timing only) — run the perf
-capture *without* `--enable-dep-gen`. The resulting trace has no arrows.
+**Recover task names offline.** Use level 1 without `--enable-dep-gen`
+to omit scheduler timestamps and dependency replay. This capture still
+includes frequency polling on supported hardware. For baseline timing,
+run separately with chip swimlane disabled. The resulting trace has no arrows.
 Tasks without captured kernel IDs show `task(<task-id>)`. To recover names and
 arrows afterward, take a `deps.json` from a separate `dep_gen` capture
 of the same topology, drop it next to your `chip_swimlane_records.json`
 (or point `--deps-json` at it), and re-run the converter:
 
 ```bash
-# Low-overhead perf run — no dep_gen, low level.
+# Capture task timings and available frequency samples without dep_gen.
 python test_my_case.py --platform a2a3 --enable-chip-swimlane 1
 
 # Separately (once per topology), capture the graph.
@@ -1911,7 +1936,23 @@ chip swimlane is opt-in and zero-overhead when disabled — without
 `--enable-chip-swimlane` neither host nor device allocates the L2
 perf shared region and the timing-write code paths are skipped.
 
-When enabled, the dominant per-task overhead is:
+The Host poller targets 1,000 HAL frequency calls per second. Clock
+alignment takes three counter readings at startup, about once a second
+and when exporting a window. The Host writer handles export. Sampling
+adds no code to device task execution or scheduling and allocates no
+device memory. The collector stops and joins the poller on shutdown
+and before device reset, even when recordings remain unpublished.
+
+The retained Host budget reserves 60,000 samples and 4,096 clock pairs
+(about 0.98 MiB). At the target period the history covers about 60 seconds.
+If the reservation would leave less than the 16 MiB minimum task working
+set, the collector skips sampling. If the sampler fails to start, the
+collector returns the entire history reservation. The writer reserves up to
+960,000 bytes for converted points and returns the reservation after
+export. If that reservation fails, task export continues without
+`soc_frequency`. A shutdown summary counts skipped and empty windows.
+
+The per-task overhead includes the following operations.
 
 - `get_sys_cnt()` reads at task start / end on AICore.
 - Two cache-line writes into the WIP slot.

@@ -51,6 +51,8 @@
 #include "profiler_test_allocator.h"
 
 #if defined(__linux__)
+#include "support/frequency_driver.h"
+
 namespace {
 struct PublicationGate {
     std::mutex mutex;
@@ -292,7 +294,8 @@ struct RetainedRunsFixture {
 
     RetainedRunsFixture(
         const char *name, int cores, int threads, size_t budget_bytes = 0,
-        ChipSwimlaneLevel collection_level = ChipSwimlaneLevel::TASK_TIMING, bool host_orchestrated = false
+        ChipSwimlaneLevel collection_level = ChipSwimlaneLevel::TASK_TIMING, bool host_orchestrated = false,
+        simpler::dfx::SocFrequency::Factory frequency = nullptr
     ) :
         dir(name),
         num_aicore(cores),
@@ -304,7 +307,10 @@ struct RetainedRunsFixture {
         // it decides whether to size a device orch-phase pool.
         if (host_orchestrated) collector.set_host_orchestrated(true);
         EXPECT_EQ(
-            collector.initialize(cores, threads, /*device_id=*/0, level, retained_alloc, nullptr, retained_free), 0
+            collector.initialize(
+                cores, threads, /*device_id=*/0, level, retained_alloc, nullptr, retained_free, nullptr, frequency
+            ),
+            0
         );
         collector.start(retained_thread_factory);
     }
@@ -2309,6 +2315,65 @@ TEST(ChipSwimlaneRetainedRunsTest, AWithdrawnRunLeavesAnotherAdmittedRunsDirecto
     EXPECT_EQ(fx.collector.retained_run_stats_for_test().open_slots, 0u);
 }
 
+struct ProbeFrequency final : simpler::dfx::SocFrequency {
+    static inline int calls = 0;
+
+    static std::unique_ptr<SocFrequency> start(int device) noexcept {
+        EXPECT_EQ(device, 0);
+        ++calls;
+        return std::make_unique<ProbeFrequency>();
+    }
+
+    std::vector<simpler::dfx::FrequencyPoint> window(uint64_t start, uint64_t) noexcept override {
+        return {{start, 1850}};
+    }
+};
+
+#if defined(__linux__)
+TEST(ChipSwimlaneRetainedRunsTest, FatalStopJoinsAllPollersBeforeResetAndKeepsUnpublishedSlots) {
+    using namespace std::chrono_literals;
+    using namespace frequency_driver;
+    const char *visible = std::getenv("ASCEND_RT_VISIBLE_DEVICES");
+    const std::string previous = visible ? visible : "";
+    const bool was_set = visible != nullptr;
+    auto restore = RAIIScopeGuard([&] {
+        if (was_set) setenv("ASCEND_RT_VISIBLE_DEVICES", previous.c_str(), 1);
+        else unsetenv("ASCEND_RT_VISIBLE_DEVICES");
+    });
+    ASSERT_EQ(setenv("ASCEND_RT_VISIBLE_DEVICES", "5", 1), 0);
+    const auto factory = simpler::dfx::start_host_frequency;
+    RetainedRunsFixture fx("fatal-frequency", 1, 1, 0, ChipSwimlaneLevel::SCHEDULE_TIMING, false, factory);
+    simpler::dfx::ExecutionService keys;
+    const auto admit = [&] {
+        return fx.collector.run_begin_execution(
+            keys.allocate_recording_key(), fx.dir.str(), fx.level, nullptr, 0, false, nullptr, nullptr
+        );
+    };
+    ASSERT_TRUE(admit());
+    ASSERT_TRUE(admit());
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (live_pollers.load() < 1 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    ASSERT_EQ(live_pollers.load(), 1);
+    fx.collector.stop_for_device_failure();
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().open_slots, 2u);
+    fx.collector.stop_for_device_failure();
+    const auto reset = [] {
+        EXPECT_EQ(live_pollers.load(), 0);
+        const auto before = calls.load();
+        std::this_thread::sleep_for(15ms);
+        EXPECT_EQ(calls.load(), before);
+    };
+    reset();
+    ASSERT_EQ(fx.collector.finalize(nullptr, retained_free), 0);
+    ASSERT_EQ(fx.collector.initialize(1, 1, 0, fx.level, retained_alloc, nullptr, retained_free, nullptr, factory), 0);
+    fx.collector.start(retained_thread_factory);
+    ASSERT_TRUE(admit());
+    fx.collector.stop_for_device_failure();
+    EXPECT_EQ(live_pollers.load(), 0);
+}
+#endif
+
 TEST(ChipSwimlaneRetainedRunsTest, FatalStopReportsUnpublishedOutputWithoutReleasingItsBucket) {
     RetainedRunsFixture fx("fatal-held", 1, 1);
     ASSERT_TRUE(fx.admit(9203));
@@ -2681,8 +2746,8 @@ TEST(ChipSwimlaneRetainedRunsTest, IdleKernelRecordingReservesNoOutput) {
     EXPECT_TRUE(fs::is_empty(fx.dir.path()));
 }
 
-static void check_program_execution_output(bool retain) {
-    RetainedRunsFixture fx("program-device-ends", 1, 1, 0, ChipSwimlaneLevel::SCHED_PHASES);
+static void check_program_execution_output(bool retain, simpler::dfx::SocFrequency::Factory factory = nullptr) {
+    RetainedRunsFixture fx("program-device-ends", 1, 1, 0, ChipSwimlaneLevel::SCHED_PHASES, false, factory);
     fx.collector.configure_retained_runs(retain, simpler::dfx::runs::kDefaultBudgetBytes);
     std::vector<fs::path> recordings;
     constexpr simpler::dfx::HostInvocation kHostSpans[] = {{43, 67102}, {43, 67101}};
@@ -2736,10 +2801,15 @@ static void check_program_execution_output(bool retain) {
     }
 
     // The successor has already published when the predecessor closes.
+    std::vector<uint64_t> starts;
+    uint64_t previous = 0;
     for (uint64_t key : keys) {
         std::vector<DfxExecutionEndRecord> ends;
         ASSERT_TRUE(execution_service.seal(key, 8000, ends));
         ASSERT_EQ(ends.size(), 1u);
+        EXPECT_EQ(dfx_feature_end(ends.front(), DfxExecutionFeature::ChipSwimlane).resource, previous);
+        starts.push_back(previous ? previous : ends.front().start_cycle);
+        previous = ends.front().end_cycle;
         ASSERT_TRUE(fx.collector.accept_execution_end(ends.front()));
     }
     fx.collector.run_close(keys[0], true);
@@ -2750,6 +2820,9 @@ static void check_program_execution_output(bool retain) {
     for (size_t i = 0; i < std::size(keys); ++i) {
         const uint64_t sequence = i + 1;
         const auto body = read_file(execution_file(recordings[i], sequence));
+        if (factory) {
+            EXPECT_NE(body.find(R"("aicore_mhz": [[)" + std::to_string(starts[i]) + ", 1850]]"), std::string::npos);
+        }
         EXPECT_EQ(task_rows(body), 2 * (i + 1));
         EXPECT_NE(body.find("\"execution_end\": {\"sequence\": " + std::to_string(sequence)), std::string::npos);
         EXPECT_NE(
@@ -2767,14 +2840,104 @@ TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) 
     check_program_execution_output(true);
 }
 
+TEST(ChipSwimlaneRetainedRunsTest, OneHostSamplerIncludesGapInSuccessorExecution) {
+    for (bool retain : {false, true}) {
+        ProbeFrequency::calls = 0;
+        check_program_execution_output(retain, ProbeFrequency::start);
+        EXPECT_EQ(ProbeFrequency::calls, 1);
+    }
+}
+
 static void occupy_graph_budget(RetainedRunsFixture &fx, uint64_t key, size_t bytes) {
     ASSERT_GT(bytes, sizeof(std::string) + 3);
     std::string pad(bytes - sizeof(std::string) - 1, ' ');
-    pad.front() = '[';
+    constexpr std::string_view row = "[[0, 1, 1, 101, 102, 1]";
+    ASSERT_GT(pad.size(), row.size());
+    pad.replace(0, row.size(), row);
     pad.back() = ']';
     ASSERT_TRUE(
         fx.collector.set_json_extension(key, ChipSwimlaneExtensionSection::AicoreTasks, pad.data(), pad.size())
     );
+}
+
+TEST(ChipSwimlaneRetainedRunsTest, FrequencyHistoryRespectsTheMinimumTaskWorkingSet) {
+    RetainedRunsFixture base("frequency-base", 1, 1);
+    const size_t fixed = base.collector.retained_fixed_overhead_for_test();
+    ProbeFrequency::calls = 0;
+    RetainedRunsFixture fx(
+        "frequency-min", 1, 1, fixed + simpler::dfx::runs::kMinWorkingSetBytes, ChipSwimlaneLevel::TASK_TIMING, false,
+        ProbeFrequency::start
+    );
+    simpler::dfx::ExecutionService keys;
+    const auto key = keys.allocate_recording_key();
+    ASSERT_TRUE(fx.admit(key));
+    EXPECT_EQ(ProbeFrequency::calls, 0);
+    ASSERT_TRUE(fx.collector.abandon_run(key));
+}
+
+TEST(ChipSwimlaneRetainedRunsTest, UnavailableFrequencyReturnsTheEntireHistoryBudget) {
+    using namespace simpler::dfx;
+    RetainedRunsFixture base("frequency-disabled", 1, 1);
+    const size_t fixed = base.collector.retained_fixed_overhead_for_test();
+    const size_t budget = fixed + runs::kMinWorkingSetBytes + frequency::kHistoryBytes;
+    auto unavailable = [](int) noexcept -> std::unique_ptr<SocFrequency> {
+        ++ProbeFrequency::calls;
+        return nullptr;
+    };
+    ProbeFrequency::calls = 0;
+    RetainedRunsFixture fx("frequency-unavailable", 1, 1, budget, ChipSwimlaneLevel::TASK_TIMING, false, unavailable);
+    ExecutionService keys;
+    const auto key = keys.allocate_recording_key();
+    ASSERT_TRUE(fx.admit(key));
+    EXPECT_EQ(ProbeFrequency::calls, 1);
+    EXPECT_EQ(fx.collector.retained_fixed_overhead_for_test(), fixed);
+    ASSERT_TRUE(fx.collector.abandon_run(key));
+    EXPECT_EQ(fx.collector.retained_run_stats_for_test().host_charged, fixed);
+}
+
+TEST(ChipSwimlaneRetainedRunsTest, FullFrequencyHistoryChargesWriterOrSkipsOnlyCounters) {
+    using namespace simpler::dfx;
+    constexpr size_t budget = 20ull * 1024 * 1024;
+    constexpr size_t scratch = frequency::kWindowBytes;
+    struct FullFrequency final : SocFrequency {
+        std::vector<FrequencyPoint> window(uint64_t start, uint64_t end) noexcept override {
+            std::vector<FrequencyPoint> points;
+            points.reserve(frequency::kCoreSamples);
+            for (uint64_t i = start; i < end; ++i)
+                points.push_back({i, 1650});
+            return points;
+        }
+    };
+    auto full = [](int) noexcept -> std::unique_ptr<SocFrequency> {
+        return std::make_unique<FullFrequency>();
+    };
+    for (bool fits : {false, true}) {
+        RetainedRunsFixture fx("frequency-full", 1, 1, budget, ChipSwimlaneLevel::TASK_TIMING, false, full);
+        ExecutionService keys;
+        const auto key = keys.allocate_recording_key();
+        const CoreType type = CoreType::AIC;
+        fx.begin(key, &type);
+        const int cores[] = {0};
+        chip_swimlane_aicpu_flush(0, cores, 1);
+        const auto charged = [&] {
+            return fx.collector.retained_run_stats_for_test().host_charged;
+        };
+        const size_t leave = scratch - (fits ? 0 : 1);
+        occupy_graph_budget(fx, key, budget - charged() - leave);
+        DfxExecutionEndRecord end{
+            1, key, 100, 100 + frequency::kCoreSamples, 0, dfx_feature_bit(DfxExecutionFeature::ChipSwimlane), {}
+        };
+        ASSERT_TRUE(fx.collector.accept_execution_end(end));
+        ASSERT_EQ(budget - charged(), leave);
+        fx.collector.run_close(key, true);
+        std::string error;
+        ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
+        const auto body = read_file(execution_file(fx.dir.path(), 1));
+        EXPECT_EQ(task_rows(body), 1u);
+        EXPECT_EQ(body.find("[60099, 1650]") != std::string::npos, fits);
+        EXPECT_EQ(body.find("\"soc_frequency\"") != std::string::npos, fits);
+        EXPECT_EQ(charged(), fx.collector.retained_fixed_overhead_for_test() + frequency::kHistoryBytes);
+    }
 }
 
 static void check_graph_timing_budget(bool exact_fit) {
