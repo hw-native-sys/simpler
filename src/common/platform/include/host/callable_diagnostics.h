@@ -37,12 +37,12 @@ inline void log_callable_image(
         simpler::log::LogLevel::TIMING, __func__,
         "Callable image: device=%d runner=%p chip_hash=0x%lx chip_dev=0x%lx alloc_base=0x%lx "
         "alignment_shift=%lu block_align=%zu alloc_bytes=%zu upload_bytes=%zu "
-        "header_bytes=%zu orchestration_bytes=%u children=%d",
+        "header_bytes=%zu signature_bytes=%zu orchestration_bytes=%u children=%d",
         device_id, runner, chip_hash, chip_dev, placement.alloc_base, chip_dev - placement.alloc_base,
-        placement.block_align, placement.alloc_bytes, placement.upload_bytes, header_bytes, image.binary_size(),
-        image.child_count()
+        placement.block_align, placement.alloc_bytes, placement.upload_bytes, header_bytes, image.signature_bytes(),
+        image.binary_size(), image.child_count()
     );
-    size_t previous_end = header_bytes + image.binary_size();
+    size_t previous_end = header_bytes + image.binary_end_in_storage();
     for (int32_t i = 0; i < image.child_count(); ++i) {
         const CoreCallable &child = image.child(i);
         const size_t child_offset = header_bytes + image.child_offset(i);

@@ -162,11 +162,11 @@ Worker::~Worker() {
 
 void Worker::add_worker(
     WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-    bool supports_cohort_prepare
+    bool supports_cohort_prepare, MailboxLayout layout
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_worker after init");
     if (type == WorkerType::NEXT_LEVEL) {
-        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare);
+        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare, layout);
     } else manager_.add_sub(mailbox, mailbox_bytes, child_pid);
 }
 

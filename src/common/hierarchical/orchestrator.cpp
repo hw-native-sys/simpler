@@ -1848,9 +1848,6 @@ std::optional<LocalGroupTemplate> LocalGroupTemplate::prepare_snapshot(
     }
     size_t descriptors = 0;
     const size_t bytes = group_wire_size(*plan, count, &descriptors);
-    if (TASK_ARGS_BLOB_HEADER_SIZE + plan->tensors.size() * sizeof(Tensor) + plan->scalars.size() * sizeof(uint64_t) >
-        MAILBOX_ARGS_CAPACITY)
-        throw std::invalid_argument("args blob exceeds mailbox capacity");
     LocalGroupTemplate group(std::move(plan), std::move(workers), std::move(contexts), std::move(token), bytes);
     group.descriptors = descriptors;
     group.check_start = check_start;
@@ -2409,8 +2406,17 @@ void Orchestrator::validate_worker_eligibility(
             const auto endpoint = target->caps().kind;
             if (group_template && endpoint != WorkerEndpointKind::LOCAL_MAILBOX)
                 throw std::invalid_argument("Group template requires local mailbox endpoints");
-            if (endpoint == WorkerEndpointKind::LOCAL_MAILBOX && task_args_blob_size(args) > MAILBOX_ARGS_CAPACITY)
-                throw std::invalid_argument("args blob exceeds mailbox capacity");
+            if (endpoint == WorkerEndpointKind::LOCAL_MAILBOX) {
+                // The Group image is shared separately. Each member still has
+                // the same argument budget as a plain task on its target.
+                const size_t bytes = group_template ?
+                                         mailbox_member_bytes(
+                                             group_template->plan->tensors.size(), group_template->plan->scalars.size()
+                                         ) :
+                                         task_args_blob_size(args);
+                if (bytes > target->caps().mailbox_layout.args_capacity)
+                    throw std::invalid_argument("args blob exceeds mailbox capacity");
+            }
             if (!args.callable_refs().empty() && endpoint == WorkerEndpointKind::REMOTE_L2)
                 throw std::invalid_argument("chip arguments cannot carry callable references");
             // A collective needs every member. Device lease controls run before

@@ -18,11 +18,11 @@ macro(task_interface_case src)
         LABEL no_hardware ${ARGN})
 endmacro()
 
-# Pulls both task_interface (callable.h) and src/common (utils/fnv1a_64.h).
+# Check both the default and WSE signature layouts.
 task_interface_case(test_chip_callable_upload_immutable.cpp
-    INCLUDES ${SIMPLER_SRC}/common)
+    INCLUDES ${SIMPLER_SRC}/common ${SIMPLER_SRC}/wse/platform/include)
 
-# Same reason: chip_callable_layout.h reaches utils/fnv1a_64.h for the dedup
+# chip_callable_layout.h reaches utils/fnv1a_64.h for the dedup
 # hash the function-table derivation is keyed by.
 task_interface_case(test_callable_function_tables.cpp
     INCLUDES ${SIMPLER_SRC}/common)

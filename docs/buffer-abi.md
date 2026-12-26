@@ -104,7 +104,7 @@ it is the resolved `addr` + `size`. That is the whole of what materialization do
 | `byte_offset` (bytes) | ≈ | `start_offset` (elements) |
 | `shapes[8]` / `strides[8]` / `ndims` / `dtype` | ≈ | `shapes[5]` / `strides[5]` / `ndims` / `dtype` |
 | `buffer.address_space` | = | `address_space` |
-| `TaskArgs.transfer(i)` (per-call metadata) | = | `ChipStorageTaskArgs.tensor(i).transfer` (internal ABI carrier) |
+| `TaskArgs.transfer(i)` (per-call metadata) | = | `PlatformChipArgs.tensor(i).transfer` (internal ABI carrier) |
 
 `AddressSpace` describes the backing's physical HOST/DEVICE location. `Tensor` holds
 only the backing descriptor and view geometry. `TensorTransfer` belongs to each
@@ -481,8 +481,9 @@ for the duration of their use. CPU writes are not synchronized with device reade
 ## How a tensor reaches its consumer (three-way split)
 
 Chip consumers share the private `_materialize_chip_task_args` conversion in
-`simpler.task_interface`: it resolves this invocation's descriptors through the
-caller's `ImportRegistry` and builds a fresh `ChipStorageTaskArgs`. Direct L2,
+`simpler.task_interface`. It resolves this invocation's descriptors through the
+caller's `ImportRegistry` and builds a fresh snapshot of type `wse::ChipArgs`
+on WSE or `ChipStorageTaskArgs` on other platforms. Direct L2,
 serial/staged chip-child dispatch, and the compatibility `ChipWorker` use it.
 Endpoint/callable checks and accepted backing references precede conversion;
 import-cache closure stays with each caller, including after a failed conversion.
@@ -617,7 +618,7 @@ each view as the receiver decodes it. Callable references and CCU bindings
 have separate arrays after the scalars. Direct MPI decodes each
 `TensorWire` and resolves its descriptor on the receiving rank.
 At L2, the worker materializes the views into the `ChipTensor` records in
-`ChipStorageTaskArgs` before calling the chip runtime.
+`PlatformChipArgs` before calling the chip runtime.
 
 Buffer lifecycle robustness is partly in place, and which guarantee applies
 depends on the API that releases the storage. `DynamicDeviceMemory.free` is atomic with a

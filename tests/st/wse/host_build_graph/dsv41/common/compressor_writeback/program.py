@@ -78,6 +78,7 @@ def _compile(built, plan):
         extra_include_dirs=[str(header.parent)],
     )
     return ChipCallable.build(
+        platform=built.platform,
         signature=plan.bindings.signature(),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

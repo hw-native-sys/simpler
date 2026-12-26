@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// WSE implementation of the unchanged Host runtime C ABI.
+// WSE implementation of the Host runtime C ABI.
 // DeviceRunner creation and ACL stubs live in runtime_c_api.cpp.
 
 #include "host/host_dependency_capture_scope.h"
@@ -24,6 +24,7 @@
 #include "host/kernel_pipeline_contract.h"
 #include "worker/pipeline_contract.h"
 #include "prepare_callable_common.h"
+#include "wse/chip_arg_limits.h"
 #include "task_args.h"
 #include "run_context.h"
 
@@ -451,6 +452,8 @@ void destroy_device_context(DeviceContextHandle ctx) {
     delete runner;
 }
 
+size_t get_chip_args_size(void) { return sizeof(wse::ChipArgs); }
+
 size_t get_runtime_size(void) { return sizeof(SimNativeRunContext); }
 
 size_t get_runtime_alignment(void) { return alignof(SimNativeRunContext); }
@@ -615,6 +618,8 @@ static int
 register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const void *callable, const char *entry) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    if (const int rc = validate_kernel_callable_header(chip_callable, wse::ChipArgLimits::kMaxSignatureArgs); rc != 0)
+        return rc;
     if (chip_callable->calendar_pgo_disabled()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
     if (runner->native_run_active()) {
@@ -667,7 +672,7 @@ int simpler_register_callable_v2(
     *out_callable_id = -1;
     int rc = validate_kernel_prepare_callable_args(ctx, 0, callable, callable_size);
     if (rc != 0) return rc;
-    rc = validate_kernel_callable_image(callable, callable_size);
+    rc = validate_kernel_callable_image(callable, callable_size, wse::ChipArgLimits::kMaxSignatureArgs);
     if (rc != 0) return rc;
     auto *runner = static_cast<WseHostRunner *>(ctx);
     try {
@@ -852,6 +857,13 @@ int simpler_prepare_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (ctx == nullptr || config == nullptr || descriptor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (args == nullptr || descriptor->chip_args_size != sizeof(wse::ChipArgs)) {
+        LOG_ERROR(
+            "simpler_prepare_run: WSE requires a %zu-byte chip argument snapshot, got %u bytes", sizeof(wse::ChipArgs),
+            descriptor->chip_args_size
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.

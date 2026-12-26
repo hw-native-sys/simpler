@@ -15,8 +15,8 @@
 #include <array>
 #include <vector>
 
+#include "common/entry_arg_limits.h"
 #include "common/unified_log.h"
-#include "task_args.h"
 #include "worker/runtime_c_api.h"
 
 // Contiguous H2D views copy exactly these bytes. Range arithmetic remains
@@ -38,10 +38,10 @@ inline bool program_h2d_range_valid(const ChipTensor &tensor) {
 // HOST/NONE locally; device orchestration cannot. HOST/H2D requires the layout
 // the packed device allocation represents.
 inline int validate_program_tensor_transfers(
-    const ChipStorageTaskArgs *args, bool host_orchestration = false, const ArgDirection *signature = nullptr,
+    const PlatformChipArgs *args, bool host_orchestration = false, const ArgDirection *signature = nullptr,
     int sig_count = 0
 ) {
-    if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > CHIP_MAX_TENSOR_ARGS) {
+    if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > EntryArgLimits::kMaxTensorArgs) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     for (int i = 0; i < args->tensor_count(); ++i) {

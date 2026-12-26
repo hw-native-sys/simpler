@@ -39,7 +39,7 @@ def build_hbg_callable(*, signature, pools, **program):
     # identity, outside the user arguments. See register_callable_impl.
     if pools:
         program["binary"] = b"WSEPOOL1" + len(pools).to_bytes(2, "little") + program["binary"]
-    chip = ChipCallable.build(signature=signature, **program)
+    chip = ChipCallable.build(signature=signature, platform="wsesim", **program)
     return _LocalProgram(chip, partial(_bind, pools, tensors, scalar_count))
 
 

@@ -101,6 +101,7 @@ def compile_chain(layers):
         extra_include_dirs=[str(header.parent)],
     )
     program = ChipCallable.build(
+        platform=descriptor.platform,
         signature=first.bindings.signature(),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

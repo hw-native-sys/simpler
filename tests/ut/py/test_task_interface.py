@@ -253,7 +253,7 @@ class TestCcuCallableModules:
     def test_from_bytes_rejects_unknown_wire_version(self):
         callable_obj = ChipCallable.build(signature=[], func_name="orch", binary=b"x", children=[])
         raw = bytearray(ctypes.string_at(callable_obj.buffer_ptr(), callable_obj.buffer_size()))
-        struct.pack_into("<I", raw, 17556, 0)
+        struct.pack_into("<I", raw, 0, 3)
 
         with pytest.raises(ValueError, match="wire version"):
             ChipCallable.from_bytes(bytes(raw))
@@ -263,8 +263,9 @@ class TestCcuCallableModules:
             signature=[], func_name="orch", binary=b"x", children=[], ccu_modules=[b"module"]
         )
         raw = bytearray(ctypes.string_at(callable_obj.buffer_ptr(), callable_obj.buffer_size()))
-        module_offset = struct.unpack_from("<I", raw, 17560)[0]
-        struct.pack_into("<I", raw, 17560, module_offset + 1)
+        offset_field = 16540
+        module_offset = struct.unpack_from("<I", raw, offset_field)[0]
+        struct.pack_into("<I", raw, offset_field, module_offset + 1)
 
         with pytest.raises(ValueError, match="CCU module range"):
             ChipCallable.from_bytes(bytes(raw))
@@ -3280,6 +3281,8 @@ class TestCoreCallable:
 
 
 class TestChipCallable:
+    HEADER_SIZE = 16560
+
     def _make_child(self, sig, binary):
         return CoreCallable.build(
             signature=sig,
@@ -3308,23 +3311,38 @@ class TestChipCallable:
                 children=[(index, child) for index in range(ChipCallable.MAX_CHILDREN + 1)],
             )
 
-    def test_signature_capacity(self):
-        chip = ChipCallable.build(
-            signature=[ArgDirection.IN] * 256,
-            func_name="capacity",
-            binary=b"",
-            children=[],
-        )
-        assert chip.sig_count == 256
+    @pytest.mark.parametrize(("tensors", "scalars"), [(256, 0), (0, 128), (256, 128)])
+    def test_signature_capacity(self, tensors, scalars):
+        signature = [ArgDirection.IN] * tensors + [ArgDirection.SCALAR] * scalars
+        chip = ChipCallable.build(signature=signature, func_name="capacity", binary=b"", children=[])
+        raw = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
+        restored = ChipCallable.from_bytes(raw)
+        assert restored.sig_count == tensors + scalars
+        assert restored.scalar_count == scalars
+        assert [restored.sig(i) for i in range(restored.sig_count)] == signature
 
-    def test_signature_overflow_reports_counts(self):
-        with pytest.raises(ValueError, match=r"requested tensor count 257.*supported tensor count 256"):
-            ChipCallable.build(
-                signature=[ArgDirection.IN] * 257,
-                func_name="overflow",
-                binary=b"",
-                children=[],
-            )
+    @pytest.mark.parametrize(
+        ("tensors", "scalars", "error"),
+        [
+            (257, 0, "tensor capacity 256"),
+            (0, 129, "scalar capacity 128"),
+            (257, 127, "tensor capacity 256"),
+            (255, 129, "scalar capacity 128"),
+        ],
+    )
+    def test_signature_overflow_reports_counts(self, tensors, scalars, error):
+        signature = [ArgDirection.IN] * tensors + [ArgDirection.SCALAR] * scalars
+        with pytest.raises(ValueError, match=error):
+            ChipCallable.build(signature=signature, func_name="overflow", binary=b"", children=[])
+
+        # Preserve the declared count and vary only the split between tensors and scalars.
+        valid_tensors = min(tensors + scalars, 256)
+        valid = [ArgDirection.IN] * valid_tensors + [ArgDirection.SCALAR] * (len(signature) - valid_tensors)
+        chip = ChipCallable.build(signature=valid, func_name="entry", binary=b"", children=[])
+        raw = bytearray(ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()))
+        struct.pack_into(f"<{len(signature)}i", raw, self.HEADER_SIZE, *(direction.value for direction in signature))
+        with pytest.raises(ValueError, match=error):
+            ChipCallable.from_bytes(bytes(raw))
 
     def test_build_with_children(self):
         child0 = self._make_child([ArgDirection.IN], b"\x01\x02\x03\x04")
@@ -3344,7 +3362,8 @@ class TestChipCallable:
         assert chip.child_func_id(0) == 10
         assert chip.child_func_id(1) == 20
 
-    def test_child_alignment(self):
+    @pytest.mark.parametrize("platform", ["", "wsesim"])
+    def test_child_alignment(self, platform):
         """Each child binary must land on its declared alignment from ChipCallable base."""
         from simpler_setup.elf_parser import ExtractedText
 
@@ -3359,14 +3378,14 @@ class TestChipCallable:
             func_name="test_func",
             binary=b"\xbb" * 10,
             children=[(1, child0), (2, child1), (3, child2), (4, child3)],
+            platform=platform,
         )
         expected_aligns = [16, 256, 64, 4096]
-        chip_header_size = 17568
         core_binary_offset = 192
         for i, expected_align in enumerate(expected_aligns):
             assert chip.child(i).binary_align == expected_align
             assert chip.child_offset(i) % 16 == 0
-            total_text_offset = chip_header_size + chip.child_offset(i) + core_binary_offset
+            total_text_offset = self.HEADER_SIZE + chip.child_offset(i) + core_binary_offset
             assert total_text_offset % expected_align == 0, (
                 f"child {i} total_text_offset={total_text_offset} not aligned to {expected_align}"
             )
@@ -3461,7 +3480,28 @@ class TestChipCallable:
         clone = ChipCallable.from_bytes(raw)
         assert clone.scalar_count == 7
 
-    @pytest.mark.parametrize("signature_count", [-1, 257])
+    @pytest.mark.parametrize(("platform", "tensors", "scalars"), [("", 256, 128), ("wsesim", 1024, 512)])
+    def test_fixed_contiguous_signature(self, platform, tensors, scalars):
+        capacity = tensors + scalars
+        for signature in ([ArgDirection.OUT], [ArgDirection.IN] * tensors + [ArgDirection.SCALAR] * scalars):
+            count = len(signature)
+            chip = ChipCallable.build(
+                signature=signature, func_name="orch", binary=b"code", children=[], platform=platform
+            )
+            raw = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
+            assert struct.unpack_from("<IiiI", raw) == (4, capacity, count, 4)
+            assert struct.unpack_from(f"<{count}i", raw, self.HEADER_SIZE) == tuple(d.value for d in signature)
+            assert raw[self.HEADER_SIZE + capacity * struct.calcsize("<i") :] == b"code"
+
+    @pytest.mark.parametrize("capacity", [256, 512])
+    def test_from_bytes_rejects_unknown_signature_capacity(self, capacity):
+        chip = ChipCallable.build(signature=[], func_name="orch", binary=b"", children=[])
+        raw = bytearray(ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()))
+        struct.pack_into("<i", raw, 4, capacity)
+        with pytest.raises(ValueError, match="signature capacity"):
+            ChipCallable.from_bytes(bytes(raw))
+
+    @pytest.mark.parametrize("signature_count", [-1, 385])
     def test_from_bytes_rejects_corrupt_cached_signature_count(self, signature_count):
         chip = ChipCallable.build(
             signature=[ArgDirection.IN, ArgDirection.SCALAR],
@@ -3470,9 +3510,8 @@ class TestChipCallable:
             children=[],
         )
         raw = bytearray(ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size())))
-        # The wire signature contains 256 int32 ArgDirection entries before sig_count.
-        struct.pack_into("<i", raw, 256 * struct.calcsize("<i"), signature_count)
-        with pytest.raises(ValueError, match=rf"signature count {signature_count}.*256"):
+        struct.pack_into("<i", raw, 8, signature_count)
+        with pytest.raises(ValueError, match=rf"signature count {signature_count}.*384"):
             ChipCallable.from_bytes(bytes(raw))
 
 

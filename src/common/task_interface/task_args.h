@@ -22,10 +22,9 @@
  *   - void (default): no per-tensor tag — pure transport/storage
  *   - real type: adds tags_ storage + tag(i) accessor
  *
- * The element type is the caller's: each layer instantiates the template over
- * whatever tensor form it holds. Only one instantiation lives here, the one whose
- * element crosses the host->device wire:
- *   - ChipStorageTaskArgs — fixed POD matching the runtime.so ABI byte-for-byte
+ * Each layer instantiates the template over its own tensor representation.
+ * ChipStorageTaskArgs is the default runtime snapshot. WSE uses wse::ChipArgs
+ * with the same ChipTensor elements and a larger fixed array.
  *
  * The L3+ form — `TaskArgs`, whose element is the self-describing `Tensor` from
  * buffer.h — is in task_args_wire.h, together with the blob codec and the
@@ -104,14 +103,22 @@ struct TaskArgsTpl : TensorTagMixin<TensorTag, MaxT> {
 
     // Only occupied slots are valid. Keep the default copy operations trivial for the runtime ABI.
     void copy_from(const TaskArgsTpl &src) {
-        if (static_cast<size_t>(src.tensor_count_) > MaxT || static_cast<size_t>(src.scalar_count_) > MaxS)
+        if constexpr (std::is_void_v<TensorTag>)
+            copy_from(src.tensors_, src.tensor_count_, src.scalars_, src.scalar_count_);
+        else copy_from(src.tensors_, src.tensor_count_, src.scalars_, src.scalar_count_, src.tags_);
+    }
+
+    void copy_from(const T *tensors, int32_t nt, const S *scalars, int32_t ns, const TensorTag *tags = nullptr) {
+        if (static_cast<size_t>(nt) > MaxT || static_cast<size_t>(ns) > MaxS)
             throw std::invalid_argument("TaskArgs: argument count exceeds capacity");
-        if (this == &src) return;
-        std::copy_n(src.tensors_, src.tensor_count_, tensors_);
-        std::copy_n(src.scalars_, src.scalar_count_, scalars_);
-        if constexpr (!std::is_void_v<TensorTag>) std::copy_n(src.tags_, src.tensor_count_, this->tags_);
-        tensor_count_ = src.tensor_count_;
-        scalar_count_ = src.scalar_count_;
+        if constexpr (!std::is_void_v<TensorTag>) {
+            if (nt && tags == nullptr) throw std::invalid_argument("TaskArgs: missing tensor tags");
+            if (nt && tags != this->tags_) std::copy_n(tags, nt, this->tags_);
+        }
+        if (tensors != tensors_) std::copy_n(tensors, nt, tensors_);
+        if (scalars != scalars_) std::copy_n(scalars, ns, scalars_);
+        tensor_count_ = nt;
+        scalar_count_ = ns;
     }
 
     void add_tensor(const T &t) {
@@ -224,8 +231,7 @@ struct TaskArgsTpl<T, S, 0, 0, TensorTag> : TensorTagMixin<TensorTag, 0> {
 // Type aliases
 // ============================================================================
 
-// L2 runtime ABI: fixed POD matching runtime.so byte-for-byte, and the sole ChipTensor-typed args
-// container — the materialized form a chip child decodes the L3->L2 Tensor blob into, just before
-// simpler_run.
+// Default L2 runtime ABI. A platform can specialize the fixed capacities via
+// PlatformChipArgs when materializing the address-free L3 argument blob.
 using ChipStorageTaskArgs = TaskArgsTpl<ChipTensor, uint64_t, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS>;
 static_assert(std::is_trivially_copyable_v<ChipStorageTaskArgs> && std::is_standard_layout_v<ChipStorageTaskArgs>);

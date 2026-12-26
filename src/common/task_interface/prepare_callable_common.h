@@ -23,7 +23,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <vector>
 
 #include "arg_direction.h"
@@ -40,24 +39,13 @@ struct ChildKernelAddr {
  * Output bundle from a runtime's register_callable_impl() — everything the
  * platform layer needs to register a callable_id with its DeviceRunner.
  *
- * Replaces the per-field Runtime::pending_* sidecar that earlier callsites
- * used as a "C ABI struggling with multiple return values" hack. Each
- * runtime variant fills only the subset it produces:
- *
- *   - host_build_graph: kernel_addrs + host_dlopen_handle + host_orch_func_ptr
- *                       (orch_so_* stay null since orch SO never crosses
- *                       host/device on this runtime)
- *   - tensormap_and_ringbuffer: kernel_addrs + chip buffer lease +
- *                       orch_so_size + func_name + config_name (the orch SO
- *                       is the leading slice of ChipCallable::storage_)
- *
- * func_name / config_name are non-empty only for the trb path; the hbg path
- * resolves its entry symbol during register_callable_impl and stores the
- * resulting function pointer in host_orch_func_ptr directly.
+ * Host orchestration retains the resolved DSO handle and entry point.
+ * Device orchestration uses the original ChipCallable to locate the SO
+ * and entry symbols in the retained chip buffer.
  */
 struct CallableArtifacts {
     std::vector<ChildKernelAddr> kernel_addrs;
-    // Chip-level entry-tensor directions, copied from ChipCallable::signature_[].
+    // Chip-level entry-tensor directions, copied from ChipCallable::signature().
     // Scalars are also present (ArgDirection::SCALAR) and follow the tensor
     // entries. Consumed at bind time to decide H2D/D2H per tensor — see
     // runtime_maker.cpp.
@@ -67,10 +55,6 @@ struct CallableArtifacts {
     uint64_t chip_buffer_hash{0};       // FNV-1a hash for the whole ChipCallable buffer
     uint64_t aicore_image_hash{0};      // FNV-1a hash for func ids and AICore child binaries
     uint64_t chip_buffer_dev{0};        // device address of the ChipCallable header
-    const void *orch_so_data{nullptr};  // trb only; host view used for validation/hash only
-    size_t orch_so_size{0};             // trb only
-    std::string func_name;              // trb only (orch entry symbol)
-    std::string config_name;            // trb only (orch config symbol)
 };
 
 /**

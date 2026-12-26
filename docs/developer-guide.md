@@ -167,6 +167,37 @@ together from one build. WSE resolves the orchestration entry, context binding
 and cleanup symbols at registration. Replace cached binaries whenever the
 interface changes. WSE performs no runtime ABI version negotiation.
 
+Direct callers of `simpler_prepare_run` and `simpler_run` must pass the
+target runtime's fixed argument layout. For WSE, construct `wse::ChipArgs`
+from `wse/chip_arg_limits.h`, check `sizeof(args) == get_chip_args_size()`
+and set `descriptor.chip_args_size = sizeof(args)`. A WSE run needs this
+layout even for an empty signature or a 384-slot callable. The other
+platforms use `ChipStorageTaskArgs`. Keep the snapshot alive through
+finalization, including retries.
+
+`ChipCallable` wire version 4 uses the same fixed header on every platform.
+The header records both the reserved capacity and the number of declared
+arguments. The builder selects the capacity when it creates the image.
+
+```text
+[fixed header][signature capacity x ArgDirection][orch SO][aligned children][optional CCU package]
+              ^ storage_                         ^ binary_data()
+```
+
+The signature reserves the sum of the platform's Tensor and Scalar limits.
+A2/A3, A5 and A6 reserve 384 slots (256 + 128). WSE reserves 1536 slots
+(1024 + 512). A single argument and a full signature use the same SO offset
+on a given platform. Only the declared directions are scanned or copied
+into the runtime's registered signature.
+Read the first `sig_count()` directions through `signature()` or `sig(i)`.
+Child and CCU offsets are relative to `storage_`. The device orchestration
+address is the image base plus `binary_data_offset()`.
+
+Rebuild the Python bindings and runtimes together and regenerate serialized
+`ChipCallable` images on every platform. Readers reject earlier wire versions.
+The scene test cache fingerprints the serialized layout and automatically
+uses a new key. The `CoreCallable` layout is unchanged.
+
 All four backends recognize bit 0 (`ORCH_CALENDAR_RESOURCES`). Only A5
 advertises it and accepts nonempty lists between outer kernels and Graph
 invocations, or between kernels in a single recording. The `graph_begin`

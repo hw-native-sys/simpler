@@ -48,6 +48,7 @@ def _core(work_dir, pto_isa_root, source, signature):
 
 def _chip(work_dir, source, signature, kernels):
     return ChipCallable.build(
+        platform="wsesim",
         signature=signature,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

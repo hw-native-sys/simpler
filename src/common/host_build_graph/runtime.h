@@ -569,7 +569,7 @@ public:
     void *get_gm_sm_ptr() const;
     const simpler::hbg::EntryArgsStorage &get_orch_args() const;
     void set_gm_sm_ptr(void *p);
-    void set_orch_args(const ChipStorageTaskArgs &args);
+    void set_orch_args(const PlatformChipArgs &args);
     std::unique_ptr<simpler::hbg::EntryArgsStorage> take_orch_args() { return std::move(host_.orch_args_storage_); }
     void restore_orch_args(std::unique_ptr<simpler::hbg::EntryArgsStorage> args) {
         host_.orch_args_storage_ = std::move(args);
@@ -634,7 +634,7 @@ public:
 
     const HostTensorTransfers &host_transfers() const { return host_.transfers_; }
     bool has_pending_outputs() const { return host_.transfers_.outputs.any(); }
-    void bind_host_args(const ChipStorageTaskArgs &args, const ArgDirection *signature, int count) {
+    void bind_host_args(const PlatformChipArgs &args, const ArgDirection *signature, int count) {
         host_.transfers_.bind(args, signature, count);
     }
     void clear_host_args() { host_.transfers_ = {}; }

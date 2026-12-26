@@ -21,16 +21,16 @@
 
 #pragma once
 
-#include "task_interface/arg_direction.h"
-#include "task_interface/task_args.h"
+#include "common/entry_arg_limits.h"
 #include "tensor.h"
 
 namespace simpler::hbg {
 
 // The host orchestrator and deferred output delivery read the same bound
 // tensors. Construct only the occupied entries of the fixed-capacity storage.
-struct EntryArgsStorage : TaskArgsTpl<Tensor, uint64_t, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS> {
-    explicit EntryArgsStorage(const ChipStorageTaskArgs &args) {
+struct EntryArgsStorage
+    : TaskArgsTpl<Tensor, uint64_t, EntryArgLimits::kMaxTensorArgs, EntryArgLimits::kMaxScalarArgs> {
+    explicit EntryArgsStorage(const PlatformChipArgs &args) {
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             add_tensor(Tensor::from_boundary(args.tensor(i)));
         }

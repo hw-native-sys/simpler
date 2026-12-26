@@ -17,6 +17,7 @@ from pathlib import Path
 from simpler.buffer import BackendKind
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType, get_element_size
+from simpler.wse import chip_arg_limits as limits
 
 from ..fixed_global_regions import arguments as argument_snapshot
 from ..fixed_global_regions import native_span
@@ -37,7 +38,11 @@ class NativeBindings:
             )
             for memory in self.memories
         )
-        if not self.devices or len(set(self.devices)) != len(self.devices) or len(self.windows[0]) > 256:
+        if (
+            not self.devices
+            or len(set(self.devices)) != len(self.devices)
+            or len(self.windows[0]) > limits.MAX_TENSOR_ARGS
+        ):
             raise ValueError("native root requires distinct Devices and a bounded root-window ABI")
         self._cores = core_count
         self._batch = self._tasks = None
@@ -203,7 +208,7 @@ class NativeBindings:
         for child, args in enumerate(arguments):
             if any(slot >= args.tensor_count() for slot in window_slots):
                 raise ValueError("resource window slot exceeds the declared Tensor ABI")
-            if args.scalar_count() > 128 or args.tensor_count() + args.scalar_count() > 256:
+            if args.tensor_count() > limits.MAX_TENSOR_ARGS or args.scalar_count() > limits.MAX_SCALAR_ARGS:
                 raise ValueError("native stage exceeds the Chip argument limit")
             tensors = [
                 self._record(child, args, slot, slot in window_slots or (nested and slot < len(self.windows[child])))
@@ -338,8 +343,8 @@ class NativeBindings:
 
     def signature(self):
         count = len(self.windows[0]) + max(map(len, self.external), default=0) + bool(self._homes)
-        if count > 256:
-            raise ValueError("native root-window and retained metadata ABI exceeds 256 tensors")
+        if count > limits.MAX_TENSOR_ARGS:
+            raise ValueError(f"native root-window and retained metadata ABI exceeds {limits.MAX_TENSOR_ARGS} tensors")
         if self._homes or self._tasks is not None:
             directions = [D.INOUT] * self._cores + [D.IN] * (len(self.windows[0]) - self._cores)
             if self._homes:

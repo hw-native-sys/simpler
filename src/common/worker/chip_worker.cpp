@@ -12,7 +12,6 @@
 #include "chip_worker.h"
 #include "common/execution_gate.h"
 #include "comm_teardown_error.h"
-#include "call_argument_snapshot.h"
 #include "queued_submission.h"
 #include "native_submission_state.h"
 
@@ -24,6 +23,7 @@
 #include "pipeline_contract.h"
 #include "../platform_comm/comm_context.h"
 #include "runtime_module.h"
+#include "../../wse/platform/include/wse/chip_arg_limits.h"
 #include "task_interface/ccu_module_package.h"
 #include "host/raii_scope_guard.h"
 
@@ -392,6 +392,13 @@ void ChipWorker::init(
         get_runtime_alignment_fn_ = module->required<GetRuntimeAlignmentFn>("get_runtime_alignment");
         simpler_init_fn_ = module->required<SimplerInitFn>("simpler_init");
         get_init_error = module->required<decltype(&simpler_get_init_error_ctx)>("simpler_get_init_error_ctx");
+        const auto platform = module->optional<const char *(*)()>("get_platform");
+        wse_runtime_ = platform && std::strcmp(platform(), "wsesim") == 0;
+        if (wse_runtime_) {
+            const auto args_size = module->required<decltype(&get_chip_args_size)>("get_chip_args_size");
+            if (args_size() != sizeof(wse::ChipArgs))
+                throw std::runtime_error("WSE chip argument layout mismatch; rebuild the runtime and host bindings");
+        }
         register_callable_fn_ = module->required<SimplerRegisterCallableFn>("simpler_register_callable");
         // Optional: a runtime built before versioned registration exports
         // nothing, and a null pointer is the refusal.
@@ -1053,6 +1060,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     get_runtime_size_fn_ = nullptr;
     get_runtime_alignment_fn_ = nullptr;
     register_callable_fn_ = nullptr;
+    wse_runtime_ = false;
     register_callable_v2_fn_ = nullptr;
     run_fn_ = nullptr;
     prepare_run_fn_ = nullptr;
@@ -1193,7 +1201,7 @@ int32_t ChipWorker::register_callable(const void *callable, size_t callable_size
     validate_execution_context();
     if (register_callable_v2_fn_ == nullptr)
         throw std::runtime_error("runtime does not support versioned callable registration");
-    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(callable, callable_size);
+    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(callable, callable_size, signature_capacity());
     require_callable_calendar_pgo_support(*static_cast<const ChipCallable *>(callable));
     auto registration = [&] {
         int32_t id = -1;
@@ -1220,9 +1228,8 @@ void ChipWorker::register_callable(int32_t callable_id, const void *callable) {
             ": callable ID is already registered in the host artifact table"
         );
     }
-    const auto &chip_callable = *static_cast<const ChipCallable *>(callable);
-    require_callable_calendar_pgo_support(chip_callable);
-    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(chip_callable);
+    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture_unsized(callable, signature_capacity());
+    require_callable_calendar_pgo_support(*static_cast<const ChipCallable *>(callable));
     auto registration = [&] {
         const int rc = register_callable_fn_(device_ctx_, callable_id, callable);
         if (rc != 0) throw std::runtime_error("register_callable failed with code " + std::to_string(rc));
@@ -1233,16 +1240,11 @@ void ChipWorker::register_callable(int32_t callable_id, const void *callable) {
     else (void)registration();
 }
 
-void ChipWorker::run(int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config) {
-    run(callable_id, args, config, nullptr, 0);
-}
-
 void ChipWorker::run(
-    int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, volatile int32_t *accepted_state,
+    int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state,
     int32_t accepted_value
 ) {
-    if (args == nullptr) throw std::runtime_error("run requires task args");
-    ChipRun run = submit_chip_run(callable_id, *args, config, accepted_state, accepted_value);
+    ChipRun run = submit_chip_run(callable_id, args, config, accepted_state, accepted_value);
     (void)run.wait_until(ChipRun::Deadline::max());
 }
 
@@ -1275,33 +1277,30 @@ uint64_t ChipWorker::retained_temp_addr(uint32_t slot_id) const {
 }
 
 void ChipWorker::run_with_lease(
-    int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
+    int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease,
     volatile int32_t *accepted_state, int32_t accepted_value, uint64_t run_id, uint64_t dispatch_id,
     NativeRunProvenance provenance
 ) {
     if (lease.reserved != 0 || lease.generation == 0 || lease.slot_id >= pipeline_contract_.pipeline_depth) {
         throw std::runtime_error("run pipeline lease is outside the runtime PipelineContract");
     }
-    if (args == nullptr) throw std::runtime_error("run_with_lease requires task args");
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
     ChipRun run = run_lane_->submit(
-        callable_id, *args, config, lease, run_id, dispatch_id, accepted_state, accepted_value, true, provenance
+        callable_id, args, config, lease, run_id, dispatch_id, accepted_state, accepted_value, true, provenance
     );
     (void)run.wait_until(ChipRun::Deadline::max());
 }
 
 ChipWorkerNativeRun ChipWorker::prepare_native_run(
-    int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
-    uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
-    NativeRunProvenance provenance
+    int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease, uint64_t run_id,
+    uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, NativeRunProvenance provenance
 ) {
     if (lease.reserved != 0 || lease.generation == 0 || lease.slot_id >= pipeline_contract_.pipeline_depth) {
         throw std::runtime_error("native-run pipeline lease is outside the runtime PipelineContract");
     }
-    if (args == nullptr) throw RunPreparationRefused("prepare_native_run requires task args");
-    std::shared_ptr<const ChipStorageTaskArgs> snapshot;
+    ChipRunArgs snapshot{};
     try {
-        snapshot = snapshot_chip_args(*args);
+        snapshot = snapshot_args(args);
     } catch (const std::bad_alloc &) {
         throw RunPreparationRefused("native-run argument allocation failed before preparation");
     }
@@ -1416,10 +1415,9 @@ uint64_t ChipWorker::append_joined_comm_spans(std::vector<CallerDeviceSpan> &spa
 }
 
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
-    int32_t callable_id, std::shared_ptr<const ChipStorageTaskArgs> args, const CallConfig &config,
-    PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
-    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
-    ChipWorkerNativeRun *waiting_attempt
+    int32_t callable_id, ChipRunArgs args, const CallConfig &config, PipelineSlotLease lease, uint64_t run_id,
+    uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool admit_pipeline_generation,
+    NativeRunProvenance provenance, SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt
 ) {
     validate_execution_process();
     require_ccu_run_admission();
@@ -1451,7 +1449,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
                 );
             }
             const auto &entry = run.entry_;
-            entry->args = std::move(args);
+            entry->args = std::move(args.storage);
             auto &cache = runtime_bufs_[slot_id];
             entry->storage = cache.data() != nullptr ?
                                  std::move(cache) :
@@ -1511,19 +1509,12 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         const auto prepared = prepared_ccu_workspaces_.find(dispatch_id);
         if (prepared != prepared_ccu_workspaces_.end()) ccu_workspace = prepared->second;
     }
-    const NativeRunDescriptor descriptor{
-        slot_id,
-        region_banks_for_slot(slot_id).image,
-        run_id,
-        lease.generation,
-        dispatch_id,
-        accepted_state,
-        accepted_value,
-        pipeline_depth() > 1 ? 1u : 0u,
-        provenance,
-        ccu_workspace,
-        waiting_attempt ? prepared.get() : nullptr
-    };
+    const NativeRunDescriptor descriptor{slot_id,        region_banks_for_slot(slot_id).image,
+                                         run_id,         lease.generation,
+                                         dispatch_id,    accepted_state,
+                                         accepted_value, pipeline_depth() > 1 ? 1u : 0u,
+                                         provenance,     args.storage_bytes,
+                                         ccu_workspace,  waiting_attempt ? prepared.get() : nullptr};
     if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
         throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
     }
@@ -1568,8 +1559,8 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
 }
 
 ChipRun ChipWorker::submit_chip_run(
-    int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
-    uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
+    int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease, uint64_t run_id,
+    uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
     NativeRunProvenance provenance
 ) {
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
@@ -1579,7 +1570,7 @@ ChipRun ChipWorker::submit_chip_run(
 }
 
 ChipRun ChipWorker::submit_chip_run(
-    int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
+    int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state,
     int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, bool framework_owned,
     std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch
 ) {
@@ -1611,10 +1602,18 @@ void ChipWorker::submit_native_run_to_caller(const ChipWorkerNativeRun &run, voi
     lease.entry->phase = NativeRunPhase::CALLER_SUBMITTED;
 }
 
-bool ChipWorker::is_device_kernel(const ChipStorageTaskArgs &args, const CallConfig &config) const {
+int ChipWorker::signature_capacity() const {
+    return wse_runtime_ ? wse::ChipArgLimits::kMaxSignatureArgs : CHIP_MAX_SIGNATURE_ARGS;
+}
+
+ChipRunArgs ChipWorker::snapshot_args(ChipArgsView args) const {
+    return wse_runtime_ ? ChipRunArgs::capture<wse::ChipArgs>(args) : ChipRunArgs::capture<ChipStorageTaskArgs>(args);
+}
+
+bool ChipWorker::is_device_kernel(ChipArgsView args, const CallConfig &config) const {
     if (!execution_environment_ || !execution_environment_->borrowed || config.diagnostics_any()) return false;
-    for (int i = 0; i < args.tensor_count(); ++i) {
-        const auto tensor = args.tensor(i);
+    for (int i = 0; i < args.nt; ++i) {
+        const auto tensor = args.tensors[i];
         if (tensor.address_space != AddressSpace::DEVICE || tensor.transfer != TensorTransfer::NONE) return false;
     }
     return true;

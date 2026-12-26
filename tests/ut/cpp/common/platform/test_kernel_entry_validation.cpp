@@ -169,6 +169,54 @@ TEST(KernelEntryValidation, CallableImageRejectsChildCountOverflow) {
     }
 }
 
+TEST(KernelEntryValidation, CallableImageValidatesReservedSignatureBlockBeforeReadingIt) {
+    constexpr int kCapacity = 2 * CHIP_MAX_SIGNATURE_ARGS;
+    auto image = make_chip_callable(nullptr, 0, "orch", nullptr, 0, nullptr, nullptr, 0, "", {}, kCapacity);
+    auto *callable = reinterpret_cast<ChipCallable *>(image.data());
+    EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size(), kCapacity), 0);
+    EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        validate_kernel_callable_image(image.data(), image.size() - 1, kCapacity), PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+    callable->signature_capacity_ = kCapacity - 1;
+    EXPECT_EQ(
+        validate_kernel_callable_image(image.data(), image.size() - sizeof(ArgDirection), kCapacity),
+        PTO_RUNTIME_ERR_INVALID_ARGUMENT
+    );
+    for (int32_t invalid : {-1, 0, CHIP_MAX_TENSOR_ARGS, kCapacity + 1}) {
+        SCOPED_TRACE(invalid);
+        callable->signature_capacity_ = invalid;
+        EXPECT_EQ(validate_kernel_callable_header(callable, kCapacity), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(
+            validate_kernel_callable_image(image.data(), image.size(), kCapacity), PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
+    }
+
+    auto small = make_chip_callable(nullptr, 0, "orch", nullptr, 0, nullptr, nullptr, 0, "");
+    EXPECT_EQ(validate_kernel_callable_image(small.data(), small.size(), kCapacity), 0);
+    reinterpret_cast<ChipCallable *>(small.data())->sig_count_ = CHIP_MAX_SIGNATURE_ARGS + 1;
+    EXPECT_EQ(validate_kernel_callable_image(small.data(), small.size(), kCapacity), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
+TEST(KernelEntryValidation, CallableImageChecksBothArgumentLimitsWithinSignatureCapacity) {
+    std::vector<ArgDirection> signature(CHIP_MAX_TENSOR_ARGS, ArgDirection::IN);
+    signature.insert(signature.end(), CHIP_MAX_SCALAR_ARGS, ArgDirection::SCALAR);
+    auto image = make_chip_callable(
+        signature.data(), CHIP_MAX_SIGNATURE_ARGS, "orch", kBinary, sizeof(kBinary), nullptr, nullptr, 0, ""
+    );
+    ASSERT_EQ(validate_kernel_callable_image(image.data(), image.size()), 0);
+    const auto *callable = reinterpret_cast<const ChipCallable *>(image.data());
+    ASSERT_EQ(validate_kernel_callable_header(callable), 0);
+    auto *directions = reinterpret_cast<ArgDirection *>(image.data() + offsetof(ChipCallable, storage_));
+    directions[CHIP_MAX_TENSOR_ARGS] = ArgDirection::IN;
+    EXPECT_EQ(validate_kernel_callable_header(callable), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    directions[CHIP_MAX_TENSOR_ARGS] = ArgDirection::SCALAR;
+    directions[CHIP_MAX_TENSOR_ARGS - 1] = ArgDirection::SCALAR;
+    EXPECT_EQ(validate_kernel_callable_header(callable), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
 TEST(KernelEntryValidation, CallableImageRejectsTruncatedVariableTail) {
     const auto child = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary));
     const int32_t child_id = 7;

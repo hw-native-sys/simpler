@@ -192,9 +192,7 @@ registered_entry_counts_match(const EntryCallableIdentity &registered, uint32_t 
     if (registered.tensor_count == TMR_UNCONSTRAINED_ENTRY_COUNT &&
         registered.scalar_count == TMR_UNCONSTRAINED_ENTRY_COUNT)
         return true;
-    return valid_entry_identity(registered) &&
-           registered.tensor_count + registered.scalar_count <= CHIP_MAX_TENSOR_ARGS &&
-           registered.tensor_count == tensors && registered.scalar_count == scalars;
+    return registered.tensor_count == tensors && registered.scalar_count == scalars;
 }
 
 inline bool normalize_entry_tensor(const ChipTensor &input, ChipTensor *output) noexcept {

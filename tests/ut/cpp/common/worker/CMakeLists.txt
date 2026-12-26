@@ -24,4 +24,7 @@ worker_case(test_runtime_module.cpp
     DEPENDS runtime_module_fixture
     LINK ${CMAKE_DL_LIBS})
 
+worker_case(test_queued_submission.cpp
+    INCLUDES ${SIMPLER_SRC}/common ${SIMPLER_SRC}/wse/platform/include)
+
 simpler_ut_glob_cases(worker_case)

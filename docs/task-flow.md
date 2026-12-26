@@ -12,7 +12,7 @@ what shapes it takes at each stage**. It covers:
 
 - The three handles carried through every level: `Callable`, `TaskArgs`, `CallConfig`
 - The `ChipWorker::run` execution leaf at L2
-- The L2 ABI edge where internal formats are converted to `ChipStorageTaskArgs`
+- The L2 ABI edge where internal formats are converted to the platform’s fixed chip argument structure
 - Recursive composition for L4+
 - A single end-to-end walkthrough
 
@@ -65,7 +65,7 @@ to C++:
 
 Each [local request](worker-manager.md#34-frame-layout) carries the run's
 generation-safe pipeline lease after `CallConfig` and a 32-byte callable digest
-before the inline arguments or shared CHIP template reference. The child
+alongside explicit arguments or a shared CHIP template reference. The child
 resolves the digest in its own address space. The parent can reuse a request
 frame after the child acknowledges its generation. A separate entry retains
 the dispatch identity through completion.
@@ -122,7 +122,7 @@ The local mailbox path rejects these remote sidecars.
 | **① User submit** | `TaskArgs` or `GroupTaskArgs` with `Tensor` records | parent heap | user orchestration | Orchestrator |
 | **② Slot storage** | `TaskArgs` or a shared template leased by the task slot | parent heap or POSIX shm | Orchestrator | endpoint at dispatch |
 | **③ Dispatch wire (PROCESS only)** | explicit argument blob or a local CHIP template reference | shm mailbox | endpoint | child decoder and ImportRegistry |
-| **④ L2 ABI edge** | `ChipStorageTaskArgs` containing `ChipTensor` records | child-owned materialization | child materializer | native chip runtime |
+| **④ L2 ABI edge** | `PlatformChipArgs` containing `ChipTensor` records | child-owned materialization | child materializer | native chip runtime |
 
 ### Tags and explicit dependencies stay parent-side
 
@@ -137,8 +137,9 @@ references.
 ### Mailbox argument layout
 
 The [local request frame](worker-manager.md#34-frame-layout) distinguishes
-inline arguments from shared CHIP templates. Only inline arguments have the
-following blob layout. The ordinary header contains two signed 32-bit counts.
+explicit arguments from shared CHIP templates. An explicit argument blob
+uses the same format in a WSE chip mailbox's separate per-frame slot and
+in other mailboxes' inline storage. The ordinary header contains two signed 32-bit counts.
 The extended header holds six 32-bit words when CCU bindings or callable
 references are present.
 
@@ -179,16 +180,17 @@ arguments. A staged endpoint owns an immutable frame snapshot.
 ```text
 1. User arguments -> parent checks grants and infers dependencies
 2. Parent slot                 3. Local request       Child
-   Explicit TaskArgs ------------> inline blob ------> Nested scheduler or SUB
+   Explicit TaskArgs ------------> argument blob ----> Nested scheduler or SUB
                                         |
                                         +------------> Chip child
    Shared CHIP template ---------> block reference --> Chip child
 
-4. Chip child -> ChipStorageTaskArgs (ChipTensor + scalars) -> chip runtime
+4. Chip child -> PlatformChipArgs (ChipTensor + scalars) -> chip runtime
 ```
 
 A public L2 `Worker.run()` performs the same materialization in its own
-process, without a mailbox. It accepts `TaskArgs`, not `ChipStorageTaskArgs`.
+process, without a mailbox. It accepts `TaskArgs`. The native snapshot
+is `wse::ChipArgs` on WSE and `ChipStorageTaskArgs` on other platforms.
 
 ---
 
@@ -236,10 +238,11 @@ concrete leaves, each consumed by its own Python child loop.
 ### `ChipWorker` (NEXT_LEVEL, L2 leaf)
 
 The Python chip child resolves the callable digest to a local slot and
-constructs its `TaskArgs` from inline arguments or its share of the template.
+constructs its `TaskArgs` from the argument blob or its share of the template.
 `_materialize_chip_task_args` calls
-`ImportRegistry._materialize_chip_args` to build `ChipStorageTaskArgs` under
-the registry lock. The native import table uses matching live descriptors
+`ImportRegistry._materialize_chip_args` to build the platform’s fixed
+argument structure under the registry lock. WSE uses `wse::ChipArgs`. All other
+platforms use `ChipStorageTaskArgs`. The native import table uses matching live descriptors
 directly and calls the resolver for misses and mappings. The standalone
 `materialize_task_args` helper takes an already resolved list of bindings.
 The child then calls the native `run_materialized` binding, or submits a native
@@ -705,7 +708,7 @@ callable, config and lease for either argument source.
 LocalMailboxEndpoint::submit_progress              Child
   Explicit single or group member i
     slot.task_args or slot.task_args_list[i]
-       └─ write_blob ──► inline arguments ───────► decode member arguments
+       └─ write_blob ──► argument blob ──────────► decode member arguments
 
   Shared local CHIP group
     slot.group_payload (slot.task_args_list empty)
@@ -949,9 +952,8 @@ before execution.
 Tags (IN/OUT/INOUT/…) are used by `Orchestrator::submit_*` to derive TensorMap
 dependencies and nothing else. Scheduler, WorkerThread, child, runtime.so, and
 kernels do not inspect them. Keeping tags only in Layer ① simplifies the blob
-and makes the "tags are Orchestrator input" rule explicit. Matches existing
-runtime: `ChipStorageTaskArgs` (`task_args.h`) is already declared with
-`void` as the TensorTag parameter.
+and makes the "tags are Orchestrator input" rule explicit. Both native
+snapshot types use `void` as the TensorTag parameter.
 
 ### Why no `WorkerPayload` wrapper
 
@@ -970,8 +972,10 @@ The child can return that frame while the run-state entry remains live.
 ### How the slot stores arguments
 
 An explicit submission keeps vector-backed `TaskArgs` in the parent slot.
-The endpoint encodes the selected member when dispatching it. Each inline
-blob must fit in one request frame.
+The endpoint encodes the selected member when dispatching it. The blob
+must fit in the target's argument slot. WSE chip mailboxes place one slot
+per request frame after the run-state table. Other mailboxes store the
+blob in the frame.
 
 For a shared CHIP group the parent writes a single immutable template to
 a POSIX shared memory pool at submission. The slot holds its lease in
@@ -987,7 +991,7 @@ for release on completion, cancellation and child failure.
 `read_blob` constructs a non-owning view over the encoded records.
 Counts allow bounds checks. Byte storage plus the copying `tensors(i)`
 accessor avoids assuming tensor alignment in the mailbox. Native chip execution
-consumes materialized `ChipStorageTaskArgs`, not this view.
+consumes the materialized `PlatformChipArgs` snapshot.
 
 ---
 

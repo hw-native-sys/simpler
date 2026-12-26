@@ -10,11 +10,12 @@
  */
 
 #include "deploy.h"
+#include "wse/chip_arg_limits.h"
 
 namespace {
 using namespace dsv41;
 constexpr unsigned RootTensors = 4 * 30 + 1;
-static_assert(RootTensors <= CHIP_MAX_TENSOR_ARGS);
+static_assert(RootTensors <= wse::ChipArgLimits::kMaxTensorArgs);
 }  // namespace
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {

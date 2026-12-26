@@ -12,6 +12,7 @@
 #include "../../../../layers/l0_swa/kernels/orchestration/deploy.h"
 #include "../../../../layers/l2_c2_full/kernels/orchestration/deploy.h"
 #include "../../../../layers/l20_c1_full/kernels/orchestration/publish.h"
+#include "wse/chip_arg_limits.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
     return {.expected_arg_count = dsv41::backbone::RootTensors};
@@ -20,7 +21,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
     using namespace dsv41::backbone;
-    static_assert(RootTensors <= CHIP_MAX_TENSOR_ARGS);
+    static_assert(RootTensors <= wse::ChipArgLimits::kMaxTensorArgs);
     if (root.tensor_count() != RootTensors || root.scalar_count()) throw std::invalid_argument("invalid backbone root");
     orchestration::Composition graph(resolve_kernel);
     orchestration::Tasks ready;

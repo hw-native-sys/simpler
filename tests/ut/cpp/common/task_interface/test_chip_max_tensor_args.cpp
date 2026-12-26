@@ -30,11 +30,10 @@ ChipTensor make_tensor(uint64_t addr) {
 
 }  // namespace
 
-TEST(ChipMaxTensorArgs, CapIsAtLeast256) {
-    // The cap is the contract — the storage struct and the chip callable
-    // signature_[] array both size off it.
-    static_assert(CHIP_MAX_TENSOR_ARGS >= 256, "CHIP_MAX_TENSOR_ARGS must support 256 chip-level tensors");
-    EXPECT_GE(CHIP_MAX_TENSOR_ARGS, 256);
+TEST(ChipMaxTensorArgs, DefaultCapacities) {
+    EXPECT_EQ(CHIP_MAX_TENSOR_ARGS, 256);
+    EXPECT_EQ(CHIP_MAX_SCALAR_ARGS, 128);
+    EXPECT_EQ(CHIP_MAX_SIGNATURE_ARGS, 384);
 }
 
 TEST(ChipMaxTensorArgs, ChipStorageHoldsCapacity) {
@@ -84,28 +83,40 @@ TEST(ChipMaxTensorArgs, CopyFromIncludesOnlyActiveTags) {
     EXPECT_EQ(dst.tag(1), TensorArgType::OUTPUT);
 }
 
-TEST(ChipMaxTensorArgs, ChipCallableAcceptsCapacity) {
-    std::vector<ArgDirection> signature(256, ArgDirection::IN);
+TEST(ChipMaxTensorArgs, ChipCallableAcceptsBothCapacitiesTogether) {
+    std::vector<ArgDirection> signature(CHIP_MAX_TENSOR_ARGS, ArgDirection::IN);
+    signature.insert(signature.end(), CHIP_MAX_SCALAR_ARGS, ArgDirection::SCALAR);
     auto buffer = make_chip_callable(
         signature.data(), static_cast<int32_t>(signature.size()), "composed", nullptr, 0, nullptr, nullptr, 0, ""
     );
 
     const auto &callable = *reinterpret_cast<const ChipCallable *>(buffer.data());
-    EXPECT_EQ(callable.sig_count(), 256);
+    EXPECT_EQ(callable.signature_capacity(), CHIP_MAX_SIGNATURE_ARGS);
+    EXPECT_EQ(callable.sig_count(), 384);
+    EXPECT_EQ(callable.scalar_count(), 128);
+    EXPECT_EQ(callable.sig(255), ArgDirection::IN);
+    EXPECT_EQ(callable.sig(256), ArgDirection::SCALAR);
+    EXPECT_EQ(callable.sig(383), ArgDirection::SCALAR);
+    EXPECT_THROW(callable.sig(384), std::out_of_range);
 }
 
-TEST(ChipMaxTensorArgs, ChipCallableOverflowReportsRequestedAndSupportedCounts) {
-    const int32_t requested = CHIP_MAX_TENSOR_ARGS + 1;
-    std::vector<ArgDirection> signature(static_cast<size_t>(requested), ArgDirection::IN);
-
-    try {
-        (void)make_chip_callable(signature.data(), requested, "overflow", nullptr, 0, nullptr, nullptr, 0, "");
-        FAIL() << "expected signature capacity validation to fail";
-    } catch (const std::invalid_argument &error) {
-        const std::string message = error.what();
-        EXPECT_NE(message.find(std::to_string(requested)), std::string::npos);
-        EXPECT_NE(message.find(std::to_string(CHIP_MAX_TENSOR_ARGS)), std::string::npos);
-    }
+TEST(ChipMaxTensorArgs, ChipCallableReportsWhichCapacityWasExceeded) {
+    const auto expect_rejected = [](int tensors, int scalars, const char *limit) {
+        SCOPED_TRACE(limit);
+        std::vector<ArgDirection> signature(tensors, ArgDirection::IN);
+        signature.insert(signature.end(), scalars, ArgDirection::SCALAR);
+        try {
+            (void)make_chip_callable(
+                signature.data(), tensors + scalars, "overflow", nullptr, 0, nullptr, nullptr, 0, ""
+            );
+            FAIL() << "expected signature validation to fail";
+        } catch (const std::invalid_argument &error) {
+            EXPECT_NE(std::string(error.what()).find(limit), std::string::npos) << error.what();
+        }
+    };
+    expect_rejected(257, 0, "tensor capacity 256");
+    expect_rejected(0, 129, "scalar capacity 128");
+    expect_rejected(256, 129, "signature capacity");
 }
 
 TEST(ChipMaxTensorArgs, ChipStorageRejectsOverflow) {
@@ -114,4 +125,7 @@ TEST(ChipMaxTensorArgs, ChipStorageRejectsOverflow) {
         args.add_tensor(make_tensor(static_cast<uint64_t>(i)));
     }
     EXPECT_THROW(args.add_tensor(make_tensor(0xDEAD)), std::out_of_range);
+    for (int i = 0; i < CHIP_MAX_SCALAR_ARGS; ++i)
+        args.add_scalar(i);
+    EXPECT_THROW(args.add_scalar(0xDEAD), std::out_of_range);
 }

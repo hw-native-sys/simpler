@@ -284,8 +284,9 @@ CHIP_SIGNATURE_SCHEMA_V1:
 | `2` | `OUT` |
 | `3` | `INOUT` |
 
-The signature hash covers `ChipCallable.signature_[0:sig_count_]` and
-`sig_count_` only. It does not cover task-time tensor shapes, data types,
+The signature hash covers `sig_count()` and the first `sig_count()` entries
+returned by `ChipCallable::signature()`. It excludes unused slots and the
+capacity field. It also excludes task-time tensor shapes, data types,
 runtime `CallConfig`, child `CoreCallable` signatures, function names, or
 executable bytes. Those executable and structural bytes are covered by
 `callable_blob_sha256`. Targets must reject a descriptor whose

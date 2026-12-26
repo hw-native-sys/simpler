@@ -82,6 +82,26 @@ TEST(MailboxRegistration, AGrantPastTheMappedRegionIsRefusedBeforeAnyWrite) {
         << "the constructor wrote into the region it had just been told was too small";
 }
 
+TEST(MailboxRegistration, ExtendedArgsRequireSpaceForEveryRequestFrame) {
+    constexpr uint32_t grant = 2;
+    constexpr MailboxLayout layout{2 * MAILBOX_ARGS_CAPACITY};
+    const size_t required = layout.size_for_grant(grant);
+    EXPECT_EQ(required, mailbox_size(grant) + MAILBOX_REQUEST_FRAMES * layout.args_capacity);
+    EXPECT_EQ(layout.size_for_grant(0), 0u);
+    EXPECT_EQ(layout.size_for_grant(MAILBOX_MAX_GRANTED_SETS + 1), 0u);
+    std::vector<char> region = canary_region(required);
+    WorkerManager manager;
+    EXPECT_THROW(manager.add_next_level(region.data(), required - 1, -1, grant, true, layout), std::invalid_argument);
+    EXPECT_THROW(
+        { LocalMailboxEndpoint endpoint(0, region.data(), required - 1, -1, grant, true, nullptr, layout); },
+        std::invalid_argument
+    );
+    EXPECT_TRUE(all_canary(region.data(), region.data() + region.size()));
+    LocalMailboxEndpoint endpoint(0, region.data(), required, -1, grant, true, nullptr, layout);
+    EXPECT_EQ(endpoint.caps().mailbox_layout.args_capacity, layout.args_capacity);
+    EXPECT_TRUE(all_canary(region.data() + mailbox_size(grant), region.data() + required));
+}
+
 TEST(MailboxRegistration, TheExactRegionAGrantNeedsIsAcceptedAndOnlyTheTableIsCleared) {
     constexpr uint32_t kGrantedSets = 4;
     std::vector<char> region = canary_region(mailbox_size(kGrantedSets));

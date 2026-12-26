@@ -15,9 +15,9 @@ the task argument users build — from ``simpler.buffer``. Torch-aware helpers
 (``make_chip_tensor_arg``, ``torch_dtype_to_datatype``) live in ``simpler_setup.torch_interop`` —
 this module has no torch dependency.
 
-``ChipTensor`` is the chip-only POD the runtime ABI expects, paired with
-``ChipStorageTaskArgs`` internally and at the legacy ``ChipWorker`` boundary;
-it carries a materialized address and never crosses a process boundary.
+``ChipTensor`` carries a materialized address and stays in the chip process.
+The runtime snapshot stores these descriptors in ``wse::ChipArgs`` on WSE
+and ``ChipStorageTaskArgs`` on the other platforms.
 
 Usage:
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType
@@ -98,6 +98,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _ChipWorker,
     _register_remote_add_tensor_hook,
     _Worker,
+    _WseChipArgs,
     arg_direction_name,
     get_dtype_name,
     get_element_size,
@@ -151,7 +152,9 @@ def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -
             )
 
 
-def _materialize_chip_task_args(args: TaskArgs, registry: ImportRegistry) -> ChipStorageTaskArgs:
+def _materialize_chip_task_args(
+    args: TaskArgs, registry: ImportRegistry, *, wse: bool = False
+) -> ChipStorageTaskArgs | _WseChipArgs:
     """Resolve accepted argument descriptors into this process's chip-only POD.
 
     The caller owns submission/callable checks, backing retention and the registry's
@@ -161,7 +164,7 @@ def _materialize_chip_task_args(args: TaskArgs, registry: ImportRegistry) -> Chi
     if not isinstance(args, TaskArgs):
         raise TypeError("chip argument materialization requires address-free TaskArgs")
     _require_data_args(args)
-    return registry._materialize_chip_args(args)
+    return registry._materialize_chip_args(args, wse=wse)
 
 
 def _assert_bindings_match_source_tree() -> None:
@@ -2351,7 +2354,9 @@ class ChipWorker:
                 registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
                 self._argument_imports = registry
                 try:
-                    args = _materialize_chip_task_args(args, registry)
+                    args = _materialize_chip_task_args(
+                        args, registry, wse=getattr(self._impl, "_wse_runtime", False) is True
+                    )
                 except BaseException:
                     self._close_argument_imports()
                     raise

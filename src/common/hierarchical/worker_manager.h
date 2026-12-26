@@ -80,9 +80,9 @@ private:
 // Unified mailbox layout (PROCESS mode)
 // =============================================================================
 //
-// One layout for both NEXT_LEVEL (chip) and SUB workers. SUB children
-// read the callable hash digest from MAILBOX_OFF_ARGS, resolve it to a
-// private slot, and decode the TaskArgs blob after the digest prefix.
+// NEXT_LEVEL and SUB workers share the frames and run-state table.
+// A chip with a larger argument envelope has a separate blob per request
+// after the table, covered by the same frame publication and acknowledgement.
 
 enum class MailboxState : int32_t {
     IDLE = 0,
@@ -119,10 +119,7 @@ enum class MailboxPreparationDisposition : int32_t {
 
 bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxState desired) noexcept;
 
-// Sized so the args region can hold any TaskArgs the runtime itself accepts
-// (CHIP_MAX_TENSOR_ARGS tensors + CHIP_MAX_SCALAR_ARGS scalars; see the
-// static_assert after MAILBOX_ARGS_CAPACITY). At the 256-tensor cap, wire tensors
-// occupy 42 KiB of the 64 KiB frame and leave room for scalars and protocol metadata.
+// The default chip argument envelope fits entirely in a request frame.
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
@@ -224,7 +221,7 @@ static constexpr size_t MAILBOX_RUN_ENTRY_STRIDE = (sizeof(MailboxRunEntry) + 63
 static constexpr size_t MAILBOX_RUN_ENTRY_TABLE_OFFSET = MAILBOX_FRAME_SIZE * (1 + MAILBOX_REQUEST_FRAMES);
 
 /**
- * Bytes one endpoint's mailbox occupies for `granted_sets` in-flight runs.
+ * Base mailbox bytes for `granted_sets` in-flight runs, before any separate blobs.
  *
  * One control frame, `MAILBOX_REQUEST_FRAMES` request frames, and one run-state
  * entry per run the endpoint may hold plus the hand-offs in flight. Only the
@@ -248,7 +245,7 @@ static constexpr uint64_t MAILBOX_MAX_GRANTED_SETS =
     (static_cast<uint64_t>(1) << 40) / static_cast<uint64_t>(MAILBOX_RUN_ENTRY_STRIDE);
 
 /**
- * Bytes `granted_sets` needs, or 0 when it is outside the admitted range.
+ * Base region bytes for `granted_sets`, or 0 when it is outside the admitted range.
  *
  * Zero is never a mailbox's size — even the smallest grant has the frames — so
  * it carries the refusal with no second out-parameter. Whoever maps a region and
@@ -289,7 +286,7 @@ static constexpr size_t MAILBOX_SIZE = mailbox_size(MAILBOX_DEFAULT_GRANTED_SETS
 // frames use the same relative layout without sharing those bytes.
 static constexpr ptrdiff_t MAILBOX_OFF_STATE = 0;
 static constexpr ptrdiff_t MAILBOX_OFF_ERROR = 4;
-static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // task template bytes (0 for inline) or control sub-command
+static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // template bytes, 0 for explicit args, or control command
 static constexpr ptrdiff_t MAILBOX_OFF_CONFIG = 16;
 static constexpr ptrdiff_t MAILBOX_OFF_PIPELINE_LEASE =
     (MAILBOX_OFF_CONFIG + static_cast<ptrdiff_t>(sizeof(CallConfig)) + 7) & ~ptrdiff_t{7};
@@ -363,11 +360,36 @@ static_assert(
 static constexpr size_t MAILBOX_ARGS_CAPACITY =
     static_cast<size_t>(MAILBOX_OFF_TEARDOWN_REPORT) - static_cast<size_t>(MAILBOX_OFF_TASK_ARGS_BLOB);
 // Each mailbox slot carries a wire Tensor up to the point of chip materialization.
+constexpr size_t mailbox_member_bytes(size_t tensors, size_t scalars) {
+    return TASK_ARGS_BLOB_HEADER_SIZE + tensors * sizeof(Tensor) + scalars * sizeof(uint64_t);
+}
 static_assert(
-    MAILBOX_ARGS_CAPACITY >= TASK_ARGS_BLOB_HEADER_SIZE + static_cast<size_t>(CHIP_MAX_TENSOR_ARGS) * sizeof(Tensor) +
-                                 static_cast<size_t>(CHIP_MAX_SCALAR_ARGS) * sizeof(uint64_t),
-    "mailbox args region must hold the largest args blob the runtime accepts (issue #1024)"
+    MAILBOX_ARGS_CAPACITY >= mailbox_member_bytes(CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS),
+    "an inline mailbox must hold the default chip argument envelope"
 );
+
+struct MailboxLayout {
+    uint32_t args_capacity{MAILBOX_ARGS_CAPACITY};
+
+    // The blob codec addresses each scalar section as a uint64_t array.
+    constexpr size_t separate_stride() const {
+        if (args_capacity <= MAILBOX_ARGS_CAPACITY) return 0;
+        return (static_cast<size_t>(args_capacity) + 7) & ~size_t{7};
+    }
+
+    constexpr size_t size_for_grant(uint64_t granted_sets) const {
+        const size_t base = mailbox_size_for_grant(granted_sets);
+        return base == 0 ? 0 : base + MAILBOX_REQUEST_FRAMES * separate_stride();
+    }
+
+    // Both peers use the child grant, even when the parent reserved a larger
+    // region. Each request owns its blob until the child echoes its generation.
+    constexpr size_t args_offset(size_t granted_sets, size_t frame_index) const {
+        if (args_capacity <= MAILBOX_ARGS_CAPACITY)
+            return (MAILBOX_FIRST_TASK_FRAME + frame_index) * MAILBOX_FRAME_SIZE + MAILBOX_OFF_TASK_ARGS_BLOB;
+        return mailbox_size(granted_sets) + frame_index * separate_stride();
+    }
+};
 
 // Control sub-commands (written at MAILBOX_OFF_CALLABLE when state == CONTROL_*)
 static constexpr uint64_t CTRL_MALLOC = 0;
@@ -586,6 +608,7 @@ struct WorkerEndpointCaps {
     bool supports_host_stage_barrier{false};
     bool local_host{false};
     std::string transport{"local-mailbox"};
+    MailboxLayout mailbox_layout;
 };
 
 // The endpoint refused this task before publication and remains usable.
@@ -727,7 +750,7 @@ public:
     // CONTROL_DONE into a reported failure instead of an endless spin-poll.
     LocalMailboxEndpoint(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false, GroupTemplatePool *templates = nullptr
+        bool supports_cohort_prepare = false, GroupTemplatePool *templates = nullptr, MailboxLayout layout = {}
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
@@ -936,7 +959,7 @@ public:
 
     // Initialize the endpoint lane.
     //
-    // `mailbox` points to a `mailbox_size(granted_sets)`-byte MAP_SHARED region managed
+    // `mailbox` points to a `layout.size_for_grant(granted_sets)`-byte MAP_SHARED region managed
     // by the Python facade — the real worker (a `ChipWorker` for
     // NEXT_LEVEL, a Python callable for SUB) lives in the forked child
     // and consumes the mailbox via `_chip_process_loop` / `_sub_worker_loop`.
@@ -1243,7 +1266,7 @@ public:
     using OnStagedFn = std::function<void(WorkerDispatch)>;
 
     // Register a worker. `mailbox` is a MAP_SHARED region of `mailbox_bytes`
-    // bytes, which must hold the `mailbox_size(granted_sets)` the grant implies
+    // bytes, which must hold the `layout.size_for_grant(granted_sets)` the grant implies
     // — the registration is refused here, before any entry is installed, rather
     // than when the endpoint first writes into the table. The real worker (a
     // `ChipWorker` for NEXT_LEVEL, a Python callable for SUB) lives in the
@@ -1252,11 +1275,11 @@ public:
     // caller owns no waitable child.
     void add_next_level(
         void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false
+        bool supports_cohort_prepare = false, MailboxLayout layout = {}
     );
     void add_next_level_at(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false
+        bool supports_cohort_prepare = false, MailboxLayout layout = {}
     );
     void add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
     void add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
@@ -1387,6 +1410,7 @@ private:
         int child_pid{-1};
         uint32_t granted_sets{1};
         bool supports_cohort_prepare{false};
+        MailboxLayout layout;
     };
     struct LocalSubEntry {
         void *mailbox{nullptr};

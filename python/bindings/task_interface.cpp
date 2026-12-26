@@ -84,11 +84,18 @@
 #include "data_type.h"
 #include "worker_chip_orch_comm.h"
 #include "worker_bind.h"
+#include "wse/chip_arg_limits.h"
 #include "group_task_args.h"
 #include "task_args_wire.h"
 #include "tensor.h"
 
 namespace nb = nanobind;
+using WseCallArgumentSnapshot = BasicCallArgumentSnapshot<wse::ChipArgs>;
+
+static ChipArgsView chip_args_view(nb::handle args) {
+    if (nb::isinstance<wse::ChipArgs>(args)) return nb::cast<const wse::ChipArgs &>(args);
+    return nb::cast<const ChipStorageTaskArgs &>(args);
+}
 
 struct PyChipCallable {
     std::vector<uint8_t> buffer_;
@@ -2431,12 +2438,13 @@ void validate_chip_bindings(const TaskArgs &args, size_t binding_count) {
 
 // Build directly in Python-owned storage. Returning this fixed-size POD by value
 // would make nanobind move the entire array, including all unoccupied slots.
-nb::typed<nb::object, ChipStorageTaskArgs> allocate_chip_args() {
-    auto result = nb::inst_alloc(nb::type<ChipStorageTaskArgs>());
+template <typename Storage>
+nb::typed<nb::object, Storage> allocate_chip_args() {
+    auto result = nb::inst_alloc(nb::type<Storage>());
     if (!result.is_valid()) throw nb::python_error();
-    ::new (nb::inst_ptr<void>(result)) ChipStorageTaskArgs;
+    ::new (nb::inst_ptr<void>(result)) Storage;
     nb::inst_mark_ready(result);
-    return nb::steal<nb::typed<nb::object, ChipStorageTaskArgs>>(result.release());
+    return nb::steal<nb::typed<nb::object, Storage>>(result.release());
 }
 
 // Each binding belongs to one argument, including aliases with different access requests.
@@ -2858,6 +2866,9 @@ NB_MODULE(_task_interface, m) {
 
     // --- Constants ---
     m.attr("_DEFAULT_RUN_RESOURCE_SETS") = kDefaultRunResourceSets;
+    m.attr("WSE_CHIP_MAX_TENSOR_ARGS") = wse::ChipArgLimits::kMaxTensorArgs;
+    m.attr("WSE_CHIP_MAX_SCALAR_ARGS") = wse::ChipArgLimits::kMaxScalarArgs;
+    m.attr("WSE_CHIP_MAX_SIGNATURE_ARGS") = wse::ChipArgLimits::kMaxSignatureArgs;
     m.attr("MAX_TENSOR_DIMS") = MAX_TENSOR_DIMS;
     m.attr("MAX_WIRE_TENSOR_DIMS") = MAX_WIRE_TENSOR_DIMS;
     m.attr("COMM_CONTEXT_ABI") = nb::make_tuple(
@@ -4013,6 +4024,11 @@ NB_MODULE(_task_interface, m) {
         "Copy and validate one local submission's views, tags, requests and scalar values before binding."
     );
 
+    nb::class_<wse::ChipArgs>(m, "_WseChipArgs");
+    nb::class_<WseCallArgumentSnapshot>(m, "_WseCallArgumentSnapshot")
+        .def(nb::init<const wse::ChipArgs &, const std::vector<ArgDirection> &>())
+        .def_prop_ro("args", &WseCallArgumentSnapshot::args, nb::rv_policy::reference_internal);
+
     nb::class_<CallArgumentSnapshot>(m, "_CallArgumentSnapshot")
         .def(nb::init<const ChipStorageTaskArgs &, const std::vector<ArgDirection> &>())
         .def_prop_ro("args", &CallArgumentSnapshot::args, nb::rv_policy::reference_internal);
@@ -4289,7 +4305,12 @@ NB_MODULE(_task_interface, m) {
             "build",
             [](std::vector<ArgDirection> signature, std::string func_name, nb::bytes binary,
                std::vector<std::tuple<int32_t, PyCoreCallable>> children, std::string config_name,
-               std::vector<nb::bytes> ccu_modules) -> PyChipCallable {
+               std::vector<nb::bytes> ccu_modules, const std::string &platform) -> PyChipCallable {
+                const bool wse_target = platform == "wsesim";
+                if (wse_target)
+                    wse::ChipArgLimits::validate_signature(
+                        signature.size(), std::count(signature.begin(), signature.end(), ArgDirection::SCALAR)
+                    );
                 if (binary.size() > std::numeric_limits<uint32_t>::max())
                     throw std::invalid_argument("ChipCallable binary exceeds wire size limit");
                 auto bin_ptr = reinterpret_cast<const void *>(binary.c_str());
@@ -4312,12 +4333,14 @@ NB_MODULE(_task_interface, m) {
 
                 auto buf = make_chip_callable(
                     signature.data(), static_cast<int32_t>(signature.size()), func_name.c_str(), bin_ptr, bin_size,
-                    func_ids.data(), child_bufs.data(), child_count, config_name.c_str(), module_bytes
+                    func_ids.data(), child_bufs.data(), child_count, config_name.c_str(), module_bytes,
+                    wse_target ? wse::ChipArgLimits::kMaxSignatureArgs : CHIP_MAX_SIGNATURE_ARGS
                 );
                 return PyChipCallable{std::move(buf)};
             },
             nb::arg("signature"), nb::arg("func_name"), nb::arg("binary"), nb::arg("children"),
-            nb::arg("config_name") = "", nb::arg("ccu_modules") = std::vector<nb::bytes>{},
+            nb::arg("config_name") = "", nb::arg("ccu_modules") = std::vector<nb::bytes>{}, nb::kw_only(),
+            nb::arg("platform") = "",
             "Build a ChipCallable from signature, func_name, binary, and list of (func_id, CoreCallable) children."
         )
 
@@ -4335,7 +4358,10 @@ NB_MODULE(_task_interface, m) {
                     reinterpret_cast<const uint8_t *>(raw.c_str()),
                     reinterpret_cast<const uint8_t *>(raw.c_str()) + raw.size()
                 );
-                validate_chip_callable_buffer(buf.data(), buf.size());
+                validate_chip_callable_buffer(buf.data(), buf.size(), wse::ChipArgLimits::kMaxSignatureArgs);
+                const auto *chip = reinterpret_cast<const ChipCallable *>(buf.data());
+                if (chip->signature_capacity() == wse::ChipArgLimits::kMaxSignatureArgs)
+                    wse::ChipArgLimits::validate_signature(chip->sig_count(), chip->scalar_count());
                 return PyChipCallable{std::move(buf)};
             },
             nb::arg("raw"),
@@ -4893,6 +4919,7 @@ NB_MODULE(_task_interface, m) {
         .def("release", &StorageReceipt::release);
 
     nb::class_<ChipWorker>(m, "_ChipWorker")
+        .def_prop_ro("_wse_runtime", &ChipWorker::is_wse_runtime)
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();
         }))
@@ -4996,8 +5023,8 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "run",
-            [](ChipWorker &self, int32_t callable_id, ChipStorageTaskArgs &args, const CallConfig &config) {
-                self.run(callable_id, &args, config);
+            [](ChipWorker &self, int32_t callable_id, nb::handle args, const CallConfig &config) {
+                self.run(callable_id, chip_args_view(args), config);
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"),
             "Launch a callable_id previously staged via register_callable. Returns "
@@ -5005,9 +5032,11 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "_run_with_pipeline_lease",
-            [](ChipWorker &self, int32_t callable_id, ChipStorageTaskArgs &args, const CallConfig &config,
-               uint32_t slot_id, uint64_t generation) {
-                self.run_with_lease(callable_id, &args, config, PipelineSlotLease{slot_id, 0, generation});
+            [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config, uint32_t slot_id,
+               uint64_t generation) {
+                self.run_with_lease(
+                    callable_id, chip_args_view(raw_args), config, PipelineSlotLease{slot_id, 0, generation}
+                );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::arg("slot_id"), nb::arg("generation"),
             "Internal generation-safe pipeline-slot launch. Takes the runtime.so-ABI POD, "
@@ -5015,21 +5044,22 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "_prepare_native_run_with_pipeline_lease",
-            [](ChipWorker &self, int32_t callable_id, ChipStorageTaskArgs &args, const CallConfig &config,
-               uint32_t slot_id, uint64_t generation) {
-                return self.prepare_native_run(callable_id, &args, config, PipelineSlotLease{slot_id, 0, generation});
+            [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config, uint32_t slot_id,
+               uint64_t generation) {
+                const auto args = chip_args_view(raw_args);
+                nb::gil_scoped_release release;
+                return self.prepare_native_run(callable_id, args, config, PipelineSlotLease{slot_id, 0, generation});
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::arg("slot_id"), nb::arg("generation"),
-            nb::call_guard<nb::gil_scoped_release>(),
             "Prepare a native run from pre-encoded task args after lease admission."
         )
         .def(
             "_submit_chip_run_materialized",
-            [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-               uint32_t slot_id, uint64_t generation, uint64_t run_id, uint64_t dispatch_id,
-               uint64_t accepted_state_addr, int32_t accepted_value, bool activated, nb::bytes owner_instance_id,
-               uint32_t chip_rank, uint32_t capture_index, uint32_t task_slot, uint32_t group_index,
-               uint32_t group_size) {
+            [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config, uint32_t slot_id,
+               uint64_t generation, uint64_t run_id, uint64_t dispatch_id, uint64_t accepted_state_addr,
+               int32_t accepted_value, bool activated, nb::bytes owner_instance_id, uint32_t chip_rank,
+               uint32_t capture_index, uint32_t task_slot, uint32_t group_index, uint32_t group_size) {
+                const auto args = chip_args_view(raw_args);
                 const NativeRunProvenance provenance = make_run_provenance(
                     owner_instance_id, chip_rank, capture_index, task_slot, group_index, group_size
                 );
@@ -5078,8 +5108,10 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "_submit_chip_run_direct",
-            [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
+            [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config,
                uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch) {
+                const auto args = chip_args_view(raw_args);
+                nb::gil_scoped_release release;
                 return self.submit_chip_run(
                     callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream), nullptr, false,
                     std::move(peer_cancel), defer_launch
@@ -5087,7 +5119,6 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::kw_only(), nb::arg("caller_stream") = 0,
             nb::arg("peer_cancel").none() = nb::none(), nb::arg("defer_launch") = false,
-            nb::call_guard<nb::gil_scoped_release>(),
             "Submit materialized task args to the chip native-run lane without a pipeline lease and return the live "
             "run. The lane follows the runtime PipelineContract: compatible runs admit one active plus one prepared "
             "successor. With defer_launch=True, unavailable successor capacity raises RunPreparationRefused instead "
@@ -5099,18 +5130,19 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "_prepare_native_run_materialized",
-            [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-               uint32_t slot_id, uint64_t generation, uint64_t run_id, uint64_t dispatch_id,
-               uint64_t accepted_state_addr, int32_t accepted_value) {
+            [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config, uint32_t slot_id,
+               uint64_t generation, uint64_t run_id, uint64_t dispatch_id, uint64_t accepted_state_addr,
+               int32_t accepted_value) {
+                const auto args = chip_args_view(raw_args);
+                nb::gil_scoped_release release;
                 return self.prepare_native_run(
-                    callable_id, &args, config, PipelineSlotLease{slot_id, 0, generation}, run_id, dispatch_id,
+                    callable_id, args, config, PipelineSlotLease{slot_id, 0, generation}, run_id, dispatch_id,
                     reinterpret_cast<volatile int32_t *>(accepted_state_addr), accepted_value
                 );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::arg("slot_id"), nb::arg("generation"),
             nb::arg("run_id") = 0, nb::arg("dispatch_id") = 0, nb::arg("accepted_state_addr") = 0,
-            nb::arg("accepted_value") = 0, nb::call_guard<nb::gil_scoped_release>(),
-            "Prepare a native run from materialized task args after lease admission."
+            nb::arg("accepted_value") = 0, "Prepare a native run from materialized task args after lease admission."
         )
         .def(
             "_launch_native_run",
@@ -5191,15 +5223,13 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "run_materialized",
-            [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
+            [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config,
                uint64_t accepted_state_addr, int32_t accepted_value, uint32_t pipeline_slot,
                uint64_t pipeline_generation, uint64_t run_id, uint64_t dispatch_id, nb::bytes owner_instance_id,
                uint32_t chip_rank, uint32_t capture_index, uint32_t task_slot, uint32_t group_index,
                uint32_t group_size) {
-                // Read while the GIL is still held: this is the only argument
-                // whose storage is Python's, and `make_run_provenance` copies
-                // it into a POD. Everything else is already a bound C++ object
-                // nanobind keeps alive for the call.
+                // Resolve the bound POD and copy the Python-owned id under the GIL.
+                const auto args = chip_args_view(raw_args);
                 const NativeRunProvenance provenance = make_run_provenance(
                     owner_instance_id, chip_rank, capture_index, task_slot, group_index, group_size
                 );
@@ -5212,12 +5242,12 @@ NB_MODULE(_task_interface, m) {
                 nb::gil_scoped_release release;
                 if (pipeline_generation == 0) {
                     self.run(
-                        callable_id, &args, config, reinterpret_cast<volatile int32_t *>(accepted_state_addr),
+                        callable_id, args, config, reinterpret_cast<volatile int32_t *>(accepted_state_addr),
                         accepted_value
                     );
                 } else {
                     self.run_with_lease(
-                        callable_id, &args, config, PipelineSlotLease{pipeline_slot, 0, pipeline_generation},
+                        callable_id, args, config, PipelineSlotLease{pipeline_slot, 0, pipeline_generation},
                         reinterpret_cast<volatile int32_t *>(accepted_state_addr), accepted_value, run_id, dispatch_id,
                         provenance
                     );
@@ -5632,62 +5662,71 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "materialize",
-            [](const RegisteredImports &live, const TaskArgs &args, bool host_mappings, nb::callable resolve) {
+            [](const RegisteredImports &live, const TaskArgs &args, bool host_mappings, nb::callable resolve,
+               bool wse) -> nb::object {
                 const nb::str descriptor_key("descriptor"), base_key("base"), space_key("address_space");
-                auto result = allocate_chip_args();
-                auto &out = *nb::inst_ptr<ChipStorageTaskArgs>(result);
-                std::exception_ptr conversion_error;
-                const int32_t count = args.tensor_count();
-                for (int32_t i = 0; i < count; ++i) {
-                    // Resolver callbacks can resize the argument vector and invalidate its references.
-                    const auto tensor = args.tensor(i);
-                    const auto request = args.transfer(i);
-                    nb::object imported;
-                    const bool host_fd =
-                        static_cast<BackendKind>(tensor.buffer.backend_kind) == BackendKind::SHARED_FD_SLICE;
-                    if (request != TensorTransfer::MAP && !(host_mappings && host_fd)) {
-                        auto found = live.find(tensor.buffer.identity);
-                        if (found != live.end()) {
-                            auto desc = nb::getattr(found->second, descriptor_key);
-                            if (!desc.is_none() && nb::cast<const BufferDescriptor &>(desc) == tensor.buffer)
-                                imported = found->second;
+                auto fill = [&](auto &out) {
+                    std::exception_ptr conversion_error;
+                    const int32_t count = args.tensor_count();
+                    for (int32_t i = 0; i < count; ++i) {
+                        // Resolver callbacks can resize the argument vector and invalidate its references.
+                        const auto tensor = args.tensor(i);
+                        const auto request = args.transfer(i);
+                        nb::object imported;
+                        const bool host_fd =
+                            static_cast<BackendKind>(tensor.buffer.backend_kind) == BackendKind::SHARED_FD_SLICE;
+                        if (request != TensorTransfer::MAP && !(host_mappings && host_fd)) {
+                            auto found = live.find(tensor.buffer.identity);
+                            if (found != live.end()) {
+                                auto desc = nb::getattr(found->second, descriptor_key);
+                                if (!desc.is_none() && nb::cast<const BufferDescriptor &>(desc) == tensor.buffer)
+                                    imported = found->second;
+                            }
                         }
-                    }
 
-                    // A miss can insert a new entry. No iterator survives a call to the resolver.
-                    nb::object binding;
-                    if (!imported.is_valid()) {
-                        binding = resolve(nb::cast(tensor, nb::rv_policy::copy), request);
-                        validate_chip_bindings(args, static_cast<size_t>(count));
-                    }
-                    // Import errors take precedence over conversion errors, including for later arguments.
-                    if (conversion_error) continue;
-                    try {
-                        if (imported.is_valid()) {
-                            out.add_tensor(materialize_one(
-                                tensor, request, nb::cast<uint64_t>(nb::getattr(imported, base_key)),
-                                nb::cast<int>(nb::getattr(imported, space_key)), static_cast<int>(request)
-                            ));
-                        } else {
-                            out.add_tensor(materialize_one(tensor, request, nb::cast<nb::tuple>(binding)));
+                        // A miss can insert a new entry. No iterator survives a call to the resolver.
+                        nb::object binding;
+                        if (!imported.is_valid()) {
+                            binding = resolve(nb::cast(tensor, nb::rv_policy::copy), request);
+                            validate_chip_bindings(args, static_cast<size_t>(count));
                         }
-                    } catch (...) {
-                        conversion_error = std::current_exception();
+                        // Import errors take precedence over conversion errors, including for later arguments.
+                        if (conversion_error) continue;
+                        try {
+                            if (imported.is_valid()) {
+                                out.add_tensor(materialize_one(
+                                    tensor, request, nb::cast<uint64_t>(nb::getattr(imported, base_key)),
+                                    nb::cast<int>(nb::getattr(imported, space_key)), static_cast<int>(request)
+                                ));
+                            } else {
+                                out.add_tensor(materialize_one(tensor, request, nb::cast<nb::tuple>(binding)));
+                            }
+                        } catch (...) {
+                            conversion_error = std::current_exception();
+                        }
                     }
+                    validate_chip_bindings(args, static_cast<size_t>(count));
+                    if (conversion_error) std::rethrow_exception(conversion_error);
+                    for (int32_t i = 0; i < args.scalar_count(); ++i)
+                        out.add_scalar(args.scalar(i));
+                };
+                if (wse) {
+                    auto result = allocate_chip_args<wse::ChipArgs>();
+                    fill(*nb::inst_ptr<wse::ChipArgs>(result));
+                    return result;
                 }
-                validate_chip_bindings(args, static_cast<size_t>(count));
-                if (conversion_error) std::rethrow_exception(conversion_error);
-                for (int32_t i = 0; i < args.scalar_count(); ++i)
-                    out.add_scalar(args.scalar(i));
+                auto result = allocate_chip_args<ChipStorageTaskArgs>();
+                fill(*nb::inst_ptr<ChipStorageTaskArgs>(result));
                 return result;
-            }
+            },
+            nb::arg("args"), nb::arg("host_mappings"), nb::arg("resolve"), nb::arg("wse") = false
         );
 
     m.def(
         "materialize_task_args",
         [](const TaskArgs &args, nb::list resolved) {
             validate_chip_bindings(args, resolved.size());
-            auto result = allocate_chip_args();
+            auto result = allocate_chip_args<ChipStorageTaskArgs>();
             auto &out = *nb::inst_ptr<ChipStorageTaskArgs>(result);
             for (int32_t i = 0; i < args.tensor_count(); i++) {
                 out.add_tensor(materialize_one(args.tensor(i), args.transfer(i), nb::cast<nb::tuple>(resolved[i])));
@@ -5698,10 +5737,9 @@ NB_MODULE(_task_interface, m) {
             return result;
         },
         nb::arg("args"), nb::arg("resolved"),
-        "Materialize a TaskArgs held in this process into the runtime.so-ABI ChipStorageTaskArgs "
-        "POD, whether the args are an L2 leaf's own or a chip child's "
-        "read back from its mailbox with read_args_from_blob. Each tensor "
-        "is bound through the corresponding resolved list entry (base, address_space, execution_transfer). "
+        "Materialize TaskArgs into the default ChipStorageTaskArgs layout for A2/A3, A5 and A6. "
+        "Each tensor is bound through the corresponding resolved list entry "
+        "(base, address_space, execution_transfer). "
         "MAP entries require DEVICE/NONE; native requests preserve placement and transfer. "
         "The caller retains the validated registration and backing through execution. "
         "The byte offset is applied once, and strided views retain their geometry."

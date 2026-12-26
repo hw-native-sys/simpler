@@ -17,8 +17,8 @@
  *
  * Python callers register sub-workers via `add_next_level_worker(mailbox_ptr, mailbox_bytes)`
  * / `add_sub_worker(mailbox_ptr, mailbox_bytes)`. Each registration carries the byte extent of
- * the MAP_SHARED region it names, which is checked against the grant's
- * `mailbox_size(granted_sets)`; the real worker (a `ChipWorker` for NEXT_LEVEL, a Python
+ * the MAP_SHARED region it names, which is checked against the grant and
+ * argument capacity. The real worker (a `ChipWorker` for NEXT_LEVEL, a Python
  * callable for SUB) lives in a forked Python child consuming the mailbox via
  * `_chip_process_loop` / `_sub_worker_loop`.
  */
@@ -58,6 +58,7 @@
 #include "types.h"
 #include "worker.h"
 #include "worker_manager.h"
+#include "wse/chip_arg_limits.h"
 #ifdef SIMPLER_NATIVE_MPI
 #include "mpi_direct_progress.h"
 #endif
@@ -330,6 +331,14 @@ inline std::vector<std::string> local_ipv4_addresses() {
         addresses.emplace_back(text);
     }
     return addresses;
+}
+
+inline MailboxLayout chip_mailbox_layout(const std::string &platform) {
+    if (platform == "wsesim") {
+        using Limits = wse::ChipArgLimits;
+        return MailboxLayout{mailbox_member_bytes(Limits::kMaxTensorArgs, Limits::kMaxScalarArgs)};
+    }
+    return {};
 }
 
 inline void bind_worker(nb::module_ &m) {
@@ -722,17 +731,16 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "add_next_level_worker",
             [](Worker &self, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-               bool supports_cohort_prepare) {
+               bool supports_cohort_prepare, const std::string &chip_platform) {
                 self.add_worker(
                     WorkerType::NEXT_LEVEL, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes),
-                    child_pid, granted_sets, supports_cohort_prepare
+                    child_pid, granted_sets, supports_cohort_prepare, chip_mailbox_layout(chip_platform)
                 );
             },
             nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1, nb::arg("granted_sets") = 1,
-            nb::arg("supports_cohort_prepare") = false,
+            nb::arg("supports_cohort_prepare") = false, nb::arg("chip_platform") = "",
             "Add a NEXT_LEVEL sub-worker. `mailbox_ptr` is the address of a MAP_SHARED region and "
-            "`mailbox_bytes` is how much of it the caller mapped, which must cover "
-            "`mailbox_size(granted_sets)`; the child process loop is "
+            "`mailbox_bytes` must cover the chip platform's mailbox layout for this grant. The child process loop is "
             "Python-managed (child bootstrap + _chip_process_loop). `child_pid` is that "
             "forked child, used to detect an exit before mailbox completion."
         )
@@ -1282,6 +1290,20 @@ inline void bind_worker(nb::module_ &m) {
         "facade that creates the shared-memory region sizes it through this, so both ends derive "
         "the size from the same place. A grant outside the admitted range is refused rather than "
         "sized."
+    );
+    m.def(
+        "_chip_mailbox_layout",
+        [](uint64_t granted_sets, const std::string &platform) {
+            const auto layout = chip_mailbox_layout(platform);
+            const size_t bytes = layout.size_for_grant(granted_sets);
+            if (!bytes) throw std::invalid_argument("invalid chip mailbox run-resource grant");
+            std::array<size_t, MAILBOX_REQUEST_FRAMES> offsets;
+            for (size_t i = 0; i < offsets.size(); ++i)
+                offsets[i] = layout.args_offset(granted_sets, i);
+            return nb::make_tuple(bytes, layout.args_capacity, offsets);
+        },
+        nb::arg("granted_sets"), nb::arg("platform"),
+        "Mapped bytes, argument capacity and per-request TaskArgs offsets for a local chip mailbox."
     );
     m.attr("MAILBOX_FRAME_SIZE") = static_cast<int>(MAILBOX_FRAME_SIZE);
     m.attr("MAILBOX_OFF_ERROR_MSG") = static_cast<int>(MAILBOX_OFF_ERROR_MSG);

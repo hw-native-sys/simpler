@@ -132,6 +132,7 @@ def build(binding, platform="wsesim", *, build_dir, pto_isa_root=None):
         build_dir=build_dir,
     )
     return ChipCallable.build(
+        platform=platform,
         signature=binding["bindings"].signature(),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

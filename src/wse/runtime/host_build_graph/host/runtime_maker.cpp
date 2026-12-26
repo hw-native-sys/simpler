@@ -1307,7 +1307,13 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     *out = CallableArtifacts{};
-    out->signature.assign(callable->signature_, callable->signature_ + callable->sig_count());
+    try {
+        EntryArgLimits::validate_signature(callable->sig_count(), callable->scalar_count());
+    } catch (const std::invalid_argument &e) {
+        LOG_ERROR("%s", e.what());
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    out->signature.assign(callable->signature(), callable->signature() + callable->sig_count());
 
     const auto *orch_so_binary = static_cast<const uint8_t *>(callable->binary_data());
     size_t orch_so_size = callable->binary_size();
@@ -1350,11 +1356,6 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
             return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
-
-    out->orch_so_data = orch_so_binary;
-    out->orch_so_size = orch_so_size;
-    out->func_name = callable->func_name();
-    out->config_name = callable->config_name();
 
     // Registration loads Host orchestration once; bind invokes its resolved entry per run.
     // The handle lives until callable unregistration or Worker finalization.
@@ -1437,7 +1438,7 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 // Bind arguments and prepare graph storage against registration-owned callable entries.
 // Returns zero on success; publication and output delivery are separate operations.
 extern "C" int bind_callable_to_runtime_impl(
-    Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
+    Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
     const std::vector<wse::SramAllocation> &sram, uint32_t device_id
@@ -1454,6 +1455,10 @@ extern "C" int bind_callable_to_runtime_impl(
     if (orch_args == nullptr) {
         LOG_ERROR("orch_args pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (orch_args->scalar_count() < 0 || orch_args->scalar_count() > EntryArgLimits::kMaxScalarArgs) {
+        LOG_ERROR("Invalid WSE scalar count=%d", orch_args->scalar_count());
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     const int transfer_status = validate_program_tensor_transfers(orch_args, true, signature, sig_count);
     if (transfer_status != 0) return transfer_status;
@@ -1499,7 +1504,7 @@ extern "C" int bind_callable_to_runtime_impl(
     const uint64_t task_capacity = worker_layout->task_capacity;
 
     // Build device args: copy from input, replace host tensor pointers with device pointers
-    ChipStorageTaskArgs device_args;
+    PlatformChipArgs device_args;
 
     // Explicit HOST/NONE views are validated before any tensor copy and remain
     // bound until all host recording threads have finished.

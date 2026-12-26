@@ -706,9 +706,16 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
             return _mailbox_addr(shm)
 
         def add_next_level_worker(
-            self, mailbox_addr: int, mailbox_bytes: int, pid: int, granted_sets: int, is_direct_chip: bool = False
+            self,
+            mailbox_addr: int,
+            mailbox_bytes: int,
+            pid: int,
+            granted_sets: int,
+            is_direct_chip: bool,
+            platform: str,
         ) -> None:
             assert is_direct_chip is True
+            assert platform == ("a2a3" if onboard else "a2a3sim")
             self.next_level_calls.append((int(mailbox_addr), int(mailbox_bytes), int(pid), int(granted_sets)))
 
         def init(self) -> None:

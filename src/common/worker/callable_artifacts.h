@@ -20,14 +20,15 @@
 struct CcuCallableArtifacts {
     std::vector<std::vector<uint8_t>> ccu_modules;
 
-    static CcuCallableArtifacts capture(const void *raw, size_t size) {
-        validate_chip_callable_buffer(raw, size);
+    static CcuCallableArtifacts capture(const void *raw, size_t size, int max_signature = CHIP_MAX_SIGNATURE_ARGS) {
+        validate_chip_callable_buffer(raw, size, max_signature);
         const auto *callable = static_cast<const ChipCallable *>(raw);
         return {callable->ccu_modules()};
     }
 
-    static CcuCallableArtifacts capture(const ChipCallable &callable) {
-        size_t storage_size = callable.binary_size();
+    static CcuCallableArtifacts capture_unsized(const void *raw, int max_signature = CHIP_MAX_SIGNATURE_ARGS) {
+        const auto &callable = *validate_chip_callable_header(raw, max_signature);
+        size_t storage_size = callable.binary_end_in_storage();
         for (int32_t i = 0; i < callable.child_count(); ++i) {
             const size_t child_size =
                 CoreCallable::binary_data_offset() + static_cast<size_t>(callable.child(i).binary_size());
@@ -39,6 +40,6 @@ struct CcuCallableArtifacts {
                 static_cast<size_t>(callable.ccu_modules_offset_) + static_cast<size_t>(callable.ccu_modules_size_);
             if (modules_end > storage_size) storage_size = modules_end;
         }
-        return capture(&callable, offsetof(ChipCallable, storage_) + storage_size);
+        return capture(&callable, offsetof(ChipCallable, storage_) + storage_size, max_signature);
     }
 };

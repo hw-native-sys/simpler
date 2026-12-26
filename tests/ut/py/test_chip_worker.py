@@ -1160,6 +1160,22 @@ class TestChipWorkerKernelSymbols:
             "runtime-unloaded",
         ]
 
+    def test_default_runtime_rejects_wse_signature_before_registration(self, kernel_symbol_runtime):
+        runtime = kernel_symbol_runtime(borrowed=True, memory=True)
+        observer = ctypes.CDLL(str(runtime))
+        worker = _ChipWorker()
+        worker.init(str(runtime), os.devnull, os.devnull, "", device_id=0)
+        try:
+            before = observer.test_registrations()
+            image = ChipCallable.build(
+                signature=[ArgDirection.IN] * 1024, func_name="entry", binary=b"orch", children=[], platform="wsesim"
+            )
+            with pytest.raises(ValueError, match="signature capacity"):
+                worker.register_callable(0, image)
+            assert observer.test_registrations() == before
+        finally:
+            worker.finalize()
+
     def test_complete_runtime_lifecycle_symbols(self, kernel_symbol_runtime):
         runtime = kernel_symbol_runtime()
         worker = _ChipWorker()
@@ -2167,9 +2183,9 @@ class TestWorkerNativeChip:
         monkeypatch.setattr(worker_module, "ChipWorker", refuse_wrapper, raising=False)
         monkeypatch.setattr(worker_module, "_run_chip_main_loop", serve)
         monkeypatch.setattr(worker_module, "_flush_host_log_or_warn", lambda context: flushed.append(context) or True)
-        mailbox = memoryview(bytearray(worker_module.mailbox_size(2)))
-        if reject_grant:
-            monkeypatch.setattr(worker_module, "mailbox_size", lambda _grant: len(mailbox) + 1)
+        # A short mapping must be rejected before the child serves a request.
+        extent = worker_module.mailbox_size(1) - 1 if reject_grant else worker_module.mailbox_size(2)
+        mailbox = memoryview(bytearray(extent))
         worker_module._chip_process_loop(
             mailbox,
             bins,

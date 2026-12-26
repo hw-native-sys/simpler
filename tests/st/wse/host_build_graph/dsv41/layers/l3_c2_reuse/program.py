@@ -56,6 +56,7 @@ def compile_layer(binding, source, *, children=None):
         extra_include_dirs=[str(header.parent), str(front.parent)],
     )
     return ChipCallable.build(
+        platform=descriptor.platform,
         signature=abi.signature(),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

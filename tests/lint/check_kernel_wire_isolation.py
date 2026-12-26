@@ -32,8 +32,7 @@ kernel path — it is a shared header such as `runtime/types.h` or
 `task_interface/buffer.h` or `task_interface/task_args_wire.h` at all. Every new
 includer is itself a staged change, so the check cannot be evaded by partial staging,
 and the allowlist doubles as the list of places that legitimately handle the wire
-form — the host orchestrator, the Python bindings, the platform host code that decodes
-a blob, and their tests.
+form — the host orchestrator, the Python bindings, the platform host code and their tests.
 
 Adding an entry is not forbidden; it is a reviewable diff. Adding one to a header that
 kernels or orchestration reach is the defect this exists to surface.
@@ -65,7 +64,7 @@ ALLOWED = frozenset(
         "src/common/hierarchical/worker_manager.h",
         # Python bindings expose Tensor and TaskArgs to the L3+ caller.
         "python/bindings/task_interface.cpp",
-        # Platform host code decodes a mailbox blob into ChipStorageTaskArgs.
+        # Platform host code consumes materialized chip arguments.
         "src/common/platform/onboard/host/c_api_shared.cpp",
         "src/common/platform/onboard/host/device_runner_base.cpp",
         "src/common/platform/sim/host/c_api_shared.cpp",

@@ -155,7 +155,7 @@ chip_dev + offsetof(ChipCallable, storage_) + child_offset(i) + CoreCallable::bi
 
 - `chip_dev` — aligned at upload to `max(CALLABLE_ALIGN, max_i child.binary_align())`
   (over-allocating when a child requires alignment stricter than `CALLABLE_ALIGN`).
-- `offsetof(ChipCallable, storage_)` — aligned to `CALLABLE_CHILD_ALIGN` (`16`), currently `17568`.
+- `offsetof(ChipCallable, storage_)` — aligned to `CALLABLE_CHILD_ALIGN` (`16`), currently `16560`.
 - `CoreCallable::binary_data_offset()` — rounds up to `CALLABLE_ALIGN` (`64`), currently `192`.
 - `child_offset(i)` — padded per child in `make_callable` so that
   `offsetof(ChipCallable, storage_) + child_offset(i) + CoreCallable::binary_data_offset()`
@@ -163,6 +163,7 @@ chip_dev + offsetof(ChipCallable, storage_) + child_offset(i) + CoreCallable::bi
   `max(elf_sh_addralign, CALLABLE_CHILD_ALIGN)`. The ELF requirement is read
   during text extraction and cannot be overridden by the caller. Onboard
   registration rejects a child with no extracted alignment before upload.
+  The child offset already includes the reserved signature and orchestration SO.
 
 ### Why a 16-byte floor is still required
 

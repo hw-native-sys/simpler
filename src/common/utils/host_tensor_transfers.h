@@ -13,17 +13,17 @@
 
 #include <bitset>
 
-#include "task_interface/task_args.h"
+#include "common/entry_arg_limits.h"
 
 // Both argument arrays retain the caller's tensor indices. Only direction
 // decisions must survive a change to the registered callable before delivery.
 // The run owns the accepted descriptors and the runtime owns the bound ones.
 struct HostTensorTransfers {
-    const ChipStorageTaskArgs *args{nullptr};
-    std::bitset<CHIP_MAX_TENSOR_ARGS> inputs;
-    std::bitset<CHIP_MAX_TENSOR_ARGS> outputs;
+    const PlatformChipArgs *args{nullptr};
+    std::bitset<EntryArgLimits::kMaxTensorArgs> inputs;
+    std::bitset<EntryArgLimits::kMaxTensorArgs> outputs;
 
-    void bind(const ChipStorageTaskArgs &accepted, const ArgDirection *signature, int count) {
+    void bind(const PlatformChipArgs &accepted, const ArgDirection *signature, int count) {
         *this = {};
         for (int i = 0; i < accepted.tensor_count(); ++i) {
             const auto &tensor = accepted.tensor(i);

@@ -867,6 +867,7 @@ static int
 register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const void *callable, const char *entry) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    if (const int rc = validate_kernel_callable_header(chip_callable); rc != 0) return rc;
     const bool disable_pgo = chip_callable->calendar_pgo_disabled();
     if (disable_pgo && !simpler_callable_calendar_pgo_opt_out_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
@@ -909,8 +910,7 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
             }
         } else {
             rc = runner->record_device_orch_callable(
-                callable_id, artifacts.chip_buffer_hash, artifacts.chip_buffer_dev, artifacts.orch_so_data,
-                artifacts.orch_so_size, artifacts.func_name.c_str(), artifacts.config_name.c_str(),
+                callable_id, artifacts.chip_buffer_hash, artifacts.chip_buffer_dev, *chip_callable,
                 std::move(artifacts.signature)
             );
             if (rc == 0) {

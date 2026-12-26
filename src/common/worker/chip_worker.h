@@ -32,6 +32,7 @@
 #include "../platform_comm/comm.h"
 #include "../task_interface/call_config.h"
 #include "../task_interface/task_args.h"
+#include "chip_run_args.h"
 #include "host/chip_swimlane_runs.h"
 #include "callable_artifacts.h"
 #include "task_interface/ccu_build_identity.h"
@@ -172,17 +173,16 @@ public:
     /// Terminal — the object cannot be reused after this.
     void finalize();
 
-    // Launch a cid previously staged via register_callable. `args` is the runtime.so-ABI POD, which
-    // every caller already holds: the wire blob is materialized into one before it gets here.
+    // Launch a cid previously staged via register_callable. The lane snapshots
+    // the occupied slots into the fixed argument layout of the loaded runtime.
     // Per-stage timing (host wall, on-NPU device wall + AICPU phase breakdown) is emitted by the
     // platform as `[STRACE]` log markers — see src/common/log/.../strace.h — not returned, so the
     // L3 dispatcher and L2 child are observed uniformly.
-    void run(int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config);
     void
-    run(int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config,
-        volatile int32_t *accepted_state, int32_t accepted_value);
+    run(int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state = nullptr,
+        int32_t accepted_value = 0);
     void run_with_lease(
-        int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
+        int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, uint64_t run_id = 0,
         uint64_t dispatch_id = 0, NativeRunProvenance provenance = {}
     );
@@ -210,7 +210,7 @@ public:
      * remain readable after the slot and storage have been reused.
      */
     ChipWorkerNativeRun prepare_native_run(
-        int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
+        int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id = 0, uint64_t dispatch_id = 0, volatile int32_t *accepted_state = nullptr,
         int32_t accepted_value = 0, NativeRunProvenance provenance = {}
     );
@@ -307,7 +307,7 @@ public:
     WorkspaceReportStatus workspace_report(SimplerWorkspaceReport *out) const noexcept;
 
     ChipRun submit_chip_run(
-        int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
+        int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0,
         bool activated = true, NativeRunProvenance provenance = {}
     );
@@ -317,10 +317,10 @@ public:
     // the stream through retirement. HOST output access requires a successful result.
     // run() is the blocking composition without caller stream ordering.
     ChipRun submit_chip_run(
-        int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-        volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
-        ChipRun *prepared_out = nullptr, bool framework_owned = false,
-        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr, bool defer_launch = false
+        int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state = nullptr,
+        int32_t accepted_value = 0, void *caller_stream = nullptr, ChipRun *prepared_out = nullptr,
+        bool framework_owned = false, std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr,
+        bool defer_launch = false
     );
     // Keep out and the stream through the last execution, including when
     // submission fails after preparation. Then call out.finalize_after_last_use().
@@ -538,6 +538,7 @@ public:
 
     int device_id() const { return device_id_; }
     bool initialized() const { return initialized_; }
+    bool is_wse_runtime() const { return wse_runtime_; }
     std::optional<ExecutionEnvironment> execution_environment() const { return execution_environment_; }
     unsigned pipeline_depth() const { return pipeline_contract_.pipeline_depth; }
     size_t runtime_slot_count() const { return runtime_bufs_.size(); }
@@ -1065,7 +1066,7 @@ private:
         const uint64_t dispatch_id;
         // The runtime borrows this snapshot through cleanup, which worker teardown
         // may perform after the lane and client have dropped their handles.
-        std::shared_ptr<const ChipStorageTaskArgs> args;
+        std::shared_ptr<const void> args;
         RuntimeStorage storage;
         NativeRunPhase phase{NativeRunPhase::PREPARING};
         bool op_in_flight{false};
@@ -1110,10 +1111,9 @@ private:
     /** Why a lease was refused, or that the run had already completed. */
     enum class LeaseStatus : uint8_t { Acquired, AlreadyComplete, Stale, Reserved, Busy };
     ChipWorkerNativeRun prepare_native_run_on_slot(
-        int32_t callable_id, std::shared_ptr<const ChipStorageTaskArgs> args, const CallConfig &config,
-        PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
-        int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance,
-        SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr
+        int32_t callable_id, ChipRunArgs args, const CallConfig &config, PipelineSlotLease lease, uint64_t run_id,
+        uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool admit_pipeline_generation,
+        NativeRunProvenance provenance, SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
     bool supports_execution_gate() const;
@@ -1145,7 +1145,10 @@ private:
     friend class ChipRunLane;
     friend class ChipRun;
     friend class NativeSubmissionState;
-    bool is_device_kernel(const ChipStorageTaskArgs &args, const CallConfig &config) const;
+    bool wse_runtime_{false};
+    int signature_capacity() const;
+    ChipRunArgs snapshot_args(ChipArgsView args) const;
+    bool is_device_kernel(ChipArgsView args, const CallConfig &config) const;
     void configure_runtime_storage(uint32_t slots, size_t size, size_t alignment);
     // Slots start empty and cache at most one idle host carrier each. A live
     // run owns its carrier until finalize, even if its slot is reused earlier.

@@ -1993,6 +1993,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only
 
         return ChipCallable.build(
             signature=orch.get("signature", []),
+            platform=platform,
             func_name=orch["function_name"],
             binary=orch_binary,
             children=kernel_binaries,

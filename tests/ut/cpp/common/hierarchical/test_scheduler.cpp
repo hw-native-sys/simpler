@@ -2144,6 +2144,36 @@ TEST(WorkerManagerTest, SubmitExceptionQuiescesEndpointOwnedPublication) {
     allocator.shutdown();
 }
 
+TEST(WorkerManagerTest, ExtendedMailboxSeparatesUnacknowledgedArgumentBlobs) {
+    constexpr int32_t count = MAILBOX_ARGS_CAPACITY / sizeof(Tensor) + 1;
+    constexpr MailboxLayout layout{mailbox_member_bytes(count, 1)};
+    constexpr uint32_t grant = 2;
+    std::vector<char> mailbox(layout.size_for_grant(grant), 0);
+    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, grant, true, nullptr, layout);
+    Ring allocator;
+    allocator.init(/*heap_bytes=*/0);
+    for (uint32_t index = 0; index < MAILBOX_REQUEST_FRAMES; ++index) {
+        const auto slot = make_progress_slot(allocator, 21 + index, index, 1);
+        ASSERT_NE(slot, INVALID_SLOT);
+        auto &args = allocator.slot_state(slot)->task_args;
+        for (int32_t i = 0; i < count; ++i)
+            args.add_tensor(wire_tensor(i + 1), TensorArgType::INPUT);
+        args.add_scalar(index + 1);
+        ASSERT_EQ(task_args_blob_size(args), layout.args_capacity);
+        endpoint.submit_progress(&allocator, WorkerDispatch{slot, 0, 41 + index, index != 0});
+    }
+    EXPECT_EQ(endpoint.available_request_transport(), 0u);
+    for (size_t index = 0; index < MAILBOX_REQUEST_FRAMES; ++index) {
+        const auto *blob = reinterpret_cast<const uint8_t *>(mailbox.data() + layout.args_offset(grant, index));
+        const auto view = read_blob(blob, layout.args_capacity);
+        ASSERT_EQ(view.tensor_count, count);
+        EXPECT_EQ(view.tensors(count - 1).buffer.identity.buffer_id, static_cast<uint64_t>(count));
+        ASSERT_EQ(view.scalar_count, 1);
+        EXPECT_EQ(view.scalars[0], index + 1);
+    }
+    allocator.shutdown();
+}
+
 TEST(WorkerManagerTest, TwoFrameLeaseSlotsDoNotDefineFifoOrAcceptance) {
     ScopedHostSpanCapture host_span_capture;
 
@@ -6222,6 +6252,17 @@ TEST(GroupTemplatePool, SmallestFitKeepsTheLargerBlockAvailableForConcurrentUse)
         EXPECT_FALSE(pool.stats().created);
         EXPECT_EQ(pool.stats().bytes, bytes);
     }
+}
+
+TEST_F(GroupSchedulerFixture, RejectsOversizedGroupMemberBeforeAllocatingAMailboxTask) {
+    GroupTaskArgs plan;
+    for (size_t i = 0; i <= MAILBOX_ARGS_CAPACITY / sizeof(Tensor); ++i)
+        plan.tensors.push_back({{wire_tensor(i + 1)}, false, TensorArgType::INPUT, std::nullopt, 0, 0, "in"});
+    const auto prepared = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "1a23f678");
+    ASSERT_TRUE(prepared);
+    const auto before = allocator.next_task_id();
+    EXPECT_THROW((void)orch.submit_next_level_group(C(42), *prepared, cfg, {}), std::invalid_argument);
+    EXPECT_EQ(allocator.next_task_id(), before);
 }
 
 TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroupConsumption) {

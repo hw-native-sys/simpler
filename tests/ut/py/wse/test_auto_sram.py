@@ -389,6 +389,13 @@ def test_binding_cleanup_before_init_and_on_registration_failure(pool_program, m
     assert not worker._local_programs
 
 
+def test_prepared_submission_rejects_wse_caller_stream(worker, pool_program):
+    handle = _pool_handle(worker, pool_program)
+    with pytest.raises(NotImplementedError, match="wsesim.*caller_stream"):
+        worker.prepare_submission(handle, TaskArgs(), caller_stream=1)
+    worker.unregister(handle)
+
+
 def test_prepared_submission_rejects_run_local_binding(worker, pool_program):
     def unexpected_binding(*_):
         pytest.fail("prepare_submission must reject the program before binding any storage")

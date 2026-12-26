@@ -20,6 +20,7 @@ TEST(CallableArtifacts, RetainsExactCcuModuleBytes) {
     const auto artifacts = CcuCallableArtifacts::capture(bytes.data(), bytes.size());
 
     EXPECT_EQ(artifacts.ccu_modules, modules);
+    EXPECT_EQ(CcuCallableArtifacts::capture_unsized(bytes.data()).ccu_modules, modules);
 }
 
 TEST(CallableArtifacts, RejectsTruncatedCallableBeforeRetainingModules) {
@@ -27,4 +28,16 @@ TEST(CallableArtifacts, RejectsTruncatedCallableBeforeRetainingModules) {
     const auto bytes = make_chip_callable(nullptr, 0, "orch", "x", 1, nullptr, nullptr, 0, "", modules);
 
     EXPECT_THROW(CcuCallableArtifacts::capture(bytes.data(), bytes.size() - 1), std::invalid_argument);
+}
+
+TEST(CallableArtifacts, ValidatesHeaderBeforeUsingOffsets) {
+    auto bytes = make_chip_callable(nullptr, 0, "orch", "x", 1, nullptr, nullptr, 0, "");
+    bytes.insert(bytes.begin(), 0);
+    EXPECT_THROW(CcuCallableArtifacts::capture(bytes.data() + 1, bytes.size() - 1), std::invalid_argument);
+    EXPECT_THROW(CcuCallableArtifacts::capture_unsized(bytes.data() + 1), std::invalid_argument);
+
+    bytes.erase(bytes.begin());
+    auto *callable = reinterpret_cast<ChipCallable *>(bytes.data());
+    callable->wire_version_and_flags_ = CHIP_CALLABLE_WIRE_VERSION - 1;
+    EXPECT_THROW(CcuCallableArtifacts::capture_unsized(bytes.data()), std::invalid_argument);
 }

@@ -45,7 +45,7 @@ def build_callable(platform, directory, orchestration, signature, kernels, extra
     )
     if pools:
         return build_hbg_callable(**program, pools=pools)
-    return ChipCallable.build(**program)
+    return ChipCallable.build(**program, platform=platform)
 
 
 def capture_config(directory, level=2):

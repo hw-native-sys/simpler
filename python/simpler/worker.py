@@ -81,6 +81,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     MAX_REGISTERED_CALLABLE_IDS,
     WorkerType,
     _CallArgumentSnapshot,
+    _chip_mailbox_layout,
     _ChipRun,
     _ChipRunCancelledBeforeLaunch,
     _CompletionCallbackThread,
@@ -109,6 +110,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _worker_host_mapped_region_import_onboard,
     _worker_host_mapped_region_import_sim,
     _worker_host_mapped_region_peek_cleanup_error,
+    _WseCallArgumentSnapshot,
     get_element_size,
     read_args_from_blob,
 )
@@ -463,9 +465,8 @@ _OFF_ARGS = (_OFF_PIPELINE_LEASE + _PIPELINE_LEASE_FMT.size + 7) & ~7
 assert _OFF_ARGS % 8 == 0, "_OFF_ARGS must be 8-aligned for Tensor.data"
 _OFF_TASK_CALLABLE_HASH = _OFF_ARGS
 _OFF_TASK_ARGS_BLOB = _OFF_TASK_CALLABLE_HASH + CALLABLE_HASH_DIGEST_BYTES
-# MAILBOX_ARGS_CAPACITY mirrors the C++ constexpr in worker_manager.h so the
-# Python reader can bounds-check incoming args blobs. Source-of-truth for the
-# constants on the right is the nanobind binding (cannot drift).
+# MAILBOX_ARGS_CAPACITY bounds inline blobs. Chip children get their argument
+# capacity and offsets together from _chip_mailbox_layout.
 # The parent resets the disposition word to NONE when it allocates an entry, so
 # a child never publishes it: staging reports VALIDATED_ONLY or NATIVE_PREPARED
 # and nothing else. Declared so the wire check below covers the whole enum.
@@ -2267,7 +2268,7 @@ def _mailbox_extent(shm: SharedMemory) -> int:
     """Bytes reachable from ``_mailbox_addr(shm)``.
 
     Read off the mapping rather than recomputed from the grant: the C++
-    registration checks the grant's entry table against this number, so a
+    registration checks the grant's entry table and argument slots against this number, so a
     size derived from the grant would make the check compare the claim with
     itself. ``shm.buf`` is the mapping ``_mailbox_addr`` takes its address
     from, so its length is the extent that address is good for.
@@ -3859,6 +3860,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             for index in range(MAILBOX_REQUEST_FRAMES)
         ]
         frame_addrs = [mailbox_addr + (1 + index) * MAILBOX_FRAME_SIZE for index in range(MAILBOX_REQUEST_FRAMES)]
+        _, args_capacity, args_offsets = _chip_mailbox_layout(granted_sets, chip_platform)
+        args_addrs = [mailbox_addr + offset for offset in args_offsets]
         entry_bufs = [
             buf[
                 MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * MAILBOX_RUN_ENTRY_STRIDE : MAILBOX_RUN_ENTRY_TABLE_OFFSET
@@ -4008,8 +4011,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         f"cid {cid} not prepared before task publication (register via _CTRL_REGISTER first)"
                     )
                 staged_config, staged_provenance = read_task_config(frame_buf, identity, digest)
-                # The args blob is the last thing read out of the frame, and the
-                # only thing that still needs it.
+                # The frame protects the args until read_args_from_blob has copied
+                # them, including when the blob follows the run-state table.
                 template_bytes = struct.unpack_from("Q", frame_buf, _OFF_CALLABLE)[0]
                 if template_bytes:
                     read_start = time.monotonic_ns() if _host_spans_active() else 0
@@ -4035,7 +4038,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             f"group_block={block} group_generation={image_generation} group_mapped={int(mapped)}",
                         )
                 else:
-                    args = read_args_from_blob(frame_addrs[frame_index] + _OFF_TASK_ARGS_BLOB, _MAILBOX_ARGS_CAPACITY)
+                    args = read_args_from_blob(args_addrs[frame_index], args_capacity)
                 staged = _StagedRun(
                     index=entry_index,
                     entry_buf=entry_buf,
@@ -4091,7 +4094,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if import_registry.host_mappings is not None:
                 import_registry.host_mappings.acquire(staged.identity, args)
             try:
-                chip_args = _materialize_chip_task_args(args, import_registry)
+                chip_args = _materialize_chip_task_args(args, import_registry, wse=chip_platform == "wsesim")
             except BaseException:
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
@@ -4873,7 +4876,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
 
     try:
         granted_sets = int(cw._run_slot_grant)
-        if granted_sets < 1 or mailbox_size(granted_sets) > len(buf):
+        if granted_sets < 1 or _chip_mailbox_layout(granted_sets, platform)[0] > len(buf):
             raise ValueError(f"invalid chip run-slot grant {granted_sets} for a {len(buf)}-byte mailbox")
     except Exception as e:
         _tb.print_exc()
@@ -9401,9 +9404,10 @@ class Worker:
             # forked children inherit the object.
             self._l3_bins = binaries
 
-            # Allocate chip mailboxes, sized the same way.
+            # Only chip mailboxes can have separate per-frame argument storage.
+            chip_bytes, _, _ = _chip_mailbox_layout(self._mailbox_granted_sets, platform)
             for i, _dev_id in enumerate(device_ids):
-                shm = SharedMemory(create=True, size=mailbox_bytes, name=_shm_name(self._shm_token, f"chip-{i}"))
+                shm = SharedMemory(create=True, size=chip_bytes, name=_shm_name(self._shm_token, f"chip-{i}"))
                 assert shm.buf is not None
                 _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
                 self._chip_shms.append(shm)
@@ -9698,7 +9702,14 @@ class Worker:
         if device_ids:
             _require_matching_pids(self._chip_shms, self._chip_pids, "chip")
             for shm, pid, granted_sets in zip(self._chip_shms, self._chip_pids, self._chip_run_resource_set_counts):
-                dw.add_next_level_worker(_native_mailbox_addr(dw, shm), _mailbox_extent(shm), pid, granted_sets, True)
+                dw.add_next_level_worker(
+                    _native_mailbox_addr(dw, shm),
+                    _mailbox_extent(shm),
+                    pid,
+                    granted_sets,
+                    True,
+                    self._config["platform"],
+                )
 
         # Register Worker children as NEXT_LEVEL (L4+)
         if self._next_level_shms and not hasattr(dw, "add_next_level_worker_at"):
@@ -16464,6 +16475,8 @@ class Worker:
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
             if self._local_program_for(callable) is not None:
                 raise ValueError("run-local storage requires direct submit")
+            if self._config.get("platform") == "wsesim":
+                raise NotImplementedError("wsesim does not support caller_stream for prepare_submission")
             self._validate_chip_submit_config(cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
@@ -17005,7 +17018,8 @@ class Worker:
             chip_args = self._materialize_l2_args(args)
             target = self._callable_registry.get(callable_id)
             directions = [target.sig(i) for i in range(target.sig_count)] if target is not None else []
-            values = _CallArgumentSnapshot(chip_args, directions)
+            snapshot = _WseCallArgumentSnapshot if self._config.get("platform") == "wsesim" else _CallArgumentSnapshot
+            values = snapshot(chip_args, directions)
             chip_args = values.args
             # A native entry can fail without returning a handle or release proof.
             # The existing safe-use retirement boundary also owns these call values.
@@ -17792,7 +17806,9 @@ class Worker:
         ``ChipStorageTaskArgs`` is not accepted here; this boundary requires address-free ``TaskArgs``.
         """
         registry = self._l2_import_registry()
-        return _materialize_chip_task_args(TaskArgs() if args is None else args, registry)
+        return _materialize_chip_task_args(
+            TaskArgs() if args is None else args, registry, wse=self._config.get("platform") == "wsesim"
+        )
 
     def _run_l2_materialized(self, callable_id: int, args, cfg) -> None:
         """Materialize an L2 leaf's tensor args and run the kernel to completion."""

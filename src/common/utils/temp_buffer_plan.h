@@ -13,7 +13,7 @@
 
 #include <cstddef>
 
-#include "task_args.h"
+#include "common/entry_arg_limits.h"
 #include "utils/retained_temp_bump.h"
 
 inline size_t packed_tensor_staging_bytes(const ChipTensor &tensor) {
@@ -49,7 +49,7 @@ inline size_t packed_tensor_staging_bytes(const ChipTensor &tensor) {
  * task_interface types; it needs only <cstddef>, and its unit test compiles
  * without the task_interface include path this header requires.
  */
-inline size_t packed_temp_bytes(const ChipStorageTaskArgs *orch_args) {
+inline size_t packed_temp_bytes(const PlatformChipArgs *orch_args) {
     size_t required = 0;
     for (int i = 0; i < orch_args->tensor_count(); i++) {
         required += packed_tensor_staging_bytes(orch_args->tensor(i));

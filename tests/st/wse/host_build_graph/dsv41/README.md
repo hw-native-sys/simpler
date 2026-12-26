@@ -24,7 +24,7 @@ The 24 unselected Cores have empty Core calendars.
 | IN | 16 | One split-key and one scale Tensor per token, read directly from their mapped SRAM owners |
 | Scalar | 15 | Eight Core IDs per 64-bit word, low byte first, in token and stripe order |
 
-The signature uses 151 of 256 slots. The compressed pool has one GM backing.
+The signature uses 151 slots. The compressed pool has one GM backing.
 The Host validates placement and SRAM bounds before upload. C1 also publishes
 the selected positions to ten attention readers per token. Candidate
 rescoring and the resident layer chain still use the multi-Device path below.

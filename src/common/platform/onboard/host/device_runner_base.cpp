@@ -3471,8 +3471,7 @@ int DeviceRunnerBase::register_callable_on_device(int32_t callable_id, rtStream_
 
 int DeviceRunnerBase::record_device_orch_callable(
     int32_t callable_id, uint64_t chip_buffer_hash, uint64_t aicore_image_hash, uint64_t chip_dev,
-    const void *orch_so_data, size_t orch_so_size, const char *func_name, const char *config_name,
-    std::vector<ArgDirection> signature
+    const ChipCallable &callable, std::vector<ArgDirection> signature
 ) {
     // The AICPU executor reserves `orch_so_table_[MAX_REGISTERED_CALLABLE_IDS]`
     // (declared in src/common/task_interface/callable_protocol.h) and indexes
@@ -3484,7 +3483,8 @@ int DeviceRunnerBase::record_device_orch_callable(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (orch_so_data == nullptr || orch_so_size == 0) {
+    const size_t orch_so_size = callable.binary_size();
+    if (orch_so_size == 0) {
         LOG_ERROR("record_device_orch_callable: empty orch SO for callable_id=%d", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -3497,7 +3497,7 @@ int DeviceRunnerBase::record_device_orch_callable(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    const uint64_t hash = simpler::common::utils::elf_build_id_64(orch_so_data, orch_so_size);
+    const uint64_t hash = simpler::common::utils::elf_build_id_64(callable.binary_data(), orch_so_size);
 
     if (next_callable_generation_ == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
     CallableState state;
@@ -3505,10 +3505,10 @@ int DeviceRunnerBase::record_device_orch_callable(
     state.hash = hash;
     state.chip_buffer_hash = chip_buffer_hash;
     state.aicore_image_hash = aicore_image_hash;
-    state.dev_orch_so_addr = chip_dev + offsetof(ChipCallable, storage_);
+    state.dev_orch_so_addr = chip_dev + callable.binary_data_offset();
     state.dev_orch_so_size = orch_so_size;
-    state.func_name = (func_name != nullptr) ? func_name : "";
-    state.config_name = (config_name != nullptr) ? config_name : "";
+    state.func_name = callable.func_name();
+    state.config_name = callable.config_name();
     state.signature = std::move(signature);
     const bool inserted = callables_.emplace(callable_id, std::move(state)).second;
     if (!inserted) {
@@ -3866,7 +3866,7 @@ int DeviceRunnerBase::bind_callable_to_runtime(
 
     // Per-run binding (tensor args, GM heap, SM alloc). host_orch_func_ptr is
     // non-null only on the hbg path; signature is the cached ChipCallable
-    // signature_[], plumbed end-to-end for per-tensor H2D/D2H direction
+    // signature(), plumbed end-to-end for per-tensor H2D/D2H direction
     // decisions in runtime_maker (trb consumes it for copy direction; hbg consumes it too, for
     // copy direction and for the caller device buffers a run declares it produces). Both stay
     // internal to the runner now — they are no longer returned to the c_api.

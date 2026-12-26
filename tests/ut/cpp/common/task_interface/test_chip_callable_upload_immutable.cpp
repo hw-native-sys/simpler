@@ -20,7 +20,7 @@
 // shared with the parent (sim).
 //
 // This test pins the contract: any compliant implementation must
-//   (1) compute total_size from header + max(binary_size, child_offset +
+//   (1) compute total_size from header + max(binary_end_in_storage, child_offset +
 //       binary_data_offset + binary_size over children),
 //   (2) leave the caller buffer bytewise identical after the call,
 //   (3) write each child's fix-up address to the scratch only.
@@ -38,6 +38,7 @@
 #include "callable.h"
 #include "chip_callable_layout.h"
 #include "utils/fnv1a_64.h"
+#include "wse/chip_arg_limits.h"
 
 namespace {
 
@@ -77,7 +78,7 @@ TEST(ChipCallableUploadImmutable, CallerBufferUnchangedAfterScratchFixup) {
 
     // Recompute total_size exactly as DeviceRunner::upload_chip_callable_buffer does.
     constexpr size_t kHeaderSize = offsetof(ChipCallable, storage_);
-    size_t storage_used = static_cast<size_t>(callable->binary_size());
+    size_t storage_used = callable->binary_end_in_storage();
     for (int32_t i = 0; i < callable->child_count(); ++i) {
         const CoreCallable &c = callable->child(i);
         size_t end = static_cast<size_t>(callable->child_offset(i)) + CoreCallable::binary_data_offset() +
@@ -123,6 +124,46 @@ TEST(ChipCallableUploadImmutable, CallerBufferUnchangedAfterScratchFixup) {
     }
 }
 
+TEST(ChipCallableUploadImmutable, SignatureBlockPrecedesOrchestrationAtFixedCapacity) {
+    const uint8_t orch[] = {0x7f, 'E', 'L', 'F'};
+    struct Layout {
+        int capacity;
+        int tensors;
+        int scalars;
+    };
+    constexpr Layout layouts[] = {
+        {CHIP_MAX_SIGNATURE_ARGS, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS},
+        {wse::ChipArgLimits::kMaxSignatureArgs, wse::ChipArgLimits::kMaxTensorArgs, wse::ChipArgLimits::kMaxScalarArgs}
+    };
+    for (const auto &[capacity, tensors, scalars] : layouts) {
+        SCOPED_TRACE(capacity);
+        const size_t signature_bytes = capacity * sizeof(ArgDirection);
+        for (bool full : {false, true}) {
+            const int scalar_count = full ? scalars : 1;
+            std::vector<ArgDirection> sig(full ? tensors : 0, ArgDirection::IN);
+            sig.insert(sig.end(), scalar_count, ArgDirection::SCALAR);
+            const int count = static_cast<int>(sig.size());
+            SCOPED_TRACE(count);
+            ASSERT_EQ(count, full ? capacity : 1);
+            const auto buf = make_chip_callable(
+                sig.data(), count, "orch", orch, sizeof(orch), nullptr, nullptr, 0, "", {}, capacity
+            );
+            const auto &callable = *reinterpret_cast<const ChipCallable *>(buf.data());
+            ASSERT_EQ(buf.size(), sizeof(ChipCallable) + signature_bytes + sizeof(orch));
+            EXPECT_EQ(callable.signature_capacity(), capacity);
+            EXPECT_EQ(callable.sig_count(), count);
+            EXPECT_EQ(callable.scalar_count(), scalar_count);
+            EXPECT_EQ(callable.sig(count - 1), ArgDirection::SCALAR);
+            EXPECT_EQ(static_cast<const void *>(callable.signature()), buf.data() + sizeof(ChipCallable));
+            EXPECT_EQ(std::memcmp(callable.signature(), sig.data(), count * sizeof(ArgDirection)), 0);
+            EXPECT_EQ(callable.binary_data_offset(), sizeof(ChipCallable) + signature_bytes);
+            EXPECT_EQ(callable.binary_data(), buf.data() + callable.binary_data_offset());
+            EXPECT_EQ(std::memcmp(callable.binary_data(), orch, sizeof(orch)), 0);
+            EXPECT_EQ(compute_chip_callable_layout(&callable).total_size, buf.size());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Each child's binary payload must land on its declared binary_align()
 // boundary from the start of ChipCallable, while keeping child_offset(i)
@@ -145,21 +186,24 @@ TEST(ChipCallableUploadImmutable, ChildBinaryOffsetsHonorPerChildAlignment) {
     const int32_t child_ids[4] = {0, 1, 2, 3};
     const uint8_t fake_orch_so[37] = {0x7f, 'E', 'L', 'F'};
 
-    const auto chip_buf = make_chip_callable(
-        nullptr, 0, "orch_fn", fake_orch_so, sizeof(fake_orch_so), child_ids, children, 4, "cfg_name"
-    );
-    const auto *callable = reinterpret_cast<const ChipCallable *>(chip_buf.data());
-    ASSERT_EQ(callable->child_count(), 4);
-    const uint32_t expected_aligns[4] = {CALLABLE_CHILD_ALIGN, 256, 64, 4096};
+    for (int capacity : {CHIP_MAX_SIGNATURE_ARGS, wse::ChipArgLimits::kMaxSignatureArgs}) {
+        SCOPED_TRACE(capacity);
+        const auto chip_buf = make_chip_callable(
+            nullptr, 0, "orch_fn", fake_orch_so, sizeof(fake_orch_so), child_ids, children, 4, "cfg_name", {}, capacity
+        );
+        const auto *callable = reinterpret_cast<const ChipCallable *>(chip_buf.data());
+        ASSERT_EQ(callable->child_count(), 4);
+        const uint32_t expected_aligns[4] = {CALLABLE_CHILD_ALIGN, 256, 64, 4096};
 
-    for (int32_t i = 0; i < callable->child_count(); ++i) {
-        const CoreCallable &child = callable->child(i);
-        EXPECT_EQ(child.binary_align(), expected_aligns[i]);
-        EXPECT_EQ(callable->child_offset(i) % CALLABLE_CHILD_ALIGN, 0u);
-        const size_t total_text_off =
-            offsetof(ChipCallable, storage_) + callable->child_offset(i) + CoreCallable::binary_data_offset();
-        EXPECT_EQ(total_text_off % expected_aligns[i], 0u)
-            << "child " << i << " total_text_off=" << total_text_off << " misaligned for align=" << expected_aligns[i];
+        for (int32_t i = 0; i < callable->child_count(); ++i) {
+            const CoreCallable &child = callable->child(i);
+            EXPECT_EQ(child.binary_align(), expected_aligns[i]);
+            EXPECT_EQ(callable->child_offset(i) % CALLABLE_CHILD_ALIGN, 0u);
+            const size_t total_text_off =
+                offsetof(ChipCallable, storage_) + callable->child_offset(i) + CoreCallable::binary_data_offset();
+            EXPECT_EQ(total_text_off % expected_aligns[i], 0u) << "child " << i << " total_text_off=" << total_text_off
+                                                               << " misaligned for align=" << expected_aligns[i];
+        }
     }
 }
 
@@ -232,7 +276,7 @@ TEST(ChipCallableImageHash, IgnoresOrchestrationBytes) {
     auto second = first;
     auto *second_callable = reinterpret_cast<ChipCallable *>(second.data());
     ASSERT_GT(second_callable->binary_size(), 0u);
-    second_callable->storage_[0] ^= 0xff;
+    second_callable->storage_[second_callable->signature_bytes()] ^= 0xff;
 
     const auto first_layout = compute_chip_callable_layout(reinterpret_cast<const ChipCallable *>(first.data()));
     const auto second_layout = compute_chip_callable_layout(second_callable);

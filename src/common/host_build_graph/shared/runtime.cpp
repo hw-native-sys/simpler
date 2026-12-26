@@ -71,7 +71,7 @@ Runtime::Runtime() {
 void *Runtime::get_gm_sm_ptr() const { return dev.gm_sm_ptr_; }
 const simpler::hbg::EntryArgsStorage &Runtime::get_orch_args() const { return *host_.orch_args_storage_; }
 void Runtime::set_gm_sm_ptr(void *p) { dev.gm_sm_ptr_ = p; }
-void Runtime::set_orch_args(const ChipStorageTaskArgs &args) {
+void Runtime::set_orch_args(const PlatformChipArgs &args) {
     host_.orch_args_storage_ = std::make_unique<simpler::hbg::EntryArgsStorage>(args);
 }
 

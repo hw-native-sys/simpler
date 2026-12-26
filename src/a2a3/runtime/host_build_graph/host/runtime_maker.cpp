@@ -1078,7 +1078,7 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     *out = CallableArtifacts{};
-    out->signature.assign(callable->signature_, callable->signature_ + callable->sig_count());
+    out->signature.assign(callable->signature(), callable->signature() + callable->sig_count());
 
     LOG_INFO("Registering %d kernel(s) in register_callable_impl", callable->child_count());
     if (upload_and_collect_child_addrs(
@@ -1101,11 +1101,6 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         LOG_ERROR("Orchestration SO binary is required for host orchestration");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-
-    out->orch_so_data = orch_so_binary;
-    out->orch_so_size = orch_so_size;
-    out->func_name = callable->func_name();
-    out->config_name = callable->config_name();
 
     // host_build_graph host-orch: dlopen the orchestration .so ON THE HOST and
     // resolve its entry symbol now. The handle is held across the prepared

@@ -1285,23 +1285,18 @@ public:
     /**
      * Stage a per-callable_id orchestration SO from the retained ChipCallable and
      * remember the supporting metadata (entry/config symbol names). The
-     * orchestration SO is the leading slice of ChipCallable::storage_ inside the
-     * retained chip buffer, whose hash is also how a bind reaches that
-     * callable's function tables.
+     * orchestration SO follows the fixed-capacity signature in the
+     * retained chip buffer.
      *
      * @param callable_id   Caller-stable id, must be in [0, MAX_REGISTERED_CALLABLE_IDS).
      * @param chip_buffer_hash  FNV-1a hash of the retained ChipCallable buffer.
      * @param chip_dev      Device GM address of the retained ChipCallable header.
-     * @param orch_so_data  Host pointer to orchestration SO bytes (owned by caller).
-     * @param orch_so_size  Size of orchestration SO in bytes.
-     * @param func_name     Entry symbol name (copied).
-     * @param config_name   Config symbol name (copied).
+     * @param callable    Host view of the same image, used for SO location, hash and symbol names.
      * @return 0 on success, negative on failure.
      */
     int record_device_orch_callable(
         int32_t callable_id, uint64_t chip_buffer_hash, uint64_t aicore_image_hash, uint64_t chip_dev,
-        const void *orch_so_data, size_t orch_so_size, const char *func_name, const char *config_name,
-        std::vector<ArgDirection> signature
+        const ChipCallable &callable, std::vector<ArgDirection> signature
     );
 
     /**

@@ -471,11 +471,13 @@ namespace {
 // a manager at all. The second is the one that matters for the memory — it runs
 // before the first write — and the first is what keeps a rejected worker from
 // occupying a worker_id.
-void validate_mailbox_region(const char *who, const void *mailbox, size_t mailbox_bytes, uint32_t granted_sets) {
+void validate_mailbox_region(
+    const char *who, const void *mailbox, size_t mailbox_bytes, uint32_t granted_sets, MailboxLayout layout = {}
+) {
     const std::string context(who);
     if (mailbox == nullptr) throw std::invalid_argument(context + ": null mailbox");
     if (granted_sets == 0) throw std::invalid_argument(context + ": invalid run-resource grant");
-    const size_t required = mailbox_size_for_grant(granted_sets);
+    const size_t required = layout.size_for_grant(granted_sets);
     if (required == 0) {
         throw std::invalid_argument(
             context + ": a run-resource grant of " + std::to_string(granted_sets) +
@@ -494,7 +496,7 @@ void validate_mailbox_region(const char *who, const void *mailbox, size_t mailbo
 
 LocalMailboxEndpoint::LocalMailboxEndpoint(
     int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-    bool supports_cohort_prepare, GroupTemplatePool *templates
+    bool supports_cohort_prepare, GroupTemplatePool *templates, MailboxLayout layout
 ) :
     mailbox_(mailbox),
     templates_(templates),
@@ -503,7 +505,8 @@ LocalMailboxEndpoint::LocalMailboxEndpoint(
     // Before the resize, and before the memset below reaches the last entry:
     // every one of those addresses comes from the grant, so the region has to be
     // known to contain them first.
-    validate_mailbox_region("LocalMailboxEndpoint", mailbox, mailbox_bytes, granted_sets);
+    validate_mailbox_region("LocalMailboxEndpoint", mailbox, mailbox_bytes, granted_sets, layout);
+    caps_.mailbox_layout = layout;
     // `M = granted + K`. The extra entries are what let a request be handed over
     // before a set is free: the entry exists from the moment the parent
     // publishes, and the run it names waits for a set without holding a frame.
@@ -1477,10 +1480,11 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     }
     const size_t blob_bytes = payload ? CTRL_SHM_NAME_BYTES + sizeof(GroupTemplateReference) :
                                         task_args_blob_size(state.args(dispatch.group_index));
-    if (blob_bytes > MAILBOX_ARGS_CAPACITY) {
+    const size_t capacity = payload ? MAILBOX_ARGS_CAPACITY : caps_.mailbox_layout.args_capacity;
+    if (blob_bytes > capacity) {
         throw std::runtime_error(
             "args blob exceeds mailbox capacity: need " + std::to_string(blob_bytes) + ", capacity " +
-            std::to_string(MAILBOX_ARGS_CAPACITY)
+            std::to_string(capacity)
         );
     }
 
@@ -1581,13 +1585,14 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         static_cast<size_t>(CALLABLE_HASH_DIGEST_SIZE)
     );
 
-    uint8_t *blob = reinterpret_cast<uint8_t *>(frame + MAILBOX_OFF_TASK_ARGS_BLOB);
     if (payload) {
+        auto *blob = reinterpret_cast<uint8_t *>(frame + MAILBOX_OFF_TASK_ARGS_BLOB);
         std::memset(blob, 0, CTRL_SHM_NAME_BYTES);
         std::memcpy(blob, payload->name().data(), payload->name().size());
         std::memcpy(blob + CTRL_SHM_NAME_BYTES, &payload->image, sizeof(payload->image));
     } else {
-        write_blob(blob, state.args(dispatch.group_index));
+        const auto offset = caps_.mailbox_layout.args_offset(granted_sets_, frame_index);
+        write_blob(reinterpret_cast<uint8_t *>(mbox() + offset), state.args(dispatch.group_index));
     }
 
     const uint64_t frame_generation = next_frame_generation_++;
@@ -2131,22 +2136,23 @@ bool LocalMailboxEndpoint::report_submission_error(const WorkerDispatch &dispatc
 // =============================================================================
 
 void WorkerManager::add_next_level(
-    void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets, bool supports_cohort_prepare
+    void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets, bool supports_cohort_prepare,
+    MailboxLayout layout
 ) {
     add_next_level_at(
         static_cast<int32_t>(next_level_entries_.size()), mailbox, mailbox_bytes, child_pid, granted_sets,
-        supports_cohort_prepare
+        supports_cohort_prepare, layout
     );
 }
 
 void WorkerManager::add_next_level_at(
     int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-    bool supports_cohort_prepare
+    bool supports_cohort_prepare, MailboxLayout layout
 ) {
     if (worker_id < 0) throw std::invalid_argument("WorkerManager::add_next_level_at: negative worker_id");
-    validate_mailbox_region("WorkerManager::add_next_level_at", mailbox, mailbox_bytes, granted_sets);
+    validate_mailbox_region("WorkerManager::add_next_level_at", mailbox, mailbox_bytes, granted_sets, layout);
     next_level_entries_.push_back(
-        LocalNextLevelEntry{worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare}
+        LocalNextLevelEntry{worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare, layout}
     );
 }
 
@@ -2200,7 +2206,7 @@ void WorkerManager::start(
             auto wt = std::make_unique<WorkerThread>();
             auto endpoint = std::make_unique<LocalMailboxEndpoint>(
                 entry.worker_id, entry.mailbox, entry.mailbox_bytes, entry.child_pid, entry.granted_sets,
-                entry.supports_cohort_prepare, templates_
+                entry.supports_cohort_prepare, templates_, entry.layout
             );
             wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
             wt->set_on_ended(on_ended);

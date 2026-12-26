@@ -1205,6 +1205,7 @@ static int record_callable_on_runner(
 ) {
     *needs_aicpu_register = false;
     const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    if (const int rc = validate_kernel_callable_header(chip_callable); rc != 0) return rc;
     const bool disable_pgo = chip_callable->calendar_pgo_disabled();
     if (disable_pgo && !simpler_callable_calendar_pgo_opt_out_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     CallableArtifacts artifacts;
@@ -1223,8 +1224,8 @@ static int record_callable_on_runner(
         }
     });
 
-    // hbg's register_callable_impl populates host_dlopen_handle; trb's leaves
-    // it null and fills orch_so_data + func_name/config_name.
+    // HBG resolves the SO on the host. Device orchestration resolves it
+    // from the retained ChipCallable image.
     if (artifacts.host_dlopen_handle != nullptr) {
         rc = runner->record_host_orch_callable(
             callable_id, artifacts.chip_buffer_hash, artifacts.aicore_image_hash, artifacts.host_dlopen_handle,
@@ -1237,8 +1238,7 @@ static int record_callable_on_runner(
     }
 
     rc = runner->record_device_orch_callable(
-        callable_id, artifacts.chip_buffer_hash, artifacts.aicore_image_hash, artifacts.chip_buffer_dev,
-        artifacts.orch_so_data, artifacts.orch_so_size, artifacts.func_name.c_str(), artifacts.config_name.c_str(),
+        callable_id, artifacts.chip_buffer_hash, artifacts.aicore_image_hash, artifacts.chip_buffer_dev, *chip_callable,
         std::move(artifacts.signature)
     );
     if (rc != 0) return rc;

@@ -14,7 +14,44 @@ import textwrap
 from multiprocessing.shared_memory import SharedMemory
 
 import pytest
+import simpler.worker as worker_mod
 from simpler.worker import _OFF_SHUTDOWN, _mailbox_addr, _mailbox_extent, _mailbox_load_i32, _Worker, mailbox_size
+from simpler.wse import chip_arg_limits as limits
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim", "a5", "a5sim", "a6"])
+def test_chip_mailbox_uses_inline_args(platform):
+    size, capacity, offsets = worker_mod._chip_mailbox_layout(2, platform)
+    assert size == mailbox_size(2)
+    assert capacity == worker_mod.MAILBOX_ARGS_CAPACITY
+    assert list(offsets) == [
+        (i + 1) * worker_mod.MAILBOX_FRAME_SIZE + worker_mod._OFF_TASK_ARGS_BLOB
+        for i in range(worker_mod.MAILBOX_REQUEST_FRAMES)
+    ]
+
+
+def test_wse_chip_mailbox_reserves_one_blob_per_request_frame():
+    grant = 2
+    size, capacity, offsets = worker_mod._chip_mailbox_layout(grant, "wsesim")
+    # Two int32 counts, 168-byte Tensor descriptors and uint64 scalar values.
+    assert capacity == 8 + 168 * limits.MAX_TENSOR_ARGS + 8 * limits.MAX_SCALAR_ARGS
+    assert len(offsets) == worker_mod.MAILBOX_REQUEST_FRAMES
+    assert list(offsets) == [mailbox_size(grant) + i * capacity for i in range(len(offsets))]
+    assert offsets[-1] + capacity == size
+    # The child can grant fewer slots than the parent requested.
+    assert size <= worker_mod._chip_mailbox_layout(grant + 1, "wsesim")[0]
+    original = SharedMemory(create=True, size=size)
+    native = _Worker(3, 65536)
+    try:
+        address = native._map_mailbox(original._fd, size)
+        with pytest.raises(ValueError, match="mailbox bytes"):
+            native.add_next_level_worker(address, size - 1, -1, grant, True, "wsesim")
+        native.add_next_level_worker(address, size, -1, grant, True, "wsesim")
+        native.init()
+    finally:
+        native.close()
+        original.close()
+        original.unlink()
 
 
 def test_dynamic_registration_leaves_no_child_cleanup(tmp_path):
