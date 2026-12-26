@@ -214,7 +214,12 @@ class Producer:
             raise ValueError("Window initial records or ordered writes changed")
         query = front["outputs"]["query"]
         targets, tables = front["delivery"]["query"]
-        if not (len(targets) == len(tables) == len(front["cache"]["slots"]) == len(front["cache"]["tables"]) == 80):
+        if not (
+            len(targets) == 80
+            and tuple(map(len, front["outputs"]["window"]["windows"])) == (20,) * 4
+            and len(front["cache"]["tables"]) == 120
+            and tuple(map(len, tables)) == (30,) * 4
+        ):
             raise ValueError("incomplete Query or Window delivery")
         for rank, target in enumerate(targets):
             child = rank % 4

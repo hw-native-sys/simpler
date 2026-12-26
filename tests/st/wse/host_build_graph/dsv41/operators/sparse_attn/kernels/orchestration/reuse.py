@@ -24,7 +24,17 @@ from .....common.topology import scope_placement
 from ....retrieval.kernels.orchestration.cache import reserve_pool
 from . import paged
 from .deploy import compact_rows
-from .layout import DYNAMIC_COUNTS, GATHERED_O, MASK_BYTES, PAIR_BYTES, QUERY, REUSE, SINK_BYTES, WORKSPACE_BYTES
+from .layout import (
+    DYNAMIC_COUNTS,
+    GATHERED_O,
+    MASK_BYTES,
+    PAIR_BYTES,
+    PARTIAL_O,
+    QUERY,
+    REUSE,
+    SINK_BYTES,
+    WORKSPACE_BYTES,
+)
 
 HEADER_BYTES = SELECTION * 4
 LOCAL_SEGMENT = 0
@@ -416,6 +426,8 @@ def _plan(batch, inputs, devices, cores, sel, table, fixed):
                     end=end,
                     visible=positions,
                     query=q,
+                    resident_query=q,
+                    remote_window=w if remote else None,
                     window=w,
                     rank=page_sites.get(site),
                     metadata=(int(q is not None), int(q is not None), 1, words, 0, n, role, sel.form),
@@ -567,7 +579,7 @@ def _store_window(plan, extra, static, allocate, unused):
     return window.tensor
 
 
-def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, fixed):
+def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, fixed):  # noqa: PLR0912
     source, slots, sink, table, sel = _inputs(batch, inputs, devices, memories, initialized)
     plans, rows, sizes, roles = _plan(batch, inputs, devices, cores, sel, table, fixed)
     if "page_bindings" in inputs and source.producer is not None:
@@ -650,14 +662,14 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, f
         endpoints["selection"], ids = _selection_operand(
             batch, source, cleanup, memories, sel, inputs, key, site, roots, count
         )
-        other = t, 1 - h, lane
-        other_core = rows[child][10 * (t % 2) + 5 * (1 - h) + lane]
-        destination = spaces[other] + plans[other]["extra"]
-        paired = batch.view(
-            destination.tensor((count, 320), DataType.UINT8), address=destination, child=child, core=other_core
-        )
+        if not (role & 128):
+            start = (role >> 8) & 1023
+            root_count = form == TOKEN_ROOT and start == 0
+            skip = 1 if root_count else 0
+            sel_off = 0 if form == LOCAL_SEGMENT else 4 * (start + 1 - skip)
+            plan["remote_selection"] = (ids, sel_off, 4 * (count + skip), PARTIAL_O)
         directory = field(extra, (PAIR_BYTES,))
-        prepare_sram_peers(batch, name=f"attention.reuse{key}", sources=(ids, paired), targets=(directory,))
+        prepare_sram_peers(batch, name=f"attention.reuse{key}", sources=(ids,), targets=(directory,))
         initialized.append(directory)
         endpoints["directory"] = _endpoint(directory)
     return paged.PagedFields(rows, frames, cleanup, spaces, plans, roles, source.homes, source)

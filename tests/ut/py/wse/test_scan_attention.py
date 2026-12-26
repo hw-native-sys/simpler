@@ -24,6 +24,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import 
     assert_scan_attention_graph,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, invocation, unpack
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import _layer_groups
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import ReplicaImage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, pack_core_list
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
@@ -665,13 +666,13 @@ def test_full_assignment_rejects_cheaper_unselected_slot_and_cycles():
 
 
 def _layer_capture(child=0, active=2, query_kernel=17) -> tuple[dict, dict, dict]:
-    """Four-PE launch rows and direct task edges from the 22/416 and 21/408 dispatches."""
+    """Four-PE launch rows and direct task edges from the 22/436 and 21/428 dispatches."""
     full = tuple(range(30))
     dense, kv = full[:20], full[20:]
     query = (0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17)
     orders = {
         201: dense,
-        229: kv,
+        229: dense + kv,
         18: kv,
         20: kv[:8],
         61: dense,
@@ -696,10 +697,11 @@ def _layer_capture(child=0, active=2, query_kernel=17) -> tuple[dict, dict, dict
         (201, 229),
         (229, 18),
         (18, 20),
+        (229, 61),
         (201, 61),
         (201, 131),
         (61, 131),
-        (201, 1),
+        (229, 1),
         (131, 1),
         (1, 14),
         (14, 226),
@@ -761,7 +763,7 @@ def _link(graph, ids, source, target):
 def test_layer_roles(child, active):
     layer, ids, orders = _layer_capture(child, active, 137 if child % 2 else 17)
     assert len(layer["tasks"]) == (21 if child else 22)
-    assert sum(t["block_num"] for t in layer["tasks"]) == (406 if child else 414) + active
+    assert sum(t["block_num"] for t in layer["tasks"]) == (426 if child else 434) + active
     assert assert_layer_graph(layer, child, active) == ids
     assert assert_layer_graph(layer, child, active, orders=orders) == ids
 
@@ -864,6 +866,20 @@ def test_layer_requires_direct_explicit_producers(source, target, mutation):
         assert_layer_graph(layer, 1, 2, orders=orders)
 
 
+def test_wo_input_barrier_covers_all_attention_producers():
+    devices = (2, 0, 3, 1)
+    orders = {device: _layer_capture(child, 30)[2] for child, device in enumerate(devices)}
+    binding = SimpleNamespace(
+        device_ids=devices, bindings=SimpleNamespace(records={}), scan_audit={"scan_rounds": [0] * 8}
+    )
+    groups = _layer_groups(binding, orders)
+    assert [key for key in groups if key[0] == 26] == [(26, device, 0) for device in devices]
+    for device in devices:
+        members, rounds = groups[26, device, 0]
+        assert rounds == 1 and len(members) == 16 * 4
+        assert members == {(device, core, pe) for core in orders[device][26] for pe in range(4)}
+
+
 def test_layer_reuse_follows_core_intersections():
     layer, ids, orders = _layer_capture()
     assert assert_layer_graph(layer, 0, 2, orders=orders) == ids
@@ -888,7 +904,7 @@ def test_layer_invocation_checks_every_dispatch_without_barrier_capture(tmp_path
     previous, current = object(), object()
     worker = object()
     run = 2 if replay else 1
-    graphs = [_layer_capture(child) for child in range(4)]
+    graphs = [_layer_capture(child, 30) for child in range(4)]
     for child, (layer, _, _) in enumerate(graphs):
         folder = path / f"rank{child}" / f"d{run - 1}"
         folder.mkdir(parents=True)
@@ -913,7 +929,7 @@ def test_layer_invocation_checks_every_dispatch_without_barrier_capture(tmp_path
         return [orders[role] for _, _, orders in graphs]
 
     sites = {
-        (2 * child + block, 14): SimpleNamespace(child=child, core=core)
+        (30 * child + block, 14): SimpleNamespace(child=child, core=core)
         for child, row in enumerate(rows("post"))
         for block, core in enumerate(row)
     }

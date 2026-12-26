@@ -44,7 +44,7 @@ SUM on child 0. Each source binding retains the actual producer address.
 
 The remapped `single_page` regression swaps owners 114 and 115, 0 and 1,
 and 2 and 34. The latest record lands on child 3, Core 25. Five replicas
-receive K records from another Device through directly visible SRAM. The test checks each replica, the
+receive K records from another Device through AllToAllV. The test checks each replica, the
 actual K64 inputs, the probe's live source ranges and the full reference.
 The distributed path calls the shared K record writer inside K62. It delivers each
 68-byte source once per receiver to the two local formats and drains before the probe.
@@ -55,9 +55,10 @@ synchronizes before probing. Each probe observes eight ordered groups of four
 spans with widths 64, 4, 64 and 4 bytes. The optional Scan waits for both the
 probe and the Q and Weight projections in the same invocation.
 
-Each probe's directory and its remote record tables remain protected through
-completion. Replacing even one byte of either table after completion invalidates
-the prepared invocation before replay.
+K62 uses two rank-local AllToAllV plans. The first delivers any records needed
+by remote writers. The second sends 32 cache fragments to the probe's 1,088-byte
+result. The placement audit checks each source and destination SRAM offset,
+fragment size, receiver counter and expected remote byte count.
 
 ## Outputs
 

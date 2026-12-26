@@ -31,6 +31,11 @@ from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload as
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
 from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import (
+    GATHERED_O,
+    OUTPUT,
+    WORKSPACE_BYTES,
+)
 
 
 @contextmanager
@@ -57,7 +62,7 @@ def measure_initialization(path, *, pool):
         ends[row["core"]] = row["offset"] + row["nbytes"]
 
 
-def invoke(worker, submit, config, devices, kernels, *, timeout):
+def invoke(worker, submit, config, devices, kernels, *, timeout, exchange=False):
     """Require exactly one completion wait on each submitted Run."""
     work = Path(config.output_prefix)
     config.enable_dep_gen = True
@@ -89,7 +94,7 @@ def invoke(worker, submit, config, devices, kernels, *, timeout):
     assert counts["runs"] == counts["next_level"] == 1 and counts["dispatches"] == 4
     assert counts["ordered_devices"] == list(devices)
     assert counts["by_kernel"] == {
-        str(k): dict(role="compute", tasks=4, blocks=120 if k == 138 else 80) for k in kernels
+        str(k): dict(role="compute", tasks=4, blocks=120 if k == 138 or exchange else 80) for k in kernels
     }
     for path in work.rglob("dispatch_identity.json"):
         actual = json.loads(path.read_bytes())
@@ -116,7 +121,8 @@ def _physical(worker, tensor, device, core):
 
 
 def _directory(worker, endpoint, sources):
-    raw = read(worker, endpoint, "u1", (80,)).tobytes()
+    assert endpoint.nbytes == 40 * len(sources)
+    raw = read(worker, endpoint, "u1", (endpoint.nbytes,)).tobytes()
     for rank, source in enumerate(sources):
         assert struct.unpack_from("<QQQIIII", raw, rank * 40) == (
             source.address.base,
@@ -140,15 +146,34 @@ def poison_records(worker, binding, upload):
             upload(worker, fields["count"].address, b"\xff" * 4)
 
 
+def _check_scan_windows(scan, child, task):
+    """Resolve every generated Scan field against the windows actually submitted."""
+    windows = scan.reindex_tasks[child]
+    for index in range(120):
+        assert task.tensor(index) == windows.tensor(index) and task.tag(index) == windows.tag(index)
+    record = scan.reindex_abi.records["scan"][child]
+    source = scan.task_args[child]
+    assert len(record["tensors"]) == source.tensor_count()
+    for i, field in enumerate(record["tensors"]):
+        tensor = source.tensor(i)
+        base, size = native_span(task.tensor(field["window"]))
+        address, extent = native_span(tensor)
+        assert address == base + field["offset"] and field["offset"] + extent <= size
+        assert field["shapes"] == list(tensor.shapes) and field["strides"] == list(tensor.strides)
+        assert field["dtype"] == tensor.dtype and field["tag"] == source.tag(i).value
+    assert record["scalars"] == [int(source.scalar(i)) for i in range(source.scalar_count())]
+    check_scan_args(scan, child, source)
+
+
 def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
     """Resolve the real compact ABI, including paired selection and KV delivery."""
     devices = binding["device_ids"]
-    first, scalar = (150, 3) if scan is not None else (0, 0)
+    first, scalar = (120, 0) if scan is not None else (0, 0)
     owners = inputs.get("scope_owners", range(120))
     for child, task in enumerate(args):
         assert task.tensor_count() == first + 81 and task.scalar_count() == scalar + 19
         if scan is not None:
-            check_scan_args(scan, child, task)
+            _check_scan_windows(scan, child, task)
         assert int(task.scalar(scalar)) == child and int(task.scalar(scalar + 1)) == 2
         assert [int(task.scalar(scalar + 2 + i)) for i in range(4)] == list(devices)
         assert task.tensor(first + 80) == binding["plans"].pool[child]
@@ -166,10 +191,13 @@ def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
             assert task.tag(index) == TensorArgType.INOUT
             assert all(task.tag(index + i) == TensorArgType.INPUT for i in (1, 2, 3))
             address, size = _physical(worker, work, device, core)
-            assert _physical(worker, query, device, core) == (address + 64, 65536)
-            assert query.dtype == DataType.BFLOAT16.value
-            _physical(worker, window, device, core)
-            _physical(worker, pages, device, core)
+            if not binding["exchange"]:
+                assert _physical(worker, query, device, core) == (address + 64, 65536)
+                assert query.dtype == DataType.BFLOAT16.value
+                _physical(worker, window, device, core)
+                _physical(worker, pages, device, core)
+            elif not lane:
+                _physical(worker, window, device, core)
             base = binding["allocations"][child][local]
             assert address == base.base and size == base.nbytes
             ep = binding["endpoints"][key]
@@ -181,7 +209,7 @@ def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
             active = bool(roles & (1 << local))
             receiver = bool(flags & 4)
             mask = 0 if active and scan is not None else 512
-            end = 197312 if lane else 262848
+            end = GATHERED_O if lane else WORKSPACE_BYTES
             extra = end + 128 + mask
             expected = extra
             n = len(ids[t])
@@ -198,11 +226,10 @@ def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
                     count = int(meta[3])
                     np.testing.assert_array_equal(read(worker, ep["pages"], "<u4", (count,)), inputs["table"][:count])
                     assert ep["directory"].address.base == address + extra
-                    paired = binding["endpoints"][t, 1 - h, lane]["records"]
-                    _directory(worker, ep["directory"], (ep["selection"], paired))
+                    _directory(worker, ep["directory"], (ep["selection"],))
                     if int(meta[7]) == 0:
                         np.testing.assert_array_equal(read(worker, ep["selection"], "<i4", (cap,)), selected)
-                    expected += 80
+                    expected += 40
                 if active:
                     assert ep["records"].address.base == address + expected
                     assert ep["records"].nbytes == 320 * cap
@@ -215,7 +242,7 @@ def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
                 assert int(meta[5]) or not len(selected)
             else:
                 assert not active and not receiver and int(meta[5]) == 128
-                assert binding.output_endpoints[2 * t + h].address.base == address + 230080
+                assert binding.output_endpoints[2 * t + h].address.base == address + OUTPUT
                 expected += 512
             with worker._fixed_memory_lock:
                 buffer, origin, offset, reserved = worker._fixed_allocations[base.identity]
@@ -237,18 +264,19 @@ def _read(worker, base, size):
 
 def check_scan_args(scan, child, task):
     source = scan.task_args[child]
-    assert source.tensor_count() == 150 and source.scalar_count() == 3
-    for i in range(150):
+    assert source.tensor_count() == 180 and source.scalar_count() == 7
+    for i in range(180):
         assert task.tensor(i) == source.tensor(i) and task.tag(i) == source.tag(i)
-    for i in range(3):
+    for i in range(7):
         assert task.scalar(i) == source.scalar(i)
+    assert tuple(int(task.scalar(i)) for i in range(3, 7)) == tuple(scan.device_ids)
     for local in range(30):
         core = int(task.scalar(local // 12)) >> (5 * (local % 12)) & 31
         arena = scan.arenas[2 * child + local // 15, local % 15]
         assert (arena.child, arena.core, arena.device_id) == (child, core, scan.device_ids[child])
-        assert native_span(task.tensor(5 * local)) == (arena.address.base, arena.nbytes)
-        for field in range(5):
-            _physical(scan.batch.worker, task.tensor(5 * local + field), scan.device_ids[child], core)
+        assert native_span(task.tensor(6 * local)) == (arena.address.base, arena.nbytes)
+        for field in range(6):
+            _physical(scan.batch.worker, task.tensor(6 * local + field), scan.device_ids[child], core)
 
 
 def _targets(scan, token):

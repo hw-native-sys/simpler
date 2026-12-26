@@ -41,7 +41,7 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None, c2_reuse_mla=Fa
         extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         build_dir=str(build_dir),
     )
-    return [(134, CoreCallable.build(signature=CORE_FIELDS + [D.SCALAR] * 7, binary=incore))]
+    return [(134, CoreCallable.build(signature=CORE_FIELDS + [D.SCALAR] * 2, binary=incore))]
 
 
 def _build(work_dir, pto_isa_root, name, signature, *, c2_reuse_mla=False):

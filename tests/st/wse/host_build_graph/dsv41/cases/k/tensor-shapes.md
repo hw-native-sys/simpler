@@ -28,9 +28,10 @@ preserve explicit placements or select eight Cores from that child's
 thirty Cores using live input and replica traffic. One local Group
 covers all 32 PEs in rank and PE order. X has 1–8 valid rows padded with zeros to `[128,64]`. WK has
 shape `[128,64]`. The projection generates FP32 `[128,128]` partials.
-Each lane reduces 32 columns of each live row in increasing rank order
-and delivers the reduced rows only to the result owner. A reducer keeps
-its own row in place. All eight members participate in the synchronization.
+The eight Cores use three cumulative arrival and target pairs and one Group barrier.
+Each source places its live 512-byte rows at the corresponding row
+owners through AllToAllV. Each PE reduces its 32 columns in increasing
+rank order and the second exchange assembles the rows on the result owner.
 The postprocessing kernel loads each gamma slice once for all live rows.
 Mode 2 skips the Hadamard matrix upload.
 
@@ -68,9 +69,9 @@ The C2 writeback case separately checks direct RoPE midpoints.
 ## Cache publication
 
 For cache-bound launches, the final Block barrier joins four record
-writers on the result owner. The full layer uses a fourth Group
-rendezvous before every K Core reads its 68-byte source record and
-writes both layouts locally. The fifth rendezvous retires these writes.
+writers on the result owner. It sends the 68-byte records for all
+live rows to the seven other Cores through a third AllToAllV. A local
+Block barrier publishes the received records before both layouts are written.
 Independent cache callers supply their own replica placements. A native
 exchange in the same graph brings each row's 64 code bytes and four
 E8M0 bytes to every replica once. A receiving PE stores both layouts

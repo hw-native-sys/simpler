@@ -72,8 +72,8 @@ U8 [p,320] home view of the GM pool. Only child zero writes the four
 scheduled rows. Generated stage descriptors preserve the original data
 types, strides, physical offsets and access directions.
 
-The default layer has 85 Tasks and 1640 Blocks across four Devices.
-MLA accounts for 40 Tasks and 736 Blocks. K61 reads each of the 80 local
+The default layer has 85 Tasks and 1832 Blocks across four Devices.
+MLA accounts for 40 Tasks and 816 Blocks. K61 reads each of the 80 local
 normalized X shards and writes the four compressed pool rows, the eight
 state outputs and eight BF16 [4,64] K input prefixes. K132 reads each
 prefix with its own static zero tail, starting at logical cache position
@@ -86,27 +86,21 @@ BF16 [8,32] matrix. Each of 64 K130 projection Blocks uses the local
 K226 replica with U8 [8,1280] codes and U8 [8,40] scales. K130 postprocessing
 combines 256-byte FP32 half-heads in logical order at the active stripe sites.
 Each consumer reads its U8 [1,2176] record and one BF16 [1,32] weight row
-locally. Empty stripes have no projected payload. The count of active
-postprocessing Blocks depends on the actual visible rows.
+locally. All 120 Cores participate in the K130 Post exchange. Cores without an
+active stripe send their shards and skip postprocessing.
 
 ## Scan and paged attention
 
 One grouped invocation covers all four Devices. Each Device runs 30
 four-PE Scan Blocks followed by 20 four-PE attention Blocks. K138 takes
 the actual K and Post dependencies. K134 requires both the K138 TaskId
-and the completed Query and Window deliveries. Its single Group 2 round
-publishes the sixteen BF16 outputs before WO reads them.
+and the completed Query and Window deliveries. The initial Group 2 barrier covers 80 Cores by default. When a source
+falls outside that placement, ten additional Blocks per Device join the
+exchange and return after sending. K26 uses Group 1 across all 64 WO input Cores. Its entry barrier
+orders the sixteen BF16 roots on all four Devices before any head read.
 WO through FFN accounts for 20 Tasks and 464 Blocks.
 
-K138 enters Group 4 on all 480 PEs before the first remote index read.
-Child 0 depends on K132. Other Devices can enter the barrier earlier.
-The delayed-writer regression holds Core 7 after K132 shares the records
-from Core 0. Its four PEs rendezvous locally before writing their replica.
-The trace must show K132 completing before the first Scan barrier release.
-The test also compares all split codes, scales and combined records against
-the four source rows at each of the eight physical destinations.
-
-Each child decodes 150 Scan Tensors and three physical row words from
+Each child decodes 180 Scan Tensors, three physical row words and four Device IDs from
 the [Scan contract](../../common/tensor-shapes.md#retrieval-scan-and-selection).
 The attention descriptor contains 80 workspace, Query, Window and page
 views plus this child's home view. Its nineteen scalars give the child,
@@ -120,11 +114,8 @@ IDs at the eight original physical roots. The selection owner can also
 read the first segment for attention. K134 resolves each selected ID
 through its local page prefix, reads one 320-byte physical record and
 writes it to both halves. Empty segments read no IDs or records. A
-remote primary gathers only its own valid ID interval. Groups 0 and 1
-synchronize the active pairs on each Device after Scan retires. Each token
-half reduces on its own five Cores in rank order 0 through 4. Local Groups
-8 through 11 each execute 19 rounds. All 320 FA PEs join Group 2 once
-for output publication.
+remote primary gathers only its own valid ID interval. Each primary sends selected KV records to its partner using WSE collectives
+with a private arrival and target pair. The initial Group 2 includes empty lanes. Mathematical rank order remains 0 through 4.
 See [attention storage](../../sparse_attn/tensor-shapes.md#device-storage-and-arithmetic).
 
 K138 uses the current selection length for every tile in its six radix

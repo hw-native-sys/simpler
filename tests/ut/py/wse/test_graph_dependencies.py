@@ -65,7 +65,7 @@ def captured_graph(tmp_path):
         edges = [
             {"pred": ids[pred], "succ": ids[succ], "source": source, "arg": -1}
             for pred, succ, source in (
-                ("norm", "projection", "explicit"),
+                ("hidden", "projection", "explicit"),
                 ("norm", "hidden", "explicit"),
                 ("hidden", "kv", "explicit"),
                 ("projection", "qa", "explicit"),

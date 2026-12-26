@@ -7,30 +7,30 @@ the 80 actual projection Cores in canonical physical order. The other 40 Cores h
 Each K64 logical rank owns one BF16 [8,64] activation and BF16 [64,512] weight matrix. A Host
 activation is initialized in place. A resident HC input names the completed publication, or
 the actual pending normalization operand of the same graph. Displaced completed inputs use a
-bounded indexed gather into local SRAM before projection. All registered sources stay live
+rank-local AllToAllV plan with per-batch landing storage. All registered sources stay live
 until consumption drains.
 
 Each PE keeps its N128 partition through eight N16 Cube blocks. A single Shared load and TMOV
-supply X to all four PEs. After a Group drain, each row owner reduces four N32 chunks per PE
+supply X to all four PEs. After local projection, each row owner reduces four N32 chunks per PE
 in projection rank order 0 through 79. All 128 N32 sums land directly in their final FP32 rows.
-Only these eight receivers hold a reduction table and, for normalization, gamma.
+All Cores hold their own send lists. Only the eight receivers reserve a per-batch
+80 × 2048-byte FP32 landing region and, for normalization, gamma.
+Deployment initializes both notification words per phase. Each invocation uses one input Group barrier.
 
 ## Standalone and cache outputs
 
 Each PE rounds its projected N128 to BF16 RNE, sums squares and combines four partial sums in
 column order using masked shared TMOV. The device RMS uses epsilon 1e-6. The original independent
-precision reference is described below. Each row owner writes one BF16 [1,512] row.
-The second Group drain protects projection reads before any workspace reuse.
-Both standalone normalization and resident projection use two rounds per batch.
-With a second batch the same invocation retains the FP32 rows of both batches
-on their eight receivers. All other projection ranks reuse private partials after the Group drain.
+precision reference is described below. Each row owner writes its own slice of BF16 [8,512].
+Standard WSE collectives deliver the missing rows to each replica.
+Projection-only cases omit this phase. The eight receivers retain separate FP32
+rows for both batches. The other ranks may reuse partials after local source completion.
 
 For cache writes the eight row owners share the K input sites. PE0 computes the original
 32 by 16 normalization reduction for its entire row. Four PEs then encode a 320-byte GM record
-using the prevalidated page slot. PE3 rotates the final 64 channels. Each K receiver reads
-one unrotated BF16 N64 slice from every normalized row into its padded input. The final Group
-drain precedes K132. The `k_prefix0` and `k_prefix1` views point to separate K inputs for the
-two batches of a cross-page invocation.
+using the prevalidated page slot. PE3 rotates the final 64 channels. Each row owner sends
+one unrotated BF16 N64 slice into each K receiver's padded input. The completion
+edge precedes K132. Separate prefix allocations preserve both batches of a cross-page invocation.
 
 The following views are observed on the standalone normalization cases. Two-batch cases observe
 both sets using suffixes `_0` and `_1`.

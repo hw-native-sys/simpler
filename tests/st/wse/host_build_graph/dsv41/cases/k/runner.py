@@ -9,7 +9,6 @@
 
 import json
 import os
-import struct
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import c
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.k import pipeline_case
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache
+from tests.st.wse.host_build_graph.dsv41.common import collective_reqs as reqs
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
@@ -131,7 +131,7 @@ def _check_external_reads(worker, binding, sources, mode):
             )
     assert tuple(expected) == transfers
     if expected:
-        assert sum(table.nbytes for table in plan.tables) == 80 * len(expected)
+        assert len(plan.tables) == 120
         assert plan.members == len({(e.child, e.core) for edge in expected for e in edge})
         for table in plan.tables:
             with pytest.raises(ValueError, match="reader"):
@@ -143,36 +143,34 @@ def _check_external_reads(worker, binding, sources, mode):
 
 def _check_reductions(worker, binding):
     owner = binding.members.index(binding.owner)
-    record = struct.Struct("<QQQIIII")
+    order = [owner] + [i for i in range(8) if i != owner]
+    payload = binding.rows * 512
     for r, core in enumerate(binding.cores):
         fields = binding.fields
         frame = binding.frames[r]
         assert (frame.device_id, frame.core) == (binding.device_ids[0], core)
-        header = read(worker, fields[r, "header"], "<u4", (16,))
+        header = read(worker, fields[r, "header"], "<u4", (17,))
         tile = read(worker, fields[r, "x"], "<u2", (128, 64))
         assert not np.any(tile[binding.rows :])
-        if (r - owner) % 8 >= binding.rows:
-            assert not header[2] and (r, "sum_table") not in fields
-            continue
-        directory = fields[r, "sum_table"]
+        directory = fields[r, "lanes"]
         assert directory.address == frame.address + int(header[2])
-        table = read(worker, directory, "u1", (8 * record.size,)).tobytes()
-        for i in range(8):
-            source = fields[i, "partial"]
-            assert record.unpack_from(table, i * record.size) == (
-                source.address.base,
-                0,
-                binding.rows * 512,
-                binding.device_ids[0],
-                binding.cores[i],
-                1,
-                0,
-            )
+        assert fields[r, "notify"].address == frame.address + int(header[4])
+        assert directory.nbytes == 544
+        table = read(worker, directory, "<u4", (directory.nbytes // 4,))
+        l_rank = order.index(r)
+        red_buf = table[8 + 8 * l_rank : 8 + 8 * (l_rank + 1)]
+        red_scratch, red_cnt = reqs.reduce_requirements(8, l_rank, payload, 4)
+        assert int(red_buf[1]) == payload
+        assert int(red_buf[3]) == (payload if l_rank == 0 else 0)
+        assert int(red_buf[5]) == red_scratch and int(red_buf[7]) == red_cnt
+        counts = read(worker, fields[r, "notify"], "<u4", (16,))
+        if red_cnt:
+            assert tuple(counts[:red_cnt]) == tuple(counts[red_cnt : 2 * red_cnt]) == (payload,) * red_cnt
 
 
 def _check_k_preflight(worker, inputs, devices, binding):
-    tables = [e for (_, name), e in binding.fields.items() if name == "sum_table"]
-    assert len(tables) == 8 and all(e.nbytes == 8 * 40 for e in tables)
+    tables = [e for (_, name), e in binding.fields.items() if name == "lanes"]
+    assert len(tables) == 8 and all(e.nbytes == 544 for e in tables)
     with pytest.MonkeyPatch.context() as guard:
 
         def reject(*args, **kwargs):
@@ -200,8 +198,8 @@ def _check_changed_wk(worker, binding, inputs, registration):
             binding.launch(registration)
 
 
-def _check_cache(worker, cache, inputs):
-    records = pipeline_case.reference(inputs)["k_pipeline_records"][0]
+def _check_cache(worker, cache, inputs, *, owner_rank=None):
+    records = pipeline_case.reference(inputs, owner_rank=owner_rank)["k_pipeline_records"][0]
     split_slots = (252, 253, 254, 255, 0, 1, 2, 3)
     combined_slots = tuple(range(124, 132))
     for owner in cache["split_k"]["owners"]:
@@ -257,6 +255,7 @@ def run_case(
 
         memories = tuple(worker.device_memory(worker_id=child) for child in range(4))
         evidence = []
+        pipeline_ref = {}
 
         def run(inputs):  # noqa: PLR0912
             if case in ("pipeline", "pipeline_cann"):
@@ -281,9 +280,13 @@ def run_case(
             if "input_bindings" in inputs:
                 direct = _check_external_reads(worker, binding, inputs["input_bindings"], source_mode)
             binding.finish(run, timeout=600)
+            if "input_bindings" in inputs and binding.delivery is not None:
+                plan = binding.delivery
+                sends = sum(int(read(worker, t, "<u4", (t.nbytes // 4,))[1]) for t in plan.tables)
+                assert sends == len(plan.transfers)
             check_projection(config.output_prefix, device_ids, binding=binding, entry=registration.handle)
             if cache is not None:
-                _check_cache(worker, cache, inputs)
+                _check_cache(worker, cache, inputs, owner_rank=binding.members.index(binding.owner))
                 assert binding.generation.revision == 1
             publications = set()
             consumptions = set()
@@ -312,6 +315,8 @@ def run_case(
             if binding.pipeline:
                 _check_reductions(worker, binding)
                 owner = binding.members.index(binding.owner)
+                pipeline_ref.clear()
+                pipeline_ref.update(pipeline_case.reference(inputs, owner_rank=owner))
                 rows = inputs["x"].shape[0]
                 result = {}
                 for name, dtype, shape in (
@@ -365,7 +370,7 @@ def run_case(
         def compare(actual, expected=None, *, exact=False, final_check=None):
             name = next(name for name, array in observed.items() if array is actual)
             if final_check is None:
-                compare_exact(actual, expected, exact=exact)
+                compare_exact(actual, pipeline_ref.get(name, expected), exact=exact)
                 checks.append(dict(output=name, check="exact", elements=actual.size))
                 return
             groups.setdefault(final_check, []).append(name)

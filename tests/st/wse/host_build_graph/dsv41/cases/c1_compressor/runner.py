@@ -103,7 +103,7 @@ def run_case(
             config.output_prefix = str(work / "capture")
             deployment.wait(deployment.launch(entry, config=config), timeout=600)
             check_placement(deployment, inputs, _read, placement=expected_rows)
-            check_launches(config, entry, deployment, runs=1, expected_rounds=2 * count)
+            check_launches(config, entry, deployment, runs=1, expected_rounds=1, has_delivery=False)
             for batch in range(count):
                 suffix = f"_{batch}" if count > 1 else ""
                 result.update({name + suffix: value for name, value in _outputs(deployment, batch).items()})

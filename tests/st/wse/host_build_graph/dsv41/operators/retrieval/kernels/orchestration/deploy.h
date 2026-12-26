@@ -22,11 +22,12 @@
 namespace dsv41::retrieval {
 inline constexpr unsigned Kernel = 138;
 inline constexpr unsigned TensorCount = Blocks * Fields;
-inline constexpr unsigned BoundArgs = TensorCount + CoreListWords;
+inline constexpr unsigned Scalars = CoreListWords + 4;
+inline constexpr unsigned BoundArgs = TensorCount + Scalars;
 
 template <bool Layer>
 inline void submit_scan(const ChipTaskArgs &args) {
-    if (args.tensor_count() != TensorCount || args.scalar_count() != CoreListWords)
+    if (args.tensor_count() != TensorCount || args.scalar_count() != Scalars)
         throw std::invalid_argument("Scan argument count differs from its Block table");
     const CoreList row(args, 0);
     std::array<CoreTaskArgs, Blocks> tasks;
@@ -49,15 +50,22 @@ inline void submit_scan(const ChipTaskArgs &args) {
             tasks[block].add_inout(v[0]);
             for (unsigned f = 1; f < Fields; ++f)
                 tasks[block].add_input(v[f]);
-            tasks[block].add_scalar(token | (Layer ? LayerGroup << 1 : 0));
+            tasks[block].add_scalar(token | (LayerGroup << 1));
             launch.placement.emplace_back(core);
             launch.block_args.push_back(&tasks[block]);
         }
         orchestration::define_group(token, members);
         launch.group_ids.push_back(token);
     }
-    // The front has already registered all 120 physical Cores with this group.
-    if constexpr (Layer) launch.group_ids.push_back(LayerGroup);
+    std::vector<wse::GroupEndpoint> die_members;
+    for (unsigned c = 0; c < 4; ++c) {
+        const auto d = args.scalar<unsigned>(CoreListWords + c);
+        for (unsigned core = 0; core < Blocks; ++core)
+            for (unsigned pe = 0; pe < 4; ++pe)
+                die_members.push_back({d, core, pe});
+    }
+    orchestration::define_group(LayerGroup, die_members, true);
+    launch.group_ids.push_back(LayerGroup);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Blocks);
     invocation.launch_spec.set_require_sync_start(true);

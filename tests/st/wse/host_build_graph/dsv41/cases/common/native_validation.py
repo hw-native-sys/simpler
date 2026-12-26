@@ -43,11 +43,11 @@ def check_registration(chip, *, chip_args, core_args):
 
 
 def check_retrieval_registration(scan):
-    # Arena, Q, weights, split pages and candidate header.
-    block = [D.INOUT] + [D.IN] * 4
+    # Arena, Q, weights, split pages, candidate header and per-Core cache exchange plan.
+    block = [D.INOUT] + [D.IN] * 5
     check_registration(
         scan,
-        chip_args=block * 30 + [D.SCALAR] * 3,
+        chip_args=block * 30 + [D.SCALAR] * 7,
         core_args=block + [D.SCALAR],
     )
 
@@ -84,16 +84,17 @@ def verify_scan_sources(worker, scan, replicas=None):
         assert len(pair) == 2 and (pair[0].child, pair[0].core) == (pair[1].child, pair[1].core)
         for i, name in enumerate(("split_k", "split_s")):
             source = pair[i]
-            assert struct.unpack_from("<QQQIIII", raw, 40 * i) == (
-                source.base,
-                0,
-                source.nbytes,
-                source.device,
-                source.core,
-                1,
-                0,
-            )
-            assert source.nbytes == int(control[11]) * (64 if i == 0 else 4)
+            frame = scan.frames[key]
+            width = 64 if i == 0 else 4
+            if frame.unique_pages:
+                landing = arena.slice(*frame.slots[("local_k", "local_s")[i]])
+                assert landing.nbytes == len(frame.unique_pages) * 128 * width
+                assert max(frame.unique_pages) * 128 * width + 128 * width <= source.nbytes
+                base, size, device, core = landing.address.base, landing.nbytes, landing.device_id, landing.core
+            else:
+                base, size, device, core = source.base, source.nbytes, source.device, source.core
+            assert struct.unpack_from("<QQQIIII", raw, 40 * i) == (base, 0, size, device, core, 1, 0)
+            assert size == int(control[11]) * width
             assert source.contiguous and source.device == scan.device_ids[source.child]
             if replicas is not None:
                 endpoints = replicas[name]["endpoints"]
@@ -158,9 +159,9 @@ def scan_roles(worker, scan):
             if arena.child != child:
                 continue
             token, stripe, flags, visible = map(int, read(worker, arena.slice(0, 16), "<u4", (4,)))
-            assert (token, stripe) == key and args.tensor(5 * block) == arena.tensor()
+            assert (token, stripe) == key and args.tensor(6 * block) == arena.tensor()
             if flags & 16:
-                ids = _ordered_blocks(worker, args.tensor(5 * block + 4), arena, visible)
+                ids = _ordered_blocks(worker, args.tensor(6 * block + 4), arena, visible)
                 assert ordered.setdefault(token, ids) == ids
             else:
                 ids = range((visible + 7) // 8)

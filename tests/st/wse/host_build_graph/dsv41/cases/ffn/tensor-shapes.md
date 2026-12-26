@@ -25,51 +25,42 @@ Up and Down load each M8×K128 activation panel and its four MX scales per
 row once per Core. A shared Tile supplies the PEs computing different output
 columns. Gate and Up reuse the same panel.
 
-The 108 Up producers consume matching Gate replicas in local SRAM.
-Any missing replica arrives via a peer transfer before the Block barrier.
-Down consumers receive only the count and, when packing for Combine, origins
-unless they also need that slot’s codes and scales for Up. Gate and
-FFN can map a rank to different physical Cores. Each operator's `placement`
-contains four rows of 30 Core IDs in local logical order. Ranks 0–79 compute
-the three routed Down experts and ranks 80–119 compute the shared expert.
-The four `gather_rows` peer tables retain 24/24/24/36 members in Up column
-order, including all producers. Only 80/80/80/40 Down consumers receive H.
-Producer-only members participate in the barriers with zero payload.
+The 108 Up producers consume matching Gate replicas in local SRAM. K244
+launches 30 Blocks per Device. Deployment initializes receive counters and
+targets once before the first input Group barrier. Remote replicas, counts and optional origin
+maps arrive through rank-local AllToAllV plans. A Block barrier makes them
+visible to the other PEs. Gate and FFN may use different placements.
 
-Root-only output uses root-first column order. Retaining Down shards
-for Combine uses ascending logical rank order. Each lane supplies
-one contiguous column interval to the root through `gather_rows`. Resident
-Down shards retain all C rows. For Combine,
-one PE per expert reads the Gate origin map once and packs the eight local
-rows in token order.
+For each slot, PE 0 and PE 1 gather the active H codes and scales,
+respectively, with two independent AllGather calls. The four Up groups
+have 24, 24, 24 and 36 members. Every producer participates even when
+its Core has no Down projection for that slot. Empty slots skip both calls.
+On Cores that also compute Down, four PEs transpose the gathered packets to
+the original row order. The remaining Down consumers receive the active
+rows from one of these Cores. Each PE sends one quarter of the codes and
+PE 0 also sends all scales in the same AllToAllV invocation.
 
-When a layer publishes its output, K136 follows K244 in the same graph.
-K244 drains the packed Down writes and synchronizes across all 120 Cores
-before returning. K136 rank `r` executes on child `r % 4`, Core `r // 4`.
-Each Combine Core receives a 600-byte SRAM table in the layer initialization batch.
-It names three routed `[8,64]` shards, shared shard `r // 2` of shape
-`[8,128]`, eight ordered Gate selections, the HC residual, HC coefficients
-and the caller's `[8,3,64]` EP returns. Gate roots hold a complete gathered
-selection table. HC produces identical coefficients at every AllReduce
-participant. Each receiver uses its local replicas when present.
+Ranks 0–79 compute the three routed Down experts and ranks 80–119 compute
+the shared expert. Each slot uses Gather to assemble the active BF16
+column blocks at its root. The Host provides a root-first rank table and
+a separate column map. The root unpacks the blocks into the original
+column order and clears dynamic tail rows. When Combine is enabled,
+each expert also packs eight local rows in token order.
 
-K136 uses `gather_segments` to bring half `r % 2` of each shared row into
-a dedicated 1 KiB SRAM region on the consumer Core. Each PE gathers
-tokens `pe` and `pe + 4` and calls `pipe_sync()` before consuming those rows.
-For the routed sum and HC residual, each PE reads local rows directly
-and uses indexed transfers into its unpublished output row for peer rows.
-A Core without a local HC coefficient replica also needs a 96-byte row per
-PE until the residual computation finishes. Host EP returns occupy 3072
-bytes per Core. Resident returns keep their original views. The published
-outputs are contiguous BF16 `x[8,4,64]` and FP32 `pre_mix[8,4]` on each
-of the 80 hidden owners. K136 joins the dense HC QA Group once at exit,
-after draining those writes.
+K136 follows K244 in the same graph. Its 120 Cores participate in one
+input Group barrier with cumulative notification targets. The 80 hidden
+owners compute on child `r % 4`, Core `r // 4`. Other Cores can send shared
+expert shards. A remote shared shard sends eight 128-byte half-rows into a compact
+1024-byte landing. A local owner reads its half in the original 256-byte row stride.
+Rank-local AllToAllV plans place remote packed shards,
+HC residuals, coefficients and resident EP returns into aligned SRAM
+ranges after the 4224-byte output. Host EP returns occupy 3072 bytes
+per owner. Each 600-byte directory names the local payloads and the
+eight Gate Top-6 selections, which retain their indexed reads. A local
+selection replica is used when available.
 
-The four H gathers read immutable Up shards and write separate expert fields.
-Together they cover all 480 PEs, as do the four Down publications. Each set of
-transfers shares one ready barrier and one completion barrier on the 120-Core
-Group. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16
-zero Tile in M16 layout (512 B). The standalone test reads complete H views on
-the first 20 Up Cores of each expert for comparison with the exact reference.
+Each PE handles tokens `pe` and `pe + 4` in selection order and uses half
+`r % 2` of each shared expert row. The outputs remain contiguous BF16
+`x[8,4,64]` and FP32 `pre_mix[8,4]` on each hidden owner.
 
 The six named local scenarios and six backbone layers share the [caller-specific projection modes](README.md#gate-and-up-projection). Numerical accuracy thresholds, output shapes of the four experts, dtypes and root Cores remain unchanged.

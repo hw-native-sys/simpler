@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "frame.h"
+#include "../../../../common/collective_group.h"
 
 static void project_qa_columns(uint8_t *local, unsigned pe) {
     // All ten output panels use the same eight K128 activation rows.
@@ -50,7 +51,11 @@ static void write_coefficients(uint8_t *local, unsigned pe) {
 static void finalize(uint8_t *local, unsigned pe) {
     const unsigned pitch = 1280;
     for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t) {
+        const auto *src_d = at<double>(local, layout::COMM_DST) + t * pitch;
         auto *q = at<float>(local, layout::PACKED) + t * pitch;
+        for (unsigned n = 0; n < 1280; ++n)
+            q[n] = static_cast<float>(src_d[n]);
+        pipe_sync();
         for (unsigned n = 0; n < 1280; n += 32) {
             Memory<float, 32> ms(q + n);
             Memory<BF, 32> md(at<BF>(local, layout::QA) + t * 1280 + n);
@@ -66,13 +71,32 @@ static void finalize(uint8_t *local, unsigned pe) {
 
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = address(args[0]);
-    const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(address(args[1]));
-    const unsigned rank = args[2], device = args[3], pe = get_pe_id(args);
-    auto barrier = wse::init_group(args, args[4]);
-    const auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, FrontMembers, endpoints, device, &barrier);
+    const auto *table = address(args[1]);
+    const unsigned pe = get_pe_id(args);
+    auto group = wse::init_group(args, args[4]);
+    auto block = wse::init_block_group(args);
+    synchronize_inputs(group);
     operator_linx::invoke(args, [&] {
         project_qa_columns(local, pe);
-        reduce<1280>(local, pe, layout::PACKED, lane);
+        pipe_sync();
+        block.sync();
+        for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t) {
+            const auto *src = at<float>(local, layout::PACKED) + t * 1280u;
+            auto *dst = at<double>(local, layout::COMM_SRC) + t * 1280u;
+            for (unsigned n = 0; n < 1280u; ++n)
+                dst[n] = static_cast<double>(src[n]);
+        }
+        pipe_sync();
+        block.sync();
+        if (pe == 0) {
+            const auto &ranks = *reinterpret_cast<const std::array<uint32_t, FrontMembers> *>(table);
+            const auto &buffers = *reinterpret_cast<const std::array<wse::CollectiveBuffer, FrontMembers> *>(
+                table + layout::PACKED_TABLE
+            );
+            wse::allreduce<double>(args, dsv41::collective_group(group, ranks), buffers, 81920u, wse::ReduceOp::SUM);
+        }
+        pipe_sync();
+        block.sync();
         finalize(local, pe);
         pipe_sync();
     });

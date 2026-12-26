@@ -222,7 +222,7 @@ def build_combine_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.SCALAR, D.SCALAR, D.SCALAR],
+        signature=[D.INOUT, D.IN, D.IN, D.SCALAR, D.SCALAR, D.SCALAR],
         binary=compiler.compile_incore(
             str(root / "incore/combine.cpp"),
             core_type="",

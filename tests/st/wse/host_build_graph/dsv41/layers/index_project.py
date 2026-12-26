@@ -78,8 +78,20 @@ def _front(batch, front, devices):
             raise ValueError("HC norm does not belong to the selected Device")
         norm.append(operand)
     targets, tables = front["delivery"]["qr"]
-    if len(targets) != 64 or len(tables) != 64:
-        raise ValueError("incomplete QR replica or peer table")
+    # V8 K226 QR plan: header + gather(80) + broadcast(64) tables plus role-specific scratch/notify.
+    min_frame_bytes = (24 + (80 + 64) * 36 + 63) & ~63
+    if (
+        len(targets) != 64
+        or len(tables) != 4
+        or any(
+            len(row) != 20
+            or any(
+                len(t.shapes) != 1 or t.shapes[0] < min_frame_bytes or DataType(t.dtype) != DataType.UINT8 for t in row
+            )
+            for row in tables
+        )
+    ):
+        raise ValueError("incomplete QR replica or sender plan")
     qr = []
     for r in range(64):
         c = r % 4
@@ -92,8 +104,6 @@ def _front(batch, front, devices):
             or DataType(target.dtype) != DataType.UINT8
             or target.byte_offset != base.tensor((10560,), DataType.UINT8).byte_offset
             or tuple(target.strides) != (1,)
-            or tuple(tables[r].shapes) != (3200,)
-            or DataType(tables[r].dtype) != DataType.UINT8
         ):
             raise ValueError(f"wrong K226 QR delivery at rank {r}")
         pair = []

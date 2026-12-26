@@ -90,8 +90,8 @@ def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0, 1
             deployment.wait(completion, timeout=600)
             actual = _outputs(deployment, 0)["latent"]
             compare(actual, expected["latent"], atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        check_placement(deployment, inputs, _read, sources=sources)
-        check_launches(config, entry, deployment, runs=2, expected_rounds=2)
+        check_placement(deployment, inputs, _read, sources=sources, runs=2)
+        check_launches(config, entry, deployment, runs=2, expected_rounds=1, has_delivery=False)
         assert deployment.batches == 1
         for batch, source_binding in enumerate(sources):
             observed = np.concatenate(

@@ -25,13 +25,27 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_end
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 
 
-def check_table(worker, target, sources, read):
-    raw = read(worker, target.address, target.nbytes)
-    record = struct.Struct("<QQQIIII")
-    assert target.nbytes == record.size * len(sources)
-    for rank, e in enumerate(sources):
-        actual = record.unpack_from(raw, rank * record.size)
-        assert actual == (e.address.base, 0, e.nbytes, e.device_id, e.core, 1, 0)
+def check_phases(binding, rank, count, read, *, runs):
+    """Decode the deployed rank-local lists and check the completed receive counters."""
+    fields = binding.fields
+    worker = binding.worker
+    table, notify = fields[rank, "lanes"], fields[rank, "notify"]
+    base = worker.device_memory(worker_id=table.child).get_base_addr(coreid=table.core).base
+    raw = read(worker, table.address, table.nbytes)
+    totals = struct.unpack(f"<{2 * count}I", read(worker, notify.address, 8 * count))
+    phases = []
+    offset = count
+    for phase in range(count):
+        assert struct.unpack_from("<I", raw, phase * 4)[0] == offset
+        size, counter, incoming = struct.unpack_from("<3I", raw, offset * 4)
+        assert counter == (notify.address.base - base + 8 * phase if incoming else 0)
+        assert totals[2 * phase] == totals[2 * phase + 1] == runs * incoming
+        sends = [struct.unpack_from("<5I", raw, 4 * (offset + 3 + 5 * i)) for i in range(size)]
+        assert all(dest < 80 and length > 0 and not address % 4 for dest, _, _, length, address in sends)
+        phases.append((sends, incoming))
+        offset += 3 + 5 * size
+    assert not any(raw[offset * 4 :])
+    return phases
 
 
 def check_invalid_writers(binding, entry):
@@ -62,26 +76,26 @@ def _check_home(binding, args, child, rank, header):
     base = int.from_bytes(home.buffer.body, "little") + home.byte_offset
     assert args.scalar(23) == base
     for n in range(binding.options["batches"]):
-        slot = header[13 + n]
+        slot = header[18 + n]
         position = binding.options["start"] // 2 + rank + n * 4
         assert slot == 128 * int(binding.cache["table"][position // 128]) + position % 128
         region = binding.pool_updates[rank + n * 4]
         assert region.size == 320 and base + 320 * slot in region.starts
 
 
-def check_placement(binding, members, read, *, placement=None, sources=()):
+def check_placement(binding, members, read, *, placement=None, sources=(), runs=1):
     worker, devices = binding.worker, binding.device_ids
     assert isinstance(binding.batch, SramBinding) and binding.batch.worker is worker
     static = {
         "header",
         "wk",
         "wg",
-        "table",
-        "routes",
+        "lanes",
         "gamma",
         "carry",
         "rotation",
-        "latent_table",
+        "input_plan0",
+        "input_plan1",
         "x0",
         "x1",
         "source0",
@@ -90,7 +104,7 @@ def check_placement(binding, members, read, *, placement=None, sources=()):
     expected = {(e.address.base, e.nbytes) for (_, name), e in binding.fields.items() if name in static}
     assert {(a, r.size) for r in binding.image.regions for a in r.starts} == expected
     assert binding.image.readers == 1
-    for rank, name in ((0, "wk"), (79, "wg"), (0, "table"), (7, "latent_table")):
+    for rank, name in ((0, "wk"), (79, "wg"), (0, "lanes"), (7, "lanes")):
         field = binding.fields[rank, name]
         for offset in (0, field.nbytes - 1):
             with pytest.raises(ValueError, match="retained fixed content reader"):
@@ -124,37 +138,30 @@ def check_placement(binding, members, read, *, placement=None, sources=()):
             assert frame.address == window + 16 * 1024**2
             actual = args.tensor(2 * i)
             assert actual.buffer.identity == frame.address.identity and actual.byte_offset == 16 * 1024**2
-            header = struct.unpack("<16I", read(worker, frame.address, 64))
+            header = struct.unpack("<21I44x", read(worker, frame.address, 128))
             if binding.cache is not None and r < 4:
                 _check_home(binding, args, child, r, header)
             if header[0] != 0xFFFFFFFF:
                 assert header[0] not in reductions
                 reductions.add(header[0])
-                directory = binding.fields[r, "table"]
-                assert frame.address + header[4] == directory.address
-                check_table(worker, directory, partials, read)
-            else:
-                assert not header[4] and (r, "table") not in binding.fields
+            assert frame.address + header[4] == binding.fields[r, "lanes"].address
             if r < 8:
                 state = binding.fields[r, "state"]
                 check_endpoint(worker, state, devices, child, core)
                 check_endpoint(worker, binding.fields[r, "latent"], devices, child, core)
                 assert header[2] == header[3] == r and state.nbytes == 512
-                latent = [
-                    binding.fields[b, "normalized"].slice(128 * (r - int(r > b)), 128) for b in range(4) if b != r
-                ]
-                check_table(worker, binding.fields[r, "latent_table"], latent, read)
             for n, source in enumerate(sources):
                 e = source["shards"][r]["endpoint"]
                 assert binding.source_bindings[n][r][0] is e
-                table = binding.fields.get((r, f"source{n}"))
-                if (e.child, e.core) == (child, core):
-                    assert table is None
+                _, stride = binding.source_bindings[n][r]
+                if (e.child, e.core) == (child, core) and stride == 128:
                     expected = e.address.base
                 else:
-                    check_endpoint(worker, table, devices, child, core)
-                    check_table(worker, table, [e.slice(128 * j, 128) for j in range(8)], read)
-                    expected = table.address.base
+                    scratch = binding.fields[r, "scratch"]
+                    check_endpoint(worker, scratch, devices, child, core)
+                    expected = scratch.address.base + n * 1024
+                    actual = read(worker, scratch.address + n * 1024, 1024)
+                    assert actual == b"".join(read(worker, e.address + j * stride, 128) for j in range(8))
                 value = args.tensor(2 * i + 1)
                 pointer = (
                     int.from_bytes(value.buffer.body, "little") + value.byte_offset if n == 0 else args.scalar(24 + i)
@@ -164,7 +171,7 @@ def check_placement(binding, members, read, *, placement=None, sources=()):
     assert sum(mask.bit_count() for mask in binding.writer_masks) == (4 if binding.cache is not None else 0)
 
 
-def check_launches(config, entry, binding, *, runs, expected_rounds):
+def check_launches(config, entry, binding, *, runs, expected_rounds, has_delivery):
     sync = os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if not sync and config.enable_chip_swimlane != 2:
         return
@@ -184,29 +191,35 @@ def check_launches(config, entry, binding, *, runs, expected_rounds):
             path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
         )
         kernels, rounds = associate(events, issues)
-        assert not issues and len(headers) == 4 * runs and len(kernels) == 320 * runs
+        assert not issues and len(headers) == 4 * runs and len(kernels) == (800 if has_delivery else 320) * runs
+        members = {3: expected}
+        if has_delivery:
+            members[4] = sorted((d, core, pe) for d in devices for core in range(30) for pe in range(4))
         epochs = Counter()
         for group in rounds:
             sample = group["arrivals"][0]
             if sample["kind"] != "group":
                 continue
-            assert group["complete"] and sample["group_id"] == 3
+            assert group["complete"]
+            expected = members[sample["group_id"]]
             for side in ("arrivals", "releases"):
                 assert len(group[side]) == len(expected)
                 for rank, item in group[side].items():
                     assert endpoint(item) == expected[rank]
                     assert item["group_index"] == devices.index(item["device_id"])
-            epochs[sample["run_id"]] += 1
-        assert len(epochs) == runs and set(epochs.values()) == {expected_rounds}
+            epochs[sample["run_id"], sample["group_id"]] += 1
+        assert len(epochs) == runs * len(members) and set(epochs.values()) == {expected_rounds}
     if config.enable_chip_swimlane == 2:
         for folder in folders:
             records = json.loads((folder / "chip_swimlane_records.json").read_bytes())
             child = json.loads((folder / "dispatch_identity.json").read_bytes())["chip_rank"]
-            (task,) = records["tasks"]
-            assert task["block_num"] == 20 and task["sync_start"]
+            sizes = [20, 30] if has_delivery else [20]
+            assert sorted(t["block_num"] for t in records["tasks"]) == sizes
+            assert all(t["sync_start"] for t in records["tasks"])
             observed = sorted(
                 (r["block_idx"], r["core_id"], r["pe_id"]) for r in records["pe_records"] if r["kind"] == "KERNEL_BEGIN"
             )
-            assert observed == [
-                (i, binding.placement[r][1], pe) for i, r in enumerate(binding.ranks[child]) for pe in range(4)
-            ]
+            placed = [(i, binding.placement[r][1], pe) for i, r in enumerate(binding.ranks[child]) for pe in range(4)]
+            if has_delivery:
+                placed.extend((i, i, pe) for i in range(30) for pe in range(4))
+            assert observed == sorted(placed)

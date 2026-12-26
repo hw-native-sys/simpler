@@ -109,7 +109,7 @@ def _check_dispatches(trace, handle, device_ids, qa_cores, kv_cores):
         kernels = {str(t["task_id"]): t["kernel_ids"][0] for t in graph["tasks"]}
         physical = {
             201: qa,
-            229: kv,
+            229: tuple(qa) + tuple(kv),
             1: qa,
             14: qa,
             226: qa,
@@ -157,10 +157,10 @@ def _check_branches(trace):
             ancestors[kernel] = set(parents[kernel])
             for parent in parents[kernel]:
                 ancestors[kernel].update(ancestors[parent])
-        for chain in ((201, 1, 14, 226, query, 216), (201, 229, 18, 20, 221)):
+        for chain in ((201, 229, 1, 14, 226, query, 216), (201, 229, 18, 20, 221)):
             for source, target in zip(chain[:-1], chain[1:], strict=True):
                 assert source in ancestors[target], (path, source, target)
-        assert 229 not in ancestors[1] and 1 not in ancestors[229], path
+        assert 229 in ancestors[1] and 1 not in ancestors[229], path
         # The full-die gathers reuse Cores from both branches.
         for q in (1, 14, 226, query):
             for kv in (18, 20):
@@ -205,7 +205,7 @@ def _run(worker, handle, binding, tmp_path, device_ids, qa_cores, kv_cores, chip
             1,
             4,
             40,
-            736,
+            816,
         )
         assert counts["ordered_devices"] == list(device_ids)
         assert not any(counts[key] for key in ("directory", "copy", "bind", "unclassified"))

@@ -40,13 +40,26 @@ def make_inputs(case):
     )
 
 
-def reference(inputs):
-    reduced = sum_partials(
+def _binomial_reduce(partials, owner_rank):
+    order = [owner_rank] + [r for r in range(len(partials)) if r != owner_rank]
+    values = [np.asarray(partials[r], np.float32).copy() for r in order]
+    step = 1
+    while step < len(values):
+        for i in range(0, len(values), 2 * step):
+            if i + step < len(values):
+                values[i] = np.add(values[i], values[i + step], dtype=np.float32)
+        step *= 2
+    return values[0]
+
+
+def reference(inputs, *, owner_rank=None):
+    partials = [
         wk_partial(
             decode(inputs["x"])[:, rank * 64 : (rank + 1) * 64], decode(inputs["wk"])[:, rank * 64 : (rank + 1) * 64]
         )
         for rank in range(8)
-    )
+    ]
+    reduced = sum_partials(partials) if owner_rank is None else _binomial_reduce(partials, owner_rank)
     _, rope, _, output = postprocess(
         reduced, decode(inputs["gamma"]), inputs["sine"], inputs["cosine"], decode(inputs["ht"])
     )

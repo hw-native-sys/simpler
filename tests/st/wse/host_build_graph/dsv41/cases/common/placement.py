@@ -29,7 +29,7 @@ def check_endpoint(worker, endpoint, devices, child, core):
     assert 0 <= endpoint.address.base - window.base <= window.nbytes - endpoint.nbytes
 
 
-def _check_groups(path, folders, rows, devices, *, die_group):
+def _check_groups(path, folders, rows, devices, *, die_group, barrier_count):
     records, _, issues = read_records(path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
     _, rounds = associate(records, issues)
     assert not issues, issues
@@ -38,7 +38,7 @@ def _check_groups(path, folders, rows, devices, *, die_group):
             (devices[c], core, pe, b) for c, row in enumerate(rows) for b, core in enumerate(row) for pe in range(4)
         }
         barriers = [item for item in rounds if item["arrivals"][0]["kind"] == "group"]
-        assert len(barriers) == 4
+        assert len(barriers) == barrier_count
         for item in barriers:
             assert item["complete"] and len(item["arrivals"]) == len(expected)
             assert {
@@ -64,7 +64,7 @@ def _check_groups(path, folders, rows, devices, *, die_group):
     assert children == set(range(4))
 
 
-def check_launches(config, entry, rows, phases, *, group_devices=None, die_group=False):
+def check_launches(config, entry, rows, phases, *, group_devices=None, die_group=False, barrier_count=4):
     """Match each block and all four PEs to the requested row, including repeated phases."""
     sync = group_devices is not None and os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if config.enable_chip_swimlane != 2 and not sync:
@@ -76,7 +76,7 @@ def check_launches(config, entry, rows, phases, *, group_devices=None, die_group
         if identity["callable_digest"] == entry.digest.hex():
             folders[file.parent] = identity["chip_rank"]
     if sync:
-        _check_groups(path, list(folders), rows, group_devices, die_group=die_group)
+        _check_groups(path, list(folders), rows, group_devices, die_group=die_group, barrier_count=barrier_count)
     if config.enable_chip_swimlane != 2:
         return
     observed = Counter()

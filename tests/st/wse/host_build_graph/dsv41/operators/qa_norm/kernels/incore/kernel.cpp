@@ -10,7 +10,6 @@
  */
 #include <pto/pto-inst.hpp>
 #include "sram_args.h"
-#include "../../../../common/peer.h"
 #include "tensor.h"
 #include "../../../../common/mx_quant.h"
 #include "../../../../common/linx_core_context.h"

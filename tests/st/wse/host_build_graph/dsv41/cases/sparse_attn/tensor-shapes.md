@@ -44,7 +44,7 @@ never reads the positions list. Padding uses the same `-1`
 sentinel as masked positions. `TCVT` widens the indices to INT64 before
 `TMULS` applies the 544-byte window or 320-byte cache stride.
 
-For remote windows, `exchange::copy_bytes` stages the selected records in
+For remote windows, `wse::alltoallv` stages the selected records in
 local SRAM. `MGATHER_MASK` reads only valid local codes and scales.
 One FP8 group produces two K16 fragments and
 one FP4 group produces one. Each PE contributes a Local M32 `[32,16]`
@@ -72,40 +72,28 @@ four 128-byte batches per head, or 32 stores per PE and 8,192 per layer
 at Top-512. The last batch stores only its live rows. Batching reduces
 the store count while the score payload remains 4 KiB per PE.
 
-The common arithmetic workspace occupies 197312 bytes through the end
-of the partial output. The output owner needs another 32768 bytes for gathered
-numerators and 32768 bytes for BF16 output at byte 230080. Its workspace
-therefore ends at byte 262848. Each role appends a 128-byte sink and,
+The common arithmetic workspace occupies 198272 bytes through the end
+of the partial output. Shared Tiles hold decoded KV. The output owner needs another 32768 bytes for gathered
+numerators and 32768 bytes for BF16 output at byte 231040. Its workspace
+therefore ends at byte 263808. Each role appends a 128-byte sink and,
 where the valid positions are static, a 512-byte FP32 mask. Window lanes
 also retain visibility and any remote row list. Active primaries have
 two 40-byte Endpoints. Reuse inputs append the actual record capacity
 and a four-byte count where the selection length is dynamic. L2 temporary
 records and remote IDs occupy disjoint slices of the partial-output area
 before PV. Shared reads complete the KV assembly before PV overwrites
-these slices. The remapped `hybrid640` test leaves 326 KiB per Core for
+these slices. The remapped `hybrid640` test leaves 334592 bytes per Core for
 the entire frame, including standalone inputs.
 Keep input and workspace ownership until every consumer completes.
 
-Each Device reduces four token halves independently. Five Cores with four
-PEs each exchange peaks, corrected masses and numerators for one half.
-All 20 PEs participate, including lanes with no valid records. The five
-peer addresses are in logical rank order even after a physical remap.
-
-K134 binds four native Device-local Groups, one per five-Core head group.
-Each executes 19 reduction rounds. After the root writes its output and
-the pipeline drains, standalone attention synchronizes the same 20 PEs.
-In a composed layer the reductions use logical IDs 8 through 11 on each
-Device. All 320 PEs synchronize once to publish the 16 roots to WO.
-The standalone L0 SWA layer uses Group 1 for this publication. Paged
-C1 and C2 layers and the entire L0–L39 graph use Group 2. Paged cache
-delivery pairs use Device-local Groups 0 and 1.
-
-The runtime owns the Group epochs and wakes waiters on member failure.
-K134 keeps no counters in Kernel Sync SRAM. A rejected graph can be
-corrected and submitted on the same Worker. After a failure during
-execution, close the Worker and recreate it before submitting again.
-See [Group recovery](../../../../../../../src/wse/docs/groups-and-peer-dma.md#failure-and-recovery)
-and the [early exit and admission tests](../../../groups/test_paired_read.py).
+Each Device has 20 compute Cores. If a resident query or window moves to
+another Core, 10 additional Cores per Device participate in the initial
+AllToAllV so every producer can send its live query rows and requested
+window records. Deployment zeroes arrival and target pairs once. Replay
+advances cumulative byte targets after the input Group barrier. Sender-only Cores finish after that exchange. Host-prepared
+tables identify the five PE0 ranks, statistics buffers and paired cache lane.
+Each five-Core reduction stays within its Device. A completed selection root
+can reside on another Device.
 
 ## Entry selection and precision
 
@@ -121,12 +109,13 @@ For 128 keys, only the eight column sums per real head (256 bytes per PE)
 leave the tile for the final tree. If the mask has interior gaps, all heads
 share one ordered list of live indices. PV always reads the original tile.
 
-The five ranks gather maxima and masses separately. With compressed KV, the running denominator
+AllGather distributes the five maxima and masses across the five-Core group. The running denominator
 starts at one for the sink and the numerator starts at zero. Before adding
 each rank's contribution, multiply both running values by the exponential
 of the previous peak minus the current peak. The kernel reuses the consumed
 mass slots to publish these factors to the root. The root gathers four
 head rows at a time and divides once after merging ranks 0 through 4.
+It acknowledges each round before senders reuse the receive space.
 
 [SWA](../swa/tensor-shapes.md) and dense attention split one 128-key tile
 across five ranks. All ranks use the same peak. The denominator starts at

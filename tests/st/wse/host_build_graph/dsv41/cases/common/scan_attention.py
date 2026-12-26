@@ -16,12 +16,24 @@ from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
+from simpler.buffer import FixedMemoryAddress
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TensorArgType, get_element_size
 
 from ...common.deployment import FA_GROUPS, LI_GROUPS
 from ...common.fixed_global_regions import native_span
 from ...common.tensor_transfer import Endpoint
+from ...operators.sparse_attn.kernels.orchestration.layout import (
+    ALL_STATS,
+    COMM_NOTIFY,
+    GATHERED_O,
+    MAX_NOTIFY,
+    OUTPUT,
+    PARTIAL_O,
+    STAT_SRC,
+    STATS_TABLE,
+    WORKSPACE_BYTES,
+)
 from .dispatch_counts import capture_counts, single_dispatch
 from .edge_placement import Domain
 from .graph_dependencies import assert_front_branch_independence, assert_layer_graph
@@ -43,8 +55,8 @@ def check_registration(chip):
         (children[132], [D.INOUT, D.IN] + [D.SCALAR] * 11),
         (children[130], [D.INOUT, D.IN, D.IN, D.SCALAR]),
         (children[131], [D.INOUT, D.IN, D.SCALAR, D.SCALAR]),
-        (children[138], [D.INOUT] + [D.IN] * 4 + [D.SCALAR]),
-        (children[134], [D.INOUT] + [D.IN] * 10 + [D.SCALAR] * 7),
+        (children[138], [D.INOUT] + [D.IN] * 5 + [D.SCALAR]),
+        (children[134], [D.INOUT] + [D.IN] * 10 + [D.SCALAR] * 2),
     ):
         assert entry.sig_count == len(expected)
         assert [entry.sig(i) for i in range(entry.sig_count)] == expected
@@ -81,7 +93,11 @@ def check_root(binding, roots):
     triple = [tag.INOUT, tag.INPUT, tag.INPUT]
     calls = binding.stages["scan_attention"]
     index = calls.producer.index
-    post = [sum(ep.child == c for ep in index.scan_inputs["scan_q"].values()) for c in range(4)]
+    for child, task in enumerate(index.arguments["idx_post"]):
+        receivers = sum(
+            1 << k for (c, k), frame in index.projection.frames.items() if c == child and frame.query is not None
+        )
+        assert int(task.scalar(11)) == receivers
     for c, root in enumerate(roots):
         assert root.tensor_count() == 121 and root.scalar_count() == 0
         assert [root.tag(i) for i in range(121)] == (
@@ -116,8 +132,8 @@ def check_root(binding, roots):
         ),
         ("idx_weights", index.arguments["idx_weights"], [pair * 20] * 4, [20] * 4),
         ("idx_qb", index.arguments["idx_qb"], [triple * 16] * 4, [6] * 4),
-        ("idx_post", index.arguments["idx_post"], [triple * n for n in post], [6] * 4),
-        ("scan", calls.scan.task_args, [([tag.INOUT] + [tag.INPUT] * 4) * 30] * 4, [3] * 4),
+        ("idx_post", index.arguments["idx_post"], [triple * 30] * 4, [12] * 4),
+        ("scan", calls.scan.task_args, [([tag.INOUT] + [tag.INPUT] * 5) * 30] * 4, [7] * 4),
         (
             "attention",
             calls.attention.task_args_by_device,
@@ -177,9 +193,12 @@ class Ledger:
         self.reserved = defaultdict(int)
         self.allocations = set()
         self.stable = []
+        self.initialized = []
         self.batch = id(binding.stages["retrieval"].batch)
         self.writes = []
         self.attention = []
+        self.cache_plans = {}
+        self.cache_sends = defaultdict(list)
 
     def window(self, ep):
         assert ep.device_id == self.devices[ep.child]
@@ -202,6 +221,15 @@ class Ledger:
             )
         self.reserved[f"{ep.device_id}/{ep.core}"] += reserved
 
+    def plan_frame(self, tensor, child, core):
+        # The Tensor carries a descriptor. Resolve its live backing allocation
+        # before deriving a readable address or checking ownership.
+        with self.worker._fixed_memory_lock:
+            buffer = self.worker._fixed_allocations[tensor.buffer.identity][0]
+            ep = Endpoint(FixedMemoryAddress(buffer), buffer.nbytes, child, core, self.devices[child])
+        self.frame(tensor, ep)
+        return ep
+
     def runtime(self, ep, offset, n):
         if n:
             assert 0 <= offset < offset + n <= ep.nbytes
@@ -215,6 +243,18 @@ class Ledger:
                     batch=self.batch,
                 )
             )
+
+    def counters(self, ep, offset, n):
+        """Check zero initialization separately from immutable post-run contents."""
+        assert 0 <= offset < offset + n <= ep.nbytes
+        start = ep.address.base - self.window(ep).base + offset
+        site = f"{ep.device_id}/{ep.core}"
+        self.ranges[site].append((start, n, "notify"))
+        self.initialized.append(
+            Segment(
+                bytes(n), core=site, offset=start, nbytes=n, owner=repr(ep.address.identity), worker=id(self.worker)
+            )
+        )
 
     def static(self, ep, offset, n, label, *, owner=None):
         if n:
@@ -322,6 +362,15 @@ def _scan_layout(ledger, arena, control, parts, table):
     if stripe == root:
         ledger.static(arena, 128 + 4 * (N + 1), 4 * (512 - N), "padding")
     slot(13, 80 if n else 0, 8, "directory")
+    if n and not flags & 128:
+        pages = sorted(set(map(int, table[first : first + words])))
+        assert control[11] == 128 * len(pages)
+        for i, width in enumerate((8192, 512)):
+            cursor = _alignment(cursor, 64)
+            size = len(pages) * width
+            assert _packet(ledger.worker, arena, control[13] + 40 * i) == _desc(arena, cursor, size)
+            ledger.runtime(arena, cursor, size)
+            cursor += size
     slot(14, 2 * n, 2)
     if stripe != merge:
         slot(15, 4 * k, 4)
@@ -372,6 +421,54 @@ def _scan_layout(ledger, arena, control, parts, table):
     assert cursor == arena.nbytes
 
 
+def _cache_plan(ledger, tensor, arena, control, pages, sources):
+    site = arena.child, arena.core
+    ep = ledger.plan_frame(tensor, *site)
+    head = _bytes(ledger.worker, ep, 0, 16)
+    n, notify, threshold, c1_off = struct.unpack_from("<4I", head)
+    length = (c1_off - 64) if c1_off else (ep.nbytes - 64)
+    raw = ledger.static(ep, 0, length, "directory")
+    ledger.counters(ep, length, 64)
+    counter = ep.address.base - ledger.window(ep).base + length
+    assert length == _alignment(16 + 20 * n, 64)
+    assert not any(raw[16 + 20 * n :])
+    assert (notify, threshold) == ((counter, len(pages) * 8704) if pages else (0, 0))
+    ledger.cache_plans[site] = list(struct.iter_unpack("<5I", raw[16 : 16 + 20 * n]))
+    if not pages:
+        return
+    rank = sorted(ledger.devices).index(arena.device_id) * 30 + arena.core
+    start = 0
+    while start < len(pages):
+        stop = start + 1
+        while stop < len(pages) and pages[stop] == pages[stop - 1] + 1:
+            stop += 1
+        for i, width in enumerate((8192, 512)):
+            source = sources[i]
+            window = ledger.worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
+            src = source.base - window.base + pages[start] * width
+            dst = _packet(ledger.worker, arena, control[13] + 40 * i)[0] - ledger.window(arena).base + start * width
+            ledger.cache_sends[source.child, source.core].append((rank, src, dst, (stop - start) * width, counter))
+        start = stop
+
+
+def _scan_pages(ledger, task, base, arena, c, cache, replicas, sources):
+    table = cache["split_table"]
+    core, flags = arena.core, c[2]
+    pages = []
+    if flags & 1:
+        start, n = c[9:11]
+        source = None
+        if (arena.child, core) in replicas:
+            ep = cache["split_pages"]["endpoints"][replicas[arena.child, core]]
+            source = ep.slice(4 * start, 4 * n)
+        values = table[start : start + n]
+        if source is None:
+            pages = sorted(set(map(int, values)))
+            values = [pages.index(int(value)) for value in values]
+        ledger.pages(task.tensor(base + 3), arena, values, source)
+    _cache_plan(ledger, task.tensor(base + 5), arena, c, pages, sources)
+
+
 def _scan(binding, ledger, task, token, v, sites):
     worker = ledger.worker
     stage = binding.stages["retrieval"]
@@ -391,7 +488,7 @@ def _scan(binding, ledger, task, token, v, sites):
         arena = stage.arenas[token, s]
         arenas.append(arena)
         assert (arena.child, arena.core) == (token // 2, core)
-        base = 5 * (15 * (token % 2) + s)
+        base = 6 * (15 * (token % 2) + s)
         ledger.frame(task.tensor(base), arena)
         if parts[s][2]:
             q = projected["scan_q"][token, s]
@@ -416,15 +513,11 @@ def _scan(binding, ledger, task, token, v, sites):
         assert bool(flags & 128) == ((arena.child, core) in replicas)
         assert (size == 128) == bool(flags & 7)
         if size == 128:
-            assert c[8] == min(v, 512) and c[11:13] == (cache["split_k"]["shape"][0], 0)
+            assert c[8] == min(v, 512) and c[12] == 0
+            if not flags & 1 or flags & 128:
+                assert c[11] == cache["split_k"]["shape"][0]
             _scan_layout(ledger, arena, c, parts, table)
-        if flags & 1:
-            start, n = c[9:11]
-            source = None
-            if (arena.child, core) in replicas:
-                ep = cache["split_pages"]["endpoints"][replicas[arena.child, core]]
-                source = ep.slice(4 * start, 4 * n)
-            ledger.pages(task.tensor(base + 3), arena, table[start : start + n], source)
+        _scan_pages(ledger, task, base, arena, c, cache, replicas, stage.cache_sources.get((token, s)))
     (merge,) = [s for s, c in enumerate(controls) if c[2] & 2]
     (root,) = [s for s, c in enumerate(controls) if c[2] & 4]
     assert sites[root] == binding.scan_producer.layout.slots[token][0][1]
@@ -503,21 +596,41 @@ def _placement_cost(scan, sites, attention, requested, primary, *, pinned):
     return cost
 
 
-def _attention_workspace(ledger, ep):
-    ledger.runtime(ep, 65600, 197312 - 65600)
+def _padding(ledger, ep):
+    ledger.runtime(ep, ALL_STATS, COMM_NOTIFY - 64 - ALL_STATS)
+    ledger.counters(ep, COMM_NOTIFY - 64, STATS_TABLE - (COMM_NOTIFY - 64))
+    ledger.runtime(ep, PARTIAL_O, GATHERED_O - PARTIAL_O)
     for pe in range(4):
         ledger.runtime(ep, 64 + pe * 16384, 8192)
         assert ledger.static(ep, 64 + pe * 16384 + 8192, 8192, "padding") == bytes(8192)
 
 
+def _verify_input_plans(ledger, task, child, cores, compact, visible):
+    """Account for exchange plan allocations in the ledger; omit communication send-list payload audits."""
+    row = cores[child]
+    helpers = iter(sorted(set(range(30)) - set(row)))
+    tensors = {}
+    for local, core in enumerate(row):
+        tensors[core] = task.tensor(4 * local + 1)
+        if local % 5 and (helper := next(helpers, None)) is not None:
+            tensors[helper] = task.tensor(4 * local + 2)
+    for core, tensor in tensors.items():
+        ep = ledger.plan_frame(tensor, child, core)
+        size = ep.nbytes - 64
+        assert size >= 64 and size % 64 == 0
+        ledger.static(ep, 0, size, "directory")
+        ledger.counters(ep, size, 64)
+
+
 def _window_binding(ledger, task, start, arena, lane, reader, extra, window_inputs, unique, original):
-    compact, default, remote = window_inputs
+    compact, default, remote, exchange = window_inputs
     worker = ledger.worker
     core, child = arena.core, arena.child
     workspace = task.tensor(start)
     if lane:
-        _tensor(task.tensor(start + 2), DataType.UINT8, (1,), same=workspace)
-        assert arena.nbytes == extra + 80 * reader
+        if not exchange or start // 4 >= 13:
+            _tensor(task.tensor(start + 2), DataType.UINT8, (1,), same=workspace)
+        assert arena.nbytes == extra + 40 * reader
     else:
         window = compact["window"]["windows"][child][default[0] if remote else core]
         _tensor(task.tensor(start + 2), DataType.UINT8, (256, 544), same=window)
@@ -531,16 +644,28 @@ def _window_binding(ledger, task, start, arena, lane, reader, extra, window_inpu
     return workspace
 
 
-def _attention(binding, ledger, task, token, scan, sites, roles, inputs, requested):
-    worker = ledger.worker
-    t = token % 2
-    child = token // 2
-    compact = binding.stages["front"]["outputs"]
-    allocations = binding.stages["attention"]["allocations"]
-    main = binding.outputs["main_cache"]
-    table = main["table"]
-    owners = {(ep.child, ep.core): rank for rank, ep in main["pages"]["endpoints"].items()}
-    reader_sites = {scan["merge"].core, scan["root"].core}
+def _attention_members(task, devices, exchange):
+    return sorted(
+        (device, k)
+        for c, device in enumerate(devices)
+        for k in (range(30) if exchange else unpack([int(task.scalar(6 + c * 3 + j)) for j in range(3)], 20))
+    )
+
+
+def _attention_table(ledger, endpoints, arena, members, h, lane):
+    cohort = endpoints[h * 5 : h * 5 + 5]
+    ranks = [4 * members.index((ep.device_id, ep.core)) for ep in cohort]
+    records = []
+    for ep in cohort:
+        base = ep.address.base - ledger.window(ep).base
+        records.extend((base + STAT_SRC, 128, base + ALL_STATS, 640, 0, 0, base + MAX_NOTIFY, 3))
+    peer = endpoints[(1 - h) * 5 + lane]
+    peer_rank = 4 * members.index((peer.device_id, peer.core))
+    expected = (*ranks, *records, peer_rank, peer.address.base - ledger.window(peer).base, 0)
+    assert ledger.static(arena, STATS_TABLE, PARTIAL_O - STATS_TABLE, "directory") == struct.pack("<48I", *expected)
+
+
+def _attention_endpoints(ledger, task, allocations, sites, child, t):
     endpoints = []
     for block, core in enumerate(sites):
         i = t * 10 + block
@@ -549,6 +674,22 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         ep = Endpoint(address, address.nbytes, child, core, ledger.devices[child])
         ledger.frame(tensor, ep)
         endpoints.append(ep)
+    return endpoints
+
+
+def _attention(binding, ledger, task, token, scan, sites, roles, inputs, requested):
+    worker = ledger.worker
+    t = token % 2
+    child = token // 2
+    compact = binding.stages["front"]["outputs"]
+    allocations = binding.stages["attention"]["allocations"]
+    exchange = binding.stages["attention"]["exchange"]
+    members = _attention_members(task, ledger.devices, exchange)
+    main = binding.outputs["main_cache"]
+    table = main["table"]
+    owners = {(ep.child, ep.core): rank for rank, ep in main["pages"]["endpoints"].items()}
+    reader_sites = {scan["merge"].core, scan["root"].core}
+    endpoints = _attention_endpoints(ledger, task, allocations, sites, child, t)
     primary = {}
     paired = []
     digests = []
@@ -566,10 +707,11 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
             assert set(sites[5 * h : 5 * h + 5]) == set(default)
         reader = core if core in default else default[0]
         q = compact["query"]["windows"][child][reader]
-        _tensor(task.tensor(start + 1), DataType.BFLOAT16, (32, 512), same=q)
+        if not exchange:
+            _tensor(task.tensor(start + 1), DataType.BFLOAT16, (32, 512), same=q)
         root = roles >> (20 + 3 * (2 * t + h)) & 7
         assert root < 5 and sites[5 * h + root] == external[0]
-        end = 262848 if lane == root else 197312
+        end = WORKSPACE_BYTES if lane == root else GATHERED_O
         extra = end + 640
         count = min(128, max(0, scan["count"] - 128 * (lane - 1))) if lane else 128
         active = bool(lane and count)
@@ -601,29 +743,29 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         assert _bytes(worker, arena, end, 128) == np.asarray(inputs["sink"][32 * h : 32 * h + 32], "<f4").tobytes()
         valid = np.arange(128) < count if lane else original >= 0
         assert _bytes(worker, arena, end + 128, 512) == np.where(valid, 0.0, -np.inf).astype("<f4").tobytes()
-        _attention_workspace(ledger, arena)
+        _padding(ledger, arena)
+        _attention_table(ledger, endpoints, arena, members, h, lane)
         workspace = _window_binding(
-            ledger, task, start, arena, lane, reader, extra, (compact, default, remote), unique, original
+            ledger, task, start, arena, lane, reader, extra, (compact, default, remote, exchange), unique, original
         )
-        aliases = [("partial", 66240, 131072, 2, 3)]
+        aliases = [("partial", PARTIAL_O, 131072, 2, 3)]
         if reader:
             source = scan["merge"] if core == scan["merge"].core else scan["root"]
             target = endpoints[5 * (1 - h) + lane]
             assert target.core != core
             assert _packet(worker, arena, extra) == _desc(source, 128, 4 * (scan["count"] + 1))
-            assert _packet(worker, arena, extra + 40) == _desc(target, 66240, 320 * count)
-            ledger.static(arena, extra, 80, "directory")
+            ledger.static(arena, extra, 40, "directory")
             site = child, core
             page_source = main["pages"]["endpoints"][owners[site]].slice(0, 4 * pages) if site in owners else None
             ledger.pages(task.tensor(start + 3), arena, table[:pages], page_source)
             if not local_id:
-                aliases.append(("ids", 66240 + 40960, 4 * count, 0, 0))
+                aliases.append(("ids", PARTIAL_O + 40960, 4 * count, 0, 0))
         else:
             _tensor(task.tensor(start + 3), DataType.UINT32, (1,), same=workspace)
         if active:
-            aliases.append(("records", 66240, 320 * count, 0, 1))
+            aliases.append(("records", PARTIAL_O, 320 * count, 0, 1))
         if unique:
-            aliases.append(("window", 66240, 544 * len(unique), 0, 1))
+            aliases.append(("window", PARTIAL_O, 544 * len(unique), 0, 1))
         check_lifetimes(aliases)
         ledger.attention.append(
             dict(
@@ -644,9 +786,9 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
             )
         )
         if root == lane:
-            ledger.runtime(arena, 197312, 262848 - 197312)
+            ledger.runtime(arena, GATHERED_O, WORKSPACE_BYTES - GATHERED_O)
             output = binding.stages["attention"].output_endpoints[2 * token + h]
-            assert _desc(output) == _desc(arena, 230080, 32768)
+            assert _desc(output) == _desc(arena, OUTPUT, 32768)
             assert output.address.identity == arena.address.identity
             packed = binding.stages["wo_input"]["attention"][2 * token + h]
             _tensor(packed.tensor, DataType.BFLOAT16, (32, 512), same=output.tensor())
@@ -675,6 +817,10 @@ def audit(binding, arguments, inputs, *, placement=None):
             assert cores == submitted
         cores = submitted
         words.append(s[-1])
+        if stage.attention["exchange"]:
+            _verify_input_plans(
+                ledger, task, child, cores, binding.stages["front"]["outputs"], raw["attention"]["visible"]
+            )
         assert task.tensor(80) == arguments[child].tensor(120)
     requested = domain.attention_request
     pinned = domain.scan_request is not None
@@ -696,6 +842,9 @@ def audit(binding, arguments, inputs, *, placement=None):
         pairs.append(paired)
         selection.append(scan["digest"])
         outputs.extend(digests)
+    assert len(ledger.cache_plans) == 120
+    for site, sends in ledger.cache_plans.items():
+        assert sends == ledger.cache_sends[site]
     verify_scan_sources(binding.worker, binding.stages["retrieval"], binding.outputs["index_cache"])
     assert len(ledger.reserved) == 120
     captures = [grouped_arguments(device, task) for device, task in zip(devices, arguments, strict=True)]
@@ -706,7 +855,9 @@ def audit(binding, arguments, inputs, *, placement=None):
     return dict(
         physical_costs=domain.finish(),
         scan_rows=scans,
-        attention_rows=cores,
+        attention_rows=tuple(tuple(row) + tuple(sorted(set(range(30)) - set(row))) for row in cores)
+        if stage.attention["exchange"]
+        else cores,
         scan_rounds=rounds,
         paired_cores=pairs,
         placement_bytes=cost,
@@ -714,6 +865,7 @@ def audit(binding, arguments, inputs, *, placement=None):
         attention_sha256=outputs,
         static=ledger.ranges,
         stable=ledger.stable,
+        initialized=ledger.initialized,
         expected_writes=ledger.writes,
         attention_roles=ledger.attention,
         argument_hashes=[
@@ -744,9 +896,9 @@ def invocation(binding, path, events):
         assert identity["run_id"] == submit["run_id"] and identity["callable_digest"] == group["callable_digest"]
         assert identity["group_size"] == 4 and identity["chip_rank"] == identity["group_index"] == child
         assert identity["endpoint_dispatch_id"] > 0 and identity["local_capture_index"] >= 0
-        active = sum(ep.child == child for ep in binding.scan_producer.index.scan_inputs["scan_q"].values())
+        orders = _layer_orders(binding, child)
         tasks = assert_layer_graph(
-            json.loads(sidecar.with_name("deps.json").read_bytes()), child, active, orders=_layer_orders(binding, child)
+            json.loads(sidecar.with_name("deps.json").read_bytes()), child, len(orders["post"]), orders=orders
         )
         result.append(dict(device=device, identity=identity, tasks=tasks, arguments=group["arguments"][child]))
     assert len(result) == 4 and len({r["device"] for r in result}) == 4
@@ -763,13 +915,14 @@ def check_capture(binding, events):
     counts.update(host_submissions=ops["submit"], completion_waits=ops["wait"])
     assert ops["submit_next_level_group"] == 1 and ops["submit_next_level"] == 0
     assert single_dispatch(counts, binding.device_ids), counts
-    post = len(binding.scan_producer.index.scan_inputs["scan_q"])
     eng = int("engram" in binding.bindings.records)
-    assert counts["tasks"] == 85 + 4 * eng and counts["blocks"] == 1632 + post + 80 * eng
+    expanded = int(binding.stages["attention"]["exchange"])
+    expected_blocks = sum(len(row) for child in range(4) for row in _layer_orders(binding, child).values())
+    assert counts["tasks"] == 85 + 4 * eng and counts["blocks"] == expected_blocks
     if eng:
         assert counts["by_kernel"]["104"] == dict(role="compute", tasks=4, blocks=80)
     assert counts["unclassified"] == 0
-    for kernel, n in (("138", 120), ("134", 80)):
+    for kernel, n in (("138", 120), ("134", 80 + 40 * expanded)):
         assert counts["by_kernel"][kernel] == dict(role="compute", tasks=4, blocks=n)
     dispatches = invocation(binding, path, events)
     graphs = [r["tasks"] for r in dispatches]
@@ -785,7 +938,7 @@ def check_capture(binding, events):
     static = reconcile(
         uploads,
         binding.scan_audit["static"],
-        binding.scan_audit["stable"],
+        binding.scan_audit["stable"] + binding.scan_audit["initialized"],
         [w for w in runtime_writes if w["owner"] in owners],
         expected_writes=binding.scan_audit["expected_writes"],
     )

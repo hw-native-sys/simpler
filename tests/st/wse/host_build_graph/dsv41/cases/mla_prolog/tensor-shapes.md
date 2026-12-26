@@ -40,10 +40,9 @@ The standalone HC and QA RMS epsilon is `1e-6` and the window RMS epsilon is `1e
 ## Resident outputs
 
 The [deployment](../../operators/mla_prolog/kernels/orchestration/deploy.py) schedules
-K1 from K201 and K229 from K201. Hidden delivery runs on the 10 KV Cores per Device
-and gathers two QA NORM shards. QA Projection occupies the disjoint 20-Core QA
-group while KV Projection consumes the gathered Hidden. K201 closes its 80-Core
-Group so remote BF16 NORM shards are visible before K229 reads them. Logical rank `r` selects Device index `r % 4` and entry
+K229 after K201. Each Device launches 20 QA senders and ten KV receivers.
+Each receiver collects two NORM shards via AllToAllV. K1 and K18 follow
+K229 on disjoint QA and KV Cores. Logical rank `r` selects Device index `r % 4` and entry
 `r // 4` in that Device's ordered Core list. The final two outputs use the
 [FA owner groups](../../common/topology.py) directly.
 

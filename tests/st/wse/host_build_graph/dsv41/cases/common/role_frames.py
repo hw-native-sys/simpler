@@ -118,8 +118,8 @@ class Audit:
         transfer = None
         if address.owner != self.executing:
             self.traffic[name] += address.nbytes
-            transfer = Transfer("exchange::gather_input", (address.owner, self.executing), (self.rank,), address.nbytes)
-            self.accesses.append(Access(name, self.rank, self.executing, address, "TLOAD", "read", transfer))
+            transfer = Transfer("wse::alltoallv", (address.owner, self.executing), (self.rank,), address.nbytes)
+            self.accesses.append(Access(name, self.rank, self.executing, address, "DMA", "read", transfer))
             address = self.ledger.resolve(self.plan.endpoint(landing).tensor())
             assert address.nbytes == source.nbytes
         self.accesses.append(Access(name, self.rank, self.executing, address, "TLOAD", "read"))

@@ -35,14 +35,13 @@ def check_directory(rank, payload, expected):
         assert (published, visible, reserved) == (0, 1, 0), f"{field} invalid SRAM endpoint"
 
 
-def check_reservation(actual, output_bytes, table, *, scratch, host):
+def check_reservation(actual, output_bytes, table, *, host):
     """Account independently for each field and the allocator's final rounding."""
-    required = {"x": 4096, "pre_mix": 128, "shared": 1024, "table": 600}
-    fields = {"x": (0, 4096), "pre_mix": (4096, 128), "shared": (4224 + 384 * scratch, 1024), "table": table}
-    if scratch:
-        required["coefficient"] = 384
-        fields["coefficient"] = (4224, 384)
-    assert output_bytes == 5248 + 384 * scratch, f"{actual.role} shared and coefficient scratch"
+    required = {"x": 4096, "pre_mix": 128, "table": 600}
+    fields = {"x": (0, 4096), "pre_mix": (4096, 128), "table": table}
+    if output_bytes > 4224:
+        required["landing"] = output_bytes - 4224
+        fields["landing"] = (4224, output_bytes - 4224)
     if host:
         required["remote"] = 3072
         fields["remote"] = (output_bytes, 3072)
@@ -106,13 +105,12 @@ def _replicas(worker, stages):
     return selection, selected, by_site, mix
 
 
-def _receiver(layer, ledger, root, child, core, *, scratch, host):
+def _receiver(layer, ledger, root, child, core, *, host):
     rank = core * 4 + child
     call = layer.stages["combine"].arguments[child]
     record = layer.bindings.records["combine"][child]
-    group = layer.stages["front"]["hc"]["group_id"]
-    assert record["scalars"] == [child, *layer.device_ids, group]
-    assert len(record["tensors"]) == call.tensor_count() == 40
+    assert record["scalars"] == [child, *layer.device_ids, 4]
+    assert len(record["tensors"]) == call.tensor_count() == 70
     assert [call.scalar(i) for i in range(call.scalar_count())] == record["scalars"]
     views = []
     for index, tag in enumerate((TensorArgType.INOUT, TensorArgType.INPUT), start=2 * core):
@@ -126,7 +124,7 @@ def _receiver(layer, ledger, root, child, core, *, scratch, host):
     frame, table = views
     assert frame.offset == 0 and frame.allocation == table.allocation
     actual = _frame(layer.worker, frame, f"Combine {rank}")
-    check_reservation(actual, frame.nbytes, (table.offset, table.nbytes), scratch=scratch, host=host)
+    check_reservation(actual, frame.nbytes, (table.offset, table.nbytes), host=host)
     for name, offset, length in (("x", 0, 4096), ("pre_mix", 4096, 128)):
         ep = layer.outputs[name][rank]
         assert (ep.child, ep.core, ep.device_id) == (child, core, layer.device_ids[child])
@@ -135,22 +133,41 @@ def _receiver(layer, ledger, root, child, core, *, scratch, host):
     return frame, table, actual.reserved
 
 
-def _audit_sources(ledger, frame, rank, raw, sources, traffic, accesses):
+def _audit_sources(ledger, frame, base, rank, raw, sources, sel_root, traffic, accesses):
     expected = []
+    cursor = (4224 + 63) & ~63
+    sel_cursor = None
+    sel_src = ledger.resolve(sel_root.tensor())
+    assert sel_src.owner == (sel_root.device_id, sel_root.core), "Combine selection root unexpected physical source"
     for index, (name, ep) in enumerate(sources):
+        if name.startswith("selection"):
+            token = int(name.removeprefix("selection"))
+            if sel_cursor is None:
+                sel_cursor = cursor
+                cursor = (cursor + 8 * 48 + 63) & ~63
+            if sel_src.owner != frame.owner:
+                traffic[name] += 48
+                transfer = Transfer("wse::broadcast", (sel_src.owner, frame.owner), (index,), 48)
+                accesses.append(Access(name, rank, frame.owner, sel_src, "DMA", "read", transfer))
+            expected.append((name, base + sel_cursor + 48 * token, 48, frame.owner))
+            accesses.append(Access(name, rank, frame.owner, frame, "local operand", "read"))
+            continue
         source = ledger.resolve(ep.tensor())
         assert source.owner == (ep.device_id, ep.core), f"Combine {name} unexpected physical source"
-        expected.append((name, ep.address.base, ep.nbytes, source.owner))
         if source.owner != frame.owner:
-            # Only one 64-column half of each shared row crosses this boundary.
-            n = 1024 if name == "packed3" else source.nbytes
-            traffic[name] += n
-            method = "exchange::gather_segments" if name == "packed3" else "exchange::read_indexed_row"
-            transfer = Transfer(method, (source.owner, frame.owner), (index,), n)
-            accesses.append(Access(name, rank, frame.owner, source, "TLOAD", "read", transfer))
+            size = 1024 if name == "packed3" else ep.nbytes
+            traffic[name] += size
+            transfer = Transfer("wse::alltoallv", (source.owner, frame.owner), (index,), size)
+            accesses.append(Access(name, rank, frame.owner, source, "DMA", "read", transfer))
+            expected.append((name, base + cursor, size, frame.owner))
+            cursor = (cursor + size + 63) & ~63
             source = frame
+        else:
+            expected.append((name, ep.address.base, ep.nbytes, source.owner))
         accesses.append(Access(name, rank, frame.owner, source, "local operand", "read"))
+    assert cursor == frame.nbytes, f"Combine rank {rank} landing extent"
     check_directory(rank, raw, expected)
+    return expected
 
 
 def verify_combine(layer, remote, roots=None):
@@ -168,26 +185,18 @@ def verify_combine(layer, remote, roots=None):
     if not host:
         for ep in remote:
             ledger.include_borrowed(worker, ep.tensor(), ep.nbytes)
+    sel_root = stages["gate"]["plans"][0].endpoint("selected")
     accesses, traffic, reserved = [], Counter(), 0
     for rank in range(80):
         core, child = divmod(rank, 4)
         site = layer.device_ids[child], core
-        frame, table, size = _receiver(
-            layer, ledger, roots[child], child, core, scratch=site not in coefficients, host=host
-        )
+        frame, table, size = _receiver(layer, ledger, roots[child], child, core, host=host)
         reserved += size
         x = layer.outputs["x"][rank]
         directory = Endpoint(x.address + table.offset, 600, child, core, site[0])
         assert ledger.resolve(directory.tensor()) == table
         assert _bytes(worker, layer.outputs["pre_mix"][rank]) == mix, f"Combine pre_mix rank {rank}"
         sources = [(f"packed{i}", packed[i][rank if i < 3 else rank // 2]) for i in range(4)]
-        shared = Endpoint(x.address + (frame.nbytes - 1024), 1024, child, core, site[0])
-        column = rank % 2 * 64
-        np.testing.assert_array_equal(
-            read(worker, shared, "<u2", (8, 64)),
-            read(worker, packed[3][rank // 2], "<u2", (8, 128))[:, column : column + 64],
-            err_msg=f"Combine shared shard rank {rank}",
-        )
         for token, ep in enumerate(selection):
             if site in selected and (ep.device_id, ep.core) != site:
                 ep = selected[site].slice(48 * token, 48)
@@ -202,7 +211,18 @@ def verify_combine(layer, remote, roots=None):
         else:
             expert = remote[rank]
         sources.append(("remote", expert))
-        _audit_sources(ledger, frame, rank, _bytes(worker, directory), sources, traffic, accesses)
+        expected = _audit_sources(
+            ledger, frame, x.address.base, rank, _bytes(worker, directory), sources, sel_root, traffic, accesses
+        )
+        _, shared_addr, shared_size, _ = expected[3]
+        if shared_size == 1024:
+            shared = Endpoint(x.address + (shared_addr - x.address.base), 1024, child, core, site[0])
+            column = rank % 2 * 64
+            np.testing.assert_array_equal(
+                read(worker, shared, "<u2", (8, 64)),
+                read(worker, packed[3][rank // 2], "<u2", (8, 128))[:, column : column + 64],
+                err_msg=f"Combine shared shard rank {rank}",
+            )
         accesses.append(Access("directory", rank, site, table, "metadata", "read"))
         accesses.append(Access("output", rank, site, frame, "TSTORE", "write"))
     for access in accesses:

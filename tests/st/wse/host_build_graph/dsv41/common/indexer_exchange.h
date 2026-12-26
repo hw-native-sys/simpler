@@ -18,48 +18,51 @@
 
 namespace dsv41::indexer_exchange {
 inline void submit(const ChipTaskArgs &args) {
-    if (args.scalar_count() != 12 + 4 * CoreListWords)
-        throw std::invalid_argument("invalid Indexer exchange placement");
+    if (args.scalar_count() != 8) throw std::invalid_argument("invalid Indexer exchange placement");
     const unsigned group = args.scalar<unsigned>(1), fields = args.scalar<unsigned>(2);
     const unsigned mask = args.scalar<unsigned>(3);
-    if (group >= 8 || (fields != 2 && fields != 3)) throw std::invalid_argument("invalid Indexer exchange record");
+    if (mask >> 30 || group >= 8 || (fields != 2 && fields != 3))
+        throw std::invalid_argument("invalid Indexer exchange record");
 
     std::vector<wse::GroupEndpoint> members;
     std::array<CoreTaskArgs, 30> blocks;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
-    unsigned cursor = 0;
     for (unsigned child = 0; child < 4; ++child) {
-        const unsigned device = args.scalar<unsigned>(4 + child), count = args.scalar<unsigned>(8 + child);
-        if (count > blocks.size()) throw std::invalid_argument("too many Indexer exchange Blocks");
-        const CoreList cores(args, 12 + child * CoreListWords);
-        for (unsigned i = 0; i < count; ++i) {
-            const auto core = cores.core_at(i);
+        const unsigned device = args.scalar<unsigned>(4 + child);
+        for (unsigned core = 0; core < 30; ++core)
             for (unsigned pe = 0; pe < 4; ++pe)
                 members.push_back({device, core, pe});
-            if (device != rt_wse_device_id()) continue;
-            uint64_t table = 0, bytes = 0;
-            if (mask & (1u << i)) {
-                if (cursor >= args.tensor_count()) throw std::invalid_argument("missing exchange table");
-                const auto &view = args.tensor(cursor++).ref();
-                if (view.dtype != DataType::UINT8 || !view.nbytes() || view.nbytes() % (fields * 40))
-                    throw std::invalid_argument("invalid exchange directory length");
-                table = view.buffer.addr + view.start_offset;
-                bytes = view.nbytes();
-            }
-            blocks[i].add_scalar(table, bytes, fields, group, device, core);
-            launch.placement.emplace_back(core);
-            launch.block_args.push_back(&blocks[i]);
-        }
     }
-    if (cursor != args.tensor_count() || mask >> launch.block_args.size())
-        throw std::invalid_argument("exchange table mask differs from the active receivers");
-    if (launch.block_args.empty()) return;
+    std::array<Tensor, 30> plans;
+    unsigned cursor = 30;
+    for (unsigned core = 0; core < 30; ++core) {
+        const auto &plan = args.tensor(core).ref();
+        if (plan.dtype != DataType::UINT8 || plan.nbytes() < 128)
+            throw std::invalid_argument("invalid exchange plan length");
+        plans[core] = plan;
+        plans[core].manual_dep = true;
+        blocks[core].add_input(plans[core]);
+        uint64_t copies = 0, copy_count = 0;
+        if (mask & (1u << core)) {
+            if (cursor >= unsigned(args.tensor_count())) throw std::invalid_argument("missing local copy table");
+            const auto &view = args.tensor(cursor++).ref();
+            if (view.dtype != DataType::UINT8 || !view.nbytes() || view.nbytes() % 24)
+                throw std::invalid_argument("invalid local copy table length");
+            copies = view.buffer.addr + view.start_offset;
+            copy_count = view.nbytes() / 24;
+        }
+        blocks[core].add_scalar(copies, copy_count, group, core);
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&blocks[core]);
+    }
+    if (cursor != unsigned(args.tensor_count()))
+        throw std::invalid_argument("exchange local copy mask differs from active receivers");
     orchestration::define_group(group, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(launch.block_args.size());
-    invocation.launch_spec.set_require_sync_start(launch.block_args.size() > 1);
+    invocation.launch_spec.set_block_num(30);
+    invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(args.scalar<unsigned>(0), invocation, launch);
 }
 

@@ -20,22 +20,3 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     dsv41::orchestration::Composition graph;
     dsv41::retrieval::deploy(graph, args);
 }
-
-extern "C" OrchestrationConfig reindex_attention_config(const ChipTaskArgs &) {
-    return {
-        .expected_arg_count =
-            dsv41::retrieval::BoundArgs + dsv41::sparse_attn::PagedTensors + dsv41::sparse_attn::PagedScalars
-    };
-}
-
-extern "C" void reindex_attention(const ChipTaskArgs &args) {
-    using namespace dsv41;
-    orchestration::Composition graph;
-    orchestration::NativeArguments scan(retrieval::TensorCount);
-    for (unsigned i = 0; i < retrieval::TensorCount; ++i)
-        scan.tensor_ref(i, args, i, i % retrieval::Fields ? TensorArgType::INPUT : TensorArgType::INOUT);
-    for (unsigned i = 0; i < CoreListWords; ++i)
-        scan.value.add_scalar(args.scalar<uint64_t>(i));
-    const auto selected = retrieval::deploy(graph, scan.value);
-    sparse_attn::deploy_paged<false>(graph, args, retrieval::TensorCount, CoreListWords, selected);
-}

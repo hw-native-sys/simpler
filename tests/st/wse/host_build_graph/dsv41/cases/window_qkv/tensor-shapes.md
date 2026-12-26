@@ -6,7 +6,7 @@ The Host rounds original cos/sin to BF16 using round-to-nearest-even, then write
 
 Q uses 64 Cores, each projecting one 512-dimensional head, with 128 columns per PE. Each of the 40 KV Cores holds K128, with four PEs partitioning N128; 40 partial sums of [8,512] are added and delivered to window normalization.
 
-The standalone and MLA entries share [Q and KV deployment](../../operators/window_qkv/kernels/orchestration/deploy.h). Each Device runs one 16-Block Q task and one 10-Block KV task. A local 1600-byte table on each KV Core identifies all 40 partial-sum views before launch. Kernel 18 loads its operands, quantizes, projects and performs the ordered Reduce and Gather in one task.
+The standalone and MLA entries share [Q and KV deployment](../../operators/window_qkv/kernels/orchestration/deploy.h). Each Device runs one 16-Block Q task and one 10-Block KV task. A local 1472-byte table on each KV Core holds two Host-prepared AllToAllV plans. Kernel 18 loads its operands, quantizes, projects and performs the ordered Reduce and Gather in one task.
 
 ## Inputs, shards and delivery
 
@@ -25,7 +25,7 @@ In complete-layer deployment, Core `80+r` consumes the two BF16 shards published
 
 Each PE reuses the FP8 activations and E8M0 scales of each K128 panel for four N32 output tiles. Q processes 10 panels in order, retaining four FP32 accumulators in tile registers; the last 64 columns undergo RoPE before writeback. Each KV PE loads only one set of activations and scales.
 
-KV quantization uses a Block barrier before projection. Each PE drains its projected columns before entering the common AllReduce. The Reduce barrier admits all 40 KV Cores before peer reads. Gather completes before any cache consumer reads the result.
+KV quantization uses a Block barrier before projection. After the four PEs finish projection, 32 owners each receive one 512-byte tile from each of the 40 KV Cores. The owners add FP32 partials in logical rank order and replicate the results to all 40 Cores before cache consumption.
 
 The following device final-state views are for the standalone case. Shapes include the capacity and padding actually observed by this case.
 

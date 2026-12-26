@@ -21,7 +21,7 @@ inline constexpr unsigned Fields = 3, Scalars = 3 + CoreListWords;
 
 inline void submit(const ChipTaskArgs &a) {
     const auto count = a.scalar<unsigned>(0), stage = a.scalar<unsigned>(1);
-    const bool rendezvous = a.scalar_count() == Scalars + 5;
+    const bool rendezvous = a.scalar_count() == Scalars + 6;
     if (count > 30 || (stage != 1 && stage != 2) || a.tensor_count() != count * Fields ||
         (!rendezvous && a.scalar_count() != Scalars) || (rendezvous && (stage != 2 || count != 30)))
         throw std::invalid_argument("invalid Q projection or postprocessing arguments");
@@ -31,10 +31,11 @@ inline void submit(const ChipTaskArgs &a) {
     std::array<std::array<Tensor, Fields>, 30> views;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    unsigned command = stage;
+    unsigned command = stage, receivers = 0;
     if (rendezvous) {
         const auto id = a.scalar<unsigned>(Scalars);
-        if (id >= 8) throw std::invalid_argument("invalid Indexer Post Group");
+        receivers = a.scalar<unsigned>(Scalars + 5);
+        if (receivers >> 30 || id >= 8) throw std::invalid_argument("invalid Indexer Post Group");
         std::vector<wse::GroupEndpoint> members;
         for (unsigned child = 0; child < 4; ++child)
             for (unsigned core = 0; core < 30; ++core)
@@ -53,7 +54,9 @@ inline void submit(const ChipTaskArgs &a) {
         blocks[i].add_inout(v[0]);
         blocks[i].add_input(v[1]);
         blocks[i].add_input(v[2]);
-        blocks[i].add_scalar(command);
+        // An inactive stripe binds only its counter as the output and still sends QB shards.
+        const bool send_only = rendezvous && !(receivers & (1u << cores.core_at(i)));
+        blocks[i].add_scalar(send_only ? command + 1 : command);
         launch.placement.emplace_back(cores.core_at(i));
         launch.block_args.push_back(&blocks[i]);
     }

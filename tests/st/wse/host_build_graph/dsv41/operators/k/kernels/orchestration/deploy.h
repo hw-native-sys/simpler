@@ -55,7 +55,7 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
     for (unsigned rank = 0; rank < 8; ++rank)
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, cores.core_at(rank), pe});
-    orchestration::define_group(group, members);
+    orchestration::define_group(group, members, true);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<simpler::hbg::Tensor, 2>, 8> fields;
     WseLaunchSpec launch;

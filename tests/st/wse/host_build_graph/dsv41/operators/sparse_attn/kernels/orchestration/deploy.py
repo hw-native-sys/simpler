@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Native deployment of the original token/head/lane sparse-attention scopes."""
 
+import struct
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,6 +17,7 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import (
+    FrameInputs,
     allocate_frames,
     core_lists,
     pack_core_list,
@@ -25,13 +28,18 @@ from tests.st.wse.host_build_graph.dsv41.common.topology import CORES_PER_DEVICE
 
 from .layout import (
     ALL_STATS,
+    COMM_NOTIFY,
     FIELDS,
     GATHERED_O,
     MASK_BYTES,
+    MAX_NOTIFY,
     OUTPUT,
     PAGED_FIELDS,
+    PARTIAL_O,
     QUERY,
     SINK_BYTES,
+    STAT_SRC,
+    STATS_TABLE,
     WORKSPACE_BYTES,
 )
 
@@ -104,6 +112,132 @@ def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
             task.add_scalar(paged.roles[child])
         tasks.append(task)
     return Deployment(tasks, outputs, tuple(endpoints), dict(workspaces), device_ids)
+
+
+def _input_exchange(batch, memories, devices, cores, fields, workspaces, cleanup, *, paged):
+    """Include original MLA senders when receivers move outside the producer cohort."""
+    transfers = []
+    remote = False
+    for key, record in fields.items():
+        token, half, lane = key
+        child = token // 2
+        core = cores[child][10 * (token % 2) + 5 * half + lane]
+        address = workspaces[key]
+        q = record["resident_query"]
+        if q is not None:
+            remote |= (q.child, q.core) != (child, core)
+            for pe in range(4):
+                transfers.append(
+                    (q.child, q.core, q.window, q.offset + pe * 8192, child, core, address, QUERY + pe * 16384, 8192)
+                )
+        if record["remote_window"] is not None:
+            remote = True
+            source, positions = record["remote_window"]
+            for row, index in enumerate(positions):
+                transfers.append(
+                    (
+                        source.child,
+                        source.core,
+                        source.window,
+                        source.offset + 544 * int(index),
+                        child,
+                        core,
+                        address,
+                        PARTIAL_O + row * 544,
+                        544,
+                    )
+                )
+        if record.get("remote_selection") is not None:
+            remote = True
+            sel_src, sel_off, sel_bytes, sel_dst = record["remote_selection"]
+            transfers.append(
+                (sel_src.child, sel_src.core, sel_src.address, sel_off, child, core, address, sel_dst, sel_bytes)
+            )
+    if not remote:
+        return False
+    slots = tuple((c, k) for c in range(4) for k in range(30))
+    ordered = sorted(slots, key=lambda s: (devices[s[0]], s[1]))
+    ranks = {s: i for i, s in enumerate(ordered)}
+    bases = {(c, k): memories[c].get_base_addr(coreid=k).base for c, k in slots}
+    outgoing = Counter((t[0], t[1]) for t in transfers if t[-1])
+    lengths = {s: (12 + 20 * outgoing[s] + 63) & ~63 for s in slots}
+    plan_rows = tuple(tuple(range(30)) for _ in range(4))
+    plan_sizes = tuple(tuple(lengths[c, k] + 64 for k in range(30)) for c in range(4))
+    plan_wins, release = allocate_frames(batch, memories, plan_rows, plan_sizes)
+    addrs = {(c, k): plan_wins[c][k] for c in range(4) for k in range(30)}
+    notify = {s: addrs[s] + lengths[s] for s in slots}
+    sends = {s: [] for s in slots}
+    incoming = dict.fromkeys(slots, 0)
+    for sc, sk, src_a, delta, dc, dk, dst_a, off, sz in transfers:
+        if not sz:
+            continue
+        src, dst = (sc, sk), (dc, dk)
+        cnt = notify[dst].base - bases[dst] if src != dst else 0
+        if src != dst:
+            incoming[dst] += sz
+        sends[src].append((ranks[dst], src_a.base - bases[src] + delta, dst_a.base - bases[dst] + off, sz, cnt))
+    plan_init = FrameInputs(batch)
+    plans = []
+    for c in range(4):
+        plans.append([])
+        for k in range(30):
+            s = (c, k)
+            n, a, cnt_a = lengths[s], addrs[s], notify[s]
+            no = cnt_a.base - bases[s] if incoming[s] else 0
+            payload = struct.pack("<III", len(sends[s]), no, incoming[s]) + b"".join(
+                struct.pack("<5I", *x) for x in sends[s]
+            )
+            plan_init.write(
+                batch.view(a.tensor((n,), DataType.UINT8), address=a, child=c, core=k), payload.ljust(n, b"\0")
+            )
+            batch.workspace(batch.view(cnt_a.tensor((64,), DataType.UINT8), address=cnt_a, child=c, core=k), data=0)
+            plans[c].append(a.tensor((n + 64,), DataType.UINT8))
+    plan_init.retain(release)
+    cleanup.callback(release.pop_all().close)
+    # Keep the compact chip ABI. Exchange plans replace Q pointers for the 20 consumers.
+    # The 10 sender-only cores use otherwise inactive fields on cache lanes.
+    for child, row in enumerate(cores):
+        helpers = iter(sorted(set(range(30)) - set(row)))
+        for local, core in enumerate(row):
+            key = 2 * child + local // 10, local // 5 % 2, local % 5
+            record = fields[key]
+            record["query"] = plans[child][core]
+            if local % 5 and (helper := next(helpers, None)) is not None:
+                # A dynamic secondary uses the window slot for its selection header.
+                field = "pages" if not paged or record["window"].shapes[0] != 1 else "window"
+                record[field] = plans[child][helper]
+    return True
+
+
+def _collective_tables(batch, memories, devices, cores, workspaces, initialized, exchange):
+    """Place PE0 ranks, statistics buffers and the paired lane in each static frame tail."""
+    members = sorted(
+        ((child, core) for child, row in enumerate(cores) for core in (range(30) if exchange else row)),
+        key=lambda slot: (devices[slot[0]], slot[1]),
+    )
+    for token in range(8):
+        child = token // 2
+        for half in range(2):
+            first = (token % 2) * 10 + half * 5
+            slots = [(child, core) for core in cores[child][first : first + 5]]
+            addresses = [workspaces[token, half, i] for i in range(5)]
+            member_idx = {slot: 4 * i for i, slot in enumerate(members)}
+            ranks_bytes = struct.pack("<5I", *(member_idx[slot] for slot in slots))
+            bufs = []
+            for (c, k), addr in zip(slots, addresses, strict=True):
+                off = addr.base - memories[c].get_base_addr(coreid=k).base
+                bufs.append(struct.pack("<8I", off + STAT_SRC, 128, off + ALL_STATS, 640, 0, 0, off + MAX_NOTIFY, 3))
+            table = ranks_bytes + b"".join(bufs)
+            for lane, ((_, core), address) in enumerate(zip(slots, addresses, strict=True)):
+                peer = cores[child][(token % 2) * 10 + 5 * (1 - half) + lane]
+                offset = workspaces[token, 1 - half, lane].base - memories[child].get_base_addr(coreid=peer).base
+                data = table + struct.pack("<3I", 4 * members.index((child, peer)), offset, 0)
+                start = address + STATS_TABLE
+                view = batch.view(
+                    start.tensor((PARTIAL_O - STATS_TABLE,), DataType.UINT8), address=start, child=child, core=core
+                )
+                batch.input(view, data=data)
+                initialized.append(view)
 
 
 def _validate_group(group_id):
@@ -238,7 +372,9 @@ def _workspace(batch, field, initialized, *, compact, root):
             padding = field(start + 8192, (8192,))
             batch.input(padding, data=0)
             initialized.append(padding)
-    batch.workspace(field(ALL_STATS, (GATHERED_O - ALL_STATS,)))
+    batch.workspace(field(ALL_STATS, (COMM_NOTIFY - 64 - ALL_STATS,)))
+    batch.workspace(field(COMM_NOTIFY - 64, (STATS_TABLE - (COMM_NOTIFY - 64),)), data=0)
+    batch.workspace(field(PARTIAL_O, (GATHERED_O - PARTIAL_O,)))
     if root:
         batch.output(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
 
@@ -264,6 +400,17 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         else:
             fixed = placement is not None or inputs.get("scope_owners") is not None
             plan = reuse.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized, fixed=fixed)
+        exchange = _input_exchange(
+            batch,
+            memories,
+            device_ids,
+            plan.cores,
+            plan.bindings,
+            plan.workspaces,
+            plan.cleanup,
+            paged=True,
+        )
+        _collective_tables(batch, memories, device_ids, plan.cores, plan.workspaces, initialized, exchange)
         prepared = _package(plan.bindings, plan.workspaces, device_ids, plan.cores, group_id, paged=plan)
         binding = Binding(
             worker=batch.worker,
@@ -276,6 +423,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
             tasks=prepared.task_args_by_device,
             outputs={"attention": prepared.output_endpoints},
             plans=plan,
+            exchange=exchange,
         )
         if "scan" not in inputs:
             plan.source.attach(binding)
@@ -333,6 +481,8 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         fields[key] = dict(
             size=sizes[child][local],
             query=q_tensor,
+            resident_query=q,
+            remote_window=(w, pool) if remote else None,
             sink=static(end, sink[32 * half : 32 * (half + 1)], DataType.FLOAT32),
             positions=static(end + SINK_BYTES + MASK_BYTES, positions, DataType.INT32),
             window=pool_tensor,
@@ -340,6 +490,8 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         )
         if remote and len(pool):
             fields[key]["visible"] = static(pool_offset, pool, DataType.INT32)
+    exchange = _input_exchange(batch, memories, device_ids, cores, fields, workspaces, cleanup, paged=False)
+    _collective_tables(batch, memories, device_ids, cores, workspaces, initialized, exchange)
     prepared = _package(fields, workspaces, device_ids, cores, group_id)
     return Binding(
         worker=batch.worker,
@@ -352,4 +504,5 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         tasks=prepared.task_args_by_device,
         outputs={"attention": prepared.output_endpoints},
         plans=plans,
+        exchange=exchange,
     )

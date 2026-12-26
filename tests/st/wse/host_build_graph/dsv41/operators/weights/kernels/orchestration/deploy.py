@@ -9,14 +9,16 @@
 
 """Prepare K64 operands, row owners and their physical SRAM tables."""
 
+import struct
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
+from .....common import collective_reqs as reqs
 from .....common import fixed_global_regions as storage
-from .....common import host_binding, indexer_exchange, indexer_runtime, peer_binding
+from .....common import host_binding, indexer_exchange, indexer_runtime
 from .....common.deployment import allocate_frames, pack_core_list, place_blocks, require_die
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -224,7 +226,7 @@ def _allocate(batch, memories, devices, plans, slots, ranks, arena_offset):
     return arenas, full, cleanup
 
 
-def _writers(batch, plans, arenas, writes, tables, immutable):
+def _writers(batch, writes, immutable):
     def write(ep, payload):
         if len(payload) != ep.nbytes:
             raise ValueError("weights physical span differs from encoded bytes")
@@ -235,18 +237,7 @@ def _writers(batch, plans, arenas, writes, tables, immutable):
         writes.append(storage.region("weights output", ep.address, ep.nbytes))
         batch.output(indexer_exchange.operand(batch, ep))
 
-    def table(rank, name, sources):
-        target = arenas[rank].slice(plans[rank].offsets[name], len(sources) * peer_binding.ENDPOINT_BYTES)
-        tables.append((name, rank, target, sources))
-        immutable.append(storage.region(name, target.address, target.nbytes))
-        peer_binding.prepare_sram_peers(
-            batch,
-            name=name,
-            sources=[indexer_exchange.operand(batch, e) for e in sources],
-            targets=[indexer_exchange.operand(batch, target)],
-        )
-
-    return write, output, table
+    return write, output
 
 
 def _validate_options(inputs, arena_offset, group_id):
@@ -259,6 +250,47 @@ def _validate_options(inputs, arena_offset, group_id):
     if type(kernel) is not int or not 0 <= kernel <= 0xFFFFFFFF or type(group_id) is not int or not 0 <= group_id < 8:
         raise ValueError("invalid weights kernel or Group ID")
     return projection, kernel
+
+
+def _projection_tables(arenas, plans, memories, devices, slots, partials, owner, write):
+    def endpoint(rank, name, length):
+        return arenas[rank].slice(plans[rank].offsets[name], length)
+
+    order = [owner] + [r for r in range(L.RANKS) if r != owner]
+    ordered = sorted(slots, key=lambda s: (devices[s[0]], s[1]))
+    pe0 = {s: 4 * i for i, s in enumerate(ordered)}
+    bases = {(c, k): memories[c].get_base_addr(coreid=k).base for c, k in slots}
+    indices_bytes = struct.pack("<80I", *(pe0[slots[r]] for r in order))
+    bufs = []
+    for l_rank, r in enumerate(order):
+        s = slots[r]
+        wb = bases[s]
+        src_off = partials[r].address.base - wb
+        comm_off = endpoint(r, "comm", L.comm_bytes(r, owner)).address.base - wb
+        notify_off = endpoint(r, "notify", 64).address.base - wb
+        scratch, cnt = reqs.reduce_requirements(L.RANKS, l_rank, 1024, 4)
+        dst_off = comm_off if l_rank == 0 else 0
+        dst_bytes = 1024 if l_rank == 0 else 0
+        scr_off = comm_off + (1024 if l_rank == 0 else 0)
+        bufs.append(
+            reqs.pack_buffer(
+                src_off,
+                1024,
+                dst_off,
+                dst_bytes,
+                scr_off,
+                scratch,
+                notify_off if cnt else 0,
+                cnt,
+            )
+        )
+    table_payload = indices_bytes + b"".join(bufs)
+    tables = [endpoint(r, "lanes", L.TABLE_BYTES) for r in range(L.RANKS)]
+    for table in tables:
+        write(table, table_payload)
+    owner_reduced = endpoint(owner, "comm", 1024)
+    reduced = [owner_reduced.slice(row * 128, 128) for row in range(8)]
+    return tables, reduced
 
 
 def prepare(
@@ -303,10 +335,9 @@ def prepare(
     if arena_offset is not None:
         storage.begin_writes(worker, (storage.region("weights", e.address, e.nbytes) for e in full))
     writes = []
-    tables = []
 
     immutable = []
-    write, output, table = _writers(batch, plans, arenas, writes, tables, immutable)
+    write, output = _writers(batch, writes, immutable)
     targets = []
     operands = []
     partials = []
@@ -334,17 +365,15 @@ def prepare(
             target = e.slice(f.offsets["input"], 1024)
             write(target, np.ascontiguousarray(data, dtype="<f4").reshape(8, 32).tobytes())
             partial = target
-            if f.row < 8:
-                output(e.slice(f.offsets["partial"], 1024 if r == owner else 128))
             operands.append(target.tensor(shapes=(8, 32), dtype=DataType.FLOAT32))
+        output(e.slice(f.offsets["comm"], L.comm_bytes(r, owner)))
+        notify_ep = e.slice(f.offsets["notify"], 64)
+        writes.append(storage.region("weights notify", notify_ep.address, notify_ep.nbytes))
+        batch.workspace(indexer_exchange.operand(batch, notify_ep), data=0)
         targets.append(target)
         partials.append(partial)
-    reduced = []
-    for row in range(8):
-        rank = (owner + row) % 80
-        table(rank, "reduction", tuple(ep.slice(128 * row, 128) for ep in partials))
-        reduced.append(arenas[rank].slice(plans[rank].reduced_offset(), 128))
-    table(owner, "gather", tuple(reduced[1:]))
+
+    tables, reduced = _projection_tables(arenas, plans, memories, devices, slots, partials, owner, write)
     result = arenas[owner].slice(plans[owner].offsets["result"], 512)
     output(result)
     plan = None

@@ -100,7 +100,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
             completion = deployment.launch(entry, config=config)
             deployment.wait(completion, timeout=600)
             check_placement(deployment, range(80), _read, placement=placement)
-            check_launches(config, entry, deployment, runs=1, expected_rounds=3 * deployment.options["batches"] + 1)
+            check_launches(config, entry, deployment, runs=1, expected_rounds=1, has_delivery=bool(deployment.delivery))
             if placement is not None:
                 for output in deployment.resident_outputs(completion).values():
                     for rank, endpoint in output["endpoints"].items():

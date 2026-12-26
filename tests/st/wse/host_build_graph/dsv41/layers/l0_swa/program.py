@@ -279,7 +279,7 @@ def prepare_output_ffn(binding, inputs, front, attention, *, wo_input_placement=
             hc_program.output_bindings(worker, mixed),
             inputs["remote_expert_outputs"],
             device_ids=devices,
-            group_id=front["hc"]["group_id"],
+            group_id=FRONT_GROUPS[1],
         )
         combined.validate()
         binding.bindings.add("combine", combined.arguments)

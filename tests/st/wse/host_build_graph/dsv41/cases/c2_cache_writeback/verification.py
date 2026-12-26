@@ -27,7 +27,9 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts import (
 from tests.st.wse.host_build_graph.dsv41.cases.common.locality import Access, SramLedger, check_physical
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_index_publication
+from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
 from tests.st.wse.host_build_graph.dsv41.common.index_traffic import track_transfers
+from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 
 
 def _table(worker, ep, sources):
@@ -86,10 +88,41 @@ def _check_writer(plan, tensors, first, site, replica):
         assert tuple(field["shapes"]) == tuple(target.shapes) and tuple(field["strides"]) == tuple(target.strides)
 
 
+def _check_phase(worker, tables, expected, phase=None):
+    """Match each submitted rank's own sends and remote receive count to the physical cache spans."""
+    ranks = sorted(tables, key=lambda site: (tables[site].device_id, site[1]))
+    bases = {site: worker.device_memory(worker_id=site[0]).get_base_addr(coreid=site[1]).base for site in ranks}
+    incoming = Counter()
+    sends = defaultdict(list)
+    for src, dst in expected:
+        a, b = (src.child, src.core), (dst.child, dst.core)
+        assert src.nbytes == dst.nbytes
+        if a != b:
+            incoming[b] += src.nbytes
+        sends[a].append((ranks.index(b), src.address.base - bases[a], dst.address.base - bases[b], src.nbytes))
+    counters = {}
+    notifications = []
+    for site, ep in tables.items():
+        raw = read(worker, ep, "u1", (ep.nbytes,)).tobytes()
+        offset = 0 if phase is None else struct.unpack_from("<I", raw, phase * 4)[0] * 4
+        count, notify, remote = struct.unpack_from("<3I", raw, offset)
+        assert count == len(sends[site]) and remote == incoming[site]
+        assert bool(notify) == bool(remote)
+        if phase is None and remote:
+            assert notify == ep.address.base - bases[site] + ep.nbytes - 64
+        counters[site] = notify
+        for i, entry in enumerate(sends[site]):
+            target, source, destination, size, counter = struct.unpack_from("<5I", raw, offset + 12 + 20 * i)
+            assert (target, source, destination, size) == entry
+            notifications.append((site, ranks[target], counter))
+    for site, destination, counter in notifications:
+        assert counter == (0 if destination == site else counters[destination])
+
+
 def _check_probe(plan, stage, probe, batch):
     worker = plan.batch.worker
-    _table(worker, probe.directory, probe.targets[-1])
-    tables = {(probe.directory.address.base, 32 * 40)}
+    tables = ({}, {})
+    deliveries = []
     records = stage.outputs["records"]
     by_site = {site: rank for rank, site in plan.cache.index["split_k"]["owner_placement"].items()}
     prefix = "next_" if batch else ""
@@ -106,7 +139,14 @@ def _check_probe(plan, stage, probe, batch):
             _check_writer(plan, key["tensors"], 16 + 3 * rank, site, by_site[site])
             if core != records.core:
                 remote.append(site)
-                _table(worker, stage.fields[rank, "record_peer"], (records,))
+                deliveries.append((records, stage.fields[rank, "records"]))
+        lanes = {(0, core): stage.fields[rank, "lanes"] for rank, core in enumerate(stage.cores)}
+        lane_ep = next(iter(lanes.values()))
+        sample = read(worker, lane_ep, "u1", (lane_ep.nbytes,)).tobytes()
+        assert len(sample) == 544
+        bcast_bufs = [struct.unpack_from("<8I", sample, 32 + 256 + 32 * i) for i in range(8)]
+        assert bcast_bufs[0][1] == 68 * stage.rows and all(b[3] == 68 * stage.rows for b in bcast_bufs)
+        deliveries.clear()
     else:
         assert len(probe.writers) == 8 and probe.writers.keys() == by_site.keys()
         for site, src in probe.writers.items():
@@ -115,9 +155,7 @@ def _check_probe(plan, stage, probe, batch):
                 assert src == records
             else:
                 remote.append(site)
-                _table(worker, src, (records,))
-                tables.add((src.address.base, 40))
-    assert {(r.starts[0], r.size) for r in probe.image.regions} == tables, "missing or extra static cache table"
+                deliveries.append((records, src))
     assert not any(image.readers for image in plan.images), "writeback reader held past the confirmed wait"
     for c, task in enumerate(probe.arguments):
         assert task.scalar_count() == 12 and task.scalar(0) == c
@@ -127,7 +165,7 @@ def _check_probe(plan, stage, probe, batch):
         assert task.scalar(9) == sum(1 << k for child, k in probe.writers if child == c)
         assert task.scalar(10) == sum(1 << k for child, k in probe.writers if child == c and (child, k) not in remote)
         assert task.scalar(11) == (probe.result.core if probe.result.child == c else 30)
-        assert task.tensor_count() == 4 * int(task.scalar(9)).bit_count() + 2 * int(task.scalar(11) != 30)
+        assert task.tensor_count() == 4 * int(task.scalar(9)).bit_count() + int(task.scalar(11) != 30) + 60
         tensors = plan.bindings.records[prefix + "probe"][c]["tensors"]
         slot = 0
         for core in range(30):
@@ -135,8 +173,24 @@ def _check_probe(plan, stage, probe, batch):
                 _check_writer(plan, tensors, slot + 1, (c, core), by_site[c, core])
                 slot += 4
             if core == task.scalar(11):
-                slot += 2
+                assert native_span(task.tensor(slot)) == (probe.result.address.base, probe.result.nbytes)
+                slot += 1
+        for phase in tables:
+            for core in range(30):
+                base = worker.device_memory(worker_id=c).get_base_addr(coreid=core)
+                address, size = native_span(task.tensor(slot))
+                phase[c, core] = Endpoint(base + (address - base.base), size, c, core, plan.cache.devices[c])
+                slot += 1
         assert slot == len(tensors)
+    if deliveries:
+        ep1 = tables[0][records.child, records.core]
+        sample1 = read(worker, ep1, "u1", (ep1.nbytes,)).tobytes()
+        active1, size1, payload1, _ = struct.unpack_from("<4I", sample1, 0)
+        assert active1 == 1 and size1 in (8, 9) and payload1 == 68 * stage.rows
+    ep2 = tables[1][probe.result.child, probe.result.core]
+    sample2 = read(worker, ep2, "u1", (ep2.nbytes,)).tobytes()
+    in_g2, is_probe2, _, size2 = struct.unpack_from("<4I", sample2, 0)
+    assert in_g2 == 1 and is_probe2 == 1 and size2 in (8, 9)
     return len(remote)
 
 
@@ -162,8 +216,12 @@ def _handoff(plan, stage, batch, ledger):
             assert source.address.base == target.base and source.address.identity == target.address.identity
             if batch:
                 if stage.rows == 8:
-                    sources = tuple(comp.fields[t, "row1"] for t in range(8))
-                    _table(worker, comp.fields[comp.roots[rank], "peers1"], (*sources, source))
+                    if rank == 0:
+                        table_ep = comp.fields[comp.roots[0], "lanes"]
+                        raw_t = read(worker, table_ep, "u1", (table_ep.nbytes,)).tobytes()
+                        a2a_off = 80 * 4 + 2 * 80 * 32 + 8 * 4 + 256
+                        a2a_bufs = [struct.unpack_from("<8I", raw_t, a2a_off + 32 * i) for i in range(8)]
+                        assert all(b[1] == 1024 and b[3] == 1024 for b in a2a_bufs)
                 else:
                     owner = comp.placement.index((ep.child, ep.core))
                     _table(worker, comp.fields[owner, "next_prefix"], (source,))
@@ -313,12 +371,12 @@ def _sync(path, plan, lookup):
         observed[kernel, group] += 1
     batches = len(plan.keys)
     expected = {
-        (62, 4): sum(2 if stage.targets else 3 for stage in plan.keys),
-        (132, 0): sum(5 if stage.targets else 3 for stage in plan.keys),
+        (62, 4): batches,  # Probe delivery consumes only local writes after a Block barrier.
+        (132, 0): batches,
     }
     if plan.compressor is not None:
         k = 60 if plan.keys[0].rows == 8 else 61
-        expected[k, 3] = (3 if k == 60 else 4) * batches
+        expected[k, 3] = 1
     assert dict(observed) == expected, (observed, expected)
 
 

@@ -16,7 +16,7 @@ from .....common.topology import LI_GROUPS
 
 STRIPES = 15
 BLOCKS = 30
-FIELDS = 5
+FIELDS = 6
 HEADER = 128
 ABSENT = 0xFFFFFFFF
 ACTIVE = 1
@@ -247,6 +247,7 @@ class Frame:
     length: int = 0
     capacity: int = 0
     tail: int = 0
+    unique_pages: tuple = ()
 
     @property
     def site(self):

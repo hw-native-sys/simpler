@@ -10,7 +10,6 @@
 """Preserve the actual logical inputs and the original physical output storage."""
 
 import json
-import struct
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
@@ -28,6 +27,8 @@ from ....common.fixed_global_regions import native_span
 from ....common.host_binding import same_span
 from ....operators.hc_qa.kernels.orchestration.layout import ARENA_BYTES as HC_BYTES
 from ....operators.hc_qa.kernels.orchestration.layout import FIELDS as HC_FIELDS
+from ....operators.hc_qa.kernels.orchestration.layout import FRAME_BYTES as HC_FRAME
+from ....operators.hc_qa.kernels.orchestration.layout import TABLE_BYTES as HC_TABLE
 from ...common.golden.numerics import bf16, bf16_bytes
 from ...common.measurement import Segment, match_uploads
 from ...common.native_validation import read
@@ -236,13 +237,6 @@ def _bytes(worker, ep):
     return read(worker, ep, "u1", (ep.nbytes,)).tobytes()
 
 
-def _table(worker, target, sources):
-    raw = _bytes(worker, target)
-    assert len(raw) == 40 * len(sources)
-    expected = [(ep.address.base, 0, ep.nbytes, ep.device_id, ep.core, 1, 0) for ep in sources]
-    assert list(struct.iter_unpack("<QQQIIII", raw)) == expected, "incorrect physical peer table"
-
-
 def _rank_words(words, ranks, writers):
     assert len(words) == 3 and len(ranks) == 20
     expected = [0, 0, writers << 16]
@@ -283,18 +277,9 @@ def _projections(binding):
         _rank_words([int(tasks.scalar(i)) for i in range(20, 23)], order, mask)
         assert mask == compression.writer_masks[child]
     assert writers == set(range(4)) and ranks == set(range(64))
-    assert len(weights.partials) == 80 and len(weights.reduced) == 8 and len(weights.tables) == 9
-    for name, rank, target, sources in weights.tables:
-        if name == "reduction":
-            row = (rank - weights.owner) % 80
-            assert row < 8
-            expected = [ep.slice(128 * row, 128) for ep in weights.partials]
-            assert same_span(weights.reduced[row], expected[rank])
-        else:
-            assert name == "gather" and rank == weights.owner
-            expected = weights.reduced[1:]
-        assert all(same_span(a, b) for a, b in zip(expected, sources, strict=True))
-        _table(binding.worker, target, expected)
+    from ...weights.placement import check_weight_tables  # noqa: PLC0415
+
+    check_weight_tables(binding.worker, weights)
 
 
 def _queries(binding):
@@ -338,7 +323,9 @@ def _queries(binding):
             assert same_span(dst, local.endpoint("weight_row"))
             assert _bytes(binding.worker, dst) == _bytes(binding.worker, weight)
         assert all(same_span(a, b) for a, b in zip(expected, peers, strict=True))
-        _table(binding.worker, target, expected)
+    from ...common.indexer_checks import check_post_sends  # noqa: PLC0415
+
+    check_post_sends(binding.worker, q, w.weight)
     assert len(locations) == len(active)
     assert qr_remote == 256 * (
         64 * len(active) - len(locations.intersection((x.arena.child, x.arena.core) for x in qr))
@@ -677,11 +664,9 @@ def _runs(ranges):
 
 
 def _check_frame_payloads(binding, spans, frames):
-    # The device HC collective touches exactly 26 FP32 values at a 32-element pitch.
-    hc = [(a, a + n) for key, (a, n) in HC_FIELDS.items() if key != "statistics"]
-    stats = HC_FIELDS["statistics"][0]
-    hc.extend((a, a + 26 * 4) for a in range(stats, stats + 1024, 128))
-    hc.append((HC_BYTES, HC_BYTES + 80 * 40))
+    # The ordered reduction transports all 32 FP32 slots, including six zeroes.
+    hc = [(a, a + n) for a, n in HC_FIELDS.values()]
+    hc.append((HC_BYTES, HC_FRAME + HC_TABLE))
     for arena in binding.stages["front"]["hc"].arenas:
         owner = repr(arena.identity)
         base = frames[owner][1]
@@ -716,8 +701,8 @@ def _frame_needs(binding, frames, intervals):
             # Scan has its own control, stripe and Scratch alignment checks.
             merged = _runs(ranges)
             for (_, end), (start, _) in zip(merged, merged[1:]):
-                assert start == (end + 63) // 64 * 64, f"unused internal allocation in {owner}"
-            assert last == frames[owner][2], f"unused requested tail in {owner}"
+                assert start == (end + 63) // 64 * 64, f"unused internal allocation in {owner}: {merged}"
+            assert last == frames[owner][2], f"unused requested tail in {owner}: {last} vs {frames[owner]}"
         needs[owner] = min(start for start, _ in ranges), last, (last - base + 127) // 128 * 128
     for key, frame in scan.frames.items():
         if not frame.capacity:

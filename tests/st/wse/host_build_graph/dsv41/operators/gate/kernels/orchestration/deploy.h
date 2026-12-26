@@ -32,7 +32,6 @@ inline void deploy(const ChipTaskArgs &args) {
     std::array<CoreTaskArgs, 30> blocks;
     std::array<simpler::hbg::Tensor, 30> frames;
     std::vector<wse::GroupEndpoint> members;
-    std::vector<wse::GroupEndpoint> scoring;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     for (unsigned rank = 0; rank < 120; ++rank) {
@@ -42,7 +41,6 @@ inline void deploy(const ChipTaskArgs &args) {
         seen[owner] = true;
         for (unsigned pe = 0; pe < 4; ++pe) {
             members.push_back({devices[owner / 30], core, pe});
-            if (((word >> 8) & 127) < 80) scoring.push_back(members.back());
         }
         if (owner / 30 != child) continue;
         auto &frame = frames[core];
@@ -55,9 +53,8 @@ inline void deploy(const ChipTaskArgs &args) {
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[core]);
     }
-    orchestration::define_group(groups & 7, scoring, true);
     orchestration::define_group(groups >> 3, members, true);
-    launch.group_ids = {groups & 7, groups >> 3};
+    launch.group_ids = {groups >> 3};
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(30);
     invocation.launch_spec.set_require_sync_start(true);

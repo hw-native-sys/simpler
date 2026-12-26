@@ -29,7 +29,7 @@ inline void submit(const ChipTaskArgs &args) {
     const auto probe = args.scalar<unsigned>(11);
     if (child >= 4 || args.scalar<unsigned>(1 + child) != device || first >= 128 ||
         (rows != 0 && rows != 4 && rows != 8) || (!rows && writers) || (writers >> Cores) || (local & ~writers) ||
-        probe > Cores || args.tensor_count() != 4 * __builtin_popcount(writers) + 2 * int(probe < Cores))
+        probe > Cores || args.tensor_count() != 4 * __builtin_popcount(writers) + int(probe < Cores) + 2 * int(Cores))
         throw std::invalid_argument("invalid cache exchange ownership");
 
     std::vector<wse::GroupEndpoint> members;
@@ -39,6 +39,7 @@ inline void submit(const ChipTaskArgs &args) {
                 members.push_back({args.scalar<unsigned>(1 + c), core, pe});
     orchestration::define_group(Group, members, true);
 
+    std::array<std::array<Tensor, 2>, Cores> plans;
     unsigned next = 0;
     const auto resolve = [&](unsigned bytes, TensorArgType tag) {
         const auto slot = next++;
@@ -50,16 +51,16 @@ inline void submit(const ChipTaskArgs &args) {
     const auto page = [](uint64_t pages, unsigned position) {
         return uint64_t(uint32_t(pages >> (32 * (position / 128)))) * 128 + position % 128;
     };
+    const unsigned plan_base = 4 * __builtin_popcount(writers) + int(probe < Cores);
     std::array<CoreTaskArgs, Cores> blocks;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {Group};
     for (unsigned core = 0; core < Cores; ++core) {
         const auto bit = 1u << core;
-        uint64_t source = 0, codes = 0, scales = 0, packed = 0, table = 0, out = 0;
-        const bool remote = (writers & bit) && !(local & bit);
+        uint64_t source = 0, codes = 0, scales = 0, packed = 0;
         if (writers & bit) {
-            source = resolve(remote ? 40 : 68 * rows, TensorArgType::INPUT);
+            source = resolve(68 * rows, TensorArgType::INPUT);
             const auto &k = args.tensor(next).ref();
             const auto &s = args.tensor(next + 1).ref();
             const auto &c = args.tensor(next + 2).ref();
@@ -74,13 +75,15 @@ inline void submit(const ChipTaskArgs &args) {
             packed = resolve(c.shapes[0] * 544, TensorArgType::INOUT);
         }
         if (core == probe) {
-            table = resolve(32 * 40, TensorArgType::INPUT);
-            out = resolve(16 * 68, TensorArgType::INOUT);
+            resolve(16 * 68, TensorArgType::INOUT);
         }
-        // Empty members only participate in the original ready and consumed rounds.
-        blocks[core].add_scalar(
-            device, rows, first, split, combined, source, codes, scales, packed, table, out, unsigned(remote)
-        );
+        const auto &p1 = args.tensor(plan_base + core).ref();
+        const auto &p2 = args.tensor(plan_base + Cores + core).ref();
+        auto &views = plans[core];
+        views = {p1, p2};
+        views[0].manual_dep = views[1].manual_dep = true;
+        blocks[core].add_input(views[0], views[1]);
+        blocks[core].add_scalar(device, rows, first, split, combined, source, codes, scales, packed);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[core]);
     }

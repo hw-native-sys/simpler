@@ -24,9 +24,9 @@ Two live batches retain separate frame stacks until the compressor has finished 
 
 | Stage | Partitioning | Delivery and synchronization |
 | ----- | ------------ | ---------------------------- |
-| Projection | BF16 X[8,5120] feeds BF16 WK and WG[512,5120]. Each Core loads its BF16[8,64] input once through Shared. Each PE computes eight N16 tiles for both branches at its contiguous N128. | Host inputs are partitioned at deployment. A compatible resident shard is read in place. Displaced or strided resident rows use bounded indexed reads. All PEs drain FP32 partials before the first Group barrier. |
-| Ordered FP32 sum | Sixty-four distinct Cores each reduce one N32 chunk per PE over all eighty projection ranks in logical order. Job numbers 0–31 represent K and 32–63 represent G. | Each reducer has a bounded directory of eighty sources. The second Group barrier retires all reads before a pool or state producer can reuse partial storage. |
-| Pooling and normalization | Each of four pool owners gathers only missing K/G chunks for its pair. PE-local gated pooling rounds to BF16 RNE. Masked TMOV shares the four N128 squared sums. RMSNorm adds in PE order with epsilon `1e-6`. | Each owner directly stores its own N64 result and stages seven other N64 results. After the third barrier, the eight final receivers gather their missing rows. The last barrier fences all reads. |
+| Projection | BF16 X[8,5120] feeds BF16 WK and WG[512,5120]. Each Core loads its BF16[8,64] input once through Shared. Each PE computes eight N16 tiles for both branches at its contiguous N128. | Host inputs are partitioned at deployment. A compatible resident shard is read in place. Displaced or strided rows arrive through per-batch AllToAllV plans. A local Block barrier publishes FP32 partials. |
+| Ordered FP32 sum | Sixty-four distinct Cores each reduce one N32 chunk per PE over all eighty projection ranks in logical order. Job numbers 0–31 represent K and 32–63 represent G. | Each PE sends its N32 contributions to the 64 reducers. Each reducer has 80 source slots of 512 bytes per batch. The four PEs each accumulate their own 128-byte portion in FP32. |
+| Pooling and normalization | Each of four pool owners gathers only missing K/G chunks for its pair. PE-local gated pooling rounds to BF16 RNE. Masked TMOV shares the four N128 squared sums. RMSNorm adds in PE order with epsilon `1e-6`. | Each owner directly stores its own N64 result and stages seven other N64 results. An AllToAllV sends seven N64 fragments per pool owner to the other receivers. Source completion protects the next reuse. |
 | Main cache | Each pool owner writes one mapped 320-byte row per batch at the logical position `start//2 + row`. Each PE writes eight quantized groups. PE3 rotates the final 64 components using its row's cosine and sine pairs. | The four writers select their own local home view of shared GM. Only those writers receive rotation and 128 bytes of scratch. The layer colocates all four on child 0 and grants only their exact update rows. |
 | Carry and state | An odd start reads the original FP32[2,512] carry for row zero. The next batch uses the previous projected token 7. The final state uses token 7 at odd starts and token 6 at even starts. | The initial carry remains immutable for replay. A second batch has its own carry workspace when required. Eight state owners assemble contiguous K and G values in consumed partial storage. |
 
@@ -40,7 +40,10 @@ Two live batches retain separate frame stacks until the compressor has finished 
 `fixed_batch` starts at position 11, `two_batches` starts at positions 11 and 19, and `even_start` starts at position 10.
 Each case compares 3,072 state and latent elements across the eight logical outputs.
 The resident two-batch cache case checks both invocations, all eight mapped records, the untouched slots and every original source shard.
-A single invocation uses four Group barriers for one batch and seven for two batches.
+Deployment initializes six arrival and target pairs per batch and a separate pair
+for each remote input. Two batches need 96 bytes in the 128-byte phase area.
+Each invocation uses one Group barrier. The four reduction lanes, pool/state delivery and K64
+distribution have independent counters and receive regions.
 
 Standalone C2 publishes two content images after the producing Run succeeds.
 Call `deployment.wait(run, timeout=600)` on the handle returned by `deployment.launch`.
@@ -55,7 +58,7 @@ An application write to any live byte invalidates that image.
 For a composed writeback, the four valid rows go directly to the K receiver on child 0.
 The two-batch path preserves distinct prefix allocations and one local forty-byte descriptor
 per second prefix. The first set of normalized rows drains before a second pooling pass
-reuses the private seven-shard storage. This adds one Group round to the composed double batch.
+reuses the private seven-shard storage.
 Independent calls retain their single final latent and the 1024-byte backing contract.
 
 The standalone operator uses RMSNorm epsilon `1e-6`. [C2 Full](../layers/l2_c2_full/tensor-shapes.md) builds this kernel with `DSV41_LAYER_RMS_NORM_EPS=1e-20f` to match the Flash checkpoint.

@@ -9,13 +9,34 @@
 
 """Reserve native Q/KV frames while retaining complete input identities."""
 
+import struct
+
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import (
+    FrameInputs,
+    allocate_frames,
+    core_lists,
+    pack_core_list,
+    require_device_order,
+    require_die,
+)
 from .....common.host_binding import tensor_endpoint as endpoint
-from .....common.peer_binding import prepare_sram_peers
 from .....common.rotation import RotationReplica
-from .layout import FIELDS, KV_BYTES, QUERY_BYTES
+from .layout import (
+    FIELDS,
+    KV_BYTES,
+    KV_COMM_BYTES,
+    KV_COMM_DST,
+    KV_COMM_DST_BYTES,
+    KV_COMM_NOTIFY,
+    KV_COMM_NOTIFY_BYTES,
+    KV_COMM_SCRATCH,
+    KV_COMM_SCRATCH_BYTES,
+    KV_COMM_SRC_BYTES,
+    KV_TABLE_BYTES,
+    QUERY_BYTES,
+)
 
 SPECS = {
     "qr_input": ((8, 1280), DataType.UINT8),
@@ -40,7 +61,7 @@ def prepare(  # noqa: PLR0912
     compensated=False,
 ):
     worker = batch.worker
-    devices = tuple(device_ids)
+    devices = require_device_order(worker, device_ids)
     memories = require_die(worker, devices)
     query = core_lists(query_cores, 16)
     kv = core_lists(kv_cores, 10, first_core=20)
@@ -49,12 +70,16 @@ def prepare(  # noqa: PLR0912
     if type(group_id) is not int or not 0 <= group_id < 8:
         raise ValueError("QKV Group ID must be in [0, 8)")
     rows = tuple(q + v for q, v in zip(query, kv, strict=True))
-    sizes = ([QUERY_BYTES] * 16 + [KV_BYTES + 1600] * 8 + [KV_BYTES - 2048 + 1600] * 2,) * 4
+    sizes = (
+        [QUERY_BYTES] * 16
+        + [KV_BYTES + KV_COMM_BYTES + KV_TABLE_BYTES] * 8
+        + [KV_BYTES - 2048 + KV_COMM_BYTES + KV_TABLE_BYTES] * 2,
+    ) * 4
     frames, cleanup = allocate_frames(batch, memories, rows, sizes)
     initial = FrameInputs(batch)
     allocations = tuple(dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True))
     windows = [{} for _ in rows]
-    partials, tables = [], []
+    partials, tables, kv_slots, comm_bases = [], [], [], []
     activations = {name: [] for name in ("qr_input", "qr_scales", "hidden")}
     rotations = []
     replicas = []
@@ -73,7 +98,7 @@ def prepare(  # noqa: PLR0912
             )
 
         length = QUERY_BYTES if is_q else KV_BYTES - (2048 if index >= 32 else 0)
-        windows[child][core] = base.tensor((length,), DataType.UINT8)
+        windows[child][core] = base.tensor((length if is_q else length + KV_COMM_BYTES,), DataType.UINT8)
         names = ("qr_input", "qr_scales", "wq", "sq", "rotation") if is_q else ("hidden", "wkv", "skv")
         for name in names:
             field = view(*FIELDS[name])
@@ -101,15 +126,40 @@ def prepare(  # noqa: PLR0912
         else:
             for name in ("kv_codes", "kv_scales", "kv_sum"):
                 batch.output(view(*FIELDS[name]))
+            batch.workspace(view(length, KV_COMM_NOTIFY))
+            batch.workspace(view(length + KV_COMM_NOTIFY, KV_COMM_NOTIFY_BYTES), data=0)
             partials.append(view(FIELDS["kv_sum"][0], (8, 512), DataType.FLOAT32))
-            tables.append(view(length, 1600))
+            tables.append(view(length + KV_COMM_BYTES, KV_TABLE_BYTES))
+            kv_slots.append((child, core))
+            comm_bases.append(base + length)
             if index >= 32:
                 continue
         rotation = view(FIELDS["rotation" if is_q else "kv_rotation"][0], (8, 32, 2), DataType.FLOAT32)
         rotations.append(rotation)
         replicas.append(RotationReplica(batch, rotation, coefficients))
-    peers = prepare_sram_peers(batch, name="KV", sources=partials, targets=tables)
-    initial.retain(cleanup, tables)
+    members = sorted(kv_slots, key=lambda slot: (devices[slot[0]], slot[1]))
+    indices = struct.pack("<40I", *(4 * members.index(slot) for slot in kv_slots))
+    bufs = []
+    for (child, core), comm_addr in zip(kv_slots, comm_bases, strict=True):
+        win = memories[child].get_base_addr(coreid=core).base
+        src_off = comm_addr.base - win
+        bufs.append(
+            struct.pack(
+                "<8I",
+                src_off,
+                KV_COMM_SRC_BYTES,
+                src_off + KV_COMM_DST,
+                KV_COMM_DST_BYTES,
+                src_off + KV_COMM_SCRATCH,
+                KV_COMM_SCRATCH_BYTES,
+                src_off + KV_COMM_NOTIFY,
+                11,
+            )
+        )
+    table_payload = indices + b"".join(bufs)
+    for table in tables:
+        initial.write(table, table_payload)
+    initial.retain(cleanup)
     outputs = {}
     for name, shape, dtype, cores in (
         ("query", (8, 512), DataType.BFLOAT16, query),
@@ -138,7 +188,7 @@ def prepare(  # noqa: PLR0912
         worker=worker,
         batch=batch,
         cleanup=cleanup,
-        tables=peers.endpoints,
+        tables=tuple(t.tensor for t in tables),
         activations=activations,
         rotations=replicas,
         windows=windows,

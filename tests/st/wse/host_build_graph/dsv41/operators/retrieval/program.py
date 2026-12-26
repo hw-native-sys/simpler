@@ -20,6 +20,7 @@ from ...common import fixed_global_regions as storage
 from ...common import host_binding
 from ...common.deployment import CORE_LIST_WORDS
 from ...common.exchange.native import upload
+from ...common.orchestration.native_arguments import NativeBindings
 from ..sparse_attn import program as attention
 from ..sparse_attn.kernels.orchestration import reuse
 from .kernels.orchestration import deploy as deployment
@@ -70,7 +71,7 @@ def children(*, build_dir, pto_isa_root=None):
 
 def build_program(work_dir, *, pto_isa_root=None):
     kernels = children(build_dir=work_dir, pto_isa_root=pto_isa_root)
-    return _chip(work_dir, "orchestration.cpp", [*TENSOR_SIGNATURE, *([D.SCALAR] * CORE_LIST_WORDS)], kernels)
+    return _chip(work_dir, "orchestration.cpp", [*TENSOR_SIGNATURE, *([D.SCALAR] * (CORE_LIST_WORDS + 4))], kernels)
 
 
 def prepare(worker, inputs, *, mode, device_ids=deployment.DEVICE_IDS, workspace_offset=0, global_offset=0, front=None):
@@ -111,21 +112,25 @@ def launch(worker, handle, binding, config):
     return binding.batch.launch(root)
 
 
-def build_reindex(work_dir, *, pto_isa_root=None):
+def build_reindex(work_dir, scan, *, pto_isa_root=None):
     """Compile the two dependent computations under the same grouped root."""
     work_dir = Path(work_dir)
+    header = scan.reindex_abi.generate(work_dir)
     kernels = children(build_dir=work_dir / "scan", pto_isa_root=pto_isa_root)
     kernels += attention.children(build_dir=work_dir / "attention", pto_isa_root=pto_isa_root)
     return ChipCallable.build(
         signature=[
-            *TENSOR_SIGNATURE,
+            *scan.reindex_abi.signature(),
             *attention.PAGED_SIGNATURE,
-            *([D.SCALAR] * (CORE_LIST_WORDS + attention.PAGED_SCALARS)),
+            *([D.SCALAR] * attention.PAGED_SCALARS),
         ],
         func_name="reindex_attention",
         config_name="reindex_attention_config",
         binary=KernelCompiler("wsesim").compile_orchestration(
-            "host_build_graph", str(HERE / "kernels/orchestration/orchestration.cpp"), build_dir=str(work_dir)
+            "host_build_graph",
+            str(HERE / "kernels/orchestration/reindex.cpp"),
+            build_dir=str(header.parent),
+            extra_include_dirs=[str(header.parent)],
         ),
         children=kernels,
     )
@@ -139,7 +144,8 @@ def prepare_reindex(worker, inputs, *, device_ids=deployment.DEVICE_IDS, workspa
         inputs,
         mode=deployment.RetrievalMode.C1,
         device_ids=devices,
-        workspace_offset=workspace_offset + (4 << 20),
+        # The 128K rescan includes both gathered pages and per-sender exchange directories.
+        workspace_offset=workspace_offset + (12 << 20),
     )
     if not plan.rescan:
         raise ValueError("reindex requires the ordered candidate lists")
@@ -147,6 +153,10 @@ def prepare_reindex(worker, inputs, *, device_ids=deployment.DEVICE_IDS, workspa
     reuse.check_pages(worker, inputs, devices, writes=plan.writes)
     with host_binding.preparation(worker) as batch:
         scan = deployment.prepare(batch, plan, global_offset=global_offset)
+        # Use the standard window ABI for Scan so both stages fit one grouped dispatch.
+        scan.reindex_abi = NativeBindings(worker, devices)
+        scan.reindex_abi.add("scan", scan.task_args)
+        scan.reindex_tasks = scan.reindex_abi.seal(batch)
         sparse = dict(
             inputs,
             query=inputs["q"],
@@ -172,10 +182,11 @@ def launch_reindex(worker, handle, scan, fa, config):
         raise ValueError("reindex and attention require a single live binding")
     scan.validate()
     fa.validate()
+    scan.reindex_abi.require_live(scan.batch, scan.reindex_tasks)
 
     def root(orch, _args, _config):
         tasks = []
-        for parts in zip(scan.task_args, fa.task_args_by_device, strict=True):
+        for parts in zip(scan.reindex_tasks, fa.task_args_by_device, strict=True):
             args = TaskArgs()
             for part in parts:
                 for i in range(part.tensor_count()):

@@ -170,7 +170,8 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
         assert single_dispatch(counts, device_ids), counts
         assert counts["copy"] == counts["directory"] == counts["bind"] == counts["unclassified"] == 0
         active = int("engram" in binding.bindings.records)
-        assert (counts["tasks"], counts["blocks"]) == (64 + 4 * active, 1280 + 80 * active), counts
+        senders = 40 if binding.stages["wo_projection"]["exchange"] else 0
+        assert (counts["tasks"], counts["blocks"]) == (64 + 4 * active, 1360 + 80 * active + senders), counts
         if active:
             assert counts["by_kernel"]["104"] == dict(role="compute", tasks=4, blocks=80)
         specs = {

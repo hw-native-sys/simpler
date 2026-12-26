@@ -11,7 +11,6 @@
 
 import json
 import os
-import struct
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,26 +44,23 @@ def _outputs(worker, deployment):
 
 
 def _check_reduce_scatter(worker, deployment, shards):
-    """Check actual native peer directories and the complete FP32 producer order."""
+    """Check the recursive-halving FP64 reduce_scatter order independently of physical placement."""
     assert np.isfinite(shards).all(), "WO output was not refreshed"
     assert shards.shape == (80, 8, 64)
-    total = np.zeros((8, 5120), dtype="<f4")
-    tables = tuple(
-        _read(worker, deployment["windows"][i % 4][i // 4] + int(arena.shapes[0]), layout.TABLE_BYTES)
-        for i, arena in enumerate(deployment["arenas"])
-    )
-    for rank in range(64):
-        slot = deployment["projections"].index(rank)
-        child, core = deployment["placement"][slot]
+    rs_order = [deployment["projections"].index(k) for c in range(4) for k in range(c, 64, 4)]
+    partials = []
+    for slot in rs_order:
+        child = slot % 4
         source = deployment["windows"][child][slot // 4] + layout.PARTIAL
-        for table in tables:
-            entry = struct.unpack_from("<QQQIIII", table, rank * struct.calcsize("<QQQIIII"))
-            assert entry == (source.base, 0, total.nbytes, deployment["device_ids"][child], core, 1, 0)
-        payload = _read(worker, source, total.nbytes)
-        partial = np.frombuffer(payload, dtype="<f4").reshape(total.shape)
-        assert np.isfinite(partial).all(), f"WO partial {rank} was not refreshed"
-        total += partial
-    expected = bf16(total).reshape(8, 80, 64).transpose(1, 0, 2)
+        payload = _read(worker, source, 8 * 5120 * 4)
+        partial = np.frombuffer(payload, dtype="<f4").reshape(8, 5120)
+        assert np.isfinite(partial).all(), f"WO partial {slot} was not refreshed"
+        partials.append(partial.astype(np.float64))
+    tree = np.stack(partials, axis=0)
+    while len(tree) > 1:
+        half = len(tree) // 2
+        tree = tree[:half] + tree[half:]
+    expected = bf16(tree[0].astype("<f4")).reshape(8, 80, 64).transpose(1, 0, 2)
     np.testing.assert_array_equal(shards, expected)
 
 
