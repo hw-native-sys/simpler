@@ -48,7 +48,7 @@
 #include "ring.h"
 #include "scheduler.h"
 #include "scope.h"
-#include "spmd_task_args.h"
+#include "group_task_args.h"
 #include "tensormap.h"
 #include "types.h"
 #include "worker_manager.h"
@@ -4988,7 +4988,7 @@ TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, PendingConsumerRequestsGrou
 }
 
 struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixture {
-    void check_failure(bool staged, int rejected, bool endpoint_owned, bool spmd = false) {
+    void check_failure(bool staged, int rejected, bool endpoint_owned, bool group_template = false) {
         if (staged) {
             first = orchestrator.begin_run();
             orchestrator.submit_next_level(C(5), TaskArgs{}, config, 0);
@@ -5003,13 +5003,13 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
         std::weak_ptr<PosixShmHolder> lease;
         scheduler.invoke([&] {
             run = orchestrator.begin_run();
-            if (spmd) {
-                SpmdTaskArgs plan;
+            if (group_template) {
+                GroupTaskArgs plan;
                 plan.scalars.emplace_back(uint64_t{17});
-                auto prepared = LocalSpmdGroup::prepare(plan, {0, 1, 2}, {}, "a87ff512");
+                auto prepared = LocalGroupTemplate::prepare(plan, {0, 1, 2}, {}, "a87ff512");
                 ASSERT_TRUE(prepared);
-                group = orchestrator.submit_local_spmd(C(6), *prepared, config, {});
-                lease = allocator.slot_state(group.task_slot)->spmd_payload;
+                group = orchestrator.submit_next_level_group(C(6), *prepared, config, {});
+                lease = allocator.slot_state(group.task_slot)->group_payload;
                 ASSERT_FALSE(lease.expired());
             } else {
                 group =
@@ -5040,7 +5040,7 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
             }
             if (handed_off) {
                 EXPECT_FALSE(orchestrator.run_done(run));
-                if (spmd) EXPECT_FALSE(lease.expired());
+                if (group_template) EXPECT_FALSE(lease.expired());
                 EXPECT_EQ(consumed.load(), 0);
                 const auto *slot = allocator.slot_state(group.task_slot);
                 EXPECT_EQ(slot->state.load(), TaskState::RUNNING);
@@ -5073,13 +5073,13 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
         EXPECT_EQ(terminals.load(), 3 + staged);
         EXPECT_EQ(consumed.load(), 1 + staged);
         EXPECT_FALSE(manager.has_staged_run(run));
-        if (spmd) EXPECT_TRUE(lease.expired());
+        if (group_template) EXPECT_TRUE(lease.expired());
         if (orchestrator.run_done(run)) orchestrator.release_run(run);
     }
 };
 
 TEST_F(GroupPublicationFailureTest, TemplateSurvivesPartialPublicationUntilPeerTerminates) {
-    check_failure(/*staged=*/false, /*rejected=*/1, /*endpoint_owned=*/false, /*spmd=*/true);
+    check_failure(/*staged=*/false, /*rejected=*/1, /*endpoint_owned=*/false, /*group_template=*/true);
 }
 
 struct DirectMpiGroupPublicationFailureTest : GroupPublicationFailureTest {
@@ -6071,21 +6071,21 @@ TEST_F(GroupSchedulerFixture, GroupMapsEachMemberToItsTargetWorkerIdNotIndex) {
     wait_consumed(slot);
 }
 
-TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
+TEST_F(GroupSchedulerFixture, GroupRankZeroConsumerWaitsForLastMember) {
     auto producer = orch.submit_next_level(C(40), single_tensor_args(0xA0, TensorArgType::OUTPUT), cfg, 2);
     worker_c.wait_running();
-    SpmdExpander pool;
-    SpmdTaskArgs plan;
+    GroupArgsExpander pool;
+    GroupTaskArgs plan;
     plan.dependencies.add_dep_wait(producer);
     plan.tensors.push_back(
         {{wire_tensor(0xB0), wire_tensor(0xB1)}, true, TensorArgType::OUTPUT_EXISTING, std::nullopt, 0, 0, "out"}
     );
     plan.scalars.emplace_back(std::vector<uint64_t>{0, 1});
-    plan.scalars.emplace_back(SpmdTaskArgs::DomainIndex{0});
-    plan.scalars.emplace_back(SpmdTaskArgs::DomainIndex{0});
+    plan.scalars.emplace_back(GroupTaskArgs::DomainIndex{0});
+    plan.scalars.emplace_back(GroupTaskArgs::DomainIndex{0});
     plan.scalars.emplace_back(std::vector<uint64_t>{17, 9});
     const std::vector<int32_t> workers{1, 0};
-    const SpmdTaskArgs::Contexts contexts{{0x2000, 0x1000}};
+    const GroupTaskArgs::Contexts contexts{{0x2000, 0x1000}};
     const auto group = orch.submit_next_level_group(C(41), pool.expand(plan, workers, contexts), cfg, workers);
     const auto consumer = orch.submit_next_level(C(42), single_tensor_args(0xB0, TensorArgType::INPUT), cfg, 2);
     sched.invoke([] {});
@@ -6128,14 +6128,14 @@ TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
     wait_consumed(producer.task_slot);
 }
 
-TEST(SpmdTemplatePool, ReusesOnlyReturnedBlocksAndGrowsOnDemand) {
-    SpmdTemplatePool pool;
-    SpmdTaskArgs plan;
+TEST(GroupTemplatePool, ReusesOnlyReturnedBlocksAndGrowsOnDemand) {
+    GroupTemplatePool pool;
+    GroupTaskArgs plan;
     plan.scalars.emplace_back(uint64_t{4});
     const auto stage = [&]() {
-        return pool.stage(plan, 2, {}, "1a23f678", spmd_wire_size(plan, 2));
+        return pool.stage(plan, 2, {}, "1a23f678", group_wire_size(plan, 2));
     };
-    const size_t bytes = spmd_wire_size(plan, 2);
+    const size_t bytes = group_wire_size(plan, 2);
     auto first = stage();
     auto alias = first;
     first.reset();
@@ -6159,18 +6159,18 @@ TEST(SpmdTemplatePool, ReusesOnlyReturnedBlocksAndGrowsOnDemand) {
     auto grown = stage();
     EXPECT_TRUE(pool.stats().created);
     EXPECT_EQ(pool.stats().blocks, 3u);
-    EXPECT_EQ(pool.stats().bytes, bytes * 2 + spmd_wire_size(plan, 2));
+    EXPECT_EQ(pool.stats().bytes, bytes * 2 + group_wire_size(plan, 2));
 }
 
-TEST(SpmdTemplatePool, ReusesMatchingBlockBehindSmallerAndForeignBlocks) {
-    SpmdTemplatePool pool;
-    SpmdTaskArgs small;
+TEST(GroupTemplatePool, ReusesMatchingBlockBehindSmallerAndForeignBlocks) {
+    GroupTemplatePool pool;
+    GroupTaskArgs small;
     small.scalars.emplace_back(uint64_t{1});
-    SpmdTaskArgs large;
+    GroupTaskArgs large;
     large.scalars.emplace_back(std::vector<uint64_t>{2, 3});
-    ASSERT_LT(spmd_wire_size(small, 2), spmd_wire_size(large, 2));
-    const auto stage = [&](const SpmdTaskArgs &plan, const std::string &token) {
-        return pool.stage(plan, 2, {}, token, spmd_wire_size(plan, 2));
+    ASSERT_LT(group_wire_size(small, 2), group_wire_size(large, 2));
+    const auto stage = [&](const GroupTaskArgs &plan, const std::string &token) {
+        return pool.stage(plan, 2, {}, token, group_wire_size(plan, 2));
     };
     auto a = stage(large, "1a23f678");
     auto b = stage(small, "1a23f678");
@@ -6195,16 +6195,16 @@ TEST(SpmdTemplatePool, ReusesMatchingBlockBehindSmallerAndForeignBlocks) {
     EXPECT_EQ(pool.stats().bytes, bytes);
 }
 
-TEST(SpmdTemplatePool, SmallestFitKeepsTheLargerBlockAvailableForConcurrentUse) {
+TEST(GroupTemplatePool, SmallestFitKeepsTheLargerBlockAvailableForConcurrentUse) {
     // A page of scalar values plus the wire header occupies two pages.
     const size_t large_members = ::getpagesize() / sizeof(uint64_t);
     for (size_t members : {4u, 2u}) {
         SCOPED_TRACE(members);
-        SpmdTemplatePool pool;
+        GroupTemplatePool pool;
         const auto stage = [&](size_t count) {
-            SpmdTaskArgs plan;
+            GroupTaskArgs plan;
             plan.scalars.emplace_back(std::vector<uint64_t>(count, 1));
-            return pool.stage(plan, count, {}, "1a23f678", spmd_wire_size(plan, count));
+            return pool.stage(plan, count, {}, "1a23f678", group_wire_size(plan, count));
         };
         auto large = stage(large_members);
         auto small = stage(4);
@@ -6227,11 +6227,11 @@ TEST(SpmdTemplatePool, SmallestFitKeepsTheLargerBlockAvailableForConcurrentUse) 
 TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroupConsumption) {
     worker_a.hold_next_request_frames(1);
     worker_b.hold_next_request_frames(1);
-    SpmdTaskArgs plan;
+    GroupTaskArgs plan;
     plan.scalars.emplace_back(std::vector<uint64_t>{17, 41});
-    const auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "1a23f678");
+    const auto prepared = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "1a23f678");
     ASSERT_TRUE(prepared);
-    const auto slot = orch.submit_local_spmd(C(42), *prepared, cfg, {}).task_slot;
+    const auto slot = orch.submit_next_level_group(C(42), *prepared, cfg, {}).task_slot;
     orch.close_run_submission(run_id);
     ASSERT_TRUE(worker_a.wait_held_frames(1));
     ASSERT_TRUE(worker_b.wait_held_frames(1));
@@ -6244,7 +6244,7 @@ TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroup
         const char *frame = test_task_frame(worker.mailbox, record.frame_index);
         uint64_t bytes = 0;
         std::memcpy(&bytes, frame + MAILBOX_OFF_CALLABLE, sizeof(bytes));
-        ASSERT_EQ(bytes, spmd_wire_size(plan, 2));
+        ASSERT_EQ(bytes, group_wire_size(plan, 2));
         const char *blob = frame + MAILBOX_OFF_TASK_ARGS_BLOB;
         uint64_t generation;
         std::memcpy(&generation, blob + CTRL_SHM_NAME_BYTES + sizeof(uint64_t), sizeof(generation));
@@ -6258,7 +6258,7 @@ TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroup
         ASSERT_NE(mapping, MAP_FAILED);
         TaskArgs args;
         EXPECT_NO_THROW(
-            args = read_spmd_member(
+            args = read_group_member(
                 static_cast<const uint8_t *>(mapping), bytes, entry->group_index, entry->group_size, generation
             )
         );
@@ -6291,7 +6291,7 @@ TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroup
     const int idle = shm_open(name.c_str(), O_RDONLY, 0);
     ASSERT_GE(idle, 0);
     close(idle);
-    orch.spmd_pool().clear();
+    orch.group_pool().clear();
     const int stale = shm_open(name.c_str(), O_RDONLY, 0);
     const int error = errno;
     if (stale >= 0) close(stale);
@@ -8281,24 +8281,24 @@ TEST_F(ProgressSchedulerFixture, SameRunGroupPartialFailureCancelsUnpublishedGro
     orchestrator.release_run(run);
 }
 
-TEST_F(ProgressSchedulerFixture, ReorderedLocalSpmdGroupsQueueByChipAndKeepRankOrder) {
+TEST_F(ProgressSchedulerFixture, ReorderedLocalGroupTemplatesQueueByChipAndKeepRankOrder) {
     const auto run = orchestrator.begin_run();
     const auto t0 = device_state_tensor(300);
     const auto t1 = device_state_tensor(301);
-    SpmdTaskArgs plan;
+    GroupTaskArgs plan;
     plan.tensors.push_back({{t0, t1}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
-    const auto forward = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "1a23f678");
+    const auto forward = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "1a23f678");
     std::swap(plan.tensors[0].sources[0], plan.tensors[0].sources[1]);
-    const auto reverse = LocalSpmdGroup::prepare(plan, {1, 0}, {}, "1a23f678");
+    const auto reverse = LocalGroupTemplate::prepare(plan, {1, 0}, {}, "1a23f678");
     ASSERT_TRUE(forward && reverse);
     auto first_done = std::make_shared<TaskCompletion>();
     auto second_done = std::make_shared<TaskCompletion>();
-    const auto first = orchestrator.submit_local_spmd(C(1), *forward, config, {}, first_done);
+    const auto first = orchestrator.submit_next_level_group(C(1), *forward, config, {}, first_done);
     for (auto *ep : endpoints) {
         ASSERT_TRUE(ep->wait_submitted(1));
         ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
     }
-    const auto second = orchestrator.submit_local_spmd(C(2), *reverse, config, {}, second_done);
+    const auto second = orchestrator.submit_next_level_group(C(2), *reverse, config, {}, second_done);
     for (auto *ep : endpoints)
         ASSERT_TRUE(ep->wait_submitted(2));
     EXPECT_FALSE(first_done->done());

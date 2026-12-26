@@ -53,7 +53,7 @@ from simpler.task_interface import (
     ChipCallable,
     CommMarkerCleanupError,
     DataType,
-    SpmdTaskArgs,
+    GroupTaskArgs,
     TaskArgs,
     TaskCompletion,
     TensorArgType,
@@ -1595,7 +1595,7 @@ def test_chip_child_limits_template_mappings_and_remaps_evicted_blocks(monkeypat
 
 @pytest.mark.parametrize("padded", [False, True], ids=["exact", "16KiB"])
 @pytest.mark.parametrize("fault", ["missing", "length", "decode", "generation"])
-def test_chip_child_returns_failed_spmd_frame_before_reuse(monkeypatch, fault, padded):
+def test_chip_child_returns_failed_group_frame_before_reuse(monkeypatch, fault, padded):
     # One scalar column with distinct values for the two logical ranks.
     wire = struct.pack("=4IQI2Q", 0x53504D44, 2, 0, 1, 1, 2, 17, 41)
     template = SharedMemory(create=True, size=16 * 1024 if padded else len(wire))
@@ -1625,11 +1625,11 @@ def test_chip_child_returns_failed_spmd_frame_before_reuse(monkeypatch, fault, p
         elif fault == "generation":
             struct.pack_into("=Q", template.buf, 16, 77)
             _publish_template(harness, 0, template.name, len(wire))
-            reason = b"stale SPMD template generation"
+            reason = b"stale Group template generation"
         else:
             template.buf[0] ^= 1
             _publish_template(harness, 0, template.name, len(wire))
-            reason = b"invalid SPMD template header"
+            reason = b"invalid Group template header"
         harness.start()
         harness.wait_state(0, worker_mod._TASK_FAILED)
         assert ack_at_failure == [(1, _IDLE)]
@@ -10477,8 +10477,8 @@ def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkey
         release_prepare_1.set()
 
 
-@pytest.mark.parametrize("spmd", [False, True], ids=["members", "shared-template"])
-def test_open_callback_receives_group_completion_after_both_chips(spmd):
+@pytest.mark.parametrize("use_template", [False, True], ids=["members", "shared-template"])
+def test_open_callback_receives_group_completion_after_both_chips(use_template):
     from uuid import uuid4
 
     with _two_card_cohort_worker() as (first, last, orch):
@@ -10486,13 +10486,13 @@ def test_open_callback_receives_group_completion_after_both_chips(spmd):
         orch._scope_begin()
         completion = TaskCompletion()
         chip = (first.digest, "CHIP_CALLABLE", "LOCAL_CHIP")
-        if spmd:
-            plan = SpmdTaskArgs()
+        if use_template:
+            plan = GroupTaskArgs()
             plan.add_scalar([17, 41])
             group, _, _ = plan._local_group(
                 [0, 1], [], uuid4().hex, None, worker_mod.ProvenanceTable(), worker_mod._RunBufferUses(), None
             )
-            orch.submit_local_spmd(*chip, group, CallConfig(), [], completion=completion)
+            orch.submit_next_level_group(*chip, group, CallConfig(), [], completion=completion)
         else:
             members = [TaskArgs(), TaskArgs()]
             for args, value in zip(members, (17, 41)):

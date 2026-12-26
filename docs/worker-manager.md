@@ -110,7 +110,7 @@ Each dispatch names the same slot and a different `group_index`.
 For explicit arguments the endpoint encodes `task_args_list[group_index]`.
 For a shared CHIP template the list is empty and `group_size()` uses
 `target_worker_ids.size()`. The endpoint sends a reference to
-`slot.spmd_payload` and L2 uses its logical index to select a member.
+`slot.group_payload` and L2 uses its logical index to select a member.
 
 ---
 
@@ -192,7 +192,7 @@ the child acknowledges the matching frame generation before publishing
 
 ### Shared template lifetime
 
-Each L3 Worker maintains a pool of POSIX shared memory blocks. L3 first
+Each L3 Worker maintains a `GroupTemplatePool` of POSIX shared memory blocks. L3 first
 looks for an idle block of exactly the requested size in its namespace.
 If there is no exact match, it takes the smallest block that fits. This
 leaves larger blocks available for concurrent Groups. If none fits, L3
@@ -234,15 +234,15 @@ hexadecimal. On Linux, if a nested L3 dies, the root can unlink its orphan
 templates during namespace cleanup after confirming that the creator's
 process group has exited. The cleanup journal retains failed work for retry.
 
-When Host tracing is active, `node.submit` carries `spmd_template=1`,
-`spmd_bytes` (current length) and `spmd_stage_ns` for a shared submission.
-`spmd_blocks` and `spmd_pool_bytes` report the current L3 pool's block
-count and byte capacity. They exclude page rounding and any retired
-mappings in child processes. `spmd_created=1`
-marks a new or replaced segment. Staging precedes the submit span. The
+When Host tracing is active, `node.submit` carries `group_template=1`,
+`group_bytes` (current length) and `group_stage_ns` for a shared submission.
+On `node.group_stage`, `group_blocks` and `group_pool_bytes` report the current
+L3 pool's block count and byte capacity. They exclude page rounding and any
+retired mappings in child processes. `group_created=1` marks a new or
+replaced segment. Staging precedes the submit span. The
 duration of `node.graph_build` already includes both. Each child's
-`chip.spmd_read` covers mapping lookup and argument decoding, with
-`spmd_block`, `spmd_generation` and `spmd_mapped=1` on a new mapping.
+`chip.group_read` covers mapping lookup and argument decoding, with
+`group_block`, `group_generation` and `group_mapped=1` on a new mapping.
 Match events by run ID, task slot and member index.
 
 ### 3.1 Single-set progress path

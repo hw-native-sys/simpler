@@ -21,7 +21,7 @@ import sys
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, SpmdTaskArgs, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, GroupTaskArgs, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestCase, scene_test
 
@@ -222,11 +222,11 @@ if sys.platform == "linux":
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
-class TestL3SpmdTemplate(SceneTestCase):
+class TestL3GroupTemplate(SceneTestCase):
     """Exercise a permuted group with a reversed Host view and device shards."""
 
     CALLABLE = TestL3TensorDispatch.CALLABLE
-    CASES = [{"name": "spmd", "platforms": ["a2a3sim", "a2a3"], "manual": ["a2a3"], "config": {"device_count": 2}}]
+    CASES = [{"name": "template", "platforms": ["a2a3sim", "a2a3"], "manual": ["a2a3"], "config": {"device_count": 2}}]
 
     def test_run(self, st_worker):
         worker = st_worker
@@ -242,7 +242,7 @@ class TestL3SpmdTemplate(SceneTestCase):
             for rank in range(2):
                 result[rank].fill_(rank + 1)
                 worker.copy_to(addends[rank], outputs[rank])
-            template = SpmdTaskArgs()
+            template = GroupTaskArgs()
             template.add_tensor(
                 inputs.tensor((2, SIZE), _F32, byte_offset=64),
                 shape=(SIZE,),
@@ -284,7 +284,7 @@ class TestL3SpmdTemplate(SceneTestCase):
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestL3SpmdTemplateMailbox(TestL3SpmdTemplate):
+class TestL3GroupTemplateMailbox(TestL3GroupTemplate):
     """Run the same bindings and golden on the local mailbox backend."""
 
     def test_group_reads_second_row_of_permuted_producer(self, st_worker):
@@ -295,12 +295,12 @@ class TestL3SpmdTemplateMailbox(TestL3SpmdTemplate):
         bias = st_worker.create_buffer(nbytes)
         torch.frombuffer(bias.shm.buf, dtype=DTYPE, count=SIZE).fill_(3)
 
-        producer = SpmdTaskArgs()
+        producer = GroupTaskArgs()
         producer.add_tensor(inputs.tensor((SIZE,), _F32), rank_stride_bytes=nbytes)
         producer.add_tensor(bias.tensor((SIZE,), _F32))
         producer.add_tensor(partials.tensor((SIZE,), _F32), TensorArgType.OUTPUT_EXISTING, rank_stride_bytes=nbytes)
 
-        consumer = SpmdTaskArgs()
+        consumer = GroupTaskArgs()
         consumer.add_tensor(partials.tensor((SIZE,), _F32, byte_offset=nbytes))
         consumer.add_tensor(inputs.tensor((SIZE,), _F32), rank_stride_bytes=nbytes)
         consumer.add_tensor(outputs.tensor((SIZE,), _F32), TensorArgType.OUTPUT_EXISTING, rank_stride_bytes=nbytes)

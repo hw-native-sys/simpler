@@ -63,7 +63,7 @@ target_sources(_task_interface PRIVATE
     # always_assert (Tensor::make -> init_external). The binding does not link
     # the runtime orchestration/common.cpp that provides these for runtime .so.
     ${CMAKE_SOURCE_DIR}/src/common/task_interface/assert_compat.cpp
-    ${CMAKE_SOURCE_DIR}/src/common/task_interface/spmd_task_args.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/task_interface/group_task_args.cpp
 )
 
 target_include_directories(_task_interface PRIVATE

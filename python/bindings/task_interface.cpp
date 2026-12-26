@@ -83,7 +83,7 @@
 #include "data_type.h"
 #include "worker_chip_orch_comm.h"
 #include "worker_bind.h"
-#include "spmd_task_args.h"
+#include "group_task_args.h"
 #include "task_args_wire.h"
 #include "tensor.h"
 
@@ -96,21 +96,21 @@ struct PyChipCallable {
 
 // A concurrent append under the GIL forks the plan while native readers
 // still own a snapshot. Uncontended submissions share the descriptor storage.
-struct SpmdTaskArgsBuilder {
-    std::shared_ptr<SpmdTaskArgs> plan = std::make_shared<SpmdTaskArgs>();
+struct GroupTaskArgsBuilder {
+    std::shared_ptr<GroupTaskArgs> plan = std::make_shared<GroupTaskArgs>();
 
-    std::optional<LocalSpmdGroup> prepare_local(
-        std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts, std::string token, const PyChipCallable *chip,
-        GroupRequirements needs, const LocalSpmdGroup::BufferVisitor &visit_buffer
+    std::optional<LocalGroupTemplate> prepare_local(
+        std::vector<int32_t> workers, GroupTaskArgs::Contexts contexts, std::string token, const PyChipCallable *chip,
+        GroupRequirements needs, const LocalGroupTemplate::BufferVisitor &visit_buffer
     ) const {
-        return LocalSpmdGroup::prepare_snapshot(
+        return LocalGroupTemplate::prepare_snapshot(
             plan, std::move(workers), std::move(contexts), std::move(token), chip ? &chip->get() : nullptr,
             visit_buffer, needs
         );
     }
 
-    SpmdTaskArgs &edit() {
-        if (!plan.unique()) plan = std::make_shared<SpmdTaskArgs>(*plan);
+    GroupTaskArgs &edit() {
+        if (!plan.unique()) plan = std::make_shared<GroupTaskArgs>(*plan);
         return *plan;
     }
 };
@@ -2302,22 +2302,22 @@ Tensor index_tensor(const Tensor &src, nb::handle key) {
     return out;
 }
 
-void add_spmd_tensor(
-    SpmdTaskArgsBuilder &self, nb::handle tensor, TensorArgType tag, nb::handle shape, nb::handle strides,
+void add_group_tensor(
+    GroupTaskArgsBuilder &self, nb::handle tensor, TensorArgType tag, nb::handle shape, nb::handle strides,
     int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer, std::string name
 ) {
     if (shape.is_none() != strides.is_none()) {
-        throw std::invalid_argument("SpmdTaskArgs requires shape and strides together");
+        throw std::invalid_argument("GroupTaskArgs requires shape and strides together");
     }
     const bool per_rank = nb::isinstance<nb::list>(tensor) || nb::isinstance<nb::tuple>(tensor);
-    SpmdTaskArgs::TensorSlot slot{{}, per_rank, tag, transfer, offset_bytes, rank_stride_bytes, std::move(name)};
+    GroupTaskArgs::TensorSlot slot{{}, per_rank, tag, transfer, offset_bytes, rank_stride_bytes, std::move(name)};
     if (per_rank) {
         if (!nb::try_cast(tensor, slot.sources)) {
-            throw nb::type_error("SpmdTaskArgs expects a sequence of Tensor views");
+            throw nb::type_error("GroupTaskArgs expects a sequence of Tensor views");
         }
     } else {
         if (!nb::isinstance<Tensor>(tensor)) {
-            throw nb::type_error("SpmdTaskArgs expects a Tensor, list of Tensors or tuple of Tensors");
+            throw nb::type_error("GroupTaskArgs expects a Tensor, list of Tensors or tuple of Tensors");
         }
         slot.sources.push_back(nb::cast<const Tensor &>(tensor));
     }
@@ -2332,7 +2332,7 @@ void add_spmd_tensor(
         }
     }
     auto &plan = self.edit();
-    if (!plan.scalars.empty()) throw std::logic_error("SpmdTaskArgs: cannot add tensor after scalar");
+    if (!plan.scalars.empty()) throw std::logic_error("GroupTaskArgs: cannot add tensor after scalar");
     plan.tensors.push_back(std::move(slot));
 }
 
@@ -2596,7 +2596,7 @@ uint64_t encode_scalar(nb::handle value) {
     throw std::invalid_argument("add_scalar: value must be int, float, bool, or a ctypes scalar");
 }
 
-void add_spmd_scalar(SpmdTaskArgsBuilder &self, nb::handle value) {
+void add_group_scalar(GroupTaskArgsBuilder &self, nb::handle value) {
     if (!nb::isinstance<nb::list>(value) && !nb::isinstance<nb::tuple>(value)) {
         const auto bits = encode_scalar(value);
         self.edit().scalars.emplace_back(bits);
@@ -3594,11 +3594,11 @@ NB_MODULE(_task_interface, m) {
         return named;
     });
 
-    nb::class_<LocalSpmdGroup>(m, "_LocalSpmdGroup");
-    nb::class_<SpmdTaskArgsBuilder>(m, "SpmdTaskArgs")
+    nb::class_<LocalGroupTemplate>(m, "_LocalGroupTemplate");
+    nb::class_<GroupTaskArgsBuilder>(m, "GroupTaskArgs")
         .def(
             "_local_group",
-            [](const SpmdTaskArgsBuilder &self, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
+            [](const GroupTaskArgsBuilder &self, std::vector<int32_t> workers, GroupTaskArgs::Contexts contexts,
                std::string token, const PyChipCallable *chip, const ProvenanceTable &registry, const RunBufferUses &run,
                const Orchestrator *orch) -> nb::object {
                 nb::list host;
@@ -3624,35 +3624,35 @@ NB_MODULE(_task_interface, m) {
         )
         .def(nb::init<>())
         .def(
-            "add_tensor", &add_spmd_tensor, nb::arg("tensor"), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(),
+            "add_tensor", &add_group_tensor, nb::arg("tensor"), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(),
             nb::arg("shape") = nb::none(), nb::arg("strides") = nb::none(), nb::arg("offset_bytes") = 0,
             nb::arg("rank_stride_bytes") = 0, nb::arg("transfer") = nb::none(), nb::arg("name") = "",
             "Snapshot a shared Tensor or one per logical rank. Strides count elements and offsets count bytes."
         )
         .def(
-            "add_scalar", &add_spmd_scalar, nb::arg("value"),
+            "add_scalar", &add_group_scalar, nb::arg("value"),
             "Append one scalar slot. A list or tuple supplies one value per worker in submission order. "
             "A single value is broadcast to every worker."
         )
         .def(
             "_add_domain_index",
-            [](SpmdTaskArgsBuilder &self, size_t index) {
-                self.edit().scalars.emplace_back(SpmdTaskArgs::DomainIndex{index});
+            [](GroupTaskArgsBuilder &self, size_t index) {
+                self.edit().scalars.emplace_back(GroupTaskArgs::DomainIndex{index});
             }
         )
         .def(
             "_snapshot",
-            [](const SpmdTaskArgsBuilder &self) {
+            [](const GroupTaskArgsBuilder &self) {
                 return self;
             }
         )
         .def(
             "_domain_slots",
-            [](const SpmdTaskArgsBuilder &self) {
+            [](const GroupTaskArgsBuilder &self) {
                 std::vector<std::pair<size_t, size_t>> slots;
                 const auto &scalars = self.plan->scalars;
                 for (size_t i = 0; i < scalars.size(); ++i) {
-                    if (const auto *domain = std::get_if<SpmdTaskArgs::DomainIndex>(&scalars[i])) {
+                    if (const auto *domain = std::get_if<GroupTaskArgs::DomainIndex>(&scalars[i])) {
                         slots.emplace_back(i, domain->value);
                     }
                 }
@@ -3661,31 +3661,31 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "_tensor_name",
-            [](const SpmdTaskArgsBuilder &self, size_t index) {
+            [](const GroupTaskArgsBuilder &self, size_t index) {
                 return self.plan->tensors.at(index).name;
             }
         )
         .def(
             "add_dep",
-            [](SpmdTaskArgsBuilder &self, nb::args deps) {
+            [](GroupTaskArgsBuilder &self, nb::args deps) {
                 add_dependencies(self.edit().dependencies, deps, true);
             },
             "Retain each producer until group completion."
         )
         .def(
             "add_dep_wait",
-            [](SpmdTaskArgsBuilder &self, nb::args deps) {
+            [](GroupTaskArgsBuilder &self, nb::args deps) {
                 add_dependencies(self.edit().dependencies, deps, false);
             },
             "Add ordering dependencies on producers."
         );
 
-    nb::class_<SpmdExpander>(m, "_SpmdExpander")
+    nb::class_<GroupArgsExpander>(m, "_GroupArgsExpander")
         .def(nb::init<>())
         .def(
-            "expand", [](SpmdExpander &pool, const SpmdTaskArgsBuilder &args, const std::vector<int32_t> &workers,
-                         const SpmdTaskArgs::Contexts &contexts) {
-                const std::shared_ptr<const SpmdTaskArgs> snapshot = args.plan;
+            "expand", [](GroupArgsExpander &pool, const GroupTaskArgsBuilder &args, const std::vector<int32_t> &workers,
+                         const GroupTaskArgs::Contexts &contexts) {
+                const std::shared_ptr<const GroupTaskArgs> snapshot = args.plan;
                 nb::gil_scoped_release release;
                 return pool.expand(*snapshot, workers, contexts);
             }
@@ -5694,9 +5694,9 @@ NB_MODULE(_task_interface, m) {
         "The byte offset is applied once, and strided views retain their geometry."
     );
 
-    m.def("_read_spmd_member", [](nb::handle data, size_t rank, size_t count, uint64_t generation) {
+    m.def("_read_group_member", [](nb::handle data, size_t rank, size_t count, uint64_t generation) {
         PyBufferView view(data);
-        return read_spmd_member(static_cast<const uint8_t *>(view.data()), view.size(), rank, count, generation);
+        return read_group_member(static_cast<const uint8_t *>(view.data()), view.size(), rank, count, generation);
     });
 
     m.def(

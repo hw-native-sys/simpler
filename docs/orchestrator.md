@@ -65,11 +65,11 @@ public:
                                           const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
                                           const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {},
                                           std::shared_ptr<TaskCompletion> completion = {});
-    SubmitResult submit_local_spmd(const CallableIdentity &callable,
-                                   const LocalSpmdGroup &group,
-                                   const CallConfig &config,
-                                   const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-                                   std::shared_ptr<TaskCompletion> completion = {});
+    SubmitResult submit_next_level_group(const CallableIdentity &callable,
+                                          const LocalGroupTemplate &group,
+                                          const CallConfig &config,
+                                          const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+                                          std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_sub(const CallableIdentity &callable,
                             const TaskArgs &args,
                             std::optional<int32_t> worker_id = std::nullopt,
@@ -294,10 +294,13 @@ members and required producer outcomes succeed.
 A [resident loop](user/reference/python-api.md#group-feedback)
 observes each Group via its own `TaskCompletion` while the run stays open.
 
-The Python facade also accepts a single [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs)
-for a local or Direct MPI L3-to-L2 CHIP group, including an L3 under L4.
-Tensors can be shared, selected by position
-or sliced with an affine offset. Scalars can be broadcast or supplied as a
+For local and Direct MPI L3-to-L2 CHIP groups, including an L3 under L4,
+`submit_next_level_group` accepts either one `TaskArgs` per worker in a list
+or one [`GroupTaskArgs` template](user/reference/python-api.md#grouptaskargs).
+Both forms return one `TaskHandle` for the entire group.
+
+In a template, tensors can be shared, selected by position or sliced with
+an affine offset. Scalars can be broadcast or supplied as a
 list or tuple in worker order. The caller chooses the position and values of
 any logical shard indices and counts in the CHIP signature. The parent
 resolves each distinct communication domain against the live Worker and maps
@@ -306,11 +309,11 @@ device contexts. Direct MPI carries the domain binding in the same metadata
 as an explicit group. Each L2 resolves its own context. Repeated context
 slots retain their positions in the CHIP scalar ABI.
 
-Generated HOST callbacks pass a tensor array directly to `SpmdTaskArgs.add_tensor`
+Generated HOST callbacks pass a tensor array directly to `GroupTaskArgs.add_tensor`
 as a list or tuple of descriptors in logical rank order. Each descriptor keeps
 its own strides and byte offset. For a leading-axis selection on a dense tensor,
 the callback passes the local shape, local strides and physical row pitch in
-bytes to the same method. Ordering tokens arrive prebound, indexed by worker ID.
+bytes to the same method.
 
 Each submission snapshots the current template and domain references.
 L3 checks every tensor view against its target and access grants before
@@ -334,11 +337,12 @@ Groups in separate Runs. Every submission encodes the current columns and
 scalar values. The Scheduler attaches the resolved edges after the builder
 posts the registration command.
 
-For an eligible local CHIP group, `submit_local_spmd` stages one immutable
-template for all targets. Device-only and scalar-only groups can use this
-path on TMR even when the Worker manages Host mappings. The L3 task slot
-leases a [pool block](worker-manager.md#shared-template-lifetime) until
-`CONSUMED`, including cancellation.
+For an eligible local CHIP group, the `LocalGroupTemplate` overload of
+`submit_next_level_group` stages one immutable template for all targets.
+Device-only and scalar-only groups can use this path on TMR even when
+the Worker manages Host mappings. The L3 task slot leases a
+[pool block](worker-manager.md#shared-template-lifetime) until `CONSUMED`,
+including cancellation.
 Reordering targets changes which rank each worker executes. Domain contexts
 follow worker IDs. The user callable receives only the arguments specified
 by its signature.
@@ -371,7 +375,7 @@ Callers submit tasks that wait for same-level peers as one complete group.
 Submitting those members as independent singles can start one member before
 its peers are READY, leaving the running member unable to finish.
 
-The explicit group entry accepts the full member list.
+Both overloads call `submit_impl`. The list overload passes the full member list.
 
 ```cpp
 SubmitResult Orchestrator::submit_next_level_group(
@@ -401,7 +405,7 @@ Both [local request forms](worker-manager.md#34-frame-layout) dispatch
 member `i` to `workers[i]`. For an explicit multi-member group the endpoint
 encodes `task_args_list[i]`. For a shared group the list is empty. Each L2
 uses `group_index` and `group_size` from its run-state entry to construct its
-own `TaskArgs` from `slot.spmd_payload`. It acknowledges the frame once
+own `TaskArgs` from `slot.group_payload`. It acknowledges the frame once
 the copy completes and can reuse its mapping on later submissions.
 
 ### Group ordering within a run

@@ -24,7 +24,7 @@ import pytest
 import torch
 from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TensorArgType
+from simpler.task_interface import CommBufferSpec, DataType, GroupTaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestCase, scene_test
@@ -127,7 +127,7 @@ class TestAllreduceOnephaseP2(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-def _spmd_allreduce(orch, callables, task_args, config):
+def _group_allreduce(orch, callables, task_args, config):
     count, nbytes, window_size = _allreduce_scratch_params("onephase", 2)
     workers = [1, 0]
     with orch.allocate_domain(
@@ -136,7 +136,7 @@ def _spmd_allreduce(orch, callables, task_args, config):
         window_size=window_size,
         buffers=[CommBufferSpec(name="scratch", dtype="float32", count=count, nbytes=nbytes)],
     ) as domain:
-        args = SpmdTaskArgs()
+        args = GroupTaskArgs()
         args.add_tensor([_rehosted_ref_for(task_args, getattr(task_args, f"in_{i}")) for i in range(2)])
         args.add_tensor(
             [_rehosted_ref_for(task_args, getattr(task_args, f"out_{i}")) for i in range(2)],
@@ -158,12 +158,12 @@ def _spmd_allreduce(orch, callables, task_args, config):
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
-class TestSpmdAllreduceOnephaseP2(SceneTestCase):
+class TestGroupAllreduceOnephaseP2(SceneTestCase):
     """Logical rank zero uses Worker 1 and its domain context."""
 
-    CALLABLE = {"orchestration": _spmd_allreduce, "callables": _ALLREDUCE_MODES[:1]}
+    CALLABLE = {"orchestration": _group_allreduce, "callables": _ALLREDUCE_MODES[:1]}
     CASES = [
-        {"name": "spmd", "platforms": ["a2a3sim", "a2a3", "a5sim"], "manual": ["a2a3"], "config": {"device_count": 2}}
+        {"name": "group", "platforms": ["a2a3sim", "a2a3", "a5sim"], "manual": ["a2a3"], "config": {"device_count": 2}}
     ]
 
     def generate_args(self, params):
@@ -176,10 +176,10 @@ class TestSpmdAllreduceOnephaseP2(SceneTestCase):
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestSpmdAllreduceOnephaseP2Mailbox(TestSpmdAllreduceOnephaseP2):
+class TestGroupAllreduceOnephaseP2Mailbox(TestGroupAllreduceOnephaseP2):
     """Run the same bindings and golden on the local mailbox backend."""
 
-    CASES = [dict(case, platforms=["a2a3sim", "a2a3"]) for case in TestSpmdAllreduceOnephaseP2.CASES]
+    CASES = [dict(case, platforms=["a2a3sim", "a2a3"]) for case in TestGroupAllreduceOnephaseP2.CASES]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))

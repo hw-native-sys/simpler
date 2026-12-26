@@ -353,10 +353,10 @@ TEST_F(OrchestratorFixture, SharedTemplateRejectsReadOnlyInoutBeforeDispatch) {
     tensor.buffer.identity.generation = 1;
     auto read_only = tensor;
     read_only.buffer.access = static_cast<uint8_t>(AccessMode::READ);
-    SpmdTaskArgs plan;
+    GroupTaskArgs plan;
     plan.tensors.push_back({{tensor, read_only}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
     try {
-        (void)LocalSpmdGroup::prepare(plan, {1, 0}, {}, "9a805ff1");
+        (void)LocalGroupTemplate::prepare(plan, {1, 0}, {}, "9a805ff1");
         FAIL() << "accepted a read-only INOUT on the second rank";
     } catch (const std::invalid_argument &e) {
         EXPECT_NE(std::string(e.what()).find("rank 1, worker 0"), std::string::npos);
@@ -366,13 +366,13 @@ TEST_F(OrchestratorFixture, SharedTemplateRejectsReadOnlyInoutBeforeDispatch) {
 
 #ifdef __linux__
 TEST_F(OrchestratorFixture, FailedTemplateReservationUnlinksBeforeSlotAllocation) {
-    SpmdTaskArgs plan;
+    GroupTaskArgs plan;
     plan.scalars.emplace_back(uint64_t{7});
-    const auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "9a805ff1");
+    const auto prepared = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "9a805ff1");
     ASSERT_TRUE(prepared);
     const auto before = allocator.next_task_id();
     ReservationProbe probe(1);
-    EXPECT_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}), std::runtime_error);
+    EXPECT_THROW(orch.submit_next_level_group(C(3), *prepared, cfg, {}), std::runtime_error);
     EXPECT_EQ(probe.attempts, 1);
     ASSERT_NE(probe.path.find("sp-9a805ff1-g-"), std::string::npos);
     EXPECT_EQ(::access(probe.path.c_str(), F_OK), -1);
@@ -380,14 +380,14 @@ TEST_F(OrchestratorFixture, FailedTemplateReservationUnlinksBeforeSlotAllocation
     EXPECT_EQ(allocator.next_task_id(), before);
 }
 
-struct SpmdTemplatePoolTest : ::testing::Test {
-    SpmdTemplatePool pool;
-    SpmdTaskArgs plan;
+struct GroupTemplatePoolTest : ::testing::Test {
+    GroupTemplatePool pool;
+    GroupTaskArgs plan;
     void SetUp() override { plan.scalars.emplace_back(uint64_t{7}); }
-    auto stage() { return pool.stage(plan, 2, {}, "9a805ff1", spmd_wire_size(plan, 2)); }
+    auto stage() { return pool.stage(plan, 2, {}, "9a805ff1", group_wire_size(plan, 2)); }
 };
 
-TEST_F(SpmdTemplatePoolTest, ReplacementReleasesPagesDespiteAnOpenChildReference) {
+TEST_F(GroupTemplatePoolTest, ReplacementReleasesPagesDespiteAnOpenChildReference) {
     ReservationProbe probe(0);
     stage().reset();
     ASSERT_GE(probe.saved_fd, 0);
@@ -402,7 +402,7 @@ TEST_F(SpmdTemplatePoolTest, ReplacementReleasesPagesDespiteAnOpenChildReference
     EXPECT_EQ(pool.stats().blocks, 1u);
 }
 
-TEST_F(SpmdTemplatePoolTest, ReservationPressureTrimsOnlyIdleBlocksAndRetriesOnce) {
+TEST_F(GroupTemplatePoolTest, ReservationPressureTrimsOnlyIdleBlocksAndRetriesOnce) {
     auto active = stage();
     const auto active_bytes = pool.stats().bytes;
     auto a = stage();
@@ -415,7 +415,7 @@ TEST_F(SpmdTemplatePoolTest, ReservationPressureTrimsOnlyIdleBlocksAndRetriesOnc
     auto grown = stage();
     EXPECT_EQ(probe.attempts, 2);
     EXPECT_EQ(pool.stats().blocks, 2u);
-    EXPECT_EQ(pool.stats().bytes, active_bytes + spmd_wire_size(plan, 2));
+    EXPECT_EQ(pool.stats().bytes, active_bytes + group_wire_size(plan, 2));
     const auto *original = active.get();
     active.reset();
     plan.scalars.pop_back();
@@ -424,7 +424,7 @@ TEST_F(SpmdTemplatePoolTest, ReservationPressureTrimsOnlyIdleBlocksAndRetriesOnc
     EXPECT_FALSE(pool.stats().created);
 }
 
-TEST_F(SpmdTemplatePoolTest, ExhaustedRetryLeavesTheSlotAvailableForLaterSubmissions) {
+TEST_F(GroupTemplatePoolTest, ExhaustedRetryLeavesTheSlotAvailableForLaterSubmissions) {
     stage().reset();
     plan.scalars.emplace_back(uint64_t{8});
     {
@@ -439,10 +439,10 @@ TEST_F(SpmdTemplatePoolTest, ExhaustedRetryLeavesTheSlotAvailableForLaterSubmiss
     EXPECT_EQ(pool.stats().bytes, 0u);
     auto next = stage();
     EXPECT_EQ(pool.stats().blocks, 1u);
-    EXPECT_EQ(pool.stats().bytes, spmd_wire_size(plan, 2));
+    EXPECT_EQ(pool.stats().bytes, group_wire_size(plan, 2));
 }
 
-struct ControlReservationTest : SpmdTemplatePoolTest {
+struct ControlReservationTest : GroupTemplatePoolTest {
     struct Target : WorkerEndpoint {
         WorkerEndpointCaps capabilities;
         int published{0};
@@ -457,7 +457,7 @@ struct ControlReservationTest : SpmdTemplatePoolTest {
     uint64_t payload{42};
 
     void SetUp() override {
-        SpmdTemplatePoolTest::SetUp();
+        GroupTemplatePoolTest::SetUp();
         ring.init(1ULL << 20);
         auto endpoint = std::make_unique<Target>();
         target = endpoint.get();
@@ -510,7 +510,7 @@ TEST_F(ControlReservationTest, ExhaustionKeepsLeasedTemplatesAndPublishesNothing
     EXPECT_FALSE(pool.stats().created);
 }
 
-TEST_F(SpmdTemplatePoolTest, FailedPayloadReservationLeavesTheMailboxUntouched) {
+TEST_F(GroupTemplatePoolTest, FailedPayloadReservationLeavesTheMailboxUntouched) {
     stage().reset();
     Ring ring;
     ring.init(1ULL << 20);
@@ -540,14 +540,14 @@ TEST_F(OrchestratorFixture, PreparedTemplateOwnsItsValidatedColumns) {
     tensor.buffer.body_len = 1;
     tensor.buffer.body[0] = 't';
     tensor.buffer.identity.generation = 1;
-    SpmdTaskArgs plan;
+    GroupTaskArgs plan;
     plan.tensors.push_back({{tensor, tensor}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
     plan.scalars.emplace_back(uint64_t{7});
     auto &source = plan.tensors[0].sources[1];
     auto &scalar = plan.scalars[0];
     std::vector<int32_t> targets{0, 1};
     auto &target = targets[1];
-    const auto prepared = LocalSpmdGroup::prepare(std::move(plan), std::move(targets), {}, "9a805ff1");
+    const auto prepared = LocalGroupTemplate::prepare(std::move(plan), std::move(targets), {}, "9a805ff1");
     ASSERT_TRUE(prepared);
     source.buffer.access = static_cast<uint8_t>(AccessMode::READ);
     scalar = uint64_t{8};
@@ -555,7 +555,7 @@ TEST_F(OrchestratorFixture, PreparedTemplateOwnsItsValidatedColumns) {
     EXPECT_EQ(prepared->targets()[1], 1);
     EXPECT_EQ(prepared->snapshot().tensors[0].sources[1].buffer.access, static_cast<uint8_t>(AccessMode::READWRITE));
     EXPECT_EQ(std::get<uint64_t>(prepared->snapshot().scalars[0]), 7u);
-    EXPECT_NO_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}));
+    EXPECT_NO_THROW(orch.submit_next_level_group(C(3), *prepared, cfg, {}));
 }
 
 TEST(BufferIndex, GrowsAndComparesWholeIdentitiesWithoutPadding) {
@@ -637,17 +637,17 @@ TEST_F(OrchestratorFixture, SharedTemplateTracksNonzeroRankAndReleasesOnCancella
     };
     const auto producer = orch.submit_next_level(C(1), view(1, TensorArgType::OUTPUT), cfg, 0);
     const auto gate = orch.submit_next_level(C(2), TaskArgs{}, cfg, 1);
-    SpmdTaskArgs plan;
+    GroupTaskArgs plan;
     auto row = view(0, TensorArgType::INOUT).tensor(0);
     plan.dependencies.add_dep_wait(gate);
     plan.tensors.push_back({{row}, false, TensorArgType::INOUT, std::nullopt, 0, 1, "rows"});
-    const auto prepared = LocalSpmdGroup::prepare(plan, {1, 0}, {}, "9a805ff1");
+    const auto prepared = LocalGroupTemplate::prepare(plan, {1, 0}, {}, "9a805ff1");
     ASSERT_TRUE(prepared);
-    const auto group = orch.submit_local_spmd(C(3), *prepared, cfg, {});
+    const auto group = orch.submit_next_level_group(C(3), *prepared, cfg, {});
     const auto &slot = S(group.task_slot);
     ASSERT_EQ(slot.group_size(), 2);
     EXPECT_TRUE(slot.task_args_list.empty());
-    std::weak_ptr<PosixShmHolder> storage = slot.spmd_payload;
+    std::weak_ptr<PosixShmHolder> storage = slot.group_payload;
     ASSERT_FALSE(storage.expired());
     EXPECT_EQ(slot.fanin_count, 2);
     EXPECT_EQ(slot.fanin_producers, (std::vector<TaskSlot>{producer.task_slot}));
@@ -1106,10 +1106,10 @@ TEST_F(OrchestratorFixture, ScopeRegistersAndReleasesRef) {
 // Two logical workers, one Group in flight. Only submission 33 changes.
 enum class FeedbackCase { ALL, SKIP_SINGLE, SKIP_GROUP };
 
-struct ResidentSpmdFeedback : OrchestratorFixture,
-                              ::testing::WithParamInterface<FeedbackCase> {};
+struct ResidentGroupFeedback : OrchestratorFixture,
+                               ::testing::WithParamInterface<FeedbackCase> {};
 
-TEST_P(ResidentSpmdFeedback, ReleasesEachTemplateWhenItsScopeEnds) {
+TEST_P(ResidentGroupFeedback, ReleasesEachTemplateWhenItsScopeEnds) {
     orch.scope_begin();
     std::vector<TaskSlot> slots;
     PosixShmHolder *first_block = nullptr;
@@ -1121,13 +1121,13 @@ TEST_P(ResidentSpmdFeedback, ReleasesEachTemplateWhenItsScopeEnds) {
         if (mode == FeedbackCase::SKIP_SINGLE) {
             slot = orch.submit_next_level(C(1), TaskArgs{}, cfg, 0).task_slot;
         } else {
-            SpmdTaskArgs plan;
+            GroupTaskArgs plan;
             plan.scalars.emplace_back(static_cast<uint64_t>(step));
-            auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "9a805ff1");
+            auto prepared = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "9a805ff1");
             ASSERT_TRUE(prepared);
             auto feedback = mode == FeedbackCase::ALL ? std::make_shared<TaskCompletion>() : nullptr;
-            slot = orch.submit_local_spmd(C(3), *prepared, cfg, {}, feedback).task_slot;
-            auto &payload = S(slot).spmd_payload;
+            slot = orch.submit_next_level_group(C(3), *prepared, cfg, {}, feedback).task_slot;
+            auto &payload = S(slot).group_payload;
             ASSERT_TRUE(payload);
             lease = payload;
             if (!first_block) first_block = payload.get();
@@ -1150,7 +1150,7 @@ TEST_P(ResidentSpmdFeedback, ReleasesEachTemplateWhenItsScopeEnds) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    Feedback, ResidentSpmdFeedback,
+    Feedback, ResidentGroupFeedback,
     ::testing::Values(FeedbackCase::ALL, FeedbackCase::SKIP_SINGLE, FeedbackCase::SKIP_GROUP)
 );
 

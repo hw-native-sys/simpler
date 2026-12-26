@@ -13,7 +13,7 @@ import struct
 from contextlib import suppress
 
 import pytest
-from simpler.task_interface import AddressSpace, CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
+from simpler.task_interface import AddressSpace, CommBufferSpec, DataType, GroupTaskArgs, TaskArgs, TensorArgType
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import (
     _FRAME_STAGED,
@@ -212,16 +212,16 @@ class TestRetainedHostJoinHbg(SceneTestCase):
             ("same_host_join", ("host", "host"), None, ("single",) * 2),
             ("same_host_after_success", ("host", "host"), "success", ("single",) * 2),
             ("same_host_after_failure", ("host", "host"), "failure", ("single",) * 2),
-            ("group_reuse", ("device", "device", "host", "host"), None, ("group",) * 4),
-            ("mixed_device_reuse", ("device",) * 4, None, ("single", "group") * 2),
-            ("mixed_host_reuse", ("host",) * 4, None, ("single", "group") * 2),
-            ("group_after_success", ("host", "host"), "success", ("group",) * 2),
-            ("group_after_failure", ("host", "host"), "failure", ("group",) * 2),
-            ("spmd_consecutive", ("device", "device", "host", "host"), None, ("template",) * 4),
-            ("spmd_device_reuse", ("device",) * 4, None, ("single", "template", "group", "template")),
-            ("spmd_host_reuse", ("host",) * 4, None, ("single", "template", "group", "template")),
-            ("spmd_after_success", ("host", "host"), "success", ("group", "template")),
-            ("spmd_after_failure", ("host", "host"), "failure", ("group", "template")),
+            ("explicit_reuse", ("device", "device", "host", "host"), None, ("explicit",) * 4),
+            ("mixed_device_reuse", ("device",) * 4, None, ("single", "explicit") * 2),
+            ("mixed_host_reuse", ("host",) * 4, None, ("single", "explicit") * 2),
+            ("explicit_after_success", ("host", "host"), "success", ("explicit",) * 2),
+            ("explicit_after_failure", ("host", "host"), "failure", ("explicit",) * 2),
+            ("template_consecutive", ("device", "device", "host", "host"), None, ("template",) * 4),
+            ("template_device_reuse", ("device",) * 4, None, ("single", "template", "explicit", "template")),
+            ("template_host_reuse", ("host",) * 4, None, ("single", "template", "explicit", "template")),
+            ("template_after_success", ("host", "host"), "success", ("explicit", "template")),
+            ("template_after_failure", ("host", "host"), "failure", ("explicit", "template")),
         )
     ]
 
@@ -269,7 +269,7 @@ class TestRetainedHostJoinHbg(SceneTestCase):
                 # The domain resolves by worker ID even when the order reverses, while
                 # each gate address follows its tensor in submission order.
                 selected = [gates[2 * step + rank] for rank in ranks]
-                template = SpmdTaskArgs()
+                template = GroupTaskArgs()
                 template.add_tensor(
                     [domain.member(r).buffers["payload"].tensor((_COUNT,), DataType.FLOAT32) for r in ranks]
                 )

@@ -960,7 +960,7 @@ def local_tmr_worker(monkeypatch):
         yield state
 
 
-@pytest.mark.parametrize("mode", ["single", "explicit", "spmd"])
+@pytest.mark.parametrize("mode", ["single", "explicit", "template"])
 def test_rejected_domain_releases_new_host_input(local_tmr_worker, domain_group_callable, mode):
     worker, members = local_tmr_worker
     reader = worker.register(domain_group_callable(ArgDirection.IN))
@@ -973,8 +973,8 @@ def test_rejected_domain_releases_new_host_input(local_tmr_worker, domain_group_
     tensors = [buffer.tensor([8], DataType.UINT8) for buffer in (fresh, prior)]
     accepted = TaskArgs()
     accepted.add_tensor(tensors[1])
-    if mode == "spmd":
-        denied = task_interface_mod.SpmdTaskArgs()
+    if mode == "template":
+        denied = task_interface_mod.GroupTaskArgs()
         denied.add_tensor(tensors)
         denied.add_domain_context(domain)
     else:
@@ -1777,19 +1777,19 @@ def test_checked_device_context_rejects_missing_urma(domain_worker, engines):
     worker.run(worker.register(build, kind="orch"))
 
 
-@pytest.mark.parametrize("spmd", [False, True], ids=["explicit", "spmd"])
-def test_group_context_use_waits_for_the_last_target(group_worker, domain_group_callable, spmd):
+@pytest.mark.parametrize("use_template", [False, True], ids=["explicit", "template"])
+def test_group_context_use_waits_for_the_last_target(group_worker, domain_group_callable, use_template):
     worker, members = group_worker
     domain = _retained(worker, members)
     reader = worker.register(domain_group_callable(ArgDirection.IN, ArgDirection.SCALAR))
     context_only = worker.register(domain_group_callable(ArgDirection.SCALAR))
     # Both operands belong to the first worker. The context ranks themselves are valid.
-    if spmd:
-        invalid = task_interface_mod.SpmdTaskArgs()
+    if use_template:
+        invalid = task_interface_mod.GroupTaskArgs()
         tensor = domain.member(0).buffers["payload"].tensor([8], DataType.UINT8)
         invalid.add_tensor([tensor, tensor])
         invalid.add_domain_context(domain)
-        valid = task_interface_mod.SpmdTaskArgs()
+        valid = task_interface_mod.GroupTaskArgs()
         valid.add_domain_context(domain)
     else:
         invalid = [_tensor_args(domain), _tensor_args(domain)]

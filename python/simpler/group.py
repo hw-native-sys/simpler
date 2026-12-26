@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Build local SPMD slots from prebound Tensor descriptors in a HOST callback."""
+"""Build local Group slots from prebound Tensor descriptors in a HOST callback."""
 
 from collections.abc import Sequence
 from typing import Any, cast
@@ -47,33 +47,33 @@ def view_fields(
             raise ValueError(f"{name!r} requires at least one descriptor")
         tensor = members[0]
         if any(t.shapes != tensor.shapes or t.strides != tensor.strides for t in members[1:]):
-            raise ValueError(f"SPMD slices of {name!r} require the same local layout on every rank")
+            raise ValueError(f"Group slices of {name!r} require the same local layout on every rank")
     elif not views:
         return {}
     sizes = tuple(tensor.shapes)
     strides = tuple(tensor.strides)
     if any(s <= 0 for s in strides):
-        raise ValueError(f"SPMD view of {name!r} requires positive strides")
+        raise ValueError(f"Group view of {name!r} requires positive strides")
     offset = increment = 0
     for shape, base, step, drops in views:
         if not len(sizes) == len(strides) == len(shape) == len(base) == len(step):
-            raise ValueError(f"SPMD slice of {name!r} requires matching dimensions")
+            raise ValueError(f"Group slice of {name!r} requires matching dimensions")
         for axis, (limit, stride, length, start, delta) in enumerate(zip(sizes, strides, shape, base, step)):
             # Each origin is affine, so its extrema occur at the two endpoints.
             end = start + (len(workers) - 1) * delta
             if length <= 0 or min(start, end) < 0 or max(start, end) + length > limit:
                 raise ValueError(
-                    f"SPMD slice of {name!r} out of bounds on axis {axis}, "
+                    f"Group slice of {name!r} out of bounds on axis {axis}, "
                     f"extent {limit}, length {length}, first/last origins {start}/{end}"
                 )
             if axis in drops and length != 1:
-                raise ValueError(f"SPMD slice of {name!r} can only drop unit dimensions")
+                raise ValueError(f"Group slice of {name!r} can only drop unit dimensions")
             offset += start * stride
             increment += delta * stride
         sizes = tuple(n for d, n in enumerate(shape) if d not in drops)
         strides = tuple(s for d, s in enumerate(strides) if d not in drops)
     if bits % 8:
-        raise ValueError(f"SPMD view of {name!r} requires whole-byte storage units, got {bits} bits")
+        raise ValueError(f"Group view of {name!r} requires whole-byte storage units, got {bits} bits")
     return dict(
         shape=sizes,
         strides=strides,

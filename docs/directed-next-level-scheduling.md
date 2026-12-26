@@ -59,15 +59,16 @@ On local A5 workers, [ordered activation](comm-domain.md#declaring-domains-for-e
 requires matching chip sets, acceptance of every predecessor dispatch
 without a known error, and native preparation on every successor chip.
 Member order can differ across runs. In each run, `workers[i]` receives
-`args_list[i]`.
+the arguments for logical rank `i` from the list or template.
 
 On A3 and A5, a Direct MPI L3 using `host_build_graph` applies the same
 checks to adjacent runs with one task per participating chip. Each L2
-must have staging capacity for the successor. Singles, explicit groups
-and `SpmdTaskArgs` groups can alternate within a retained Device domain
-request. A group that needs chunked Host staging or a first-use Host FD
-stays at the FIFO head until normal dispatch. The scheduler checks the
-entire group before it reserves any target for early preparation.
+must have staging capacity for the successor. A retained Device domain
+request can mix singles and groups. Groups accept a list of `TaskArgs`
+or a `GroupTaskArgs` template. A group that needs chunked Host staging
+or a first-use Host FD stays at the FIFO head until normal dispatch.
+The scheduler checks the entire group before it reserves any target for
+early preparation.
 
 ## Invariants
 

@@ -38,7 +38,7 @@ def _collect_fifo_nodes(*selection, platform="a2a3"):
 
 def test_default_ci_sweep_collects_all_fifo_cases():
     nodes = _collect_fifo_nodes("--level", "3")
-    forms = ("single", "group", "spmd")
+    forms = ("single", "explicit", "template")
     network1 = sorted(
         f"{_FIFO}/test_mpi_retained_peer.py::test_mpi_same_domain_peer_network1[{first}-{second}]"
         for first in forms
@@ -76,7 +76,8 @@ def test_default_ci_sweep_collects_all_fifo_cases():
 def test_manual_fifo_subtree_requires_fabric():
     case = "test_mpi_two_root_requests_one_subtree"
     nodes = _collect_fifo_nodes("--manual", "only", "-m", "direct_mpi and requires_capability", "-k", case)
-    assert nodes == [f"{_FIFO}/test_mpi_retained_peer.py::{case}[{form}]" for form in ("group", "single", "spmd")]
+    forms = ("explicit", "single", "template")
+    assert nodes == [f"{_FIFO}/test_mpi_retained_peer.py::{case}[{form}]" for form in forms]
 
 
 @pytest.mark.parametrize("cls", [fifo.TestWorkerAsyncWholeRunFifo, fifo.TestWorkerAsyncWholeRunFifoTmr])
@@ -117,7 +118,7 @@ def test_default_subtask_callable_preserves_signals_in_fresh_process(tmp_path):
 
 
 def test_a5_peer_reads_require_local_fabric_only_for_local_allocations():
-    forms = ("group", "single", "spmd")
+    forms = ("explicit", "single", "template")
     prefix = f"{_FIFO}/test_mpi_retained_peer.py"
     local = _collect_fifo_nodes("--manual", "only", "-m", "direct_mpi and requires_capability", platform="a5")
     assert local == [

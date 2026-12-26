@@ -43,7 +43,7 @@
 #include "../task_interface/call_config.h"
 #include "../task_interface/callable.h"
 #include "../task_interface/data_type.h"
-#include "../task_interface/spmd_task_args.h"
+#include "../task_interface/group_task_args.h"
 #include "../task_interface/tensor.h"
 #include "../worker/run_resource_arena.h"
 #include "../worker/device_memory_info.h"
@@ -72,28 +72,28 @@ struct GroupAccess {
     void add(const Tensor &view, TensorArgType tag, int32_t target);
 };
 
-class LocalSpmdGroup {
+class LocalGroupTemplate {
 public:
-    static std::optional<LocalSpmdGroup> prepare(
-        const SpmdTaskArgs &source, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts,
+    static std::optional<LocalGroupTemplate> prepare(
+        const GroupTaskArgs &source, const std::vector<int32_t> &workers, const GroupTaskArgs::Contexts &contexts,
         const std::string &token, const ChipCallable *chip = nullptr
     );
 
-    const SpmdTaskArgs &snapshot() const { return *plan; }
+    const GroupTaskArgs &snapshot() const { return *plan; }
     const std::vector<int32_t> &targets() const { return workers; }
 
 private:
     friend class Orchestrator;
-    friend struct SpmdTaskArgsBuilder;
+    friend struct GroupTaskArgsBuilder;
 
     using BufferVisitor = std::function<void(size_t, size_t, int32_t, const BufferDescriptor &)>;
-    static std::optional<LocalSpmdGroup> prepare_snapshot(
-        std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
+    static std::optional<LocalGroupTemplate> prepare_snapshot(
+        std::shared_ptr<const GroupTaskArgs> plan, std::vector<int32_t> workers, GroupTaskArgs::Contexts contexts,
         std::string token, const ChipCallable *chip, const BufferVisitor &visit_buffer, GroupRequirements needs = {}
     );
 
-    LocalSpmdGroup(
-        std::shared_ptr<const SpmdTaskArgs> snapshot, std::vector<int32_t> targets, SpmdTaskArgs::Contexts rows,
+    LocalGroupTemplate(
+        std::shared_ptr<const GroupTaskArgs> snapshot, std::vector<int32_t> targets, GroupTaskArgs::Contexts rows,
         std::string token, size_t bytes
     ) :
         plan(std::move(snapshot)),
@@ -102,9 +102,9 @@ private:
         shm_token(std::move(token)),
         wire_bytes(bytes) {}
 
-    std::shared_ptr<const SpmdTaskArgs> plan;
+    std::shared_ptr<const GroupTaskArgs> plan;
     std::vector<int32_t> workers;
-    SpmdTaskArgs::Contexts contexts;
+    GroupTaskArgs::Contexts contexts;
     std::string shm_token;
     size_t wire_bytes;
     size_t descriptors{};
@@ -207,18 +207,18 @@ public:
         std::shared_ptr<TaskCompletion> completion = {}
     );
 
-    // Submit a group of NEXT_LEVEL tasks: N args -> N worker selections, 1 DAG node.
-    // `worker_ids`: one exact stable NEXT_LEVEL worker id per member.
+    GroupRequirements group_requirements() const;
+
+    // Both forms submit one DAG node. Explicit arguments use worker_ids in
+    // member order. A local template already owns its ordered targets.
     SubmitResult submit_next_level_group(
         const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
     );
 
-    GroupRequirements group_requirements() const;
-
-    SubmitResult submit_local_spmd(
-        const CallableIdentity &callable, const LocalSpmdGroup &group, const CallConfig &config,
+    SubmitResult submit_next_level_group(
+        const CallableIdentity &callable, const LocalGroupTemplate &group, const CallConfig &config,
         const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion = {}
     );
 
@@ -404,7 +404,7 @@ public:
     // Scheduler uses the same path after releasing the final dependency.
     void enqueue_ready(TaskSlot slot);
 
-    SpmdTemplatePool &spmd_pool() { return spmd_pool_; }
+    GroupTemplatePool &group_pool() { return group_pool_; }
 
     void set_test_hook(std::function<void(OrchestratorTestPoint)> hook) { test_hook_ = std::move(hook); }
 
@@ -416,7 +416,7 @@ public:
 private:
     bool apply_admissible_depth_locked(uint32_t sets);
 
-    SpmdTemplatePool spmd_pool_;
+    GroupTemplatePool group_pool_;
     TensorMap *tensormap_ = nullptr;
     Ring *allocator_ = nullptr;
     Scope *scope_ = nullptr;
@@ -557,13 +557,13 @@ private:
         std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids = {},
         std::vector<std::vector<int32_t>> eligible_worker_ids = {},
         std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {},
-        const LocalSpmdGroup *spmd = nullptr
+        const LocalGroupTemplate *group_template = nullptr
     );
     SubmitResult build_task_slot(
         const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
         const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
         std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
-        const LocalSpmdGroup *spmd
+        const LocalGroupTemplate *group_template
     );
 
     // Size, in aligned bytes, an OUTPUT tensor should occupy in the HeapRing.
@@ -605,7 +605,7 @@ private:
     void validate_worker_eligibility(
         WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
         const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-        const LocalSpmdGroup *spmd
+        const LocalGroupTemplate *group_template
     ) const;
     void validate_remote_sidecars(
         const std::vector<TaskArgs> &args_list, std::vector<RemoteTaskArgsSidecar> &remote_sidecars,

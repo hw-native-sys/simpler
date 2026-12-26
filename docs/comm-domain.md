@@ -223,7 +223,7 @@ Submit one task per participating chip in either form.
 
 - For individual calls or an explicit group, bind each member with
   `args.add_domain_context(domain, rank)`.
-- For a [group template](user/reference/python-api.md#spmdtaskargs), use
+- For a [group template](user/reference/python-api.md#grouptaskargs), use
   `template.add_domain_context(domain)`. The target worker determines the
   domain rank. The position in `workers` selects the tensors and scalars.
 

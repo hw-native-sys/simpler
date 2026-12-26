@@ -52,11 +52,11 @@
 
 class Ring;  // forward decl — owns the slot state pool
 class WorkerManager;
-struct SpmdTaskArgs;
+struct GroupTaskArgs;
 // A single builder stages Groups. Control threads may trim idle blocks
 // concurrently. A lease lasts through the last copy of the TaskSlot payload.
 // The owner clears the pool only after submissions stop.
-class SpmdTemplatePool {
+class GroupTemplatePool {
 public:
     struct Stats {
         size_t blocks{0};
@@ -66,7 +66,7 @@ public:
     Stats stats() const;
     bool trim_idle();
     std::shared_ptr<PosixShmHolder> stage(
-        const SpmdTaskArgs &plan, size_t count, const std::vector<std::vector<uint64_t>> &contexts,
+        const GroupTaskArgs &plan, size_t count, const std::vector<std::vector<uint64_t>> &contexts,
         const std::string &token, size_t bytes
     );
     void clear() { std::atomic_store(&storage_, std::shared_ptr<Storage>{}); }
@@ -727,7 +727,7 @@ public:
     // CONTROL_DONE into a reported failure instead of an endless spin-poll.
     LocalMailboxEndpoint(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false, SpmdTemplatePool *templates = nullptr
+        bool supports_cohort_prepare = false, GroupTemplatePool *templates = nullptr
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
@@ -796,7 +796,7 @@ public:
 private:
     WorkerEndpointCaps caps_;
     void *mailbox_{nullptr};
-    SpmdTemplatePool *templates_;
+    GroupTemplatePool *templates_;
     std::mutex mailbox_mu_;
     std::mutex child_mu_;
     std::mutex progress_mu_;
@@ -1235,7 +1235,7 @@ private:
 class WorkerManager {
 public:
     // The owning Worker keeps the Orchestrator's pool alive through endpoint shutdown.
-    explicit WorkerManager(SpmdTemplatePool *templates = nullptr) :
+    explicit WorkerManager(GroupTemplatePool *templates = nullptr) :
         templates_(templates) {}
 
     using OnCompleteFn = std::function<void(WorkerCompletion)>;
@@ -1376,7 +1376,7 @@ public:
     );
 
 private:
-    SpmdTemplatePool *templates_;
+    GroupTemplatePool *templates_;
     struct LocalNextLevelEntry {
         int32_t worker_id{-1};
         void *mailbox{nullptr};

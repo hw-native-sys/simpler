@@ -27,7 +27,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
     DataType,
-    SpmdTaskArgs,
+    GroupTaskArgs,
     TaskArgs,
     TensorArgType,
     _bind_host_log_session_directory,
@@ -719,10 +719,10 @@ def test_calendar_dfx_validates_outer_structure_and_rejects_cross_mode_hit(
         assert "scope=outer outer_calendar_hash=000000000000012e structure mismatch" in mismatch_log, mismatch_log
 
 
-def _group_args(buffers, shape, widths, invocation, spmd):
-    if not spmd:
+def _group_args(buffers, shape, widths, invocation, use_template):
+    if not use_template:
         return [_graph_args(pair, shape, blocks, invocation) for pair, blocks in zip(buffers, widths)]
-    template = SpmdTaskArgs()
+    template = GroupTaskArgs()
     for tensors in zip(*buffers):
         template.add_tensor([buf.tensor(shape, DataType.FLOAT32) for buf in tensors], TensorArgType.INOUT)
     _add_controls(template, list(widths), invocation, None)
@@ -731,8 +731,8 @@ def _group_args(buffers, shape, widths, invocation, spmd):
 
 @pytest.mark.device_count(2)
 @pytest.mark.parametrize("mode", ["default", "disabled"])
-@pytest.mark.parametrize("spmd", [False, True], ids=["list", "spmd"])
-def test_local_group_plans_calendars_independently(st_platform, st_device_ids, caplog, mode, spmd):
+@pytest.mark.parametrize("use_template", [False, True], ids=["list", "template"])
+def test_local_group_plans_calendars_independently(st_platform, st_device_ids, caplog, mode, use_template):
     caplog.set_level(logging.INFO, logger="simpler")
     log_dir = Path(_bind_host_log_session_directory())
     worker = Worker(
@@ -766,7 +766,7 @@ def test_local_group_plans_calendars_independently(st_platform, st_device_ids, c
                 frames = (
                     _graph_args(buffers[0], sentinel.shape, widths[0], invocation)
                     if warmup
-                    else _group_args(buffers, sentinel.shape, widths, invocation, spmd)
+                    else _group_args(buffers, sentinel.shape, widths, invocation, use_template)
                 )
                 ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
                 for pair in buffers:

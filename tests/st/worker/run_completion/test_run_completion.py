@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, SpmdTaskArgs, TaskArgs, TaskCompletion, TensorArgType
+from simpler.task_interface import DataType, GroupTaskArgs, TaskArgs, TaskCompletion, TensorArgType
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_l2_ref_args, compile_chip_callable_spec
@@ -139,12 +139,12 @@ class TestResidentGroupCompletion(SceneTestCase):
             "name": name,
             "platforms": ["a5sim", "a5"],
             "config": {"device_count": 2, "num_sub_workers": 0},
-            "params": {"recurrent": recurrent, "spmd": spmd},
+            "params": {"recurrent": recurrent, "use_template": use_template},
         }
-        for name, recurrent, spmd in (
+        for name, recurrent, use_template in (
             ("two_slot_feedback", False, False),
             ("two_slot_device_inout", True, False),
-            ("two_slot_spmd_device_inout", True, True),
+            ("two_slot_template_device_inout", True, True),
         )
     ]
 
@@ -176,8 +176,8 @@ class TestResidentGroupCompletion(SceneTestCase):
             completed.append(step)
 
         def build_args(frame):
-            if case["params"]["spmd"]:
-                template = SpmdTaskArgs()
+            if case["params"]["use_template"]:
+                template = GroupTaskArgs()
                 for column, tag in enumerate(tags):
                     template.add_tensor([row[column].tensor((_SIZE,), DataType.FLOAT32) for row in frame], tag)
                 return template

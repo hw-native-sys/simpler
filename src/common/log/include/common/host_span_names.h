@@ -49,9 +49,9 @@ enum class HostSpan : size_t {
     Complete,
     PostFenceRetirement,
     SchedulerLoop,
-    SpmdCheck,
-    SpmdStage,
-    SpmdDependencies,
+    GroupCheck,
+    GroupStage,
+    GroupDependencies,
     kCount,
 };
 
@@ -67,9 +67,9 @@ inline constexpr std::array<const char *, static_cast<size_t>(HostSpan::kCount)>
     ".complete",
     ".post_fence_retirement",
     ".scheduler_loop",
-    ".spmd_check",
-    ".spmd_stage",
-    ".spmd_dependencies",
+    ".group_check",
+    ".group_stage",
+    ".group_dependencies",
 };
 
 /// The bound level word. Defaults to `node`: L3 is the only level that has ever
