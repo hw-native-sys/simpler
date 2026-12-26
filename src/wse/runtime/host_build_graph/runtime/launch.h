@@ -123,8 +123,10 @@ struct WseTensorNotify {
     WseCounterRef counter;
     uint32_t bytes;
 };
+// A consumer has either shared waits or a list ordered by Block, never both.
 struct WseTensorWait {
-    uint32_t consumer, notify_index;
+    static constexpr uint32_t ALL_BLOCKS = UINT32_MAX;
+    uint32_t consumer, block, notify_index;
 };
 
 struct WseGraphDescriptor {

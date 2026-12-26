@@ -34,7 +34,12 @@ struct TaskRecord {
 struct Work {
     TaskRecord *task;
     uint32_t block, thread_num;
-    uint32_t group_count, pe_rank[PE_PER_CORE];
+    uint32_t group_count;
+    // A rank is a local lane index. Pack the four ranks to retain the 72-byte calendar row.
+    static constexpr uint8_t INACTIVE_PE = UINT8_MAX;
+    uint8_t pe_rank[PE_PER_CORE];
+    SyncCondition *tensor_waits;
+    uint32_t tensor_wait_count;
     uint32_t tick, output_mask;
     bool started, execute, has_notify;
     uint32_t tensor_count, scalar_count;

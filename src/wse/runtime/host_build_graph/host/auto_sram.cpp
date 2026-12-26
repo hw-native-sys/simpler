@@ -380,20 +380,22 @@ void AutoSram::track_delivery(Root &root, const Access &op, uint32_t slot, WseLa
         parts.insert(it, Delivery{op.begin, op.end, index});
         return;
     }
-    // Multiple input slots, strided runs or Blocks can read the same delivery.
+    // Blocks are submitted in order. Repeated slots and strided runs within a Block share a wait.
+    const auto block = static_cast<uint32_t>(op.block);
     for (auto cursor = op.begin; cursor < op.end; ++it) {
         require(it != parts.end() && it->begin <= cursor, "unwritten data-driven WSE Tensor range");
         require(records.notifications[it->notify_index].producer < task, "WSE Tensor depends on its own writer");
-        if (it->last_consumer != task) {
-            records.tensor_waits.push_back({task, it->notify_index});
+        if (it->last_consumer != task || it->last_block != block) {
+            records.tensor_waits.push_back({task, block, it->notify_index});
             it->last_consumer = task;
+            it->last_block = block;
         }
         cursor = it->end;
     }
 }
 
 void AutoSram::track_block(
-    const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, uint32_t block_id, bool shared_blocks,
+    const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, uint32_t block_id, bool sync_start,
     std::vector<TaskId> &deps, WseLaunchRecords &records
 ) {
     const bool transfer = comm.kind != WseCommKind::NONE;
@@ -412,7 +414,7 @@ void AutoSram::track_block(
             if (storage.mode == DepMode::DATA_DRIVEN) {
                 if (dir != TensorArgType::INPUT) {
                     require(
-                        dir == TensorArgType::OUTPUT_EXISTING && !transfer && !shared_blocks,
+                        dir == TensorArgType::OUTPUT_EXISTING && !transfer && block_id != WseTensorWait::ALL_BLOCKS,
                         "each data-driven WSE output requires a single producing kernel Block"
                     );
                     require(v.is_contiguous && v.nbytes() == region.bytes, "data-driven WSE output must be contiguous");
@@ -451,8 +453,10 @@ void AutoSram::track_block(
             const bool write = dir != TensorArgType::INPUT;
             const bool alias = comm.kind == WseCommKind::ALIAS;
             const bool initialized = !managed && external_input(start + pos, size, write && !alias);
-            const Access op{start + pos, start + pos + size, task, v.version, write, false, block_id};
+            Access op{start + pos, start + pos + size, task, v.version, write, false, block_id};
             if (managed && root->second.mode == DepMode::DATA_DRIVEN) {
+                // Synchronized readers require the union before any member starts. Writers still own distinct outputs.
+                if (!write && sync_start) op.block = WseTensorWait::ALL_BLOCKS;
                 track_delivery(root->second, op, i, records);
                 return;
             }

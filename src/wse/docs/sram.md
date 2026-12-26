@@ -350,6 +350,16 @@ only for the right counter. The Host rejects overlapping outputs and
 reads with uncovered bytes. It never substitutes writer completion for
 a missing notification.
 
+With `WseLaunchSpec::block_args`, each ordinary Block waits only for
+deliveries intersecting its own inputs. Blocks on different Cores can
+start independently. Blocks on one Core keep separate waits and run in
+calendar order, even when they use different PEs. If Block 0
+reads the right half above and Block 1 reads all of `x`, the right write
+alone can release Block 0. Repeated uses of one delivery count once per
+Block. A shared argument list or `set_require_sync_start(true)` gives
+all Blocks the same set of input waits. An explicit task dependency or
+an ordinary input still gates the entire task.
+
 Each output view has one producing Block. Its final writes must cover
 each byte of the view exactly once. Use the helper for every such write
 and exclude intermediate operations. A total byte count

@@ -306,8 +306,8 @@ TaskOutputTensors submit_impl(
             }
             if (managed && collect_accesses)
                 state.sram.track_block(
-                    *input, captured.comm, orch.task_allocator.active_count(), b, !per_block && count > 1, deps,
-                    state.launches
+                    *input, captured.comm, orch.task_allocator.active_count(),
+                    !per_block && count > 1 ? WseTensorWait::ALL_BLOCKS : b, sync_start, deps, state.launches
                 );
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());
