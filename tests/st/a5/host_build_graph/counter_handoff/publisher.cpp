@@ -43,11 +43,13 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #endif
     const auto start = ticks();
     int32_t claimed = -1;
+    const uint64_t ref = counters[0].calendar_slot_base;
     do {
-        const uint64_t head = percounter_gm_read(counters[0].calendar_defer_head);
-        if (head == 0 || head > control->async_completion_capacity) continue;
+        // The producer has a single AIV block. Wait for its publication bit.
+        if (ref == 0 || ref > control->async_completion_capacity) break;
+        if (percounter_gm_read(counters[0].calendar_defer_head) != 1) continue;
         percounter_memory_barrier();
-        if (percounter_gm_read(groups[head - 1].calendar_defer_owner) != 0) {
+        if (percounter_gm_read(groups[ref - 1].calendar_defer_owner) != 0) {
             claimed = 1;
             break;
         }

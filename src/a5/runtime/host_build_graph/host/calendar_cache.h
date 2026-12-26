@@ -44,6 +44,7 @@
 #include "host_log.h"
 #include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_types.h"
+#include "scheduler/wire_types.h"
 
 namespace simpler::percounter {
 
@@ -324,6 +325,13 @@ struct OuterTaskLayout {
         int32_t timing_slot{};
         uint8_t mask{UINT8_MAX};
         bool sync_start{}, has_predicate{}, may_defer{};
+
+        // For a single vector role, each block bit has exactly one possible publisher.
+        void bind_defer_slots(PercounterControl &control, PercounterCounter &counter) const {
+            if (!may_defer || (mask != 2 && mask != 4) || rows > CALENDAR_DEFER_SLOT_BITS) return;
+            control.async_slot_rows += rows;
+            counter.calendar_slot_base = control.async_completion_capacity - control.async_slot_rows + 1;
+        }
     };
 
     std::vector<Shape> shapes;

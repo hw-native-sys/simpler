@@ -503,6 +503,21 @@ A single predecessor can have multiple registrations when different blocks or
 roles defer. Each registration has its own owner and can contain up to 64
 signals.
 
+For an ordinary deferred task with one AIV role and at most 64 blocks,
+the Host assigns one slot per block at the end of the completion array.
+Each block publishes its bit once after writing back the record. Adding
+distinct powers of two to the publication word cannot carry into another
+bit. Blocks without pending conditions leave their bits clear. An observer
+orders each fresh nonempty snapshot with a DSB before reading slot data.
+It starts at a lane-dependent position and scans the remaining bits before
+refreshing the snapshot. The observer still claims each record with a CAS.
+
+Graph body tasks, multiple roles, AIC tasks and wider launches use linked
+records allocated from the front of the same array. In mixed runs the list
+cursor stops before the reserved slots. The supervisor counts only actual
+registrations and settlements. Each launch clears the publication words
+and counts, including on a calendar cache hit.
+
 During Host publication, the calendar fills `PercounterControl::urma` with the
 run's URMA domain bindings. The table is empty when the run has no URMA domains.
 After all AICores prove retirement, the active AICPU threads partition and
@@ -528,7 +543,7 @@ Fused helpers keep checking the shared threshold without a probe.
 On shared rows the probe is read-only. After a failed lock attempt the lane checks the
 row owner before retrying. The lane periodically checks the CQ tail in case
 another observer has already retired and reused the slot, and revisits the
-registration list so other records can progress. A paired follower checks the
+registration records so other records can progress. A paired follower checks the
 local release before each probe.
 
 An AIV task qualifies for exclusive observation only when each vector
@@ -548,6 +563,12 @@ and final SQ block, then fences the doorbell and SQ tail before publishing
 the CQ tail to the external tail reader. A second fence covers the CQ tail
 and any timing sample before DONE. The observer clears the intent after
 DONE, before publishing settlement and arriving at SyncAll.
+
+An observer with a pending exclusive probe skips up to two opportunities
+to claim an unowned bitmap record. An idle lane can take it immediately.
+The allowance starts when an idle probe becomes active. Switching between
+pending records does not renew it. This bounds the delay when only one
+observer can advance the task.
 
 When a different pending group takes over the probe, the observer clears
 and fences the displaced row's intent. The original group stays claimed.
