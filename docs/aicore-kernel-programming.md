@@ -56,6 +56,16 @@ the floating-point saturation policy (`CTRL[48]`). It sets bits 60 and 3
 to their SDK defaults of one, clears the remaining writable CTRL bits,
 and resets `ST_ATOMIC_CFG` to `0x24` with accumulation disabled.
 
+### Scalar MARKs on A5 TMR and HBG
+
+When Core Swimlane is enabled, with or without Chip Swimlane, the runtime reserves
+scalar `mark_stamp<PIPE_S>` IDs **2048–3071** for task boundaries and
+**3840** for padding. Use scalar IDs 0–2047 for application markers.
+Other pipes are unaffected. A user MARK in the reserved range can
+replace a lost boundary undetectably or cause a matching conflict.
+See [per-core records](dfx/README.md#export-per-core-cycle-records)
+for matching and sample loss behavior.
+
 ### Reporting invalid kernel data (A2/A3 TMR and A5 HBG)
 
 After the usual kernel prelude (for example `<pto/pto-inst.hpp>`), ordinary

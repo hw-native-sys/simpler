@@ -64,6 +64,7 @@ bool core_swimlane_enabled = false;
 std::vector<uint32_t> core_swimlane_starts;
 std::vector<uint32_t> core_swimlane_checkpoints;
 std::vector<CoreType> core_swimlane_types;
+std::vector<uint32_t> core_swimlane_workers;
 size_t starts_at_notification = 0;
 int core_swimlane_snapshots = 0;
 bool dump_enabled = false;
@@ -164,7 +165,9 @@ uint64_t read_reg(uint64_t, RegId) {
 uint64_t get_platform_regs() { return reinterpret_cast<uint64_t>(pmu_registers.data()); }
 extern "C" bool is_core_swimlane_enabled() { return core_swimlane_enabled; }
 bool is_core_swimlane_incremental_copy_enabled() { return core_swimlane_enabled; }
-void core_swimlane_note_core_type(uint32_t, bool is_aic) {
+void core_swimlane_note_worker(uint32_t physical_id, uint32_t worker_id, bool is_aic) {
+    if (core_swimlane_workers.size() <= physical_id) core_swimlane_workers.resize(physical_id + 1, UINT32_MAX);
+    core_swimlane_workers[physical_id] = worker_id;
     core_swimlane_types.push_back(is_aic ? CoreType::AIC : CoreType::AIV);
 }
 void checkpoint_core_swimlane_capture(uint32_t id) { core_swimlane_checkpoints.push_back(id); }
@@ -219,6 +222,7 @@ protected:
         core_swimlane_starts.clear();
         core_swimlane_checkpoints.clear();
         core_swimlane_types.clear();
+        core_swimlane_workers.clear();
         starts_at_notification = 0;
         core_swimlane_snapshots = 0;
         retirement_result = 0;
@@ -385,6 +389,7 @@ TEST_F(HbgRetirementWiring, CoreSwimlaneUsesReportedPhysicalIdsBeforeStartAndSna
     core_swimlane_enabled = true;
     lifecycle.publish_lifecycle_start();
     EXPECT_EQ(core_swimlane_starts, ids);
+    EXPECT_EQ(core_swimlane_workers, (std::vector<uint32_t>{1, 2, 0}));
     EXPECT_EQ(core_swimlane_types, (std::vector<CoreType>{CoreType::AIV, CoreType::AIC, CoreType::AIV}));
     EXPECT_EQ(starts_at_notification, ids.size());
     EXPECT_FALSE(lifecycle.settle_run_diagnostics(runtime.get(), true));

@@ -87,6 +87,7 @@ static void bind_platform_task(KernelArgs *k_args) {
     // Handshake), so decode the umbrella bitmask once and hand it to the
     // existing platform-state setters.
     set_platform_regs(k_args->regs);
+    core_swimlane_bind_launch_flags(k_args->enable_profiling_flag);
     set_platform_dump_base(k_args->dump_data_base);
     set_platform_dump_args_run_terminal(k_args->args_dump_run_terminal_bank);
     set_dump_args_enabled(SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_DUMP_ARGS));

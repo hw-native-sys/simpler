@@ -42,6 +42,7 @@
 #include "aicore/aicore_profiling_state.h"
 #include "profiling.h"
 #include "aicore/chip_swimlane_collector_aicore.h"
+#include "common/core_swimlane_profiling.h"
 
 namespace simpler::percounter {
 namespace {
@@ -68,6 +69,8 @@ struct LaneConfig {
     mutable uint64_t profile_completion_event{0};
 
     uint32_t *profile_task_count{nullptr};
+    bool task_marks_enabled{false};
+    mutable uint32_t task_mark_sequence{0};
     uint32_t *task_dropped{nullptr};
     __gm__ PercounterTaskEvent *task_events{nullptr};
     uint32_t task_event_capacity{0};
@@ -178,7 +181,7 @@ inline __aicore__ void percounter_commit_task_timing(const LaneConfig &cfg) {
         record->start_time = cfg.pending_task.start;
         record->end_time = cfg.pending_task.kernel_end;
         TaskId::assign(record->task_token, cfg.pending_task.task_token);
-        record->reg_task_id = cfg.profile->cached_buf_seq * PLATFORM_AICORE_BUFFER_SIZE + cfg.profile->slot_within_buf;
+        record->reg_task_id = ++*cfg.profile_task_count;
         record->percounter_block_shape =
             static_cast<uint32_t>(cfg.pending_task.entry >> PERCOUNTER_ORDER_BLOCK_IDX_SHIFT);
         if (cfg.profile->slot_within_buf == PLATFORM_AICORE_BUFFER_SIZE) percounter_publish_stream_records(cfg.profile);
@@ -571,12 +574,17 @@ inline __aicore__ bool percounter_run_task(
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) ++cfg.scalar->depth;
     }
+    // Each worker numbers executed calls from one, including runs without Chip records.
+    const bool mark_task = RecordDiagnostics && cfg.task_marks_enabled;
+    const uint32_t mark_id = mark_task ? ++cfg.task_mark_sequence : 0;
+    if (mark_task) dfx::mark_task_boundary(mark_id);
 #if defined(__CCE_AICORE__)
     init_incore_registers();
 #else
     init_incore_state(cfg.cluster_lane != 0);
 #endif
     call.kernel(call.arguments);
+    if (mark_task) dfx::mark_task_boundary(mark_id);
     const uint64_t kernel_end = timing_enabled || slot != nullptr ? get_sys_cnt_aicore() : 0;
     if (pmu != nullptr) pmu_aicore_end();
     if constexpr (profile_compiled) {
@@ -745,8 +753,9 @@ inline __aicore__ void percounter_prepare_lane_context(
     percounter_ssbuf_store_field(&context->async_touched, uint32_t{0});
     percounter_ssbuf_store_field(&context->kernel_error, uint32_t{0});
     cfg.args_dump_enabled = binding.args_dump_enabled;
-    if (SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_PMU))
-        cfg.pmu_reg_base = get_aicore_pmu_reg_base();
+    const uint32_t flags = get_aicore_profiling_flag();
+    cfg.task_marks_enabled = dfx::core_task_marks_enabled(flags);
+    if (SIMPLER_GET_DFX_FLAG(flags, SIMPLER_DFX_FLAG_PMU)) cfg.pmu_reg_base = get_aicore_pmu_reg_base();
 }
 
 template <bool Empty>
@@ -844,11 +853,15 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     ChipSwimlaneAicoreLocalState profile{};
     if (level == 1 && SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_CHIP_SWIMLANE)) {
         cfg.profile_head = get_chip_swimlane_aicore_head();
-        if (cfg.profile_head != nullptr) cfg.profile = &profile;
+        if (cfg.profile_head != nullptr) {
+            cfg.profile = &profile;
+            cfg.profile_task_count = &task_count;
+        }
     }
     setup_scope.close();
     percounter_calendar_loop(cfg, binding.calendar, binding.calendar_bytes);
     percounter_commit_task_timing(cfg);
+    if (cfg.task_marks_enabled) dfx::flush_task_marks();
     if (cfg.profile != nullptr) percounter_flush_stream_records(&profile);
     if (cfg.task_timing_slots != nullptr) {
         auto *slots = reinterpret_cast<__gm__ uint8_t *>(cfg.task_timing_slots);
@@ -1059,7 +1072,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
                 );
                 context_prepared = true;
 #if defined(__CCE_AICORE__)
-                staged = percounter_stage_launch_window(cfg, binding, block_idx, window);
+                if (!cfg.task_marks_enabled) staged = percounter_stage_launch_window(cfg, binding, block_idx, window);
 #endif
             }
         }
