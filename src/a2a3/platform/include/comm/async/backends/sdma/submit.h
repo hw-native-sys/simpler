@@ -11,16 +11,7 @@
 
 #pragma once
 
-#ifndef __gm__
-#define __gm__
-#endif
-
-#include <pto/comm/async_common/async_event_impl.hpp>
-#include <pto/comm/comm_types.hpp>
-#include <pto/comm/pto_comm_inst.hpp>
-
-#include "platform_comm/async/backends/sdma/completion.h"
-#include "platform_comm/async/writer.h"
+#include "platform_comm/async/backends/sdma/queued_submit.h"
 
 namespace simpler::comm::async {
 namespace sdma {
@@ -47,59 +38,6 @@ tput(const Dst &dst, const Src &src, const Scratch &scratch, __gm__ uint8_t *wor
     return Request<Dst, Src, Scratch>{Operation::TPUT, dst, src, scratch, workspace, sync_id};
 }
 
-inline __aicore__ bool is_post_done_record(pto::comm::CompletionKind kind) {
-    return kind == pto::comm::CompletionKind::SDMA_POST_DONE;
-}
-
-namespace detail {
-
-template <typename Writer, typename Src>
-inline __aicore__ bool
-needs_submission(Writer &writer, Operation operation, Src &src, bool workspace_matches, SubmitResult &result) {
-    const auto error = writer.error_code();
-    if (error != SIMPLER_ERROR_NONE) {
-        result = {SubmitState::REJECTED, error, 0, 0};
-    } else if ((operation != Operation::TGET && operation != Operation::TPUT) || !workspace_matches) {
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        result = {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
-    } else if (src.GetShape(static_cast<int>(pto::GlobalTensorDim::DIM_4)) == 0) {
-        result = {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 0, 0};
-    } else {
-        return true;
-    }
-    publish(writer);
-    return false;
-}
-
-// A2/A3 TPUT and TGET both post to the queue. Reserve before posting so a full
-// completion slab rejects the request before the device sees it.
-template <typename Writer, typename Dst, typename Src>
-inline __aicore__ SubmitResult
-submit_with_session(Writer &writer, Operation operation, Dst &dst, Src &src, pto::comm::AsyncSession &session) {
-    if (!session.valid || session.engine != pto::comm::DmaEngine::SDMA || session.cfg.sdma.queueNum == 0) {
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
-    }
-
-    CompletionReservation reservation{};
-    if (!reserve(writer, session.cfg.sdma.queueNum, reservation)) {
-        const int32_t error =
-            writer.error_code() != SIMPLER_ERROR_NONE ? writer.error_code() : SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
-        publish(writer);
-        return {SubmitState::REJECTED, error, 0, 0};
-    }
-
-    pto::comm::AsyncEvent event = operation == Operation::TGET ? pto::comm::TGET_ASYNC(dst, src, session) :
-                                                                 pto::comm::TPUT_ASYNC(dst, src, session);
-    return commit_event_records(
-        writer, reservation, event, session, static_cast<uint32_t>(pto::comm::DmaEngine::SDMA),
-        pto::comm::kCompletionRecordCountError, is_post_done_record
-    );
-}
-
-}  // namespace detail
-
 // Deferred SDMA submit: reserve completion capacity, post the transfer to the
 // queue, then commit the post-done records exported by PTO-ISA. A zero-element
 // transfer does not post. TPUT and TGET both post; a zero handle means the
@@ -113,7 +51,7 @@ inline __aicore__ SubmitResult submit_request(
     if (!detail::needs_submission(writer, operation, src, true, result)) return result;
     pto::comm::AsyncSession session;
     if (!pto::comm::BuildAsyncSession(scratch, workspace, session, sync_id)) session.valid = false;
-    return detail::submit_with_session(writer, operation, dst, src, session);
+    return detail::submit_queued(writer, operation, dst, src, session);
 }
 
 // Building a session snapshots its queues' post IDs. Own those queues exclusively from construction
@@ -125,7 +63,7 @@ submit_request(Writer &writer, Request<Dst, Src, Scratch> request, pto::comm::As
     SubmitResult result;
     const bool workspace_matches = request.workspace != nullptr && session.contextGm == request.workspace;
     if (!detail::needs_submission(writer, request.operation, request.src, workspace_matches, result)) return result;
-    return detail::submit_with_session(writer, request.operation, request.dst, request.src, session);
+    return detail::submit_queued(writer, request.operation, request.dst, request.src, session);
 }
 
 template <typename Writer, typename Dst, typename Src, typename Scratch>
