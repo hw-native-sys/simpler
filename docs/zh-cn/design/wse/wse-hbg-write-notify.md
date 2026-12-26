@@ -82,10 +82,14 @@ wse::dma_wait_source(args, first);
 wse::dma_wait_source(args, second);
 ```
 
-- 编排只需在创建 Tensor 时选择模式。省略模式默认使用 `DepMode::AUTO`，同一个生产者接口提交普通 DMA，消费者按原有完成条件调度。编排库需要按 WSE ABI v5 重编。
+- 编排只需在创建 Tensor 时选择模式。省略模式默认使用 `DepMode::AUTO`，同一个生产者接口提交普通 DMA，消费者按原有完成条件调度。编排库需要与运行时一起重编。
 - 生产者传入原始输出参数的引用，最后两个参数分别是传输字节数和相对于输出 View 起点的目的字节偏移，偏移默认值为 0。每个连续输出 View 由一个 Block 写入。算子负责让每个最终输出字节恰好参与一次通知，中间写入不计数。仅凭总字节数无法识别重复写入掩盖的缺口。
 - Simpler 为每个数据驱动输出 View 绑定目标 Core 内独立的 Counter ID，每次提交在执行前初始化。Runtime 按读取的实际字节范围，等待与其相交的所有输出 View 各自完整到达。生产者 Block 退出时，WSEsim 校验实收字节数，漏发通知会报告错误。
-- 数据到达只允许读取。显式控制前驱、其他普通输入、同一 PE 的队列顺序和存储复用约束继续生效。生产者可以在读者执行时继续处理其他输出。另一个生产轮次需要新的逻辑 Tensor。
+- 数据到达只允许读取。显式控制前驱、其他普通输入、同一 Core 的队列顺序和存储复用约束继续生效。生产者可以在读者执行时继续处理其他输出。另一个生产轮次需要新的逻辑 Tensor。
+
+使用 `WseLaunchSpec::block_args` 分别传参时，普通 Block 只等待与自己输入范围相交的通知。同一份数据在一个 Block 内重复读取只登记一次。不同 Core 上的 Block 可以独立启动。同一 Core 上的 Block 各自保留输入等待，仍按 Core 日历串行执行。共用参数列表或指定 `set_require_sync_start(true)` 时，所有 Block 仍等待整组输入就绪。普通输入和显式 Task 依赖继续约束整个 Task，后继的完成依赖仍需等待全部 Block 结束。
+
+`calendar.json` 中 `cores` 下每条记录的 `task` 和 `block` 指向消费者，`tensor_waits` 内的 `task`、`block` 和 `slot` 指向对应的生产者输出。图描述增加了消费者 Block 编号，模拟器与执行器需要一起重编，编排 API 保持不变。
 
 同一个 Tensor 可以由多个 Task 分片写入。下面的两个生产者分别向 Core 2 写入 512 字节，消费者使用普通的 `add_input` 读取完整的 1024 字节。这里假定两个输入分别位于 Core 6 和 Core 7，生产 Kernel 对各自的输出 View 调用一次 `write_with_notify`，传输 512 字节，目的偏移均为 0。
 

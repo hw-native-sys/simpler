@@ -208,6 +208,23 @@ int main() {
         const auto &right = calendar.rows[i + 2];
         if (left.task != i || right.task != i || left.tick != right.tick || left.block == right.block) return 1;
     }
+    // The two writes serialize on Core 0. The first reader need not wait for the second
+    // write, and a third Block has no input. A control successor must still join all three.
+    std::vector<wse::CalendarTask> fanout{{{0, 0}, {}}, {{1, 2, 3}, {}}, {{4}, {1}}};
+    const std::vector<WseTensorNotify> outputs{{0, 0, 0, {1, 0}, 512}, {0, 1, 0, {2, 0}, 512}};
+    const std::vector<WseTensorWait> inputs{{1, 0, 0}, {1, 1, 1}};
+    auto check_ticks = [&](std::array<uint32_t, 6> ticks) {
+        if (!wse::build_core_calendar(fanout, 5, calendar, outputs, inputs) || calendar.rows.size() != ticks.size())
+            return false;
+        for (size_t i = 0; i < ticks.size(); ++i)
+            if (calendar.rows[i].tick != ticks[i]) return false;
+        return true;
+    };
+    if (!check_ticks({0, 1, 1, 2, 0, 3})) return 1;
+    fanout[1].waits = {0};
+    if (!check_ticks({0, 1, 2, 2, 2, 3})) return 1;
+    if (wse::build_core_calendar(fanout, 5, calendar, outputs, {{1, 3, 0}})) return 1;
+
     // A control has no row, but its successor must inherit the producer's finish tick.
     const std::vector<wse::CalendarTask> chain{{{0}, {}}, {{}, {0}}, {{1}, {1}}};
     const std::vector<std::vector<WseBlockPlan>> blocks{{{0, 1, {0}}}, {}, {{1, 1, {0}}}};

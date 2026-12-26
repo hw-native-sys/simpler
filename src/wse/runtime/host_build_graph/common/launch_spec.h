@@ -33,6 +33,8 @@ struct WseLaunchSpec {
     uint32_t thread_num{1};
     // Exactly one entry per Block, indexed by block_id.
     std::vector<WseBlockPlacement> placement;
+    // Ordinary Blocks wait for DATA_DRIVEN inputs in their own argument list.
+    // Shared arguments and sync-start launches use a single set of waits.
     std::vector<const CoreTaskArgs *> block_args;
     std::vector<uint32_t> group_ids;
     // Expose only named remote SRAM windows. No synchronization slots are allocated.

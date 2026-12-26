@@ -195,6 +195,87 @@ def test_notify_counter_ownership(tmp_path, st_platform, st_device_ids, limited,
         assert wait["counter"] == pool["base"] + pool["bytes"] - pool["counter_bytes"] + 4 * wait["counter_id"]
 
 
+@cache
+def _block_program(platform):
+    return build_callable(
+        platform,
+        Path(__file__).parent / "kernels",
+        "block_notify.cpp",
+        [D.IN, D.IN, D.OUT, D.OUT] + [D.SCALAR] * 5,
+        [
+            ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+            ("block_reader.cpp", [D.IN, D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+            ("notify_gate.cpp", [D.SCALAR]),
+        ],
+        pools=((2, 4096), (3, 4096)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_waits", "ticks"),
+    [
+        pytest.param(0, [[0], [1]], [1, 1], id="distinct"),
+        pytest.param(1, [[0], [0, 1]], [1, 2], id="same-core"),
+        pytest.param(2, [[0, 1], [0, 1]], [1, 1], id="sync-start"),
+        pytest.param(3, [[0, 1], [0, 1]], [1, 2], id="shared"),
+    ],
+)
+def test_block_tensor_notify(tmp_path, st_platform, st_device_ids, mode, expected_waits, ticks):
+    with ExitStack() as stack:
+        start, finish = os.pipe(), os.pipe()
+        for fd in (*start, *finish):
+            stack.callback(os.close, fd)
+        worker = stack.enter_context(
+            Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
+        )
+        worker.init()
+        handle = worker.register(_block_program(st_platform))
+        memory = worker.device_memory()
+        other_core = 2 if mode in (1, 3) else 3
+        sources = memory.alloc_local([6, 7], shape=(512,), dtype=DataType.UINT8)
+        outputs = [memory.alloc_local([c], shape=(1024,), dtype=DataType.UINT8)[0] for c in (2, other_core)]
+        data = bytearray(i % 251 for i in range(1024))
+        args = TaskArgs()
+        for source, values in zip(sources, (data[:512], data[512:]), strict=True):
+            worker.copy_to(source, values)
+            args.add_tensor(source.tensor((512,), DataType.UINT8), TensorArgType.INPUT)
+        for output in outputs:
+            args.add_tensor(output.tensor((1024,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
+        for value in (mode, *start, *finish):
+            args.add_scalar(value)
+        worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=30)
+        expected = [data] if mode == 3 else [data[:512], data if mode == 1 else data[512:]]
+        for i, value in enumerate(expected):
+            actual = bytearray(len(value))
+            worker.copy_from(actual, outputs[i])
+            assert actual == value
+        memory.free_local([*sources, *outputs])
+        worker.unregister(handle)
+
+    cal = json.loads((tmp_path / "calendar.json").read_text())
+    assert cal["waits"] == [[], [], [1]]
+    rows = cal["cores"][2] if other_core == 2 else [cal["cores"][2][0], cal["cores"][other_core][0]]
+    assert [r["block"] for r in rows] == [0, 1]
+    assert [r["thread_pes"] for r in rows] == [[0], [1]]
+    assert all(r["task"] == 1 and not r["sync_waits"] for r in rows)
+    waits = [[w["block"] for w in row["tensor_waits"]] for row in rows]
+    assert waits == expected_waits
+    assert [r["tick"] for r in rows] == ticks
+    events = [json.loads(line) for line in (tmp_path / "wse_events.jsonl").read_text().splitlines()[1:]]
+    begin = {e["block"]: e["monotonic_ns"] for e in events if e["task"] == 1 and e["kind"] == 16}
+    dma = json.loads((tmp_path / "chip_swimlane_records.json").read_text())["dma_records"]
+    writes = {r["pe_id"]: r["last_write_ns"] for r in dma if "last_write_ns" in r}
+    end = {e["block"]: e["monotonic_ns"] for e in events if e["task"] == 0 and e["kind"] == 17}
+    assert max(begin.values()) < min(end.values())
+    if mode < 2:
+        assert writes[0] <= begin[0] < writes[1] <= begin[1]
+    else:
+        assert max(writes.values()) <= min(begin.values())
+    if mode == 2:
+        (release,) = [e for e in events if e["task"] == 1 and e["kind"] == 19]
+        assert release["monotonic_ns"] <= min(begin.values())
+
+
 def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
     program = build_callable(
         st_platform,
