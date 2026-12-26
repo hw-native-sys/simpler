@@ -62,6 +62,12 @@ class Publication:
             self.stack.close()
             self.owner = None
 
+    def retire_batch(self):
+        """Only the active producer batch can offer its GM pool for replacement."""
+        # A loan that survives batch retirement must stay protected until the final reader closes.
+        self.binding.indexed.cache.sources.main.replaceable = False
+        self.release(self.binding)
+
     @contextmanager
     def borrow(self, owner, successor):
         if self.owner is not owner or self.reader is not None:

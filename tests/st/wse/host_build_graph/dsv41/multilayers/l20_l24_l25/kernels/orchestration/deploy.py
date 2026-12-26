@@ -190,6 +190,8 @@ def deploy(
             raise ValueError("original EP3..5 return fixtures must be generated independently before launch")
     if values[20]["attention"]["pool"].shape != (CONTEXT, 320) or values[20]["attention"]["table"].shape != (PAGES,):
         raise ValueError("the resident cache requires 1024 rows and eight main pages")
+    offset = l20_program.pool_offset(values[20], global_offset)
+    reuse.admit_host_pool(worker, device_ids, offset, values[20]["attention"]["pool"])
     binding = Binding(worker, tuple(device_ids))
     config = config or CallConfig()
     with deployment(binding):

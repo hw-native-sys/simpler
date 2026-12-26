@@ -502,12 +502,26 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), cross_batch=F
             with pytest.raises(ValueError, match="exceeds a selected home GM window"):
                 application.program.deploy(worker, bad, built=built, build_dir=work / "build", device_ids=device_ids)
             assert set(worker._fixed_allocations) == allocated
+            _reject_l20_at_window_end(worker, work, device_ids)
+            assert set(worker._fixed_allocations) == allocated
             layer = observations.submitted_run(worker, binding.completion, evidence["scan_attention"]["host"]["events"])
             _cross_batch(worker, binding, expected, manifest, work / "resident", device_ids, layer)
         return evidence
     finally:
         worker.close()
         RuntimeBuilder._LIB_DIR = previous
+
+
+def _reject_l20_at_window_end(worker, work, device_ids):
+    """Reject an aligned, nonempty L20 pool without retiring the accepted L2 batch."""
+    from ....layers.l20_c1_full import program as l20  # noqa: PLC0415
+
+    inputs = context.make_inputs(20, "l20_c1_full")
+    end = worker.device_memory(worker_id=0).get_base_addr(memory="global").nbytes
+    assert end % 64 == 0 and inputs.attention["pool"].nbytes > 0
+    inputs.attention["pool_offset"] = end
+    with pytest.raises(ValueError, match="exceeds a selected home GM window"):
+        l20.deploy(worker, inputs, built={}, build_dir=work / "rejected_l20", device_ids=device_ids)
 
 
 def _changed():

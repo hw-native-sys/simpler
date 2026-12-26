@@ -234,6 +234,19 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
         device_ids=st_device_ids,
     ) as (chain, inputs, expected):
         check_history(inputs, expected)
+        # An invalid replacement must leave the original chain readable by all three layers.
+        live = set(wse_layer_worker._fixed_allocations)
+        end = wse_layer_worker.device_memory(worker_id=0).get_base_addr(memory="global").nbytes
+        invalid = replace(inputs[20], attention=dict(inputs[20].attention, pool_offset=end))
+        with pytest.raises(ValueError, match="exceeds a selected home GM window"):
+            program.deploy(
+                wse_layer_worker,
+                {**inputs, 20: invalid},
+                built={n: layer.built for n, layer in chain.layers.items()},
+                build_dir=work / "rejected_pool",
+                device_ids=chain.device_ids,
+            )
+        assert set(wse_layer_worker._fixed_allocations) == live
         _check_controls(chain, inputs)
         _check_release(chain)
         _check_failed_preparation(chain, inputs, work)
