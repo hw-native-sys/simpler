@@ -121,7 +121,7 @@ void expect_scheduler_dump(int32_t orch_error) {
     SharedMemoryHeader header{};
     Runtime runtime;
     const ArgDirection direction = ArgDirection::OUT;
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(&direction, 1, nullptr, 0);
+    auto callable = make_core_callable(&direction, 1, nullptr, 0);
     uint64_t addr = reinterpret_cast<uint64_t>(callable.data());
     uint32_t output = 42;
     TaskDescriptor task{};

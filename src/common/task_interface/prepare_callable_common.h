@@ -84,14 +84,19 @@ struct CallableArtifacts {
  * @param out        Cleared on entry; on success, populated with one
  *                   {func_id, device_addr} entry per child kernel. Caller is
  *                   responsible for validating func_id against CHIP_MAX_FUNC_ID.
+ * @param max_core_signature Number of directions supported by the dispatch backend.
  * @return 0 on success, -1 on argument error or upload failure.
  */
 inline int upload_and_collect_child_addrs(
     const ChipCallable *callable, const HostApi *api, std::vector<ChildKernelAddr> *out,
-    uint64_t *out_chip_dev = nullptr, uint64_t *out_chip_hash = nullptr, uint64_t *out_aicore_image_hash = nullptr
+    uint64_t *out_chip_dev = nullptr, uint64_t *out_chip_hash = nullptr, uint64_t *out_aicore_image_hash = nullptr,
+    int32_t max_core_signature = CORE_MAX_TENSOR_ARGS
 ) {
     if (callable == nullptr || api == nullptr || out == nullptr) return -1;
     out->clear();
+    for (int32_t i = 0; i < callable->child_count(); ++i) {
+        if (callable->child(i).sig_count() > max_core_signature) return -1;
+    }
 
     const ChipCallableLayout layout = compute_chip_callable_layout(callable);
     uint64_t chip_dev = api->upload_chip_callable_buffer(callable);

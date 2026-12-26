@@ -59,5 +59,6 @@ bool initialize_resident_args_dump_outputs(void *image, uint64_t callable_object
 
 // The materializer binds selected child arguments before advancing the Graph calendar watermark.
 bool bind_calendar_args_dump_child(
-    void *image, uint64_t task_ref, const ChipTaskStorage &child, const void *argument_region, uint64_t bytes
+    void *image, uint64_t task_ref, const ChipTaskStorage &child, const void *argument_region, uint64_t bytes,
+    const uint64_t *kernel_args = nullptr, const void *pool_base = nullptr, uint64_t pool_bytes = 0
 );

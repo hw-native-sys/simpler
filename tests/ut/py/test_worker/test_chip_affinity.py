@@ -83,6 +83,75 @@ def test_ep8_prefers_whole_l3_within_each_numa_mask(monkeypatch, tmp_path):
     assert masks == tuple(frozenset(range(i, i + 8)) for i in (48, 64, 72, 88, 144, 160, 168, 184))
 
 
+@pytest.mark.parametrize("rank_count", [2, 4, 8, 16, 64])
+def test_l3_locality_across_rank_counts(monkeypatch, tmp_path, rank_count):
+    # Four NUMA nodes with six 8-core caches each. The device list is local to this Worker.
+    root = _topology(monkeypatch, tmp_path, {n: range(n * 48, (n + 1) * 48) for n in range(4)})
+    _l3(root, *(range(i, i + 8) for i in range(0, 192, 8)))
+    masks = _plan(range(rank_count))
+    assert len(masks) == rank_count
+    width = 8 if rank_count <= 16 else 3
+    assert {len(m) for m in masks} == {width}
+    assert len(set().union(*masks)) == rank_count * width
+    assert all(len({cpu // 48 for cpu in m}) == 1 for m in masks)
+    caches = [{cpu // 8 for cpu in m} for m in masks]
+    # At 64 local ranks a cache can fit only two independent triples.
+    assert sum(len(c) == 1 for c in caches) == min(rank_count, 48)
+    assert all(len(c) <= 2 for c in caches)
+
+
+def test_l3_deterministic_choice_with_multiple_complete_groups(monkeypatch, tmp_path):
+    root = _topology(monkeypatch, tmp_path, {0: range(32), 1: range(32, 64)})
+    _l3(root, *(range(i, i + 8) for i in range(0, 64, 8)))
+    monkeypatch.setattr(affinity, "_device_node", lambda d: d % 2)
+    plan = affinity.plan_chip_affinity("a5", "host_build_graph", [7, 2], bind_numa_memory=True)
+    assert plan == (affinity.ChipAffinity(frozenset(range(32, 40)), 1), affinity.ChipAffinity(frozenset(range(8)), 0))
+
+
+def test_l3_interleaved_cores_pack_full_slices_before_tails(monkeypatch, tmp_path):
+    root = _topology(monkeypatch, tmp_path, {0: range(24)})
+    _l3(root, *(range(i, 24, 3) for i in range(3)))
+    masks = _plan(range(8))
+    assert len(masks) == 8 and all(len(mask) == 3 for mask in masks)
+    assert set().union(*masks) == set(range(24))
+    assert sorted(len({c % 3 for c in mask}) for mask in masks) == [1] * 6 + [2] * 2
+
+
+def test_l3_repacking_preserves_device_numa_and_allowed_cpus(monkeypatch, tmp_path):
+    allowed = {*range(16, 32), *range(48, 64)}
+    root = _topology(monkeypatch, tmp_path, {0: range(32), 1: range(32, 64)}, allowed)
+    _l3(root, *(range(i, i + 8) for i in (16, 24, 48, 56)))
+    monkeypatch.setattr(affinity, "_device_node", lambda d: d % 2)
+    devices = [5, 2, 3, 1, 4, 0]
+    plan = affinity.plan_chip_affinity("a5", "host_build_graph", devices, bind_numa_memory=True)
+    assert len(plan) == len(devices)
+    assert len(set().union(*(p.cpus for p in plan))) == 24
+    for device, placement in zip(devices, plan):
+        assert placement.memory_node == device % 2
+        assert len(placement.cpus) == 4 and placement.cpus <= allowed
+        assert {cpu // 32 for cpu in placement.cpus} == {device % 2}
+        assert len({cpu // 8 for cpu in placement.cpus}) == 1
+
+
+def test_l3_half_share_is_eligible(monkeypatch, tmp_path):
+    root = _topology(monkeypatch, tmp_path, {0: range(12)})
+    _l3(root, range(3), range(3, 9), range(9, 12))
+    assert _plan([0, 1]) == (frozenset(range(3)), frozenset(range(9, 12)))
+
+
+def test_l3_shared_by_ranks_with_disjoint_smt_cores(monkeypatch, tmp_path):
+    # 16 local ranks across 12 caches. A rank may use one half of a cache.
+    siblings = {i: f"{i % 96},{96 + i % 96}" for i in range(192)}
+    root = _topology(monkeypatch, tmp_path, {0: range(192)}, siblings=siblings)
+    _l3(root, *({j + k for j in range(i, i + 8) for k in (0, 96)} for i in range(0, 96, 8)))
+    masks = _plan(range(16))
+    assert len(masks) == 16
+    assert len(set().union(*masks)) == 16 * 4 * 2
+    for cpus in masks:
+        assert len(cpus) == 8 and len({(c % 96) // 8 for c in cpus}) == 1
+        assert all((c + 96) % 192 in cpus for c in cpus)
+
+
 @pytest.mark.parametrize(("allowed_cpus", "cpus_with_l3"), [(24, 24), (32, 32), (32, 24)])
 def test_unused_numa_node_does_not_disable_shared_l3(monkeypatch, tmp_path, allowed_cpus, cpus_with_l3):
     # Both ranks get 12 cores on node 0. Node 1 cannot offer that many.
@@ -125,7 +194,6 @@ def test_unreliable_l3_keeps_all_numa_masks(monkeypatch, tmp_path, fault):
 @pytest.mark.parametrize(
     "groups",
     [
-        (range(3), range(3, 9), range(9, 12)),  # Half of each rank's cores.
         (range(4), range(4, 7), range(7, 12)),  # Unequal physical core counts.
         (range(4), range(4, 12)),  # Only one rank can host an entire L3.
     ],

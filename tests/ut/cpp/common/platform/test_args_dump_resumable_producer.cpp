@@ -327,9 +327,23 @@ struct IteratorDescriptor {
     int32_t kernel_id[3];
 };
 
+TEST_F(ResumableDumpTest, FixedStorageRejectsAnOversizedArgumentCount) {
+    const ArgDirection direction = ArgDirection::IN;
+    const auto callable = make_core_callable(&direction, 1, nullptr, 0);
+    IteratorDescriptor descriptor{simpler::ut::test_task_id(42), {7, 8, 9}};
+    IteratorPayload payload;
+    payload.tensor_count = CORE_MAX_TENSOR_ARGS + 1;
+    payload.scalar_count = 0;
+    payload.tensors[0].buffer.addr = reinterpret_cast<uint64_t>(source.data());
+    dump_args_for_task<3>(0, descriptor, payload, LaneMask::all(), ArgsDumpStage::BEFORE_DISPATCH, [&](int32_t) {
+        return reinterpret_cast<uint64_t>(callable.data());
+    });
+    EXPECT_EQ(meta[0]->count, 0u);
+}
+
 TEST_F(ResumableDumpTest, ResumableEnumerationAndBlockingWrapperShareSelectionAndScalarBits) {
     const ArgDirection directions[] = {ArgDirection::IN, ArgDirection::OUT};
-    const auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(directions, 2, nullptr, 0);
+    const auto callable = make_core_callable(directions, 2, nullptr, 0);
     IteratorDescriptor descriptor{simpler::ut::test_task_id(42), {7, 8, 9}};
     IteratorPayload payload;
     payload.tensors[0].buffer.addr = reinterpret_cast<uint64_t>(source.data());
@@ -381,7 +395,7 @@ TEST_F(ResumableDumpTest, ResumableEnumerationAndBlockingWrapperShareSelectionAn
 TEST_F(ResumableDumpTest, IteratorKeepsPartialMasksTypedScalarAndAmbiguityFlags) {
     dump_args_init(2, DumpArgsLevel::PARTIAL);
     const ArgDirection directions[] = {ArgDirection::IN, ArgDirection::OUT};
-    const auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(directions, 2, nullptr, 0);
+    const auto callable = make_core_callable(directions, 2, nullptr, 0);
     IteratorDescriptor descriptor{simpler::ut::test_task_id(43), {7, 8, 9}};
     IteratorPayload payload;
     auto get_bin = [&](int32_t) {

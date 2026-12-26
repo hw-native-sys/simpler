@@ -212,7 +212,7 @@ std::vector<uint8_t> loadable_kernel_bytes() {
 }
 
 std::vector<uint8_t> make_child(const std::vector<uint8_t> &binary) {
-    return make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, binary.data(), static_cast<uint32_t>(binary.size()));
+    return make_core_callable(nullptr, 0, binary.data(), static_cast<uint32_t>(binary.size()));
 }
 
 // A ChipCallable whose children claim `func_ids`, each carrying `binary`.

@@ -11,10 +11,13 @@
 
 #include "args_dump_service.h"
 
+#include <cstring>
+
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "common/memory_barrier.h"
 #include "host_build_graph/runtime_types.h"
+#include "host_build_graph/kernel_argument_layout.h"
 #include "host_build_graph/tensor.h"
 
 namespace {
@@ -45,19 +48,21 @@ struct DumpPayloadView {
 bool observe_graph_arguments(
     const SchedulerArgsDumpTask &task, DumpDescriptorView *descriptor, DumpPayloadView *payload
 ) {
-    if (task.tensor_count > CORE_MAX_TENSOR_ARGS || task.scalar_count > CORE_MAX_SCALAR_ARGS ||
-        task.tensor_count + task.scalar_count > SPMD_LOCAL_CONTEXT_INDEX || task.argument_region_base == 0 ||
-        task.argument_region_bytes > UINT64_MAX - task.argument_region_base)
-        return false;
-    const auto valid_region = [&](uint64_t address, uint64_t bytes, uint64_t alignment) {
-        return address % alignment == 0 && address >= task.argument_region_base &&
-               address - task.argument_region_base <= task.argument_region_bytes &&
-               bytes <= task.argument_region_bytes - (address - task.argument_region_base);
+    if (!simpler::hbg::kernel_args_fit(task.tensor_count, task.scalar_count)) return false;
+    const auto valid_region = [](uint64_t base, uint64_t size, uint64_t address, uint64_t bytes, uint64_t alignment) {
+        return base != 0 && size <= UINT64_MAX - base && address % alignment == 0 && address >= base &&
+               address - base <= size && bytes <= size - (address - base);
     };
     const uint64_t tensor_bytes = task.tensor_count * sizeof(simpler::hbg::Tensor);
     const uint64_t scalar_bytes = task.scalar_count * sizeof(uint64_t);
-    if ((tensor_bytes != 0 && !valid_region(task.tensors_address, tensor_bytes, alignof(simpler::hbg::Tensor))) ||
-        (scalar_bytes != 0 && !valid_region(task.scalars_address, scalar_bytes, alignof(uint64_t))))
+    const uint64_t scalar_base = task.scalar_region_base ? task.scalar_region_base : task.argument_region_base;
+    const uint64_t scalar_size = task.scalar_region_base ? task.scalar_region_bytes : task.argument_region_bytes;
+    if ((tensor_bytes && !valid_region(
+                             task.argument_region_base, task.argument_region_bytes, task.tensors_address, tensor_bytes,
+                             alignof(simpler::hbg::Tensor)
+                         )) ||
+        (scalar_bytes &&
+         !valid_region(scalar_base, scalar_size, task.scalars_address, scalar_bytes, alignof(uint64_t))))
         return false;
     payload->tensor_count = task.tensor_count;
     payload->scalar_count = task.scalar_count;
@@ -71,6 +76,18 @@ bool observe_graph_arguments(
     if (tensor_bytes != 0) cache_invalidate_range(payload->tensors, tensor_bytes);
     if (scalar_bytes != 0) cache_invalidate_range(payload->scalars, scalar_bytes);
     rmb();
+    return true;
+}
+
+bool dump_extension(SchedulerArgsDumpHeader *image, const SchedulerArgsDumpTask &task, uint64_t *&words) {
+    const auto layout = args_dump_extension_layout(task.tensor_count, task.scalar_count);
+    words = nullptr;
+    if (!layout.words) return true;
+    const uint64_t offset = task.dump_metadata.extension_offset;
+    if (offset < image->extensions_offset || offset % sizeof(uint64_t) != 0 || offset > image->total_size ||
+        layout.words > (image->total_size - offset) / sizeof(uint64_t))
+        return false;
+    words = image_array<uint64_t>(image, offset);
     return true;
 }
 
@@ -93,9 +110,10 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
     auto *tasks = image_array<SchedulerArgsDumpTask>(image, image->tasks_offset);
     for (uint64_t index = 0; index < image->selected_count; ++index) {
         auto &task = tasks[index];
-        if (task.task_ref >= image->task_count || task.tensor_count > CORE_MAX_TENSOR_ARGS ||
-            task.scalar_count > CORE_MAX_SCALAR_ARGS ||
-            task.tensor_count + task.scalar_count > SPMD_LOCAL_CONTEXT_INDEX)
+        uint64_t *extension = nullptr;
+        if (task.task_ref >= image->task_count ||
+            !simpler::hbg::kernel_args_fit(task.tensor_count, task.scalar_count) ||
+            !dump_extension(image, task, extension))
             return false;
         const CoreCallable *signature = nullptr;
         for (uint32_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot) {
@@ -105,20 +123,29 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
             cache_invalidate_range(reinterpret_cast<void *>(address), sizeof(CoreCallable));
             rmb();
             const auto *candidate = reinterpret_cast<const CoreCallable *>(address);
-            if (candidate->sig_count() < 0 || candidate->sig_count() > CORE_MAX_TENSOR_ARGS) return false;
+            if (candidate->sig_count() < 0 || candidate->sig_count() > CORE_SIGNATURE_LIMIT) return false;
             if (signature == nullptr || candidate->sig_count() > signature->sig_count()) signature = candidate;
         }
         if (signature == nullptr) return false;
+        if (signature->sig_count()) cache_invalidate_range(signature->signature_data(), signature->sig_count());
+        rmb();
+        const auto layout = args_dump_extension_layout(task.tensor_count, task.scalar_count);
         task.output_tensor_mask = 0;
+        if (layout.outputs != 0) std::memset(extension, 0, layout.outputs * sizeof(uint64_t));
+        const auto *selected = extension ? extension + layout.outputs : &task.dump_metadata.dump_arg_mask;
         for (int32_t arg = 0; arg < signature->sig_count() && arg < task.tensor_count; ++arg) {
             ArgsDumpRole role;
             if (get_dump_arg_role_from_direction(signature->sig(arg), &role) &&
                 should_dump_arg_at_stage(role, ArgsDumpStage::AFTER_COMPLETION) &&
-                should_dump_arg(task.dump_metadata.dump_arg_mask, arg) &&
+                should_dump_arg(selected[arg / 64], arg % 64) &&
                 (image->dump_level != static_cast<uint64_t>(DumpArgsLevel::HYBRID) ||
-                 has_dump_arg_flag(task.dump_metadata.dump_arg_mask, arg)))
-                task.output_tensor_mask |= UINT64_C(1) << arg;
+                 has_dump_arg_flag(selected[arg / 64], arg % 64))) {
+                const auto bit = UINT64_C(1) << (arg % 64);
+                task.output_tensor_mask |= bit;
+                if (layout.outputs != 0) extension[arg / 64] |= bit;
+            }
         }
+        if (layout.outputs != 0) cache_flush_range(extension, layout.outputs * sizeof(uint64_t));
         // Child tensor values are not needed to determine the output mask.
         // The mask lies outside the mutable GM-atomic state cache line.
         cache_flush_range(&task.task_id, sizeof(task) - offsetof(SchedulerArgsDumpTask, task_id));
@@ -131,7 +158,8 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
 }
 
 bool bind_calendar_args_dump_child(
-    void *base, uint64_t task_ref, const ChipTaskStorage &child, const void *argument_region, uint64_t bytes
+    void *base, uint64_t task_ref, const ChipTaskStorage &child, const void *argument_region, uint64_t bytes,
+    const uint64_t *kernel_args, const void *pool_base, uint64_t pool_bytes
 ) {
     if (base == nullptr) return true;
     auto *image = static_cast<SchedulerArgsDumpHeader *>(base);
@@ -151,7 +179,21 @@ bool bind_calendar_args_dump_child(
         task->tensor_count != payload.tensor_count || task->scalar_count != payload.scalar_count)
         return false;
     task->tensors_address = payload.tensor_count == 0 ? 0 : reinterpret_cast<uint64_t>(payload.tensor_data());
-    task->scalars_address = payload.scalar_count == 0 ? 0 : reinterpret_cast<uint64_t>(payload.scalar_data());
+    if (kernel_args != nullptr) {
+        const uint64_t first = reinterpret_cast<uint64_t>(kernel_args);
+        const uint64_t pool = reinterpret_cast<uint64_t>(pool_base);
+        const uint64_t used = static_cast<uint64_t>(task->tensor_count + task->scalar_count) * sizeof(uint64_t);
+        if (pool == 0 || pool_bytes > UINT64_MAX - pool || first < pool || first % alignof(uint64_t) != 0 ||
+            first - pool > pool_bytes || used > pool_bytes - (first - pool))
+            return false;
+        task->scalar_region_base = pool;
+        task->scalar_region_bytes = pool_bytes;
+        task->scalars_address = payload.scalar_count == 0 ? 0 : first + task->tensor_count * sizeof(uint64_t);
+    } else {
+        task->scalar_region_base = 0;
+        task->scalar_region_bytes = 0;
+        task->scalars_address = payload.scalar_count == 0 ? 0 : reinterpret_cast<uint64_t>(payload.scalar_data());
+    }
     task->argument_region_base = reinterpret_cast<uint64_t>(argument_region);
     task->argument_region_bytes = bytes;
     cache_flush_range(&task->task_id, sizeof(*task) - offsetof(SchedulerArgsDumpTask, task_id));
@@ -217,7 +259,7 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
     bool valid = task != nullptr && request.recording_key == image_->recording_key &&
                  request.stage <= static_cast<uint64_t>(ArgsDumpStage::AFTER_COMPLETION) &&
                  request.publisher == scheduler_args_dump_publisher(worker) &&
-                 request.arg_index <= CORE_MAX_TENSOR_ARGS + CORE_MAX_SCALAR_ARGS;
+                 request.arg_index <= simpler::hbg::KERNEL_ARGUMENT_LIMIT;
     if (task != nullptr) {
         // Observation only: AICPU never writes a cache line containing the
         // concurrently updated GM arrival/departure/abort words.
@@ -258,7 +300,8 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
         }
         DumpDescriptorView descriptor{};
         DumpPayloadView payload{};
-        if (!observe_graph_arguments(*task, &descriptor, &payload)) {
+        uint64_t *extension = nullptr;
+        if (!observe_graph_arguments(*task, &descriptor, &payload) || !dump_extension(image_, *task, extension)) {
             acknowledge(worker, request, SchedulerArgsDumpStatus::Aborted, request.arg_index, 0);
             return false;
         }
@@ -272,7 +315,7 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
                 [this](int32_t id) {
                     return callable(id);
                 },
-                &cursor, &info, &task->dump_metadata
+                &cursor, &info, &task->dump_metadata, extension
             )) {
             const auto flushed = dump_args_try_flush(thread_);
             acknowledge(

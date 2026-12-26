@@ -142,7 +142,7 @@ TEST(KernelEntryValidation, PrepareCallableChecksIdRangeAndImageSize) {
 }
 
 TEST(KernelEntryValidation, CallableImageAcceptsExpandedChildCapacity) {
-    const auto child = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary));
+    const auto child = make_core_callable(nullptr, 0, kBinary, sizeof(kBinary));
     for (int32_t count : {1024, 1025, 1427, ChipCallable::MAX_CHILDREN - 1, ChipCallable::MAX_CHILDREN}) {
         SCOPED_TRACE(count);
         std::vector<int32_t> ids(count);
@@ -170,7 +170,7 @@ TEST(KernelEntryValidation, CallableImageRejectsChildCountOverflow) {
 }
 
 TEST(KernelEntryValidation, CallableImageRejectsTruncatedVariableTail) {
-    const auto child = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary));
+    const auto child = make_core_callable(nullptr, 0, kBinary, sizeof(kBinary));
     const int32_t child_id = 7;
     const std::vector<uint8_t> children[] = {child};
     const auto image = make_chip_callable(nullptr, 0, "orch", kBinary, sizeof(kBinary), &child_id, children, 1, "");
@@ -180,7 +180,7 @@ TEST(KernelEntryValidation, CallableImageRejectsTruncatedVariableTail) {
 }
 
 TEST(KernelEntryValidation, CallableImageRejectsOutOfRangeChildMetadata) {
-    const auto child = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary));
+    const auto child = make_core_callable(nullptr, 0, kBinary, sizeof(kBinary));
     const int32_t child_id = 7;
     const std::vector<uint8_t> children[] = {child};
     auto image = make_chip_callable(nullptr, 0, "orch", nullptr, 0, &child_id, children, 1, "");
@@ -227,9 +227,9 @@ TEST(KernelEntryValidation, CallableImageValidatesCcuPackageBeforeHashing) {
 
 TEST(KernelEntryValidation, CallableImageValidatesPerChildBinaryAlignment) {
     std::vector<uint8_t> children[3] = {
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 16),
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 256),
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 4096),
+        make_core_callable(nullptr, 0, kBinary, sizeof(kBinary), 16),
+        make_core_callable(nullptr, 0, kBinary, sizeof(kBinary), 256),
+        make_core_callable(nullptr, 0, kBinary, sizeof(kBinary), 4096),
     };
     const int32_t ids[3] = {0, 1, 2};
     const auto valid = make_chip_callable(nullptr, 0, "orch", kBinary, sizeof(kBinary), ids, children, 3, "");

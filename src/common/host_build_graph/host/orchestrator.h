@@ -126,20 +126,20 @@ struct OrchestratorState final {
     GraphHostState *graph_host_state{nullptr};
     std::vector<simpler::hbg::IndirectTensorUse> indirect_inputs;
     std::vector<int32_t> phase_anchors;
+    std::vector<uint64_t> dump_extensions;
     bool calendar_supported{false};
     simpler::hbg::CalendarContract calendar;
 
     // === ARGUMENT POOLS (host-only) ===
-    // The mirror's three argument pools and the next free element in each. A submit
-    // binds its region at the cursor and advances it by what the task uses, so the
-    // pools stay packed and the bind path reads the cursors as the image's pool
-    // extents. Nothing is ever returned, and the pools are dimensioned for the worst
-    // case (max_tasks tasks each at their full cap), so a bump cannot overflow.
-    // The bases live here, not in the task header: nothing on the device resolves one.
-    //
-    // The fanin cursor does not advance at bind time. append_fanin_or_fail appends and
-    // dedups producers afterwards, so the region's length is known only once the last
-    // producer is appended, and it advances there.
+    // Logical cursors include overflow blocks. A bind keeps output addresses
+    // stable until the host has finished planning the whole run.
+    bool wide_arguments{false};
+    std::vector<sm_layout::ExpandedMirror> argument_blocks;
+    std::byte *argument_tail{nullptr};
+    size_t argument_remaining{0};
+
+    bool claim_argument_regions(TaskPayload &payload, int32_t tensors, int32_t scalars);
+    bool finalize_argument_mirror(sm_layout::ExpandedMirror &owned, void *&host_sm, uint64_t &bytes) const;
     int32_t *fanin_pool{nullptr};
     simpler::hbg::Tensor *tensor_pool{nullptr};
     uint64_t *scalar_pool{nullptr};
@@ -172,6 +172,19 @@ struct OrchestratorState final {
     bool init(void *sm_base, void *gm_heap, uint64_t heap_size, uint64_t max_tasks);
 
     void report_fatal(int32_t error_code, const char *func, const char *fmt, ...);
+
+    bool accept_core_signature(const CoreTaskArgs &args) {
+        const auto t = args.tensor_count();
+        const auto s = args.scalar_count();
+        if (__builtin_expect(t <= MAX_TENSOR_ARGS && s <= MAX_SCALAR_ARGS, 1)) return true;
+        if (wide_arguments && simpler::hbg::kernel_args_fit(t, s)) return true;
+        report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
+            "Core task requested tensors=%d scalars=%d, supported tensors=%d scalars=%d", t, s, MAX_TENSOR_ARGS,
+            MAX_SCALAR_ARGS
+        );
+        return false;
+    }
 
     /**
      * The same report, and whether this call is the one that latched the field.

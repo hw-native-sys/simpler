@@ -127,7 +127,7 @@ protected:
     std::unique_ptr<SchedulerContext> context = std::make_unique<SchedulerContext>();
     DeviceArena shared_arena;
     DeviceArena scheduler_arena;
-    std::vector<uint8_t> callable_storage = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    std::vector<uint8_t> callable_storage = make_core_callable(nullptr, 0, nullptr, 0);
     uint64_t callables[1]{};
     TaskDescriptor task{};
     TaskPayload payload{};

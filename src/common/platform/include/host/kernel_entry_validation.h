@@ -90,42 +90,6 @@ inline int validate_kernel_callable_image(const void *callable_image, size_t cal
     }
     if (reinterpret_cast<uintptr_t>(callable_image) % alignof(ChipCallable) != 0)
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    const auto *callable = static_cast<const ChipCallable *>(callable_image);
-    if (callable->sig_count_ < 0 || callable->sig_count_ > CHIP_MAX_TENSOR_ARGS || callable->child_count_ < 0 ||
-        callable->child_count_ > ChipCallable::MAX_CHILDREN || callable->func_name_len_ >= CALLABLE_FUNC_NAME_MAX ||
-        callable->config_name_len_ >= CALLABLE_FUNC_NAME_MAX ||
-        callable->func_name_[callable->func_name_len_] != '\0' ||
-        callable->config_name_[callable->config_name_len_] != '\0') {
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
-
-    const size_t header_size = offsetof(ChipCallable, storage_);
-    const size_t storage_size = callable_size - header_size;
-    size_t used = callable->binary_size_;
-    if (used > storage_size) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-
-    for (int32_t i = 0; i < callable->child_count_; ++i) {
-        const size_t offset = callable->child_offsets_[i];
-        if (offset % CALLABLE_CHILD_ALIGN != 0 || offset < used || offset > storage_size ||
-            CoreCallable::binary_data_offset() > storage_size - offset) {
-            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        }
-        const auto *child = reinterpret_cast<const CoreCallable *>(callable->storage_ + offset);
-        size_t aligned = 0;
-        if (!try_compute_aligned_child_offset(
-                header_size, used, CoreCallable::binary_data_offset(), child->binary_align_, &aligned
-            ) ||
-            offset != aligned) {
-            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        }
-        if (child->sig_count_ < 0 || child->sig_count_ > CORE_MAX_TENSOR_ARGS) {
-            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        }
-        const size_t child_header = CoreCallable::binary_data_offset();
-        const size_t child_binary = child->binary_size_;
-        if (child_binary > storage_size - offset - child_header) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        used = offset + child_header + child_binary;
-    }
     // Use the same size-aware wire/package checks as Python deserialization,
     // before registration computes the layout hash or uploads the image.
     try {

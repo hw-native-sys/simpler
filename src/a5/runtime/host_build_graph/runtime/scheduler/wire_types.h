@@ -251,6 +251,8 @@ struct alignas(64) CalendarLaunch {
     uint64_t mix_task_count;
     uint64_t sink_count;
     uint64_t calendar_bytes;
+    uint64_t args_pool_offset;
+    uint64_t args_pool_bytes;
 
     static constexpr uint64_t rows_offset(uint64_t sinks) {
         return (sizeof(CalendarLaunch) + sinks * sizeof(CalendarSink) + 63) & ~uint64_t{63};
@@ -298,6 +300,10 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error_detail;
     UrmaRunBindings urma;
     uint64_t urma_report_address;  // Owned by the queue lease, outside the replayable image.
+
+    // Main vectors precede the separately sized descriptor/argument replicas.
+    uint64_t args_pool_offset;
+    uint64_t args_pool_bytes;
 
     // The host requests a cold PGO sample. Only successful completion validates it.
     // This cache line occupies padding before the shared AICore counters.

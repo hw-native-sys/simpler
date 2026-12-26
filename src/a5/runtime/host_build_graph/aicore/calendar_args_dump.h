@@ -32,6 +32,7 @@ inline __aicore__ bool calendar_args_dump_request(
 }
 
 struct CalendarArgsDumpOutput {
+    __gm__ SchedulerArgsDumpHeader *image;
     __gm__ const SchedulerArgsDumpTask *task;
 
     __aicore__ bool operator()() const {
@@ -39,8 +40,19 @@ struct CalendarArgsDumpOutput {
         pipe_barrier(PIPE_ALL);
 #endif
         auto *tensors = reinterpret_cast<const __gm__ simpler::hbg::Tensor *>(task->tensors_address);
+        const __gm__ uint64_t *outputs = &task->output_tensor_mask;
+        if (task->tensor_count > ARGS_DUMP_ARG_MASK_BITS) {
+            const auto offset = task->dump_metadata.extension_offset;
+            const auto bytes = ((task->tensor_count + 63U) / 64U) * sizeof(uint64_t);
+            if (offset < image->extensions_offset || offset > image->total_size || bytes > image->total_size - offset)
+                return false;
+            auto *words = reinterpret_cast<__gm__ uint64_t *>(reinterpret_cast<__gm__ uint8_t *>(image) + offset);
+            percounter_observe_cache_line(words);
+            if (offset % 64 + bytes > 64) percounter_observe_cache_line(words + (task->tensor_count - 1) / 64);
+            outputs = words;
+        }
         for (uint32_t arg = 0; arg < task->tensor_count; ++arg) {
-            if ((task->output_tensor_mask & (UINT64_C(1) << arg)) != 0 &&
+            if ((outputs[arg / 64] & (UINT64_C(1) << (arg % 64))) != 0 &&
                 !scheduler_args_dump_tensor_lines(tensors + arg, [](uint64_t line) __aicore__ {
 #if defined(__CCE_AICORE__)
                     dcci(reinterpret_cast<__gm__ void *>(line), SINGLE_CACHE_LINE, CACHELINE_OUT);
@@ -79,8 +91,8 @@ calendar_args_dump_boundary(const LaneConfig &cfg, uint32_t task_ref, ArgsDumpSt
                                 static_cast<uint32_t>(cfg.cluster_index) :
                                 cfg.cluster_count + cfg.cluster_index * cfg.aiv_per_cluster + cfg.cluster_lane - 1;
     if (worker >= image->worker_count) return false;
-    const auto arrival =
-        before ? scheduler_args_dump_enter(task) : scheduler_args_dump_return(task, CalendarArgsDumpOutput{task});
+    const auto arrival = before ? scheduler_args_dump_enter(task) :
+                                  scheduler_args_dump_return(task, CalendarArgsDumpOutput{image, task});
     if (arrival == SchedulerArgsDumpArrival::Ready || (!before && arrival == SchedulerArgsDumpArrival::Waiting))
         return true;
     if (arrival == SchedulerArgsDumpArrival::Invalid) return false;

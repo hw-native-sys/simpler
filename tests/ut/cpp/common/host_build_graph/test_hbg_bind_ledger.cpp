@@ -1006,7 +1006,7 @@ TEST_F(HbgBindLedgerTest, CalendarResourceEdgesAreCopiedAndNeverBecomeDeviceWait
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    auto callable = make_core_callable(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     // The one-entry function tables a registration would own for this callable:
     // the object view addresses the CoreCallable, the entry view carries the
@@ -1397,7 +1397,7 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
         Runtime runtime;
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
-        auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+        auto callable = make_core_callable(nullptr, 0, nullptr, 0);
         reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
         const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
         const uint64_t entries[] = {0x1000};
@@ -1805,7 +1805,7 @@ TEST_F(HbgBindLedgerTest, AllMetadataSourcesSurviveBindAndPublishInOrder) {
 TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
     Runtime runtime;
     init_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    auto callable = make_core_callable(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entries[] = {0x1000};
@@ -1837,7 +1837,7 @@ TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
 TEST_F(HbgBindLedgerTest, ConcurrentGraphRecordingsKeepTheirOwnSubmitIndices) {
     Runtime runtime;
     init_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    auto callable = make_core_callable(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entries[] = {0x1000};
@@ -1885,7 +1885,7 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    auto callable = make_core_callable(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     // The one-entry function tables a registration would own for this callable:
     // the object view addresses the CoreCallable, the entry view carries the
@@ -1962,7 +1962,7 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    auto callable = make_core_callable(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     // The one-entry function tables a registration would own for this callable:
     // the object view addresses the CoreCallable, the entry view carries the
@@ -2390,7 +2390,7 @@ TEST_F(HbgHostAccessContractTest, DisjointDeviceWriterDoesNotGrantHostAccess) {
         auto runtime_cleanup = cleanup_runtime(runtime);
         // a5sim resolves the callable metadata while constructing its scheduler
         // image, even though this memory backend never launches the kernel.
-        auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+        auto callable = make_core_callable(nullptr, 0, nullptr, 0);
         reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
         const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
         const uint64_t entry_table[] = {0x1000};
@@ -2425,7 +2425,7 @@ protected:
     void install_callable_tables(Runtime &rt, size_t count = 1) {
         ASSERT_LE(count, callables_.size());
         for (size_t i = 0; i < count; ++i) {
-            callables_[i] = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+            callables_[i] = make_core_callable(nullptr, 0, nullptr, 0);
             entry_table_[i] = 0x1000 * (i + 1);
             reinterpret_cast<CoreCallable *>(callables_[i].data())->set_resolved_addr(entry_table_[i]);
             object_table_[i] = reinterpret_cast<uint64_t>(callables_[i].data());
@@ -4173,8 +4173,11 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
     ));
     const auto *reference_image = &reference;
     constexpr uint64_t kCalendarAlignment = 128;
-    constexpr uint64_t kSingleTensorReplicaBytes =
-        (simpler::percounter::CALENDAR_DISPATCH_REPLICAS - 1) * simpler::percounter::calendar_argument_copy_bytes(1);
+    // Each task has one descriptor pointer and one scalar. Its primary vector
+    // takes one cache line, each copy adds the descriptor and rounds up to 128 B.
+    constexpr uint64_t kPrimaryVectorBytes = 64;
+    constexpr uint64_t kReplicaStride = 256;
+    constexpr uint64_t kSingleTensorReplicaBytes = (CALENDAR_DISPATCH_REPLICAS - 1) * kReplicaStride;
     for (int round = 0; round < 2; ++round) {
         probe.storage_slot = static_cast<uint32_t>(round + 2);
         probe.notify_base = round == 0 ? 0x60000000ULL : 0x70000000ULL;
@@ -4218,7 +4221,8 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         ASSERT_EQ(reference.task_count, 3u);
         ASSERT_EQ(reference.completion.tasks.size(), 1u);
         const uint64_t calendar_end = calendar_offset + dev_hdr.execution_bytes;
-        const uint64_t expected_copies_begin = (calendar_end + kCalendarAlignment - 1) & ~(kCalendarAlignment - 1);
+        const uint64_t pool_begin = (calendar_end + kCalendarAlignment - 1) & ~(kCalendarAlignment - 1);
+        const uint64_t expected_copies_begin = pool_begin + 2 * kPrimaryVectorBytes;
         EXPECT_EQ(control_image_bytes, expected_copies_begin + 2u * kSingleTensorReplicaBytes - control_offset);
         auto *base = const_cast<uint8_t *>(dev_calendar);
         const auto &h = *reinterpret_cast<const CalendarHeader *>(base);
@@ -4230,6 +4234,9 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         ASSERT_GE(instance.bindings, h.source_bytes);
         ASSERT_GE(instance.auxiliary, h.source_bytes);
         auto *dev_control = reinterpret_cast<PercounterControl *>(snap.device_base + control_offset);
+        const auto pool = calendar_argument_pool(*dev_control);
+        ASSERT_EQ(pool.base, snap.device_base + pool_begin);
+        ASSERT_EQ(pool.bytes, 2 * kPrimaryVectorBytes);
         auto *counters = reinterpret_cast<PercounterCounter *>(
             reinterpret_cast<uint8_t *>(dev_control) + dev_control->counters_offset
         );
@@ -4239,8 +4246,8 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         for (uint32_t local = 0; local < 2; ++local) {
             auto replica = instance.argument_base + local * kSingleTensorReplicaBytes;
             ASSERT_TRUE(writer.write_task(
-                local, 0, 0, replica + sizeof(simpler::hbg::Tensor), {0, 64, sizeof(simpler::hbg::Tensor)},
-                [](uint32_t, uint32_t &, uint64_t &) {
+                local, 0, pool.address(local, kPrimaryVectorBytes), replica + sizeof(simpler::hbg::Tensor),
+                {0, 64, sizeof(simpler::hbg::Tensor)}, [](uint32_t, uint32_t &, uint64_t &) {
                     return true;
                 }
             ));
@@ -4249,12 +4256,10 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
                 if (index == UINT32_MAX) continue;
                 auto off = instance.bindings + index * sizeof(CalendarDispatch);
                 const auto &dispatch = *reinterpret_cast<const CalendarDispatch *>(base + off);
+                EXPECT_EQ(dispatch.args_address, pool.base + local * kPrimaryVectorBytes);
                 for (uint32_t rep = 1; rep < CALENDAR_DISPATCH_REPLICAS; ++rep) {
                     const auto &copy = *reinterpret_cast<const CalendarDispatch *>(base + off + rep * h.replica_stride);
-                    EXPECT_EQ(
-                        copy.args_address,
-                        replica + (rep - 1) * calendar_argument_copy_bytes(1) + sizeof(simpler::hbg::Tensor)
-                    );
+                    EXPECT_EQ(copy.args_address, replica + (rep - 1) * kReplicaStride + sizeof(simpler::hbg::Tensor));
                     if (rep == 1) snap.replica_bases.push_back(copy.args_address - sizeof(simpler::hbg::Tensor));
                     if (task.inline_wait) EXPECT_EQ(copy.waits_offset, dispatch.waits_offset + rep * h.replica_stride);
                 }
@@ -5042,7 +5047,7 @@ struct CallableTableSet {
     uint64_t object_table[1]{};
     uint64_t entry_table[1]{};
     void install(Runtime &rt, uint64_t entry_addr) {
-        callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+        callable = make_core_callable(nullptr, 0, nullptr, 0);
         entry_table[0] = entry_addr;
         reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(entry_table[0]);
         object_table[0] = reinterpret_cast<uint64_t>(callable.data());
@@ -5745,12 +5750,13 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
         const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
         const auto *counters =
             reinterpret_cast<const simpler::percounter::PercounterCounter *>(base + control->counters_offset);
-        const auto *published = reinterpret_cast<const DispatchPayload *>(counters[0].arguments_address);
+        ASSERT_EQ(counters[0].arguments_address, base + control->args_pool_offset);
+        const auto *published = reinterpret_cast<const uint64_t *>(counters[0].arguments_address);
         ASSERT_NE(published, nullptr);
-        const auto *tensor = reinterpret_cast<const simpler::hbg::Tensor *>(published->args[0]);
+        const auto *tensor = reinterpret_cast<const simpler::hbg::Tensor *>(published[0]);
         ASSERT_NE(tensor, nullptr);
         EXPECT_EQ(tensor->buffer.addr, reinterpret_cast<uint64_t>(fresh_buffer.data()));
-        EXPECT_EQ(published->args[1], 10000 + i * 777);
+        EXPECT_EQ(published[1], 10000 + i * 777);
         if (expect_any_sample) {
             const auto sampled_ranges = complete_calendar_sample(runtime, 80, 60);
             EXPECT_GT(sampled_ranges, 0U);
@@ -7067,7 +7073,7 @@ TEST_F(HbgBindLedgerTest, AnOrdinaryRunAfterAGraphRunNamesNoSection) {
     // The ordinary run below selects a5's AICore scheduler, which resolves every
     // task's callable at bind, so this run needs the tables a registration would
     // have installed.
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    auto callable = make_core_callable(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entry_table[] = {0x1000};
@@ -7585,7 +7591,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    auto callable = make_core_callable(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entries[] = {0x1000};

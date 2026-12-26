@@ -29,6 +29,7 @@
 #include <cinttypes>
 
 #include "common/lane_mask.h"
+#include "aicpu/cache_maintenance.h"
 #endif
 
 #include "common/memory_barrier.h"
@@ -143,7 +144,7 @@ template <
 inline void for_each_dump_arg_for_task(
     int32_t thread_idx, const TaskDescriptorT &descriptor, const TaskPayloadT &pl, LaneMask active_mask,
     ArgsDumpStage stage, GetFunctionBinAddrFn get_function_bin_addr, Sink sink,
-    const ArgsDumpTaskMetadata *task_metadata = nullptr
+    const ArgsDumpTaskMetadata *task_metadata = nullptr, const uint64_t *extension = nullptr
 ) {
     // The record's func_ids[] must hold every active subtask's id. MaxSubtaskSlots
     // is SUBTASK_SLOT_COUNT at every call site, so this ties the record array
@@ -177,6 +178,9 @@ inline void for_each_dump_arg_for_task(
             return;
         }
         const CoreCallable *cand = reinterpret_cast<const CoreCallable *>(callable_addr);
+        cache_invalidate_range(cand, sizeof(*cand));
+        rmb();
+        if (cand->sig_count() < 0 || cand->sig_count() > CORE_SIGNATURE_LIMIT) return;
         if (sig_src == nullptr || cand->sig_count() > sig_src->sig_count()) {
             sig_src = cand;
         }
@@ -188,13 +192,15 @@ inline void for_each_dump_arg_for_task(
         return;  // no active subtask
     }
 
-    // Reject negative too: tensor_count is signed and would wrap when cast below.
-    if (pl.tensor_count < 0 || pl.tensor_count > CORE_MAX_TENSOR_ARGS || pl.scalar_count < 0 ||
-        pl.scalar_count > CORE_MAX_SCALAR_ARGS || sig_src->sig_count() < 0 ||
-        sig_src->sig_count() > CORE_MAX_TENSOR_ARGS) {
+    if (pl.tensor_count < 0 || pl.scalar_count < 0 || pl.tensor_count > CORE_SIGNATURE_TENSOR_LIMIT ||
+        pl.scalar_count > CORE_SIGNATURE_LIMIT - pl.tensor_count)
         return;
-    }
+    const auto layout = args_dump_extension_layout(pl.tensor_count, pl.scalar_count);
+    if (layout.words != 0 && extension == nullptr) return;
+    const uint64_t *selected = extension ? extension + layout.outputs : &dump_arg_mask;
+    const uint64_t *ambiguous = extension ? selected + layout.masks : &dump_arg_flags;
 
+    if (sig_src->sig_count()) cache_invalidate_range(sig_src->signature_data(), sig_src->sig_count());
     rmb();
 
     // Dump each payload tensor ONCE, driven by the widest active subtask's
@@ -202,7 +208,6 @@ inline void for_each_dump_arg_for_task(
     // Every record carries the task's full active-subtask set in func_ids — the
     // slot's geometry is no longer duplicated per subtask; a mix is recoverable as
     // the func set on each slot.
-    bool covered[CORE_MAX_TENSOR_ARGS] = {};
     int32_t covered_count = 0;
     const CoreCallable &sig = *sig_src;
 
@@ -218,13 +223,10 @@ inline void for_each_dump_arg_for_task(
             // a wider completed signature). Skip — memory safety.
             continue;
         }
-        if (!covered[slot]) {
-            covered[slot] = true;
-            covered_count++;
-        }
+        ++covered_count;
         ArgsDumpRole role;
         if (!get_dump_arg_role_from_direction(dir, &role) || !should_dump_arg_at_stage(role, stage) ||
-            !should_dump_arg(dump_arg_mask, slot)) {
+            !should_dump_arg(selected[slot / 64], slot % 64)) {
             continue;
         }
         const auto &t = pl_tensors[slot];
@@ -242,7 +244,7 @@ inline void for_each_dump_arg_for_task(
         info.role = role;
         info.stage = stage;
         info.kind = static_cast<uint8_t>(ArgsDumpKind::TENSOR);
-        info.capture_payload = has_dump_arg_flag(dump_arg_mask, static_cast<int32_t>(slot));
+        info.capture_payload = has_dump_arg_flag(selected[slot / 64], slot % 64);
         info.func_count = active_count;
         for (int32_t i = 0; i < active_count; i++) {
             info.func_ids[i] = active_fids[i];
@@ -264,21 +266,23 @@ inline void for_each_dump_arg_for_task(
     // Scalars are stored once in the task payload; dump them once with the task's
     // full active-subtask set (same func_ids as the tensor records).
     if (stage == ArgsDumpStage::BEFORE_DISPATCH && pl.scalar_count > 0) {
-        uint8_t scalar_dtypes[CORE_MAX_SCALAR_ARGS] = {};
+        uint8_t inline_dtypes[CORE_MAX_SCALAR_ARGS] = {};
+        const uint8_t *scalar_dtypes = inline_dtypes;
         uint32_t dtype_scalar_count = 0;
         bool has_scalar_dtypes = false;
         if (task_metadata != nullptr) {
             dtype_scalar_count = static_cast<uint32_t>(pl.scalar_count);
-            memcpy(scalar_dtypes, task_metadata->scalar_dtypes, dtype_scalar_count * sizeof(uint8_t));
+            scalar_dtypes =
+                extension ? reinterpret_cast<const uint8_t *>(ambiguous + layout.masks) : task_metadata->scalar_dtypes;
             has_scalar_dtypes = true;
         } else {
             has_scalar_dtypes =
-                get_dump_args_task_scalar_dtypes(descriptor.task_id, &dtype_scalar_count, scalar_dtypes);
+                get_dump_args_task_scalar_dtypes(descriptor.task_id, &dtype_scalar_count, inline_dtypes);
         }
         const uint64_t *pl_scalars = pl.scalar_data();
         for (int32_t scalar_index = 0; scalar_index < pl.scalar_count; scalar_index++) {
             int32_t scalar_arg_index = pl.tensor_count + scalar_index;
-            if (!should_dump_arg(dump_arg_mask, scalar_arg_index)) {
+            if (!should_dump_arg(selected[scalar_arg_index / 64], scalar_arg_index % 64)) {
                 continue;
             }
             ArgsDumpInfo info = {};
@@ -296,7 +300,7 @@ inline void for_each_dump_arg_for_task(
                 info.func_ids[i] = active_fids[i];
             }
             info.scalar_value = pl_scalars[scalar_index];
-            if (has_dump_arg_flag(dump_arg_flags, scalar_arg_index)) {
+            if (has_dump_arg_flag(ambiguous[scalar_arg_index / 64], scalar_arg_index % 64)) {
                 info.flags = ARGS_DUMP_RECORD_FLAG_ARG_INDEX_AMBIGUOUS;
             }
             if (!sink(info)) return;
@@ -308,7 +312,7 @@ template <int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, 
 inline bool next_dump_arg_for_task(
     int32_t thread_idx, const TaskDescriptorT &descriptor, const TaskPayloadT &payload, LaneMask active_mask,
     ArgsDumpStage stage, GetFunctionBinAddrFn get_function_bin_addr, uint32_t *cursor, ArgsDumpInfo *out,
-    const ArgsDumpTaskMetadata *task_metadata = nullptr
+    const ArgsDumpTaskMetadata *task_metadata = nullptr, const uint64_t *extension = nullptr
 ) {
     if (cursor == nullptr || out == nullptr) return false;
     uint32_t visited = 0;
@@ -322,7 +326,7 @@ inline bool next_dump_arg_for_task(
             found = true;
             return false;
         },
-        task_metadata
+        task_metadata, extension
     );
     return found;
 }
@@ -332,6 +336,8 @@ inline void dump_args_for_task(
     int32_t thread_idx, const TaskDescriptorT &descriptor, const TaskPayloadT &payload, LaneMask active_mask,
     ArgsDumpStage stage, GetFunctionBinAddrFn get_function_bin_addr, const ArgsDumpTaskMetadata *task_metadata = nullptr
 ) {
+    // Blocking producers consume fixed-capacity payloads. Calendar producers pass an explicit selection extension.
+    if (payload.tensor_count > CORE_MAX_TENSOR_ARGS || payload.scalar_count > CORE_MAX_SCALAR_ARGS) return;
     for_each_dump_arg_for_task<MaxSubtaskSlots>(
         thread_idx, descriptor, payload, active_mask, stage, get_function_bin_addr,
         [&](const ArgsDumpInfo &info) {
@@ -391,6 +397,9 @@ inline void dump_args_for_task(
     ArgsDumpStage stage
 ) {
     int32_t sig_count = callable.sig_count();
+    if (sig_count < 0 || sig_count > CORE_SIGNATURE_LIMIT) return;
+    if (sig_count) cache_invalidate_range(callable.signature_data(), sig_count);
+    rmb();
     if (task_arg_count < sig_count) {
         static bool logged_task_signature_mismatch = false;
         if (!logged_task_signature_mismatch) {

@@ -42,7 +42,7 @@ constexpr uint64_t kDeviceBase = 0x7000'0000'0000ull;
 
 std::vector<uint8_t> make_core_child(uint8_t fill, uint32_t binary_size) {
     std::vector<uint8_t> binary(binary_size, fill);
-    return make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, binary.data(), binary_size);
+    return make_core_callable(nullptr, 0, binary.data(), binary_size);
 }
 
 // A ChipCallable whose children claim `func_ids`, with one distinctly filled
@@ -234,7 +234,7 @@ TEST(CoreInputCacheProof, PacksCompilerFooterWithoutChangingExecutableImage) {
     artifact.resize(5 + 40, 0);
     auto pack = [&](size_t bytes) {
         const int id = 3;
-        auto child = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, artifact.data(), bytes);
+        auto child = make_core_callable(nullptr, 0, artifact.data(), bytes);
         return make_chip_callable(nullptr, 0, "orch", nullptr, 0, &id, &child, 1, "");
     };
     const auto original = pack(5);
@@ -283,8 +283,8 @@ TEST(CoreInputCacheProof, RejectsMalformedFieldsEvenWithMatchingDigest) {
     EXPECT_FALSE(valid(proof));
     proof.core_mask = CORE_INPUT_CACHE_BOTH;
     EXPECT_TRUE(valid(proof));
-    proof.min_tensor_count = CORE_MAX_TENSOR_ARGS + 1;
-    EXPECT_FALSE(valid(proof));
+    proof.min_tensor_count = UINT8_MAX;
+    EXPECT_TRUE(valid(proof));
     proof.min_tensor_count = 1;
     proof.range_count = 1;
     proof.ranges[0] = {0, 4, 1, 3};
@@ -314,7 +314,7 @@ TEST(CoreInputCacheProof, RegistrationChecksCurrentCodeAndLastChildForEachFuncti
         proof.mode = CoreInputCacheMode::NO_CACHED_READS;
         proof.core_mask = CORE_INPUT_CACHE_AIC;
         proof.digest = core_input_cache_proof_digest(proof, child.binary_data(), child.binary_size());
-        std::memcpy(child.storage_, &proof, sizeof(proof));
+        child.input_cache_proof_ = proof;
     }
     auto proofs = chip_callable_input_cache_proofs(chip, 5);
     ASSERT_EQ(proofs.size(), 5u);

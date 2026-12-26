@@ -590,6 +590,12 @@ orchestration submits. `ChipCallable` exposes `binary_size` and
 including for callables loaded from cached bytes. The tensor count is
 `sig_count - scalar_count`.
 
+Each `CoreCallable` stores one byte per direction after its kernel code.
+The wire format supports up to 511 Tensor directions and 8184 directions
+in total. A5 `host_build_graph` accepts these wider signatures. Other
+backends validate their own limits at registration. Rebuild cached
+`ChipCallable` images when the binding reports an unsupported wire version.
+
 For a hardware kernel, pass the result of `simpler_setup.extract_text_section()`
 directly to `CoreCallable.build()`. The alignment is read from the object file
 and cannot be supplied or overridden through this API. Extraction fails if the

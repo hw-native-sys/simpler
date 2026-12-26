@@ -9,17 +9,13 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-/** Fixed kernel argument vector and invocation-context suffix. */
-
 #pragma once
 
 #include <stdint.h>
-
+#include "host_build_graph/kernel_argument_layout.h"
 #include "arg_direction.h"
 #include "intrinsic.h"
 
-inline constexpr uint32_t DISPATCH_MAX_ARGS = MAX_TENSOR_ARGS + MAX_SCALAR_ARGS + EXT_PARAMS_COUNT;
-inline constexpr uint32_t TASK_IMAGE_TENSOR_STRIDE = 128;
-
-static_assert(MAX_TENSOR_ARGS + MAX_SCALAR_ARGS == SPMD_LOCAL_CONTEXT_INDEX);
-static_assert(MAX_TENSOR_ARGS + MAX_SCALAR_ARGS + 1 == SPMD_GLOBAL_CONTEXT_INDEX);
+inline constexpr uint32_t TASK_IMAGE_TENSOR_STRIDE = simpler::hbg::KERNEL_TENSOR_STRIDE;
+static_assert(simpler::hbg::KERNEL_TENSOR_LIMIT == CORE_SIGNATURE_TENSOR_LIMIT);
+static_assert(simpler::hbg::KERNEL_ARGUMENT_LIMIT == CORE_SIGNATURE_LIMIT);

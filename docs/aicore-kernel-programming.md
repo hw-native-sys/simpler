@@ -34,9 +34,12 @@ args layout (tensormap_and_ringbuffer):
   [SPMD_GLOBAL_CONTEXT_INDEX = 49]     = (uint64_t)&GlobalContext  per-core
 ```
 
-The trailing two slots are written by the scheduler before each
-dispatch and hold the **SPMD execution context** described below. They
-exist on every dispatch — you can rely on them unconditionally.
+The trailing two slots hold the TMR **SPMD execution context**.
+A5 `host_build_graph` uses a variable-length GM vector with the same
+Tensor-pointer prefix and Scalar order. Its context lives in SSBUF,
+so slots 48 and 49 can contain ordinary arguments. Use the
+[A5 HBG accessors](../src/a5/runtime/host_build_graph/runtime/intrinsic.h)
+for the logical block and lane identity.
 
 The constants live in
 [`src/{a2a3,a5}/runtime/tensormap_and_ringbuffer/common/intrinsic.h`](../src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h);

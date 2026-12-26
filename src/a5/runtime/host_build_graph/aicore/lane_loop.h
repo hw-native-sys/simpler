@@ -99,7 +99,7 @@ struct LaneConfig {
     PERCOUNTER_SSBUF PercounterInvocationContext *lane_context;
 
     inline __aicore__ __gm__ uint64_t *argument_words(uint64_t reference) const {
-        return reinterpret_cast<__gm__ uint64_t *>(argument_base + reference);
+        return reinterpret_cast<__gm__ uint64_t *>(reference);
     }
 
     inline __aicore__ void bind_ssbuf(PERCOUNTER_SSBUF PercounterSsbufRegion *region) {

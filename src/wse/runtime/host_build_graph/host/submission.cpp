@@ -189,6 +189,7 @@ TaskOutputTensors submit_impl(
         // A common argument list contributes a single access set across all Blocks.
         const auto *first = per_block ? launch.block_args.front() : &args;
         if (!first || first->has_error()) throw std::invalid_argument("invalid WSE Block arguments");
+        if (!orch.accept_core_signature(*first)) return {};
         const size_t tensor_count = static_cast<size_t>(first->tensor_count()) * (per_block ? count : 1);
         auto tensors = std::make_unique<TensorRef[]>(tensor_count);
         std::vector<TensorArgType> tags;
@@ -317,6 +318,7 @@ TaskOutputTensors submit_impl(
 }
 
 TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
+    if (!ctx->orchestrator->accept_core_signature(args)) return {};
     const auto *end = args.tag_data() + args.tensor_count();
     if (std::find(args.tag_data(), end, TensorArgType::OUTPUT) == end) return submit_impl(ctx, kernel, args, launch);
     auto &state = launch_state(ctx);

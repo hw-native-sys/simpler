@@ -23,6 +23,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "kernel_platform_ops.h"
+#include "scheduler/launch_arguments.h"
 
 namespace native_admission_test {
 namespace {
@@ -52,7 +53,7 @@ public:
             }
         };
         callables_[1].host_orch_func_ptr = &callbacks;
-        static auto binary = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+        static auto binary = make_core_callable(nullptr, 0, nullptr, 0);
         static uint64_t entry = 0x1000;
         reinterpret_cast<CoreCallable *>(binary.data())->set_resolved_addr(entry);
         auto &table = chip_callable_buffers_[1];
@@ -196,7 +197,7 @@ TEST_F(CaptureMetadataTest, RetainedGenerationsRestoreTheirOwnDeviceSnapshots) {
     }
 }
 
-TEST_F(CaptureMetadataTest, RelocatesTensorArgumentsInEachDeliveredPacketAfterWorkingStorageIsOverwritten) {
+TEST_F(CaptureMetadataTest, RebindsPoolToEachDeliveredPacketAfterWorkingStorageIsOverwritten) {
     runner->use_ordinary_task();
     Attempt a(*runner, 0, 101), b(*runner, 1, 102);
     ASSERT_NO_FATAL_FAILURE(record_image(a, 17));
@@ -205,6 +206,8 @@ TEST_F(CaptureMetadataTest, RelocatesTensorArgumentsInEachDeliveredPacketAfterWo
     ASSERT_NE(arena, nullptr);
     // Keep every delivery alive so a stale pointer cannot pass through allocator reuse.
     std::vector<std::vector<uint8_t>> deliveries;
+    alignas(128) uint64_t argv[8]{};
+    const simpler::percounter::CalendarArgumentPool pool{reinterpret_cast<uint64_t>(argv), sizeof(argv)};
     auto replay = [&](Attempt &run, uint64_t expected) {
         auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
         auto &args = state->prepared_execution->kernel_args;
@@ -227,23 +230,11 @@ TEST_F(CaptureMetadataTest, RelocatesTensorArgumentsInEachDeliveredPacketAfterWo
         const auto calendar_offset = state->runtime->dev.scheduler_bootstrap.packet_calendar_offset;
         ASSERT_GT(calendar_offset, header);
         ASSERT_LT(calendar_offset, image.bytes);
-        // RTS offsets name bytes in the whole launch. Only the image section lives in this copy.
-        const size_t section =
-            static_cast<const uint8_t *>(view.execution_image()) - reinterpret_cast<const uint8_t *>(launch);
-        ASSERT_EQ(args.launch_relocations().size(), 1U);
-        const auto &rel = args.launch_relocations().front();
-        const auto begin = section + sizeof(image) + header;
-        const auto end = section + sizeof(image) + image.bytes;
-        ASSERT_LE(end, section + bytes);
-        ASSERT_GE(rel.addrOffset, begin);
-        ASSERT_LE(rel.addrOffset + 2 * sizeof(uint64_t), end);
-        ASSERT_GE(rel.dataOffset, begin);
-        ASSERT_LE(rel.dataOffset + sizeof(simpler::hbg::Tensor), end);
-        auto *slot = packet + (rel.addrOffset - section);
-        const auto address = reinterpret_cast<uint64_t>(packet + (rel.dataOffset - section));
-        ASSERT_EQ(reinterpret_cast<uintptr_t>(slot) % HBG_IMAGE_ALIGNMENT, 0U);
-        ASSERT_EQ(address % alignof(simpler::hbg::Tensor), 0U);
-        std::memcpy(slot, &address, sizeof(address));
+        EXPECT_TRUE(args.launch_relocations().empty());
+        const auto *calendar =
+            reinterpret_cast<const simpler::percounter::CalendarLaunch *>(packet + sizeof(image) + calendar_offset);
+        ASSERT_EQ(calendar->args_pool_bytes, sizeof(argv));
+        ASSERT_LE(calendar->args_pool_offset + calendar->args_pool_bytes, calendar->workspace_bytes);
         const std::vector<uint8_t> delivered(packet, packet + bytes);
         std::memset(arena, 0xcc, header);
         const auto maintain = [](const void *, size_t) {};
@@ -260,10 +251,12 @@ TEST_F(CaptureMetadataTest, RelocatesTensorArgumentsInEachDeliveredPacketAfterWo
         ASSERT_EQ(initial->payload.tensor_count, 1);
         ASSERT_EQ(initial->payload.scalar_count, 1);
         const auto *tensor = initial->payload.tensor_data();
-        ASSERT_EQ(reinterpret_cast<uint64_t>(tensor), address);
+        ASSERT_GE(reinterpret_cast<const uint8_t *>(tensor), packet + sizeof(image) + header);
+        ASSERT_LE(reinterpret_cast<const uint8_t *>(tensor + 1), packet + sizeof(image) + calendar_offset);
         EXPECT_EQ(tensor->buffer.addr, reinterpret_cast<uint64_t>(run.bytes.data()));
-        const auto *argv = reinterpret_cast<const uint64_t *>(slot);
-        ASSERT_EQ(initial->payload.scalar_data(), argv + 1);
+        std::memset(argv, 0xcc, sizeof(argv));
+        ASSERT_TRUE(simpler::percounter::bind_calendar_launch_arguments(pool, *initial));
+        EXPECT_NE(initial->payload.scalar_data(), argv + 1);
         EXPECT_EQ(argv[0], reinterpret_cast<uint64_t>(tensor));
         EXPECT_EQ(argv[1], expected);
         EXPECT_EQ(std::memcmp(packet, delivered.data(), bytes), 0);

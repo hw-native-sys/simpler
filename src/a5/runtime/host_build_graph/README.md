@@ -171,8 +171,8 @@ Calls with software input waits retain their ordinary dependency checks.
 
 The Host assigns serial invocations the same packed output address range,
 sized to the maximum `Graph::required_heap` in the run. Each invocation has
-separate execution storage for its arguments. Tensors passed through a Graph
-boundary retain their caller's storage.
+its own descriptor storage and a private slice of the run's argument pool.
+Tensors passed through a Graph boundary retain their caller's storage.
 
 For kernels inside a Graph, every deferred wait (`defer_wait`) must settle
 within that invocation. A deferred wait must never depend on a later Graph
@@ -194,18 +194,18 @@ task image has one reference that binds `tasks.initial_storage` to the task
 table at its actual device address in the RTS packet. Simpler pads small
 referenced packets past 4 KiB so RTS places the image on a 64-byte boundary.
 
-Host packs each ordinary task's aligned argument vector into the same
-packet. RTS fills its Tensor pointer slots using packet-relative offsets.
-Scalar words, including indirect table addresses, pass through by value.
-After START, each AICore lane reads the task table base once and adds the
-dispatch offset to find the vector. An ordinary Calendar can therefore
-replay without AICPU rebuilding these vectors in shared working memory.
+Each run owns one [variable-length kernel argument pool](../../../../docs/zh-cn/design/a5-hbg-variable-kernel-arguments.md)
+in scheduler storage. The Host counts 64-byte-aligned vectors in submission
+order. Each Graph call contributes its recorded byte count once. Empty
+kernels still get a valid address. Control rows consume no vector. The
+replica tail starts on a 128-byte boundary when copies are required.
 
-The RTS relocation count is 16 bits. If a launch needs more than 65,535
-ordinary Tensor pointers, AICPU binds that launch's vectors in working
-memory before START. Graph shells still need writable execution state.
-Graph materialization binds their child arguments in invocation storage.
-Treat descriptors and argument words as read-only. Order writes to tensor
+AICPU writes ordinary vectors before START using the actual packet descriptor
+addresses. Each Graph owner writes its vectors during materialization,
+before publishing readiness. On simulation the Host can bind ordinary
+vectors when the device image address is known. A dispatch holds the final
+GM address, with Tensor descriptor pointers followed by Scalar words.
+The lane's SSBUF supplies the invocation context. Order writes to tensor
 contents and indirect input tables before execution on the caller stream.
 
 Eager execution and capture use the same layout. For a nonempty static run,
@@ -214,7 +214,7 @@ to the task image. This requires no Graph invocation, deferred row, predicate,
 URMA domain, PGO sample, task timing, PMU, chip swimlane or argument dump.
 Before START, AICPU initializes the writable GM control block and binds it to
 the delivered rows and targets. This path submits no H2D or D2D copy for the
-task image or Calendar, even above the RTS relocation limit.
+task image or Calendar.
 
 Runs that need writable Calendar storage use
 [separate publication](../../../../docs/design/native-hbg-resource-reset.md).
@@ -360,8 +360,8 @@ off every cache line the AICPU can update.
 An ordinary GM Calendar with hardware barriers can stage an entire lane that
 fits in one local window of at most twelve calls. The calls must have no
 predicates, software input waits or wide MIX joins. For onboard tasks, all
-four ordinary dispatch replicas share the task's argument vector
-and the same descriptors in the packet. Every replica uses the same kernel
+four ordinary dispatch replicas share a vector in the run's argument pool
+and reference the same descriptors in the packet. Every replica uses the same kernel
 entry, completion credits and tensor buffers. A lane divides the logical cluster range into
 four reader groups and stages only a replica on its own physical die.
 A group on the other die, a partial window, Graph assembly, deferred work

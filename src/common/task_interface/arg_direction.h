@@ -26,6 +26,10 @@ enum class ArgDirection : int32_t {
     INOUT = 3,
 };
 
+// The wire image covers the widest supported core signature. Each runtime
+// checks the signature against its own dispatch layout at registration.
+inline constexpr int CORE_SIGNATURE_LIMIT = 8184;
+inline constexpr int CORE_SIGNATURE_TENSOR_LIMIT = 511;
 inline constexpr int CORE_MAX_TENSOR_ARGS = 32;
 // Chip-level entry-tensor cap. Sizes ChipCallable::signature_[] and
 // ChipStorageTaskArgs::tensors_[], both of which cross the host->device wire

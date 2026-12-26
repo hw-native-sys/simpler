@@ -404,6 +404,7 @@ std::vector<std::byte> scalar_graph() {
     std::vector<std::byte> image(sizeof(Graph));
     Graph graph{};
     graph.graph_key = 17;
+    graph.kernel_args_bytes = kBodySize * 64;
     graph.task_count = graph.root_count = graph.scalar_arg_count = kBodySize;
     graph.boundary_scalar_count = 1;
     std::vector<GraphSubTask> tasks(kBodySize);
@@ -416,6 +417,7 @@ std::vector<std::byte> scalar_graph() {
         task.active_mask = LaneMask::aic();
         task.logical_block_num = task.total_required_subtasks = task.scalar_count = 1;
         task.scalar_offset = i;
+        task.kernel_args_offset = i * 64;
     }
     graph.off_fanin_offsets = graph.off_fanout_offsets = append_section(image, std::vector<int32_t>(kBodySize + 1));
     graph.off_root_indices = append_section(image, roots);
@@ -447,7 +449,8 @@ protected:
         CalendarGraphBinding bindings[kCount]{};
         CalendarGraphTask tasks[kBodySize]{};
         CalendarExecutionExtra extras[kCount][kBodySize]{};
-        alignas(128) uint8_t copies[kCount][kBodySize][(CALENDAR_DISPATCH_REPLICAS - 1) * sizeof(DispatchPayload)]{};
+        alignas(128) uint64_t pool[kCount][kBodySize][8]{};
+        alignas(128) uint8_t copies[kCount][kBodySize][(CALENDAR_DISPATCH_REPLICAS - 1) * 128u]{};
         CalendarDispatch dispatches[kCount][CALENDAR_DISPATCH_REPLICAS]{};
     } image;
     Runtime runtime{};
@@ -460,6 +463,8 @@ protected:
 
     void SetUp() override {
         auto &control = image.control;
+        control.args_pool_offset = offsetof(Image, pool);
+        control.args_pool_bytes = sizeof(image.pool);
         control.graph_invocation_count = kCount;
         control.graph_invocations_offset = offsetof(Image, invocations);
         control.graph_prepare_offset = offsetof(Image, prepare);
@@ -492,9 +497,9 @@ protected:
         reset_calendar_graph_prepare_counters(image.prepare, calendar_full_lane_cut(header));
         runtime.publish_graph_section(GraphSectionSource::HostSnapshot, graph.address(), graph.section_bytes());
         GraphExecutionStorageLayout layout{};
-        ASSERT_TRUE(
-            graph_execution_storage_layout(kBodySize, 0, kBodySize, 0, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS)
-        );
+        ASSERT_TRUE(graph_execution_storage_layout(
+            kBodySize, 0, kBodySize, 0, &layout, GraphArgumentStorage::EXTERNAL_KERNEL_ARGUMENTS
+        ));
         for (uint32_t rank = 0; rank < kCount; ++rank) {
             auto &inv = image.invocations[rank];
             inv.template_offset = offsetof(Image, body);
@@ -511,6 +516,8 @@ protected:
             g.argument_base = reinterpret_cast<uint64_t>(image.copies[rank]);
             g.argument_bytes = sizeof(image.copies[rank]);
             auto &shell = shells[rank];
+            shell.task.kernel_args_line = rank * kBodySize;
+            shell.task.kernel_args_bytes = sizeof(image.pool[rank]);
             shell.slot.task_kind = TaskKind::GRAPH;
             shell.task.graph_image_offset = graph.image_offset();
             shell.task.packed_buffer_base = shell.task.packed_buffer_end = &entry;
@@ -544,10 +551,10 @@ TEST_F(CalendarInvocation, StartupClaimBindsWholeFirstGraphAndLeavesLaterInvocat
         EXPECT_EQ(dispatch.profile_task_id, image.invocations[2].body_base + kBodySize - 1);
         if (r) {
             EXPECT_EQ(
-                dispatch.args_address,
-                reinterpret_cast<uint64_t>(image.copies[2][kBodySize - 1]) + (r - 1) * sizeof(DispatchPayload)
+                dispatch.args_address, reinterpret_cast<uint64_t>(image.copies[2][kBodySize - 1]) + (r - 1) * 128u
             );
         }
+        if (r == 0) EXPECT_EQ(dispatch.args_address, reinterpret_cast<uint64_t>(image.pool[2][kBodySize - 1]));
         EXPECT_EQ(dispatch.kernel_entry, entry);
         ASSERT_NE(dispatch.args_address, 0U);
         EXPECT_EQ(*reinterpret_cast<uint64_t *>(dispatch.args_address), 33U);
@@ -579,7 +586,7 @@ TEST_F(CalendarInvocation, InvalidLocalBindingCannotPublishOrWriteTheNextInstanc
 }
 
 TEST_F(CalendarInvocation, ArgumentIntervalMustCoverEveryTaskExactly) {
-    image.bindings[2].argument_bytes -= sizeof(DispatchPayload);
+    image.bindings[2].argument_bytes -= 128u;
     uint64_t tasks = 0;
     EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
     EXPECT_EQ(image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
@@ -995,6 +1002,7 @@ struct CalendarLaunchWorkspace {
     simpler::percounter::PercounterControl control;
     pto2::resident::AsyncGroupData groups[PLATFORM_CORES_PER_BLOCKDIM];
     DeferredCompletionEntry entries[PLATFORM_CORES_PER_BLOCKDIM * simpler::percounter::PERCOUNTER_ASYNC_CAPACITY];
+    alignas(128) uint64_t pool[8];
 };
 
 struct alignas(128) PacketCalendar {
@@ -1006,6 +1014,8 @@ struct alignas(128) PacketCalendar {
 
     void init(uint64_t argument_base_field, uint32_t &done, uint64_t target) {
         launch.workspace_bytes = sizeof(CalendarLaunchWorkspace);
+        launch.args_pool_offset = offsetof(CalendarLaunchWorkspace, pool);
+        launch.args_pool_bytes = sizeof(CalendarLaunchWorkspace::pool);
         launch.async_groups_offset = offsetof(CalendarLaunchWorkspace, groups);
         launch.async_entries_offset = offsetof(CalendarLaunchWorkspace, entries);
         launch.argument_base_field = argument_base_field;
@@ -1572,6 +1582,9 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
         runtime.dev.scheduler_bootstrap.packet_calendar_offset = offsetof(Packet, data) - offsetof(Packet, header);
         packet.header.tasks.total_tasks = 2;
         packet.arguments[0] = argument;
+        packet.tasks[0].slot.active_mask = LaneMask::aic();
+        packet.tasks[0].task.kernel_args_bytes = 64;
+        packet.tasks[1].task.kernel_args_line = 1;
         packet.tasks[0].payload.scalar_count = 1;
         packet.tasks[0].payload.bind_regions(nullptr, packet.arguments, nullptr);
         packet.section = {
@@ -1590,6 +1603,7 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
         ASSERT_EQ(header_storage.tasks.initial_storage, packet.tasks);
         ASSERT_EQ(header_storage.tasks.initial_storage[0].payload.scalar_data(), packet.arguments);
         ASSERT_NO_FATAL_FAILURE(start_prepared());
+        ASSERT_EQ(workspace.pool[0], argument);
         ASSERT_EQ(done, 0u);
     };
     const auto check_reader = [&](const Packet &packet, uint32_t &done, uint64_t target) {

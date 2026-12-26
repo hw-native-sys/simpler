@@ -175,7 +175,7 @@ bool bind_calendar_to_buffer(
             prefetch.tensor_distance = prefetch.tensor_bytes;
             dispatch.prefetch_word = calendar_argument_prefetch_word(prefetch);
             replica_args_addr = counter.argument_replica_base + prefetch.tensor_bytes;
-            replica_copy_bytes = calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+            replica_copy_bytes = calendar_argument_copy_bytes(prefetch);
         }
         for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
             const uint32_t displacement = replica * execution_stride;

@@ -109,6 +109,10 @@ bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_
             if (signature == nullptr || candidate->sig_count() > signature->sig_count()) signature = candidate;
         }
         if (signature == nullptr) return false;
+        if (signature->sig_count()) {
+            cache_invalidate_range(signature->signature_data(), signature->sig_count());
+            rmb();
+        }
         task.output_tensor_mask = 0;
         for (int32_t arg = 0; arg < signature->sig_count() && arg < task.tensor_count; ++arg) {
             ArgsDumpRole role;

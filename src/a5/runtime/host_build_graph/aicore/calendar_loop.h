@@ -1333,7 +1333,7 @@ percounter_calendar_wait_graph_ready(const LaneConfig &cfg, uint32_t target_step
 // The block context becomes live at each call.
 struct CalendarLocalCall {
     PercounterKernelFunc kernel;
-    uint64_t argument_reference;  // Startup windows bind before START publishes the base.
+    uint64_t argument_reference;
     uint64_t done;
     // The low half of each 32-bit field matches the SSBUF block
     // context. Its high halves are private to this interpreter.

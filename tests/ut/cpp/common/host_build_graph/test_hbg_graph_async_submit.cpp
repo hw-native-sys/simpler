@@ -304,12 +304,15 @@ TEST(HbgGraphAsyncSubmit, AllocationForwardsAllOutputsInOrderAndRejectsOverflow)
         alloc_tensors(static_cast<const TensorCreateInfo *>(infos.data()), uint32_t{3}).task_id(),
         TaskId::make_global(3)
     );
-    const auto rejected = std::apply(
+    const auto accepted = std::apply(
         [](const auto &...outputs) {
             return alloc_tensors(outputs...);
         },
         infos
     );
+    EXPECT_EQ(accepted.task_id(), TaskId::make_global(MAX_TENSOR_ARGS + 1));
+    const std::vector<TensorCreateInfo> wide(simpler::hbg::KERNEL_TENSOR_LIMIT + 1, infos[0]);
+    const auto rejected = alloc_tensors(wide.data(), static_cast<uint32_t>(wide.size()));
     framework_bind_orch_context(nullptr);
     EXPECT_FALSE(rejected.task_id().is_valid());
     EXPECT_EQ(fake.report_fatal_calls, 1);

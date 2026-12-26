@@ -43,7 +43,6 @@
 #include <utility>
 #include <vector>
 
-#include "arg_direction.h"  // CORE_MAX_TENSOR_ARGS
 #include "common/unified_log.h"
 #include "data_type.h"
 #include "host/host_graph_runs.h"
@@ -254,8 +253,6 @@ void dep_gen_host_graph_begin_task(
     int32_t tc = tensor_count;
     if (tc < 0 || tensors == nullptr || arg_types == nullptr) {
         tc = 0;
-    } else if (tc > CORE_MAX_TENSOR_ARGS) {
-        tc = CORE_MAX_TENSOR_ARGS;
     }
     for (int32_t i = 0; i < tc; i++) {
         hg::TaskArgEntry slot{};

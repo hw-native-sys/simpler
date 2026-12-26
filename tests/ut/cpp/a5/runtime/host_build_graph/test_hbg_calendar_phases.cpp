@@ -3353,7 +3353,7 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
         slots[i] = 0x1000 + i * 32;
     constexpr uint32_t tensor_count = 3;
     constexpr uint32_t scalar_count = 6;
-    constexpr size_t stride = calendar_argument_copy_bytes(tensor_count);
+    constexpr size_t stride = calendar_argument_copy_bytes(tensor_count, scalar_count);
     alignas(128) uint8_t replicas[(CALENDAR_DISPATCH_REPLICAS - 1) * stride];
     std::memset(replicas, 0xa5, sizeof(replicas));
     simpler::hbg::Tensor descriptors[tensor_count]{};
@@ -3414,7 +3414,7 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
                 }
                 EXPECT_EQ(words[tensor_count], args[tensor_count]);
                 const auto *tail = reinterpret_cast<const uint8_t *>(words + tensor_count + scalar_count);
-                const auto *end = reinterpret_cast<const uint8_t *>(words) + sizeof(DispatchPayload);
+                const auto *end = reinterpret_cast<const uint8_t *>(first) + stride;
                 EXPECT_TRUE(std::all_of(tail, end, [](uint8_t byte) {
                     return byte == 0;
                 }));
@@ -5031,17 +5031,20 @@ TEST(CalendarPhases, GraphPrefetchMatchesMaterializedArgumentAddresses) {
     HostGraphTemplate graph;
     ASSERT_EQ(read_graph_template(view, decoded, 3, &graph).status, TemplateStatus::OK);
 
-    OuterHeap heap(recorded_graph, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    OuterHeap heap(recorded_graph, 0, GraphArgumentStorage::EXTERNAL_KERNEL_ARGUMENTS);
     auto *execution = heap.initialize_execution(object, 0x2000, 17);
     ASSERT_NE(execution, nullptr);
-    ASSERT_TRUE(graph_execution_materialize_body(*execution, heap.image()));
+    alignas(64) uint64_t pool[16]{};
+    ASSERT_TRUE(graph_execution_materialize_body(*execution, heap.image(), pool));
     graph_execution_publish_materialized(*execution);
     ASSERT_EQ(graph.tasks.size(), 2U);
     for (int32_t i = 0; i != 2; ++i) {
         const auto &prefetch = graph.tasks[i].prefetch;
         const auto args = reinterpret_cast<uintptr_t>(execution->kernel_arguments(i));
         const auto tensors = reinterpret_cast<uintptr_t>(execution->task_at(i).payload.tensor_data());
-        EXPECT_EQ(args - prefetch.tensor_distance, tensors);
+        EXPECT_EQ(args, reinterpret_cast<uintptr_t>(pool + 8 * i));
+        EXPECT_EQ(prefetch.tensor_distance, 0u);
+        EXPECT_EQ(*execution->kernel_arguments(i), tensors);
         EXPECT_EQ(prefetch.argument_bytes, 64U);
         EXPECT_EQ(prefetch.tensor_bytes, 128U);
     }
@@ -5055,10 +5058,11 @@ TEST(CalendarPhases, WholeGraphRejectsOverlappingArgumentSpans) {
         if (tensor) tasks[1].tensor_offset = 0;
         else tasks[1].scalar_offset = 0;
         const TestGraphImageObject object(recorded);
-        OuterHeap heap(recorded, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+        OuterHeap heap(recorded, 0, GraphArgumentStorage::EXTERNAL_KERNEL_ARGUMENTS);
         auto *execution = heap.initialize_execution(object, 0x2000, 17);
         ASSERT_NE(execution, nullptr);
-        EXPECT_FALSE(graph_execution_materialize_body(*execution, heap.image()));
+        alignas(64) uint64_t pool[16]{};
+        EXPECT_FALSE(graph_execution_materialize_body(*execution, heap.image(), pool));
         EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::SUBMITTED);
     }
 }

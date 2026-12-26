@@ -107,13 +107,13 @@ bool graph_recording_reset(GraphRecording &recording, const GraphInflightRecordi
     recording.resource_seen.clear();
     recording.scope_stack_top = -1;
     recording.manual_begin_depth = CHIP_MAX_SCOPE_DEPTH;
-    // clear() keeps each array's capacity, and the stand-up above reserved every one of
-    // them to what a body at the cap needs, so no body a thread records can grow one.
+    // The next body can reuse every retained block and vector allocation.
     // tasks is deliberately not cleared: see GraphRecording::task_count.
     recording.task_count = 0;
     recording.task_tensor_cursor = 0;
     recording.scalars.clear();
     recording.scalar_inheritance.clear();
+    recording.dump_extensions.clear();
     recording.internal_fanins.clear();
     recording.predicates.clear();
     return true;
@@ -264,20 +264,16 @@ bool graph_submit_outer(
     }
     if (!defer_heap && !graph_require_heap_capacity(orch, graph_key, owned_heap)) return false;
 
-    // The argument pools hold MAX_TENSOR_ARGS ChipTensors and MAX_SCALAR_ARGS scalars
-    // per task slot, a budget no CoreTaskArgs task can exceed. A Graph boundary is
-    // GraphTaskArgs-wide, so a wide one draws more than the single slot it occupies is
-    // worth — GraphBoundaryPool.WidestBoundaryExceedsOneSlotBudget pins how much. The
-    // cursors bump through a fixed mirror whose last segment is the scalar pool, so an
-    // overdraw writes past that mirror rather than merely exhausting a quota. The test
-    // precedes the slot claim, so an overdraw is reported before anything is written.
+    // Fixed-backend boundaries must fit the mirror before the allocator
+    // claims a shell. A wide host binding can grow outside this prefix.
     const uint64_t max_tasks = static_cast<uint64_t>(orch->task_allocator.capacity());
     const uint64_t tensor_pool_capacity = max_tasks * MAX_TENSOR_ARGS;
     const uint64_t scalar_pool_capacity = max_tasks * MAX_SCALAR_ARGS;
     const int32_t tensor_slots = args.tensor_count();
     const int32_t scalar_span = CHIP_ALIGN_UP(args.scalar_count(), ARG_POOL_ALIGN / (int32_t)sizeof(uint64_t));
-    if (static_cast<uint64_t>(orch->tensor_pool_cursor) + tensor_slots > tensor_pool_capacity ||
-        static_cast<uint64_t>(orch->scalar_pool_cursor) + scalar_span > scalar_pool_capacity) {
+    if (!orch->wide_arguments &&
+        (static_cast<uint64_t>(orch->tensor_pool_cursor) + tensor_slots > tensor_pool_capacity ||
+         static_cast<uint64_t>(orch->scalar_pool_cursor) + scalar_span > scalar_pool_capacity)) {
         orch->report_fatal(
             SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
             "[GraphExecution] boundary exceeds the argument pools: tensors=%d+%d/%llu scalars=%d+%d/%llu",
@@ -325,13 +321,7 @@ bool graph_submit_outer(
     // Graph boundaries use the same compact argument pools as ordinary tasks. The
     // outer payload carries the invocation data; graph_context only names the
     // shared Graph until device initialization replaces it with GraphExecution.
-    // The preflight bounds both spans, so these cursors stay inside their pools.
-    payload.bind_regions(
-        orch->tensor_pool + orch->tensor_pool_cursor, orch->scalar_pool + orch->scalar_pool_cursor,
-        orch->fanin_pool + orch->fanin_pool_cursor
-    );
-    orch->tensor_pool_cursor += tensor_slots;
-    orch->scalar_pool_cursor += scalar_span;
+    if (!orch->claim_argument_regions(payload, tensor_slots, args.scalar_count())) return false;
     slot.active_mask = LaneMask{};
     slot.task_attrs = TaskAttrs{};
     slot.total_required_subtasks = 0;
@@ -414,7 +404,7 @@ bool graph_submit_outer(
     // The region's length is settled, so the cursor closes it at the real count. The
     // equality holds only while nothing between the bind and here bound another fanin
     // region, which is what makes the deferred advance safe.
-    debug_assert(orch->fanin_pool_cursor == static_cast<int32_t>(payload.fanin_data() - orch->fanin_pool));
+    debug_assert(payload.image_arguments || payload.fanin_data() == orch->fanin_pool + orch->fanin_pool_cursor);
     orch->fanin_pool_cursor += CHIP_ALIGN_UP(payload.fanin_count, ARG_POOL_ALIGN / (int32_t)sizeof(int32_t));
 
     // Early-dispatch qualification for the shell. Its fanin is an ordinary
@@ -569,7 +559,10 @@ TaskOutputTensors graph_record_submit_sub_task(
     }
 
     OutputLayout layout;
-    calculate_output_layout(args, layout);
+    if (!calculate_output_layout(args, layout)) {
+        recording.unsupported = true;
+        return result;
+    }
     const uint64_t aligned_output = CHIP_ALIGN_UP(static_cast<uint64_t>(layout.total_output_size), CHIP_ALIGN_SIZE);
     // Outputs are bumped past the parameter windows: both regions belong to one simulated
     // heap, so the bound counts them together. That is deliberately conservative -- the
@@ -622,17 +615,10 @@ TaskOutputTensors graph_record_submit_sub_task(
     // the caller's simpler::hbg::Tensor; outputs materialize from the create-info onto the
     // scratch buffer and carry the recorded task's owner id.
     const int32_t tensor_count = args.tensor_count();
-    // Claim this task's slice of the pool. The cursor is a pure bump, so slices abut and a
-    // body holds its tensors in the bytes they need; nothing is ever returned to it, since
-    // the whole pool is reset by the next recording.
-    if (static_cast<size_t>(recording.task_tensor_cursor) + static_cast<size_t>(tensor_count) >
-        GRAPH_RECORD_TENSOR_POOL_ELEMS) {
+    if (!recording.claim_tensors(task, tensor_count)) {
         recording.unsupported = true;
         return result;
     }
-    task.tensor_offset = recording.task_tensor_cursor;
-    task.tensor_count = tensor_count;
-    recording.task_tensor_cursor += tensor_count;
     simpler::hbg::Tensor *task_tensors = recording.task_tensors(task);
     // Value-initialized before the fill, not merely claimed: the slice holds whatever the
     // previous body left in it, and simpler::hbg::Tensor::init_from writes strides only up
@@ -664,9 +650,7 @@ TaskOutputTensors graph_record_submit_sub_task(
     recording.scalars.resize(recording.scalars.size() + static_cast<size_t>(task.scalar_count));
     args.pack_scalars(recording.scalars.data() + task.scalar_offset);
 #if SIMPLER_DFX
-    task.dump_metadata.dump_arg_mask = args.dump_arg_mask();
-    task.dump_metadata.dump_arg_flags = args.dump_arg_index_ambiguous_mask();
-    memcpy(task.dump_metadata.scalar_dtypes, args.scalar_dtypes(), args.scalar_count() * sizeof(uint8_t));
+    args.dump_selection().snapshot(task.dump_metadata, tensor_count, task.scalar_count, &recording.dump_extensions);
 #endif
 
     // Classify each scalar's source: a slot holding its own value is static Graph

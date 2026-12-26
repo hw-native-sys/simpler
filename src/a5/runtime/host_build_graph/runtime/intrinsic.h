@@ -23,13 +23,6 @@
 #define __aicore__
 #endif
 
-// Shared scheduler catalog types retain their fixed layout; kernel args contain no context suffix.
-static constexpr int32_t EXT_PARAMS_COUNT = 2;
-static constexpr int32_t SPMD_LOCAL_CONTEXT_INDEX = 48;
-static constexpr int32_t SPMD_GLOBAL_CONTEXT_INDEX = 49;
-static constexpr int32_t PAYLOAD_LOCAL_CONTEXT_INDEX = SPMD_LOCAL_CONTEXT_INDEX;
-static constexpr int32_t PAYLOAD_GLOBAL_CONTEXT_INDEX = SPMD_GLOBAL_CONTEXT_INDEX;
-
 #if defined(__CPU_SIM)
 #include <cstdlib>
 

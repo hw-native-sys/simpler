@@ -47,14 +47,14 @@ launch. A nonempty image carries one `HbgImageReference` for
 table address. Task records, fan-in lists, tensor descriptors and the scalar
 pool stay read-only in the launch packet.
 
-For up to 65,535 ordinary Tensor pointers per launch, RTS fills the pointer
-slots in the packet's argument vectors. Above that limit AICPU builds
-the vectors in GM before START. This fallback and Graph shells require
-`CalendarTaskBinding` slots indexed by task ID. The Graph materializer binds
-child arguments in invocation storage. A fully relocated image without Graph
-shells needs only the shared header in its task workspace.
+The Host reserves aligned slices of one argument pool in scheduler storage.
+AICPU binds the current packet's ordinary descriptor addresses and scalar
+values before START. Graph shells have writable slots indexed by task ID.
+Their materializers bind child arguments directly in each invocation's
+slice before release. On replay each producer refreshes its own slice.
+The pool remains live through the last reader's retirement.
 
-Calendar placement is independent of the relocation count. For an eligible
+For an eligible
 [static run](../../src/a5/runtime/host_build_graph/README.md#onboard-task-arguments-and-acl-graph-replay),
 `packet_calendar_offset` locates `CalendarLaunch` relative to the start of
 the shared-memory image. Completion targets and bound Calendar rows follow it.
@@ -91,7 +91,7 @@ recovery stops execution.
 | ------ | --------------------- | ------------------- |
 | Graph/task descriptions | Task topology, arguments, tensor/scalar bindings, shape, attributes and initial task kind | Scheduling progress and temporary execution links |
 | A2/A3 shared task table | Used task count and prepared initial state for each task | Completion bytes, block claims, wake/early-dispatch lists and payload progress |
-| A5 task arguments | Packed vectors and descriptors or source pools | RTS pointer relocation, fallback GM bindings and Graph shell state |
+| A5 task arguments | Descriptors, scalar values and pool offsets | Kernel argument vectors in scheduler storage and Graph shell state |
 | A5 Calendar | Bound rows and completion targets | GM control, topology, progress and Graph execution rows |
 | Shared header | Layout and prepared bindings | Scheduler error bitmap, code and reporting thread |
 | Runtime entry | Callable/code owners and prepared resources | Completion gate, initialization/classification counters and readiness flags |

@@ -24,6 +24,7 @@
 #include "graph_prestage_handoff.h"
 
 #include "graph.h"
+#include "host_build_graph/kernel_argument_layout.h"
 // A body's producers precede their consumers, so a fanin CSR row holds at most
 // task_count - 1 entries, and both of the slot's row cursors index one of them.
 // A sub-task's row has no cap of its own — unlike a GLOBAL task's inline row,
@@ -55,6 +56,7 @@ inline constexpr uint8_t GRAPH_EXECUTION_EXTERNAL_READY = 0x8;
 enum class GraphArgumentStorage : uint8_t {
     SCALARS,
     KERNEL_ARGUMENTS,
+    EXTERNAL_KERNEL_ARGUMENTS,
 };
 
 inline constexpr size_t GRAPH_KERNEL_ARGUMENT_WORDS = MAX_TENSOR_ARGS + MAX_SCALAR_ARGS;
@@ -99,10 +101,7 @@ struct GraphExecution {
     // read-mostly — each byte is written once per execution at completion —
     // so concurrent scanners share those lines rather than contend for them.
     std::atomic<ChipTaskState> *task_states{nullptr};
-    // Argument storage belongs to this execution. Tensor spans use Graph
-    // offsets. Scalar-only storage uses scalar_offset; kernel-vector storage
-    // gives each task GRAPH_KERNEL_ARGUMENT_WORDS words and aliases its Scalar
-    // span to the vector's tail.
+    // Task Tensor references stay local. The Calendar binds a separate GM slice of final Kernel vectors.
     simpler::hbg::Tensor *task_tensor_pool{nullptr};
     uint64_t *task_argument_pool{nullptr};
     // Where this execution's Graph image starts inside the launch section,
@@ -136,6 +135,13 @@ struct GraphExecution {
     ChipTaskStorage &task_at(int32_t index) const { return task_storage[index]; }
 
     uint64_t *kernel_arguments(int32_t index) const {
+        if (argument_storage == GraphArgumentStorage::EXTERNAL_KERNEL_ARGUMENTS) {
+            const auto &task = task_storage[index].task;
+            return task.kernel_args_bytes ?
+                       task_argument_pool +
+                           uint64_t{task.kernel_args_line} * (simpler::hbg::KERNEL_ARGUMENT_LINE / sizeof(uint64_t)) :
+                       nullptr;
+        }
         return argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS ?
                    task_argument_pool + static_cast<size_t>(index) * GRAPH_KERNEL_ARGUMENT_WORDS :
                    nullptr;
@@ -189,9 +195,8 @@ static_assert(
 // [argument words][int32_t x (task_count + 1)][uint16_t x edge_count]
 // [std::atomic<ChipTaskState> x task_count].
 //
-// Tensor spans follow Graph tensor_offset. The selected runtime uses either
-// scalar_arg_count words or a fixed kernel vector per body task. Both layouts
-// keep each payload and its relative argument references in the same allocation.
+// Tensor spans follow Graph tensor_offset. External Kernel vectors occupy the
+// invocation's slice of the scheduler allocation, outside this storage.
 //
 // The two regions after them are this execution's own copy of the Graph's fanin
 // CSR, rows then indices. Topology initialization copies them because only the
@@ -215,7 +220,8 @@ inline bool graph_execution_storage_layout(
     if (out == nullptr || task_count <= 0 || task_count > SUB_TASK_MAX_NUM || tensor_arg_count < 0 ||
         scalar_arg_count < 0 || edge_count < 0 ||
         (argument_storage != GraphArgumentStorage::SCALARS &&
-         argument_storage != GraphArgumentStorage::KERNEL_ARGUMENTS)) {
+         argument_storage != GraphArgumentStorage::KERNEL_ARGUMENTS &&
+         argument_storage != GraphArgumentStorage::EXTERNAL_KERNEL_ARGUMENTS)) {
         return false;
     }
     constexpr size_t ALIGNMENT = alignof(ChipTaskStorage);
@@ -228,7 +234,9 @@ inline bool graph_execution_storage_layout(
     // carries.
     const size_t argument_words = argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS ?
                                       static_cast<size_t>(task_count) * GRAPH_KERNEL_ARGUMENT_WORDS :
-                                      static_cast<size_t>(scalar_arg_count);
+                                  argument_storage == GraphArgumentStorage::SCALARS ?
+                                      static_cast<size_t>(scalar_arg_count) :
+                                      0;
     out->fanin_offsets_offset = out->arguments_offset + argument_words * sizeof(uint64_t);
     out->fanin_indices_offset = out->fanin_offsets_offset + (static_cast<size_t>(task_count) + 1) * sizeof(int32_t);
     // The state array is last because it is the one region with no alignment of
@@ -276,7 +284,9 @@ GraphMaterializeResult graph_execution_materialize_slice(
 
 // The A5 calendar owner builds a whole invocation and publishes it only after
 // binding every dispatch replica to the materialized kernel arguments.
-bool graph_execution_materialize_body(GraphExecution &execution, const GraphImageView &image);
+bool graph_execution_materialize_body(
+    GraphExecution &execution, const GraphImageView &image, uint64_t *external_vectors = nullptr
+);
 void graph_execution_publish_materialized(GraphExecution &execution);
 
 // M release-publishes the shell after initializing its execution header. A caller

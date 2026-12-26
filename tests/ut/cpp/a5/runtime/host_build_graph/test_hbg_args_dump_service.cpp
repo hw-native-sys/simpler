@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "args_dump_service.h"
+#include "calendar_args_dump.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "task_image_types.h"
 #include "host_build_graph/tensor.h"
@@ -60,7 +61,7 @@ protected:
         output.resize(input.size(), 7);
         const ArgDirection signature[] = {ArgDirection::IN, ArgDirection::OUT};
         const uint8_t binary = 0;
-        callable_storage = make_callable<CORE_MAX_TENSOR_ARGS>(signature, 2, &binary, 1);
+        callable_storage = make_core_callable(signature, 2, &binary, 1);
         callables[0] = reinterpret_cast<uint64_t>(callable_storage.data());
         for (uint32_t id = 0; id < storage.size(); ++id) {
             auto &entry = storage[id];
@@ -329,6 +330,143 @@ TEST_F(ResidentDumpServiceTest, DiscontinuousAcknowledgedCursorAbortsWithoutPubl
     EXPECT_EQ(header->queue_tails[0], 0);
     service.stop();
     EXPECT_EQ(states[0]->run_dropped_record_count, 1);
+}
+
+TEST_F(ResidentDumpServiceTest, OutputVisibilityIncludesTensorAfterFirstThirtyTwo) {
+    std::vector<ArgDirection> signature(33, ArgDirection::IN);
+    signature[32] = ArgDirection::OUT;
+    const uint8_t binary = 0;
+    callable_storage = make_core_callable(signature.data(), 33, &binary, 1);
+    callables[0] = reinterpret_cast<uint64_t>(callable_storage.data());
+    auto *task = scheduler_args_dump_task(image.data(), 0);
+    task->tensor_count = 33;
+    ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+    EXPECT_EQ(task->output_tensor_mask, UINT64_C(1) << 32);
+}
+
+TEST_F(ResidentDumpServiceTest, SelectsTypedScalarBeyondInlineBulkStorage) {
+    CoreTaskArgs args;
+    std::array<int32_t, 17> values{};
+    values[16] = -123;
+    args.add_scalars(values.data(), values.size());
+    args.dump(values[16]);
+    ASSERT_FALSE(args.has_error()) << args.error_msg();
+    std::vector<uint64_t> words;
+    ArgsDumpTaskMetadata selection{};
+    args.dump_selection().snapshot(selection, 0, args.scalar_count(), &words);
+    ASSERT_FALSE(words.empty());
+    std::array<uint64_t, 17> slots{};
+    args.pack_scalars(slots.data());
+    ChipTaskStorage child{};
+    child.task.task_id = TaskId::make_global(2);
+    child.task.kernel_id[0] = 0;
+    child.payload.scalar_count = 17;
+    child.payload.bind_regions(nullptr, slots.data(), nullptr);
+    auto function = [&](int32_t) {
+        return callables[0];
+    };
+    dump_args_init(2, DumpArgsLevel::PARTIAL);
+    ArgsDumpInfo info{};
+    uint32_t cursor = 0;
+    ASSERT_TRUE(
+        next_dump_arg_for_task<3>(
+            0, child.task, child.payload, LaneMask::aic(), ArgsDumpStage::BEFORE_DISPATCH, function, &cursor, &info,
+            &selection, words.data()
+        )
+    );
+    EXPECT_EQ(info.arg_index, 16u);
+    EXPECT_EQ(info.dtype, static_cast<uint8_t>(DataType::INT32));
+    EXPECT_EQ(info.scalar_value, to_u64(values[16]));
+    EXPECT_FALSE(
+        next_dump_arg_for_task<3>(
+            0, child.task, child.payload, LaneMask::aic(), ArgsDumpStage::BEFORE_DISPATCH, function, &cursor, &info,
+            &selection, words.data()
+        )
+    );
+}
+
+TEST_F(ResidentDumpServiceTest, WideChildUsesSeparateArgumentPoolAndHighSelectionWords) {
+    using namespace simpler::percounter;
+    constexpr int t = 65, s = 18;
+    std::vector<ArgDirection> signature(t, ArgDirection::IN);
+    signature[64] = ArgDirection::INOUT;
+    const uint8_t binary = 0;
+    callable_storage = make_core_callable(signature.data(), t, &binary, 1);
+    callables[0] = reinterpret_cast<uint64_t>(callable_storage.data());
+
+    struct ChildImage {
+        ChipTaskStorage child{};
+        std::array<simpler::hbg::Tensor, t> descriptors{};
+    } region;
+    auto &child = region.child;
+    child.task.task_id = TaskId::make_sub_task(4, 7);
+    child.payload.tensor_count = t;
+    child.payload.scalar_count = s;
+    child.payload.bind_regions(region.descriptors.data(), nullptr, nullptr);
+    CoreTaskArgs args;
+    for (auto &descriptor : region.descriptors) {
+        descriptor = tensors[1][0];
+        descriptor.shapes[0] = 1;
+        descriptor.buffer.size = sizeof(uint32_t);
+        args.add_inout(descriptor);
+    }
+    const uint64_t values[16]{};
+    args.add_scalars(values, 16);
+    int32_t marker = 101;
+    args.add_scalar(marker, marker);
+    args.dump(region.descriptors[64], marker);
+    ASSERT_FALSE(args.has_error());
+    SchedulerArgsDumpTask task{};
+    task.task_ref = 1;
+    task.task_id = child.task.task_id;
+    task.active_mask = 2;
+    task.expected_participants = 1;
+    task.kernel_id[1] = 0;
+    std::vector<uint64_t> words;
+    args.dump_selection().snapshot(task.dump_metadata, t, s, &words);
+    CalendarArgsDumpPlan plan{};
+    ASSERT_TRUE(append_calendar_args_dump_task(plan, DumpArgsLevel::PARTIAL, task, t, s, words, {}));
+    ASSERT_EQ(plan.tasks.size(), 1u);
+    ASSERT_TRUE(scheduler_args_dump_plan_layout(2, 1, 2, true, &plan.layout, plan.extensions.size()));
+    ASSERT_LE(plan.layout.total_size, image.size());
+    ASSERT_TRUE(initialize_calendar_args_dump_image(image.data(), plan, DumpArgsLevel::PARTIAL));
+    requests = reinterpret_cast<SchedulerArgsDumpRequest *>(image.data() + plan.layout.requests_offset);
+    acknowledgements = reinterpret_cast<SchedulerArgsDumpAck *>(image.data() + plan.layout.acknowledgements_offset);
+    dump_args_init(2, DumpArgsLevel::PARTIAL);
+    ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+    auto *selected = scheduler_args_dump_task(image.data(), 1);
+    ASSERT_NE(selected, nullptr);
+    const auto *outputs = reinterpret_cast<const uint64_t *>(image.data() + selected->dump_metadata.extension_offset);
+    EXPECT_EQ(outputs[0], 0u);
+    EXPECT_EQ(outputs[1], 1u);
+
+    alignas(64) std::array<uint64_t, t + s> pool{};
+    pool[t + 16] = 234;
+    EXPECT_FALSE(bind_calendar_args_dump_child(
+        image.data(), 1, child, &region, sizeof(region), pool.data(), pool.data(), sizeof(pool) - 1
+    ));
+    ASSERT_TRUE(bind_calendar_args_dump_child(
+        image.data(), 1, child, &region, sizeof(region), pool.data(), pool.data(), sizeof(pool)
+    ));
+    ResidentArgsDumpService service;
+    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    request(0, 1);
+    ASSERT_TRUE(service.step());
+    request(0, 1, 1);
+    ASSERT_TRUE(service.step());
+    request(0, 1, 2);
+    ASSERT_TRUE(service.step());
+    EXPECT_EQ(scheduler_args_dump_ack_status(acknowledgements[0]), SchedulerArgsDumpStatus::Sealed);
+    ASSERT_EQ(metadata[0]->count, 2u);
+    EXPECT_EQ(metadata[0]->records[0].arg_index, 64u);
+    EXPECT_EQ(metadata[0]->records[0].role, static_cast<uint8_t>(ArgsDumpRole::INOUT));
+    EXPECT_EQ(metadata[0]->records[1].arg_index, t + 16);
+    EXPECT_EQ(metadata[0]->records[1].scalar_value, 234u);
+    EXPECT_EQ(metadata[0]->records[1].dtype, static_cast<uint8_t>(DataType::INT32));
+    EXPECT_EQ(metadata[0]->records[1].flags, ARGS_DUMP_RECORD_FLAG_ARG_INDEX_AMBIGUOUS);
+    service.stop();
+    selected->dump_metadata.extension_offset = plan.layout.total_size;
+    EXPECT_FALSE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
 }
 
 TEST_F(ResidentDumpServiceTest, OutputVisibilityMaskUsesTheRealSignatureAndHybridPayloadSelection) {

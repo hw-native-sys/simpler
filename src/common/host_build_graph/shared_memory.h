@@ -37,6 +37,8 @@
 
 #include <cassert>
 #include <cstring>
+#include <memory>
+#include <new>
 
 #include "assert_compat.h"
 #include "host_build_graph/runtime_types.h"
@@ -323,9 +325,8 @@ struct ImageExtents {
     uint64_t scalar_elems;
 };
 
-// The mirror the orchestrator writes into: `max_tasks` slots, every pool sized so the
-// worst case cannot overflow a bump — max_tasks tasks each at their full cap. That
-// bound is what lets prepare_task advance a cursor with no capacity check.
+// Initial capacity in the retained mirror. A wide bind can use more than this
+// budget and packs the overflow after all borrowed output references expire.
 inline ImageExtents mirror_extents(uint64_t max_tasks) noexcept {
     return ImageExtents{
         max_tasks, max_tasks, max_tasks * CHIP_MAX_FANIN, max_tasks * MAX_TENSOR_ARGS, max_tasks * MAX_SCALAR_ARGS,
@@ -385,7 +386,22 @@ struct BindUsage {
     uint64_t fanin_elems;
     uint64_t tensor_elems;
     uint64_t scalar_elems;
+    bool expanded{false};
 };
+
+struct MirrorDelete {
+    void operator()(std::byte *ptr) const { ::operator delete(ptr, std::align_val_t{CHIP_ALIGN_SIZE}); }
+};
+
+using ExpandedMirror = std::unique_ptr<std::byte, MirrorDelete>;
+
+inline ImageExtents host_argument_extents(uint64_t max_tasks, const BindUsage &used) noexcept {
+    auto extents = mirror_extents(max_tasks);
+    if (!used.expanded) return extents;
+    if (used.tensor_elems > extents.tensor_elems) extents.tensor_elems = used.tensor_elems;
+    if (used.scalar_elems > extents.scalar_elems) extents.scalar_elems = used.scalar_elems;
+    return extents;
+}
 
 inline ImageExtents image_extents(const BindUsage &used) noexcept {
     const uint64_t pitch = live_slot_pitch(used.submitted_tasks);
