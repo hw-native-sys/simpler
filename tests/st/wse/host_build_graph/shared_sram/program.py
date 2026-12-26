@@ -49,7 +49,7 @@ def upload(worker, address, data):
     """Upload Host bytes to the selected native window without running a kernel."""
     buffer = worker.create_buffer(data.nbytes)
     try:
-        buffer.shm.buf[:] = data.tobytes()
+        buffer.shm.buf[: buffer.nbytes] = data.tobytes()
         worker.copy_to(address, buffer)
     finally:
         worker.release_buffer(buffer)

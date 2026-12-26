@@ -29,7 +29,7 @@ static_assert(offsetof(ChipTaskStorage, payload) == SCHEDULER_GRAPH_PAYLOAD_OFFS
 static_assert(offsetof(TaskPayload, predicate) == SCHEDULER_GRAPH_PREDICATE_OFFSET);
 
 // Layout declarations consumed by common HBG Host arena initialization.
-// WSE execution uses per-PE queues in pe_executor.cpp.
+// WSE execution uses one ordered Block queue per Core in pe_executor.cpp.
 using CapturedReadySlot = TaggedPtr<ChipTaskSlotState, LaneMask, SUBTASK_SLOT_COUNT>;
 struct ChipReadyQueueSlot {
     std::atomic<int64_t> sequence;

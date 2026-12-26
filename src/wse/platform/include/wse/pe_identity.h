@@ -15,21 +15,28 @@
 #include <dlfcn.h>
 
 namespace wse {
-// The process-resident simulator owns this pthread key. Its value on a WSE PE
-// thread is the physical worker index plus one. Other simulators bind object
-// addresses, and a host thread normally has no binding.
-static inline int32_t current_worker_id() noexcept {
+// Disjoint non-pointer ranges identify physical workers and Core executors.
+inline constexpr uintptr_t CORE_CONTEXT_BASE = MAX_CORE_COUNT * PE_PER_CORE + 1;
+static inline void *core_invocation_context(uint32_t core) noexcept {
+    return reinterpret_cast<void *>(CORE_CONTEXT_BASE + core);
+}
+static inline uintptr_t invocation_id() noexcept {
     using ReadContext = void *(*)();
     static const auto get = reinterpret_cast<ReadContext>(dlsym(RTLD_DEFAULT, "sim_context_get_invocation_context"));
-    const auto encoded = get ? reinterpret_cast<uintptr_t>(get()) : 0;
-    return encoded > 0 && encoded <= MAX_CORE_COUNT * PE_PER_CORE ? static_cast<int32_t>(encoded - 1) : -1;
+    return get ? reinterpret_cast<uintptr_t>(get()) : 0;
+}
+static inline int32_t current_worker_id() noexcept {
+    const auto encoded = invocation_id();
+    return encoded > 0 && encoded < CORE_CONTEXT_BASE ? static_cast<int32_t>(encoded - 1) : -1;
 }
 }  // namespace wse
 
-// Both coordinates are physical and remain fixed for the lifetime of a simulated PE thread.
 static inline int32_t get_core_id() noexcept {
-    const auto worker = wse::current_worker_id();
-    return worker < 0 ? -1 : worker / static_cast<int32_t>(wse::PE_PER_CORE);
+    const auto encoded = wse::invocation_id();
+    if (encoded >= wse::CORE_CONTEXT_BASE && encoded < wse::CORE_CONTEXT_BASE + wse::MAX_CORE_COUNT)
+        return static_cast<int32_t>(encoded - wse::CORE_CONTEXT_BASE);
+    return encoded > 0 && encoded < wse::CORE_CONTEXT_BASE ? static_cast<int32_t>((encoded - 1) / wse::PE_PER_CORE) :
+                                                             -1;
 }
 static inline int32_t get_pe_id() noexcept {
     const auto worker = wse::current_worker_id();

@@ -29,6 +29,8 @@ struct WseGroupDefinition {
 };
 struct WseKernelLaunch {
     WseCommPlan comm{};
+    WseKernelMode mode{WseKernelMode::MULTI_THREAD};
+    bool shared_arguments{};
     std::vector<uint32_t> groups;
     std::vector<WseBlockArguments> blocks;
     std::vector<wse::CollectiveMember> collective_peers;
@@ -59,8 +61,19 @@ struct WseLaunchState {
     std::mutex launches_mutex;
     WseLaunchRecords launches;
     wse::AutoSram sram;
+    // Borrowed from the callable's entry table for the duration of this bind.
+    const uint64_t *registered_modes{};
+    size_t kernel_count{};
 };
 
 namespace wse {
+// Submission and graph replay both validate the mode against the bound callable.
+// The caller checks the kernel index before reading the mode table.
+inline const char *launch_mode_error(WseKernelMode mode, uint64_t registered, bool sync_start, bool has_groups) {
+    if (const auto *error = kernel_mode_error(mode, sync_start, has_groups)) return error;
+    if (static_cast<uint64_t>(mode) != registered) return "WSE kernel mode conflicts with the registered variant";
+    return nullptr;
+}
+
 void bind_ops(OrchContext *, WseOrchOps &, WseLaunchState &);
 }  // namespace wse

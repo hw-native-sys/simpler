@@ -236,7 +236,9 @@ def _observed_tracks(events, activity):
         events.append({"ph": "M", "name": "process_name", "pid": pid, "tid": 0, "args": {"name": name}})
     tracks = {}
     for index, identity in enumerate(
-        sorted(identities, key=lambda i: (i[1] if i[1] is not None else -1, i[0] == "dma", i[2] or 0))
+        sorted(
+            identities, key=lambda i: (i[1] if i[1] is not None else -1, i[0] == "dma", -1 if i[2] is None else i[2])
+        )
     ):
         actor, core, pe = identity
         tid = pid + index + 1
@@ -247,6 +249,8 @@ def _observed_tracks(events, activity):
             name = "Host"
         elif actor == "dma":
             name = f"Core {core} / DMA · PE {pe}"
+        elif pe is None:
+            name = f"Core {core} / Executor"
         else:
             name = f"Core {core} / PE {pe}"
         events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": name}})

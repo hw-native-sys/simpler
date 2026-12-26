@@ -62,7 +62,7 @@ def _check_receiver_trace(out, capture, dest):
         assert sorted(e["args"]["segment"] for e in incoming) == list(range(count))
         assert all(lanes[e["tid"]] == f"Core {source} / DMA" and e["ts"] <= event["ts"] for e in incoming)
         outgoing = [ends[k] for k, v in starts.items() if v["name"] == "dependency" and v["args"]["seq"] == seq]
-        assert sorted(lanes[e["tid"]] for e in outgoing) == [f"Core {dest} / PE 2", f"Core {dest} / PE 3"]
+        assert [lanes[e["tid"]] for e in outgoing] == [f"Core {dest} / Executor"]
         assert all(e["ts"] >= event["ts"] for e in outgoing)
 
 
@@ -146,11 +146,10 @@ def test_two_writers_one_storage(tmp_path, st_platform, st_device_ids):
             assert (received["base"], received["offset"], received["span"]) == (first["dst"], 0, 3072)
             right = bindings[3]["blocks"][0]["views"][1]
             assert (right["base"], right["offset"], right["span"]) == (first["dst"], 2048, 1024)
-            assert cal["pes"][dest][:2] == [[], []]
-            for pe in (2, 3):
-                (consumer,) = cal["pes"][dest][pe]
-                assert not consumer["sync_waits"]
-                assert {w["task"]: w["bytes"] for w in consumer["arrival_waits"]} == {2: 2048, 3: 1024}
+            (consumer,) = cal["cores"][dest]
+            assert sorted(consumer["thread_pes"]) == [2, 3]
+            assert not consumer["sync_waits"]
+            assert {w["task"]: w["bytes"] for w in consumer["arrival_waits"]} == {2: 2048, 3: 1024}
             capture = json.loads((out / "chip_swimlane_records.json").read_text())
             submits = [entry for entry in capture["dma_records"] if entry["phase"] == "submit"]
             _check_transfer_events(out, submits, dest)

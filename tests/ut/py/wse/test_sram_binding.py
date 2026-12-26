@@ -124,12 +124,12 @@ def slab(worker):
     allocation = allocate(memory, 64)
     host = worker.create_buffer(64)
     try:
-        host.shm.buf[:] = bytes(range(64))
+        host.host_view()[:] = bytes(range(64))
         worker.copy_to(allocation, host)
 
         def read():
             worker.copy_from(host, allocation)
-            return bytes(host.shm.buf)
+            return bytes(host.host_view())
 
         yield allocation, read
     finally:
@@ -329,7 +329,7 @@ def test_second_transfer_failure_cleans_up_and_retries_the_whole_batch(worker, s
 
     host = worker.create_buffer(4)
     try:
-        host.shm.buf[:] = b"XXXX"
+        host.host_view()[:] = b"XXXX"
         worker.copy_to(allocation, host)
     finally:
         worker.release_buffer(host)

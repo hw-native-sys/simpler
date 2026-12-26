@@ -47,11 +47,12 @@ def verify_lifetime(platform, devices):
         memory = worker.device_memory(worker_id=0)
         consumer = len(devices) - 1
         target = worker.device_memory(worker_id=consumer)
-        memory.alloc_local([2], shape=(128,), dtype=DataType.INT32)
-        target.alloc_local([6], shape=(128,), dtype=DataType.INT32)
+        page = os.sysconf("SC_PAGE_SIZE")
+        padding = (page - 4096 + 512) // 4
+        memory.alloc_local([2], shape=(padding,), dtype=DataType.INT32)
+        target.alloc_local([6], shape=(padding,), dtype=DataType.INT32)
         source = memory.alloc_local([2], shape=(1024,), dtype=DataType.INT32)[0]
         output = target.alloc_local([6], shape=(1024,), dtype=DataType.INT32)[0]
-        page = os.sysconf("SC_PAGE_SIZE")
         for address in (source, output):
             assert address.base // page != (address.base + 4095) // page
         record = target.alloc_local([6], shape=(4,), dtype=DataType.UINT64)[0]
@@ -59,7 +60,7 @@ def verify_lifetime(platform, devices):
         upload(worker, source, values)
         upload(worker, output, np.full(1024, -999, dtype=np.int32))
         binding = program.Binding(source, output, record, 0, 0)
-        args = program.arguments(binding, source, 3)
+        args = program.arguments(binding, source, 3, words=values.size)
 
         def root(orch, _args, _config):
             orch.submit_next_level(entry, args, worker=consumer)
@@ -93,7 +94,7 @@ def _check_lifetime(tmp_path, st_platform, devices, pytestconfig):
     library = tmp_path / "copy_gate.so"
     subprocess.run(
         [
-            compiler.gxx15.cxx_path,
+            "clang++" if sys.platform == "darwin" else compiler.gxx15.cxx_path,
             "-std=c++17",
             "-shared",
             "-fPIC",
@@ -106,7 +107,8 @@ def _check_lifetime(tmp_path, st_platform, devices, pytestconfig):
         timeout=90,
     )
     env = dict(os.environ)
-    env["LD_PRELOAD"] = str(library) + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
+    preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+    env[preload] = str(library) + (":" + env[preload] if env.get(preload) else "")
     # A wheel installation does not add the checkout's test helpers to sys.path.
     result = subprocess.run(
         [sys.executable, "-m", __spec__.name, st_platform, str(RuntimeBuilder._LIB_DIR), *map(str, devices)],

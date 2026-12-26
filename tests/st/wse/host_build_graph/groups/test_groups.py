@@ -78,7 +78,7 @@ def run_case(output, st_platform, mode=0, reverse=False, repeats=1, diagnostics=
         for local in outputs:
             result = worker.create_buffer(48 if mode == 13 else 24)
             worker.copy_from(result, local)
-            actual = array("I", bytes(result.shm.buf)).tolist()
+            actual = array("I", bytes(result.shm.buf[: result.nbytes])).tolist()
             worker.release_buffer(result)
             members = 4 if mode == 13 else 2
             expected = [100 * g * members + sum(range(members)) for g in (1, 2, 3)]
@@ -216,7 +216,7 @@ def test_block_group_selected_pes(tmp_path, st_platform):
         worker.submit(handle, args, config).wait(timeout=60)
         result = worker.create_buffer(16)
         worker.copy_from(result, address)
-        values = array("I", bytes(result.shm.buf)).tolist()
+        values = array("I", bytes(result.shm.buf[: result.nbytes])).tolist()
         worker.release_buffer(result)
         assert values[:2] == [83, 82] and values[2:] == [165, 165]
     finally:
@@ -272,7 +272,7 @@ def run_lanes(tmp_path, devices, st_platform, chip_level=2):
         for local in outputs:
             result = worker.create_buffer(16)
             worker.copy_from(result, local)
-            actual = array("I", bytes(result.shm.buf)).tolist()
+            actual = array("I", bytes(result.shm.buf[: result.nbytes])).tolist()
             worker.release_buffer(result)
             n = 2
             assert actual == [1000 * n + 10 * sum(range(n)) + n * pe for pe in range(4)]

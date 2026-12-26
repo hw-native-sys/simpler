@@ -110,7 +110,8 @@ SramStorage::Mapping SramStorage::map_shared(
     BackingId previous{};
     if (metadata.st_size > slot && pread(meta, &previous, sizeof(previous), slot) != sizeof(previous))
         throw std::runtime_error("cannot read WSE session backing identity");
-    if (previous.bytes && (previous.device != backing.st_dev || previous.inode != backing.st_ino ||
+    const BackingId current{uint64_t(backing.st_dev), uint64_t(backing.st_ino), file_bytes};
+    if (previous.bytes && (previous.device != current.device || previous.inode != current.inode ||
                            previous.bytes != file_bytes || !backing.st_size))
         throw std::invalid_argument("WSE session backing was replaced or truncated");
     if (!backing.st_size && ftruncate(fd, file_bytes))
@@ -146,11 +147,10 @@ SramStorage::Mapping SramStorage::map_shared(
         entry = space;
     }
     if (!previous.bytes) {
-        const BackingId current{backing.st_dev, backing.st_ino, file_bytes};
         if (pwrite(meta, &current, sizeof(current), slot) != sizeof(current))
             throw std::runtime_error("cannot publish WSE session backing identity");
     }
-    const auto key = std::make_tuple(uint64_t(backing.st_dev), uint64_t(backing.st_ino), file_offset);
+    const auto key = std::make_tuple(current.device, current.inode, file_offset);
     auto *base = space->mapping.get() + session_offset;
     const auto existing = space->slices.find(key);
     if (existing == space->slices.end()) {
@@ -338,7 +338,7 @@ void SramStorage::bind_group_memory(int32_t device_id) {
         domain_sync_bytes, sync_fd, sync_path, session_layout, domain_sync_bytes, 0, session_bytes,
         domain_offset + stride + domain_sram_bytes, 2 + 2 * home_ordinal, private_sync
     );
-    global_backing_ = GlobalMemoryBacking{domain_id, info.st_dev, info.st_ino, charge_capacity};
+    global_backing_ = GlobalMemoryBacking{domain_id, uint64_t(info.st_dev), uint64_t(info.st_ino), charge_capacity};
 }
 
 void SramStorage::initialize(uint32_t device_id) {
@@ -537,7 +537,8 @@ MemoryWindow SramStorage::import_gm(uint64_t token, uint32_t source_device, uint
     });
     struct stat info{};
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || uint64_t(info.st_size) != domains.size() * stride ||
-        !global_backing_ || info.st_dev != global_backing_->file_device || info.st_ino != global_backing_->file_inode)
+        !global_backing_ || uint64_t(info.st_dev) != global_backing_->file_device ||
+        uint64_t(info.st_ino) != global_backing_->file_inode)
         throw std::invalid_argument("source GM backing differs from Worker topology or session identity");
     void *address = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, file_offset);
     if (address == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map bounded source GM");

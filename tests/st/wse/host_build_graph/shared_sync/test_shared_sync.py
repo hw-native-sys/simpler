@@ -33,7 +33,7 @@ def read(worker, address, dtype, shape):
     buffer = worker.create_buffer(int(np.prod(shape)) * dtype.itemsize)
     try:
         worker.copy_from(buffer, address)
-        return np.frombuffer(buffer.shm.buf, dtype=dtype).reshape(shape).copy()
+        return np.frombuffer(buffer.host_view(), dtype=dtype).reshape(shape).copy()
     finally:
         worker.release_buffer(buffer)
 

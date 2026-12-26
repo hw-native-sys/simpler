@@ -19,12 +19,13 @@ static uint64_t address(int64_t arg) {
     return tensor.buffer.addr + tensor.start_offset * get_element_size(tensor.dtype);
 }
 extern "C" void kernel_entry(int64_t *args) {
+    const uint32_t words = reinterpret_cast<const Tensor *>(args[0])->shapes[0];
     auto *source = reinterpret_cast<int32_t *>(address(args[0]));
     auto *output = reinterpret_cast<int32_t *>(address(args[1]));
     auto *observation = reinterpret_cast<uint64_t *>(address(args[2]));
     if (args[4] == 3) {
         auto event = wse::dma_submit(
-            args, {reinterpret_cast<uint64_t>(output), reinterpret_cast<uint64_t>(source), 1, 4096, 0, 0}
+            args, {reinterpret_cast<uint64_t>(output), reinterpret_cast<uint64_t>(source), 1, words * 4, 0, 0}
         );
         auto probe = reinterpret_cast<void (*)(bool)>(dlsym(RTLD_DEFAULT, "wse_dma_submitted"));
         if (probe) probe(wse::dma_test(args, event));
@@ -32,7 +33,7 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
     pto::Tile<pto::Location::Vec, int32_t, 1, 128> tile;
-    for (unsigned row = 0; row < 8; ++row) {
+    for (unsigned row = 0; row < words / 128; ++row) {
         pto::global_tensor<int32_t, pto::RowMajor<1, 128>> input(source + 128 * row), target(output + 128 * row);
         pto::TLOAD(tile, input);
         pto::TSTORE(target, tile);

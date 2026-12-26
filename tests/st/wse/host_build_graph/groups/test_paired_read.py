@@ -67,9 +67,9 @@ def execute(worker, handle, output, level, fault=None):
     assert calendar["waits"] == [[], []]
     placed = [
         (core, pe, row["task"])
-        for core, lanes in enumerate(calendar["pes"])
-        for pe, queue in enumerate(lanes)
-        for row in queue
+        for core, rows in enumerate(calendar["cores"])
+        for row in rows
+        for pe in row["thread_pes"]
     ]
     assert placed == [(2, 2, 0), (2, 3, 0), (114, 2, 1), (114, 3, 1)]
     if not level:

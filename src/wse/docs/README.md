@@ -9,9 +9,9 @@ see [DMA sources and completion](sram.md#asynchronous-dma-pulls-and-pushes).
 There is no AICPU component or WSE-specific Python binding. Applications use the
 ordinary `Worker`, `Buffer`, `TaskArgs`, `CallConfig` and `RunHandle` interfaces.
 
-The Host joins the PE threads, checks their return codes and verifies the
+The Host joins all Core executor and PE worker threads, checks their return codes and verifies the
 completed task count against the graph. The native call keeps its completion
-status through finalization. After the PE threads finish and the host joins
+status through finalization. After the threads finish and the host joins
 them, a late peer cancellation has no effect on the result or on a subsequent
 poll. A successor may reuse the execution slot after
 physical retirement, while each outstanding call keeps the context open for
@@ -63,8 +63,8 @@ Each Core has 100 MiB of Local SRAM, including a 256 KiB runtime reservation.
 The Device owns 64 GiB of GM, a 512 KiB Kernel Sync region and a separate
 512 KiB Calendar Sync region. Each Core's four PEs share one DMA engine.
 
-Every launch starts all 576 PEs. Placement selects the PEs that execute each
-Block. A PE with an empty calendar runs no kernel. For example, the
+Every launch on this configuration starts 144 independent Core executors and
+576 PE workers. Idle Cores run no kernels. For example, the
 [120-Block test](../../../tests/st/wse/host_build_graph/calendar/test_calendar.py)
 uses Cores 114–143 and 0–89 in that order. The remaining 24 Cores are idle.
 Qwen TP36 uses a smaller subset of the same Device.
@@ -89,10 +89,10 @@ for each Block. A Graph expresses dependencies between these launches.
 Every run uses all configured Cores. A task's logical Block count comes from
 `CoreTaskArgs.launch_spec.block_num()`, independently of the device width.
 Host submission supplies a Core ID for every Block. Cores with no work are
-idle. Each PE runs its assigned Blocks in calendar order. A task completes
-once every participating PE in every Block has finished.
+idle. Each Core executes one Block at a time in calendar order. A task completes
+once all of its Blocks have finished.
 
-A Block runs on one to four distinct local PEs. Each PE reads its physical
+By default a Block runs on one to four distinct local PEs. Each PE reads its physical
 coordinates with `get_core_id()` and `get_pe_id()`. WSE
 orchestration specifies Block placement and may provide per-Block arguments. The
 Python caller still uses ordinary `worker.submit(...)` or `worker.run(...)`.
@@ -113,11 +113,11 @@ The WSE planner adapts the Host scheduling policy from
 Each distinct Graph recording supplies one template in the scheduler image.
 Invocations share that template and bind their own Tensor and scalar arguments.
 The Host can reuse recorder storage as soon as the templates own their bytes.
-It publishes each participating PE's rows in the order selected for its Core.
-During admission, the runtime resolves
-each Block's arguments into Core SRAM. Each PE advances its own calendar
-cursor and checks the producer signals for its current row. Independent
-Blocks placed on disjoint PEs can overlap on the same Core.
+During admission, the runtime resolves each Block's arguments into Core SRAM.
+Only the executor advances the Core cursor and checks predecessor signals.
+For `MULTI_THREAD` it wakes the participating PE workers and waits for all of
+them to return. For `SINGLE_THREAD` it invokes the kernel once on the executor
+thread. The two modes can alternate in one Graph on the same Core.
 
 Tensor access sets from all Blocks participate in dependency construction,
 including native Graph recording, rebinding and replay. Application Tensor
@@ -128,24 +128,29 @@ views. Tests cover predicates, cross-Core access, counter publication and Graph 
 ## Operations and diagnostics
 
 Compile SS kernels with `KernelCompiler("wsesim")` and include `<pto/pto-inst.hpp>` for LINX instructions.
-The loader checks the platform marker and the LINX entry before accepting a prebuilt ELF.
+The loader checks the platform marker and the kernel mode. The default
+`MULTI_THREAD` path requires the LINX entry; `SINGLE_THREAD` uses the kernel body directly.
 Rebuild older WSE kernel images with the pinned PTO-ISA headers.
-The entry binds LINX's PE index to the physical PE running the calendar row.
+The multi-thread entry binds LINX's PE index to the physical PE selected for that Block.
 Private Tile arithmetic and memory instructions execute on that thread. Use WSE
 synchronization SRAM for communication between PEs. LINX Core4 collectives and
 SharedTile are outside this backend's supported scope.
 
 With `CallConfig.output_prefix`, WSE emits `calendar.json`, `wse_events.jsonl`
-and `wse_sram.json`. Read `pes[core][pe]` in `calendar.json` to see the ordered
-work for a physical PE. Each row gives the physical `core_id` and `pe_id`,
-the task and Block, its planned tick, and `waits` (direct producer task IDs).
-Idle PEs have an empty list. A Block placed on Core 2 using PEs 3 and 2
-appears in both `pes[2][3]` and `pes[2][2]`. Both inherit the Block's planned
-tick and the task's producers. The `cores` and top-level `waits` tables give
-the planned Block schedule and task dependency graph. Ticks use the unit-cost
-model. Compare the kernel starts on each physical PE with its rows in `pes`
-to check the actual execution order. Dependency capture also emits `deps.json`.
-`wse_prepare_error.txt` records a PE run-admission failure, including runtime SRAM
+and `wse_sram.json`. Read `cores[core]` in `calendar.json` for the ordered
+Blocks. Each row includes the task, Block, planned tick, mode, ordered
+`thread_pes`, and `waits` (direct producer task IDs). A list `[3, 2]`
+maps ranks 0 and 1 to PE 3 and PE 2. A `SINGLE_THREAD` row has an empty
+list and one call. The top-level `waits` table gives the task dependency graph.
+Ticks describe order, not hardware cycles. In `wse_events.jsonl` executor
+events have a null `pe`, and `seq` orders all streams. Dependency capture also emits `deps.json`.
+At chip level 2 or higher, `chip_swimlane_records.json` includes `core_timing`
+indexed by Core. `startup_ns` is executor entry through the start gate;
+`wall_ns` runs from that gate through the end of scheduling. `worker_wait_ns`
+includes `wake_ns`, the interval from the last worker return to the executor
+resuming. `worker_rounds` excludes skipped and single-thread calls. These are
+host clock observations, not device latency predictions.
+`wse_prepare_error.txt` records a run-admission failure, including runtime SRAM
 capacity exhaustion, before the execution start gate opens. Device PMU, scope
 statistics and argument dumping are unsupported.
 
@@ -159,7 +164,7 @@ The WSE test runner and the Qwen decode example accept three independent switche
 
 | Switch | Measurements | Output |
 | ------ | ------------ | ------ |
-| `--enable-chip-swimlane [0–4]` | PE kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
+| `--enable-chip-swimlane [0–4]` | Single-thread and multi-thread kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
 | `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, DMA payloads, Runtime deployments and PE accesses to reserved SRAM. | The same Perfetto trace and `wse_memory_report.html` |
 | `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and same-domain Group barrier rounds. | The same Perfetto trace |
 
@@ -192,9 +197,9 @@ Python boolean `True` selects level 4.
 
 | Level | Observation | Question it answers |
 | ----- | ----------- | ------------------- |
-| 1 | Entry and return of each executed PE kernel | Which SS or Group Block ran on this physical PE, and when? |
-| 2 | Level 1 plus first calendar-row read, input readiness for a synchronized Group, Group start condition satisfied, per-PE readiness and row retirement, task completion and predicate skips | What gated this PE, when did its kernel run, and when did it finish its row? |
-| 3 | Level 2 plus measured row reads, predecessor checks, blocked waits, argument preparation and row retirement | Where did the PE spend its scheduling time? |
+| 1 | Entry and return of each kernel invocation on an executor or PE | Which thread ran the Block, and when? |
+| 2 | Level 1 plus Core readiness, dispatch, Group startup, worker returns, row retirement, task completion and predicate skips | What gated this Block? |
+| 3 | Level 2 plus measured row reads, predecessor checks, blocked waits, argument preparation and row retirement | Where did the simulator spend its scheduling time? |
 | 4 | Same samples as level 3 in wsesim | Use the common four-level configuration. |
 
 Convert the raw file offline and open the resulting `merged_swimlane.json` in Perfetto.
@@ -205,28 +210,27 @@ python -m simpler_setup.tools.swimlane_converter path/to/chip_swimlane_records.j
 
 Perfetto displays each level in its own process group. L1 contains kernel
 execution, L2 shows each calendar row from scheduling through completion,
-and L3 contains the measured scheduler phases. Within each group the tracks are flat, ordered
-from `Core 0 / PE 0` through `Core 0 / PE 3`, then `Core 1 / PE 0`. Select a kernel
+and L3 contains the measured scheduler phases. Tracks are grouped by Core, with the Executor
+before the physical PEs. L1 shows an Executor only on Cores that ran a single-thread kernel.
+L2 and L3 retain every Core's Executor for scheduling. Select a kernel
 to see its task, Block, `core_id` and `pe_id`. A skipped Block has a marker at level 2. The timeline
-uses the simulator monotonic clock and includes Host scheduling. For captures
-using version 2 of the WSE records, `--wse-level 1` can render the execution
-intervals from an existing higher-level capture.
+uses the simulator monotonic clock and includes Host scheduling. The converter
+requires `metadata.wse_swimlane_version` to be `3`. Use `--wse-level 1` to
+render the L1 tracks from a higher-level capture.
 
 On the L2 PE track, `Kernel running` uses the same entry and return timestamps
-as L1. `Completion` measures the elapsed time from kernel return until that PE
-has retired its calendar row, including reacquiring the simulator lock.
-A dependency arrow starts at the actual publication inside the final PE's
-`Completion` interval. A producer with consumers but no enclosing interval
+as L1. `Completion` measures the elapsed time from kernel return until the
+worker reports its return. The Core executor retires the row after the last
+return. A producer with consumers but no enclosing interval
 (for example, a control task) supplies a point for its outgoing arrows.
-Older captures without a row-retirement timestamp omit the completion interval.
 
-At level 2 a predecessor completion flows to each participating PE when it
-observes its inputs are ready. With independent start, that PE can proceed
-immediately. With synchronized start, the PE also waits for the Group. The
-last participant satisfies the Group start condition. Each PE then observes
-release and prepares to enter its kernel. The view separates time waiting
-for the last participant from time taken to resume after release. At level 3,
-the additional PE detail track shows individual checks and blocking waits.
+At level 2, dependency arrows start at `TASK_DONE` or `COMM_ARRIVED`.
+For independent start they end at `READY` on the Core executor. For
+synchronized start they end at `INPUTS_READY` on each participating PE.
+The last participant publishes `GROUP_START_READY`, which flows to each
+PE's `READY` event. This separates time waiting for the last participant
+from time taken to resume after release. At level 3, the executor detail
+track shows predecessor checks and waits; PE detail tracks show Group waits.
 
 Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
 The simulator records the monotonic time when it starts the PEs as

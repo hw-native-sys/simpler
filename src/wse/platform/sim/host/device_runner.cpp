@@ -53,24 +53,12 @@ bool write_calendar(
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
     const auto *indices = reinterpret_cast<const uint32_t *>(base + descriptor.calendar_indices_offset);
     const auto *rows = reinterpret_cast<const wse::CalendarRow *>(base + descriptor.calendar_rows_offset);
-    const auto *pe_indices = reinterpret_cast<const uint32_t *>(base + descriptor.pe_calendar_indices_offset);
-    const auto *pe_rows = reinterpret_cast<const uint32_t *>(base + descriptor.pe_calendar_rows_offset);
     const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
     std::vector<const WseSyncWord *> completions(descriptor.graph.task_count);
     for (uint64_t i = 0; i < word_count; ++i) {
         if (words[i].role == WseSyncRole::COMPLETION) completions[words[i].task] = &words[i];
     }
     std::ofstream out(directory / "calendar.json");
-    out << "{\"pe_start_ns\":" << pe_start_ns << ",\"cores\":[";
-    for (uint32_t core = 0; core < descriptor.calendar_core_count; ++core) {
-        out << (core ? ",[" : "[");
-        for (uint32_t i = indices[core]; i < indices[core + 1]; ++i) {
-            const auto &row = rows[i];
-            out << (i == indices[core] ? "" : ",") << "{\"task\":" << row.task << ",\"block\":" << row.block
-                << ",\"tick\":" << row.tick << "}";
-        }
-        out << "]";
-    }
     const wse::SimCounterBindings counters(
         reinterpret_cast<const WsePoolPlan *>(base + descriptor.pool_offset), descriptor.pool_count,
         descriptor.calendar_core_count
@@ -86,55 +74,54 @@ bool write_calendar(
             out << (i ? "," : "") << waits[i];
         out << "]";
     };
-    out << "],\"pes\":[";
+    out << "{\"pe_start_ns\":" << pe_start_ns << ",\"cores\":[";
     for (uint32_t core = 0; core < descriptor.calendar_core_count; ++core) {
         out << (core ? ",[" : "[");
-        for (uint32_t pe = 0; pe < WSE_PE_PER_CORE; ++pe) {
-            const uint32_t lane = core * WSE_PE_PER_CORE + pe;
-            out << (pe ? ",[" : "[");
-            for (uint32_t i = pe_indices[lane]; i < pe_indices[lane + 1]; ++i) {
-                const auto &row = rows[pe_rows[i]];
-                out << (i == pe_indices[lane] ? "" : ",") << "{\"core_id\":" << core << ",\"pe_id\":" << pe
-                    << ",\"task\":" << row.task << ",\"block\":" << row.block << ",\"tick\":" << row.tick
-                    << ",\"waits\":";
-                write_waits(row.task);
-                out << ",\"sync_waits\":[";
-                const auto &node = nodes[row.task];
-                const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
-                bool first_sync = true;
-                for (uint32_t j = 0; j < node.wait_count; ++j) {
-                    if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY) continue;
-                    if (!completions[waits[j]]) return false;
-                    if (!first_sync) out << ',';
-                    first_sync = false;
-                    wse::write_sync_word(out, *completions[waits[j]]);
-                }
-                bool first_arrival = true;
-                for (uint32_t j = 0; j < node.wait_count; ++j) {
-                    const auto &producer = descriptor.communication(nodes[waits[j]]);
-                    if (producer.kind != WseCommKind::WRITE_WITH_NOTIFY) continue;
-                    if (first_arrival) out << "],\"arrival_waits\":[";
-                    else out << ',';
-                    first_arrival = false;
-                    out << "{\"task\":" << waits[j] << ",\"core\":" << producer.dst_core
-                        << ",\"counter_id\":" << producer.counter_id
-                        << ",\"counter\":" << counters.address(producer.counter()) << ",\"target\":" << producer.target
-                        << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
-                }
-                const auto *first =
-                    std::lower_bound(tensor_waits, tensor_end, row.task, [](const WseTensorWait &wait, uint32_t task) {
-                        return wait.consumer < task;
-                    });
-                for (auto *wait = first; wait != tensor_end && wait->consumer == row.task; ++wait) {
-                    const auto &n = notifications[wait->notify_index];
-                    out << (wait == first ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
-                        << ",\"block\":" << n.block << ",\"slot\":" << n.slot << ",\"core\":" << n.counter.core
-                        << ",\"counter_id\":" << n.counter.id << ",\"counter\":" << counters.address(n.counter)
-                        << ",\"target\":" << n.bytes << "}";
-                }
-                out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
+        for (uint32_t i = indices[core]; i < indices[core + 1]; ++i) {
+            const auto &row = rows[i];
+            const auto &node = nodes[row.task];
+            const auto &block = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset)[row.block];
+            out << (i == indices[core] ? "" : ",") << "{\"task\":" << row.task << ",\"block\":" << row.block
+                << ",\"tick\":" << row.tick << ",\"mode\":\"" << wse_kernel_mode_name(node.mode)
+                << "\",\"thread_pes\":[";
+            for (uint32_t rank = 0; rank < block.thread_num; ++rank)
+                out << (rank ? "," : "") << block.thread_pes[rank];
+            out << "],\"waits\":";
+            write_waits(row.task);
+            out << ",\"sync_waits\":[";
+            const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
+            bool first_sync = true;
+            for (uint32_t j = 0; j < node.wait_count; ++j) {
+                if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY) continue;
+                if (!completions[waits[j]]) return false;
+                if (!first_sync) out << ',';
+                first_sync = false;
+                wse::write_sync_word(out, *completions[waits[j]]);
             }
-            out << "]";
+            bool first_arrival = true;
+            for (uint32_t j = 0; j < node.wait_count; ++j) {
+                const auto &producer = descriptor.communication(nodes[waits[j]]);
+                if (producer.kind != WseCommKind::WRITE_WITH_NOTIFY) continue;
+                if (first_arrival) out << "],\"arrival_waits\":[";
+                else out << ',';
+                first_arrival = false;
+                out << "{\"task\":" << waits[j] << ",\"core\":" << producer.dst_core
+                    << ",\"counter_id\":" << producer.counter_id
+                    << ",\"counter\":" << counters.address(producer.counter()) << ",\"target\":" << producer.target
+                    << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
+            }
+            const auto *first =
+                std::lower_bound(tensor_waits, tensor_end, row.task, [](const WseTensorWait &wait, uint32_t task) {
+                    return wait.consumer < task;
+                });
+            for (auto *wait = first; wait != tensor_end && wait->consumer == row.task; ++wait) {
+                const auto &n = notifications[wait->notify_index];
+                out << (wait == first ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
+                    << ",\"block\":" << n.block << ",\"slot\":" << n.slot << ",\"core\":" << n.counter.core
+                    << ",\"counter_id\":" << n.counter.id << ",\"counter\":" << counters.address(n.counter)
+                    << ",\"target\":" << n.bytes << "}";
+            }
+            out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
         }
         out << "]";
     }
@@ -278,7 +265,7 @@ static void record_dispatch(const WseGraphDescriptor &graph, uint64_t start) {
         if (node.entry) {
             const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
             for (uint32_t b = 0; b < node.block_plan_count; ++b)
-                kernels += blocks[b].thread_num;
+                kernels += node.mode == WseKernelMode::SINGLE_THREAD ? 1u : blocks[b].thread_num;
         } else if (node.comm_index) {
             const auto &plan = graph.communication(node);
             if (plan.kind == WseCommKind::LOCAL_COPY) ++copies;
@@ -301,12 +288,13 @@ struct DeviceRunner::ActiveRun {
     const PreparedExecution *owner{nullptr};
     uint64_t expected{0};
     std::chrono::steady_clock::time_point started;
-    std::vector<std::thread> threads;
+    std::vector<std::thread> pe_threads, core_threads;
     std::unique_ptr<wse::BarrierTrace> trace;
     std::unique_ptr<wse::GroupRun> groups;
     void join() noexcept {
-        for (auto &thread : threads)
-            if (thread.joinable()) thread.join();
+        for (auto *threads : {&pe_threads, &core_threads})
+            for (auto &thread : *threads)
+                if (thread.joinable()) thread.join();
     }
 };
 
@@ -476,15 +464,17 @@ int DeviceRunner::ensure_binaries_loaded() {
     cancel_run_ = reinterpret_cast<decltype(cancel_run_)>(dlsym(aicore_so_handle_, "wse_cancel_run"));
     dma_visible_ = reinterpret_cast<decltype(dma_visible_)>(dlsym(aicore_so_handle_, "wse_dma_visible"));
     execute_pe_ = reinterpret_cast<decltype(execute_pe_)>(dlsym(aicore_so_handle_, "wse_execute_pe"));
+    execute_core_ = reinterpret_cast<decltype(execute_core_)>(dlsym(aicore_so_handle_, "wse_execute_core"));
     run_events_ = reinterpret_cast<decltype(run_events_)>(dlsym(aicore_so_handle_, "wse_run_events"));
     completed_tasks_ = reinterpret_cast<decltype(completed_tasks_)>(dlsym(aicore_so_handle_, "wse_completed_tasks"));
     runtime_used_ = reinterpret_cast<decltype(runtime_used_)>(dlsym(aicore_so_handle_, "wse_runtime_used"));
     memory_sections_ = reinterpret_cast<decltype(memory_sections_)>(dlsym(aicore_so_handle_, "wse_memory_sections"));
     sync_records_ = reinterpret_cast<decltype(sync_records_)>(dlsym(aicore_so_handle_, "wse_sync_records"));
     control_address_ = reinterpret_cast<decltype(control_address_)>(dlsym(aicore_so_handle_, "wse_control_address"));
-    if (!create_run_ || !destroy_run_ || !cancel_run_ || !dma_visible_ || !execute_pe_ || !run_events_ ||
-        !completed_tasks_ || !runtime_used_ || !memory_sections_ || !control_address_ || !sync_records_) {
-        LOG_ERROR("Missing required WSE PE runtime entry point");
+    if (!create_run_ || !destroy_run_ || !cancel_run_ || !dma_visible_ || !execute_pe_ || !execute_core_ ||
+        !run_events_ || !completed_tasks_ || !runtime_used_ || !memory_sections_ || !control_address_ ||
+        !sync_records_) {
+        LOG_ERROR("Missing required WSE runtime entry point");
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -506,7 +496,8 @@ int DeviceRunner::prepare_execution(
     auto *descriptor =
         reinterpret_cast<const WseGraphDescriptor *>(runtime.dev.scheduler_bootstrap.worker_context_base);
     auto run = std::make_unique<ActiveRun>();
-    run->threads.reserve(prepared->num_aicore);
+    run->pe_threads.reserve(prepared->num_aicore);
+    run->core_threads.reserve(sram_.core_count());
     const auto regions = sram_.regions();
     const auto allocations = sram_.allocations();
     const auto global_windows = sram_.global_memory_windows();
@@ -592,7 +583,7 @@ int DeviceRunner::prepare_execution(
     sram_.set_runtime_used(used);
     run->owner = prepared.get();
     run->expected = descriptor->expected_tasks;
-    completion_.reset(prepared->num_aicore);
+    completion_.reset(prepared->num_aicore + sram_.core_count());
     if (run->groups) run->groups->prepared();
     if (capture_memory) {
         // Each published section is one logical Host write to a Core's Runtime Reserve.
@@ -613,14 +604,14 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
         run->startup.cancel();
         run->join();
         uint64_t device_events = 0;
-        for (uint32_t worker = 0; worker < run->threads.size(); ++worker) {
+        for (uint32_t worker = 0; worker < run->pe_threads.size() + run->core_threads.size(); ++worker) {
             uint64_t count = 0;
             (void)run_events_(run->state, worker, &count);
             device_events += count;
         }
         LOG_INFO(
-            "WSE startup rollback: joined %zu PE threads, device events=%llu", run->threads.size(),
-            static_cast<unsigned long long>(device_events)
+            "WSE startup rollback: joined %zu PE threads, %zu Core threads, device events=%llu", run->pe_threads.size(),
+            run->core_threads.size(), static_cast<unsigned long long>(device_events)
         );
         completion_.abandon(PTO_RUNTIME_ERR_INTERNAL);
     });
@@ -628,12 +619,21 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
         try {
             if (run->groups) run->groups->await_ready(prepared.peer_cancel_request);
             for (int worker = 0; worker < prepared.num_aicore; ++worker) {
-                run->threads.push_back(create_thread(
+                run->pe_threads.push_back(create_thread(
                     [this, run, worker] {
                         if (!run->startup.wait()) return;
                         completion_.task_finished(execute_pe_(run->state, worker));
                     },
                     "wse-" + std::to_string(worker / WSE_PE_PER_CORE) + "-" + std::to_string(worker % WSE_PE_PER_CORE)
+                ));
+            }
+            for (uint32_t core = 0; core < sram_.core_count(); ++core) {
+                run->core_threads.push_back(create_thread(
+                    [this, run, core] {
+                        if (!run->startup.wait()) return;
+                        completion_.task_finished(execute_core_(run->state, core));
+                    },
+                    "wse-core-" + std::to_string(core)
                 ));
             }
         } catch (const std::exception &error) {
@@ -705,30 +705,43 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
               << ",\"core_count\":" << active.prepared->num_aicore / WSE_PE_PER_CORE;
         if (config.enable_chip_swimlane) trace << ",\"clock\":\"CLOCK_MONOTONIC\",\"timestamp_unit\":\"ns\"";
         trace << "}\n";
-        for (size_t stream = 0; stream <= active_run_->threads.size() + 1; ++stream) {
-            const bool host = stream == active_run_->threads.size();
-            const bool receiver = stream > active_run_->threads.size();
+        const auto streams = active_run_->pe_threads.size() + active_run_->core_threads.size();
+        std::vector<const WseEvent *> ordered;
+        for (size_t stream = 0; stream <= streams + 1; ++stream) {
             uint64_t count = 0;
-            const auto source = receiver ? WSE_RECEIVER_STREAM : (host ? UINT32_MAX : stream);
+            const auto source = stream > streams ? WSE_RECEIVER_STREAM : (stream == streams ? UINT32_MAX : stream);
             const auto *events = run_events_(active_run_->state, source, &count);
-            for (uint64_t i = 0; i < count; ++i) {
-                const auto &e = events[i];
-                trace << "{\"seq\":" << e.sequence << ",\"kind\":" << static_cast<uint32_t>(e.kind)
-                      << ",\"core\":" << (host ? "null" : std::to_string(e.core))
-                      << ",\"pe\":" << (host || receiver ? "null" : std::to_string(e.pe))
-                      << (host ? ",\"source\":\"host_prepare\"" : "") << (receiver ? ",\"source\":\"receiver\"" : "")
-                      << ",\"task\":" << e.task << ",\"block\":" << e.block << ",\"value\":" << e.value;
-                if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
-                    e.kind == WseEventKind::COMM_ARRIVED) {
-                    const auto &comm = descriptor->communication(nodes[e.task]);
-                    trace << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
-                          << ",\"target\":" << comm.target;
-                    if (e.kind != WseEventKind::COMM_ARRIVED)
-                        trace << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
-                }
-                if (e.monotonic_ns) trace << ",\"monotonic_ns\":" << e.monotonic_ns;
-                trace << "}\n";
+            for (uint64_t i = 0; i < count; ++i)
+                ordered.push_back(events + i);
+        }
+        std::sort(ordered.begin(), ordered.end(), [](auto *a, auto *b) {
+            return a->sequence < b->sequence;
+        });
+        for (const auto *event : ordered) {
+            const auto &e = *event;
+            const bool host = e.core == UINT32_MAX;
+            trace << "{\"seq\":" << e.sequence << ",\"kind\":" << static_cast<uint32_t>(e.kind)
+                  << ",\"core\":" << (host ? "null" : std::to_string(e.core))
+                  << ",\"pe\":" << (e.pe == UINT32_MAX ? "null" : std::to_string(e.pe)) << ",\"source\":\""
+                  << (host               ? "host_prepare" :
+                      e.receiver         ? "receiver" :
+                      e.pe == UINT32_MAX ? "core" :
+                                           "pe")
+                  << "\",\"task\":" << e.task << ",\"block\":" << e.block << ",\"value\":" << e.value;
+            if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
+                e.kind == WseEventKind::COMM_ARRIVED) {
+                const auto &comm = descriptor->communication(nodes[e.task]);
+                trace << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
+                      << ",\"target\":" << comm.target;
+                if (e.kind != WseEventKind::COMM_ARRIVED)
+                    trace << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
+            } else if (e.task < descriptor->graph.task_count && !host && !e.receiver) {
+                trace << ",\"mode\":\"" << wse_kernel_mode_name(e.mode) << "\",\"tick\":" << e.tick
+                      << ",\"participants\":" << e.participants << ",\"generation\":" << e.generation;
+                if (e.rank != UINT32_MAX) trace << ",\"rank\":" << e.rank;
             }
+            if (e.monotonic_ns) trace << ",\"monotonic_ns\":" << e.monotonic_ns;
+            trace << "}\n";
         }
         trace.close();
         if (!trace) return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
@@ -837,7 +850,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         if (config.enable_chip_swimlane &&
             !wse::write_swimlane_records(
                 config.output_prefix, *descriptor, pe_start_ns, config.enable_chip_swimlane, active_run_->state,
-                run_events_, sync_records_, &active_run_->dma_trace,
+                ordered, sync_records_, &active_run_->dma_trace,
                 active_run_->trace ? active_run_->trace->filename() : nullptr
             )) {
             LOG_ERROR("Failed to write WSE swimlane records in %s", config.output_prefix);
@@ -869,6 +882,7 @@ void DeviceRunner::unload_executor() {
     cancel_run_ = nullptr;
     dma_visible_ = nullptr;
     execute_pe_ = nullptr;
+    execute_core_ = nullptr;
     run_events_ = nullptr;
     completed_tasks_ = nullptr;
     runtime_used_ = nullptr;
@@ -880,6 +894,7 @@ void DeviceRunner::unload_executor() {
 }
 int DeviceRunner::finalize() {
     if (active_run_ && active_run_->groups) active_run_->groups->abort("WSE device context is closing");
+    if (active_run_) cancel_run_(active_run_->state);
     cleanup_run();
     group_service_.reset();
     if (device_id_ == -1 && aicore_so_handle_ == nullptr) return 0;

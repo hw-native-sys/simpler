@@ -15,6 +15,7 @@
 #include "wse/collective_group.h"
 #include "wse/group_types.h"
 #include "host_build_graph/host/orch_ops.h"
+#include "kernel_mode.h"
 
 struct WseBlockPlacement {
     WseBlockPlacement(uint32_t core, std::vector<uint32_t> pes = {}) :
@@ -22,7 +23,8 @@ struct WseBlockPlacement {
         thread_pes(std::move(pes)) {}
 
     uint32_t core_id;
-    // An empty PE list uses local PEs [0, launch.thread_num).
+    // MULTI_THREAD: an empty PE list uses local PEs [0, launch.thread_num).
+    // SINGLE_THREAD: the PE list must be empty.
     std::vector<uint32_t> thread_pes;
 };
 
@@ -35,6 +37,7 @@ struct WseLaunchSpec {
     std::vector<uint32_t> group_ids;
     // Expose only named remote SRAM windows. No synchronization slots are allocated.
     std::vector<wse::CollectiveMember> collective_peers;
+    WseKernelMode mode{WseKernelMode::MULTI_THREAD};
 };
 
 // A managed SRAM root can become readable before its writer retires.

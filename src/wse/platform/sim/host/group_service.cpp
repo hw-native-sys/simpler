@@ -23,6 +23,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 140400
+#define WSE_DARWIN_SHARED_WAIT 1
+#endif
+#endif
 #include <cerrno>
 #include <cstring>
 #include <climits>
@@ -55,7 +61,11 @@ struct GroupService::Header {
     uint64_t magic, session;
     uint32_t capacity, cores, devices, domain_width;
     pthread_mutex_t mutex;
+#if defined(WSE_DARWIN_SHARED_WAIT)
+    uint32_t change_epoch;
+#else
     pthread_cond_t changed;
+#endif
     Key owner_key;
     uint32_t owner_valid, owner_device;
 };
@@ -170,6 +180,9 @@ void GroupService::initialize_storage() {
 #endif
             const int mr = pthread_mutex_init(&header_->mutex, &ma);
             pthread_mutexattr_destroy(&ma);
+#if defined(WSE_DARWIN_SHARED_WAIT)
+            if (mr) throw std::system_error(mr, std::generic_category(), "initialize WSE group mutex");
+#else
             pthread_condattr_t ca;
             pthread_condattr_init(&ca);
             pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
@@ -185,6 +198,7 @@ void GroupService::initialize_storage() {
                 if (!mr) pthread_mutex_destroy(&header_->mutex);
                 throw std::runtime_error("WSE process-shared group primitives are unavailable");
             }
+#endif
             header_->capacity = capacity_;
             header_->cores = cores;
             header_->devices = domain_devices_.size();
@@ -318,7 +332,15 @@ void GroupService::unlock() noexcept {
     header_->owner_valid = 0;
     pthread_mutex_unlock(&header_->mutex);
 }
-void GroupService::wake() noexcept { pthread_cond_broadcast(&header_->changed); }
+void GroupService::wake() noexcept {
+#if defined(WSE_DARWIN_SHARED_WAIT)
+    auto *epoch = &header_->change_epoch;
+    __atomic_fetch_add(epoch, 1u, __ATOMIC_RELEASE);
+    os_sync_wake_by_address_all(epoch, sizeof(*epoch), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+#else
+    pthread_cond_broadcast(&header_->changed);
+#endif
+}
 void GroupService::fail(Slot &slot, const char *reason) noexcept {
     if (slot.failed) return;
     slot.failed = 1;
@@ -357,9 +379,29 @@ void GroupService::wait(uint32_t id, uint64_t epoch, const timespec &end, const 
         --remaining.tv_sec;
         remaining.tv_nsec += 1000000000;
     }
+#if defined(WSE_DARWIN_SHARED_WAIT)
+    // Device processes map this mutex at different addresses. Use the shared backing
+    // object as the wait key; the epoch closes the unlock-to-wait race.
+    int rc = ETIMEDOUT;
+    if (remaining.tv_sec > 0 || (remaining.tv_sec == 0 && remaining.tv_nsec > 0)) {
+        auto *word = &header_->change_epoch;
+        const auto observed = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+        unlock();
+        const int result = os_sync_wait_on_address_with_timeout(
+            word, observed, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME,
+            uint64_t(remaining.tv_sec) * 1000000000 + remaining.tv_nsec
+        );
+        // Darwin documents transient copyin faults on valid shared mappings.
+        // Recheck the predicate under the mutex with the original absolute deadline.
+        rc = result < 0 ? errno : 0;
+        if (rc == EINTR || rc == EFAULT) rc = 0;
+        lock(key);
+    }
+#else
     const int rc = remaining.tv_sec < 0 ?
                        ETIMEDOUT :
                        pthread_cond_timedwait_relative_np(&header_->changed, &header_->mutex, &remaining);
+#endif
 #else
     const int rc = pthread_cond_timedwait(&header_->changed, &header_->mutex, &end);
 #endif
@@ -742,15 +784,16 @@ namespace {
 // The nth placement of each member belongs to the nth use of the same declaration.
 // A task waiting for another participant's completion cannot join its barrier.
 struct GroupUse {
-    std::map<uint32_t, uint64_t> core_tasks;
-    void add(uint32_t core, uint64_t task) {
-        if (core_tasks.emplace(core, task).first->second != task)
-            throw std::invalid_argument("WSE Group tasks sharing a barrier require distinct Cores");
+    std::map<uint32_t, std::pair<uint64_t, uint32_t>> core_rows;
+    void add(uint32_t core, uint64_t task, uint32_t block) {
+        const auto row = std::make_pair(task, block);
+        if (core_rows.emplace(core, row).first->second != row)
+            throw std::invalid_argument("WSE Group Blocks sharing a barrier require distinct Cores");
     }
     void validate(const WseGraphDescriptor &d, const WseNodePlan *nodes) const {
         std::set<uint64_t> participants;
-        for (const auto &[core, task] : core_tasks)
-            participants.insert(task);
+        for (const auto &[core, row] : core_rows)
+            participants.insert(row.first);
         if (participants.size() < 2) return;
         std::vector<uint64_t> pending(participants.begin(), participants.end());
         std::set<uint64_t> visited;
@@ -829,7 +872,7 @@ void GroupRun::bind_tasks(const WseGraphDescriptor &d) {
                             member.pe_id == pe) {
                             const auto use = binding.remaining[rank]++;
                             if (use == uses[index].size()) uses[index].emplace_back();
-                            uses[index][use].add(block.core_id, n);
+                            uses[index][use].add(block.core_id, n, b);
                         }
                     }
                 }

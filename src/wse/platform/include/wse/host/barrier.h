@@ -71,6 +71,12 @@ public:
         departed_.at(rank) = true;
         changed_.notify_all();
     }
+    bool wait_for_departure(uint32_t rank, std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_until(lock, deadline, [&] {
+            return aborted_ || departed_.at(rank);
+        }) && !aborted_;
+    }
     bool sync(uint32_t rank) {
         std::unique_lock lock(mutex_);
         const auto epoch_at = [&](uint32_t i) -> uint64_t & {

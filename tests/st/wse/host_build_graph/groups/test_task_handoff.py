@@ -33,7 +33,7 @@ SHAPE = (2, 32, 32)
 def upload(worker, address, values):
     buffer = worker.create_buffer(values.nbytes)
     try:
-        buffer.shm.buf[:] = values.tobytes()
+        buffer.shm.buf[: buffer.nbytes] = values.tobytes()
         worker.copy_to(address, buffer)
     finally:
         worker.release_buffer(buffer)
@@ -43,7 +43,7 @@ def download(worker, address, shape):
     buffer = worker.create_buffer(int(np.prod(shape)) * 4)
     try:
         worker.copy_from(buffer, address)
-        return np.frombuffer(bytes(buffer.shm.buf), dtype=np.float32).reshape(shape)
+        return np.frombuffer(bytes(buffer.shm.buf[: buffer.nbytes]), dtype=np.float32).reshape(shape)
     finally:
         worker.release_buffer(buffer)
 

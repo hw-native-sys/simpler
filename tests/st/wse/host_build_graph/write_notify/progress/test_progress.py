@@ -40,7 +40,7 @@ def _submissions(path):
 def _check_events(output, lanes):
     calendar = json.loads((output / "calendar.json").read_text())
     assert calendar["waits"] == [[], [0], []]
-    assert [row["task"] for row in calendar["pes"][6][0]] == [0, 1]
+    assert [row["task"] for row in calendar["cores"][6] if 0 in row["thread_pes"]] == [0, 1]
     _, *events = map(json.loads, (output / "wse_events.jsonl").read_text().splitlines())
 
     def selected(task, kind):

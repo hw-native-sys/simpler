@@ -73,9 +73,9 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
     assert calendar["waits"] == [[], [0]]
     assert {
         (entry["task"], entry["block"], core, pe)
-        for core, lanes in enumerate(calendar["pes"])
-        for pe, entries in enumerate(lanes)
+        for core, entries in enumerate(calendar["cores"])
         for entry in entries
+        for pe in entry["thread_pes"]
     } == {(0, 0, 2, 2), (1, 0, 2, 2), (1, 1, 6, 3)}
     shutil.copyfile(annotations, output / annotations.name)
 

@@ -51,7 +51,7 @@ def _check_rounds(path, mode):
     assert finished[4] < started[5]
     counters = {}
     local = mode == Case.LOCAL_RIGHT
-    readers = {row["task"]: row for row in calendar["pes"][72][0]}
+    readers = {row["task"]: row for row in calendar["cores"][72] if 0 in row["thread_pes"]}
     for round_id, first in enumerate((1, 4)):
         waits = readers[first + 2]["arrival_waits"]
         payloads = [2048] if local else [1024, 2048]

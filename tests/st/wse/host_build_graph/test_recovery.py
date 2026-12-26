@@ -19,7 +19,16 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 
 
 @pytest.mark.manual(["wsesim"])
-@pytest.mark.parametrize("mode,thread", [("create", "wse-0-0"), ("create", "wse-1-2"), ("bind", "wse-0-1")])
+@pytest.mark.parametrize(
+    "mode,thread",
+    [
+        ("create", "wse-0-0"),
+        ("create", "wse-1-2"),
+        ("bind", "wse-0-1"),
+        ("create", "wse-core-1"),
+        ("bind", "wse-core-2"),
+    ],
+)
 def test_partial_startup_drains_created_threads(tmp_path, mode, thread):
     root = Path(__file__).resolve().parents[4]
     template = (root / "tests/ut/py/support/sim_startup_fault.cpp").read_text()

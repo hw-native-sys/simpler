@@ -29,11 +29,11 @@ Blocks.
 An orchestration can submit a synchronously starting SPMD task directly on
 the outer task list. Set `task.launch_spec.set_require_sync_start(true)`
 and provide at least two Blocks with distinct Core IDs. The Host places all
-members at the same planned tick. Each participating PE reaches the Group
-row on its own calendar, waits for its task's predecessors, then joins the
-startup barrier. The last selected PE to arrive releases the cohort. For
-ordinary SPMD, the default `require_sync_start=false` lets each PE start as
-soon as its own row is ready. Native Graph recording rejects synchronized SPMD.
+members at the same planned tick. After the Core executor observes all
+predecessors, it dispatches the row to the selected PEs. Each of these
+PEs joins the startup barrier. The last arrival releases the cohort.
+Ordinary SPMD has no cross-Core startup barrier. Native Graph recording
+rejects synchronized SPMD.
 
 If Core 2 and Core 6 select only PEs 2 and 3, those four PEs participate. With
 `--enable-sync-trace`, the startup round identifies their arrivals, the last
@@ -49,19 +49,93 @@ An explicit local PE list, such as `{6, {2, 0}}`, selects the physical PEs for t
 Block. Duplicate or out-of-range PEs and unsupported synchronization requirements
 reject before launch.
 
-If `B < C`, some Cores have no task Blocks. If several Blocks share a Core,
-each participating PE follows its own ordered rows. Finishing a row lets
-that PE advance while other PEs continue their work. The last participant
-finishes the Block. The task reports completion exactly once, after all its
-Blocks finish. Device initialization and run completion include all Cores and PEs.
+## Execution modes
+
+The mode describes how one Block runs, not how many Cores a task uses.
+`WseKernelMode::MULTI_THREAD` is the default. It dispatches the kernel to
+one or more PE workers. Selecting only one PE still uses the PE entry.
+
+For `WseKernelMode::SINGLE_THREAD`, the executor runs the entire Block
+on one thread. Register the kernel under its own function ID and export
+its mode alongside `kernel_entry(int64_t *args)`:
+
+```cpp
+#include "kernel_mode.h"
+
+extern "C" __attribute__((visibility("default"))) uint32_t wse_kernel_mode() {
+    return static_cast<uint32_t>(WseKernelMode::SINGLE_THREAD);
+}
+```
+
+Set `launch.mode = WseKernelMode::SINGLE_THREAD` and supply Core IDs only.
+Leave `thread_num` at 1 and PE lists empty. The loader checks the declaration
+in the child image; a conflicting launch, explicit Group or `sync_start`
+is rejected before execution. The executor calls the body once per Block.
+`get_core_id(args)`, `get_block_idx(args)` and `get_block_num(args)` identify
+the invocation. There is no PE (`get_pe_id()` returns -1); do not use LINX
+PE operations, PE barriers or PE DMA ports. The
+[single-thread affine operator](../../../tests/st/wse/host_build_graph/direct_launch/kernels/single_thread_affine.cpp)
+uses this contract both [on its own and in a mixed Graph](core-scheduling-validation.md).
+
+## Block and Task completion
+
+Both modes share one ordered calendar per Core. Even disjoint PE subsets
+cannot overlap. A kernel must not wait for a later row on its own Core.
+Other Cores can advance independently. Run startup and shutdown include
+all Cores and PEs.
+
+For an executed kernel Block, a Device completion event must identify the
+dispatch and certify that **all selected PEs** have exited successfully
+(or the single full-Block call has returned successfully). Reads that could
+conflict with reuse must be finished and writes required by ordinary
+successors must be visible to them. Only then may the Core advance to its
+next row or credit the Block toward Task completion. This is a contract,
+not a claim that a hardware completion primitive exists.
+
+In [WSEsim](../runtime/host_build_graph/pe/pe_executor.cpp), the Core executor
+sets `CoreDispatch::remaining` to the selected PE count and waits for zero.
+After kernel return, status checks and barrier departure, each selected PE
+decrements it once under the dispatch mutex for the current generation.
+The counter and mutex are Host bookkeeping, not Device state or sync SRAM.
+A single-thread call needs no PE reports. See
+[phase barriers and exit tracking](core-scheduling-validation.md#phase-barriers-and-exit-tracking).
 
 `calendar.json` reports the runtime sync words in allocation order. Each
 word has a byte offset relative to chip sync SRAM, a width, an initial value
-and a completion threshold. A single-PE leaf has no successor or join and
-uses zero sync words. Each PE row lists its bound `sync_waits`. Group
-Blocks with several PEs have a local participation count in the same shared
-window when the enclosing task spans multiple Blocks. On a single-Block task
-the final participating PE brings the task completion word to its target.
+and a completion threshold. A single-Block leaf uses zero sync words.
+Each Core row lists its bound `sync_waits`. A kernel Task with ordinary
+successors or multiple Blocks has one completion word. Each Block contributes
+once, including a predicate skip. On the last contribution the executor
+records `TASK_DONE`, then publishes the target (initial value plus Block
+count, modulo 2³²) with release ordering. An ordinary successor must observe
+that target with acquire ordering before dispatch.
+
+DMA has separate completion points:
+
+- Kernel return does not drain [kernel-issued DMA](sram.md#asynchronous-dma-pulls-and-pushes).
+  Keep the source stable and consume each ticket once with `dma_wait_source`
+  before returning. WSEsim waits for the copy, but source release is not
+  the receiver's notification. A receiver using `dma_wait_notify` can
+  observe the destination byte threshold before the issuer consumes its ticket.
+- For a managed `WRITE_WITH_NOTIFY`, the source row can retire after
+  submission. The receiver completes the communication Task only after
+  submission and destination visibility at the requested byte threshold.
+  The scheduler reclaims source tickets separately.
+- A [data-driven output](sram.md#data-driven-kernel-outputs) notification
+  can release readers of that view while its producer is still running.
+  It does not complete the producer Task or satisfy ordinary control edges.
+
+## Failure handling
+
+- Host validation rejects invalid placements before launch. Correct the
+  request and resubmit.
+- If thread creation fails before the startup gate opens, WSEsim cancels
+  the gate and joins the threads it created. Only `NotStarted` lets the
+  Host roll back the prepared run. A partial launch still requires a drain.
+- If a kernel detects an error, call `report_kernel_error(args, nonzero_status)`
+  and return. The executor checks the status on return and aborts the run.
+  This failure poisons the chip run lane. Close the `Worker` and create
+  a new one before retrying.
 
 ## Fixed data ownership
 
@@ -76,7 +150,7 @@ a later Block's Tensor is not lost by looking only at the first Block's argument
 
 ## Graph recording and replay
 
-Native Graphs preserve Block placement, per-Block Tensor bindings,
+Native Graphs preserve execution mode, Block placement, per-Block Tensor bindings,
 dynamic scalar origins and predicates. Rebinding changes addresses and values
 through the Graph boundary; it does not change the fixed device model. Cached
 Graph bindings must remain valid for the selected task layout.

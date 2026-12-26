@@ -10,6 +10,7 @@
  */
 #include "intrinsic.h"
 #include "sram_layout.h"
+#include "wse/host/barrier.h"
 #include <chrono>
 #include <cstddef>
 #include <poll.h>
@@ -41,19 +42,16 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
     if (pe == 3) {
-        // The native join word changes after PE 0 returns from this kernel.
+        // PE 0 has returned, but the Core must not publish the Block until PE 3 returns.
+        auto &barrier = *static_cast<wse::ReusableBarrier *>(context->block_group.context);
+        if (!barrier.wait_for_departure(0, limit)) throw std::runtime_error("WSE producer PE 0 did not return");
         const auto *core = reinterpret_cast<const wse::CoreControl *>(
             args[SPMD_GLOBAL_CONTEXT_INDEX] - offsetof(wse::CoreControl, global)
         );
-        const auto &calendar = core->calendars[pe];
-        const auto &task = *core->blocks[calendar.rows[calendar.head]].task;
-        if (task.ref != context->task_ref || task.completion.increments != static_cast<uint32_t>(context->thread_num))
-            throw std::runtime_error("WSE producer lacks a completion word");
-        const uint32_t one = task.completion.target - task.completion.increments + 1;
-        while (__atomic_load_n(task.completion.address, __ATOMIC_ACQUIRE) != one) {
-            if (context->run_failed->load() || std::chrono::steady_clock::now() >= limit)
-                throw std::runtime_error("WSE producer PE 0 did not return");
-        }
+        const auto &task = *core->blocks[core->head].task;
+        if (task.ref != context->task_ref || task.completion.increments != 1 || !task.completion.address ||
+            __atomic_load_n(task.completion.address, __ATOMIC_ACQUIRE) != task.completion.target - 1)
+            throw std::runtime_error("WSE producer completion must remain pending");
         notify("E");
         pollfd event{static_cast<int>(args[4]), POLLIN, 0};
         if (poll(&event, 1, 45000) != 1 || !(event.revents & POLLIN))

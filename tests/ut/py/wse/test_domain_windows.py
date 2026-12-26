@@ -149,6 +149,25 @@ def test_dma_report_requires_the_measured_remote_device_and_core():
             _join_dma_completion(row, dict(access), ends, {"traceEvents": [{"ts": 1, "args": {**args, field: value}}]})
 
 
+def test_memory_scopes_distinguish_core_executor_from_pe_zero():
+    from simpler_setup.tools.wse.capture_export import _native_trace  # noqa: PLC0415
+    from simpler_setup.tools.wse.memory_events import _scope_coverage, _swimlane_slices  # noqa: PLC0415
+
+    scopes = [
+        dict(task_id=i, block_idx=0, core_id=2, pe_id=pe, begin_ns=10 * i, end_ns=10 * i + 5)
+        for i, pe in enumerate((None, 0))
+    ]
+    capture = dict(kernel_scopes=scopes, accesses=[], capture_id="mixed", windows=[dict(memory="local", core_id=2)])
+    trace = _native_trace(capture)
+    lanes = [e["args"]["name"] for e in trace["traceEvents"] if e["name"] == "thread_name"]
+    assert [name for name in lanes if name.endswith("/ Executor")] == ["Core 2 / Executor"]
+    origin, indexed, slices = _swimlane_slices(trace, scopes)
+    assert slices[0]["tid"] != slices[1]["tid"]
+    issues = []
+    _scope_coverage(capture, origin, indexed, slices, issues)
+    assert not issues
+
+
 def test_remote_only_push_trace_resolves_the_destination():
     from simpler_setup.tools.wse.capture_export import _native_trace  # noqa: PLC0415
     from simpler_setup.tools.wse.memory_events import (  # noqa: PLC0415

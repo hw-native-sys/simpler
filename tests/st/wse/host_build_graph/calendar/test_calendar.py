@@ -26,6 +26,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 
 PE_READY, GO, BLOCK_BEGIN, BLOCK_END, TASK_DONE = 2, 3, 4, 5, 6
 QUIESCENT, CORE_RETIRED, RUN_DONE, STOP = 7, 8, 9, 10
+CORE_READY = 32
 
 
 @lru_cache
@@ -74,16 +75,19 @@ def run_graph(worker, handle, path, instances, *, graph_variant=None, first_core
 
 def assert_pe_lifecycle(header, events):
     ready = [e for e in events if e["kind"] == PE_READY]
+    executors = [e for e in events if e["kind"] == CORE_READY]
+    assert sorted(e["core"] for e in executors if e["pe"] is None) == list(range(header["core_count"]))
     quiet = [e for e in events if e["kind"] == QUIESCENT]
     lanes = [(core, pe) for core in range(header["core_count"]) for pe in range(DEFAULT_PES_PER_CORE)]
     assert sorted((e["core"], e["pe"]) for e in ready) == lanes
-    assert sorted((e["core"], e["pe"]) for e in quiet) == lanes
+    assert sorted((e["core"], e["pe"]) for e in quiet if e["pe"] is not None) == lanes
+    assert sorted(e["core"] for e in quiet if e["pe"] is None) == list(range(header["core_count"]))
     (go,) = [e["seq"] for e in events if e["kind"] == GO]
     (stop,) = [e["seq"] for e in events if e["kind"] == STOP]
     (done,) = [e for e in events if e["kind"] == RUN_DONE]
     completed = [e["seq"] for e in events if e["kind"] == TASK_DONE]
     assert len(completed) == done["value"] == header["expected_tasks"]
-    assert max(e["seq"] for e in ready) < go < max(completed) < stop
+    assert max(e["seq"] for e in ready + executors) < go < max(completed) < stop
     retired = [e for e in events if e["kind"] == CORE_RETIRED]
     assert sorted(e["core"] for e in retired) == list(range(header["core_count"]))
     retired_at = {e["core"]: e["seq"] for e in retired}
@@ -96,13 +100,15 @@ def assert_calendar_matches_dispatch(path, header, events):
     assert len(calendar["cores"]) == header["core_count"]
     assert_pe_lifecycle(header, events)
     executions = sorted((e for e in events if e["kind"] in (16, 17)), key=lambda e: e["seq"])
-    for core, queues in enumerate(calendar["pes"]):
-        for pe, rows in enumerate(queues):
+    assert "pes" not in calendar
+    for core, queue in enumerate(calendar["cores"]):
+        ticks = [row["tick"] for row in queue]
+        assert all(before < after for before, after in zip(ticks, ticks[1:]))
+        for pe in range(DEFAULT_PES_PER_CORE):
+            rows = [row for row in queue if pe in row["thread_pes"]]
             actual = [(e["kind"], e["task"], e["block"]) for e in executions if (e["core"], e["pe"]) == (core, pe)]
             expected = [(kind, row["task"], row["block"]) for row in rows for kind in (16, 17)]
             assert actual == expected
-            ticks = [row["tick"] for row in rows]
-            assert all(before < after for before, after in zip(ticks, ticks[1:]))
     return calendar["waits"]
 
 
@@ -211,9 +217,9 @@ def test_native_graph_and_top_level_dependency_only_tasks(tmp_path, st_platform)
         worker.close()
 
 
-def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st_device_ids):
+def test_core_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st_device_ids):
     kernel = build_callable(
-        st_platform, Path(__file__).parent / "kernels", "pe_calendar.cpp", [D.OUT] * 4, [("pe_identity.cpp", [D.OUT])]
+        st_platform, Path(__file__).parent / "kernels", "core_calendar.cpp", [D.OUT] * 4, [("pe_identity.cpp", [D.OUT])]
     )
     worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     worker.init()
@@ -255,21 +261,15 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
     assert len(set(observed.values())) == len(observed) == 3
     calendar = json.loads((tmp_path / "calendar.json").read_text())
     assert calendar["waits"] == [[], [], [0], [1]]
-    ticks = {
-        (core, row["task"], row["block"]): row["tick"] for core, queue in enumerate(calendar["cores"]) for row in queue
-    }
+    ticks = {row["task"]: row["tick"] for queue in calendar["cores"] for row in queue}
     planned = []
-    assert len(calendar["pes"]) == len(calendar["cores"])
-    for core, queues in enumerate(calendar["pes"]):
-        assert len(queues) == 4
-        for pe, queue in enumerate(queues):
-            assert [row["tick"] for row in queue] == sorted(row["tick"] for row in queue)
-            for row in queue:
-                assert set(row) == {"core_id", "pe_id", "task", "block", "tick", "waits", "sync_waits", "sync_start"}
-                assert row["sync_start"] is False
-                assert [w["task_id"] for w in row["sync_waits"]] == row["waits"]
-                assert (row["core_id"], row["pe_id"]) == (core, pe)
-                assert row["tick"] == ticks[core, row["task"], row["block"]]
+    for core, queue in enumerate(calendar["cores"]):
+        assert all(a["tick"] < b["tick"] for a, b in zip(queue, queue[1:]))
+        for row in queue:
+            assert row["mode"] == "MULTI_THREAD" and row["sync_start"] is False
+            assert [w["task_id"] for w in row["sync_waits"]] == row["waits"]
+            assert all(ticks[producer] < row["tick"] for producer in row["waits"])
+            for pe in row["thread_pes"]:
                 planned.append((row["task"], row["block"], core, pe, row["waits"]))
     assert sorted(planned) == [
         (0, 0, 0, 0, []),
@@ -329,6 +329,4 @@ def test_120_blocks_on_one_144_core_device(tmp_path, st_platform, st_device_ids)
     for block, core in enumerate(cores):
         expected[core].append(block)
     assert [[row["block"] for row in queue] for queue in calendar["cores"]] == expected
-    assert len(calendar["pes"]) == 144
-    for core, queues in enumerate(calendar["pes"]):
-        assert [[row["block"] for row in queue] for queue in queues] == [expected[core]] * 4
+    assert all(row["thread_pes"] == [0, 1, 2, 3] for queue in calendar["cores"] for row in queue)

@@ -36,7 +36,7 @@
   <section><h2>Coverage</h2><div id="coverage" class="stats"></div><p class="hint" id="settings"></p></section>
   <section><h2>Accesses</h2><div class="filters">
     <label>Traffic<select id="traffic"></select></label>
-    <label>Task<select id="task"></select></label><label>Core<select id="core"></select></label><label>PE<select id="pe"></select></label>
+    <label>Task<select id="task"></select></label><label>Core<select id="core"></select></label><label>Lane<select id="lane"></select></label>
     <label>Access path<select id="path"></select></label><label>Direction<select id="direction"></select></label>
     <label>Business category<select id="kind"></select></label>
     <button id="reset" type="button">Reset filters</button>
@@ -91,7 +91,8 @@ function addMetric(value, label) {
   el.append(cell("strong", integer(value)), cell("small", label));
   byId("coverage").append(el);
 }
-const taskIds = new Set(), coreIds = new Set(), peIds = new Set(), paths = new Set(), trafficTypes = new Set(),
+const laneName = r => r.actor === "host" ? "" : r.pe === null ? "Executor" : "PE " + r.pe;
+const taskIds = new Set(), coreIds = new Set(), lanes = new Set(), paths = new Set(), trafficTypes = new Set(),
       directions = new Set();
 const flat = [];
 let mem = 0, sync = 0, runtime = 0, scopes = 0;
@@ -101,7 +102,7 @@ for (const r of data.rows) {
     taskIds.add(r.task);
   }
   if (r.core != null) coreIds.add(r.core);
-  if (r.pe != null) peIds.add(r.pe);
+  if (r.actor !== "host") lanes.add(laneName(r));
   for (const g of r.groups) {
     const traffic = r.runtime ? "Runtime" : g.path === "sync" ? "Sync" : "Application";
     const path = !r.runtime ? g.path : r.actor === "host" ? "host" :
@@ -144,7 +145,7 @@ if (data.has_dma || !taskIds.size) {
       "Inspect memory_access_records.jsonl in this capture directory for the original observations.";
 }
 addMetric(taskIds.size, "Observed tasks");
-addMetric(scopes, "PE invocations");
+addMetric(scopes, "Kernel invocations");
 addMetric(data.memory ? mem : null, "Application records");
 if (data.runtime) addMetric(runtime, "Runtime observations");
 addMetric(data.sync ? sync : null, "Sync word accesses");
@@ -153,11 +154,11 @@ byId("settings").textContent = "Chip swimlane level " + data.chip + " · Memory 
     (data.sync ? "enabled" : "disabled") +
     ". PTO records count one window and direction per call. Sync bytes count word widths separately from data traffic.";
 if (data.detail === "tile_only")
-  byId("settings").textContent += " Tile-only capture omits PE traffic totals.";
+  byId("settings").textContent += " Tile-only capture omits kernel traffic totals.";
 else if (flat.some(({g}) => g.footprint_source === "semantic"))
   byId("settings").textContent += " Logical Tile bytes count each active lane, including repeated addresses. Other traffic uses measured transfers.";
 if (data.runtime)
-  byId("settings").textContent += " Runtime offsets start at the Core base. Host writes count deployed sections and PE accesses count machine operands, including those outside kernel intervals.";
+  byId("settings").textContent += " Runtime offsets start at the Core base. Host writes count deployed sections and Executor and PE accesses count machine operands, including those outside kernel intervals.";
 function options(id, vals, describe) {
   const el = byId(id);
   el.add(new Option("All", ""));
@@ -180,7 +181,7 @@ const sorted = values => Array.from(values).sort((a, b) => a - b);
 options("traffic", [...trafficTypes].sort(), t => t);
 options("task", sorted(taskIds), id => data.tasks[id] || ("T" + id));
 options("core", sorted(coreIds), id => "Core " + id);
-options("pe", sorted(peIds), id => "PE " + id);
+options("lane", [...lanes].sort(), name => name);
 options("path", [...paths].sort(), p => labels[p] || p);
 options("direction", [...directions].sort(), op => op);
 const declaredKinds = new Map();
@@ -201,7 +202,7 @@ function renderPage() {
   for (const {r, g, traffic, path} of filtered.slice(page * size, (page + 1) * size)) {
     const issuer = r.actor === "host" ? "Host" :
         r.actor === "dma"             ? "Core " + r.core + " / DMA · PE " + r.pe :
-                                        "Core " + r.core + " / PE " + r.pe;
+                                        "Core " + r.core + " / " + laneName(r);
     const bounds = "0x" + g.low.toString(16) + " – 0x" + g.high.toString(16);
     const operation = r.runtime ? (r.actor === "host" ? "Deploy" : "Operand") :
         g.footprint_source === "semantic" ? g.operation + " · logical" : g.operation;
@@ -252,7 +253,7 @@ function renderCores(records, selectedCore) {
       bar.append(seg);
     }
     b.title = c.unknown ?
-        "PE data bytes unavailable" :
+        "Kernel data bytes unavailable" :
         ["local", "remote", "global"].map(p => labels[p] + " " + integer(c[p]) + " B").join(" · ");
     b.onclick = () => {
       byId("core").value = selectedCore === String(id) ? "" : String(id);
@@ -265,10 +266,11 @@ function renderCores(records, selectedCore) {
 }
 function filter() {
   const selected = Object.fromEntries(
-      ["traffic", "task", "core", "pe", "path", "direction", "kind"].map(id => [id, byId(id).value]));
+      ["traffic", "task", "core", "lane", "path", "direction", "kind"].map(id => [id, byId(id).value]));
   filtered = flat.filter(
-      ({r, g, traffic, path}) => ["task", "core", "pe"].every(
+      ({r, g, traffic, path}) => ["task", "core"].every(
                       k => selected[k] === "" || String(r[k]) === selected[k]) &&
+          (!selected.lane || selected.lane === laneName(r)) &&
           (!selected.traffic || selected.traffic === traffic) && (!selected.path || selected.path === path) &&
           (!selected.direction || selected.direction === g.direction) &&
           (!selected.kind || selected.kind === kind(g)));
@@ -286,8 +288,8 @@ function filter() {
     addRow(totals, [t.traffic, labels[t.path] || t.path, t.dir, integer(t.count), integer(t.bytes)]);
   byId("filter-info").textContent = selected.kind && declaredKinds.has(selected.kind) && !filtered.length ?
       "No complete observed range in this selection maps uniquely to the selected category. Mixed or partial ranges may still touch it." :
-      selected.task || selected.core || selected.pe ?
-      "Task filters exclude Runtime traffic and Host transfers. Host transfers have no issuing PE." :
+      selected.task || selected.core || selected.lane ?
+      "Task filters exclude Runtime traffic and Host transfers. Lane filters exclude Host transfers." :
       "Totals include every observation matching these filters.";
   const task = selected.task || sorted(taskIds)[0];
   const commands = [

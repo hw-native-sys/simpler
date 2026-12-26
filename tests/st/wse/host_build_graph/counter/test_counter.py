@@ -192,7 +192,7 @@ def test_counter_wait_timeout_and_close(tmp_path, st_platform):
         closed = [json.loads(line) for line in (tmp_path / "close/wse_events.jsonl").read_text().splitlines()][1:]
         assert len([e for e in closed if e["kind"] == 9]) == 1
         assert len([e for e in closed if e["kind"] == 8]) == DEFAULT_CORES
-        assert len([e for e in closed if e["kind"] == 7]) == DEFAULT_TOTAL_PES
+        assert sum(e["kind"] == 7 for e in closed) == DEFAULT_TOTAL_PES + DEFAULT_CORES
     finally:
         gate.release_probe()
         worker.close()

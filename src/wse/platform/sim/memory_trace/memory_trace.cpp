@@ -175,6 +175,15 @@ uint64_t now() {
     if (clock_gettime(CLOCK_MONOTONIC, &t)) fail("CLOCK_MONOTONIC unavailable");
     return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
+// SINGLE_THREAD kernels run on the Core executor. UINT32_MAX is not a physical PE.
+constexpr uintptr_t CORE_EXECUTOR_PE = UINT32_MAX;
+bool physical_pe(uintptr_t pe) { return pe < wse::PE_PER_CORE; }
+bool valid_issuer_pe(uintptr_t pe) { return physical_pe(pe) || pe == CORE_EXECUTOR_PE; }
+const char *pe_id_json(uintptr_t pe, char (&buf)[16]) {
+    if (pe == CORE_EXECUTOR_PE) return "null";
+    dr_snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(pe));
+    return buf;
+}
 void open_capture(void *wrap, void **) {
     Lock lock;
     const auto pid = dr_get_process_id();
@@ -319,21 +328,21 @@ void copy(void *wrap, void **) {
 void scope_event(const Lane &who, const char *name) {
     Lock lock;
     constexpr auto format =
-        "{\"kind\":\"%s\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"task_id\":%llu,\"block_idx\":%llu,"
+        "{\"kind\":\"%s\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%s,\"task_id\":%llu,\"block_idx\":%llu,"
         "\"monotonic_ns\":%llu}\n";
     const auto stamp = now();
-    emit(format, name, who.owner, who.core, who.pe, who.task, who.block, stamp);
+    char pe[16];
+    emit(format, name, who.owner, who.core, pe_id_json(who.pe, pe), who.task, who.block, stamp);
 }
-// A physical PE owns its window snapshot for the entire calendar, including
-// argument preparation and retirement outside any application kernel.
-void begin_execution(void *wrap, void **data) {
-    if (tls().lane) fail("nested PE execution");
-    const auto worker = static_cast<uint32_t>(arg(wrap, 1));
-    auto *state = new (dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane)))
-        Lane{0, worker / wse::PE_PER_CORE, worker % wse::PE_PER_CORE};
+// Each PE worker or Core executor owns its window snapshot for the entire run,
+// including argument preparation and retirement outside any application kernel.
+void start_lane(void *wrap, void **data, uintptr_t core, uintptr_t pe) {
+    if (tls().lane) fail("nested kernel execution");
+    if (!valid_issuer_pe(pe)) fail("invalid kernel issuer PE");
+    auto *state = new (dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane))) Lane{0, core, pe};
     {
         Lock lock;
-        if (session->windows.empty()) fail("PE execution without Worker windows");
+        if (session->windows.empty()) fail("kernel execution without Worker windows");
         state->owner = session->windows.front().owner;
         if (session->memory) state->windows = session->windows;
         else
@@ -359,11 +368,19 @@ void begin_execution(void *wrap, void **data) {
     local.payload_chunks = 0;
     *data = state;
 }
+void begin_execution(void *wrap, void **data) {
+    const auto worker = static_cast<uint32_t>(arg(wrap, 1));
+    start_lane(wrap, data, worker / wse::PE_PER_CORE, worker % wse::PE_PER_CORE);
+}
+void begin_core_execution(void *wrap, void **data) {
+    start_lane(wrap, data, static_cast<uint32_t>(arg(wrap, 1)), CORE_EXECUTOR_PE);
+}
 void enter(void *wrap, void **data) {
     auto *state = tls().lane;
+    const auto pe = uint32_t(arg(wrap, 2));
     if (!state || state->in_kernel || state->owner != arg(wrap, 0) || state->core != uint32_t(arg(wrap, 1)) ||
-        state->pe != uint32_t(arg(wrap, 2)))
-        fail("inconsistent PE kernel invocation");
+        state->pe != pe || !valid_issuer_pe(pe))
+        fail("inconsistent kernel invocation");
     if (session->memory) {
         auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
         if (!module || !dr_get_proc_address(module->handle, "wse_pto_transfer_probe"))
@@ -568,11 +585,12 @@ void tile_end(void *, void **) {
     const bool arguments = tile.layout.rows || !tile.indexed.empty();
     if (arguments || !tile.coverage.empty() || !session->remote_only || session->sync) {
         ++who->tile_records;
+        char pe[16];
         emit(
             *who,
-            "{\"kind\":\"pto\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+            "{\"kind\":\"pto\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%s,"
             "\"monotonic_ns\":%llu,\"end_ns\":%llu,\"op\":\"%s\"",
-            who->owner, who->core, who->pe, tile.begin, now(), tile.opcode
+            who->owner, who->core, pe_id_json(who->pe, pe), tile.begin, now(), tile.opcode
         );
         if (arguments) emit_arguments(*who);
         else emit_groups(*who);
@@ -624,6 +642,7 @@ void dispatch_complete(void *wrap, void **) {
 void dma_complete(void *wrap, void **) {
     Lock lock;
     if (session->windows.empty() || tls().lane) fail("DMA completion outside an engine thread with live SRAM");
+    if (!physical_pe(arg(wrap, 1))) fail("DMA completion requires a physical PE issuer");
     ++session->dma_records;
     emit(
         "{\"kind\":\"dma\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"request_id\":%llu,"
@@ -666,7 +685,8 @@ void module_load(void *, const module_data_t *module, bool) {
     const char *soname = dr_module_preferred_name(module);
     if (!soname || (std::strcmp(soname, "libhost_runtime.so") && std::strcmp(soname, "libaicore_kernel.so"))) return;
     const bool has_host = dr_get_proc_address(module->handle, "get_fixed_memory_window_ctx") != nullptr;
-    const bool has_executor = dr_get_proc_address(module->handle, "wse_execute_pe") != nullptr;
+    const bool has_executor = dr_get_proc_address(module->handle, "wse_execute_pe") != nullptr ||
+                              dr_get_proc_address(module->handle, "wse_execute_core") != nullptr;
     struct Probe {
         const char *symbol;
         void (*pre)(void *, void **);
@@ -679,14 +699,16 @@ void module_load(void *, const module_data_t *module, bool) {
           Probe{"wse_memory_close", close_window, nullptr}, Probe{"wse_memory_copy", copy, nullptr},
           Probe{"wse_memory_dma", dma_complete, nullptr}, Probe{"wse_memory_register_kernel", register_kernel, nullptr},
           Probe{"wse_memory_deploy", deploy, nullptr}, Probe{"wse_execute_pe", begin_execution, end_execution},
-          Probe{"wse_invoke_pe_kernel", enter, leave}, Probe{"wse_copy_local_rows", begin_copy, finish_copy},
+          Probe{"wse_execute_core", begin_core_execution, end_execution}, Probe{"wse_invoke_pe_kernel", enter, leave},
+          Probe{"wse_copy_local_rows", begin_copy, finish_copy},
           Probe{"wse_memory_dispatch", dispatch_complete, nullptr}}) {
         if (!session->memory && (probe.pre == copy || probe.pre == begin_copy || probe.pre == deploy ||
                                  probe.pre == dma_complete || probe.pre == register_kernel))
             continue;
         auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
-        const bool required =
-            (probe.pre == enter || probe.pre == begin_copy || probe.pre == begin_execution) ? has_executor : has_host;
+        const bool executor_probe = probe.pre == enter || probe.pre == begin_copy || probe.pre == begin_execution ||
+                                    probe.pre == begin_core_execution;
+        const bool required = executor_probe ? has_executor : has_host;
         if (!pc && required) fail(probe.symbol);
         if (pc && !drwrap_wrap(pc, probe.pre, probe.post)) fail("cannot attach WSE trace boundary", pc);
     }
@@ -742,12 +764,13 @@ void record(
     // Keep these accesses out of the transfer's application footprint.
     if (runtime) {
         ++who.runtime_records;
+        char pe[16];
         emit(
             who,
-            "{\"kind\":\"runtime\",\"actor\":\"pe\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+            "{\"kind\":\"runtime\",\"actor\":\"pe\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%s,"
             "\"op\":\"%s\",\"addr\":%llu,\"bytes\":%u,\"pc\":%llu,\"monotonic_ns\":%llu}\n",
-            who.owner, who.core, who.pe, write ? "write" : "read", address, bytes, reinterpret_cast<uintptr_t>(pc),
-            now()
+            who.owner, who.core, pe_id_json(who.pe, pe), write ? "write" : "read", address, bytes,
+            reinterpret_cast<uintptr_t>(pc), now()
         );
         return;
     }
@@ -760,13 +783,14 @@ void record(
         if (session->detail != TileDetail::OPERANDS) return;
     }
     ++who.pe_records;
+    char pe[16];
     emit(
         who,
-        "{\"kind\":\"pe\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+        "{\"kind\":\"pe\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%s,"
         "\"op\":\"%s\",\"addr\":%llu,\"bytes\":%u,\"pc\":%llu,\"monotonic_ns\":%llu,"
         "\"instruction\":\"%s\"",
-        who.owner, who.core, who.pe, write ? "write" : "read", address, bytes, reinterpret_cast<uintptr_t>(pc), now(),
-        scalar ? "scalar" : "operand"
+        who.owner, who.core, pe_id_json(who.pe, pe), write ? "write" : "read", address, bytes,
+        reinterpret_cast<uintptr_t>(pc), now(), scalar ? "scalar" : "operand"
     );
     mark_transfer(who);
     emit(who, "}\n");
@@ -818,12 +842,13 @@ void word_complete() {
     ++who.sync_records;
     const char *order =
         a.acquire ? (a.release && success ? "acq_rel" : "acquire") : (a.release && success ? "release" : "relaxed");
+    char pe[16];
     emit(
         who,
-        "{\"kind\":\"sync\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+        "{\"kind\":\"sync\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%s,"
         "\"op\":\"%s\",\"addr\":%llu,\"bytes\":%u,\"pc\":%llu,\"monotonic_ns\":%llu,\"end_ns\":%llu,"
         "\"order\":\"%s\"",
-        who.owner, who.core, who.pe, load ? "read" : (store ? "write" : "rmw"), a.address, a.width,
+        who.owner, who.core, pe_id_json(who.pe, pe), load ? "read" : (store ? "write" : "rmw"), a.address, a.width,
         reinterpret_cast<uintptr_t>(a.pc), a.begin, now(), order
     );
     mark_transfer(who);

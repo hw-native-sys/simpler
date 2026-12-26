@@ -210,23 +210,39 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
     assert result.stdout.splitlines() == [
         "explicit_core_0 accepted",
         "truncated_descriptor rejected",
-        "wrong_calendar_pe rejected",
-        "invalid_block_row_index rejected",
-        "truncated_pe_rows rejected",
+        "truncated_calendar_rows rejected",
         "wrong_calendar_core rejected",
+        "invalid_block_row_index rejected",
+        "overflow_tick rejected",
+        "missing_calendar_row rejected",
+        "calendar_index_overrun rejected",
         "idle_core_0_at_limit accepted",
         "active_core_0_over_limit rejected",
         "missing_placement rejected",
+        "invalid_mode rejected",
+        "single_thread_with_pe_threads rejected",
+        "single_thread_zero_pe accepted",
+        "single_thread_named_pe rejected",
+        "single_thread_group rejected",
+        "multi_thread_zero_participants rejected",
+        "duplicate_pe rejected",
+        "pe_out_of_range rejected",
         "synchronous_pair accepted",
-        "wrong_block_row rejected",
+        "duplicate_block_row rejected",
+        "sync_start_same_core rejected",
         "split_sync_ticks rejected",
+        "single_thread_sync_start rejected",
+        "premature_after_control rejected",
     ], result.stderr
     assert "core=0 section=block_queue" in result.stderr
+    assert "invalid WSE calendar Block task=0 block=1 core=0 tick=0" in result.stderr
+    assert "duplicate WSE calendar Block task=0 block=0 core=0 tick=1" in result.stderr
 
 
 def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_platform):
     busy_pe = (2, 3)
-    peers = [(2, 2), (114, 2), (114, 3)]
+    peers = [(114, 2), (114, 3)]
+    participants = [(2, 2), busy_pe, *peers]
     probe = build_pe_probe(
         tmp_path,
         st_platform,
@@ -234,37 +250,63 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
         ["src/wse/runtime/host_build_graph/pe", "src/common/platform/sim/sim_context", "src/wse/platform/sim/host"],
         with_host=True,
     )
-    for mode in ("independent", "sync_start", "fail", "cancel"):
+    for mode in ("independent", "sync_start", "fail", "core_fail", "cancel"):
         output = tmp_path / mode
         output.mkdir()
         subprocess.run([str(probe), mode, str(output)], check=True, timeout=20)
-        if mode in ("fail", "cancel"):
+        if mode in ("fail", "core_fail", "cancel"):
             assert not (output / "chip_swimlane_records.json").exists()
             continue
         trace = convert_swimlane(output)["traceEvents"]
         (busy,) = [event for event in trace if event.get("name") == "SS · T0" and event["ph"] == "X"]
         assert (busy["args"]["core_id"], busy["args"]["pe_id"]) == busy_pe
         starts = [event for event in trace if event["ph"] == "X" and event["name"] == "Group · T1"]
-        assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in starts) == sorted([busy_pe, *peers])
+        assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in starts) == participants
         group_waits = [
             e for e in trace if e.get("cat") == "wse.scheduler.detail" and e["name"] == "Wait for Group start"
         ]
         if mode == "sync_start":
-            assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in group_waits) == peers
+            records = json.loads((output / "chip_swimlane_records.json").read_text())["pe_records"]
+            dispatches = {r["core_id"]: r for r in records if r["kind"] == "DISPATCH" and r["task_id"] == 1}
+            for row in records:
+                if row["kind"] not in {"INPUTS_READY", "GROUP_START_READY", "WAIT_GROUP_START"}:
+                    continue
+                dispatch = dispatches[row["core_id"]]
+                assert row["generation"] == dispatch["generation"] > 0
+                assert row["tick"] == dispatch["tick"] == 1
+                assert row["participants"] == dispatch["participants"] == 2
+                assert row["rank"] == row["pe_id"] - 2
+            waiting = {(e["args"]["core_id"], e["args"]["pe_id"]) for e in group_waits}
+            assert len(waiting) == 3 and set(peers) <= waiting
             assert all(e["dur"] > 0 for e in group_waits)
             arrivals = sorted(
                 (e for e in trace if e["ph"] == "i" and e["name"] == "Inputs satisfied" and e["args"]["task"] == 1),
                 key=lambda e: e["args"]["seq"],
             )
             assert len(arrivals) == 4
-            assert arrivals[-2]["args"]["seq"] < busy["args"]["end_seq"] < arrivals[-1]["args"]["seq"]
+            assert arrivals[1]["args"]["seq"] < busy["args"]["end_seq"] < arrivals[2]["args"]["seq"]
             (release,) = [e for e in trace if e["ph"] == "i" and e["name"] == "Group start condition satisfied"]
-            assert (release["args"]["core_id"], release["args"]["pe_id"]) == busy_pe
+            assert release["args"]["core_id"] == 2
+            assert release["args"]["pe_id"] == arrivals[-1]["args"]["pe_id"]
             assert arrivals[-1]["args"]["seq"] < release["args"]["seq"] < min(e["args"]["seq"] for e in starts)
         else:
             assert not group_waits
             early = [e for e in starts if e["args"]["end_seq"] < busy["args"]["end_seq"]]
             assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in early) == peers
+
+    for slow_pe in range(4):
+        output = tmp_path / f"slow{slow_pe}"
+        output.mkdir()
+        subprocess.run([str(probe), output.name, str(output)], check=True, timeout=20)
+        records = json.loads((output / "chip_swimlane_records.json").read_text())["pe_records"]
+        first = [r for r in records if r["task_id"] == 0]
+        returns = [r for r in first if r["kind"] == "WORKER_RETURN"]
+        assert sorted(r["pe_id"] for r in returns) == list(range(4))
+        last = max(returns, key=lambda r: r["seq"])
+        assert last["pe_id"] == slow_pe
+        (done,) = [r["seq"] for r in first if r["kind"] == "TASK_DONE"]
+        (dispatch,) = [r["seq"] for r in records if r["task_id"] == 1 and r["core_id"] == 2 and r["kind"] == "DISPATCH"]
+        assert last["seq"] < done < dispatch
 
     output = tmp_path / "predecessor"
     output.mkdir()
@@ -273,17 +315,17 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
     (published,) = [r["monotonic_ns"] for r in records if r["kind"] == "TASK_DONE" and r["task_id"] == 0]
     group = [r for r in records if r["task_id"] == 1]
     waits = [r for r in group if r["kind"] == "WAIT_PREDECESSORS"]
-    assert {(r["core_id"], r["pe_id"]) for r in waits} == set(peers)
-    # Timed waits alternate with unlocked acquire checks. The producer
-    # can finish during either phase, before the consumer becomes ready.
+    assert {(r["core_id"], r["pe_id"]) for r in waits} == {(114, None)}
+    # The probe holds the producer until a second check without a scheduler notification.
+    assert sum(r["kind"] == "CHECK_PREDECESSORS" and r["core_id"] == 114 for r in group) >= 2
     blocked = {
         (r["core_id"], r["pe_id"])
         for r in group
         if r["kind"] in ("WAIT_PREDECESSORS", "CHECK_PREDECESSORS")
         and r["monotonic_ns"] <= published <= r["monotonic_ns"] + r["duration_ns"]
     }
-    assert blocked == set(peers)
+    assert blocked == {(114, None)}
     assert all(r["monotonic_ns"] <= published for r in waits)
     ready = [r for r in group if r["kind"] == "READY"]
-    assert sorted((r["core_id"], r["pe_id"]) for r in ready) == sorted([busy_pe, *peers])
+    assert sorted((r["core_id"], r["pe_id"]) for r in ready) == [(2, None), (114, None)]
     assert all(r["monotonic_ns"] >= published for r in ready)

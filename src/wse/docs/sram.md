@@ -262,8 +262,8 @@ reserved all remaining SRAM cannot also allocate a separate pool there.
 
 At swimlane level 2 or higher, each remote transfer has a single visibility
 event on the destination Core's Receiver track. Each source DMA engine
-links its final payload write to that event, which then links to the PEs
-that consume the data. In the five-task example, four requests share one
+links its final payload write to that event, which then links to the Core
+executor that dispatches the consumer. In the five-task example, four requests share one
 1024-byte threshold and another request satisfies a 2048-byte threshold.
 Only PEs 2 and 3 run the consumer. Source ticket release is a separate event.
 
@@ -360,15 +360,14 @@ for another round. Each submission initializes its own counters.
 With the default `DepMode::AUTO`, the same helper submits an ordinary DMA
 and readers wait for writer completion. In either mode explicit controls
 and other ordinary dependencies still apply. The Calendar orders the
-writer before readers. A blocked PE cannot skip to a later row. An early
+writer before readers. A blocked Core cannot skip to a later row. An early
 arrival permits reads only. Buffer and Group reuse still require completion.
 
-The PE rows in `calendar.json` report `tensor_waits` separately from task
+The Block rows under `cores` in `calendar.json` report `tensor_waits` separately from task
 completion waits and managed communication arrivals. The
 [notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
 covers independent writers of two halves, whole and partial reads, and
 a producer with both ordinary and data-driven outputs.
-Rebuild WSE orchestration libraries for ABI v5.
 
 ### Initialize local SRAM before submission
 
@@ -641,21 +640,24 @@ registries. The kernel and calendar sync areas are zero on Worker initialization
 persist across submissions. Kernels may reuse their offsets after consumers
 finish, or after an explicit acknowledgment. Once the preceding execution
 drains, the Host binds a calendar word to its current value plus the number
-of required publications. Every participating PE compares against that bound
+of required publications. Each consuming Core compares against that bound
 target, including when the 32-bit count wraps.
 
 ## Runtime reservation
 
-Each Core stores its own `core_control` record. An idle Core needs only this
-record, which holds the four PE calendar cursors. A Core with work also stores
-its Block records in `block_queue`, the per-PE row indices in `pe_calendar`, the `local_task` record
+Each Core stores its own `core_control` record with one cursor and row count,
+and its DMA descriptors. A Core with work also stores
+its Block records in `block_queue`, the `local_task` record
 for each distinct task it executes, and that task's `dependencies`. Each Block's
-Tensor and scalar descriptors reside with the Core that executes it. Task
-records contain references to their predecessors' completion signals.
+Tensor and scalar descriptors reside with the Core that executes it. When
+`block_args` is empty, the invocation arguments are relocated once per Task
+and Core and shared read-only by its Blocks. Explicit per-Block descriptors
+remain independent. Task records reference predecessor completion signals.
 
-Calendar completion and Block joins use words in the chip-shared
-runtime sync range. Participating PEs independently read or update their
-assigned words. Runtime `sync_start`, in-kernel Block barriers and explicit
+Core executors publish one contribution per retired Block to the task's
+completion word in the chip-shared runtime sync range when one is allocated.
+Worker return counts and wakeups live in the simulator, outside SRAM.
+Runtime `sync_start`, in-kernel Block barriers and explicit
 Device Groups share a reusable per-member epoch protocol; callers do not allocate
 a sync word per barrier round. The start cohort includes all selected PEs across
 the task's placed Blocks and does not consume a public Group ID. Kernel authors can publish a value in the application sync
@@ -705,7 +707,7 @@ Both use offsets from the same Core base.
 | Data | What the collector records | Where to inspect it |
 | ---- | -------------------------- | ------------------- |
 | Application | Host copies, DMA payloads, PTO transfers and C++ operands. Local and remote refer to the issuing Core. GM has its own category. | `accesses`, application replay and the issuing PE or DMA lane |
-| Runtime | One Host deployment per published section, then actual PE reads and writes to the reserve throughout calendar execution, including descriptors read inside a kernel. | `runtime_accesses`, Runtime section totals and the WSE Runtime tracks |
+| Runtime | One Host deployment per published section, then Core executor and PE accesses to the reserve, including descriptors read inside a kernel. | `runtime_accesses`, Runtime section totals and the WSE Runtime tracks |
 | Synchronization | Calendar words at chip levels 2 and above. The Sync switch adds application sync words and startup, Block and Group barriers. | Calendar records and sync tracks, excluded from both memory totals |
 
 A Host deployment counts the payload once when preparation succeeds. Its timestamp
@@ -714,7 +716,8 @@ kernel or follow the last one. Even an idle PE can read its Core control record.
 Compare a Runtime section's offset and size with `wse_sram.json`. The application's
 `remote_bytes` and annotation checks exclude all Runtime traffic.
 
-At calendar entry each PE snapshots the registered address windows. For fixed-width
+At calendar entry each executor and PE snapshots the registered address windows.
+The executor has a Core ID and a null `pe_id`, distinct from physical PE 0. For fixed-width
 loads and stores up to 64 bytes, the collector can skip the callback when the
 entire operand falls outside the span of those windows. Potential hits, including
 accesses across a boundary, still undergo exact window checks. Atomic and

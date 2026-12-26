@@ -19,6 +19,9 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler_setup import environment
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
+PAGE_BYTES = os.sysconf("SC_PAGE_SIZE")
+PAGE_WORDS = PAGE_BYTES // 4
+
 
 @dataclass
 class Binding:
@@ -43,19 +46,19 @@ def register(worker, platform):
 
 
 def prepare(worker, inputs, devices):
-    page = os.sysconf("SC_PAGE_SIZE")
-    if page != 4096 or inputs.shape != (1024,) or inputs.dtype != "int32":
-        raise ValueError("this page-reader fixture requires 1024 int32 values and 4096-byte pages")
+    page = PAGE_BYTES
+    if inputs.shape != (PAGE_WORDS,) or inputs.dtype != "int32" or PAGE_WORDS % 128:
+        raise ValueError("the page reader requires one page of complete 128-word int32 tiles")
     memory = worker.device_memory(worker_id=1)
     source = memory.get_base_addr(memory="global") + 2 * page
     target = worker.device_memory(worker_id=2)
-    output = target.alloc_local((6,), shape=(1024,), dtype=DataType.INT32)[0]
+    output = target.alloc_local((6,), shape=inputs.shape, dtype=DataType.INT32)[0]
     observation = target.alloc_local((6,), shape=(4,), dtype=DataType.UINT64)[0]
     host = worker.create_buffer(page)
     try:
-        host.shm.buf[:] = inputs.tobytes()
+        host.host_view()[:] = inputs.tobytes()
         worker.copy_to(source, host)
-        host.shm.buf[:] = bytes([0xA5]) * page
+        host.host_view()[:] = bytes([0xA5]) * page
         worker.copy_to(output, host)
     finally:
         worker.release_buffer(host)
@@ -63,10 +66,10 @@ def prepare(worker, inputs, devices):
     return Binding(source, output, observation, devices[1] // config["hardware"]["devices_per_gm_domain"], 2 * page)
 
 
-def arguments(binding, alias, mode):
+def arguments(binding, alias, mode, *, words=PAGE_WORDS):
     args = TaskArgs()
-    args.add_tensor(alias.tensor(shapes=(1024,), dtype=DataType.INT32), TensorArgType.INPUT)
-    args.add_tensor(binding.output.tensor(shapes=(1024,), dtype=DataType.INT32), TensorArgType.INOUT)
+    args.add_tensor(alias.tensor(shapes=(words,), dtype=DataType.INT32), TensorArgType.INPUT)
+    args.add_tensor(binding.output.tensor(shapes=(words,), dtype=DataType.INT32), TensorArgType.INOUT)
     args.add_tensor(binding.observation.tensor(shapes=(4,), dtype=DataType.UINT64), TensorArgType.INOUT)
     args.add_scalar(mode)
     args.add_scalar(binding.domain_id)
@@ -80,7 +83,7 @@ def submit(worker, entry, binding, config, *, mode=0):
             name="kv",
             members=[1, 2],
             bindings={
-                "kv": {"source": binding.source.tensor(shapes=(1024,), dtype=DataType.INT32), "reader_ranks": [1]}
+                "kv": {"source": binding.source.tensor(shapes=(PAGE_WORDS,), dtype=DataType.INT32), "reader_ranks": [1]}
             },
             retain_after_run=True,
         )

@@ -18,9 +18,15 @@
 
 // Hold Core 6 before it dequeues the transfer. A compiler can inline memcpy.
 // Both Device processes inherit the gate, so leave its release byte readable.
+#ifdef __APPLE__
+static int gate_setname(const char *name) {
+    const auto status = pthread_setname_np(name);
+    const auto thread = pthread_self();
+#else
 extern "C" int pthread_setname_np(pthread_t thread, const char *name) noexcept {
     static auto set_name = reinterpret_cast<decltype(&pthread_setname_np)>(dlsym(RTLD_NEXT, "pthread_setname_np"));
     const auto status = set_name(thread, name);
+#endif
     const auto *gate = std::getenv("SIMPLER_DMA_TEST_GATE_FD");
     if (gate && pthread_equal(thread, pthread_self()) && std::strcmp(name, "wse-dma-6") == 0) {
         pollfd fd{std::atoi(gate), POLLIN, 0};
@@ -28,6 +34,13 @@ extern "C" int pthread_setname_np(pthread_t thread, const char *name) noexcept {
     }
     return status;
 }
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose,interposing"))) const struct {
+    const void *replacement;
+    const void *original;
+} gate_binding = {reinterpret_cast<const void *>(gate_setname), reinterpret_cast<const void *>(pthread_setname_np)};
+#endif
 
 // Announce only after the native engine has accepted the request.
 extern "C" void wse_dma_submitted(bool complete) {

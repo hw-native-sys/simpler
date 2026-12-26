@@ -194,7 +194,9 @@ def _member_errors(arrival, release, kernel, last):
 def _match_kernels(kernels, observed, chip, issues):
     observed_by_pe = defaultdict(list)
     for key, begin, end in observed:
-        observed_by_pe[key].append((begin, end))
+        # Core executor intervals have no physical PE and emit no barrier boundaries.
+        if key[3] is not None:
+            observed_by_pe[key].append((begin, end))
     for intervals in observed_by_pe.values():
         intervals.sort()
     seen = set()
@@ -215,7 +217,7 @@ def _match_kernels(kernels, observed, chip, issues):
                 continue
         issues.append({"status": "mismatched", "message": f"barrier kernel does not match observed execution: {key}"})
         del kernels[key]
-    missing = len(observed) - len(seen)
+    missing = sum(len(intervals) for intervals in observed_by_pe.values()) - len(seen)
     if missing:
         issues.append({"status": "incomplete", "message": f"missing barrier evidence for {missing} observed kernels"})
 

@@ -349,7 +349,8 @@ def append_kernel_sync(trace, joined):
                 for k, v in r.items()
                 if k not in ("monotonic_ns", "end_ns")
             }
-            endpoint = {"pid": lv, "tid": tids[f"Core {core} / PE {pe}"], "ts": (r["monotonic_ns"] - origin) / 1000}
+            lane = f"Core {core} / Executor" if pe is None else f"Core {core} / PE {pe}"
+            endpoint = {"pid": lv, "tid": tids[lane], "ts": (r["monotonic_ns"] - origin) / 1000}
             events.append(
                 {
                     **endpoint,

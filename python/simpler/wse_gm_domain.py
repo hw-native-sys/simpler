@@ -36,6 +36,14 @@ def _control(worker, child, token, operation, source=0, offset=0, nbytes=0):
 def _reader_exited(worker, child):
     # Only these CPU-process mmap aliases are reclaimed by a confirmed process exit.
     pid = worker._chip_pids[child]
+    if not hasattr(os, "waitid"):
+        # Do not reap the Worker's child with waitpid. Until the PID is gone
+        # require an explicit unmap acknowledgement, even for a zombie.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
     try:
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:

@@ -12,7 +12,7 @@
 #include <cstdint>
 #include "common/hardware_spec.h"
 
-enum class WseSyncRole : uint32_t { COMPLETION, BLOCK_JOIN, PREDECESSOR };
+enum class WseSyncRole : uint32_t { COMPLETION = 0, PREDECESSOR = 2 };
 enum class WseSyncOperation : uint32_t { LOAD, STORE, ADD };
 
 struct WseSyncWord {
@@ -28,11 +28,15 @@ struct WseSyncRecord {
     WseSyncOperation operation;
 };
 
-// Called synchronously while the Host binds the PE calendars, before launch.
+struct WseEvent;
 struct WseCalendarBinding {
     wse::SramRegion memory;
     void *context;
+    // Host-only, called before launch.
     WseSyncWord (*assign)(void *, uint32_t task, uint32_t block, uint32_t increments, WseSyncRole role);
+    // Optional synchronous read-only observations. Must not block, retain the event or re-enter the runtime.
+    void *observer_context{};
+    void (*observe)(void *, const WseEvent &) noexcept {};
 };
 
 struct WseRun;

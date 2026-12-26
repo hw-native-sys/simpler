@@ -77,7 +77,7 @@ def run_domain_groups(output, physical, mode=0, monkeypatch=None, chip_level=2):
             payload, marker = gm + 4096, gm + 8192 + 64 * child
             buffer = worker.create_buffer(24)
             try:
-                buffer.shm.buf[:] = array("I", [0xA5000000 + child] * 6).tobytes()
+                buffer.shm.buf[: buffer.nbytes] = array("I", [0xA5000000 + child] * 6).tobytes()
                 worker.copy_to(marker, buffer)
             finally:
                 worker.release_buffer(buffer)
@@ -121,7 +121,7 @@ def run_domain_groups(output, physical, mode=0, monkeypatch=None, chip_level=2):
                     buffer = worker.create_buffer(24)
                     try:
                         worker.copy_from(buffer, marker)
-                        actual = array("I", bytes(buffer.shm.buf)).tolist()
+                        actual = array("I", bytes(buffer.shm.buf[: buffer.nbytes])).tolist()
                     finally:
                         worker.release_buffer(buffer)
                     assert actual[:2] == [42, 42]

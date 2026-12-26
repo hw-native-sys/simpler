@@ -7,7 +7,7 @@ reads back the layer residuals, KV appends, logits and selected token.
 
 ## Task calendar
 
-The full run submits 788 tasks and executes 12,281 PE calendar rows. Each
+The full run submits 788 tasks and makes 12,281 PE kernel calls. Each
 task has its own physical placement and calendar dependencies.
 
 | Stage | Tasks | Predecessors |
@@ -332,7 +332,8 @@ directory keeps `memory_access_records.jsonl` for other offline views.
 `memory_annotations.json` names the weight, activation, KV and synchronization
 ranges. `layout.json` describes weight placement and scratch fields, and
 `wse_sram.json` records the simulator windows and runtime reserves.
-`calendar.json` records the tasks and dependencies for each PE.
+In `calendar.json`, `cores[core]` lists one row per Block, with the task,
+its dependencies (`waits`) and the ordered PE assignment (`thread_pes`).
 
 For a diagnostic starting mid-layer, run the preceding stages with `--save-state`
 and pass that snapshot to `--state` on the next run.

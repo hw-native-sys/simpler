@@ -48,7 +48,13 @@ def _check_events(output):
     # The two readers of X are the local GEMM and F = 2→72.
     stage, a, b, local, publish, reverse, d, e, f, consume, downstream = range(11)
     calendar = json.loads((output / "calendar.json").read_text())
-    assert [row["task"] for row in calendar["pes"][6][0]] == [stage, a, local, publish, reverse]
+    assert [row["task"] for row in calendar["cores"][6] if 0 in row["thread_pes"]] == [
+        stage,
+        a,
+        local,
+        publish,
+        reverse,
+    ]
     expected = [[], [stage], [], [], [local], [b], [a], [d], [a, e], [a, e], [f]]
     assert [sorted(waits) for waits in calendar["waits"]] == expected
     report = json.loads((output / "wse_sram.json").read_text())

@@ -37,7 +37,8 @@ def _native_trace(capture):
     cores = max((w["core_id"] + 1 for w in capture["windows"] if w["memory"] == "local"), default=0)
     pes = 4
     lanes = {core: 5 + cores * pes + core for core, _ in dma}
-    events = _physical_tracks({1}, cores, pes, lanes)
+    executor_cores = {s["core_id"] for s in scopes if s["pe_id"] is None}
+    events = _physical_tracks({1}, cores, pes, lanes, {1: executor_cores})
     events[0]["args"]["name"] = "WSE observations"
     earliest = [s["begin_ns"] for s in scopes]
     earliest.extend(s["begin_ns"] for s in capture.get("local_copies", ()))

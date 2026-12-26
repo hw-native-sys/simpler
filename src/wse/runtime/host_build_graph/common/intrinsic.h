@@ -68,7 +68,7 @@ struct AsyncCtx {
 };
 
 /**
- * Per-block local context populated by the PE executor. Different blocks of the
+ * Per-invocation context populated by the executor. Different blocks of the
  * same task receive different block_idx values but the same block_num.
  *
  */
@@ -86,10 +86,19 @@ struct LocalContext {
     uint32_t output_mask{};
     // Indexed by the original tensor argument slot. Null on ordinary Blocks.
     const uint64_t *output_counters{};
+    int32_t core_id{-1};
+    int32_t kernel_error{};
 };
 
-static __aicore__ inline int32_t get_core_id(__gm__ int64_t *) { return get_core_id(); }
+static __aicore__ inline int32_t get_core_id(__gm__ int64_t *args) {
+    return reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX])->core_id;
+}
 static __aicore__ inline int32_t get_pe_id(__gm__ int64_t *) { return get_pe_id(); }
+
+static inline void report_kernel_error(int64_t *args, int32_t error) {
+    auto &status = reinterpret_cast<LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX])->kernel_error;
+    if (!status) status = error;
+}
 
 /**
  * Return the logical block index assigned to the current worker.

@@ -61,12 +61,16 @@ def audit_events(path, cores, blocks):
     assert max(e["seq"] for e in by_kind[5]) < by_kind[6][0]["seq"]
     assert by_kind[6][0]["seq"] < by_kind[10][0]["seq"]
     assert by_kind[10][0]["seq"] < min(e["seq"] for e in by_kind[7])
-    assert len(by_kind[7]) == DEFAULT_PES_PER_CORE * cores and len(by_kind[8]) == cores
+    assert len(by_kind[7]) == (DEFAULT_PES_PER_CORE + 1) * cores and len(by_kind[8]) == cores
+    assert {e["core"] for e in by_kind[7] if e["pe"] is None} == set(range(cores))
     assert max(e["seq"] for e in by_kind[8]) < by_kind[9][0]["seq"]
     if blocks >= cores:
         assert {e["core"] for e in by_kind[4]} == set(range(cores))
-        starts = {(e["block"], e["core"], e["pe"]) for e in events if e["kind"] == 16}
-        assert all((e["block"], e["core"], e["pe"]) in starts for e in by_kind[4])
+    starts = {(e["block"], e["core"], e["pe"]): e["seq"] for e in events if e["kind"] == 16}
+    assert len(starts) == blocks
+    for event in by_kind[4]:
+        assert event["pe"] == 0
+        assert event["seq"] < starts[event["block"], event["core"], event["pe"]]
 
 
 @pytest.mark.manual(["wsesim"])
@@ -193,7 +197,7 @@ def test_empty_graph_retires_all_members(tmp_path, st_platform):
         worker.run(handle, TaskArgs(), config)
         rows = [json.loads(line) for line in (tmp_path / "wse_events.jsonl").read_text().splitlines()]
         assert rows[0]["expected_tasks"] == 0
-        assert len([row for row in rows[1:] if row["kind"] == 7]) == DEFAULT_TOTAL_PES
+        assert sum(row["kind"] == 7 for row in rows[1:]) == DEFAULT_TOTAL_PES + DEFAULT_CORES
         assert not [row for row in rows[1:] if row["kind"] in (4, 5, 6)]
         assert len([row for row in rows[1:] if row["kind"] == 9]) == 1
         worker.unregister(handle)
@@ -223,7 +227,7 @@ def test_fixed_device_width_survives_reverse_wait(tmp_path, st_platform):
             rows = [json.loads(line) for line in (tmp_path / str(index) / "wse_events.jsonl").read_text().splitlines()]
             assert rows[0]["core_count"] == DEFAULT_CORES
             assert {row["core"] for row in rows[1:] if row["kind"] == 8} == set(range(DEFAULT_CORES))
-            assert sum(row["kind"] == 7 for row in rows[1:]) == DEFAULT_TOTAL_PES
+            assert sum(row["kind"] == 7 for row in rows[1:]) == DEFAULT_TOTAL_PES + DEFAULT_CORES
         worker.run(handle, TaskArgs())
         worker.unregister(handle)
     finally:

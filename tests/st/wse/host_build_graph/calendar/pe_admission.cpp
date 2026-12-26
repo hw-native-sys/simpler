@@ -10,7 +10,6 @@
  */
 #include "host_build_graph/host/calendar_sync_layout.h"
 #include <cstdio>
-#include <array>
 #include <string_view>
 #include "launch.h"
 #include "calendar_plan.h"
@@ -22,8 +21,6 @@ struct Wire {
     WseBlockPlan placements[2]{};
     uint32_t indices[3]{0, 1, 1};
     wse::CalendarRow rows[2]{{0, 0, 0}, {0, 1, 0}};
-    std::array<uint32_t, 9> pe_indices{0, 1, 1, 1, 1, 1, 1, 1, 1};
-    uint32_t pe_rows[2]{0, 1};
 };
 
 void kernel(int64_t *) {}
@@ -47,19 +44,16 @@ int main() {
     descriptor.calendar_core_count = 2;
     descriptor.calendar_indices_offset = offsetof(Wire, indices);
     descriptor.calendar_rows_offset = offsetof(Wire, rows);
-    descriptor.pe_calendar_indices_offset = offsetof(Wire, pe_indices);
-    descriptor.pe_calendar_rows_offset = offsetof(Wire, pe_rows);
-    descriptor.pe_calendar_row_count = 1;
     wire.node.entry = reinterpret_cast<uintptr_t>(kernel);
     wire.node.blocks = wire.node.block_plan_count = 1;
     wire.node.block_plans_offset = offsetof(Wire, placements);
+    wire.node.mode = WseKernelMode::MULTI_THREAD;
     wire.placements[0].core_id = 0;
     wire.placements[0].thread_num = 1;
 
     alignas(uint32_t) std::byte sync_storage[128]{};
     const uint64_t sync_base = reinterpret_cast<uintptr_t>(sync_storage);
     wse::SramRegion sync_region{sync_base, sizeof(sync_storage), sizeof(sync_storage), sync_base};
-    // Stop at the next validation step without dereferencing the test region table.
     const auto check_domain = [](size_t count, uint32_t width, bool fits) {
         WseGraphDescriptor invalid{};
         wse::SramRegion windows[36 * 9]{};
@@ -67,9 +61,10 @@ int main() {
         auto *run = wse_create_run_with_gm_windows(
             &invalid, 36, windows, count, width, nullptr, 0, nullptr, 0, error, sizeof(error)
         );
-        const std::string_view expected =
-            fits ? "WSE descriptor lacks per-PE calendar header" : "invalid WSE SRAM run descriptor";
-        return !run && error == expected;
+        const std::string_view message = error;
+        const bool rejected = !run && !message.empty();
+        const bool domain_error = message == "invalid WSE SRAM run descriptor";
+        return rejected && (fits ? !domain_error : domain_error);
     };
     if (!check_domain(252, 8, true) || !check_domain(288, 8, true) || !check_domain(324, 8, false) ||
         !check_domain(288, 4, false) || !check_domain(36, 0, false) || !check_domain(37, 8, false) ||
@@ -89,54 +84,82 @@ int main() {
         wse_destroy_run(run);
         return idle_usage;
     };
-    // A single-PE leaf needs neither a publication nor a join.
     sync_region.runtime_base = sync_region.base + sync_region.capacity;
     sync_region.reserve = 0;
     const uint64_t idle_usage = admit("explicit_core_0");
     sync_region.reserve = sync_region.capacity;
     sync_region.runtime_base = sync_region.base;
     descriptor.nodes_address =
-        reinterpret_cast<uintptr_t>(&wire) + offsetof(WseGraphDescriptor, pe_calendar_indices_offset);
+        reinterpret_cast<uintptr_t>(&wire) + offsetof(WseGraphDescriptor, calendar_indices_offset);
     admit("truncated_descriptor");
     descriptor.nodes_address = reinterpret_cast<uintptr_t>(&wire.node);
-    wire.pe_indices[1] = 0;  // Put the Block on PE 1 while its placement selects PE 0.
-    admit("wrong_calendar_pe");
-    wire.pe_indices[1] = 1;
-    wire.pe_rows[0] = UINT32_MAX;
-    admit("invalid_block_row_index");
-    wire.pe_rows[0] = 0;
-    descriptor.pe_calendar_rows_offset = sizeof(wire);
-    admit("truncated_pe_rows");
-    descriptor.pe_calendar_rows_offset = offsetof(Wire, pe_rows);
-    wire.indices[1] = 0;  // Move the calendar row to Core 1, keeping its explicit Core 0 placement.
+    descriptor.calendar_rows_offset = sizeof(wire);
+    admit("truncated_calendar_rows");
+    descriptor.calendar_rows_offset = offsetof(Wire, rows);
+    wire.indices[1] = 0;
     admit("wrong_calendar_core");
+    wire.indices[1] = 1;
+    wire.rows[0].block = 1;
+    admit("invalid_block_row_index");
+    wire.rows[0].block = 0;
+    wire.rows[0].tick = UINT32_MAX;
+    admit("overflow_tick");
+    wire.rows[0].tick = 0;
+    descriptor.calendar_row_count = 2;
+    admit("missing_calendar_row");
+    descriptor.calendar_row_count = 1;
+    wire.indices[2] = 2;
+    admit("calendar_index_overrun");
+    wire.indices[2] = 1;
 
-    // Core 0 can reserve just enough for its own control record while Core 1 runs the SS.
     const auto original = regions[0];
     regions[0].reserve = idle_usage;
     regions[0].runtime_base = original.base + original.capacity - idle_usage;
     wire.placements[0].core_id = 1;
-    wire.pe_indices = {0, 0, 0, 0, 0, 1, 1, 1, 1};
+    wire.indices[1] = 0;
     admit("idle_core_0_at_limit");
     wire.indices[1] = 1;
     wire.placements[0].core_id = 0;
-    wire.pe_indices = {0, 1, 1, 1, 1, 1, 1, 1, 1};
     admit("active_core_0_over_limit");
     regions[0] = original;
     wire.node.block_plan_count = 0;
     wire.node.block_plans_offset = 0;
     admit("missing_placement");
+    wire.node.block_plan_count = 1;
+    wire.node.block_plans_offset = offsetof(Wire, placements);
+
+    wire.node.mode = static_cast<WseKernelMode>(7);
+    admit("invalid_mode");
+    wire.node.mode = WseKernelMode::SINGLE_THREAD;
+    wire.placements[0].thread_num = 1;
+    admit("single_thread_with_pe_threads");
+    wire.placements[0].thread_num = 0;
+    admit("single_thread_zero_pe");
+    wire.placements[0].thread_pes[0] = 2;
+    admit("single_thread_named_pe");
+    wire.placements[0].thread_pes[0] = 0;
+    wire.node.group_count = 1;
+    admit("single_thread_group");
+    wire.node.group_count = 0;
+    wire.node.mode = WseKernelMode::MULTI_THREAD;
+    wire.placements[0].thread_num = 0;
+    admit("multi_thread_zero_participants");
+    wire.placements[0].thread_num = 2;
+    wire.placements[0].thread_pes[0] = 1;
+    wire.placements[0].thread_pes[1] = 1;
+    admit("duplicate_pe");
+    wire.placements[0].thread_pes[1] = 4;
+    admit("pe_out_of_range");
+    wire.placements[0].thread_num = 1;
+    wire.placements[0].thread_pes[0] = 0;
 
     descriptor.calendar_row_count = wire.indices[2] = 2;
-    descriptor.pe_calendar_row_count = 2;
-    wire.pe_indices = {0, 1, 1, 1, 1, 2, 2, 2, 2};
     wire.node.blocks = wire.node.block_plan_count = 2;
     wire.node.block_plans_offset = offsetof(Wire, placements);
     wire.placements[1].core_id = 1;
     wire.placements[1].thread_num = 1;
     wire.node.sync_start = 1;
     admit("synchronous_pair");
-    // The reusable start barrier needs no sync word; this pair needs only completion storage.
     sync_region.reserve = sizeof(uint32_t);
     sync_region.runtime_base = sync_region.base + sync_region.capacity - sync_region.reserve;
     std::vector<WseSyncWord> words;
@@ -160,15 +183,22 @@ int main() {
         return 1;
     sync_region.reserve = sync_region.capacity;
     sync_region.runtime_base = sync_region.base;
-    std::swap(wire.pe_rows[0], wire.pe_rows[1]);
-    admit("wrong_block_row");
-    std::swap(wire.pe_rows[0], wire.pe_rows[1]);
-    wire.rows[1].tick = 1;
+    wire.node.sync_start = 0;
+    wire.indices[1] = 2;
+    wire.placements[1].core_id = 0;
+    wire.rows[1] = {0, 0, 1};
+    admit("duplicate_block_row");
+    wire.rows[1] = {0, 1, 1};
+    wire.node.sync_start = 1;
+    admit("sync_start_same_core");
+    wire.indices[1] = 1;
+    wire.placements[1].core_id = 1;
     admit("split_sync_ticks");
+    wire.rows[1].tick = 0;
+    wire.node.mode = WseKernelMode::SINGLE_THREAD;
+    wire.placements[0].thread_num = wire.placements[1].thread_num = 0;
+    admit("single_thread_sync_start");
 
-    // Both synchronous tasks need the same two Cores in opposite placement order.
-    // A task-by-task choice must yield one common tick per pair and the same
-    // order on both Cores even with another ready SS on just one of the Cores.
     const std::vector<wse::CalendarTask> tasks_to_schedule{{{0}, {}}, {{1, 0}, {}, true}, {{0, 1}, {}, true}};
     wse::CoreCalendar calendar;
     if (!wse::build_core_calendar(tasks_to_schedule, 2, calendar) || calendar.indices != std::vector<uint32_t>{0, 3, 5})
@@ -178,18 +208,14 @@ int main() {
         const auto &right = calendar.rows[i + 2];
         if (left.task != i || right.task != i || left.tick != right.tick || left.block == right.block) return 1;
     }
-    const wse::CoreCalendar placed{{0, 2, 2}, {{0, 0, 0}, {1, 0, 1}}};
-    std::vector<std::vector<WseBlockPlan>> blocks(2, std::vector<WseBlockPlan>(1));
-    blocks[0][0].thread_num = 2;
-    blocks[0][0].thread_pes[0] = 3;
-    blocks[0][0].thread_pes[1] = 2;
-    blocks[1][0].thread_num = 1;
-    blocks[1][0].thread_pes[0] = 3;
-    wse::PeCalendar per_pe;
-    if (!wse::build_pe_calendar(placed, blocks, per_pe) ||
-        per_pe.indices != std::vector<uint32_t>{0, 0, 0, 1, 3, 3, 3, 3, 3} ||
-        per_pe.rows != std::vector<uint32_t>{0, 0, 1})
+    // A control has no row, but its successor must inherit the producer's finish tick.
+    const std::vector<wse::CalendarTask> chain{{{0}, {}}, {{}, {0}}, {{1}, {1}}};
+    const std::vector<std::vector<WseBlockPlan>> blocks{{{0, 1, {0}}}, {}, {{1, 1, {0}}}};
+    if (!wse::build_core_calendar(chain, 2, calendar) || !wse::validate_core_calendar(calendar, chain, blocks, 2))
         return 1;
-    blocks[0][0].thread_pes[1] = 3;
-    if (wse::build_pe_calendar(placed, blocks, per_pe)) return 1;
+    calendar.rows[1].tick = calendar.rows[0].tick;
+    std::printf(
+        "premature_after_control %s\n",
+        wse::validate_core_calendar(calendar, chain, blocks, 2) ? "accepted" : "rejected"
+    );
 }

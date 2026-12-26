@@ -187,7 +187,8 @@ def write(summary, directory, destination):
         for entry in entries:
             actor = "Host"
             if entry["actor"] == "pe":
-                actor = f"Core {entry['core_id']} / PE {entry['pe_id']}"
+                lane = "Executor" if entry["pe_id"] is None else f"PE {entry['pe_id']}"
+                actor = f"Core {entry['core_id']} / {lane}"
             elif entry["actor"] == "dma":
                 actor = f"Core {entry['core_id']} DMA (requested by PE {entry['pe_id']})"
             for op in ("read", "write"):
