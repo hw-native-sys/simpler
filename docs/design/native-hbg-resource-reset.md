@@ -50,9 +50,12 @@ pool stay read-only in the launch packet.
 For up to 65,535 ordinary Tensor pointers per launch, RTS fills the pointer
 slots in the packet's argument vectors. Above that limit AICPU builds
 the vectors in GM before START. This fallback and Graph shells require
-`CalendarTaskBinding` slots indexed by task ID. The Graph materializer binds
-child arguments in invocation storage. A fully relocated image without Graph
-shells needs only the shared header in its task workspace.
+`CalendarTaskBinding` slots indexed by task ID. On relocated launches without
+`args_dump`, each Graph invocation's materialization owner initializes its
+writable shell slot from the RTS packet record before localizing the instance.
+Fallback and `args_dump` launches bind shells eagerly before START. The Graph
+materializer binds child arguments in invocation storage. A fully relocated
+image without Graph shells needs only the shared header in its task workspace.
 
 Calendar placement is independent of the relocation count. For an eligible
 [static run](../../src/a5/runtime/host_build_graph/README.md#onboard-task-arguments-and-acl-graph-replay),

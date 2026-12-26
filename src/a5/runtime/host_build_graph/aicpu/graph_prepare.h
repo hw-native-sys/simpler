@@ -796,6 +796,47 @@ inline bool assemble_calendar_lane_cut_step(
 
 enum class CalendarPreparePhase { STARTUP, RUN };
 
+inline bool valid_packet_pool_span(
+    uintptr_t pool_base, uint64_t pool_bytes, const void *ptr, int32_t count, size_t elem_size, size_t alignment
+) {
+    if (count < 0) return false;
+    if (count == 0) return true;
+    if (ptr == nullptr) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr % alignment != 0 || addr < pool_base || addr - pool_base > pool_bytes) return false;
+    return static_cast<uint64_t>(count) <= (pool_bytes - (addr - pool_base)) / elem_size;
+}
+
+// bind_packet_arguments validates the task table before any owner starts.
+// Graph launches keep the calendar outside the packet, so the argument pools
+// occupy the bytes between the end of the table and sm_image_bytes.
+inline bool bind_relocated_graph_shell(
+    const Runtime *runtime, const ChipTaskStorage *initial, CalendarTaskBinding &binding, uint64_t shell_task_id
+) {
+    const auto &source = initial[shell_task_id];
+    cache_invalidate_range(&source, sizeof(source));
+    const auto &payload = source.payload;
+    if (source.slot.task_kind != TaskKind::GRAPH || payload.image_arguments != nullptr) return false;
+    const uint64_t task_bytes = static_cast<uint64_t>(runtime->dev.host_total_tasks) * sizeof(ChipTaskStorage);
+    const uintptr_t pool_base = reinterpret_cast<uintptr_t>(initial) + task_bytes;
+    const uint64_t pool_bytes = runtime->dev.sm_image_bytes - sizeof(SharedMemoryHeader) - task_bytes;
+    if (!valid_packet_pool_span(
+            pool_base, pool_bytes, payload.tensor_data(), payload.tensor_count, sizeof(simpler::hbg::Tensor),
+            alignof(simpler::hbg::Tensor)
+        ) ||
+        !valid_packet_pool_span(
+            pool_base, pool_bytes, payload.scalar_data(), payload.scalar_count, sizeof(uint64_t), alignof(uint64_t)
+        ))
+        return false;
+    if (payload.tensor_count != 0)
+        cache_invalidate_range(
+            payload.tensor_data(), static_cast<size_t>(payload.tensor_count) * sizeof(simpler::hbg::Tensor)
+        );
+    if (payload.scalar_count != 0)
+        cache_invalidate_range(payload.scalar_data(), static_cast<size_t>(payload.scalar_count) * sizeof(uint64_t));
+    return bind_calendar_launch_arguments(binding, source);
+}
+
 inline bool calendar_graph_prepare_step(
     Runtime *runtime, PercounterControl *control, int32_t thread, uint64_t *tasks_prepared,
     uint64_t *bytes_written = nullptr, CalendarPreparePhase phase = CalendarPreparePhase::RUN
@@ -886,10 +927,16 @@ inline bool calendar_graph_prepare_step(
         const auto *sm = static_cast<const SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
         const auto *initial = sm ? sm->tasks.initial_storage : nullptr;
         const uint64_t argument_base = control->argument_base_field ? reinterpret_cast<uint64_t>(initial) : 0;
-        auto &outer =
-            initial ? reinterpret_cast<CalendarTaskBinding *>(control->graph_storage_address)[inv.shell_task_id].graph :
-                      reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address)[inv.shell_task_id];
-        cache_invalidate_range(&outer, sizeof(outer));
+        auto *bindings = initial ? reinterpret_cast<CalendarTaskBinding *>(control->graph_storage_address) : nullptr;
+        const bool bind_shell = bindings && control->argument_base_field && !control->args_dump_offset;
+        if (bind_shell &&
+            !bind_relocated_graph_shell(runtime, initial, bindings[inv.shell_task_id], inv.shell_task_id)) {
+            calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return false;
+        }
+        auto &outer = bindings ? bindings[inv.shell_task_id].graph :
+                                 reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address)[inv.shell_task_id];
+        if (!bind_shell) cache_invalidate_range(&outer, sizeof(outer));
         const auto view = graph_image_view_for_reader(*runtime);
         auto *execution = graph_execution_localize(outer.slot, view, GraphArgumentStorage::KERNEL_ARGUMENTS);
         const auto *definition = percounter_region<PercounterGraphTemplate>(control, inv.template_offset);

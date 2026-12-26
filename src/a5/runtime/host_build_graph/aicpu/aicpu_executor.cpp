@@ -317,8 +317,9 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     (void)percounter_report_graph_prepare_error(progress, header);
 }
 
-// RTS has already relocated ordinary vectors. Only Graph shells, ArgsDump
-// references and packets beyond the RTS table limit need device binding.
+// RTS has already relocated ordinary vectors. Relocated Graph shells bind on
+// their materialization owner; ArgsDump references and launches beyond the RTS
+// table limit still bind eagerly before START.
 static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::PercounterControl *control) {
     using namespace simpler::percounter;
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
@@ -338,7 +339,7 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
         count > (bytes - sizeof(*header)) / sizeof(*tasks) ||
         control->graph_storage_address != reinterpret_cast<uint64_t>(header + 1))
         return false;
-    if (relocated && !control->graph_invocation_count && !control->args_dump_offset) return true;
+    if (relocated && !control->args_dump_offset) return true;
     auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
     cache_invalidate_range(tasks, bytes - sizeof(*header));
     for (uint64_t i = 0; i < count; ++i) {
