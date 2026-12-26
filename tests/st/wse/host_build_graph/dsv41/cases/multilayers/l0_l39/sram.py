@@ -60,8 +60,14 @@ def _resident(model):
         headers = {}
         for name, count, words in (("selection_fa", 80, 513), ("cand_pool", 120, 2049)):
             outputs = scan.outputs.get(name, {})
-            assert len(outputs) == (count if layer == 20 or (layer > 20 and name == "selection_fa") else 0)
+            assert len(outputs) == (count if layer == 20 or name == "selection_fa" else 0)
             for ep in outputs.values():
+                if layer < 20:
+                    # C2 replicas are Scan frame slices. Check ownership and bounds, but charge the frame once.
+                    frame, origin, _, _ = model.worker._fixed_allocations[ep.address.identity]
+                    assert origin == model.windows[ep.child * 30 + ep.core].identity
+                    assert 0 <= ep.address.base - frame.base <= frame.nbytes - ep.nbytes
+                    continue
                 headers[name, ep.address.base] = words * 4
                 yield name, ep, words * 4
         for region in scan.fixed_writes:

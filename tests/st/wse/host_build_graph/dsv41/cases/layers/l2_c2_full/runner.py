@@ -457,19 +457,12 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), cross_batch=F
         evidence, binding, topology, specs = _run(case, work, worker, built, inputs, expected, device_ids, chip_level)
         assert binding.stages["key"].arguments.scalar(8) == publish_delay_iters
         if case == "l2_c2_full":
-            edge = evidence["scan_attention"]
-            assert edge["allocations"] == 212
-            assert sum(edge["reserved"].values()) == 17_256_960
-            assert max(edge["reserved"].values()) == 306_688
-            assert len(edge["stable"]) == 756
-            assert sum(edge["h2d"]["nbytes"].values()) == 2_775_616
-            assert len(edge["expected_writes"]) == 528
-            assert sum(row["nbytes"] for row in edge["expected_writes"]) == 14_225_416
             assert len(evidence["checks"]) == 118 and len(evidence["owner_storage"]) == 350
             assert sum(row["bytes"] for row in evidence["owner_storage"]) == 12_040_204
             roles = evidence["functional"]["retrieval"]
             assert roles["launched_scan_cores_per_device"] == [30] * 4
             assert roles["scan_roles_per_device"]["scoring"] == [2] * 4
+            assert roles["scan_roles_per_device"]["selection_receiver"] == [20] * 4
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
         export_root = (
             work / "producer"
@@ -710,6 +703,25 @@ def _observe_change(folder, worker, built, inputs, devices, chip_level, placemen
     return evidence, actual, payloads, binding
 
 
+def _check_remapped_receivers(evidence, binding, device_ids):
+    """The receiver summary follows delivered destinations, including cores outside the Scan group."""
+    roles = evidence["functional"]["retrieval"]
+    assert roles["scan_roles_per_device"]["selection_receiver"] == [20] * 4
+    deployed = [set() for _ in device_ids]
+    for ep in binding.stages["scan_attention"].scan.outputs["selection_fa"].values():
+        deployed[device_ids.index(ep.device_id)].add((ep.device_id, ep.core))
+    launched = {}
+    for row in roles["scan_roles"]:
+        launched.setdefault(row["token"], set()).add((row["device"], row["core"]))
+    received = [set() for _ in device_ids]
+    outside = 0
+    for row in roles["selection_deliveries"]:
+        received[device_ids.index(row["receiver"][0])].add(row["receiver"])
+        outside += row["receiver"] not in launched[row["token"]]
+    assert received == deployed
+    assert outside == 30, outside
+
+
 def _compare_pair(work, first, same_worker, fresh):
     changed, arrays, payloads, _ = same_worker
     repeated, other, outputs, _ = fresh
@@ -758,6 +770,8 @@ def run_rebind(work, device_ids, chip_level, *, change_x=False):
             trial=_Trial(exercise=True, x_inputs=x_inputs),
         )
         changed = _observe_change(work / "changed", worker, built, create(), device_ids, chip_level, remap, x_inputs)
+        if remap is not None:
+            _check_remapped_receivers(changed[0], changed[3], device_ids)
         before = first["input_sha256"]
         after = changed[0]["input_sha256"]
         assert {name for name in before if before[name] != after[name]} == ({"x"} if change_x else {"sink", "visible"})

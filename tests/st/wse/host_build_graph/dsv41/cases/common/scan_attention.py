@@ -288,7 +288,18 @@ def _scratch(ledger, arena, base, capacity, local, merged):
     assert bins + 2048 + 512 == base + CAPACITY[capacity]
 
 
-def _scan_layout(ledger, arena, control, parts, table):
+def _selection_copy(ledger, arena, offset, replica):
+    if replica is None:
+        return offset
+    target, live = replica
+    assert _desc(target) == _desc(arena, offset, 2052)
+    assert target.address.identity == arena.address.identity
+    ledger.runtime(arena, offset, live)
+    assert ledger.static(arena, offset + live, 2052 - live, "padding") == b"\xff" * (2052 - live)
+    return offset + 2052
+
+
+def _scan_layout(ledger, arena, control, parts, table, replica):
     _, stripe, flags, _, a, b, n, k, N, first, words, _, _ = control[:13]
     merge, root = control[28:30]
     assert merge < 15 and root < 15
@@ -321,6 +332,7 @@ def _scan_layout(ledger, arena, control, parts, table):
     slot(26, header, 4)
     if stripe == root:
         ledger.static(arena, 128 + 4 * (N + 1), 4 * (512 - N), "padding")
+    cursor = _selection_copy(ledger, arena, cursor, replica)
     slot(13, 80 if n else 0, 8, "directory")
     slot(14, 2 * n, 2)
     if stripe != merge:
@@ -348,7 +360,7 @@ def _scan_layout(ledger, arena, control, parts, table):
     remote = sum(p[2] > 0 and i != merge for i, p in enumerate(parts))
     assert control[20] == (remote if stripe == merge else 0)
     slot(19, 40 * control[20], 8, "directory")
-    slot(21, 40 if stripe == merge and root != merge else 0, 8, "directory")
+    slot(21, 40 * (stripe == merge and root != merge) + 80 * bool(flags & 2048), 8, "directory")
     slot(22, 4 * total if stripe == merge else 0, 4)
     slot(23, 2 * total if stripe == merge else 0, 2)
     if stripe == merge:
@@ -372,7 +384,7 @@ def _scan_layout(ledger, arena, control, parts, table):
     assert cursor == arena.nbytes
 
 
-def _scan(binding, ledger, task, token, v, sites):
+def _scan(binding, ledger, task, token, v, sites, copies_by_site):
     worker = ledger.worker
     stage = binding.stages["retrieval"]
     projected = binding.scan_producer.index.scan_inputs
@@ -406,18 +418,20 @@ def _scan(binding, ledger, task, token, v, sites):
             empty_types = (DataType.UINT8, DataType.BFLOAT16, DataType.UINT32, DataType.INT32)
             for i, dtype in enumerate(empty_types, 1):
                 _tensor(task.tensor(base + i), dtype, (1,), same=arena.tensor())
-        size = 16 if arena.nbytes == 16 else 128
+        flags = struct.unpack("<I", _bytes(worker, arena, 8, 4))[0]
+        size = 128 if flags & (7 | 2048) else 16
         ledger.static(arena, 0, size, "control")
         c = struct.unpack("<4I" if size == 16 else "<32I", _bytes(worker, arena, 0, size))
         controls.append(c)
-        flags = c[2]
         assert (c[0], c[1], c[3]) == (token, s, v)
-        assert flags & ~487 == 0 and bool(flags & 1) == bool(parts[s][2])
+        assert flags & ~(487 | 2048) == 0 and bool(flags & 1) == bool(parts[s][2])
+        replica = copies_by_site.get((arena.child, core))
         assert bool(flags & 128) == ((arena.child, core) in replicas)
-        assert (size == 128) == bool(flags & 7)
         if size == 128:
             assert c[8] == min(v, 512) and c[11:13] == (cache["split_k"]["shape"][0], 0)
-            _scan_layout(ledger, arena, c, parts, table)
+            _scan_layout(ledger, arena, c, parts, table, replica)
+        else:
+            assert _selection_copy(ledger, arena, size, replica) == arena.nbytes
         if flags & 1:
             start, n = c[9:11]
             source = None
@@ -461,24 +475,17 @@ def _scan(binding, ledger, task, token, v, sites):
         parts=parts,
         count=count,
         v=v,
-        rounds=2 * bool(remote) + 2 * (merge != root),
+        rounds=2 * bool(remote) + 2 * (merge != root) + 2,
         digest=sha256(header.tobytes()).hexdigest(),
     )
 
 
-def _placement_cost(scan, sites, attention, requested, primary, *, pinned):
+def _placement_cost(scan, sites, *, pinned):
     """Enumerate each merger and its local stripe. The largest remaining stripes get the free K/S slots."""
-    widths = [max(0, min(128, scan["count"] - 128 * i)) for i in range(4)]
     local = set(range(8)) if scan["root"].child == 0 else set()
     root = scan["root"].core
     rows = [p[2] for p in scan["parts"]]
     takes = [p[3] for p in scan["parts"]]
-
-    def ids(m):
-        sources = {root, m}
-        if requested is None:
-            return sum(sorted(widths, reverse=True)[len(sources.intersection(attention)) :])
-        return sum(n for i, n in enumerate(widths, 1) if not sources.intersection((attention[i], attention[i + 5])))
 
     def fixed(m, s):
         return 6 * (sum(takes) - takes[s]) + 4 * (scan["count"] + 1) * (m != root)
@@ -490,15 +497,14 @@ def _placement_cost(scan, sites, attention, requested, primary, *, pinned):
             if pinned:
                 if sites[s] == m:
                     charged = sum(n for x, n in zip(sites, rows, strict=True) if x not in local)
-                    best.append(fixed(m, s) + 68 * charged + 4 * ids(m))
+                    best.append(fixed(m, s) + 68 * charged)
                 continue
             other = sorted(rows[:s] + rows[s + 1 :], reverse=True)
             remote = n * (m not in local) + sum(other[room:])
-            best.append(fixed(m, s) + 68 * remote + 4 * ids(m))
+            best.append(fixed(m, s) + 68 * remote)
     m = scan["merge"].core
     moved = sum(n for x, n in zip(sites, rows, strict=True) if x not in local)
-    actual = sum(widths[i - 1] for i, x in primary.items() if x not in {root, m})
-    cost = fixed(m, sites.index(m)) + 68 * moved + 4 * actual
+    cost = fixed(m, sites.index(m)) + 68 * moved
     assert cost == min(best)
     return cost
 
@@ -540,7 +546,6 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
     main = binding.outputs["main_cache"]
     table = main["table"]
     owners = {(ep.child, ep.core): rank for rank, ep in main["pages"]["endpoints"].items()}
-    reader_sites = {scan["merge"].core, scan["root"].core}
     endpoints = []
     for block, core in enumerate(sites):
         i = t * 10 + block
@@ -560,15 +565,14 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         group = FA_GROUPS[2 * token + h]
         default = tuple(owner % 30 for owner in group)
         external = default if requested is None else requested[child][10 * t + 5 * h : 10 * t + 5 * h + 5]
-        if requested is not None:
-            assert core == external[lane]
-        else:
-            assert set(sites[5 * h : 5 * h + 5]) == set(default)
+        assert core == external[lane]
+        source = binding.stages["retrieval"].outputs["selection_fa"][token, h, lane]
+        assert (source.child, source.core, source.nbytes) == (child, core, 2052)
         reader = core if core in default else default[0]
         q = compact["query"]["windows"][child][reader]
         _tensor(task.tensor(start + 1), DataType.BFLOAT16, (32, 512), same=q)
         root = roles >> (20 + 3 * (2 * t + h)) & 7
-        assert root < 5 and sites[5 * h + root] == external[0]
+        assert root == 0
         end = 262848 if lane == root else 197312
         extra = end + 640
         count = min(128, max(0, scan["count"] - 128 * (lane - 1))) if lane else 128
@@ -581,7 +585,7 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         if active:
             paired.append(core)
             choices = sites[lane], sites[lane + 5]
-            elected = min((0, 1), key=lambda j: (choices[j] not in reader_sites, (child, choices[j]) not in owners, j))
+            elected = min((0, 1), key=lambda j: ((child, choices[j]) not in owners, j))
             assert half == elected
         if reader:
             assert lane not in primary
@@ -590,8 +594,7 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         original = np.asarray(inputs["visible"][token], "<i4")
         unique = list(dict.fromkeys(int(x) for x in original if x >= 0)) if remote else []
         first = 128 * (lane - 1) if lane else 0
-        local_id = reader and core in reader_sites
-        flags = t + 2 * h + 4 * reader + 8 * root + 64 * remote + 128 * local_id + 256 * first + (scan["v"] << 18)
+        flags = t + 2 * h + 4 * reader + 8 * root + 64 * remote + 128 * reader + 256 * first + (scan["v"] << 18)
         pages = (scan["v"] + 127) // 128 if reader else 0
         meta = struct.unpack("<8Q", _bytes(worker, arena, 0, 64))
         assert meta == (1, 1, 2, pages, main["pool"]["shape"][0], count, flags, len(unique))
@@ -607,17 +610,14 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         )
         aliases = [("partial", 66240, 131072, 2, 3)]
         if reader:
-            source = scan["merge"] if core == scan["merge"].core else scan["root"]
             target = endpoints[5 * (1 - h) + lane]
             assert target.core != core
-            assert _packet(worker, arena, extra) == _desc(source, 128, 4 * (scan["count"] + 1))
+            assert _packet(worker, arena, extra) == _desc(source, 0, 4 * (scan["count"] + 1))
             assert _packet(worker, arena, extra + 40) == _desc(target, 66240, 320 * count)
             ledger.static(arena, extra, 80, "directory")
             site = child, core
             page_source = main["pages"]["endpoints"][owners[site]].slice(0, 4 * pages) if site in owners else None
             ledger.pages(task.tensor(start + 3), arena, table[:pages], page_source)
-            if not local_id:
-                aliases.append(("ids", 66240 + 40960, 4 * count, 0, 0))
         else:
             _tensor(task.tensor(start + 3), DataType.UINT32, (1,), same=workspace)
         if active:
@@ -681,17 +681,24 @@ def audit(binding, arguments, inputs, *, placement=None):
     if pinned:
         assert tuple(scans) == domain.scan_request, "submitted Scan rows differ from the Q or Scan request"
     rounds, pairs, cost, selection, outputs = [], [], [], [], []
+    start = raw["options"]["index_start"]
+    replicas = stage.scan.outputs["selection_fa"]
+    assert set(replicas) == {(t, h, lane) for t in range(8) for h in (0, 1) for lane in range(5)}
+    copies_by_site = {
+        (ep.child, ep.core): (ep, 4 * (1 + min(512, (start + t + 1) // 2))) for (t, _, _), ep in replicas.items()
+    }
+    assert len(copies_by_site) == 80
     for token in range(8):
         child, index = divmod(token, 2)
         scan_row = scans[child][15 * index : 15 * index + 15]
         attn_row = cores[child][10 * index : 10 * index + 10]
-        v = (raw["options"]["index_start"] + token + 1) // 2
-        scan = _scan(binding, ledger, scan_calls[child], token, v, scan_row)
+        v = (start + token + 1) // 2
+        scan = _scan(binding, ledger, scan_calls[child], token, v, scan_row, copies_by_site)
         primary, paired, digests = _attention(
             binding, ledger, attention_calls[child], token, scan, attn_row, words[child], raw["attention"], requested
         )
         domain.add(token, scan, scan_row, attn_row, primary)
-        cost.append(_placement_cost(scan, scan_row, attn_row, requested, primary, pinned=pinned))
+        cost.append(_placement_cost(scan, scan_row, pinned=pinned))
         rounds.append(scan["rounds"])
         pairs.append(paired)
         selection.append(scan["digest"])

@@ -121,7 +121,7 @@ class ScanPlan:
             0,
             self.capacity,
             arena.device_id,
-            self.mode is RetrievalMode.C1,
+            self.mode is RetrievalMode.C2,
             0,
         )
         offset = summary_offset(self.padded, self.capacity)
@@ -163,12 +163,11 @@ def _plan_scan(worker, inputs, mode, device_ids, memories, workspace_offset, own
             base = memories[child].get_base_addr(coreid=core) + workspace_offset
             extent = received_offset if stripe else workspace_bytes
             size = extent(padded, capacity, local_k, local_b)
-            publish_fa = mode is RetrievalMode.C1 and stripe < 10
-            if publish_fa:
+            if stripe < 10:
                 size += align(SELECTION * 4)
             arena = Endpoint(base, size, child, core, device_ids[child])
             arenas[token, stripe] = arena
-            if publish_fa:
+            if stripe < 10:
                 selection_fa[token, stripe // 5, stripe % 5] = arena.slice(size - align(SELECTION * 4), SELECTION * 4)
             scan_writes.append((f"scan_workspace[{token},{stripe}]", arena))
             cursor = arena.nbytes

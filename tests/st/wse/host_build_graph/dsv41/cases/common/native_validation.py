@@ -18,6 +18,7 @@ from simpler.task_interface import ArgDirection as D
 from ...common.exchange.native import upload
 from ...common.fixed_global_regions import native_span
 from ...common.tensor_transfer import Endpoint
+from ...common.topology import LI_GROUPS
 
 
 def check_cache_readers(worker, regions):
@@ -150,7 +151,9 @@ def _scan_communication(roles):
 def scan_roles(worker, scan):
     """Count actual producers separately from launched and communicating Blocks."""
     roles = []
+    selection_deliveries = []
     ordered = {}
+    c2 = "selection_fa" in scan.outputs and any(not (frame.flags & 8) for frame in scan.frames.values())
     for child, device in enumerate(scan.device_ids):
         args = scan.task_args[child]
         block = 0
@@ -170,13 +173,40 @@ def scan_roles(worker, scan):
                 assert bool(flags & 1) == bool(count)
             sender = bool(count and not flags & 2)
             broadcast = bool(flags & 2048)
+            header_sites = {
+                (ep.child, ep.core) for (t, _, _), ep in scan.outputs.get("selection_fa", {}).items() if t == token
+            }
             if flags & 8:
-                header_sites = {
-                    (ep.child, ep.core) for (t, _, _), ep in scan.outputs["selection_fa"].items() if t == token
-                }
                 assert len(header_sites) == 10
                 assert broadcast == ((child, arena.core) in header_sites and not flags & 2)
                 assert bool(flags & 4096) == ("cand_pool" in scan.outputs and not flags & 2)
+            destination_bytes = 0
+            if c2 and flags & 2048:
+                control = read(worker, arena.slice(0, 128), "<u4", (32,))
+                offset = int(control[21]) + (40 if flags & 2 and flags & 64 else 0)
+                raw = read(worker, arena.slice(offset, 80), "u1", (80,)).tobytes()
+                destination = struct.unpack_from("<QQQIIII", raw, 0)
+                source = struct.unpack_from("<QQQIIII", raw, 40)
+                root = scan.output_addresses["selected_positions"][LI_GROUPS[token][0]]
+                live = 4 * (int(read(worker, root.slice(0, 4), "<u4", (1,))[0]) + 1)
+                expected = {
+                    (ep.address.base, live, ep.device_id, ep.core)
+                    for (t, _, _), ep in scan.outputs["selection_fa"].items()
+                    if t == token
+                }
+                assert (destination[0], destination[2], destination[3], destination[4]) in expected
+                assert source[0] == root.address.base and source[2] == live
+                assert (source[3], source[4]) == (root.device_id, root.core)
+                selection_deliveries.append(
+                    dict(
+                        token=token,
+                        mover=(device, arena.core),
+                        receiver=(destination[3], destination[4]),
+                        bytes=destination[2],
+                    )
+                )
+                destination_bytes = destination[2]
+            actual_receiver = (arena.child, arena.core) in header_sites if c2 else bool(broadcast)
             payload = 6 * (min(count, 512) + (len(span) if flags & 1024 else 0)) if sender else 0
             roles.append(
                 dict(
@@ -199,10 +229,14 @@ def scan_roles(worker, scan):
                     header_sender=bool(flags & 2 and flags & 64),
                     header_receiver=bool(flags & 4 and flags & 64),
                     header_bytes=4 * (1 + min(visible, 512)) if flags & 2 and flags & 64 else 0,
-                    selection_sender=bool(flags & 8 and flags & 2),
-                    selection_receiver=broadcast,
-                    selection_bytes=4 * (1 + min(visible, 512)) if broadcast else 0,
-                    selection_barrier=bool(flags & 8),
+                    selection_sender=bool(flags & 2) if flags & 8 else bool(flags & 2048),
+                    selection_receiver=actual_receiver,
+                    selection_bytes=destination_bytes
+                    if c2 and actual_receiver
+                    else 4 * (1 + min(visible, 512))
+                    if broadcast
+                    else 0,
+                    selection_barrier=True,
                     control_only=not (count or flags & 6 or broadcast or flags & 4096),
                     gather_barrier=bool(flags & 32),
                     header_barrier=bool(flags & 64),
@@ -238,10 +272,26 @@ def scan_roles(worker, scan):
         *(("candidate_bytes",) if "cand_pool" in scan.outputs else ()),
     ):
         counts[name] = [sum(r[name] for r in roles if r["device"] == device) for device in scan.device_ids]
+    if c2:
+        expected = {(token, ep.device_id, ep.core) for (token, _, _), ep in scan.outputs["selection_fa"].items()}
+        actual = {(row["token"], *row["receiver"]) for row in selection_deliveries}
+        assert len(selection_deliveries) == 80 and actual == expected
+        # A remapped receiver can sit outside the launching query's 15 Scan cores, so the
+        # per-device summary must follow the delivered destinations instead of the role rows.
+        for name in ("selection_receiver", "selection_bytes", "selection_mover", "selection_moved_bytes"):
+            counts[name] = [0] * len(scan.device_ids)
+        for row in selection_deliveries:
+            receiver = scan.device_ids.index(row["receiver"][0])
+            mover = scan.device_ids.index(row["mover"][0])
+            counts["selection_receiver"][receiver] += 1
+            counts["selection_bytes"][receiver] += row["bytes"]
+            counts["selection_mover"][mover] += 1
+            counts["selection_moved_bytes"][mover] += row["bytes"]
     return dict(
         launched_scan_cores_per_device=[sum(r["device"] == d for r in roles) for d in scan.device_ids],
         scan_roles_per_device=counts,
         scan_roles=roles,
+        selection_deliveries=selection_deliveries,
     )
 
 

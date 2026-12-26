@@ -59,7 +59,6 @@ class ScanLayout:
     merges: tuple
     cache_sites: frozenset
     receivers: tuple
-    fixed_receivers: bool
     q_placement: tuple | None
     remapped: bool
 
@@ -75,7 +74,6 @@ def plan_layout(options, placements):
     q = core_lists(placements["q"], 30) if "q" in placements else None
     scan = core_lists(placements["scan"], 30) if "scan" in placements else None
     receivers = attention.placement_rows(placement=placements.get("attention"))
-    fixed = "attention" in placements
     cache = frozenset((0, i) for i in range(8))
     slots, sites, rows, merges = [], [], [], []
     for t, owners in enumerate(LI_GROUPS):
@@ -93,15 +91,13 @@ def plan_layout(options, placements):
             fragments,
             cache,
             pinned=q is not None or scan is not None,
-            receivers=tuple((child, c) for c in receivers[child][10 * token : 10 * (token + 1)]),
-            fixed_receivers=fixed,
         )
         slots.append(original)
         sites.append(positions)
         rows.append(tuple(f.rows for f in fragments))
         merges.append(merge)
     return ScanLayout(
-        start, tuple(slots), tuple(sites), tuple(rows), tuple(merges), cache, receivers, fixed, q, bool(placements)
+        start, tuple(slots), tuple(sites), tuple(rows), tuple(merges), cache, receivers, q, bool(placements)
     )
 
 
@@ -309,7 +305,6 @@ def prepare_attention(binding, inputs, cache, index, placement):
             front=binding.stages["front"],
             scan=scan,
             main_cache=cache.main_cache,
-            fixed_receivers=placement.fixed_receivers,
         ),
         device_ids=binding.device_ids,
         group_id=2,

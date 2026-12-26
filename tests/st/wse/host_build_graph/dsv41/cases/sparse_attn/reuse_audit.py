@@ -260,6 +260,8 @@ def _targets(scan, token):
         root = roots[group[0]]
         if field == 26 and "selection_fa" in scan.outputs:
             receivers = [scan.outputs["selection_fa"][token, i // 5, i % 5] for i in range(10)]
+            if not scan.fixed_regions:
+                receivers.insert(0, root)
         elif field == 30 and "cand_pool" in scan.outputs:
             receivers = [scan.outputs["cand_pool"][owner] for owner in group]
         else:
@@ -288,7 +290,7 @@ def check_scan_headers(worker, scan, inputs, prepared, *, base=0):
     """Reconcile each mutable prefix, the uploaded -1 tail and the real peer descriptors."""
     writes = Counter((r["owner"], r["core"], r["offset"], r["nbytes"]) for r in prepared.runtime_writes)
     initial = Counter((r["owner"], r["core"], r["offset"], r["nbytes"], r["sha256"]) for r in prepared.initializers)
-    fixed = "selection_fa" in scan.outputs
+    fixed = bool(scan.fixed_regions)
     regions, prefixes, protected = {}, {}, []
     for token in range(8):
         visible = (inputs["start"] + token + 1) // inputs["ratio"]
