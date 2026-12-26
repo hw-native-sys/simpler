@@ -156,9 +156,7 @@ struct OrchestratorFixture : public ::testing::Test {
     }
 
     // The local dependency key the orchestrator derives for a ref over `buffer_id`.
-    static TensorKey ref_key(uint64_t buffer_id) {
-        return TensorKey::local_host(static_cast<uint64_t>(CanonicalIdentityHash{}(identity_for(buffer_id))));
-    }
+    static TensorKey ref_key(uint64_t buffer_id) { return TensorKey::local_host(identity_for(buffer_id)); }
 
     // Helper: a TaskArgs whose only ref is a local POSIX_SHM backing keyed by `buffer_id`.
     static TaskArgs single_tensor_args(uint64_t buffer_id, TensorArgType tag) {
@@ -882,6 +880,28 @@ TEST_F(OrchestratorFixture, PoisonedConsumerIsNotCountedAsAPendingAccept) {
     EXPECT_TRUE(orch.run_accepted(run_id)) << "the poisoned slot is still owing an accept it can never receive";
 
     orch.scope_end();
+}
+
+TEST_F(OrchestratorFixture, DistinctLocalBuffersKeepTheirWriters) {
+    // For this owner, buffers 8018 and 8467 have the same CanonicalIdentityHash.
+    auto args = [](uint64_t id, TensorArgType tag, uint32_t generation = 1) {
+        auto a = single_tensor_args(id, tag);
+        auto &identity = a.tensor(0).buffer.identity;
+        std::memcpy(identity.owner_instance_id, "test0001", sizeof(identity.owner_instance_id));
+        identity.generation = generation;
+        return a;
+    };
+    constexpr auto write = TensorArgType::OUTPUT_EXISTING;
+    auto writer = orch.submit_next_level(C(1), args(8018, write), cfg, 0);
+    orch.submit_next_level(C(2), args(8467, write), cfg, 1);
+    orch.submit_next_level(C(2), args(8018, write, 2), cfg, 1);
+    auto other_owner = args(8018, write);
+    ++other_owner.tensor(0).buffer.identity.owner_instance_id[7];
+    orch.submit_next_level(C(2), other_owner, cfg, 1);
+    auto input = args(8018, TensorArgType::INPUT);
+    input.tensor(0).buffer.identity._pad[0] = 42;
+    auto reader = orch.submit_next_level(C(3), input, cfg, 3);
+    EXPECT_EQ(S(reader.task_slot).fanin_producers, (std::vector<TaskSlot>{writer.task_slot}));
 }
 
 TEST_F(OrchestratorFixture, TensorMapTracksProducer) {
@@ -2591,7 +2611,6 @@ TEST_F(OrchestratorFixture, SubmitRegistrationFailureReleasesTheUnownedHeapRingS
 TEST_F(OrchestratorFixture, SubmitOutputJournalFailurePreservesThePreviousOwnerAndReclaims) {
     constexpr uint64_t first_buffer_id = 0xE300;
     constexpr uint64_t previous_buffer_id = 0xE301;
-    // A wire ChipTensor is keyed by its identity's canonical hash, not by a VA.
     TensorKey first_key = ref_key(first_buffer_id);
     TensorKey previous_key = ref_key(previous_buffer_id);
 

@@ -19,10 +19,10 @@
 #include "tensormap.h"
 
 // Helper: host key (worker_id=-1)
-static TensorKey hk(uint64_t ptr) { return TensorKey::local_host(ptr); }
+static TensorKey hk(uint64_t id) { return TensorKey::local_host({{}, id, 1, {}}); }
 
 // Helper: child key scoped by NEXT_LEVEL worker id.
-static TensorKey ck(uint64_t ptr, int32_t worker_id) { return TensorKey::local_child(ptr, worker_id); }
+static TensorKey ck(uint64_t id, int32_t worker_id) { return TensorKey::local_child({{}, id, 1, {}}, worker_id); }
 static constexpr RunId RUN1 = 1;
 static constexpr RunId RUN2 = 2;
 

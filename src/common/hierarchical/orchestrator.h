@@ -166,7 +166,7 @@ public:
     );
 
     // Allocate an intermediate buffer from the Worker's HeapRing (MAP_SHARED, visible to forked child
-    // workers) and return its VA. Registered in the tensormap under the identity's canonical hash
+    // workers) and return its VA. Registered in the tensormap under its canonical identity
     // (matching how infer_deps keys a Tensor), so the caller can wrap the VA as a FORK_SHM
     // Buffer carrying `identity` and a ref over it dependency-wires to this slot. Backs
     // Worker.alloc_shared_tensor / Orchestrator.alloc (Python).

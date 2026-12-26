@@ -612,7 +612,7 @@ inline void bind_worker(nb::module_ &m) {
             },
             nb::arg("shape"), nb::arg("dtype"), nb::arg("identity"),
             "Managed HeapRing intermediate (MAP_SHARED, visible to forked children) registered under the "
-            "identity's canonical hash; returns its heap VA. The caller wraps the VA as a FORK_SHM "
+            "canonical identity. Returns its heap VA. The caller wraps the VA as a FORK_SHM "
             "Buffer carrying `identity` so a ref dependency-wires to this slot (the alloc->Tensor "
             "bridge)."
         )
