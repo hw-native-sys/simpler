@@ -48,6 +48,9 @@
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/dep_gen_collector_aicpu.h"
+#if SIMPLER_DFX
+#include "aicpu/pmu_collector_aicpu.h"
+#endif
 #include "common/chip_swimlane_profiling.h"
 #include "common/run_terminal_accumulator.h"
 #include "common/unified_log.h"
@@ -119,14 +122,16 @@ struct OrchSoEntry {
     DeviceOrchestrationConfigFunc config_func{nullptr};
 };
 
-struct AicpuExecutor {
+struct __attribute__((visibility("hidden"))) AicpuExecutor {
     int32_t sched_thread_num_;
     bool serial_orch_sched_{false};
 
     // ===== Thread management state =====
     std::atomic<int32_t> thread_idx_{0};
     std::atomic<bool> init_done_{false};
+    std::atomic<bool> setup_failed_{false};
     std::atomic<bool> init_failed_{false};
+    std::atomic<int32_t> init_error_code_{0};
 
     // Parallel-handshake coordination (see AicpuExecutor::init). hs_setup_done_
     // is published by the leader once the shared pre-handshake setup is visible;
@@ -169,7 +174,22 @@ struct AicpuExecutor {
     SchedulerContext sched_ctx_;
 
     // ===== Methods =====
-    int32_t init(Runtime *runtime);
+    int32_t init(Runtime *runtime, bool *participates_in_gate = nullptr);
+    __attribute__((noinline, cold)) void abort_handshake(Runtime *runtime, int32_t thread_idx);
+    __attribute__((noinline, cold)) int32_t finish_failed_init_participant(Runtime *runtime);
+    int32_t finalize_participant(
+        Runtime *runtime, int32_t expected_threads, int32_t run_rc, int32_t shutdown_rc, bool normal_path
+    );
+    void cleanup_if_last(Runtime *runtime) {
+        if (completion_gate_.claim_cleanup()) {
+            {
+                AicpuPhaseScope post_orch(AicpuPhase::PostOrch);
+                LOG_INFO("aicpu_execute: Last thread finished, cleaning up");
+                deinit(runtime);
+            }
+            handoff_run_terminal();
+        }
+    }
     // (Re)load a callable's orchestration SO into orch_so_table_[callable_id].
     // Register-only: the register_callable entry calls this to dlopen and
     // populate the slot. The run path never loads — it consumes an already
@@ -188,7 +208,7 @@ struct AicpuExecutor {
     // Decide this run's terminal record while the state it reads is still
     // valid. Runs inside the completion gate's finalizer, on the last
     // participant out.
-    void snapshot_run_terminal(RuntimeContext *active);
+    void snapshot_run_terminal(RuntimeContext *active, int32_t participant_count = -1);
     // Commit the decided record. Runs on the thread that claims cleanup, after
     // teardown and before it returns from the kernel.
     void handoff_run_terminal();
@@ -240,7 +260,8 @@ static_assert(
 
 // ===== AicpuExecutor Method Implementations =====
 
-int32_t AicpuExecutor::init(Runtime *runtime) {
+int32_t AicpuExecutor::init(Runtime *runtime, bool *participates_in_gate) {
+    if (participates_in_gate != nullptr) *participates_in_gate = false;
     if (runtime == nullptr) {
         LOG_ERROR("runtime is nullptr");
         init_failed_.store(true, std::memory_order_release);
@@ -249,9 +270,10 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
     // All AICPU threads enter init. The per-core AICore handshake is the
     // dominant preamble cost (serial MMIO, ~217 µs of ~283 µs for 72 cores), so
-    // it is parallelized: the leader (tidx 0) does the shared setup, every
-    // thread handshakes a disjoint slice of cores, then the leader finishes init
-    // after a barrier. Non-leaders spin on init_done_.
+    // it is parallelized: the leader (tidx 0) does shared setup; decoupled
+    // schedulers handshake their owned clusters barrier-free when no runtime
+    // DFX init or flush serialization requires synchronization, while
+    // serial/unbound/DFX paths handshake then wait on init_done_.
     int32_t nthreads = runtime->dev.aicpu_thread_num;
     if (nthreads == 0) nthreads = 1;
     if (nthreads < 1 || nthreads > MAX_AICPU_THREADS) {
@@ -280,14 +302,32 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         LOG_ERROR("AICPU affinity thread idx %d out of range [0,%d) in init", tidx, nthreads);
         return -1;
     }
+    if (participates_in_gate != nullptr) *participates_in_gate = true;
     const bool is_leader = (tidx == 0);
+    const bool serial_orch_sched = runtime->dev.serial_orch_sched;
+    const bool decouple_orch = (nthreads > 1) && !serial_orch_sched;
+    const bool is_orchestrator = (tidx == nthreads - 1);
+
+    // On the decoupled path with persisted thread affinity, let the
+    // orchestrator enter run_orchestration() (BeforeConfig + ConfigValidate)
+    // immediately in parallel with leader pre_handshake_init(), synchronizing on
+    // hs_setup_done_ lazily before resetting SM / binding the runtime.
+    // Scope Stats requires scope_stats_aicpu_begin_run() before config runs.
+    if (
+        decouple_orch && is_orchestrator && affinity_exec_idx >= 0
+#if SIMPLER_DFX
+        && !is_scope_stats_enabled()
+#endif
+    ) {
+        return 0;  // do NOT touch the handshake or hs_arrived_ barrier
+    }
 
     if (is_leader) {
         LOG_INFO("AicpuExecutor: Initializing");
-        // The 0 → 1 fixup already applied above; derive scheduler count from it.
+        // The 0 -> 1 fixup already applied above; derive scheduler count from it.
         aicpu_thread_num_ = nthreads;
         sched_thread_num_ = nthreads - 1;
-        serial_orch_sched_ = runtime->dev.serial_orch_sched;
+        serial_orch_sched_ = serial_orch_sched;
 
         hs_arrived_.store(0, std::memory_order_relaxed);
 #if SIMPLER_DFX
@@ -296,6 +336,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         scope_stats_aicpu_begin_run();
 #endif
         if (sched_ctx_.pre_handshake_init(runtime, aicpu_thread_num_, sched_thread_num_, get_platform_regs()) != 0) {
+            setup_failed_.store(true, std::memory_order_release);
             init_failed_.store(true, std::memory_order_release);
             hs_setup_done_.store(true, std::memory_order_release);
             return -1;
@@ -303,68 +344,70 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         hs_setup_done_.store(true, std::memory_order_release);
     } else {
         while (!hs_setup_done_.load(std::memory_order_acquire)) {
-            if (init_failed_.load(std::memory_order_acquire)) return -1;
+            if (setup_failed_.load(std::memory_order_acquire)) return -1;
+            SPIN_WAIT_HINT();
         }
-        if (init_failed_.load(std::memory_order_acquire)) return -1;
+        if (setup_failed_.load(std::memory_order_acquire)) return -1;
     }
 
     // The orchestrator (top thread, tidx == nthreads-1) does not dispatch to
-    // cores, so it skips the handshake entirely and returns to
-    // run() immediately to build the graph — overlapping the schedulers' handshake.
-    // Core counts it needs are derived from cores_total_num_ (fixed 1:2 ratio) in
-    // run(). The remaining (nthreads-1) threads re-partition ALL cores among
-    // themselves, so every core still gets its register window opened.
-    const bool decouple_orch = (nthreads > 1) && !serial_orch_sched_;
-    const bool is_orchestrator = (tidx == nthreads - 1);
+    // cores, so unbound threads return immediately once hs_setup_done_ lands.
     if (decouple_orch && is_orchestrator) {
         return 0;  // do NOT touch the handshake or hs_arrived_ barrier
     }
     const int32_t hs_nthreads = decouple_orch ? (nthreads - 1) : nthreads;
 
-    // Barrier-free scheduler init (the decoupled default). Each scheduler thread
-    // handshakes exactly the clusters it will dispatch to (blocked-layout
-    // ownership: cluster ci = {ci, N/3+2ci, N/3+2ci+1}, owned by ci % hs_nthreads)
-    // and self-assigns them, then returns straight to run(). With no all-thread
-    // barrier a thread starts dispatching to its own cores as soon as they come
-    // up, independent of peers still handshaking. hs_nthreads == active_sched_threads_
-    // in this branch, so handshake ownership matches assign_own_clusters'.
+    // Barrier-free scheduler init on the decoupled path. Each scheduler thread
+    // handshakes and self-assigns its owned clusters immediately. Take the
+    // all-scheduler barrier only when unbound simulator threads remap in run()
+    // or when runtime DFX (dump_args / PMU / chip_swimlane) is enabled so
+    // leader init runs cleanly and a late handshake failure cannot abort peers
+    // into flushing in-flight AICore swimlane buffers before core retirement.
     if (decouple_orch) {
-        sched_ctx_.handshake_owned_clusters(runtime, tidx, hs_nthreads);
-        sched_ctx_.assign_own_clusters(runtime, tidx);
+        bool need_hs_barrier = (affinity_exec_idx < 0);
 #if SIMPLER_DFX
-        // Profiling subsystems (pmu/dump/dep) need every core's physical_core_id,
-        // so gate their one-time leader init behind a barrier — DFX builds only.
-        hs_arrived_.fetch_add(1, std::memory_order_acq_rel);
-        if (is_leader) {
-            while (hs_arrived_.load(std::memory_order_acquire) < hs_nthreads) {}
-            if (sched_ctx_.handshake_failed()) {
-                sched_ctx_.abort_and_shutdown(runtime);
-                init_failed_.store(true, std::memory_order_release);
+        need_hs_barrier = need_hs_barrier || is_dump_args_enabled() || is_pmu_enabled() || is_chip_swimlane_enabled();
+#endif
+        struct AbortCtx {
+            AicpuExecutor *self;
+            Runtime *runtime;
+            int32_t tidx;
+        } abort_ctx{this, runtime, tidx};
+        void (*notify_abort)(void *) = [](void *raw) {
+            auto *ctx = static_cast<AbortCtx *>(raw);
+            ctx->self->abort_handshake(ctx->runtime, ctx->tidx);
+        };
+        sched_ctx_.handshake_owned_clusters(
+            runtime, tidx, hs_nthreads, need_hs_barrier ? nullptr : notify_abort, need_hs_barrier ? nullptr : &abort_ctx
+        );
+        sched_ctx_.assign_own_clusters(runtime, tidx);
+        if (need_hs_barrier) {
+            hs_arrived_.fetch_add(1, std::memory_order_acq_rel);
+            if (is_leader) {
+                while (hs_arrived_.load(std::memory_order_acquire) < hs_nthreads) {
+                    SPIN_WAIT_HINT();
+                }
+                if (sched_ctx_.handshake_failed()) {
+                    abort_handshake(runtime, tidx);
+                    init_done_.store(true, std::memory_order_release);
+                    return -1;
+                }
+                sched_ctx_.post_handshake_profiling_init(runtime);
                 init_done_.store(true, std::memory_order_release);
-                return -1;
-            }
-            sched_ctx_.post_handshake_profiling_init(runtime);
-            init_done_.store(true, std::memory_order_release);
-        } else {
-            while (!init_done_.load(std::memory_order_acquire)) {
+            } else {
+                // Wait for init_done_ so leader finishes abort_handshake() (setting
+                // fatal_shutdown_started_) before a follower enters shutdown()/PMU finalize.
+                while (!init_done_.load(std::memory_order_acquire)) {
+                    SPIN_WAIT_HINT();
+                }
                 if (init_failed_.load(std::memory_order_acquire)) return -1;
             }
-            if (init_failed_.load(std::memory_order_acquire)) return -1;
-        }
-#else
-        // Perf path: a scheduler that sees an invalid core report (its own or a
-        // peer's, observed so far) latches completed_ via abort_and_shutdown, which
-        // stops any peer still entering dispatch (run()'s is_completed() gate). A
-        // peer that already passed that gate is not joined here — its own cores are
-        // valid (it handshaked them), and the failure ends in the host device reset
-        // that reaps every core, so the residual overlap is bounded and
-        // non-corrupting. The completion gate is reset per-run in deinit(), not here.
-        if (sched_ctx_.handshake_failed()) {
-            sched_ctx_.abort_and_shutdown(runtime);
-            init_failed_.store(true, std::memory_order_release);
+        } else if (sched_ctx_.handshake_failed() || init_failed_.load(std::memory_order_acquire)) {
+            if (sched_ctx_.handshake_failed()) {
+                abort_handshake(runtime, tidx);
+            }
             return -1;
         }
-#endif
         return 0;
     }
 
@@ -383,6 +426,12 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         terminal_.reset();
         normal_path_claims_.store(0, std::memory_order_release);
         if (sched_ctx_.post_handshake_init(runtime) != 0) {
+            if (sched_ctx_.handshake_failed()) {
+                int32_t expected_init = 0;
+                init_error_code_.compare_exchange_strong(
+                    expected_init, -SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED, std::memory_order_acq_rel
+                );
+            }
             init_failed_.store(true, std::memory_order_release);
             init_done_.store(true, std::memory_order_release);
             return -1;
@@ -551,8 +600,10 @@ static __attribute__((noinline, cold)) void register_scope_stats_capacities(Runt
  * state in the selected instance, call the entry, and hand the
  * submitted task count to the scheduler.
  *
- * Returns 0 on success. On failure rt is null and run() releases the peers
- * waiting for initialization so they can skip dispatch and retire their cores.
+ * Returns 0 on success. On failure before runtime bind, rt is null; on a
+ * post-bind abort, rt remains bound until the final participant tears it down.
+ * In both cases run() releases the peers waiting for initialization so they can
+ * skip dispatch and retire their cores.
  *
  * A failure returns to run() rather than out of it. The caller's teardown tail
  * is what retires this thread's cores and arrives at the completion gate, and
@@ -647,6 +698,18 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             sm_ptr = runtime->get_gm_sm_ptr();
         }
 
+        // Wait for the leader's pre_handshake_init() publication before touching
+        // the arena, reading core counts/swimlane level, or binding runtime.
+        bool setup_ok = false;
+        while (!(setup_ok = hs_setup_done_.load(std::memory_order_acquire)) &&
+               !init_failed_.load(std::memory_order_acquire)) {
+            SPIN_WAIT_HINT();
+        }
+        if (!setup_ok || init_failed_.load(std::memory_order_acquire)) {
+            const int32_t err = init_error_code_.load(std::memory_order_acquire);
+            return (err != 0) ? err : -1;
+        }
+
         {
             AicpuPhaseScope sm_reset(AicpuPhase::SmReset);
             void *const base = runtime->get_prebuilt_arena_base();
@@ -670,12 +733,28 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             }
 #endif
 
+            if (init_failed_.load(std::memory_order_acquire) || sched_ctx_.is_completed()) {
+                LOG_INFO("Thread %d: abort observed before runtime bind, skipping orchestration", thread_idx);
+                rt = nullptr;
+                // Pair seq_cst publication with the post-bind init_failed_ seq_cst load
+                // against abort_handshake() so a late scheduler handshake failure
+                // either stops the orchestrator before entering (*p_func) or observes
+                // runtime_init_ready_ and wakes an active wait via orch_error_code.
+                runtime_init_ready_.store(true, std::memory_order_seq_cst);
+                const int32_t err = init_error_code_.load(std::memory_order_acquire);
+                return (err != 0) ? err : -1;
+            }
+
             // Bind the scheduler to this instance before
             // releasing scheduler threads from runtime_init_ready_.
             sched_ctx_.bind_runtime(rt);
         }
 
-        runtime_init_ready_.store(true, std::memory_order_release);
+        // Pair seq_cst publication with the post-bind init_failed_ seq_cst load
+        // against abort_handshake() so a late scheduler handshake failure
+        // either stops the orchestrator before entering (*p_func) or observes
+        // runtime_init_ready_ and wakes an active wait via orch_error_code.
+        runtime_init_ready_.store(true, std::memory_order_seq_cst);
 
 #if SIMPLER_DFX
         if (get_chip_swimlane_level() >= ChipSwimlaneLevel::ORCH_PHASES) {
@@ -716,28 +795,37 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
         if (*p_bind != nullptr) {
             (*p_bind)(rt);
         }
-        rt_scope_begin(rt);
-        (*p_func)(orch_args_cached_);
-        rt_scope_end(rt);
-
+        bool run_orch_body = true;
+        if (init_failed_.load(std::memory_order_seq_cst) || sched_ctx_.is_completed()) {
+            LOG_INFO("Thread %d: abort observed before user orchestration callback, skipping callback", thread_idx);
+            if (!sched_ctx_.is_completed()) {
+                sched_ctx_.abort_and_shutdown(runtime);
+            }
+            run_orch_body = false;
+        } else {
+            rt_scope_begin(rt);
+            (*p_func)(orch_args_cached_);
+            rt_scope_end(rt);
+        }
 #if SIMPLER_DFX
-        // Flush the (potentially partially-filled) DepGenBuffer so the host
-        // collector can pick it up before this orchestrator thread joins.
+        // Flush partially-filled buffers and close per-run DFX identities
+        // before orchestrator exit or host-visible teardown.
         if (is_dep_gen_enabled()) {
             dep_gen_aicpu_flush();
         }
-        // Push the partially-filled scope_stats buffer so the host gets the
-        // final scope_end records. Idempotent / no-op when disabled.
         scope_stats_aicpu_flush_buffers();
-        // After the flushes above, which are the last records either producer
-        // can publish, so each settles counters nothing will change again. The
-        // identity goes last, so a run killed between the two leaves an entry
-        // attributed to nobody rather than to this run.
         if (is_dep_gen_enabled()) {
             dep_gen_aicpu_close_run();
         }
         scope_stats_aicpu_close_run();
+        if (!run_orch_body && get_chip_swimlane_level() >= ChipSwimlaneLevel::ORCH_PHASES) {
+            chip_swimlane_aicpu_flush_orch_phase_buffer(thread_idx);
+        }
 #endif
+        if (!run_orch_body) {
+            const int32_t err = init_error_code_.load(std::memory_order_acquire);
+            return (err != 0) ? err : -1;
+        }
 #if SIMPLER_DFX
         uint64_t orch_cycle_end = get_sys_cnt_aicpu();
         (void)orch_cycle_end;
@@ -862,11 +950,14 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
  * teardown tail — see `run_orchestration` for what depends on it.
  */
 int32_t AicpuExecutor::run(Runtime *runtime) {
+    int32_t expected_threads = runtime->dev.aicpu_thread_num;
+    if (expected_threads == 0) expected_threads = 1;
+    const int32_t sched_threads = expected_threads - 1;
     int32_t affinity_exec_idx = platform_aicpu_affinity_thread_idx();
     int32_t thread_idx = (affinity_exec_idx >= 0) ? affinity_exec_idx : (thread_idx_++);
-    if (thread_idx < 0 || thread_idx >= aicpu_thread_num_ || thread_idx >= MAX_AICPU_THREADS) {
+    if (thread_idx < 0 || thread_idx >= expected_threads || thread_idx >= MAX_AICPU_THREADS) {
         LOG_ERROR(
-            "Thread index %d out of bounds (active=%d max=%d exec_idx=%d)", thread_idx, aicpu_thread_num_,
+            "Thread index %d out of bounds (active=%d max=%d exec_idx=%d)", thread_idx, expected_threads,
             MAX_AICPU_THREADS, affinity_exec_idx
         );
         // Reachable before the orchestrator split: this thread may be the
@@ -885,9 +976,15 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     platform_aicpu_affinity_set_thread_idx(thread_idx);
 
     // Orchestrator check
-    if (thread_idx >= sched_thread_num_) {
+    if (thread_idx >= sched_threads) {
         run_rc = run_orchestration(runtime, thread_idx);
         if (run_rc != 0) {
+            // A decoupled affinity orchestrator may fail before reaching
+            // run_orchestration()'s hs_setup_done_ wait. Acquire it before
+            // shutdown() reads leader-initialized SchedulerContext state.
+            while (!hs_setup_done_.load(std::memory_order_acquire)) {
+                SPIN_WAIT_HINT();
+            }
             sched_ctx_.handle_failure(
                 runtime, thread_idx, simpler::tmr::OrchestrationSetupFailure{runtime_init_ready_}
             );
@@ -895,18 +992,24 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         }
     }
 
-    // Scheduler thread (orchestrator thread skips dispatch and joins teardown via shutdown())
-    if (!sched_ctx_.is_completed() && thread_idx < sched_thread_num_) {
-        // Device orchestration: wait for the primary orchestrator to initialize the SM header
-        while (!runtime_init_ready_.load(std::memory_order_acquire)) {
+    // Scheduler thread (orchestrator thread skips dispatch and joins teardown via shutdown()).
+    // Even if completed_ already flipped (zero-task peer or early abort), acquire
+    // runtime_init_ready_: if Orch published a valid rt before exiting, enter
+    // resolve_and_dispatch() so its exit path closes per-thread DFX streams cleanly.
+    if (thread_idx < sched_threads) {
+        bool rt_ready = false;
+        while (!(rt_ready = runtime_init_ready_.load(std::memory_order_acquire))) {
+            if (sched_ctx_.is_completed()) {
+                rt_ready = runtime_init_ready_.load(std::memory_order_acquire);
+                break;
+            }
             SPIN_WAIT_HINT();
         }
-        if (rt == nullptr) {
-            LOG_ERROR("Thread %d: rt is null after orchestrator error, skipping dispatch", thread_idx);
+        if (!rt_ready || rt == nullptr) {
+            LOG_ERROR("Thread %d: rt unavailable after orchestrator exit, skipping dispatch", thread_idx);
             // This thread retires its cores below but never dispatched, so it
             // has no outcome to contribute and cannot vouch for a normal path.
-            // Its own return stays 0: the orchestrator that left rt null is the
-            // one that reports the failure.
+            // Its own return stays 0: the orchestrator or init failure owns the error.
             normal_path = false;
         } else {
             if (serial_orch_sched_) {
@@ -927,6 +1030,35 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     // sweep competes for the same per-core claims. Every participant reports
     // its shutdown outcome before arriving at the completion gate.
     int32_t shutdown_rc = sched_ctx_.shutdown(thread_idx, runtime);
+    LOG_INFO("Thread %d: Completed", thread_idx);
+    return finalize_participant(runtime, expected_threads, run_rc, shutdown_rc, normal_path);
+}
+
+void AicpuExecutor::abort_handshake(Runtime *runtime, int32_t thread_idx) {
+    int32_t expected_init = 0;
+    init_error_code_.compare_exchange_strong(
+        expected_init, -SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED, std::memory_order_acq_rel
+    );
+    const int32_t first_err = (expected_init != 0) ? expected_init : -SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED;
+    terminal_.record(first_err, DeviceRunCodeSource::ThreadRc);
+    init_failed_.store(true, std::memory_order_seq_cst);
+    // Latch scheduler/orchestrator errors before abort_and_shutdown() publishes
+    // completed_ so peers exiting dispatch observe the failure in finalize_participant().
+    if (runtime_init_ready_.load(std::memory_order_seq_cst)) {
+        if (auto *header = active_run_header(rt)) {
+            latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED);
+            const int32_t prior = header->sched_error_code.load(std::memory_order_acquire);
+            const int32_t code = (prior != SIMPLER_ERROR_NONE) ? prior : SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED;
+            int32_t expected = SIMPLER_ERROR_NONE;
+            header->orch_error_code.compare_exchange_strong(expected, code, std::memory_order_acq_rel);
+        }
+    }
+    sched_ctx_.abort_and_shutdown(runtime);
+}
+
+int32_t AicpuExecutor::finalize_participant(
+    Runtime *runtime, int32_t expected_threads, int32_t run_rc, int32_t shutdown_rc, bool normal_path
+) {
     // Both outcomes reach the terminal record before this thread's arrival, and
     // with the state that produced each: folding shutdown_rc into run_rc first
     // would publish a teardown failure as an execution one.
@@ -938,19 +1070,17 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         run_rc = shutdown_rc;
     }
 
-    LOG_INFO("Thread %d: Completed", thread_idx);
-
     // The last arrival unbinds rt. Retain this invocation's validated header across the gate.
     auto *header = runtime_init_ready_.load(std::memory_order_acquire) ? active_run_header(rt) : nullptr;
-    completion_gate_.arrive_and_finalize_if_last(aicpu_thread_num_, [&] {
+    completion_gate_.arrive_and_finalize_if_last(expected_threads, [&] {
         // Every other participant's writes are visible here — the gate's
         // arrival is acq_rel and this is the thread that closed it — and
         // nothing has torn the runtime down yet, so this is the one point where
         // the run's final state can be read. Deciding the record here and
         // committing it after teardown is what keeps a teardown fault from
         // landing behind an already-published success.
-        snapshot_run_terminal(rt);
-        aicpu_publish_task_timing_tail_usage(aicpu_thread_num_);
+        snapshot_run_terminal(rt, expected_threads);
+        aicpu_publish_task_timing_tail_usage(expected_threads);
         // Release execution-local bindings. The instance lives with its arena.
         if (rt != nullptr) {
             const int32_t callable_id = runtime->get_active_callable_id();
@@ -975,7 +1105,20 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     return run_rc;
 }
 
-void AicpuExecutor::snapshot_run_terminal(RuntimeContext *active) {
+int32_t AicpuExecutor::finish_failed_init_participant(Runtime *runtime) {
+    int32_t expected_threads = runtime->dev.aicpu_thread_num;
+    if (expected_threads == 0) expected_threads = 1;
+    if (expected_threads < 1 || expected_threads > MAX_AICPU_THREADS) return -1;
+    const int32_t affinity_exec_idx = platform_aicpu_affinity_thread_idx();
+    if (affinity_exec_idx >= expected_threads) return -1;
+    const int32_t shutdown_rc =
+        (affinity_exec_idx >= 0) ? sched_ctx_.shutdown(affinity_exec_idx, runtime) : sched_ctx_.retirement_error();
+    const int32_t init_err = init_error_code_.load(std::memory_order_acquire);
+    const int32_t exec_rc = (init_err != 0) ? init_err : -1;
+    return finalize_participant(runtime, expected_threads, exec_rc, shutdown_rc, /*normal_path=*/false);
+}
+
+void AicpuExecutor::snapshot_run_terminal(RuntimeContext *active, int32_t participant_count) {
     // The shared header outranks a participant's own return: a thread can
     // finish with a zero return while the state it wrote — a scheduler timeout
     // latched beside a non-negative completed count — is the run's failure.
@@ -1004,7 +1147,8 @@ void AicpuExecutor::snapshot_run_terminal(RuntimeContext *active) {
             static_cast<unsigned long long>(cleanup.task_token)
         );
     }
-    const bool normal_path = normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
+    const int32_t total_participants = (participant_count > 0) ? participant_count : aicpu_thread_num_;
+    const bool normal_path = normal_path_claims_.load(std::memory_order_acquire) == total_participants;
     const RunTerminalSelection selection = run_terminal_select(normal_path, header_status, terminal_);
 
     const uint8_t *payload = nullptr;
@@ -1046,7 +1190,9 @@ void AicpuExecutor::reset_entry_state() {
     sched_thread_num_ = 0;
     serial_orch_sched_ = false;
     init_done_.store(false, std::memory_order_relaxed);
+    setup_failed_.store(false, std::memory_order_relaxed);
     init_failed_.store(false, std::memory_order_relaxed);
+    init_error_code_.store(0, std::memory_order_relaxed);
     hs_setup_done_.store(false, std::memory_order_relaxed);
     hs_arrived_.store(0, std::memory_order_relaxed);
     hs_thread_seq_.store(0, std::memory_order_relaxed);
@@ -1061,14 +1207,17 @@ void AicpuExecutor::deinit(Runtime *runtime) {
     if (view.runtime_descriptor_bytes == 0) cache_invalidate_range(runtime, sizeof(runtime->dev));
     // Before resetting the retirement state, maintain any lines not covered by
     // the retiring threads. An incomplete or failed retirement proves no prefix.
-    if (view.runtime_descriptor_bytes == 0 || !sched_ctx_.active_workers_clean_invalidated()) {
-        cache_invalidate_range(runtime->get_workers(), sizeof(RuntimeSharedState));
-    } else if (const int32_t active = sched_ctx_.cores_total_num(); active < RUNTIME_MAX_WORKER) {
-        // Reports and gates occupy separate arrays, each with an unused suffix.
-        const void *unused[] = {runtime->get_workers() + active, runtime->get_teardown_gates() + active};
-        cache_invalidate_ranges(unused, 2, (RUNTIME_MAX_WORKER - active) * sizeof(Handshake));
+    if (runtime->get_workers() != nullptr) {
+        if (view.runtime_descriptor_bytes == 0 || !sched_ctx_.active_workers_clean_invalidated()) {
+            cache_invalidate_range(runtime->get_workers(), sizeof(RuntimeSharedState));
+        } else if (const int32_t active = sched_ctx_.cores_total_num(); active < RUNTIME_MAX_WORKER) {
+            // Reports and gates occupy separate arrays, each with an unused suffix.
+            const void *unused[] = {runtime->get_workers() + active, runtime->get_teardown_gates() + active};
+            cache_invalidate_ranges(unused, 2, (RUNTIME_MAX_WORKER - active) * sizeof(Handshake));
+        }
     }
 
+    rt = nullptr;
     sched_ctx_.deinit();
 
     orch_args_cached_.reset();
@@ -1132,9 +1281,10 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_register_cal
  *
  * This is called by DynTileFwkBackendKernelServer in kernel.cpp.
  * Orchestrates the complete task runtime execution:
- * 1. Initialize executor: all threads enter init(), which handshakes the cores
- *    in parallel and barriers internally until init is complete (or a thread
- *    failed); its return value is authoritative on every thread.
+ * 1. Initialize executor: scheduler threads handshake cores in parallel (and
+ *    barrier when serial, unbound, or runtime DFX requires post-handshake
+ *    discovery/init); on the decoupled affinity path the orchestrator returns
+ *    directly from init() and waits on hs_setup_done_ inside run_orchestration().
  * 2. Execute tasks on managed cores
  * 3. Cleanup when last thread finishes
  *
@@ -1151,21 +1301,24 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
 
     // Each phase is bracketed by its own scope so the start/end boundaries are
     // visible and an early `return` still records the end via the guard dtor.
+    bool participates_in_gate = false;
+    int32_t init_rc = 0;
     {
         AicpuPhaseScope preamble(AicpuPhase::Preamble);
-        // init() barriers every thread internally until init is complete on the
-        // leader (or a thread failed), then returns the status — so a non-zero
-        // return is authoritative on all threads and no extra spin is needed.
-        if (g_aicpu_executor.init(runtime) != 0) {
-            LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
-            return -1;
-        }
+        // Any thread failing init() aborts the run for that participant; on
+        // decoupled affinity paths the orchestrator enters ConfigValidate in
+        // parallel with pre_handshake_init() and checks init_failed_ at hs_setup_done_.
+        init_rc = g_aicpu_executor.init(runtime, &participates_in_gate);
     }
 
-    int32_t rc = 0;
-    {
+    int32_t rc = init_rc;
+    if (init_rc == 0) {
         AicpuPhaseScope graph_build(AicpuPhase::GraphBuild);
         rc = g_aicpu_executor.run(runtime);
+    } else {
+        LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
+        if (!participates_in_gate) return -1;
+        rc = g_aicpu_executor.finish_failed_init_participant(runtime);
     }
     if (rc != 0) {
         LOG_ERROR("aicpu_execute: Thread execution failed with rc=%d", rc);
@@ -1175,14 +1328,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     // participant can win the claim. Only the winner times deinit() as PostOrch,
     // keeping earlier waits and retirement out of the cross-thread time span.
     // It hands off the terminal record after the phase scope closes.
-    if (g_aicpu_executor.completion_gate_.claim_cleanup()) {
-        {
-            AicpuPhaseScope post_orch(AicpuPhase::PostOrch);
-            LOG_INFO("aicpu_execute: Last thread finished, cleaning up");
-            g_aicpu_executor.deinit(runtime);
-        }
-        g_aicpu_executor.handoff_run_terminal();
-    }
+    g_aicpu_executor.cleanup_if_last(runtime);
 
     if (rc != 0) {
         return rc;

@@ -195,6 +195,14 @@
       "hint": "check the reused arena and shared memory bindings before dispatching more work"
     },
     {
+      "code": 300206,
+      "name": "TMR_AICORE_HANDSHAKE_FAILED",
+      "short": null,
+      "area": "AICore startup handshake",
+      "description": "an AICore reported an invalid startup identity during handshake on A2/A3 TMR",
+      "hint": "inspect the device log for the failing core and physical_core_id; on decoupled runs without a handshake barrier, earlier tasks may already have executed before teardown"
+    },
+    {
       "code": 400101,
       "name": "PEER_RUN_FAILED",
       "short": 108,

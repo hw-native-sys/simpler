@@ -137,6 +137,7 @@ Short code 6 is retired. A short 104 alone cannot identify which queue check fai
 | 200503 | 103 | Asynchronous completion | ASYNC_REGISTRATION_FAILED | runtime-internal |
 | 300204 | — | Runtime instance | TMR_INSTANCE_CREATE_FAILED | device instance construction or initial layout |
 | 300205 | — | Runtime instance | TMR_INSTANCE_RESET_FAILED | instance binding or shared memory reset before dispatch |
+| 300206 | — | Runtime instance | TMR_AICORE_HANDSHAKE_FAILED | AICore startup handshake |
 | 400101 | 108 | Peer execution | PEER_RUN_FAILED | peer run failure |
 
 <!-- END GENERATED RUNTIME ERRORS -->
@@ -157,6 +158,12 @@ for the API and supported exit contract.
 - If TMR cannot reset an existing instance, it skips dispatch. The participating
   thread reports `-300205`. The result carries no previous run's header or
   kernel details. Check the arena and shared memory bindings before reuse.
+- If an AICore reports an invalid startup identity during A2/A3 TMR handshake,
+  the detecting scheduler triggers emergency retirement and reports `-300206`
+  (preserving any earlier latched error). On decoupled runs without a handshake
+  barrier, peer schedulers may already have dispatched earlier tasks before
+  observing the abort. Check the device log for the failing core and
+  `physical_core_id`.
 - A cancelled execution gate that drains before user code starts reports
   `-1013` when no other failure takes precedence. The worker may consume this
   status on teardown. A running peer can latch `400101` when another rank

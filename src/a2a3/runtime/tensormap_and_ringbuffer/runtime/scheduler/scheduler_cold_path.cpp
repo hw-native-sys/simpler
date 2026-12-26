@@ -311,15 +311,18 @@ int32_t SchedulerContext::handle_timeout_exit(
 #if SIMPLER_DFX
 void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, [[maybe_unused]] int32_t cur_thread_completed) {
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
-    uint64_t sched_end_ts = get_sys_cnt_aicpu();
-    // Ride the sched window home to the host phase buffer (the host reduces
-    // across sched threads → the `Sched` [STRACE] marker). The verbose
-    // per-thread device-log line below is now opt-in deep-dive.
-    aicpu_phase_set_window(
-        AicpuPhase::SchedWindow, static_cast<uint64_t>(chip_swimlane.sched_start_ts),
-        static_cast<uint64_t>(sched_end_ts)
-    );
+    if (chip_swimlane.sched_loop_count > 0) {
+        uint64_t sched_end_ts = get_sys_cnt_aicpu();
+        // Ride the sched window home to the host phase buffer (the host reduces
+        // across sched threads → the `Sched` [STRACE] marker). Skip zero-loop
+        // late peers so they do not pull max(end) past the completed run.
+        aicpu_phase_set_window(
+            AicpuPhase::SchedWindow, static_cast<uint64_t>(chip_swimlane.sched_start_ts),
+            static_cast<uint64_t>(sched_end_ts)
+        );
+    }
 #if SIMPLER_SCHED_PROFILING
+    uint64_t sched_end_ts = get_sys_cnt_aicpu();
     LOG_INFO(
         "Thread %d: sched_start=%" PRIu64 " sched_end=%" PRIu64 " sched_cost=%.3fus", thread_idx,
         static_cast<uint64_t>(chip_swimlane.sched_start_ts), static_cast<uint64_t>(sched_end_ts),
@@ -996,11 +999,8 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
                 SPIN_WAIT_HINT();
                 continue;
             }
-            // The report's payload is Normal cacheable memory and nothing gives
-            // these loads an address or data dependency on the marker load, so
-            // without a load-load barrier they may be satisfied ahead of it.
-            // Once per accepted report, not per poll.
-            rmb();
+            // aicore_report_accepted() acquire-loads aicore_done (ldar on ARM64),
+            // ordering physical_core_id and core_type reads from the same line.
             uint32_t physical_core_id = hank->physical_core_id;
             if (physical_core_id >= max_physical_cores_count) {
                 LOG_ERROR(
@@ -1063,7 +1063,9 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
 // handshake: cluster ci = {ci, N/3+2ci, N/3+2ci+1}, assigned to thread
 // ci % active_threads. Same protocol as handshake_partition, but over the owned
 // set instead of a contiguous slice.
-void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, int32_t active_threads) {
+void SchedulerContext::handshake_owned_clusters(
+    Runtime *runtime, int32_t tidx, int32_t active_threads, void (*on_first_failure)(void *), void *on_first_failure_ctx
+) {
     Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     const int32_t aic_n = cores_total_num_ / PLATFORM_CORES_PER_BLOCKDIM;
 
@@ -1091,6 +1093,7 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
     };
     ReadyCore ready[RUNTIME_MAX_WORKER];
     int32_t n_ready = 0;
+    bool failure_notified = false;
 
     // Phase 1: collect every reported owned core, prefetch its CoreExecState line.
     for (int32_t remaining = own_n; remaining > 0;) {
@@ -1102,9 +1105,8 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
                 SPIN_WAIT_HINT();
                 continue;
             }
-            // See the contiguous-slice sweep above: the payload loads carry no
-            // dependency on the marker load, so they need the barrier between.
-            rmb();
+            // See the contiguous-slice sweep above: aicore_report_accepted()
+            // already provides acquire ordering before payload reads.
             uint32_t physical_core_id = hank->physical_core_id;
             if (physical_core_id >= max_physical_cores_count) {
                 LOG_ERROR(
@@ -1112,6 +1114,10 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
                     max_physical_cores_count
                 );
                 handshake_failed_.store(true, std::memory_order_release);
+                if (on_first_failure != nullptr && !failure_notified) {
+                    failure_notified = true;
+                    on_first_failure(on_first_failure_ctx);
+                }
                 core_serviced[i] = true;
                 remaining--;
                 continue;
@@ -1120,6 +1126,10 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
             if (reg_addr == 0) {
                 LOG_ERROR("Core %d reported physical_core_id=%u with no register window", i, physical_core_id);
                 handshake_failed_.store(true, std::memory_order_release);
+                if (on_first_failure != nullptr && !failure_notified) {
+                    failure_notified = true;
+                    on_first_failure(on_first_failure_ctx);
+                }
                 core_serviced[i] = true;
                 remaining--;
                 continue;
@@ -1164,36 +1174,13 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
 // Per-thread self-assignment (barrier-free init). Thread tidx owns the clusters
 // ci with ci % active_sched_threads_ == tidx (same round-robin as
 // assign_cores_to_threads), and the blocked layout gives their worker ids
-// directly, so a thread populates its own CoreTracker + per-core payload state
-// right after handshaking its own clusters, with no all-thread barrier.
+// directly. CoreTrackers are populated in pre_handshake_init() before
+// hs_setup_done_ so barrier-free peers can read peer trackers without racing
+// initialization; each thread populates its own per-core payload state here
+// right after handshaking its own clusters, then publishes retirement readiness.
 // =============================================================================
 void SchedulerContext::assign_own_clusters(Runtime *runtime, int32_t tidx) {
-    const int32_t aic_n = cores_total_num_ / PLATFORM_CORES_PER_BLOCKDIM;
-    const int32_t active = active_sched_threads_;
-
-    CoreTracker &tracker = core_trackers_[tidx];
-    int32_t own_n = 0;
-    for (int32_t ci = tidx; ci < aic_n; ci += active)
-        own_n++;
-    // Mirrors the check assign_cores_to_threads() makes on the serial path. A
-    // thread owning more clusters than CoreTracker can hold used to write past
-    // core_id_map_ into the next tracker, which is the orchestrator's on the
-    // decoupled path: its cluster_count_ became garbage and shutdown() then
-    // sent AICORE_EXIT to a core the scheduler was still dispatching to.
-    if (own_n > CoreTracker::MAX_CLUSTERS) {
-        LOG_ERROR(
-            "Thread %d owns %d clusters, exceeding CoreTracker capacity %d", tidx, own_n, CoreTracker::MAX_CLUSTERS
-        );
-        handshake_failed_.store(true, std::memory_order_release);
-        publish_retirement_group(runtime, tidx);
-        return;
-    }
-    // Populate core_id_map_ before init(own_n) publishes cluster_count_.
-    int32_t local = 0;
-    for (int32_t ci = tidx; ci < aic_n; ci += active) {
-        tracker.set_cluster(local++, ci, aic_n + 2 * ci, aic_n + 2 * ci + 1);
-    }
-    tracker.init(own_n);
+    const CoreTracker &tracker = core_trackers_[tidx];
     publish_idle_cores(tidx);
 
     // Per-cluster GlobalContext sub_block_id (mirrors post_handshake_init) for
@@ -1235,10 +1222,14 @@ void SchedulerContext::assign_own_clusters(Runtime *runtime, int32_t tidx) {
     publish_retirement_group(runtime, tidx);
 }
 
-// Abort the run on a handshake failure discovered without the all-thread barrier
-// (non-DFX path): latch completion so every scheduler thread exits its dispatch
-// loop, and broadcast exit to whatever cores did come up. Idempotent.
-void SchedulerContext::abort_and_shutdown(Runtime *runtime) { emergency_shutdown(runtime, -1); }
+// Abort the run on a handshake failure without inspecting sched_, rt_, or peer
+// core_exec_states_: this path can race with orchestrator bind_runtime() or
+// peer initialization on barrier-free decoupled launches. Idempotent.
+void SchedulerContext::abort_and_shutdown(Runtime *runtime) {
+    if (!begin_emergency_shutdown(-1)) return;
+    LOG_WARN("Aborting run during initialization: requesting retirement of all AICores");
+    (void)retire_all_cores(runtime);
+}
 
 // The DFX leader has acquired all handshake results and assigned trackers.
 // The orchestrator can finish before that barrier and must not read the mapping.
@@ -1393,9 +1384,11 @@ void SchedulerContext::emergency_shutdown(
         if (is_dump_args_enabled()) dump_timeout_outputs(thread_idx);
 #endif
         shutdown_path_.store(ShutdownPath::Retiring, std::memory_order_release);
-    } else if (thread_idx >= 0 || orchestrator_done_.load(std::memory_order_acquire)) {
+    } else if (!handshake_failed_.load(std::memory_order_acquire) &&
+               (thread_idx >= 0 || orchestrator_done_.load(std::memory_order_acquire))) {
         // Dispatch acquires runtime_init_ready_ before using sched_. A handshake
-        // abort has no such guarantee and can overlap the orchestrator's bind_runtime.
+        // abort has no such guarantee and can overlap the orchestrator's bind_runtime
+        // or peer initialization.
         const auto *header = sched_ != nullptr ? sched_->sm_header : nullptr;
         const bool tensor_timeout = header != nullptr && header->has_tensor_wait_timeout();
         log_shutdown_stall_snapshot(
@@ -1506,6 +1499,30 @@ int32_t SchedulerContext::pre_handshake_init(
                           (sched_thread_num_ == kOrchAssistSchedThreads) &&
                           (cores_total_num_ == kOrchAssistSchedThreads * kOrchAssistCoresPerSched);
     handshake_failed_.store(false, std::memory_order_release);
+
+    // Pre-populate blocked-layout trackers before hs_setup_done_ so peers that
+    // skip the post-handshake barrier never race with CoreTracker::init() when
+    // reading peer trackers in dispatch/drain/timeout checks.
+    if (sched_thread_num_ > 0 && !runtime->dev.serial_orch_sched) {
+        for (int32_t t = 0; t < active_sched_threads_; ++t) {
+            int32_t own_n = 0;
+            for (int32_t ci = t; ci < cluster_num; ci += active_sched_threads_) {
+                own_n++;
+            }
+            if (own_n > CoreTracker::MAX_CLUSTERS) {
+                LOG_ERROR(
+                    "Thread %d owns %d clusters, exceeding CoreTracker capacity %d", t, own_n, CoreTracker::MAX_CLUSTERS
+                );
+                return -1;
+            }
+            CoreTracker &tracker = core_trackers_[t];
+            int32_t local = 0;
+            for (int32_t ci = t; ci < cluster_num; ci += active_sched_threads_) {
+                tracker.set_cluster(local++, ci, cluster_num + 2 * ci, cluster_num + 2 * ci + 1);
+            }
+            tracker.init(own_n);
+        }
+    }
 
     // State the barrier-free per-thread init path no longer reaches via
     // post_handshake_init; reset on the leader before any scheduler thread is

@@ -301,9 +301,12 @@ echo. On A5, `tensormap_and_ringbuffer` writes `COND = AICORE_IDLE_VALUE` after
 window-open and HBG Calendar writes it only on the `Start` branch after
 admission; `platform_retire_aicore_group` preserves its per-target nonce
 challenge on A2/A3 HBG, A5 TMR, and non-calendar A5 HBG retirement paths. AICPU waits for `aicore_done` and
-orders the payload reads before opening the register window. A5 HBG Calendar
-acquires each ready marker and issues one `rmb()` before reading the
-identities of that batch. Register-path launches reset
+orders the payload reads before opening the register window: on A2/A3 TMR,
+`aicore_report_accepted` acquire-loads `aicore_done` (`__ATOMIC_ACQUIRE`,
+lowering to `ldar` on ARM64) before reading `physical_core_id` and `core_type`
+from the same 64-byte cache line without an extra per-core `rmb()` (`dsb ld`);
+A5 HBG Calendar acquires each ready marker and issues one `rmb()` before
+reading the identities of that batch. Register-path launches reset
 the separate CPU-owned request and release gate before any READY or EXIT; A5 HBG
 Calendar launches clear them on first use or after wrap, backing change, growth,
 external slot mutation, cold close, startup abort or incomplete retirement.
