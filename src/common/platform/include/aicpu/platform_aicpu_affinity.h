@@ -92,6 +92,10 @@ int32_t platform_aicpu_affinity_thread_idx();
 // direct executor callers must bind first. An unbound setter logs and terminates.
 void platform_aicpu_affinity_set_thread_idx(int32_t idx);
 
+// Only call from the filter initializer, before the gate releases TLS writers.
+// Return one callback on a CPU with no assigned role, or -1.
+int32_t platform_aicpu_spare_callback(int32_t total, int32_t cpu);
+
 // The native index includes filtered callbacks. It is not a runtime role index.
 struct AicpuEntryGateResult {
     int32_t callback_index{-1};

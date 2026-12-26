@@ -19,6 +19,7 @@ constexpr int MODULE_TYPE_AICPU = 1;
 constexpr int MODULE_TYPE_SYSTEM = 2;
 constexpr int INFO_TYPE_OCCUPY = 0;
 constexpr int INFO_TYPE_PHY_DIE_ID = 1;
+constexpr int INFO_TYPE_SYS_COUNT = 2;
 constexpr int ADDR_MAP_TYPE_REG_AIC_CTRL = 2;
 constexpr int ADDR_MAP_TYPE_REG_AIC_PMU_CTRL = 3;
 constexpr int PROCESS_CP1 = 1;

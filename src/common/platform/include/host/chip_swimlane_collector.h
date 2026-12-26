@@ -47,6 +47,7 @@
 #include "common/chip_swimlane_extension.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_runs.h"
+#include "host/soc_frequency.h"
 #include "host/host_phase_records.h"
 #include "host/dfx_execution_publish.h"
 #include "host/dfx_execution_service.h"
@@ -521,7 +522,9 @@ public:
     int initialize(
         int num_aicore, int aicpu_thread_num, int device_id, ChipSwimlaneLevel chip_swimlane_level,
         const ChipSwimlaneAllocCallback &alloc_cb, ChipSwimlaneRegisterCallback register_cb,
-        const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb = nullptr
+        const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb = nullptr,
+        simpler::dfx::SocFrequency::Factory frequency_factory = nullptr,
+        simpler::dfx::DeviceFrequencyConfig device_frequency = {}
     );
 
     /**
@@ -1262,6 +1265,7 @@ public:
         simpler::dfx::HostInvocation host_invocation{};
         uint64_t recording_ordinal{0};
         std::optional<DfxExecutionEndRecord> execution_end;
+        std::shared_ptr<simpler::dfx::SocFrequency> frequency;
         bool has_host_preparation_file{false};
         bool direct_destination{false};
         HandoffReport handoff{};
@@ -1286,15 +1290,23 @@ public:
      */
     RunExport seal_run_export();
 
+    struct FrequencyExport {
+        simpler::dfx::runs::HostBudget &budget;
+        std::atomic<size_t> refused{0};
+        std::atomic<size_t> empty{0};
+        std::atomic<size_t> failed{0};
+        std::atomic<size_t> overwritten{0};
+    };
+
     /**
      * Write `<output_prefix>/chip_swimlane_records.json` from sealed data.
      *
-     * Static so that the writer reads no collector state at all: the JSON is a
-     * function of the sealed run and of nothing else.
+     * Only optional frequency sampling uses the retained writer's budget and
+     * diagnostics. Task rows depend exclusively on the sealed run.
      *
      * @return 0 on success, error code on failure
      */
-    static int write_swimlane_json(const RunExport &data);
+    static int write_swimlane_json(const RunExport &data, FrequencyExport *sampling = nullptr);
 
     /**
      * @return Per-core ChipSwimlaneAicpuTaskRecord vectors (indexed by core_index). For tests.
@@ -1392,6 +1404,8 @@ private:
     // does not encode the AICPU thread).
     int aicpu_thread_num_{0};
     ChipSwimlaneLevel chip_swimlane_level_{ChipSwimlaneLevel::DISABLED};
+    simpler::dfx::SocFrequency::Factory frequency_factory_{nullptr};
+    std::shared_ptr<simpler::dfx::SocFrequency> device_frequency_;
 
     // Per-core core_type table populated by set_core_types(). Indexed by
     // core_id; size matches num_aicore_ once populated. Used by the level=1
@@ -2247,6 +2261,7 @@ private:
     // the collector's finalize calls after `stop()` has joined every reader.
     std::atomic<bool> release_deferred_{false};
     simpler::dfx::runs::HostBudget host_budget_;
+    FrequencyExport frequency_export_{host_budget_};
     simpler::dfx::runs::ErrorSummary run_errors_;
     std::atomic<uint64_t> close_watermark_{0};
     std::atomic<uint64_t> late_after_seal_{0};

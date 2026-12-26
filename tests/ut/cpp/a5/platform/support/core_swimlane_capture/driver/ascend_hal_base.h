@@ -24,4 +24,6 @@ struct prof_start_para {
 constexpr int32_t MODULE_TYPE_AICORE = 0;
 constexpr int32_t MODULE_TYPE_VECTOR_CORE = 1;
 constexpr int32_t INFO_TYPE_FREQUE = 0;
+constexpr int32_t INFO_TYPE_CURRENT_FREQ = 1;
 extern "C" int halGetDeviceInfo(uint32_t device, int32_t module, int32_t info, int64_t *value);
+extern "C" int halGetDeviceInfoByBuff(uint32_t device, int32_t module, int32_t info, void *out, int32_t *bytes);

@@ -10,6 +10,7 @@
  */
 #include <cstring>
 #include "aicpu/native_invocation_entry.h"
+#include "soc_frequency.h"
 #include "aicpu/abort_aicore_startup.h"
 #include "aicpu_loader/finalize_args.h"
 #include "common/memory_barrier.h"
@@ -155,6 +156,7 @@ struct PlatformEntry {
         set_platform_phase_base(base);
         const int rc = NativeInvocationEntry::initialize(&entry.invocation);
         if (rc != 0) return rc;
+        prepare_frequency_sampling(entry.args.chip_swimlane_data_base, entry.invocation.callbacks);
         return bind_core_swimlane_execution(entry.args.core_swimlane_execution_control);
     }
 };
@@ -190,13 +192,19 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         args->dfx_recording_key,
         args->dfx_enabled_features,
         configure_dfx_execution_aicpu,
-        aicpu_finish_dfx_execution
+        [](int32_t rc) {
+            end_frequency_sampling();
+            aicpu_finish_dfx_execution(rc);
+        }
     };
     PlatformEntry platform_entry{invocation, *args};
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
         AicpuEntryGateInitializer{PlatformEntry::initialize, &platform_entry}
     );
+    if (entry.status == 0 && !entry.execute) {
+        try_begin_frequency_sampling(args->chip_swimlane_data_base, entry.callback_index);
+    }
     const int status = invocation.complete(
         entry,
         [runtime, &runtime_view] {
@@ -261,6 +269,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_finalize(voi
     auto *args = static_cast<AicpuFinalizeArgs *>(arg);
     if (args == nullptr || args->result_addr == 0) return -1;
     auto *result = reinterpret_cast<AicpuFinalizeResult *>(args->result_addr);
+    stop_frequency_sampling();
     result->status = aicpu_release_callables();
     result->completed = 1;
     wmb();

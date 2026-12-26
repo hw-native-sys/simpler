@@ -388,6 +388,7 @@ private:
      */
     int ensure_aicore_reg_table();
 
+    simpler::dfx::DeviceFrequencyConfig get_device_frequency_config();
     int init_chip_swimlane(
         int num_aicore, int aicpu_thread_num, int device_id, KernelArgsHelper &kernel_args,
         ChipSwimlaneLevel chip_swimlane_level
@@ -419,9 +420,7 @@ private:
 
     int query_aicpu_device_occupancy(simpler::a5::AicpuDeviceOccupancy &out, rtStream_t control_stream);
     int query_aicpu_topology(simpler::a5::AicpuTopology &out, rtStream_t control_stream);
-    int acquire_aicpu_launch_state(
-        std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> &out, rtStream_t control_stream
-    );
+    int acquire_aicpu_launch_state(std::shared_ptr<const simpler::a5::CachedAicpuLaunchState> &out);
     std::mutex aicpu_topology_probe_mutex_;
     void *aicpu_topology_query_result_{nullptr};
     bool aicpu_topology_query_pending_{false};
@@ -433,6 +432,7 @@ private:
     // concurrent Program recovery cannot free cached vectors while another slot
     // reads them in prepare_execution(). Recovery, reset, and finalize clear it.
     simpler::a5::AicpuLaunchStateCache aicpu_launch_state_cache_;
+    simpler::dfx::FrequencyRing *frequency_ring_{nullptr};
 
     int init_pmu(int num_cores, int num_threads, int device_id, KernelArgsHelper &kernel_args);
     int init_scope_stats(int num_threads, int device_id, KernelArgsHelper &kernel_args);

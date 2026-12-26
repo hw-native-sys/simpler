@@ -1098,6 +1098,27 @@ platform_single_case(test_aicore_pmu_lease.cpp
     INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host)
 set_target_properties(test_aicore_pmu_lease PROPERTIES ENABLE_EXPORTS ON)
 
+# Bind the production DCMI lookup to this executable. No driver or device is needed.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    platform_case(test_soc_frequency.cpp PER_ARCH PER_RUNTIME)
+    foreach(_arch IN ITEMS a2a3 a5)
+        foreach(_rt IN ITEMS tmr hbg)
+            foreach(_case IN ITEMS soc_frequency chip_swimlane_retained_runs)
+                set(_target test_${_arch}_${_rt}_${_case})
+                target_sources(${_target} PRIVATE
+                    ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/soc_frequency.cpp
+                    support/frequency_driver.cpp)
+                target_include_directories(${_target} BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/support/native_admission)
+                target_link_libraries(${_target} PRIVATE ${CMAKE_DL_LIBS})
+                set_target_properties(${_target} PROPERTIES ENABLE_EXPORTS ON)
+                target_link_options(${_target} PRIVATE -Wl,--wrap=dlopen)
+            endforeach()
+        endforeach()
+    endforeach()
+else()
+    simpler_ut_exclude_case(test_soc_frequency.cpp)
+endif()
+
 # The runtime status header selects the error catalogue from the platform include tree.
 platform_cases(
     test_arena_replacement_transaction.cpp

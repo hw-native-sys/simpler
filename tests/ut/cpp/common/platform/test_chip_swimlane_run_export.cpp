@@ -362,3 +362,76 @@ TEST(ChipSwimlaneRunExportTest, HostClockDomainIdOmittedWithoutHostPhaseOrClock)
 
     collector.finalize(nullptr, fixture::fixture_free);
 }
+
+TEST(ChipSwimlaneRunExportTest, OptionalFrequencyAllocationFailurePreservesTaskAndPhaseExport) {
+    ScratchDir scratch("frequency_oom");
+    ChipSwimlaneCollector collector;
+    bool attempted = false;
+    auto alloc = [&](size_t bytes) -> void * {
+        if (bytes == sizeof(simpler::dfx::FrequencyRing)) {
+            attempted = true;
+            throw std::bad_alloc();
+        }
+        return fixture::fixture_alloc(bytes);
+    };
+    simpler::dfx::FrequencyRing *ring = nullptr;
+    simpler::dfx::DeviceFrequencyConfig config{
+        4,
+        [](void *, const void *, size_t) {
+            return 0;
+        },
+        &ring
+    };
+    ASSERT_EQ(
+        collector.initialize(
+            fixture::kNumAicore, fixture::kAicpuThreads, 0, ChipSwimlaneLevel::SCHED_PHASES, alloc, nullptr,
+            fixture::fixture_free, nullptr, nullptr, config
+        ),
+        0
+    );
+    EXPECT_TRUE(attempted);
+    fixture::PhaseBuffers buffers;
+    fixture::populate(collector, buffers, scratch.path);
+    ASSERT_EQ(collector.export_swimlane_json(), 0);
+    expect_matches_golden(scratch.path);
+    collector.finalize(nullptr, fixture::fixture_free);
+}
+
+TEST(ChipSwimlaneRunExportTest, FrequencyUsesThePublishedExecutionAtEveryEnabledLevel) {
+    class Frequency final : public simpler::dfx::SocFrequency {
+    public:
+        simpler::dfx::FrequencyWindow window(uint64_t start, uint64_t end, uint64_t resource) noexcept override {
+            EXPECT_EQ(resource, 123u);
+            EXPECT_EQ(start, 100u);
+            EXPECT_EQ(end, 200u);
+            return {{{125, 800}, {175, 1850}}, {{130, 2000}}, {{135, 1600}}};
+        }
+    };
+
+    ScratchDir scratch("frequency");
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(init_collector(collector), 0);
+    fixture::PhaseBuffers buffers;
+    fixture::populate(collector, buffers, scratch.path);
+    auto data = collector.seal_run_export();
+    data.frequency = std::make_shared<Frequency>();
+    ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data), 0);
+    EXPECT_EQ(read_file(artifact_path(scratch.path)).find("\"soc_frequency\""), std::string::npos);
+    data.execution_end.emplace();
+    data.execution_end->start_cycle = 100;
+    data.execution_end->end_cycle = 200;
+    dfx_feature_end(*data.execution_end, DfxExecutionFeature::ChipSwimlane).resource = 123;
+    for (auto level :
+         {ChipSwimlaneLevel::TASK_TIMING, ChipSwimlaneLevel::SCHEDULE_TIMING, ChipSwimlaneLevel::SCHED_PHASES,
+          ChipSwimlaneLevel::ORCH_PHASES}) {
+        data.level = level;
+        ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data), 0);
+        const auto json = read_file(artifact_path(scratch.path));
+        EXPECT_NE(json.find("\"period_ns\": 1000000,"), std::string::npos);
+        EXPECT_NE(json.find("\"slow_period_ns\": 10000000,"), std::string::npos);
+        EXPECT_NE(json.find("\"aicore_mhz\": [[125, 800], [175, 1850]]"), std::string::npos);
+        EXPECT_NE(json.find("\"aicpu_mhz\": [[130, 2000]]"), std::string::npos);
+        EXPECT_NE(json.find("\"hbm_mhz\": [[135, 1600]]"), std::string::npos);
+    }
+    collector.finalize(nullptr, fixture::fixture_free);
+}

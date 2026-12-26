@@ -61,6 +61,7 @@
 #include "common/core_type.h"
 #include "common/dfx_execution.h"
 #include "common/host_phase_kind.h"
+#include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "common/scheduler_profiling.h"
 // The owning runtime's task handle. Each runtime has its own TaskId in its own
@@ -597,6 +598,53 @@ static_assert(offsetof(ReadyQueueEntry, execution_sequence) == 32, "ReadyQueueEn
 static_assert(__is_trivially_copyable(ReadyQueueEntry), "ReadyQueueEntry must be memcpy-able");
 static_assert(__is_standard_layout(ReadyQueueEntry), "ReadyQueueEntry must be standard-layout");
 
+namespace simpler::dfx {
+
+inline constexpr int64_t kFrequencyPeriodNs = 1'000'000;
+inline constexpr int64_t kSlowFrequencyPeriodNs = 10'000'000;
+
+enum class FrequencySource : uint32_t { AiCore, AiCpu, Hbm };
+
+struct DeviceFrequencyPoint {
+    uint64_t cycle;
+    uint32_t mhz;
+    FrequencySource source;
+};
+static_assert(sizeof(DeviceFrequencyPoint) == 16);
+static_assert(__is_trivially_copyable(DeviceFrequencyPoint), "DeviceFrequencyPoint must be memcpy-able");
+static_assert(__is_standard_layout(DeviceFrequencyPoint), "DeviceFrequencyPoint must be standard-layout");
+
+// One GM ring per Chip. The two samplers serialize only the append.
+// Reserve before touching a slot so a delayed Host reader can detect overwrite.
+struct FrequencyRing {
+    static constexpr uint64_t capacity = 65536;
+    static constexpr unsigned count_bits = 17;
+    static_assert(capacity < (1ULL << count_bits));
+    uint64_t cursor;
+    int32_t cpu;
+    int32_t callback;  // Chosen by the A5 entry gate for this execution only.
+    DeviceFrequencyPoint samples[capacity];
+
+    void push(DeviceFrequencyPoint point) {
+        const auto pos = cursor;
+        __atomic_store_n(&cursor, pos + 1, __ATOMIC_RELAXED);
+        wmb();
+        samples[pos % capacity] = point;
+    }
+
+    // The ChipSwimlane END resource carries the exclusive end and length.
+    // The range includes idle samples since the preceding END.
+    uint64_t seal(uint64_t begin) const {
+        const auto count = cursor - begin;
+        return (cursor << count_bits) | (count > capacity ? capacity : count);
+    }
+};
+static_assert(offsetof(FrequencyRing, samples) == 16, "FrequencyRing::samples offset drift");
+static_assert(__is_trivially_copyable(FrequencyRing), "FrequencyRing must be memcpy-able");
+static_assert(__is_standard_layout(FrequencyRing), "FrequencyRing must be standard-layout");
+
+}  // namespace simpler::dfx
+
 // =============================================================================
 // ChipSwimlaneDataHeader - Fixed Header
 // =============================================================================
@@ -661,6 +709,7 @@ struct ChipSwimlaneDataHeader {
      * yet initialized.
      */
     uint32_t handoff_schema;
+    uint64_t frequency_ring;  // Optional GM allocation, outside the periodically mirrored region.
 
 } __attribute__((aligned(64)));
 
@@ -687,6 +736,13 @@ static_assert(
     offsetof(ChipSwimlaneDataHeader, core_to_thread) ==
         offsetof(ChipSwimlaneDataHeader, num_phase_cores) + sizeof(uint32_t),
     "ChipSwimlaneDataHeader: core_to_thread[] must follow num_phase_cores"
+);
+static_assert(__is_trivially_copyable(ChipSwimlaneDataHeader), "ChipSwimlaneDataHeader must be memcpy-able");
+static_assert(__is_standard_layout(ChipSwimlaneDataHeader), "ChipSwimlaneDataHeader must be standard-layout");
+static_assert(
+    offsetof(ChipSwimlaneDataHeader, frequency_ring) ==
+        (offsetof(ChipSwimlaneDataHeader, handoff_schema) + sizeof(uint32_t) + 7) / 8 * 8,
+    "ChipSwimlaneDataHeader: frequency_ring must follow handoff_schema at the next 8-byte boundary"
 );
 static_assert(sizeof(ChipSwimlaneDataHeader) % 64 == 0, "ChipSwimlaneDataHeader must be 64-byte aligned");
 
