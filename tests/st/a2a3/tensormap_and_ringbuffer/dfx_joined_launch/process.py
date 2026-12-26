@@ -138,6 +138,7 @@ def device_worker(payload, device_id, root, *, options=None):
     config = options or {
         "platform": "a2a3",
         "runtime": "tensormap_and_ringbuffer",
+        "transport": "mailbox",
         "collect_across_runs": True,
     }
     worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=device_id)]), **config)
@@ -152,7 +153,8 @@ def device_worker(payload, device_id, root, *, options=None):
         # endpoint the namespace already reserved by this scenario's supervisor.
         worker._assign_shm_namespace = lambda: worker._shm_tree_tokens  # noqa: SLF001
         worker.init()
-    assert all(os.getsid(pid) == os.getsid(0) for pid in worker._chip_pids)  # noqa: SLF001
+    (chip_pid,) = worker._chip_pids  # noqa: SLF001
+    assert os.getsid(chip_pid) == os.getsid(0)
     try:
         yield worker, handle
     except BaseException:
