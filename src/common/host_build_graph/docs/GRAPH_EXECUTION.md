@@ -524,7 +524,11 @@ Graph's compacted output region `[0, required_heap)`. After recording,
 `compact_graph_heap` packs internal buffers by completion-lifetime order without
 adding dependencies: offsets may be reordered by size and non-overlapping
 lifetimes may share the same relative offset, while replay still adds only the
-committed heap base to every internal tensor offset. Recorded Graph placement
+committed heap base to every internal tensor offset. Compaction obeys `GraphHostState::heap_respect_early_dispatch` (default `true`,
+required on A2/A3 for speculative early dispatch and kept conservatively
+enabled on WSE). On A5 and A6, where the Calendar scheduler has no speculative
+early dispatch, bind sets it to `false` so recorded Graph compaction uses exact
+DAG completion order to match top-level heap planning. Recorded Graph placement
 allows 16 million conflict checks. If it exhausts that budget or grows the live
 heap span, it keeps the original relative offsets.
 Everything else in the tensor is carried absolutely, because the boundary

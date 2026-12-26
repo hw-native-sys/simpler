@@ -964,6 +964,7 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     graph_state->separate_execution_storage = true;
+    graph_state->heap_respect_early_dispatch = false;
     graph_state->execution_storage_bytes = task_image::graph_storage_bytes;
     GraphHostStateBinding graph_binding(orchestrator, graph_state.get());
 
@@ -1107,7 +1108,8 @@ int32_t run_host_orchestration(
     }
 
     if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
+            orchestrator, total_tasks, {/*respect_early_dispatch=*/graph_state->heap_respect_early_dispatch},
+            &heap_stats
         )) {
         LOG_ERROR("host-orch: failed to plan the tensor heap");
         return PTO_RUNTIME_ERR_INTERNAL;

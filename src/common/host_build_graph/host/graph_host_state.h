@@ -123,6 +123,8 @@ struct GraphCacheRecord {
 
 struct GraphHostState {
     bool separate_execution_storage{false};
+    // Whether recorded Graph internal heap compaction preserves early-dispatch overlap margins.
+    bool heap_respect_early_dispatch{true};
     bool (*execution_storage_bytes)(const Graph &, uint64_t *) = [](const Graph &recorded_graph, uint64_t *bytes) {
         *bytes = recorded_graph.execution_storage_bytes;
         return *bytes != 0;
