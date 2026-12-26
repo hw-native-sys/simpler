@@ -9,11 +9,12 @@
 
 """Host-only native Tensor collection; no source math."""
 
+import json
 import struct
 from unittest.mock import patch
 
 import numpy as np
-from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig
 
 from ...common.exchange.native import upload
 from ...common.fixed_global_regions import native_span
@@ -40,16 +41,6 @@ def check_registration(chip, *, chip_args, core_args):
         for slot, direction in enumerate(expected):
             actual = target.sig(slot)
             assert actual == direction, (name, slot, actual, direction)
-
-
-def check_retrieval_registration(scan):
-    # Arena, Q, weights, split pages and candidate header.
-    block = [D.INOUT] + [D.IN] * 4
-    check_registration(
-        scan,
-        chip_args=block * 30 + [D.SCALAR] * 3,
-        core_args=block + [D.SCALAR],
-    )
 
 
 def read(worker, endpoint, dtype, shape, *, capture=None):
@@ -151,67 +142,63 @@ def scan_roles(worker, scan):
     """Count actual producers separately from launched and communicating Blocks."""
     roles = []
     ordered = {}
-    for child, device in enumerate(scan.device_ids):
-        args = scan.task_args[child]
-        block = 0
-        for key, arena in scan.arenas.items():
-            if arena.child != child:
-                continue
-            token, stripe, flags, visible = map(int, read(worker, arena.slice(0, 16), "<u4", (4,)))
-            assert (token, stripe) == key and args.tensor(5 * block) == arena.tensor()
-            if flags & 16:
-                ids = _ordered_blocks(worker, args.tensor(5 * block + 4), arena, visible)
-                assert ordered.setdefault(token, ids) == ids
-            else:
-                ids = range((visible + 7) // 8)
-            span = ids[len(ids) * stripe // 15 : len(ids) * (stripe + 1) // 15]
-            count = sum(min(8, visible - 8 * i) for i in span)
-            if not flags & 16:
-                assert bool(flags & 1) == bool(count)
-            sender = bool(count and not flags & 2)
-            broadcast = bool(flags & 2048)
-            if flags & 8:
-                header_sites = {
-                    (ep.child, ep.core) for (t, _, _), ep in scan.outputs["selection_fa"].items() if t == token
-                }
-                assert len(header_sites) == 10
-                assert broadcast == ((child, arena.core) in header_sites and not flags & 2)
-                assert bool(flags & 4096) == ("cand_pool" in scan.outputs and not flags & 2)
-            payload = 6 * (min(count, 512) + (len(span) if flags & 1024 else 0)) if sender else 0
-            roles.append(
-                dict(
-                    device=device,
-                    core=arena.core,
-                    token=token,
-                    stripe=stripe,
-                    rows=count,
-                    scoring=bool(count),
-                    merge=bool(flags & 2),
-                    root=bool(flags & 4),
-                    remote_cache=bool(count and not flags & 128),
-                    summary_sender=sender,
-                    summary_receiver=False,
-                    summary_entry=bool((flags & 1 or flags & 16 and flags & 32) and not flags & 2),
-                    summary_entries=0,
-                    summary_directory_bytes=0,
-                    summary_bytes=payload,
-                    summary_received_bytes=0,
-                    header_sender=bool(flags & 2 and flags & 64),
-                    header_receiver=bool(flags & 4 and flags & 64),
-                    header_bytes=4 * (1 + min(visible, 512)) if flags & 2 and flags & 64 else 0,
-                    selection_sender=bool(flags & 8 and flags & 2),
-                    selection_receiver=broadcast,
-                    selection_bytes=4 * (1 + min(visible, 512)) if broadcast else 0,
-                    selection_barrier=bool(flags & 8),
-                    control_only=not (count or flags & 6 or broadcast or flags & 4096),
-                    gather_barrier=bool(flags & 32),
-                    header_barrier=bool(flags & 64),
-                )
+    (device,) = scan.device_ids
+    args = scan.task_args
+    keys = tuple((token, stripe) for token in range(8) for stripe in range(15))
+    assert args.tensor_count() == 5 * len(keys)
+    for block, key in enumerate(keys):
+        arena = scan.arenas[key]
+        token, stripe, flags, visible = map(int, read(worker, arena.slice(0, 16), "<u4", (4,)))
+        assert (token, stripe) == key and args.tensor(5 * block) == arena.tensor()
+        if flags & 16:
+            ids = _ordered_blocks(worker, args.tensor(5 * block + 4), arena, visible)
+            assert ordered.setdefault(token, ids) == ids
+        else:
+            ids = range((visible + 7) // 8)
+        span = ids[len(ids) * stripe // 15 : len(ids) * (stripe + 1) // 15]
+        count = sum(min(8, visible - 8 * i) for i in span)
+        if not flags & 16:
+            assert bool(flags & 1) == bool(count)
+        sender = bool(count and not flags & 2)
+        broadcast = bool(flags & 2048)
+        if flags & 8:
+            header_sites = {(ep.child, ep.core) for (t, _, _), ep in scan.outputs["selection_fa"].items() if t == token}
+            assert len(header_sites) == 10
+            assert broadcast == ((arena.child, arena.core) in header_sites and not flags & 2)
+            assert bool(flags & 4096) == ("cand_pool" in scan.outputs and not flags & 2)
+        payload = 6 * (min(count, 512) + (len(span) if flags & 1024 else 0)) if sender else 0
+        roles.append(
+            dict(
+                device=device,
+                core=arena.core,
+                token=token,
+                stripe=stripe,
+                rows=count,
+                scoring=bool(count),
+                merge=bool(flags & 2),
+                root=bool(flags & 4),
+                remote_cache=bool(count and not flags & 128),
+                summary_sender=sender,
+                summary_receiver=False,
+                summary_entry=bool((flags & 1 or flags & 16 and flags & 32) and not flags & 2),
+                summary_entries=0,
+                summary_directory_bytes=0,
+                summary_bytes=payload,
+                summary_received_bytes=0,
+                header_sender=bool(flags & 2 and flags & 64),
+                header_receiver=bool(flags & 4 and flags & 64),
+                header_bytes=4 * (1 + min(visible, 512)) if flags & 2 and flags & 64 else 0,
+                selection_sender=bool(flags & 8 and flags & 2),
+                selection_receiver=broadcast,
+                selection_bytes=4 * (1 + min(visible, 512)) if broadcast else 0,
+                selection_barrier=bool(flags & 8),
+                control_only=not (count or flags & 6 or broadcast or flags & 4096),
+                gather_barrier=bool(flags & 32),
+                header_barrier=bool(flags & 64),
             )
-            if "cand_pool" in scan.outputs:
-                roles[-1]["candidate_bytes"] = 4 * (1 + min((visible + 7) // 8, 2048)) if flags & 4096 else 0
-            block += 1
-        assert block == 30
+        )
+        if "cand_pool" in scan.outputs:
+            roles[-1]["candidate_bytes"] = 4 * (1 + min((visible + 7) // 8, 2048)) if flags & 4096 else 0
     _scan_communication(roles)
     counts = {}
     for name in (
@@ -284,3 +271,53 @@ def check_groups(case, final_checks, groups, views, **kwargs):
         results.append(dict(outputs=list(tensors), check=tag, elements=count, errors=errors))
         assert not errors, "\n".join(errors)
     return results
+
+
+def run_indexer_binding(worker, implementation, binding, tmp_path):
+    registration = implementation.build(build_dir=tmp_path / "build").register(binding)
+    config = CallConfig()
+    config.enable_dep_gen = True
+    config.output_prefix = str(tmp_path / "capture")
+    run = registration.launch(binding, config)
+    registration.wait(run, timeout=180)
+    registration.retire(run)
+    return json.loads((tmp_path / "capture/calendar.json").read_text())
+
+
+def bound_scan_inputs(worker, inputs, devices):
+    """Publish independent read-only cache images before the scan prepares."""
+    from ...common.c1_cache import bind_index_cache, bind_main_cache  # noqa: PLC0415
+
+    initial = inputs["read_only_cache"]
+    cache = bind_main_cache(
+        worker, initial["pool"], inputs["table"], owners=range(8), offset=0, page_offset=0x3000000, device_ids=devices
+    )
+    pages = bind_index_cache(
+        worker,
+        *inputs["history"][:2],
+        owners=range(8),
+        device_ids=devices,
+        initial=initial,
+        offsets=dict(
+            split_k=0x1000000,
+            split_s=0x2000000,
+            combined_k=0x2100000,
+            split_pages=0x3001000,
+            combined_pages=0x3002000,
+        ),
+    )
+    return dict(inputs, main_cache=cache, index_cache=pages)
+
+
+def check_retrieval(worker, scan, golden, inputs):
+    views = {}
+    weight_ref = golden.reference(inputs)["scan_weights"]
+    for name, endpoints in scan.output_addresses.items():
+        if endpoints:
+            dtype = "bf16" if name in ("scan_scores", "scan_weights") else "<i4"
+            views[name] = {owner: read(worker, endpoint, dtype, (1, -1)) for owner, endpoint in endpoints.items()}
+    for owner, weight in views.get("scan_weights", {}).items():
+        np.testing.assert_array_equal(weight, weight_ref[owner])
+    errors, count = golden.selection_reference(inputs, views)
+    assert count > 0 and not errors, "\n".join(errors)
+    return views

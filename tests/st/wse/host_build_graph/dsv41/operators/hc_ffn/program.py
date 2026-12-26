@@ -13,35 +13,29 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.host_binding import preparation
 from ...common.tensor_transfer import Endpoint
-from ...common.workspace import allocate_workspaces, require_device_order
+from ...common.topology import device_id, placement_override
+from ...common.workspace import allocate_workspaces
 from .kernels.orchestration.deploy import prepare as prepare_binding
+
+_ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
 
 
 @dataclass
 class Program:
     core: object
-    orchestration: bytes
+    chip: object
+    platform: str
+    build_dir: Path
 
     @property
     def children(self):
         return [(234, self.core)]
-
-    def register(self, worker):
-        return worker.register(
-            ChipCallable.build(
-                signature=[D.INOUT] * 40 + [D.IN] * 60 + [D.SCALAR] * 86,
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=self.children,
-            )
-        )
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -58,12 +52,15 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
+    chip = ChipCallable.build(
+        platform=platform,
+        signature=[D.INOUT] * 160 + [D.IN] * 240 + [D.SCALAR] * 81,
+        func_name="aicpu_orchestration_entry",
+        config_name="aicpu_orchestration_config",
+        binary=compiler.compile_orchestration("host_build_graph", str(_ORCHESTRATION), build_dir=build_dir),
+        children=[(234, core)],
     )
+    return Program(core, chip, platform, Path(build_dir))
 
 
 def encode(inputs):
@@ -109,17 +106,21 @@ def encode(inputs):
     return values
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), owners=None, placement=None, front_offsets=None, batch=None):
-    device_ids = require_device_order(worker, device_ids)
+def prepare(
+    worker, inputs, *, device_ids=None, owners=None, placement=None, front_offsets=None, batch=None, group_id=0
+):
+    device = device_id(worker, device_ids)
+    placement = placement_override(placement)
     values = dict(inputs)
     if "front_frames" in values:
         front = values.pop("front_frames")
         for name, offset, size in (("residual", front_offsets[0], 4096), ("coeff", front_offsets[1], 768)):
             endpoints = []
             for rank in range(80):
-                child, block = rank % 4, rank // 4
-                core = front["cores"][child][block]
-                address = front["windows"][child][core]
+                panel, block = rank % 4, rank // 4
+                child = 0
+                core = front["cores"][panel][block]
+                address = front["windows"][panel][core]
                 endpoints.append(
                     Endpoint(address, address.nbytes, child, core, front["device_ids"][child]).slice(offset, size)
                 )
@@ -130,49 +131,47 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), owners=None, placement=N
 
         values["attention"] = wo.output_bindings(worker, projection)["attention_out"]
     with preparation(worker, batch, projection) as active:
-        stage = prepare_binding(
-            active, encode(values), device_ids=device_ids, owners=owners, placement=placement, pending=batch is not None
+        result = prepare_binding(
+            active, encode(values), device_ids=device, owners=owners, placement=placement, pending=batch is not None
         )
         if batch is None:
-            allocate_workspaces(active, stage)
-        return stage
+            allocate_workspaces(active, result)
+            result["root_args"] = (arguments(result, group_id=group_id),)
+        return result
 
 
-def arguments(binding, child, *, group_id):
-    from simpler.task_interface import TaskArgs  # noqa: PLC0415
-    from simpler.task_interface import TensorArgType as T  # noqa: PLC0415
-
+def arguments(binding, *, group_id):
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("HC FFN requires its 80-owner Group ID")
     args = TaskArgs()
-    blocks = [binding["blocks"][r] for r in binding["ranks"][child]]
-    for block in blocks:
-        args.add_tensor(block[0], T.INOUT)
-    for core in binding["cores"][child]:
-        args.add_tensor(binding["workspace"][child, core].tensor, T.INOUT)
-    for block in blocks:
-        for source in block[1:]:
-            args.add_tensor(source, T.INPUT)
-    for value in (child, *binding["device_ids"], group_id):
-        args.add_scalar(value)
+    for rank in range(80):
+        args.add_tensor(binding["blocks"][rank][0], TensorArgType.INOUT)
+    for slot in binding["placement"]:
+        args.add_tensor(binding["workspace"][slot].tensor, TensorArgType.INOUT)
+    for rank in range(80):
+        for source in binding["blocks"][rank][1:]:
+            args.add_tensor(source, TensorArgType.INPUT)
+    args.add_scalar(group_id)
     for owner, mask, slot in zip(binding["owners"], binding["masks"], binding["placement"], strict=True):
         offset = binding["workspace"][slot].offset
         args.add_scalar(owner | (mask << 8) | (offset << 32))
     return args
 
 
+def register_device(compiled, binding):
+    return binding["worker"].register(compiled.chip)
+
+
+def launch_device(worker, handle, binding, config=None):
+    if worker is not binding["batch"].worker:
+        raise ValueError("expert binding belongs to another Worker")
+    return binding["batch"].launch(handle, binding["root_args"][0], config)
+
+
 def output_bindings(worker, binding):
     if binding["worker"] is not worker:
         raise ValueError("HC outputs belong to a different Worker")
     return binding["outputs"]
-
-
-def launch(worker, program, binding, *, group_id, config=None):
-    """Submit the four native Device calls once; the caller owns the outer wait."""
-    from ...common.host_binding import launch_grouped  # noqa: PLC0415
-
-    calls = [arguments(binding, child, group_id=group_id) for child in range(4)]
-    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)
 
 
 def resident_outputs(binding, completion=None):

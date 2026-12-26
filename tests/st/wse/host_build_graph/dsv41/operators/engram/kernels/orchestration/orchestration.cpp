@@ -10,8 +10,8 @@
  */
 #include "deploy.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::engram::Tensors + dsv41::engram::Scalars};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
+    return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {

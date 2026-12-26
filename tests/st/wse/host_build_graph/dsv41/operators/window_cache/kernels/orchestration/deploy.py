@@ -12,9 +12,11 @@
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames
+from .....common.host_binding import physical_core_words
 from .....common.host_binding import tensor_endpoint as endpoint
 from .....common.peer_binding import prepare_sram_peers
+from .....common.topology import device_id, physical_core_id, region_owner
 from .layout import ARENA_BYTES, FIELDS, WINDOW_BYTES
 
 SPECS = {
@@ -36,8 +38,9 @@ def _sources(batch, inputs, placement):
             continue
         shape, dtype = SPECS[name]
         for rank in range(32):
-            child = rank % 4
-            core = placement[child][rank // 4]
+            shard = rank % 4
+            child = 0
+            core = placement[shard][rank // 4]
             if "operands" in value:
                 operand = value["operands"][child][core]
                 batch.indirect_input(operand)
@@ -59,56 +62,64 @@ def _sources(batch, inputs, placement):
     return resident, sizes
 
 
-def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
+def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_cores=None):
     worker = batch.worker
-    devices = tuple(device_ids)
-    memories = require_die(worker, devices)
-    placement = core_lists(cores, 8, first_core=20)
+    devices = (device_id(worker, device_ids),)
+    selected = tuple(tuple(physical_core_id(region_owner(shard, k), cores) for k in range(30)) for shard in range(4))
+    placement = tuple(row[20:28] for row in selected) if compute_cores is None else compute_cores
     if type(group_id) is not int or not 0 <= group_id < 8:
         raise ValueError("cache Group ID must be in [0, 8)")
     epsilon = np.float32(rms_epsilon)
     if not np.isfinite(epsilon) or epsilon <= 0:
         raise ValueError("cache RMS epsilon must be finite and positive")
     resident, sizes = _sources(batch, inputs, placement)
-    frames, cleanup = allocate_frames(batch, memories, placement, sizes)
+
+    def allocate(rows, size):
+        flat, cleanup = allocate_frames(batch, tuple(c for row in rows for c in row), size)
+        count = len(rows[0])
+        return tuple(flat[i : i + count] for i in range(0, len(flat), count)), cleanup
+
+    frames, cleanup = allocate(placement, sizes)
     static = FrameInputs(batch)
     allocations = tuple(dict(zip(row, frame, strict=True)) for row, frame in zip(placement, frames, strict=True))
-    bound = [dict(kv_sum=[], rotation=[], gamma=[]) for _ in devices]
+    bound = [dict(kv_sum=[], rotation=[], gamma=[]) for _ in placement]
     shards = []
     for rank in range(32):
-        child = rank % 4
-        core = placement[child][rank // 4]
-        base = allocations[child][core]
-        shard = batch.view(base.tensor((136,), DataType.UINT8), address=base, child=child, core=core)
-        batch.output(shard)
-        shards.append(shard)
+        shard = rank % 4
+        child = 0
+        core = placement[shard][rank // 4]
+        base = allocations[shard][core]
+        shard_view = batch.view(base.tensor((136,), DataType.UINT8), address=base, child=child, core=core)
+        batch.output(shard_view)
+        shards.append(shard_view)
         cursor = ARENA_BYTES
-        for name in bound[child]:
+        for name in bound[shard]:
             if (name, rank) in resident:
-                bound[child][name].append(resident[name, rank])
+                bound[shard][name].append(resident[name, rank])
                 continue
             data = inputs[name]
             start = base + cursor
             if name == "gamma":
-                data = data[128 * child : 128 * (child + 1)]
+                data = data[128 * shard : 128 * (shard + 1)]
                 start = base + FIELDS["gamma"][0]
             else:
                 cursor += data.nbytes
             tensor = start.tensor(data.shape, SPECS[name][1])
             static.write(batch.view(tensor, address=start, child=child, core=core), data.tobytes())
-            bound[child][name].append(tensor)
-    receivers = tuple(tuple(core for core in range(30) if core % 3 != 2) for _ in devices)
-    replicas, release = allocate_frames(batch, memories, receivers, WINDOW_BYTES + 32 + 1280)
+            bound[shard][name].append(tensor)
+    receivers = tuple(tuple(row[i] for i in range(30) if i % 3 != 2) for row in selected)
+    replicas, release = allocate(receivers, WINDOW_BYTES + 32 + 1280)
     cleanup.callback(release.pop_all().close)
-    windows = [{} for _ in devices]
+    windows = [{} for _ in receivers]
     tables, slots = [], []
     # Every reader shares this exact initial image and ordered update stream.
     initial = inputs["window"].tobytes()
     updates_bytes = inputs["slots"].tobytes()
     updates = sorted(set(np.frombuffer(updates_bytes, "<u4").tolist()))
-    for child, row in enumerate(receivers):
-        for core, base in zip(row, replicas[child], strict=True):
-            windows[child][core] = batch.view(
+    for shard, row in enumerate(receivers):
+        child = 0
+        for core, base in zip(row, replicas[shard], strict=True):
+            windows[shard][core] = batch.view(
                 base.tensor((256, 544), DataType.UINT8), address=base, child=child, core=core
             )
             first = 0
@@ -157,6 +168,8 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
         tables=peers.endpoints,
         device_ids=devices,
         cores=placement,
+        selected_cores=selected,
+        resident=resident,
         group_id=group_id,
         rms_epsilon_bits=epsilon.view("<u4").item(),
     )
@@ -167,14 +180,14 @@ class Binding(dict):
     def input_endpoints(self):
         return {
             name: {
-                4 * i + child: endpoint(
+                4 * i + shard: endpoint(
                     t,
-                    self["worker"].device_memory(worker_id=child),
-                    child=child,
-                    core=self["cores"][child][i],
-                    device_id=self["device_ids"][child],
+                    self["worker"].device_memory(worker_id=(0)),
+                    child=(0),
+                    core=self["cores"][shard][i],
+                    device_id=self["device_ids"][(0)],
                 )
-                for child, row in enumerate(self["inputs"])
+                for shard, row in enumerate(self["inputs"])
                 for i, t in enumerate(row[name])
             }
             for name in self["inputs"][0]
@@ -185,16 +198,19 @@ class Binding(dict):
         result = {}
         for name, descriptor in self["outputs"].items():
             if name == "window":
-                locations = ((owner, owner // 30, owner % 30) for owner in sorted({x for g in FA_GROUPS for x in g}))
+                locations = (
+                    (owner, owner // 30, self["selected_cores"][owner // 30][owner % 30])
+                    for owner in sorted({x for g in FA_GROUPS for x in g})
+                )
             else:
                 locations = ((rank, rank % 4, descriptor["cores"][rank % 4][rank // 4]) for rank in range(32))
             result[name] = {
                 rank: endpoint(
                     descriptor["windows"][child][core],
-                    memory=self["worker"].device_memory(worker_id=child),
-                    child=child,
+                    memory=self["worker"].device_memory(worker_id=(0)),
+                    child=(0),
                     core=core,
-                    device_id=self["device_ids"][child],
+                    device_id=self["device_ids"][(0)],
                 )
                 for rank, child, core in locations
             }
@@ -209,22 +225,27 @@ class Binding(dict):
         return self.input_endpoints
 
 
-def arguments(binding, child):
+def arguments(binding):
+    """Build native Chip arguments for Window Cache."""
     args = TaskArgs()
     for name in ("shard", "window"):
-        for tensor in binding["outputs"][name]["windows"][child].values():
-            args.add_tensor(tensor, TensorArgType.INOUT)
-    for values in binding["inputs"][child].values():
-        for tensor in values:
-            args.add_tensor(tensor, TensorArgType.INPUT)
+        for shard in range(4):
+            for tensor in binding["outputs"][name]["windows"][shard].values():
+                args.add_tensor(tensor, TensorArgType.INOUT)
+    for field in binding["inputs"][0]:
+        for shard in range(4):
+            for tensor in binding["inputs"][shard][field]:
+                args.add_tensor(tensor, TensorArgType.INPUT)
     for name in ("slots", "tables"):
-        for tensor in binding[name][20 * child : 20 * (child + 1)]:
+        for tensor in binding[name]:
             args.add_tensor(tensor, TensorArgType.INPUT)
-    for value in (child, binding["rms_epsilon_bits"], binding["group_id"], *binding["device_ids"]):
-        args.add_scalar(value)
-    for row in binding["cores"]:
-        for value in pack_core_list(row):
-            args.add_scalar(value)
-    for dependency in binding.get("dependencies", ()):
-        args.add_dep(dependency)
+    selected = tuple(core for row in binding["selected_cores"] for core in row)
+    compute = tuple(core for row in binding["cores"] for core in row)
+    for scalar in (
+        binding["rms_epsilon_bits"],
+        binding["group_id"],
+        *physical_core_words(selected),
+        *physical_core_words(compute),
+    ):
+        args.add_scalar(scalar)
     return args

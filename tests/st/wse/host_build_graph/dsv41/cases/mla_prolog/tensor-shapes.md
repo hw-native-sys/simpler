@@ -1,32 +1,18 @@
 # Standalone MLA Prolog
 
-Run the entire eight-token operator on four aligned WSE Devices from the repository root.
+Run the entire eight-token operator on one WSE Device from the repository root.
 The test creates its own fixtures and requires no predecessor layer.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/mla_prolog \
-    --platform wsesim --runtime host_build_graph --device 0-3 --require-pto-isa --manual include
+python -m pytest tests/st/wse/host_build_graph/dsv41/test_mla_single_device.py \
+    --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --require-pto-isa --manual include
 ```
 
-[application.py](application.py) declares the cases, build and deployment entries and
-the `operator_precision` final check. [test_mla_prolog.py](test_mla_prolog.py) runs
-the [native program](../../operators/mla_prolog/program.py) twice on the same binding
-and records precision, placement and replay count in `validation.json`.
-Pass `--enable-chip-swimlane 2` to check per-PE dispatch and parallel QA/KV placement.
-
-| Case | Coverage |
-| ---- | -------- |
-| `component_chain` | Standard WQ-B projection, entry 17 |
-| `compensated_component_chain` | Compensated WQ-B projection, entry 137 |
-| `duplicate_window_slots` | Tokens 0 and 7 both target slot 17. Token 7 supplies the final record. |
-| `swapped_cores` | Permuted QA and KV placements on the first Device with unchanged logical ranks |
-
-The separate `test_changed_input_rebind` rotates the residual and mixing inputs by one token.
-It prepares the same SRAM layout on the original Worker, reuses the compiled handle,
-and checks all 17 outputs against the CPU reference and a fresh Worker.
-Every invocation checks the captured dependencies. KV projection and cache preparation
-remain independent of QA and query computation. The full-die gathers can wait for
-both branches because they reuse the same Cores.
+[The system test](../../test_mla_single_device.py) runs the component
+chain and checks the outputs against the original reference. It reads the
+actual 120-Core calendar and verifies that KV projection and cache
+preparation stay independent of QA and Query computation. Shared gathers
+can wait for both branches at their consumption points.
 
 ## Inputs and reference
 

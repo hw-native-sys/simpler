@@ -18,17 +18,14 @@ import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
-from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
 from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback import golden as cache_golden
 from tests.st.wse.host_build_graph.dsv41.cases.common import hc_norm
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_main_cache, cache_slots
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
 
 from . import golden
-from .placement import check_invalid_writers, check_launches, check_placement
 from .runner import _outputs, _read, compare
 
 
@@ -47,7 +44,7 @@ def _check_publication(deployment, run, previous):
     )
     worker = deployment.worker
     with pytest.MonkeyPatch.context() as guard:
-        guard.setattr(worker, "submit", lambda *a, **kw: pytest.fail("stale K64 reached submit"))
+        guard.setattr(worker, "_submit_locked", lambda *a, **kw: pytest.fail("stale K64 reached submit"))
         guard.setattr(worker, "copy_to", lambda *a, **kw: pytest.fail("stale K64 reached upload"))
         with pytest.raises(ValueError, match="generation"):
             key.prepare(worker, dict(inputs, latent_k64=old), device_ids=deployment.device_ids)
@@ -60,7 +57,7 @@ def _check_norm_sources(worker, inputs, sources, device_ids):
     mixed["shards"][-1] = dict(mixed["shards"][-1], endpoint=second["shards"][-1]["endpoint"])
     with pytest.MonkeyPatch.context() as guard:
         guard.setattr(worker, "copy_to", lambda *a, **kw: pytest.fail("wrong HC source reached upload"))
-        guard.setattr(worker, "submit", lambda *a, **kw: pytest.fail("wrong HC source reached submit"))
+        guard.setattr(worker, "_submit_locked", lambda *a, **kw: pytest.fail("wrong HC source reached submit"))
         for bad in (
             mixed,
             dict(first, completion=second["completion"]),
@@ -88,7 +85,7 @@ def _check_rejected_preparations(worker, inputs, cache_reference, overlap, membe
     options = dict(placement=placement, members=members, device_ids=device_ids)
     with pytest.MonkeyPatch.context() as guard:
         guard.setattr(worker, "copy_to", lambda *a, **kw: pytest.fail("invalid C2 preparation reached upload"))
-        guard.setattr(worker, "submit", lambda *a, **kw: pytest.fail("invalid C2 preparation reached submit"))
+        guard.setattr(worker, "_submit_locked", lambda *a, **kw: pytest.fail("invalid C2 preparation reached submit"))
         if cache_reference is not None:
             with pytest.raises(ValueError, match="main_rotation shape"):
                 program.prepare(worker, dict(inputs, main_rotation=inputs["main_rotation"][:4]), **options)
@@ -104,31 +101,21 @@ def _check_rejected_preparations(worker, inputs, cache_reference, overlap, membe
             program.prepare(worker, inputs, arena_offset=overlap, **options)
 
 
-def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
+def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0,)):
     if case not in ("norm", "norm_following", "norm_following_main_cache"):
         raise ValueError("unknown original resident compressor mode")
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
-        platform=platform,
-        runtime="host_build_graph",
-        transport="mailbox",
-    )
+    worker = Worker(WorkerSpec(2, device_id=device_ids[0]), platform=platform, runtime="host_build_graph")
     try:
         compiled = program.build(platform, build_dir=work / "build-compressor")
-        entry = compiled.register(worker)
-        producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer")
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         count = 1 if case == "norm" else 2
         sources, values, readbacks, records, producer = hc_norm.produce(
-            worker, producer_entry, work, count, config, read=_read, device_ids=device_ids
+            worker, work, count, config, read=_read, device_ids=device_ids
         )
         logical = golden.make_inputs("two_batches" if count == 2 else "fixed_batch")
         logical["x"] = values[0]
@@ -151,7 +138,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
                 worker,
                 cache_reference["pool"],
                 cache_reference["main"],
-                owners=tuple(range(4)),
+                owners=(0,),
                 offset=0,
                 page_offset=2 * 1024 * 1024,
                 device_ids=device_ids,
@@ -166,8 +153,6 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
         source = sources[-1]["shards"][-1]["endpoint"]
         window = worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
         # The caller holds both HC allocations across failed binding attempts.
-        completion = hc_program.launch(worker, producer_entry, producer, config)
-        sources[-1].update(hc_program.resident_norm(producer, completion))
         retained = producer["cleanup"].pop_all()
         _check_rejected_preparations(
             worker, inputs, cache_reference, source.address.base - window.base, members, placement, device_ids
@@ -181,8 +166,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             members=members,
             device_ids=device_ids,
         )
-        if cache is not None:
-            check_invalid_writers(deployment, entry)
+        entry = compiled.register_device(deployment)
         cache_checks = []
         expected = golden.reference(logical)
         previous_output = None
@@ -218,8 +202,6 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
                 )
         assert deployment.options["batches"] == count
         _check_preserved(worker, sources, readbacks)
-        check_placement(deployment, members, _read, placement=placement, sources=sources)
-        check_launches(config, entry, deployment, runs=2, expected_rounds=3 * count + 1)
         sync = {"status": "not requested"}
         if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
             trace = generate_group_trace(work / "capture")
@@ -240,9 +222,9 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             acknowledgement="completed invocation and output reads before arena reuse",
         )
         (work / "resident-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+        worker.unregister(entry)
         deployment.batch.close()
         producer["batch"].close()
         return verdict
     finally:
         worker.close()
-        RuntimeBuilder._LIB_DIR = previous

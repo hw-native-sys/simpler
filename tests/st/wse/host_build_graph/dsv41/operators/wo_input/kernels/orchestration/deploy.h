@@ -14,63 +14,63 @@
 #include <stdexcept>
 #include <vector>
 #include <array>
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
 #include "../../../../common/orchestration/collective_plan.h"
 
 namespace dsv41::wo_input {
 #include "layout.h"
-inline constexpr unsigned Scalars = 8 + 4 * CoreListWords;
-inline void deploy(const ChipTaskArgs &args) {
-    if (args.scalar_count() != Scalars) throw std::invalid_argument("WO input ABI");
-    const auto child = args.scalar<unsigned>(0), collect = args.scalar<unsigned>(5);
-    const unsigned attention_count = args.scalar<unsigned>(6);
-    const uint64_t transfers = args.scalar<uint64_t>(7);
-    const unsigned remote_rotation = transfers & 0xffffu;
-    const bool local_packets = transfers & (1u << 16);
-    if (child >= 4 || collect >= 8 || args.scalar<unsigned>(1 + child) != rt_wse_device_id() || transfers >> 17 ||
-        (local_packets && (attention_count != 16 || remote_rotation)))
-        throw std::invalid_argument("invalid WO input Device, Group or transfer plan");
-    if (attention_count != 0 && attention_count != 1 && attention_count != 16)
-        throw std::invalid_argument("WO input attention requires local heads, a complete source or 16 roots");
-    if (args.tensor_count() != static_cast<int>(48 + attention_count)) throw std::invalid_argument("WO input ABI");
-    const CoreList local(args, 8 + child * CoreListWords);
-    std::vector<wse::GroupEndpoint> members;
-    for (unsigned device = 0; device < 4; ++device) {
-        if (local_packets && device != child) continue;
-        const CoreList row(args, 8 + device * CoreListWords);
-        for (unsigned block = 0; block < 16; ++block)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({args.scalar<unsigned>(1 + device), row.core_at(block), pe});
-    }
-    orchestration::define_group(collect, members, true);
-    constexpr unsigned count = 16;
-    std::array<CoreTaskArgs, count> blocks;
-    std::array<std::array<Tensor, 11>, count> views;
-    std::array<orchestration::Placement, count> placement{};
-    std::array<uint8_t *, count> frames{};
+
+inline void deploy(const ChipTaskArgs &root) {
+    const auto device = rt_wse_device_id();
+    if (unsigned(root.tensor_count()) < 192 ||
+        (unsigned(root.scalar_count()) != 4 && unsigned(root.scalar_count()) != 12))
+        throw std::invalid_argument("invalid WO input root arguments");
+    const unsigned group = root.scalar<unsigned>(0);
+    const unsigned attention = root.scalar<unsigned>(1);
+    const unsigned local_flag = root.scalar<unsigned>(2);
+    const uint64_t remote_mask = root.scalar<uint64_t>(3);
+    if (unsigned(root.tensor_count()) != 192 + attention || (attention != 0 && attention != 1 && attention != 16) ||
+        group >= WSE_GROUP_COUNT || local_flag > 1)
+        throw std::invalid_argument("invalid WO input attention or flag arguments");
+    const bool explicit_placement = unsigned(root.scalar_count()) == 12;
+    const bool local_packets = local_flag != 0;
+    if (local_packets && (attention != 16 || remote_mask != 0))
+        throw std::invalid_argument("local WO packet groups require 16 attention roots and local rotation");
+    std::array<std::vector<wse::GroupEndpoint>, 4> members;
+    std::vector<CoreTaskArgs> blocks(64);
+    std::vector<std::array<Tensor, 11>> views(64);
+    std::array<orchestration::Placement, 64> placement{};
+    std::array<uint8_t *, 64> frames{};
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {collect};
-    for (unsigned block = 0; block < count; ++block) {
-        const unsigned rank = (block / 8) * 32 + child * 8 + block % 8;
-        auto &v = views[block];
-        v[0] = args.tensor(block).ref();
-        v[1] = args.tensor(16 + block).ref();
-        const auto core = local.core_at(block);
+    if (group + (local_packets ? 3 : 0) >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid WO packet Group IDs");
+    for (unsigned i = 0; i < (local_packets ? 4u : 1u); ++i)
+        launch.group_ids.push_back(group + i);
+    const unsigned placement_word = explicit_placement ? 4 : unsigned(root.scalar_count());
+    for (unsigned index = 0; index < 64; ++index) {
+        const unsigned reticle = index / 16, block = index % 16;
+        const unsigned rank = (block / 8) * 32 + reticle * 8 + block % 8;
+        const unsigned cohort = local_packets ? reticle : 0;
+        const auto core = physical_core_id(root, placement_word, index, region_owner(reticle, block));
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members[cohort].push_back({device, core, pe});
+        auto &v = views[index];
+        v[0] = root.tensor(index).ref();
+        v[1] = root.tensor(64 + index).ref();
         const auto window = rt_wse_local_sram(core);
         const auto offset =
             orchestration::workspace_offset(window, v[0], v[1], layout::IO_BYTES, layout::REQUIRED, layout::ALIGNMENT);
-        placement[block] = {rt_wse_device_id(), core, offset};
-        frames[block] = reinterpret_cast<uint8_t *>(window.base + offset);
-        v[2] = args.tensor(32 + block).ref();
+        placement[index] = {device, core, offset};
+        frames[index] = reinterpret_cast<uint8_t *>(window.base + offset);
+        v[2] = root.tensor(128 + index).ref();
         for (unsigned source = 0; source < 8; ++source) {
-            const unsigned root = 2 * source + rank / 32;
-            if (attention_count) {
-                auto root_view = args.tensor(48 + (attention_count == 1 ? 0 : root)).ref();
-                if (attention_count == 1) {
+            const unsigned head_root = 2 * source + rank / 32;
+            if (attention) {
+                auto root_view = root.tensor(192 + (attention == 1 ? 0 : head_root)).ref();
+                if (attention == 1) {
                     const uint32_t shape[] = {32, 512};
-                    root_view = root_view.slice(0, root, root + 1).reshape(shape, 2, true);
+                    root_view = root_view.slice(0, head_root, head_root + 1).reshape(shape, 2, true);
                 }
                 v[3 + source] = root_view.slice(0, rank % 32, rank % 32 + 1, 1, true);
             } else {
@@ -84,20 +84,22 @@ inline void deploy(const ChipTaskArgs &args) {
         }
         for (auto &view : v)
             view.manual_dep = true;
-        blocks[block].add_inout(v[0]);
-        blocks[block].add_inout(v[1]);
+        blocks[index].add_inout(v[0]);
+        blocks[index].add_inout(v[1]);
         for (unsigned field = 2; field < v.size(); ++field)
-            blocks[block].add_input(v[field]);
-        blocks[block].add_scalar(collect);
-        blocks[block].add_scalar(((remote_rotation >> block) & 1) | (attention_count ? 2 : 0));
-        launch.placement.emplace_back(local.core_at(block));
-        launch.block_args.push_back(&blocks[block]);
+            blocks[index].add_input(v[field]);
+        blocks[index].add_scalar(group + cohort);
+        blocks[index].add_scalar(((remote_mask >> index) & 1u) | (attention ? 2u : 0u));
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&blocks[index]);
     }
     orchestration::prepare_tables<layout::RANKS>(
         placement, frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
     );
+    for (unsigned i = 0; i < launch.group_ids.size(); ++i)
+        orchestration::define_group(launch.group_ids[i], members[i], true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
+    invocation.launch_spec.set_block_num(64);
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(26, invocation, launch);
 }

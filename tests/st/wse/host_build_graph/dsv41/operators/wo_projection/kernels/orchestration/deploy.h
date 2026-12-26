@@ -9,77 +9,88 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
-#include <array>
 
 namespace dsv41::wo_projection {
 #include "layout.h"
-inline constexpr unsigned Tensors = 40 + 16 * 6;
-inline constexpr unsigned Scalars = 9 + 4 * CoreListWords;
+inline constexpr unsigned Slots = 80, Projections = 64, Tensors = 2 * Slots + Projections * 6;
+
 inline void deploy(const ChipTaskArgs &args) {
-    if (args.tensor_count() != Tensors || args.scalar_count() != Scalars) throw std::invalid_argument("WO ABI");
-    const unsigned child = args.scalar<unsigned>(0), id = args.scalar<unsigned>(5);
-    unsigned devices[4];
-    for (unsigned i = 0; i < 4; ++i)
-        devices[i] = args.scalar<unsigned>(1 + i);
-    const auto roles = args.scalar<uint64_t>(8);
-    const unsigned mask = roles >> 1;
-    if (child >= 4 || devices[child] != rt_wse_device_id() || id >= 8 || roles >> 21 ||
-        __builtin_popcount(mask) != 16 || args.scalar<uint64_t>(6) >> 48 || args.scalar<uint64_t>(7) >> 48)
-        throw std::invalid_argument("invalid WO projection roles or Device");
-    const auto physical = [&](unsigned device, unsigned block) {
-        return core_at(args, 9 + device * CoreListWords, block);
+    constexpr unsigned Header = 4, RankWords = Projections / 8, PlacementWords = Slots / 8;
+    if (args.tensor_count() != Tensors || args.scalar_count() != Header + RankWords + PlacementWords)
+        throw std::invalid_argument("invalid WO projection arguments");
+    const auto device = rt_wse_device_id();
+    const unsigned group = args.scalar<unsigned>(0);
+    const unsigned exchange = args.scalar<unsigned>(1);
+    const uint64_t mask_lo = args.scalar<uint64_t>(2);
+    const uint64_t mask_hi = args.scalar<uint64_t>(3);
+    if (group >= WSE_GROUP_COUNT || exchange > 1 || (mask_hi >> 16) ||
+        __builtin_popcountll(mask_lo) + __builtin_popcountll(mask_hi) != Projections)
+        throw std::invalid_argument("invalid WO projection header");
+
+    auto has_projection = [&](unsigned slot) {
+        return slot < 64 ? ((mask_lo >> slot) & 1ull) != 0 : ((mask_hi >> (slot - 64)) & 1ull) != 0;
     };
+    auto assignment = [&](unsigned selected) {
+        const auto word = args.scalar<uint64_t>(Header + selected / 8);
+        return static_cast<unsigned>((word >> (8 * (selected % 8))) & 0xffu);
+    };
+    auto physical = [&](unsigned slot) {
+        return physical_core_id(args, Header + RankWords, slot, interleaved_owner(slot));
+    };
+
     std::vector<wse::GroupEndpoint> members;
-    for (unsigned rank = 0; rank < 80; ++rank)
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({devices[rank % 4], physical(rank % 4, rank / 4), pe});
-    orchestration::define_group(id, members, true);
-    std::array<CoreTaskArgs, 20> blocks;
-    std::array<std::array<Tensor, 7>, 20> inputs;
-    std::array<Tensor, 20> arenas;
+    std::vector<CoreTaskArgs> blocks(Slots);
+    std::vector<std::array<Tensor, 7>> views(Slots);
+    std::vector<Tensor> arenas(Slots);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {id};
+    launch.group_ids = {group};
     unsigned selected = 0;
     uint64_t shards = 0;
-    for (unsigned block = 0; block < 20; ++block) {
-        arenas[block] = args.tensor(block).ref();
-        arenas[block].manual_dep = true;
-        const unsigned rank = 4 * block + child;
-        auto &view = inputs[block];
-        view[0] = args.tensor(20 + block).ref();
-        unsigned projection = 64;
-        if (mask & (1u << block)) {
-            projection = (args.scalar<uint64_t>(6 + selected / 8) >> (6 * (selected % 8))) & 63;
-            if (shards & (1ull << projection)) throw std::invalid_argument("duplicate WO projection shard");
+    for (unsigned slot = 0; slot < Slots; ++slot) {
+        const unsigned core = physical(slot);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        arenas[slot] = args.tensor(slot).ref();
+        arenas[slot].manual_dep = true;
+        auto &view = views[slot];
+        view[0] = args.tensor(Slots + slot).ref();
+        unsigned projection = Projections;
+        if (has_projection(slot)) {
+            projection = assignment(selected);
+            if (projection >= Projections || (shards & (1ull << projection)))
+                throw std::invalid_argument("invalid or duplicate WO projection shard");
             shards |= 1ull << projection;
             for (unsigned field = 0; field < 6; ++field)
-                view[field + 1] = args.tensor(40 + selected * 6 + field).ref();
+                view[field + 1] = args.tensor(2 * Slots + selected * 6 + field).ref();
             ++selected;
         }
-        const auto size = arenas[block].nbytes();
-        if (projection == 64 ?
+        const auto size = arenas[slot].nbytes();
+        if (projection == Projections ?
                 size != layout::PARTIAL :
-                size != layout::SCRATCH && (!(roles & 1) || size != layout::SCRATCH + layout::ACTIVATION))
+                size != layout::SCRATCH && (!exchange || size != layout::SCRATCH + layout::ACTIVATION))
             throw std::invalid_argument("WO frame differs from projection role");
-        blocks[block].add_inout(arenas[block]);
+        blocks[slot].add_inout(arenas[slot]);
         for (unsigned field = 0; field < view.size(); ++field) {
-            auto &source = view[projection < 64 ? field : 0];
+            auto &source = view[projection < Projections ? field : 0];
             source.manual_dep = true;
-            blocks[block].add_input(source);
+            blocks[slot].add_input(source);
         }
-        blocks[block].add_scalar(rank, projection, id, static_cast<unsigned>(roles & 1));
-        launch.placement.emplace_back(physical(child, block));
-        launch.block_args.push_back(&blocks[block]);
+        blocks[slot].add_scalar(slot, projection, group, exchange);
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&blocks[slot]);
     }
+    orchestration::define_group(group, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
+    invocation.launch_spec.set_block_num(Slots);
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(101, invocation, launch);
 }
+
 }  // namespace dsv41::wo_projection

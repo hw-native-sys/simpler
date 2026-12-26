@@ -27,7 +27,7 @@ from simpler.worker import RunReclamationUnconfirmed
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from . import fixed_global_regions as storage
-from .host_binding import core_words, pack_cores, registering
+from .host_binding import core_words, physical_core_words, registering
 from .peer_binding import _shared_home, prepare_publications, sram_visible
 
 MAX_BATCH = 80
@@ -43,7 +43,8 @@ class Endpoint:
 
     def __post_init__(self):
         if (
-            not 0 <= self.child < 4
+            type(self.child) is not int
+            or not 0 <= self.child < 4
             or type(self.core) is not int
             or self.core < 0
             or self.nbytes <= 0
@@ -91,6 +92,7 @@ class Edge:
 class Program:
     core: object
     orchestration: bytes
+    platform: str = "wsesim"
 
     def register(self, worker, counts):
         with registering(worker) as keep:
@@ -98,6 +100,7 @@ class Program:
                 count: keep(
                     worker.register(
                         ChipCallable.build(
+                            platform=self.platform,
                             signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT)]
                             + [D.SCALAR] * (2 + core_words(MAX_BATCH)),
                             func_name="aicpu_orchestration_entry",
@@ -129,7 +132,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     orchestration = compiler.compile_orchestration(
         "host_build_graph", str(Path(__file__).with_name("tensor_transfer_orchestration.cpp")), build_dir=build_dir
     )
-    return Program(core, orchestration)
+    return Program(core, orchestration, platform)
 
 
 @dataclass
@@ -218,7 +221,7 @@ class Plan:
                     invocation.add_tensor(source, TensorArgType.INPUT)
                     invocation.add_tensor(target, TensorArgType.INOUT)
                     chosen.append(core)
-                cores = pack_cores(chosen, capacity=MAX_BATCH, distinct=False)
+                cores = physical_core_words(chosen, capacity=MAX_BATCH, distinct=False)
                 for value in (len(batch), phase, *cores):
                     invocation.add_scalar(value)
                 for dependency in dependencies:
@@ -265,8 +268,8 @@ def _validate_edges(edges, memories, devices):
     windows = {}
     for edge in edges:
         for endpoint in (edge.source, edge.target):
-            if endpoint.device_id != devices[endpoint.child]:
-                raise ValueError("endpoint physical Device differs from its L3 child binding")
+            if not 0 <= endpoint.child < len(devices) or endpoint.device_id != devices[endpoint.child]:
+                raise ValueError("endpoint physical Device differs from the selected Device")
             location = (endpoint.child, endpoint.core)
             if location not in windows:
                 windows[location] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
@@ -310,17 +313,17 @@ def prepare(
     memories,
     *,
     global_offset,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     grant_allocator=None,
     permit=None,
     generation=None,
 ):
     """Bind source spans and reserve disjoint home-GM pages for invisible readers."""
-    if global_offset < 0 or global_offset % 64 or len(memories) != 4:
-        raise ValueError("resident transfer requires four home-GM views and aligned storage")
     devices = tuple(device_ids)
-    if len(devices) != 4 or len(set(devices)) != 4:
-        raise ValueError("resident transfers require four distinct physical Devices")
+    if global_offset < 0 or global_offset % 64 or len(devices) not in (1, 4) or len(memories) != len(devices):
+        raise ValueError("resident transfer requires one or four matching home-GM views and aligned storage")
+    if len(set(devices)) != len(devices):
+        raise ValueError("resident transfers require distinct physical Devices")
     edges = tuple(edges)
     publications, consumptions = {}, {}
     snapshots = {}

@@ -13,12 +13,13 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 
 import numpy as np
-from simpler.task_interface import DataType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import allocate_cache
-from .....common.deployment import LI_GROUPS, require_die
+from .....common.deployment import LI_GROUPS
 from .....common.index_cache_binding import index_target_spans
+from .....common.topology import physical_core_id
 from .....operators.retrieval.kernels.orchestration import deploy as retrieval
 from .....operators.retrieval.kernels.orchestration.layout import partition
 from .... import index_project
@@ -51,7 +52,7 @@ def positions(inputs):
     start = opts["index_start"]
     if opts["index_ratio"] != 1 or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("invalid C1 history position")
-    sites = tuple(tuple(divmod(owner, 30) for owner in group) for group in LI_GROUPS)
+    sites = tuple(tuple((0, physical_core_id(owner)) for owner in group) for group in LI_GROUPS)
     rescan = layer_sources(opts["layer"])[0] == "c1_reindex"
     rows = tuple(tuple(f.rows for f in partition(start + t + 1, rescan=rescan)) for t in range(8))
     return Layout(start, sites, rows, tuple(group[0] for group in sites), frozenset((0, i) for i in range(8)))
@@ -63,7 +64,7 @@ class Caches:
     def __init__(self, binding, inputs, pool_offset):
         self.worker = binding.worker
         self.frame_owner = None
-        memories = require_die(self.worker, binding.device_ids)
+        memories = (binding.bindings.memory,)
         self.stack = ExitStack()
         self.reader = ExitStack()
         self.stack.callback(self.reader.close)
@@ -102,6 +103,7 @@ class Indexed:
 
 def start_front(binding, inputs):
     layout = positions(inputs)
+    retrieval.check_scan_groups(layout.sites, layer_barrier=True)
     front = prepare_front(binding, dict(inputs, compensated_wq_b=True), scan_plan=layout)
     return layout, front
 
@@ -163,6 +165,9 @@ def prepare(binding, inputs, *, pool_offset):
     abi.bind_operands(binding.batch, _fixed_operands(cache))
     for name, args in cache.arguments.items():
         abi.add(name, args)
+    home = TaskArgs()
+    home.add_tensor(main["pool"]["home_tensors"][0], TensorArgType.INOUT)
+    abi.add("main_pool", (home,))
     fields = dict(main_cache=main, index_cache=index, publish_pages=True)
     sparse = dict(main_cache=main, table=main["table"])
     return _scan(binding, inputs, front, layout, fields, sparse, cache=cache)

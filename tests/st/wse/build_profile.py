@@ -21,6 +21,7 @@ from simpler_setup.platform_info import load_build_config
 from simpler_setup.runtime_builder import RuntimeBuilder
 
 L25_CONFIG = Path(__file__).parent / "configs/l25_c1_reuse_30core.json"
+L0_L39_CONFIG = Path(__file__).parent / "configs/dsv41_l0_l39_144core.json"
 
 
 def digest(path):

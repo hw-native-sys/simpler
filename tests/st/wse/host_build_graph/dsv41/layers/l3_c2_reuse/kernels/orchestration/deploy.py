@@ -61,7 +61,9 @@ def selection(incoming, source):
 def prepare_attention(binding, inputs, front, sources):
     fields = dict(inputs["attention"], front=front, global_offset=binding.next_global_offset)
     fields.update(sources)
-    fa = attention.prepare(binding.worker, fields, device_ids=binding.device_ids, batch=binding.batch, group_id=2)
+    fa = attention.prepare(
+        binding.worker, fields, device_ids=binding.device_ids, batch=binding.batch, group_id=2, publish=True
+    )
     binding.stages["attention"] = fa
     binding.next_global_offset = fa["next_global_offset"]
     return fa

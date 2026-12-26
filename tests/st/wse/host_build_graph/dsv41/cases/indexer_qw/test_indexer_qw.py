@@ -6,37 +6,99 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Check Indexer Q/W and its local Scan inputs on one Device."""
 
-"""All 120 scan recipients consume their own Q records and scaled weights."""
+from unittest.mock import patch
 
+import numpy as np
 import pytest
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import CallConfig
 
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from .application import cases
-from .runner import replay_and_rebind, run_case
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read, run_indexer_binding
+from tests.st.wse.host_build_graph.dsv41.cases.indexer_qw import application, golden
+from tests.st.wse.host_build_graph.dsv41.cases.indexer_qw.runner import compare
+from tests.st.wse.host_build_graph.dsv41.common import indexer_build, indexer_qw
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
-    pytest.mark.device_count(4, aligned=True),
     pytest.mark.runtime("host_build_graph"),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", cases)
-def test_indexer_qw(request, case, tmp_path, st_device_ids):
-    run_case(
-        case,
-        tmp_path,
-        chip_level=requested_chip_level(request),
-        device_ids=st_device_ids,
-    )
+def _outputs(worker, binding, inputs):
+    scan = binding.scan_inputs
+    query = indexer_qw.local_scan_q(scan["scan_q"])
+    weights = indexer_qw.local_scan_weights(scan["scan_weights"])
+    outputs = {
+        "scan_q": np.stack([read(worker, e, "u1", (1, 2176)) for e in query]),
+        "scan_weights": np.stack([read(worker, e, "bf16", (1, 32)) for e in weights]),
+    }
+    if inputs.get("observe_rope"):
+        first = query[0]
+        endpoint = binding.projection.frames[first.child, first.core].endpoint("rope")
+        outputs["query_rope"] = read(worker, endpoint, "bf16", (1, 32, 128))
+    return outputs
 
 
-def test_indexer_qw_remapped(request, tmp_path, st_device_ids):
-    run_case("fixed_batch", tmp_path, device_ids=st_device_ids, chip_level=requested_chip_level(request), remap=True)
+@pytest.mark.parametrize("case,remap", [("fixed_batch", False), ("query_midpoints", False), ("fixed_batch", True)])
+def test_indexer_qw(case, remap, tmp_path, st_platform, st_device_ids):
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+
+        def run(inputs):
+            placement = (143, *(physical_core_id(owner) for owner in range(1, CORES))) if remap else None
+            binding = indexer_qw.prepare(worker, inputs, q_placement=placement)
+            try:
+                calendar = run_indexer_binding(worker, indexer_build, binding, tmp_path)
+                if remap:
+                    assert calendar["cores"][143]
+                return _outputs(worker, binding, inputs)
+            finally:
+                binding.batch.close()
+
+        application.example(case, run, compare)
 
 
-def test_replay_and_rebind(request, tmp_path, st_device_ids):
-    replay_and_rebind(tmp_path, st_device_ids, requested_chip_level(request))
+def test_replay_and_rebind(tmp_path, st_platform, st_device_ids):
+    built = indexer_build.build(build_dir=tmp_path / "build")
+    options = dict(spec=WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
+
+    def run(worker, case, repetitions):
+        inputs = golden.make_inputs(case)
+        expected = golden.reference(inputs)
+        binding = indexer_qw.prepare(worker, inputs)
+        entry = built.register(binding)
+        values = []
+        try:
+            with patch.object(worker, "copy_to", side_effect=AssertionError("Indexer replay uploaded SRAM")):
+                for _ in range(repetitions):
+                    completion = entry.launch(binding, CallConfig())
+                    entry.wait(completion, timeout=180)
+                    actual = _outputs(worker, binding, inputs)
+                    assert actual.keys() == expected.keys()
+                    for name, reference in expected.items():
+                        compare(actual[name], reference, exact=True)
+                    values.append(actual)
+            entry.retire(completion)
+            addresses = tuple((v.core, v.offset) for pair in binding.projection.inputs for v in pair)
+            return values, addresses
+        finally:
+            binding.batch.close()
+
+    with Worker(**options) as worker:
+        worker.init()
+        (first, replay), original = run(worker, "fixed_batch", 2)
+        (rebound,), changed = run(worker, "query_midpoints", 1)
+    with Worker(**options) as worker:
+        worker.init()
+        (fresh,), final = run(worker, "query_midpoints", 1)
+    assert original == changed == final
+    for name, value in first.items():
+        compare(replay[name], value, exact=True)
+    for name, value in rebound.items():
+        compare(fresh[name], value, exact=True)
+    assert not np.array_equal(first["scan_q"], rebound["scan_q"])

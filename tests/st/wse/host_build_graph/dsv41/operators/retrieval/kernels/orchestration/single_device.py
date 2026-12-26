@@ -16,12 +16,12 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import host_binding
 from .....common.c1_cache import bind_index_cache, bind_main_cache, cache_outputs
-from .....common.host_binding import encode_bf16
+from .....common.host_binding import encode_bf16, physical_core_words
 from .....common.index_scan_inputs import CAND_POOL, SELECTION, scan_context, scan_page_slice
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import CORES, DEFAULT_CORE_IDS, LI_GROUPS
+from .....common.topology import CORES, LI_GROUPS, physical_core_id, placement_override
 from .cache import plan_cache
-from .deploy import RetrievalMode, _scan_blocks
+from .deploy import RetrievalMode, _scan_blocks, check_scan_groups
 from .device_layout import (
     PREFIX,
     SCORES,
@@ -42,7 +42,19 @@ class DeviceScan:
     outputs: dict
 
 
-def deploy_device(worker, inputs, *, mode, device_id, core_ids=DEFAULT_CORE_IDS, workspace_offset=0, global_offset=0):
+def _root_arguments(frames, split_cache, order):
+    args = TaskArgs()
+    for frame in frames:
+        args.add_tensor(frame, TensorArgType.INOUT)
+    for tensor in split_cache:
+        args.add_tensor(tensor, TensorArgType.INPUT)
+    for word in physical_core_words(order):
+        args.add_scalar(word)
+    host_binding.validate_root_budget(args, physical_windows=order, check_direction_order=True)
+    return args
+
+
+def deploy_device(worker, inputs, *, mode, device_id, core_ids=None, workspace_offset=0, global_offset=0):
     """Bind eight independent tokens. core_ids indexes physical Cores by logical owner."""
     if not isinstance(mode, RetrievalMode) or worker.level != 2:
         raise ValueError("single-Device Retrieval requires L2 and an explicit C1 or C2 mode")
@@ -50,18 +62,18 @@ def deploy_device(worker, inputs, *, mode, device_id, core_ids=DEFAULT_CORE_IDS,
         raise ValueError("standalone Retrieval expects Host inputs, a full history and placement via core_ids")
     if any(type(offset) is not int or offset < 0 or offset % 64 for offset in (workspace_offset, global_offset)):
         raise ValueError("Retrieval offsets must be nonnegative and 64-byte aligned")
-    cores = tuple(core_ids)
-    if len(cores) != CORES or any(type(c) is not int or not 0 <= c < 256 for c in cores) or len(set(cores)) != CORES:
-        raise ValueError("Retrieval requires 120 distinct physical Core IDs that fit in one byte")
+    core_ids = placement_override(core_ids)
+    cores = tuple(physical_core_id(owner, core_ids) for owner in range(CORES))
+    owners = tuple((0, core) for core in cores)
+    check_scan_groups(tuple(tuple(owners[owner] for owner in group) for group in LI_GROUPS), lanes=4)
     memory = worker.device_memory()
     # Validate every selected window before initializing any cache, query or workspace.
     for core in cores:
         memory.get_base_addr(coreid=core, deviceid=device_id)
-    owners = tuple((0, core) for core in cores)
     placement = {(t, s): owners[owner] for t, group in enumerate(LI_GROUPS) for s, owner in enumerate(group)}
     scan = _plan_scan(worker, inputs, mode, (device_id,), (memory,), workspace_offset, owners, placement)
     outputs, pages = _bind_full_cache(worker, scan, global_offset)
-    args = TaskArgs()
+    frames = []
     order = []
     for (token, stripe), arena in scan.arenas.items():
         order.append(arena.core)
@@ -77,14 +89,13 @@ def deploy_device(worker, inputs, *, mode, device_id, core_ids=DEFAULT_CORE_IDS,
         visible = scan_page_slice(inputs["start"], inputs["ratio"], token, stripe)
         if visible.start < visible.stop:
             worker.copy_to(table.address + 4 * visible.start, scan.split_table[visible])
-        args.add_tensor(arena.address.tensor(shapes=(size,), dtype=DataType.UINT8), TensorArgType.INOUT)
+        frames.append(arena.address.tensor(shapes=(size,), dtype=DataType.UINT8))
 
     # Keep the actual cache reads visible to the scheduler. All stripes of a token share these two views.
-    for token in range(len(LI_GROUPS)):
-        for field in ("split_k", "split_s"):
-            args.add_tensor(pages[field]["endpoints"][token].tensor(), TensorArgType.INPUT)
-    for i in range(0, len(order), 8):
-        args.add_scalar(int.from_bytes(order[i : i + 8], "little"))
+    split_cache = (
+        pages[field]["endpoints"][token].tensor() for token in range(len(LI_GROUPS)) for field in ("split_k", "split_s")
+    )
+    args = _root_arguments(frames, split_cache, order)
     return DeviceScan(args, scan.output_views(), scan.selection_fa, outputs)
 
 

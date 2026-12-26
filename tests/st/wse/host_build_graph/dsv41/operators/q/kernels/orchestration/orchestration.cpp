@@ -10,27 +10,29 @@
  */
 #include "deploy.h"
 #include "../../../qa_norm/kernels/orchestration/deploy.h"
-#include "../../../../common/indexer_runtime.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+#include "../../../../common/indexer_exchange.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::indexer::RootWindows};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
-    indexer::validate(root);
     orchestration::Composition graph;
-    auto qa = index_bindings::qa(root);
+    auto qa = native_bindings::qa(root);
     orchestration::Tasks ready;
     if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
-    auto source = index_bindings::producer(root);
-    ready = indexer_exchange::deploy(graph, source->value, ready);
-    auto input = index_bindings::qr(root);
-    auto projected = index_bindings::qb(root);
-    auto rope = index_bindings::rope(root);
-    auto post = index_bindings::post(root);
-    auto latent = index_bindings::latent(root);
-    auto weight = index_bindings::weight(root);
-    q::deploy(
-        graph, q::Route{input->value, projected->value, rope->value, post->value, latent->value, weight->value}, ready
-    );
+    auto exchange = [&](const ChipTaskArgs &args) {
+        ready = indexer_exchange::deploy(graph, args, ready);
+    };
+    exchange(native_bindings::producer(root)->value);
+    exchange(native_bindings::qr(root)->value);
+    auto qblock = native_bindings::qblock(root);
+    ready = graph.call(qblock->value, q::deploy, ready);
+    exchange(native_bindings::rope(root)->value);
+    auto postblock = native_bindings::postblock(root);
+    ready = graph.call(postblock->value, q::deploy, ready);
+    exchange(native_bindings::latent(root)->value);
+    exchange(native_bindings::weight(root)->value);
 }

@@ -58,12 +58,12 @@ def _retire(binding):
     binding.pop("norm_publication").generation.close()
 
 
-def launch(worker, binding, root):
+def launch(worker, binding, root, *, args=None, config=None):
     if worker is not binding["worker"]:
         raise ValueError("HC norm producer belongs to a different Worker")
     offset, size = FIELDS["norm"]
     endpoints = []
-    memories = tuple(worker.device_memory(worker_id=i) for i in range(4))
+    memories = tuple(worker.device_memory(worker_id=i) for i in range(1))
     for rank, base in enumerate(binding.arenas):
         child = rank % 4
         core = binding["cores"][child][rank // 4]
@@ -71,7 +71,8 @@ def launch(worker, binding, root):
         if window.buffer.identity != base.identity or storage.native_span(window) != (base.base, ARENA_BYTES):
             raise ValueError("HC norm requires the submitted rank allocation")
         target = binding["outputs"]["norm"]["windows"][child][core]
-        ep = tensor_endpoint(target, memories[child], child=child, core=core, device_id=binding["device_ids"][child])
+        actual = 0
+        ep = tensor_endpoint(target, memories[actual], child=actual, core=core, device_id=binding["device_ids"][actual])
         if ep.address.base != base.base + offset or ep.nbytes != size:
             raise ValueError("HC norm output differs from its actual frame")
         endpoints.append(ep)
@@ -79,14 +80,17 @@ def launch(worker, binding, root):
 
     generation = None
 
-    def graph(orch, args, config):
+    def publish():
         nonlocal generation
-        # Called synchronously after the native batch has fenced any previous Run.
         storage.begin_writes(worker, regions)
         generation = storage.Image(worker, regions)
+
+    def graph(orch, args, config):
+        publish()
         root(orch, args, config)
 
-    run = binding["batch"].launch(graph)
+    batch = binding["batch"]
+    run = batch.launch(root, args, config, before_submit=publish)
     if "norm_publication" not in binding:
         # The frame stack can be transferred to a following batch before this one closes.
         binding["cleanup"].callback(_retire, binding)

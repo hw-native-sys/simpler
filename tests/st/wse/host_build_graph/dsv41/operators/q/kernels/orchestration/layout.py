@@ -13,7 +13,7 @@ import struct
 
 from simpler.task_interface import TaskArgs, TensorArgType
 
-from .....common.deployment import pack_core_list
+from .....common.host_binding import physical_core_words
 
 PROJECTION = struct.Struct("<16I")
 POST = struct.Struct("<9If24x")
@@ -36,25 +36,24 @@ def post(count, heads, profile, rope, record, hadamard, weight, missing, factor)
 
 
 def arguments(stages, kernel):
-    """Four child-local ordered Block lists, each naming three real Tensor descriptors."""
+    """Build native Chip arguments per Q phase (up to 120 blocks x 3 = 360 tensors)."""
     if type(kernel) is not int or not 0 <= kernel <= 0xFFFFFFFF:
         raise ValueError("invalid Q kernel ID")
-    prepared = []
+    groups = []
     for stage, blocks in enumerate(stages, 1):
-        if len(blocks) != 4 or stage > 2:
-            raise ValueError("Q requires one ordered row per Device")
-        tasks = []
-        for row in blocks:
-            task = TaskArgs()
-            for _core, output, first, second in row:
-                task.add_tensor(output, TensorArgType.INOUT)
-                task.add_tensor(first, TensorArgType.INPUT)
-                task.add_tensor(second, TensorArgType.INPUT)
-            for word in (len(row), stage, kernel, *pack_core_list(r[0] for r in row)):
-                task.add_scalar(word)
-            tasks.append(task)
-        prepared.append(tuple(tasks))
-    return tuple(prepared)
+        if stage > 2:
+            raise ValueError("Q accepts only projection and postprocessing stages")
+        args = TaskArgs()
+        flat = tuple(blocks)
+        for _, output, first, second in flat:
+            args.add_tensor(output, TensorArgType.INOUT)
+            args.add_tensor(first, TensorArgType.INPUT)
+            args.add_tensor(second, TensorArgType.INPUT)
+        if flat:
+            for value in (len(flat), stage, kernel, *physical_core_words(core for core, *_ in flat)):
+                args.add_scalar(value)
+        groups.append(args)
+    return tuple(groups)
 
 
 class Frame:

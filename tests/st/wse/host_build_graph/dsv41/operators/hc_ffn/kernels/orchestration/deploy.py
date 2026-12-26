@@ -11,13 +11,9 @@
 
 from simpler.task_interface import DataType as DT
 
-from .....common.deployment import (
-    FrameInputs,
-    allocate_frames,
-    place_blocks,
-    require_die,
-)
+from .....common.deployment import FrameInputs, allocate_frames
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import device_id, interleaved_owner, physical_core_id
 from . import layout as L
 
 FIELDS = (
@@ -87,16 +83,15 @@ def _initialize(initial, address, slot, device, rank, inputs, resident):
 
 
 def prepare(batch, inputs, *, device_ids, owners, placement, pending):
+    device = device_id(batch.worker, device_ids)
+    devices = (device,)
     owners = tuple(range(80)) if owners is None else tuple(owners)
     if len(owners) != 80 or len(set(owners)) != 80 or any(type(o) is not int or o not in range(120) for o in owners):
         raise ValueError("HC FFN requires 80 distinct owners within the 120-Core die")
-    slots = place_blocks(((owner % 4, owner // 4) for owner in owners), placement)
-    ranks = tuple(tuple(r for r, (owner, _) in enumerate(slots) if owner == child) for child in range(4))
-    rows = tuple(tuple(slots[r][1] for r in local) for local in ranks)
-    if any(len(row) != 20 for row in rows):
-        raise ValueError("HC FFN requires 20 owners on each Device")
-    memories = require_die(batch.worker, device_ids)
-    resident = _sources(batch, inputs, device_ids, pending)
+    slots = tuple((0, physical_core_id(interleaved_owner(owner), placement)) for owner in owners)
+    memories = (batch.worker.device_memory(),)
+    rows = tuple(tuple(slots[r][1] for r in range(first, first + 20)) for first in range(0, 80, 20))
+    resident = _sources(batch, inputs, devices, pending)
     masks, sizes = [], []
     for rank, slot in enumerate(slots):
         mask, size = 0, L.FRAME_BYTES
@@ -113,19 +108,17 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
                 size += count
         masks.append(mask)
         sizes.append(size)
-    windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[r] for r in local) for local in ranks))
+    addresses, cleanup = allocate_frames(batch, tuple(core for _, core in slots), sizes)
     initial = FrameInputs(batch)
-    by_child = tuple(map(iter, windows))
-    addresses = tuple(next(by_child[child]) for child, _ in slots)
     plans = [
-        _initialize(initial, address, slot, device_ids[slot[0]], rank, inputs, resident)
+        _initialize(initial, address, slot, device, rank, inputs, resident)
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
     ]
     blocks, frames = zip(*plans, strict=True)
     initial.retain(cleanup)
     outputs = {
         name: tuple(
-            Endpoint(address + offset, size, child, core, device_ids[child])
+            Endpoint(address + offset, size, child, core, device)
             for address, (child, core) in zip(addresses, slots, strict=True)
         )
         for name, offset, size in OUTPUTS
@@ -137,12 +130,11 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         cleanup=cleanup,
         cores=rows,
         placement=slots,
-        owners=tuple(30 * child + core for child, core in slots),
+        owners=tuple(core for child, core in slots),
         sources=tuple(view.tensor for views in resident.values() for view in views),
-        device_ids=tuple(device_ids),
+        device_ids=devices,
         masks=tuple(masks),
         workspace_cores=slots,
-        ranks=ranks,
         blocks=blocks,
         rank_frames=frames,
         outputs=outputs,

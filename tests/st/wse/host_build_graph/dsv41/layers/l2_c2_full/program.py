@@ -7,20 +7,18 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Build the L2 C2 decode layer and issue one native four-Device invocation."""
+"""Build the L2 C2 decode layer and submit it once on the executing Device."""
 
 import logging
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from simpler.task_interface import ChipCallable
 from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import fixed_global_regions, indexer_qw
-from ...common.deployment import require_die
 from ...common.indexer_build import qw_children
 from ...operators.c2_compressor import program as compressor
 from ...operators.k import program as index_key
@@ -69,7 +67,7 @@ def build(
             *compressor.children(build_dir=root / "compressor", flash_norm=True, **options),
             *index_key.children(build_dir=root / "key", k_postprocess=k_postprocess, fused_k=True, **options),
             *qw_children(build_dir=root / "index_project", fused_q=True, **options),
-            *retrieval.children(build_dir=root / "scan", pto_isa_root=pto_isa_root),
+            *retrieval.children(platform, build_dir=root / "scan", pto_isa_root=pto_isa_root),
             *attention.children(build_dir=root / "attention", **options),
             *compile_children(programs["_layer"], include_front=False),
         ]
@@ -83,21 +81,14 @@ def _compile(binding):
     header = binding.bindings.generate(root, namespace="l2_bindings")
     front = mla_program.binding_header(binding.stages["front"], header.parent / "front_bindings")
     children = layer_children(descriptor, binding.bindings, header, binding.built["children"])
-    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    source = Path(__file__).parent / "kernels/orchestration" / ("orchestration.cpp")
     binary = KernelCompiler(descriptor.platform).compile_orchestration(
         "host_build_graph",
         str(source),
         build_dir=str(header.parent),
         extra_include_dirs=[str(header.parent), str(front.parent)],
     )
-    return ChipCallable.build(
-        platform=descriptor.platform,
-        signature=binding.bindings.signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=children,
-    )
+    return binding.bindings.build_callable(binary, children, platform=descriptor.platform)
 
 
 def _prepare(binding, inputs, sources, placement):
@@ -106,7 +97,7 @@ def _prepare(binding, inputs, sources, placement):
 
     def cache_frames(binding, inputs, child, core):
         if child == 0:
-            window = binding.worker.device_memory(worker_id=child).get_base_addr(coreid=core)
+            window = binding.worker.device_memory().get_base_addr(coreid=core)
             for name, fields in sources.fields.items():
                 if core in fields:
                     address = fields[core]
@@ -129,7 +120,6 @@ def _prepare(binding, inputs, sources, placement):
         front,
         scan_plan=placement,
         device_ids=binding.device_ids,
-        q_placement=placement.q_placement,
         fused_q=True,
         group_ids=(3, 4),
     )
@@ -179,13 +169,10 @@ def _execute(binding, prepared, handle, *, config=None):
     if config is None:
         config = binding.config_for("layer")
 
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, prepared.tasks, config, workers=list(range(4)))
-
     cache_producers.begin_updates(cache)
     run = None
     try:
-        run = prepared.batch.launch(root)
+        run = prepared.batch.launch(handle, prepared.tasks[0], config)
         prepared.submitted = run
         cache_producers.submitted(cache, run)
         binding.complete(run, retry_timeout=True)
@@ -225,7 +212,7 @@ class Replay:
 
 
 def admit_pool(binding, inputs):
-    memories = require_die(binding.worker, binding.device_ids)
+    memories = (binding.worker.device_memory(),)
     region = edge.pool_region(binding, inputs, memories)
     fixed_global_regions.preflight(binding.worker, (region,), replacing=True)
     return memories
@@ -280,7 +267,7 @@ def prepare(
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * MIB,
     config=None,
     stage_placements=None,
@@ -302,6 +289,7 @@ def prepare(
         config=config,
         pto_isa_root=pto_isa_root,
         stage_placements=stages,
+        extra_placements=((placement.q_placement, placement.receiver_core_ids)),
     )
     binding.layer_contract = dict(index_cache_basis=basis)
     with deployment(binding):

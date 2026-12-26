@@ -11,122 +11,106 @@
 #pragma once
 
 #include <array>
-#include <stdexcept>
 #include <vector>
 
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
 
 namespace dsv41::c2_compressor {
-inline constexpr unsigned Kernel = 61;
-inline constexpr unsigned Blocks = 20;
-inline constexpr unsigned Scalars = 8 + 4 * CoreListWords + 3;
+inline constexpr unsigned Kernel = 61, Blocks = 80, Header = 7, Scalars = Header + core_words(Blocks);
 
-inline void submit(const ChipTaskArgs &args) {
-    const bool indirect = args.scalar_count() == Scalars + 1 + Blocks;
-    if ((!indirect && args.scalar_count() != Scalars) || (indirect && args.tensor_count() != 40))
-        throw std::invalid_argument("invalid C2 arguments");
-    const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1);
-    const unsigned start = args.scalar<unsigned>(2), batches = args.scalar<unsigned>(3);
-    const unsigned device = rt_wse_device_id();
+inline uint64_t activation(const Tensor &tensor) {
+    const auto dtype = tensor.dtype;
+    if (!tensor.is_contiguous ||
+        !((dtype == DataType::UINT8 && tensor.nbytes() == 320) ||
+          (dtype == DataType::BFLOAT16 && tensor.ndims == 2 && tensor.shapes[0] == 8 && tensor.shapes[1] == 64)))
+        throw std::invalid_argument("invalid direct compressor activation");
+    return tensor.buffer.addr + tensor.start_offset * get_element_size(dtype);
+}
+
+inline uint64_t destination(const Tensor &tensor) {
+    if (!tensor.is_contiguous || tensor.dtype != DataType::BFLOAT16 || tensor.ndims != 2 || tensor.shapes[0] != 4 ||
+        tensor.shapes[1] != 64)
+        throw std::invalid_argument("invalid direct compressor destination");
+    return tensor.buffer.addr + tensor.start_offset * sizeof(uint16_t);
+}
+
+inline void deploy(const ChipTaskArgs &args, uint64_t home = 0) {
+    if (args.scalar_count() != Header && args.scalar_count() != Scalars)
+        throw std::invalid_argument("invalid C2 scalars");
+    const auto group = args.scalar<unsigned>(0);
+    const auto mode = args.scalar<unsigned>(1), batches = args.scalar<unsigned>(2);
+    const auto prefix_lo = args.scalar<uint64_t>(3), prefix_hi = args.scalar<uint64_t>(4);
+    const auto writer_lo = args.scalar<uint64_t>(5), writer_hi = args.scalar<uint64_t>(6);
+    if (writer_hi >> 16) throw std::invalid_argument("invalid C2 writer mask");
+
+    if (group >= WSE_GROUP_COUNT || batches == 0 || batches > 2 || prefix_hi >> 16 || mode > 131072 - 8 * batches)
+        throw std::invalid_argument("invalid C2 header");
+
+    const unsigned prefix_count = __builtin_popcountll(prefix_lo) + __builtin_popcountll(prefix_hi);
     const unsigned prefix_begin = Blocks * (1 + batches);
-    if (child >= 4 || group >= 8 || args.scalar<unsigned>(4 + child) != device || !batches || batches > 2 ||
-        (!indirect && unsigned(args.tensor_count()) != prefix_begin + (child ? 0 : 9)))
-        throw std::invalid_argument("invalid C2 physical placement");
-    std::vector<wse::GroupEndpoint> members;
-    for (unsigned c = 0; c < 4; ++c) {
-        const CoreList row(args, 8 + c * CoreListWords);
-        for (unsigned i = 0; i < Blocks; ++i)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({args.scalar<unsigned>(4 + c), row.core_at(i), pe});
+    const unsigned pool_index = prefix_begin + prefix_count;
+    const bool has_home_tensor = !home && (writer_lo | writer_hi);
+    if (unsigned(args.tensor_count()) < pool_index + has_home_tensor)
+        throw std::invalid_argument("invalid C2 tensor count");
+
+    if (has_home_tensor) {
+        const auto &pool = args.tensor(pool_index).ref();
+        if (pool.dtype != DataType::UINT8 || pool.ndims != 2 || pool.shapes[1] != 320 || !pool.is_contiguous)
+            throw std::invalid_argument("invalid C2 main pool");
+        home = pool.buffer.addr + pool.start_offset;
     }
-    orchestration::define_group(group, members, true);
-    const CoreList cores(args, 8 + child * CoreListWords);
-    const uint64_t last = args.scalar<uint64_t>(Scalars - 1);
-    constexpr uint64_t allowed = (uint64_t{0xfffff} << 16) | 0x3fff;
-    if ((last & ~allowed) || args.scalar<uint64_t>(Scalars - 3) >> 63 || args.scalar<uint64_t>(Scalars - 2) >> 63)
-        throw std::invalid_argument("C2 reserved rank bits must be zero");
-    const auto writers = unsigned(last >> 16);
-    if ((!indirect && ((child != 0 && writers) || (!child && __builtin_popcount(writers) != 4))) ||
-        (indirect && bool(writers) != bool(args.scalar<uint64_t>(Scalars))) || start > 131072 - 8 * batches)
-        throw std::invalid_argument("invalid C2 physical writers or batch range");
-    bool directories = false;
-    if (indirect) {
-        for (unsigned i = 0; i < Blocks; ++i)
-            directories |= args.tensor(2 * i + 1).ref().dtype == DataType::UINT8;
-    }
+
+    bool mixed = false;
+    for (unsigned rank = 0; rank < Blocks; ++rank)
+        mixed |= args.tensor(2 * rank + 1).ref().dtype == DataType::UINT8;
+    const auto has_bit = [](uint64_t lo, uint64_t hi, unsigned rank) {
+        return rank < 64 ? ((lo >> rank) & 1ull) != 0 : ((hi >> (rank - 64)) & 1ull) != 0;
+    };
+
+    const auto device = rt_wse_device_id();
+    std::array<std::array<Tensor, 2>, Blocks> fields;
     std::array<CoreTaskArgs, Blocks> blocks;
-    std::array<std::array<simpler::hbg::Tensor, 2>, Blocks> views;
+    std::array<bool, PhysicalCoreCount> seen{};
+    std::vector<wse::GroupEndpoint> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
-    for (unsigned i = 0; i < Blocks; ++i) {
-        auto &v = views[i];
-        for (unsigned j = 0; j < 2; ++j) {
-            v[j] = args.tensor(2 * i + j).ref();
-            v[j].manual_dep = true;
-        }
-        const bool tile =
-            v[1].dtype == DataType::BFLOAT16 && v[1].ndims == 2 && v[1].shapes[0] == 8 && v[1].shapes[1] == 64;
-        const bool table = indirect && v[1].dtype == DataType::UINT8 && v[1].nbytes() == 320;
-        if (v[0].dtype != DataType::UINT8 || (!tile && !table))
-            throw std::invalid_argument("invalid C2 workspace or activation");
-        if (directories && tile) {
-            // A mixed launch has one Block dtype per slot. Preserve the local BF16 payload and its byte range.
-            if (!v[1].is_contiguous) throw std::invalid_argument("C2 local activation must be contiguous");
-            const auto base = v[1].buffer.addr + v[1].start_offset * sizeof(uint16_t);
-            constexpr uint32_t size = 8 * 64 * sizeof(uint16_t), stride = 1;
-            v[1].copy(
-                simpler::hbg::make_tensor_strided(reinterpret_cast<void *>(base), &size, &stride, 1, DataType::UINT8)
+    unsigned next_prefix = prefix_begin;
+    for (unsigned rank = 0; rank < Blocks; ++rank) {
+        const auto core = physical_core_id(args, Header, rank, interleaved_owner(rank));
+        if (seen[core]) throw std::invalid_argument("repeated C2 Core");
+        seen[core] = true;
+        auto &[workspace, input] = fields[rank];
+        workspace = args.tensor(2 * rank).ref();
+        input = args.tensor(2 * rank + 1).ref();
+        if (workspace.dtype != DataType::UINT8 || !workspace.is_contiguous)
+            throw std::invalid_argument("invalid C2 workspace");
+        const auto x = activation(input);
+        if (mixed && input.dtype == DataType::BFLOAT16) {
+            constexpr uint32_t size = 1024, stride = 1;
+            input.copy(
+                simpler::hbg::make_tensor_strided(reinterpret_cast<void *>(x), &size, &stride, 1, DataType::UINT8)
             );
-            v[1].manual_dep = true;
         }
-        auto &b = blocks[i];
-        b.add_inout(v[0]);
-        b.add_input(v[1]);
-        const auto word = args.scalar<uint64_t>(8 + 4 * CoreListWords + i / 9);
-        const auto rank = unsigned((word >> (7 * (i % 9))) & 127);
-        const auto core = cores.core_at(i);
-        if (rank >= 80 || (writers & (1u << i) && !indirect && core >= 8))
-            throw std::invalid_argument("invalid C2 logical member or write location");
-        uint64_t following = 0, prefix = 0, home = 0;
-        if (indirect) {
-            following = args.scalar<uint64_t>(Scalars + 1 + i);
-            if (bool(following) != (batches == 2))
-                throw std::invalid_argument("C2 following input must match the batch count");
-            if (writers & (1u << i)) home = args.scalar<uint64_t>(Scalars);
-        } else if (batches == 2) {
-            const auto &second = args.tensor(2 * Blocks + i).ref();
-            if (second.dtype != DataType::BFLOAT16 || second.ndims != 2 || second.shapes[0] != 8 ||
-                second.shapes[1] != 64 || !second.is_contiguous)
-                throw std::invalid_argument("invalid C2 following activation");
-            following = second.buffer.addr + second.start_offset * sizeof(uint16_t);
-        }
-        if (!indirect && child == 0 && core < 8) {
-            const auto &target = args.tensor(prefix_begin + core).ref();
-            if (target.dtype != DataType::BFLOAT16 || target.ndims != 2 || target.shapes[0] != 4 ||
-                target.shapes[1] != 64)
-                throw std::invalid_argument("invalid C2 K prefix");
-            prefix = target.buffer.addr + target.start_offset * sizeof(uint16_t);
-            if (writers & (1u << i)) {
-                const auto &pool = args.tensor(prefix_begin + 8).ref();
-                if (pool.dtype != DataType::UINT8 || pool.ndims != 2 || pool.shapes[1] != 320)
-                    throw std::invalid_argument("invalid C2 main cache tensor");
-                home = pool.buffer.addr + pool.start_offset;
-            }
-        }
-        b.add_scalar(rank, device, group, start, batches, following, prefix, home);
+        workspace.manual_dep = input.manual_dep = true;
+        const auto following = batches == 2 ? activation(args.tensor(2 * Blocks + rank).ref()) : 0;
+        const bool has_prefix = has_bit(prefix_lo, prefix_hi, rank);
+        const uint64_t prefix = has_prefix ? destination(args.tensor(next_prefix++).ref()) : 0;
+        const bool writes_pool = has_bit(writer_lo, writer_hi, rank);
+        auto &block = blocks[rank];
+        block.add_inout(workspace);
+        block.add_input(input);
+        block.add_scalar(rank, device, group, mode, batches, following, prefix, writes_pool ? home : 0);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
         launch.placement.emplace_back(core);
-        launch.block_args.push_back(&b);
+        launch.block_args.push_back(&block);
     }
+    orchestration::define_group(group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Blocks);
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(Kernel, invocation, launch);
-}
-
-inline orchestration::Tasks
-deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming = {}) {
-    return graph.call(args, submit, incoming);
 }
 }  // namespace dsv41::c2_compressor

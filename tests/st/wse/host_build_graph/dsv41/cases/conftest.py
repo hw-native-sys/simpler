@@ -7,21 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Select isolated test libraries and fixture directories only during execution."""
+"""Cache compiled DSv4.1 simulation kernels."""
 
 import functools
-import importlib
-import json
-import os
 import platform
 import sys
 from pathlib import Path
 
 import pytest
-
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, build_profile, digest
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 
 @pytest.fixture
@@ -58,91 +51,3 @@ def dsv41_compilation_cache(monkeypatch):
         return scene_test_cache.get_or_compile_incore(key, compile_binary)
 
     monkeypatch.setattr(KernelCompiler, "compile_incore", cached)
-
-
-def _prepare_predecessors(names, run_root, work, device_ids, monkeypatch, chip_level):
-    from simpler import WorkerSpec  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
-
-    for name in names:
-        runner = importlib.import_module(f"tests.st.wse.host_build_graph.dsv41.cases.layers.{name}.runner")
-        with monkeypatch.context() as environment:
-            environment.setenv("DSV41_NATIVE_EXPORT_ROOT", str(run_root / "layers" / name / "run"))
-            if name == "l2_c2_full":
-                runner.run_case(name, work / name, device_ids=device_ids, chip_level=chip_level)
-                continue
-            worker = Worker(
-                WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
-                platform="wsesim",
-                runtime="host_build_graph",
-                transport="mailbox",
-            )
-            try:
-                worker.init()
-                runner.run_with_worker(worker, name, work / name, device_ids=device_ids, chip_level=chip_level)
-            finally:
-                worker.close()
-
-
-@pytest.fixture(scope="session")
-def dsv41_profiles(tmp_path_factory):
-    profiles = {}
-
-    def select(config):
-        config = Path(config).resolve(strict=True)
-        if config not in profiles:
-            root = tmp_path_factory.mktemp("dsv41_" + config.stem)
-            profiles[config] = root / "profile.json"
-            build_profile(config, root)
-        return profiles[config]
-
-    return select
-
-
-@pytest.fixture(autouse=True)
-def dsv41_profile(request, tmp_path, monkeypatch, dsv41_profiles, dsv41_compilation_cache):
-    relative = Path(request.node.path).relative_to(Path(__file__).parent)
-    config = L25_CONFIG
-    selected = os.environ.get("DSV41_PROFILE")
-    path = Path(selected) if selected else dsv41_profiles(config)
-    if path.is_dir():
-        path /= "profile.json"
-    profile = json.loads(path.read_text())
-    if profile["config_sha256"] != digest(config):
-        raise ValueError("DSV41_PROFILE does not match the selected case's explicit test configuration")
-    hardware = profile["hardware"]
-    expected = json.loads(config.read_text())["hardware"]
-    if hardware != expected:
-        raise ValueError("DSV41_PROFILE hardware differs from the selected test configuration")
-    for filename, expected_digest in profile["binaries"].items():
-        if digest(filename) != expected_digest:
-            raise ValueError("DSV41_PROFILE runtime binary differs from its recorded SHA256: " + filename)
-    monkeypatch.setenv("DSV41_PROFILE", str(path))
-    monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
-    for name, destination in (
-        ("DSV41_FIXTURES", "fixtures"),
-        ("DSV41_LAYER_WORK", "layers"),
-        ("DSV41_MULTI_WORK", "multilayers"),
-    ):
-        if name not in os.environ:
-            monkeypatch.setenv(name, str(tmp_path / destination))
-    if "DSV41_RUN_ROOT" not in os.environ:
-        run_root = tmp_path / "runs"
-        run_root.mkdir()
-        monkeypatch.setenv("DSV41_RUN_ROOT", str(run_root))
-        predecessors = {
-            "l3_c2_reuse": ("l2_c2_full",),
-            "l24_c1_reindex": ("l20_c1_full",),
-            "l25_c1_reuse": ("l20_c1_full", "l24_c1_reindex"),
-        }
-        names = predecessors.get(relative.parts[1], ()) if relative.parts[0] == "layers" else ()
-        if names:
-            _prepare_predecessors(
-                names,
-                run_root,
-                tmp_path / "predecessors",
-                request.getfixturevalue("st_device_ids"),
-                monkeypatch,
-                requested_chip_level(request),
-            )
-    return profile

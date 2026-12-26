@@ -1,5 +1,48 @@
 # DSv4.1 Block placement on WSE
 
+## Single-Device invocations
+
+Use a level-2 Worker with the standard 144-Core wsesim runtime. The DSv4.1
+operator and layer entry points submit a single Chip callable through the
+original `orchestration.cpp` entry points. A layer shares
+one SRAM preparation batch across its producers and consumers. Use
+`batch.wait(run)` at the existing completion point before reusing or closing
+that batch.
+
+The default logical-to-physical mapping is `36 * (owner // 30) + owner % 30`.
+For an explicit placement, provide 120 distinct physical Core IDs in logical
+owner order. A layer's `stage_placements` uses that same flat format on L2.
+The original order of logical rows, reductions and cache records stays the same.
+C++ rebuilds stage arguments from SRAM windows and the original GM cache views.
+Four argument segments can feed one Task when their Blocks use the same stage
+and completion point.
+
+Run the single-Device cases from the repository root. The file-backed tests
+generate the required predecessor archives in their own temporary
+directories. Each consumer checks producer identity, placement, page order
+and data against the archived manifest. The short and 128K standalone L24
+cases and the file-backed L20 → L24 → L25 runs are in `test_context_128k.py`.
+
+```bash
+cases=tests/st/wse/host_build_graph/dsv41
+flags=(--platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --manual include)
+python -m pytest "$cases" --ignore="$cases/cases/multilayers" "${flags[@]}"
+```
+
+## Resident L20, L24 and L25 chain
+
+The chain plans all three layers in one SRAM binding and submits one combined
+Chip callable on the same L2 Worker, with one Device dispatch and one final
+wait. L24 and L25 bind the producer's SRAM views in place and share the L20 GM
+cache, and L25 uses the 80 selection headers published by L24. Layer output
+placement overrides use flat physical Core lists keyed by stage and layer
+number.
+
+```bash
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 \
+  --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --manual include
+```
+
 ## Single-Device Retrieval
 
 Use `operators/retrieval/program.py::build_device_program` with a level-2
@@ -16,7 +59,7 @@ the same synchronized start. Each token keeps four independent Groups,
 one per PE lane with 15 ordered members. Logical Group ID
 `4 * token + pe` selects the lane. Each region hosts two tokens and
 uses 8 of its 16 local slots. The 8 cross-region slots remain free.
-The 24 unselected Cores have empty Core calendars.
+The 24 unselected Cores have empty PE calendars.
 
 | Chip argument | Slots | Content |
 | ------------- | ----: | ------- |
@@ -24,16 +67,17 @@ The 24 unselected Cores have empty Core calendars.
 | IN | 16 | One split-key and one scale Tensor per token, read directly from their mapped SRAM owners |
 | Scalar | 15 | Eight Core IDs per 64-bit word, low byte first, in token and stripe order |
 
-The signature uses 151 slots. The compressed pool has one GM backing.
+The signature uses 136 Tensor and 15 Scalar slots with the WSE limits from #4027.
+The compressed pool has one GM backing.
 The Host validates placement and SRAM bounds before upload. C1 also publishes
-the selected positions to ten attention readers per token. Candidate
-rescoring and the resident layer chain still use the multi-Device path below.
+the selected positions to ten attention readers per token. The bound single-Device
+Scan entry covers candidate rescoring and in-graph handoffs to paged Attention.
 
 The default test runs C1 with a history of 513 and permutes the selected
 Cores within each region, including Core 143.
 Include the manual tests to cover the C1 128K context and C2 cross-page
 selection. Each case checks the scores and ordered IDs against the NumPy
-reference, plus the physical placement, cache bindings and idle Core calendars.
+reference, plus the physical placement, cache bindings and idle PE calendars.
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
@@ -52,59 +96,39 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
   --platform wsesim --runtime host_build_graph --device 0 --enable-chip-swimlane 2
 ```
 
-Check `calendar.json` for the Core row assignments and the `groups` list
+Check `calendar.json` for the Core and PE assignments and the `groups` list
 for each Group's region and slot. Inspect `merged_swimlane.json` for the
 480 kernel intervals and synchronization events. Full instruction tracing
 with DynamoRIO can exceed the simulator's 15-second barrier deadline at this scale.
 
-## Multi-Device placement
+## Output stage placement
 
-The test model has four Worker children with 30 physical Cores each. A placement
-is a tuple of four rows in Worker child order. Row entry `b` is the physical
-Core for local logical Block `b`. The child selects the Device through
-`device_ids[child]`. Different Devices can use the same Core number.
+Pass `stage_placements` to a layer's `deploy` to override `wo_input`,
+`wo_projection`, `hc_ffn`, `gate` or `ffn`. Each value is a flat mapping
+of 120 distinct physical Core IDs in logical owner order. A stage selects
+the subset required by its roles. For example, WO Projection uses 80
+output owners, including 64 projection contributors. The chain accepts the
+same dictionaries keyed by layer number (20, 24 and 25).
 
 ```python
-k_rows = ((17, 3, 25, 8, 1, 29, 12, 6), (), (), ())
-k = k_program.prepare(worker, k_inputs, placement=k_rows)
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
-q_rows = tuple(tuple((29 - 7 * b + c) % 30 for b in range(30)) for c in range(4))
-q = q_program.prepare(worker, q_inputs, placement=q_rows)
+cores = tuple(physical_core_id(owner) for owner in range(CORES))
+remapped = (143, *cores[1:])
+stage_placements = {"wo_projection": remapped, "ffn": cores[::-1]}
+chain_placements = {20: stage_placements, 25: {"gate": remapped}}
 ```
 
-The example assumes an eight-rank K pipeline and 120 Q owners. The two
-independent examples require disjoint live workspace ranges if used together.
-The Indexer accepts `q_placement` and `k_placement` in `common/indexer_qw.py`
-and applies them to both frame validation and execution.
-
-| Operator | Row order |
-| -------- | --------- |
-| K | Ordered K members on child 0. Postprocessing alone uses one Block. |
-| Q | Local slots after distributing scope owners. Full-die slots are Device-major and smaller scopes are interleaved. |
-| Sparse Attention, SWA and FA reuse | Local token, then half, then lane. Each row has 20 entries. |
-| C1 Reindex and Retrieval | Local token, then stripe. Each row has 30 entries. C1 Reindex shares the first ten stripes of each token with paged Attention. |
-| Weights, Compressor, HC FFN, Engram, WO Projection and LM Head | Logical ranks filtered by child, preserving rank order. |
-| WO Input | A 30-Core placement row. The first 16 Blocks read the attention roots and pack the local heads. |
-| Gate and FFN | Expert ranks filtered by Worker child. Each phase selects its active ranks. |
-
-Retrieval and sparse attention accept `inputs["scope_owners"]` in logical
-owner order. Supply a permutation of 120 global owner IDs that preserves
-Device boundaries. Each stage selects its submission rows from this map.
-Resident scan Q uses the actual projected endpoints. For example, to reuse
-the Q rows above as an owner permutation, set
-`scope_owners = tuple(30 * c + core for c, row in enumerate(q_rows) for core in row)`.
-
-Omit placement overrides to use the operator's default layout. The MLA path uses
-`qa_cores` and `kv_cores` for its two independent groups. A synchronous
-group needs distinct Cores. The DSv4.1 mapping helpers require distinct
-in-range integer IDs in each row, including rows for ordinary launches.
-
-## Layer output stages
+Omitted stages use their default layouts. The Host validates the entire
+request before uploads. The placement and generated native descriptors
+refer to the same physical SRAM. For a resident operand that must be local,
+choose a compatible producer layout or use the stage's explicit transfer
+before binding. A placement by itself performs no migration.
 
 ## WO Input and HC FFN collectives
 
-WO Input launches 16 Blocks per Device and HC FFN launches 20. The original
-synchronized starts and input reads remain in place. Participating Cores
+WO Input launches 64 Blocks and HC FFN launches 80 Blocks on the executing Device.
+The original synchronized starts and input reads remain in place. Participating Cores
 read resident inputs directly, so a remote source needs no extra Block.
 Input barriers protect the producer data. The collectives themselves use
 point-to-point DMA notifications.
@@ -113,8 +137,8 @@ point-to-point DMA notifications.
   gathers the eight packets with [AllGather](../../../../../src/wse/docs/collectives.md).
   The three steps receive 4224, 8448 and 16896 bytes. Four PEs unpack
   the result after a Block barrier.
-- HC FFN reads remote residuals, attention and coefficients. Each PE widens
-  its two rows to FP64 for an 80-Core AllReduce and rounds once to FP32.
+- HC FFN widens the residual, attention and coefficients to FP64. One PE
+  issues the 80-Core AllReduce for all eight rows before the result rounds to FP32.
 
 WO Input and HC FFN allocate their input activations, weights and output
 frames first. A standalone entry then calls [`allocate_workspaces`](common/workspace.py) for that
@@ -129,48 +153,13 @@ the first stages. Separate slices keep the tables and notification state
 live across replay. Workspace belongs to the batch, so retaining producer
 outputs for another batch does not retain the workspace.
 
-Python submits a separate workspace tensor and resets its first byte once.
-HC FFN includes each rank's workspace offset in its placement word because
-each Device only sees its 20 local frames. C++ initializes the used prefix
-and plans intermediate values, remote input copies and communication resources.
-
 During the first launch, [C++ orchestration](common/orchestration/collective_plan.h)
 validates the local frames against the SRAM windows and the space required
 by each operator's `layout.h`. An undersized workspace fails before submission
-with the required and available byte counts. C++ writes the ordered Device and Core pairs, local rank and
-`CollectiveBuffer` records in local SRAM before submitting tasks. A byte
+with the required and available byte counts. C++ writes the ordered Core membership and local rank as a
+`wse::CollectiveGroup<N>` followed by `CollectiveBuffer` records. A byte
 in the workspace marks the tables ready for replay. Changes to allocation
 or placement require a fresh deployment.
-
-The kernel shares the orchestration's `layout.h` and reads the table
-as a `wse::CollectiveGroup<N>` followed by buffer records. One thread per
-Core issues the collective. WO Input uses eight-Core groups. HC FFN has
-one 80-Core group for all eight rows. C++ orchestration zeroes the writable
-notification state once. WO Input reserves three counter and target pairs
-per Core. HC FFN reserves 13 pairs per Core. Each collective advances its receive targets by
-the expected byte counts on replay. The input Group barriers still order
-input accesses. Replay requires no Host writes to the notification state.
-Retire each run before reusing its buffers and redeploy before 32-bit overflow.
-
-Pass `stage_placements` to a layer's `deploy` to override any of the following
-stages. Each row has 30 entries for `wo_input`, `gate` and `ffn`, or 20 for
-`wo_projection` and `hc_ffn`. Omitted stages keep their defaults. The resident
-L20/L24/L25 program accepts these dictionaries keyed by layer number.
-
-```python
-projection = tuple(row[:20] for row in q_rows)
-stage_placements = {"wo_projection": projection, "ffn": q_rows}
-chain_placements = {20: stage_placements, 25: {"gate": q_rows}}
-```
-
-Omit the argument or pass `None` or `{}` to keep the defaults. In particular,
-Gate and FFN ranks 0, 30, 60 and 90 use Core 0 on children 0, 1, 2 and 3,
-respectively. Omit an individual stage to keep its layout. Each named stage
-requires four ordered rows of distinct local integer Core IDs from 0 to 29.
-A named stage cannot be `None`. The chain requires integer keys 20, 24 or 25
-and a stage dictionary for each named layer. All overrides are validated
-before the first device write or submission. They leave input, cache and
-attention layouts unchanged.
 
 ## SRAM handoffs
 
@@ -179,10 +168,18 @@ placement, graph and resource checks for this application.
 
 Prepare a standalone call in one `SramBinding`. For a composed call, give all
 children the same batch. Keep it alive through completion and output use.
-The L2 root passes the 30 local and 90 peer SRAM windows and one physical
-home view of the shared GM pool per child. Only child zero has a pool
-writer. Generated native descriptors resolve the exact fields, extents and
-directions of each stage against these windows.
+A direct-argument Chip keeps its precompiled signature and receives the
+current Tensor views, physical Core IDs and stage scalars in `TaskArgs`.
+Full-history Retrieval uses the same 151-slot signature for default and
+remapped placements. Use the existing `NativeBindings` with generated
+`bindings.h` for MLA, Indexer and invocations whose operands exceed the
+direct Chip signature.
+
+A layer generates its root binding from the actual SRAM layouts of its
+stages and requires the matching Chip callable at submit time. The root
+passes the selected SRAM windows and a bounded view of the existing GM
+pool when the workload uses it.
+
 Validate operands at their actual offsets and preserve active allocations
 across replays. Rebind changed inputs only after the prior run has retired.
 A completed unborrowed binding retires on the next successful acquisition.
@@ -205,7 +202,7 @@ original outputs before it can run. The C1 chain submits one graph with
 explicit dependencies between layers and waits once before publishing.
 
 All application writers share the [fixed-range checks](common/fixed_global_regions.py).
-An active pool claims all four home aliases. The same checks cover the
+An active pool claims each of its home views. The same checks cover the
 root-window aliases of retained SRAM allocations. Plan the complete target
 set before uploading and recheck it before a delayed write or submission.
 Q, Weights, K, Compressor and paged Attention plan their actual SRAM copies, peer
@@ -215,8 +212,7 @@ Each plan holds the bytes it will read, including input padding and indirect
 tables. A later legal write to any byte of an idle image invalidates the
 old plan, even for identical data. Paged Attention verifies the original pool generation
 during planning and submission. Its reader covers every home through FA. Prepare it again against current inputs.
-The original update stays visible at every home until its completion
-callback. Active readers and pending updates exclude overlapping writers.
+Completion of the producing Run confirms the update at each home. Active readers and pending updates exclude overlapping writers.
 Only confirmed completion of the ordered writes advances a cache revision.
 Failed or incomplete publications cannot supply a later reader.
 
@@ -243,13 +239,11 @@ outer `ExitStack` before handing off. Unconfirmed reclamation requires
 closing the Worker.
 
 - In [L2 C2 Full](cases/layers/l2_c2_full/tensor-shapes.md), a single
-  grouped invocation covers the MLA inputs through the FFN outputs,
-  including the K138 to K134 dependency on each Device. The Scan and
-  attention deployment functions also serve standalone callers. External
-  inputs have explicit lifetimes. The active Engram and Combine kernels
-  run inside the layer graph. Use ordered Core
-  rows for explicit Q, Scan, attention and output placements. Q and Scan
-  must select the same physical site for each required record.
+  invocation covers MLA inputs through FFN outputs, with one 120-Block
+  K138 preceding one 80-Block K134. Scan and attention deployment
+  functions also serve standalone callers. Active Engram and Combine
+  kernels run inside the layer graph. Q and Scan must select the same
+  physical Core for each shared record.
 - MLA writes Query and Window at the attention receivers. The attention
   kernel consumes them with the original valid rows and reduction order.
   WO Input verifies the producer's immutable rotation bytes before selecting
@@ -274,35 +268,21 @@ Run manual WSE cases explicitly to verify their public entries.
 
 ## Host and orchestration contract
 
-Use `common/deployment.py` to validate rows and pack them in Block order.
-Each packed row occupies three 64-bit scalars with twelve 5-bit entries per scalar,
-least significant entry first. Unused bits are zero. The Chip signature and
-argument count include these scalars. `common/core_placement.h` decodes them
-for launch placement and Group membership. HC FFN, Gate and FFN pack their physical
-owners as `30 * child + core` in the low byte of each logical role word.
-Gate scoring follows the HC hidden shards independently of dispatch roles.
-The receiving Core owns the ordered peer table for each collective.
+Use [topology.py](common/topology.py) and [core_map.h](common/core_map.h)
+for the logical-to-physical mapping. Use the mapped Core for SRAM buffers,
+Block placement and Group membership. Keep tensor order, peer table
+indices and reductions in logical order. The receiving Core owns its
+ordered addressing table. For explicit placements, packed Core IDs use
+eight bits each where passed as scalar lists. Generated roots bind active
+SRAM windows and, where needed, the existing GM cache views.
 
-In the basic L0 graph each cross-Device Group ID has one membership throughout
-the submission. WO Input, attention, HC QA, Gate reduction, full-die transfers,
-WO Projection, HC FFN and KV use IDs 0 through 7, respectively. Gate dispatch
-and FFN share the full-die Group for ready and consumed barriers. Their peer
-tables still select the logical subset for each transfer.
+A region covers 36 physical Cores. Group members wholly inside a region
+use its 16 local slots. Groups spanning regions share 8 Device slots.
+Inspect the calendar for actual assignments and check that a reused slot
+has finished all its previous users before the next use.
 
-Keep tensor order, peer table indices, reduction order and output ownership
-logical. Allocate each local buffer on the mapped Core and pass the resulting
-Endpoint to downstream consumers. For resident inputs that must be local,
-select a compatible producer layout or explicitly transfer the data before
-binding. A placement alone performs no migration. Attention publishes its
-sixteen results in token/half order through `output_endpoints`. Paged L2
-can assign a cache lane to the physical output owner. Other modes publish
-from logical lane zero.
-
-See the [WSE test configuration](../../configs/README.md) for the simulator
-profile. Run the remapped native cases from the
-repository root in the project virtual environment.
-
-```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases -k remapped \
-  --platform wsesim --manual include --runtime host_build_graph --device 0-3 --max-parallel 1
-```
+Model the original parallel stages separately. Check the actual upstream
+producer set and same-Core ordering when coalescing their Blocks into a
+Task. See the [WSE test configuration](../../configs/README.md) for the
+simulator profile and [deployment acceptance](DEPLOYMENT_ACCEPTANCE.md)
+for graph, numerical and resource checks.

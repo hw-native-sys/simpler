@@ -194,6 +194,6 @@ class C2ReuseRecipesTest(unittest.TestCase):
                 ) as compile_core,
                 self.assertRaises(StopIteration),
             ):
-                program.build_reuse(tmp, c2_reuse_mla=reuse)
+                program.children(build_dir=tmp, c2_reuse_mla=reuse)
             flags = compile_core.call_args.args[0]._sim_incore_compile_flags("")
             self.assertEqual("-DDSV41_C2_REUSE_MLA" in flags, reuse)

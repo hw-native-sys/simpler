@@ -10,14 +10,12 @@
 """Per-Core SRAM workspace allocation for standalone operators and composed layers."""
 
 from .deployment import allocate_frames
+from .topology import device_id
 
 
 def require_device_order(worker, device_ids):
-    """Validate the mapping from child indices to physical Devices before allocation."""
-    devices = tuple(device_ids)
-    if tuple(chip.device_id for chip in worker.topology.workers) != devices:
-        raise ValueError("device_ids must match Worker device order")
-    return devices
+    """Validate the single L2 Device selected by the Worker before allocation."""
+    return (device_id(worker, device_ids),)
 
 
 def _available_bytes(worker, window):
@@ -54,38 +52,37 @@ def allocate_workspaces(batch, *stages, bytes_per_stage=None):
             raise ValueError("workspace requires an unbound stage from the current batch")
         stage["workspace"] = {}
         for child, core in stage["workspace_cores"]:
-            requests.setdefault(child, {}).setdefault(core, []).append(stage["workspace"])
+            if child != 0:
+                raise ValueError("DSv4.1 single-Device workspace requires child 0")
+            requests.setdefault(core, []).append(stage["workspace"])
+    if not requests:
+        return
 
     # Workspace lives only as long as this batch. Retaining an output for the
     # next batch must not retain the producer's temporary allocation.
-    children = sorted(requests)
-    memories = tuple(batch.worker.device_memory(worker_id=child) for child in children)
-    rows = tuple(tuple(requests[child]) for child in children)
+    memory = batch.worker.device_memory()
+    cores = tuple(requests)
     sizes = []
-    for child, memory, cores in zip(children, memories, rows, strict=True):
-        counts = []
-        for core in cores:
-            if bytes_per_stage is not None:
-                counts.append(bytes_per_stage * len(requests[child][core]))
-                continue
-            size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core))
-            if size < 128 * len(requests[child][core]):
-                raise MemoryError(f"No aligned workspace on child {child}, Core {core}")
-            counts.append(size)
-        sizes.append(counts)
-    windows, _ = allocate_frames(batch, memories, rows, sizes)
-    for child, cores, addresses in zip(children, rows, windows, strict=True):
-        for core, address in zip(cores, addresses, strict=True):
-            users = requests[child][core]
-            units, extra = divmod(address.nbytes // 128, len(users))
-            start = 0
-            for index, workspace in enumerate(users):
-                size = (units + (index < extra)) * 128
-                target = address + start
-                owner = dict(child=child, core=core)
-                workspace[child, core] = batch.view(target.tensor((size,), DataType.UINT8), address=target, **owner)
-                # Reset only the deployment marker. C++ initializes the used prefix on first launch.
-                batch.workspace(target.tensor((1,), DataType.UINT8), address=target, data=0, **owner)
-                rest = target + 1
-                batch.workspace(rest.tensor((size - 1,), DataType.UINT8), address=rest, **owner)
-                start += size
+    for core in cores:
+        if bytes_per_stage is not None:
+            sizes.append(bytes_per_stage * len(requests[core]))
+            continue
+        size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core))
+        if size < 128 * len(requests[core]):
+            raise MemoryError(f"No aligned workspace on Core {core}")
+        sizes.append(size)
+    addresses, _ = allocate_frames(batch, cores, sizes)
+    for core, address in zip(cores, addresses, strict=True):
+        users = requests[core]
+        units, extra = divmod(address.nbytes // 128, len(users))
+        start = 0
+        for index, workspace in enumerate(users):
+            size = (units + (index < extra)) * 128
+            target = address + start
+            owner = dict(child=0, core=core)
+            workspace[0, core] = batch.view(target.tensor((size,), DataType.UINT8), address=target, **owner)
+            # Reset only the deployment marker. C++ initializes the used prefix on first launch.
+            batch.workspace(target.tensor((1,), DataType.UINT8), address=target, data=0, **owner)
+            rest = target + 1
+            batch.workspace(rest.tensor((size - 1,), DataType.UINT8), address=rest, **owner)
+            start += size

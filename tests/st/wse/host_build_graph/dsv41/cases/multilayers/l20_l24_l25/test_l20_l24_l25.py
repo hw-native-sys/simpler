@@ -9,13 +9,13 @@
 
 """Run the original whole-chain case on the caller's serialized WSE resource."""
 
-import os
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+from simpler.task_interface import TaskArgs
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import context_1k
@@ -25,20 +25,21 @@ from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner im
     verify_selection,
 )
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, expert_owners
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
 from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import layout
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
@@ -109,7 +110,7 @@ def _check_failed_preparation(chain, inputs, work):
     worker = chain.worker
     malformed = replace(inputs[25], remote_expert_outputs=inputs[25].remote_expert_outputs[:, :2])
     with (
-        patch.object(worker, "submit", side_effect=AssertionError("partial chain reached submission")),
+        patch.object(worker, "_submit_locked", side_effect=AssertionError("partial chain reached submission")),
         pytest.raises(ValueError, match="Combine requires remote expert outputs"),
     ):
         program.deploy(
@@ -139,7 +140,7 @@ def _check_candidates(producer, consumer, inputs, foreign):
         proof.check_plan(scan)
     with (
         patch.object(worker, "copy_to", side_effect=AssertionError("candidate conflict reached upload")),
-        patch.object(worker, "submit", side_effect=AssertionError("candidate conflict reached submit")),
+        patch.object(worker, "_submit_locked", side_effect=AssertionError("candidate conflict reached submit")),
     ):
         for ids in ((), (0,), (1,), (0, 1), (1, 0)):
             header = np.full(2049, -1, "<i4")
@@ -182,7 +183,7 @@ def _check_page_and_selection_lifetime(chain, inputs, foreign):
     changed[page_key] = replace(pages[page_key])
     with (
         patch.object(worker, "copy_to", side_effect=AssertionError("unexpected C1 upload")),
-        patch.object(worker, "submit", side_effect=AssertionError("unexpected C1 submission")),
+        patch.object(worker, "_submit_locked", side_effect=AssertionError("unexpected C1 submission")),
     ):
         full_table = chain.layers[20].outputs["main_cache"]["pages"]["endpoints"][7]
         assert len(pages) == 32 and full_table.nbytes == pages[page_key].nbytes == 32
@@ -223,10 +224,10 @@ def _check_page_and_selection_lifetime(chain, inputs, foreign):
     published.selection.verify(worker, producer.device_ids, incoming)
 
 
-def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
-    work = Path(os.environ["DSV41_MULTI_WORK"]) / "l20_l24_l25"
+def test_l20_l24_l25(request, wse_chain_worker, st_platform, st_device_ids, wse_chain_work):
+    work = wse_chain_work / "l20_l24_l25"
     with run_with_worker(
-        wse_layer_worker,
+        wse_chain_worker,
         "l20_l24_l25",
         work,
         chip_level=requested_chip_level(request),
@@ -234,18 +235,25 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
         device_ids=st_device_ids,
     ) as (chain, inputs, expected):
         check_history(inputs, expected)
-        _check_controls(chain, inputs)
+        _check_controls(chain, inputs, st_platform)
         _check_release(chain)
         _check_failed_preparation(chain, inputs, work)
 
 
-def _check_controls(chain, inputs):
+def _check_controls(chain, inputs, platform):
     producer, consumer = chain.layers[20], chain.layers[24]
     check_misbound_source(chain)
-    # Every layer shares the same successful completion. A host-only control supplies an unrelated one.
-    handle = chain.worker.register(lambda *_: None, kind="orch")
+    # Every layer shares the same successful completion. An empty chip callable supplies an unrelated one.
+    empty = build_callable(
+        platform,
+        Path(__file__).resolve().parents[4] / "direct_launch/kernels",
+        "empty_orch.cpp",
+        [],
+        [],
+    )
+    handle = chain.worker.register(empty)
     try:
-        foreign = chain.worker.submit(handle)
+        foreign = chain.worker.submit(handle, TaskArgs())
         foreign.wait(timeout=1200)
     finally:
         chain.worker.unregister(handle)
@@ -281,38 +289,37 @@ def _check_controls(chain, inputs):
             assert not measure_owner(changed, zeros, atol=atol, rtol=rtol, max_nrms=0.008)["passed"]
 
 
-def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
+def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, wse_chain_work):
+    cores = tuple(physical_core_id(owner) for owner in range(CORES))
+    remapped = (143, *cores[1:])
     placements = {
         layer: {
-            "wo_projection": tuple(tuple((layer + child + 7 * b) % 30 for b in range(20)) for child in range(4)),
-            "gate": tuple(tuple((layer + child + 7 * b) % 30 for b in range(30)) for child in range(4)),
-            "ffn": tuple(tuple((layer + child - b) % 30 for b in range(30)) for child in range(4)),
+            "wo_projection": tuple(remapped[(7 * owner + layer) % CORES] for owner in range(CORES)),
+            "gate": remapped,
+            "ffn": tuple(cores[(layer - owner) % CORES] for owner in range(CORES)),
         }
         for layer in (20, 24, 25)
     }
     with run_with_worker(
-        wse_layer_worker,
+        wse_chain_worker,
         "l20_l24_l25",
-        Path(os.environ["DSV41_MULTI_WORK"]) / "remapped",
+        wse_chain_work / "remapped",
         device_ids=st_device_ids,
         chip_level=requested_chip_level(request),
         stage_placements=placements,
     ) as (chain, _, _):
-        for layer, rows in placements.items():
+        for layer, layouts in placements.items():
             stages = chain.layers[layer].stages
-            for child in range(4):
-                assert (
-                    tuple(core for c, core in stages["wo_projection"]["placement"] if c == child)
-                    == rows["wo_projection"][child]
-                )
-                for stage in ("gate", "ffn"):
-                    owners = stages[stage]["owners"]
-                    assert tuple(owner % 30 for owner in owners if owner // 30 == child) == rows[stage][child]
+            assert tuple(core for _, core in stages["wo_projection"]["placement"]) == tuple(
+                layouts["wo_projection"][interleaved_owner(rank)] for rank in range(80)
+            )
+            for stage in ("gate", "ffn"):
+                assert stages[stage]["owners"] == expert_owners(placement=layouts[stage])
         _check_release(chain)
 
 
-def test_rejected_sram_plan_releases_chain(wse_layer_worker, st_device_ids, tmp_path):
-    worker = wse_layer_worker
+def test_rejected_sram_plan_releases_chain(wse_chain_worker, st_device_ids, tmp_path):
+    worker = wse_chain_worker
     initial = set(worker._fixed_allocations)
     inputs = context_1k.make_inputs("l20_l24_l25")
     _, remote = context_1k.evaluate_chain(inputs)
@@ -320,7 +327,7 @@ def test_rejected_sram_plan_releases_chain(wse_layer_worker, st_device_ids, tmp_
     built = program.build(build_dir=tmp_path)
     with (
         patch.object(layout, "CODE_OFFSET", 0),
-        patch.object(worker, "submit", side_effect=AssertionError("invalid SRAM plan reached launch")),
+        patch.object(worker, "_submit_locked", side_effect=AssertionError("invalid SRAM plan reached launch")),
         pytest.raises(ValueError, match="exceeds the application boundary"),
     ):
         program.deploy(worker, inputs, built=built, build_dir=tmp_path, device_ids=st_device_ids)

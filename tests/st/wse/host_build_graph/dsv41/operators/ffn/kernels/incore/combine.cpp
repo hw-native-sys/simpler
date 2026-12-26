@@ -153,8 +153,7 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned rank = args[2], device = args[3], core = get_core_id(args);
     const Receiver receiver{device, core};
     wse::SramView frame, table;
-    if (rank >= 80 || core != rank / 4 ||
-        !wse::make_sram_view(args, *reinterpret_cast<const Tensor *>(args[0]), frame, core) ||
+    if (rank >= 80 || !wse::make_sram_view(args, *reinterpret_cast<const Tensor *>(args[0]), frame, core) ||
         !wse::make_sram_view(args, *reinterpret_cast<const Tensor *>(args[1]), table, core) ||
         table.bytes != sizeof(dsv41::ffn::CombineSources))
         __builtin_trap();

@@ -9,67 +9,60 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "../../../../common/core_placement.h"
-#include "../../../../common/orchestration/composition.h"
 #include <array>
+#include <stdexcept>
 #include <vector>
+#include "../../../../common/core_map.h"
+#include "../../../../common/orchestration/composition.h"
 
 namespace dsv41::hc_qa {
-inline constexpr unsigned Tensors = 80, GroupIdScalar = 7 + 4 * CoreListWords, Scalars = GroupIdScalar + 1;
-inline constexpr unsigned Projection = 1, Norm = 201;
+inline constexpr unsigned Owners = 80, Projection = 1, Norm = 201;
 
-template <unsigned Kernel>
-inline void submit(const ChipTaskArgs &args) {
-    const auto child = args.scalar<unsigned>(0), mask = args.scalar<unsigned>(2);
-    if (child >= 4 || (mask & ~3u) || args.scalar_count() != Scalars || args.tensor_count() != Tensors)
-        __builtin_trap();
-    const CoreList cores(args, 7 + CoreListWords * child);
-    if (args.scalar<unsigned>(3 + child) != rt_wse_device_id()) __builtin_trap();
-    const auto group_id = args.scalar<unsigned>(GroupIdScalar);
-    if (group_id >= 8) __builtin_trap();
+inline void deploy_phase(const ChipTaskArgs &args, bool normalizing) {
+    if (args.scalar_count() != 3 + Owners / 8) throw std::invalid_argument("invalid HC QA arguments");
+    const auto device = rt_wse_device_id();
+    const auto group = args.scalar<unsigned>(0), mask = args.scalar<unsigned>(2);
+    if (group >= WSE_GROUP_COUNT || mask & ~3u) throw std::invalid_argument("invalid HC QA Group or mask");
+    unsigned operand = 2 * Owners;
+    if (args.tensor_count() != operand + Owners * ((mask & 1u) + (mask >> 1)))
+        throw std::invalid_argument("invalid HC QA operand count");
+    std::vector<CoreTaskArgs> blocks(Owners);
+    std::vector<std::array<Tensor, 4>> views(Owners);
     std::vector<wse::GroupEndpoint> members;
-    for (unsigned rank = 0; rank < 80; ++rank) {
-        const unsigned owner = rank % 4, local = rank / 4;
-        const CoreList row(args, 7 + CoreListWords * owner);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({args.scalar<unsigned>(3 + owner), row.core_at(local), pe});
-    }
-    orchestration::define_group(group_id, members, true);
-    std::array<std::array<Tensor, 4>, 20> views;
-    std::array<CoreTaskArgs, 20> blocks;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group_id};
-    for (unsigned local = 0; local < 20; ++local) {
-        const unsigned rank = 4 * local + child, core = cores.core_at(local);
-        auto &v = views[local];
-        auto &task = blocks[local];
-        v[0] = args.tensor(local).ref();
-        v[1] = args.tensor(20 + local).ref();
+    launch.group_ids = {group};
+    for (unsigned rank = 0; rank < Owners; ++rank) {
+        const unsigned core = physical_core_id(args, 3, rank, interleaved_owner(rank));
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        auto &v = views[rank];
+        v[0] = args.tensor(rank).ref();
+        v[1] = args.tensor(Owners + rank).ref();
         v[0].manual_dep = v[1].manual_dep = true;
-        task.add_inout(v[0]);
-        task.add_input(v[1]);
-        if constexpr (Kernel == Norm) {
-            for (unsigned i = 0; i < 2; ++i) {
-                v[2 + i] = args.tensor(40 + 2 * local + i).ref();
-                v[2 + i].manual_dep = true;
-                task.add_input(v[2 + i]);
-            }
+        auto &block = blocks[rank];
+        block.add_inout(v[0]);
+        block.add_input(v[1]);
+        if (normalizing) {
+            v[2] = (mask & 1u) ? args.tensor(operand++).ref() : v[0].slice(0, 0, 4096);
+            v[3] = (mask & 2u) ? args.tensor(operand++).ref() : v[0].slice(0, 4096, 4224);
+            v[2].manual_dep = v[3].manual_dep = true;
+            block.add_input(v[2], v[3]);
+            block.add_scalar(rank, device, group, args.scalar<uint32_t>(1), mask);
+        } else {
+            block.add_scalar(rank, device, group);
         }
-        task.add_scalar(rank, rt_wse_device_id(), group_id);
-        if constexpr (Kernel == Norm) task.add_scalar(args.scalar<uint32_t>(1), mask);
         launch.placement.emplace_back(core);
-        launch.block_args.push_back(&task);
+        launch.block_args.push_back(&block);
     }
+    orchestration::define_group(group, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
+    invocation.launch_spec.set_block_num(Owners);
     invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(Kernel, invocation, launch);
+    orchestration::submit(normalizing ? Norm : Projection, invocation, launch);
 }
-inline void deploy_norm(const ChipTaskArgs &args) { submit<Norm>(args); }
-inline void deploy_projection(const ChipTaskArgs &args) { submit<Projection>(args); }
-inline void deploy(const ChipTaskArgs &args) {
-    deploy_norm(args);
-    deploy_projection(args);
-}
+
+inline void deploy_norm(const ChipTaskArgs &args) { deploy_phase(args, true); }
+inline void deploy_projection(const ChipTaskArgs &args) { deploy_phase(args, false); }
+
 }  // namespace dsv41::hc_qa

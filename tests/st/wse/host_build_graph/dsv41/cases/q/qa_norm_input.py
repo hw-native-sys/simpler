@@ -14,6 +14,7 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import default_plan
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
+from tests.st.wse.host_build_graph.dsv41.common.topology import interleaved_owner, physical_core_id, region_owner
 
 
 def input_spec():
@@ -25,7 +26,7 @@ def input_spec():
     )
 
 
-def producer_config(worker, inputs, memories, *, device_ids=(0, 1, 2, 3)):
+def producer_config(worker, inputs, memories, *, device_ids, outside=False):
     """Copy the original already-quantized fixture into its declared live regions."""
     plan = inputs["plan"]
     rows = plan.query_count
@@ -45,7 +46,9 @@ def producer_config(worker, inputs, memories, *, device_ids=(0, 1, 2, 3)):
     frames = []
     for index in range(rows * 10):
         owner = 79 - index
-        child, core = owner % 4, owner // 4
+        child, core = 0, physical_core_id(interleaved_owner(owner))
+        if outside and index == 0:
+            core = 143
         payload_offset = 0x40000 + 4 * index
         scale_offset = 0x41000 + index
         base = memories[child].get_base_addr(coreid=core)
@@ -56,13 +59,13 @@ def producer_config(worker, inputs, memories, *, device_ids=(0, 1, 2, 3)):
         canonical_bytes = (
             codes[row, first : first + 128].tobytes() + scales[row, first // 32 : first // 32 + 4].tobytes()
         )
-        producer_child = (child + 1) % 4
+        producer_core = physical_core_id(region_owner((owner + 1) % 4, owner // 4))
         canonical = Endpoint(
-            memories[producer_child].get_base_addr(coreid=core) + 0x900000,
+            memories[child].get_base_addr(coreid=producer_core) + 0x900000,
             132,
-            producer_child,
-            core,
-            device_ids[producer_child],
+            child,
+            producer_core,
+            device_ids[child],
         )
         upload(worker, canonical.address, canonical_bytes)
         source["allocations"].extend(

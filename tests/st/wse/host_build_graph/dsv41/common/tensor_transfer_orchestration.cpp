@@ -22,7 +22,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     if (available <= 0 || !count || count > MaxBatch || phase > 1) __builtin_trap();
     CoreTaskArgs tasks[MaxBatch];
     for (unsigned i = 0; i < count; ++i) {
-        const unsigned core = dsv41::core_at(args, 2, i);
+        const unsigned core = dsv41::physical_core_id(args, 2, i, i);
         if (core >= unsigned(available)) __builtin_trap();
         tasks[i].add_input(args.tensor(2 * i).ref());
         tasks[i].add_inout(args.tensor(2 * i + 1).ref());

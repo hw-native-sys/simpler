@@ -17,11 +17,13 @@ from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorA
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS, pack_core_list
-from ...common.host_binding import preparation
+from ...common.host_binding import physical_core_words, preparation
 from ...common.tensor_transfer import Endpoint
+from ...common.topology import device_id, placement_override
 from ..wo_input import program as input_program
 from .kernels.orchestration import deploy as N
+
+_ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
 
 
 def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensated_wo_a=False):
@@ -40,12 +42,10 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensa
     )
 
 
-def signature():
-    return [D.INOUT] * 20 + [D.IN] * (20 + 16 * 6) + [D.SCALAR] * (9 + 4 * CORE_LIST_WORDS)
-
-
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, pending=None, batch=None):
+def prepare(worker, inputs, *, device_ids=None, placement=None, pending=None, batch=None, group_id=0):
     """Pack NZ weights by projection rank and join the producer's SRAM plan."""
+    device = device_id(worker, device_ids)
+    placement = placement_override(placement)
     raw = {name: np.asarray(inputs[name], dtype="u1") for name in ("wa", "sa", "wb", "sb")}
     weights = dict(
         wa=raw["wa"].reshape(64, 4, 4096, 32).transpose(0, 2, 1, 3),
@@ -55,7 +55,7 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, pending=
     )
     sources = activations = None
     if pending is not None:
-        if pending["worker"] is not worker or tuple(device_ids) != pending["device_ids"]:
+        if pending["worker"] is not worker or (device,) != pending["device_ids"]:
             raise ValueError("WO producer mapping mismatch")
         sources = (
             input_program.resident_outputs(pending)
@@ -74,7 +74,10 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, pending=
             for name, width in (("codes", 4096), ("scales", 128))
         )
     with preparation(worker, batch, pending) as active:
-        return N.prepare(active, weights, activations, device_ids=device_ids, placement=placement, sources=sources)
+        binding = N.prepare(active, weights, activations, device_ids=device, placement=placement, sources=sources)
+        if batch is None:
+            binding["root_args"] = (arguments(binding, group_id=group_id),)
+        return binding
 
 
 def arguments(binding, *, group_id):
@@ -84,61 +87,61 @@ def arguments(binding, *, group_id):
         range(64)
     ):
         raise ValueError("WO requires each ordered projection shard exactly once")
-    result = []
-    for child in range(4):
-        args = TaskArgs()
-        for tensor in binding["arenas"][child::4]:
-            args.add_tensor(tensor, TensorArgType.INOUT)
-        for tensor in binding["tables"][child::4]:
+    args = TaskArgs()
+    for tensor in binding["arenas"]:
+        args.add_tensor(tensor, TensorArgType.INOUT)
+    for tensor in binding["tables"]:
+        args.add_tensor(tensor, TensorArgType.INPUT)
+    mask_lo = mask_hi = 0
+    ranks = []
+    for slot, (rank, fields) in enumerate(zip(binding["projections"], binding["operands"], strict=True)):
+        if (rank is None) != (fields is None):
+            raise ValueError("WO projection and operand roles differ")
+        if rank is None:
+            continue
+        if slot < 64:
+            mask_lo |= 1 << slot
+        else:
+            mask_hi |= 1 << (slot - 64)
+        ranks.append(rank)
+        for tensor in fields:
             args.add_tensor(tensor, TensorArgType.INPUT)
-        mask, ranks = 0, []
-        for block, (rank, fields) in enumerate(
-            zip(binding["projections"][child::4], binding["operands"][child::4], strict=True)
-        ):
-            if (rank is None) != (fields is None):
-                raise ValueError("WO projection and operand roles differ")
-            if rank is None:
-                continue
-            mask |= 1 << block
-            ranks.append(rank)
-            for tensor in fields:
-                args.add_tensor(tensor, TensorArgType.INPUT)
-        if len(ranks) != 16 or mask >> 20:
-            raise ValueError("WO requires sixteen projection Blocks per Device")
-        for value in (child, *binding["device_ids"], group_id):
-            args.add_scalar(value)
-        for start in (0, 8):
-            args.add_scalar(sum(rank << (6 * i) for i, rank in enumerate(ranks[start : start + 8])))
-        args.add_scalar((mask << 1) | int(binding["exchange"]))
-        for row in binding["cores"]:
-            for word in pack_core_list(row):
-                args.add_scalar(word)
-        result.append(args)
-    return result
+    cores = tuple(binding["cores"][slot % 4][slot // 4] for slot in range(80))
+    for scalar in (
+        group_id,
+        int(binding["exchange"]),
+        mask_lo,
+        mask_hi,
+        *physical_core_words(ranks),
+        *physical_core_words(cores),
+    ):
+        args.add_scalar(scalar)
+    return args
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):
-    """Compile the public callable deployment with the existing source computation."""
-
-    root = Path(build_dir)
-    compiler = KernelCompiler(platform)
-    core = build_core(platform, build_dir=root / "compute", pto_isa_root=pto_isa_root)
+    Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
-        signature=signature(),
+        platform=platform,
+        signature=[D.INOUT] * 80 + [D.IN] * 464 + [D.SCALAR] * 22,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
-        binary=compiler.compile_orchestration(
-            "host_build_graph",
-            str(Path(__file__).parent / "kernels/orchestration/orchestration.cpp"),
-            build_dir=root,
+        binary=KernelCompiler(platform).compile_orchestration(
+            "host_build_graph", str(_ORCHESTRATION), build_dir=build_dir
         ),
-        children=[(101, core)],
+        children=[(101, build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root))],
     )
+
+
+def launch(worker, handle, binding, config=None):
+    if worker is not binding["batch"].worker:
+        raise ValueError("SRAM binding belongs to another Worker")
+    return binding["batch"].launch(handle, binding["root_args"][0], config)
 
 
 def output_bindings(worker, binding):
     if worker is not binding["worker"]:
-        raise ValueError("WO outputs belong to another Worker")
+        raise ValueError("WO outputs belong to a different Worker")
     return {
         "attention_out": tuple(Endpoint(v.address, v.nbytes, v.child, v.core, v.device) for v in binding["outputs"])
     }
@@ -149,10 +152,3 @@ def resident_outputs(binding, completion=None):
         name: dict(endpoints=values, operands=tuple(binding["outputs"]), completion=completion)
         for name, values in output_bindings(binding["worker"], binding).items()
     }
-
-
-def launch(worker, program, binding, config=None, *, group_id):
-    from ...common.host_binding import launch_grouped  # noqa: PLC0415
-
-    calls = arguments(binding, group_id=group_id)
-    return launch_grouped(worker, binding["batch"], lambda: worker.register(program), calls, config)

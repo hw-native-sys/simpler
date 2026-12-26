@@ -2,34 +2,33 @@
 
 The Simpler test in this directory checks the logical outputs against the CPU reference and verifies the resident Device and Core bindings.
 
-One Host submission runs the same eight tokens through all three layers.
-One NEXT_LEVEL group dispatches the combined graph to four Devices. Each
-Device receives 120 SRAM windows and one home-GM pool view; only child 0
-has a writable pool argument. The Host waits once, after submission, with
-no layer-boundary wait, readback or resubmission. The top-level `Binding`
-owns the SRAM batch, registrations and completion. `binding.runs` is the
-one-element tuple `(binding.completion,)`; all three layer views refer to
-that same Run. The task and Block budgets below apply to both placements.
-The Worker allocates cache replicas and headers per Core. WO Input and
-HC FFN each reserve a private 64 KiB per participating Core in each layer.
+One Host submission runs the same eight tokens through all three layers on
+one L2 Worker. The Device receives its SRAM windows and one writable home-GM
+pool view. The Host waits once, after submission, with no layer-boundary wait,
+readback or resubmission. The top-level `Binding` owns the SRAM batch,
+registrations and completion. `binding.runs` is the one-element tuple
+`(binding.completion,)`; all three layer views refer to that same Run. The
+Worker allocates cache replicas and headers per Core. WO Input and HC FFN
+each reserve a private 64 KiB per participating Core in each layer.
 
-`multilayers.l20_l24_l25.program.build` builds one kernel set. L24
-rescores with its own arguments and dependencies using the shared indexed
-kernels. Only L20 invokes cache writers K60 and K132 and uses compensated
-WO-A. L24 and L25 share the standard WO-A kernel.
+`multilayers.l20_l24_l25.program.build` builds one kernel set. L24 rescores
+with its own arguments and dependencies using the shared indexed kernels.
+Only L20 invokes cache writers K60 and K132 and uses compensated WO-A. L24
+and L25 share the standard WO-A kernel.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
-| L20 | 89 | 1832 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 84 | 1744 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 68 | 1360 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 241 | 4936 | One grouped root, four Device dispatches and one final wait |
+| L20 | 23 | 1728 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1640 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1360 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 4728 | One Host submission, one Device dispatch and one final wait |
 
 Each indexed layer includes 64 K130 projection Blocks and 120 K130
 postprocessing Blocks (15 active stripes for each of eight tokens).
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 --platform wsesim --manual include --device 0-3
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 \
+  --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --manual include
 ```
 
 Set `DSV41_MULTI_WORK` to a fresh directory to keep the default and
@@ -113,8 +112,8 @@ the exact BF16 matrix digest before reading L20 split K and scales.
 | L20 `candidate_blocks` → `cand_pool` | Eight roots supply I32[2049] headers containing count, logical block IDs and -1 padding | L24 scan reads its local L20 header on all 120 Cores |
 | L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 138 publishes to 80 FA Cores. L24 and L25 attention kernels share each local replica |
 
-The physical roots in logical token order are 0, 3, 30, 33, 60, 63, 90
-and 93. The SRAM initialization batch sets the unused fields to -1.
+The default physical roots in logical token order are 0, 3, 36, 39, 72,
+75, 108 and 111. The SRAM initialization batch sets the unused fields to -1.
 K138 joins the root PEs and sends only the bounded count and ID prefix.
 The original full headers, including all padding, are checked exactly.
 
@@ -140,11 +139,11 @@ Candidate headers are compared exactly and separately from layer precision.
 ## MoE to the next layer frontend
 
 In every layer the graph orders Gate, FFN Down and K136 explicitly.
-K136 uses the same 80 dense HC positions and the same four Devices.
-Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`.
-An explicit K136 → K201 edge orders each successor HC stage, which
-consumes those same SRAM views. The allocations and shared cache remain
-valid through the final reader.
+K136 uses the 80 dense HC positions on the executing Device.
+Rank `r` writes both `x` and `pre_mix` on Core `36 * (r % 4) + r // 4`.
+An explicit K136 → K201 edge orders each successor HC stage, which consumes
+those same SRAM views. The allocations and shared cache remain valid through
+the final reader.
 See [task completion](../../common/tensor-shapes.md#task-completion).
 
 Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79

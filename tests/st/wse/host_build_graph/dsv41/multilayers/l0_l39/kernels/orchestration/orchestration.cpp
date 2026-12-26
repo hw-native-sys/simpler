@@ -9,10 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "arguments.h"
+#include "bindings.h"
+#include "sparse_bindings.h"
+#define DSV41_L0_WITH_SWA
 #include "../../../../layers/l0_swa/kernels/orchestration/deploy.h"
 #include "../../../../layers/l2_c2_full/kernels/orchestration/deploy.h"
 #include "../../../../layers/l20_c1_full/kernels/orchestration/publish.h"
-#include "wse/chip_arg_limits.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
     return {.expected_arg_count = dsv41::backbone::RootTensors};
@@ -21,7 +23,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
     using namespace dsv41::backbone;
-    static_assert(RootTensors <= wse::ChipArgLimits::kMaxTensorArgs);
+    static_assert(RootTensors <= wse::ChipArgLimits::kMaxSignatureArgs);
     if (root.tensor_count() != RootTensors || root.scalar_count()) throw std::invalid_argument("invalid backbone root");
     orchestration::Composition graph(resolve_kernel);
     orchestration::Tasks ready;
@@ -38,7 +40,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
             break;
         case Family::c2_reuse:
         case Family::c1_reuse:
-            ready = paged_layer::deploy(graph, root, ready);
+            ready = paged_layer::deploy(graph, root, ready, {}, Engram[layer]);
             break;
         case Family::c1_full:
             ready = c1_layer::deploy(graph, root, c1_layer::publish, ready);

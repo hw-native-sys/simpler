@@ -8,17 +8,18 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
 #include "../../../l20_c1_full/kernels/orchestration/deploy.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 121}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count()};
+}
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    using namespace dsv41;
-    if (root.tensor_count() != 121 || root.scalar_count()) throw std::invalid_argument("invalid indexed layer root");
-    orchestration::Composition graph;
-    // The predecessor has already published every cache replica under its retained lease.
-    auto publish = [](orchestration::Composition &, const ChipTaskArgs &, const orchestration::Tasks &) {
-        return orchestration::Tasks{};
-    };
-    c1_layer::deploy(graph, root, publish);
+    dsv41::orchestration::Composition graph;
+    dsv41::c1_layer::deploy(graph, root, [](auto &, const auto &, const auto &) {
+        return dsv41::orchestration::Tasks{};
+    });
 }

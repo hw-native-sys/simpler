@@ -11,8 +11,9 @@
 
 from simpler.task_interface import DataType
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
+from .....common.deployment import FrameInputs, allocate_frames
 from .....common.peer_binding import prepare_sram_peers
+from .....common.topology import device_id, physical_core_id, region_owner
 from . import layout as L
 
 
@@ -59,9 +60,9 @@ def _assign(slots, pairs):
         raise ValueError("WO requires distinct producer owners")
     assigned = [None] * len(slots)
     vacant = []
-    for child in range(4):
-        # Every local pair saves the same 33,792 bytes. All 20 reduction owners are eligible.
-        local = range(child, len(slots), 4)
+    for segment in range(4):
+        # Every region-local pair saves the same 33,792 bytes. All 20 reduction owners are eligible.
+        local = range(segment, len(slots), 4)
         selected = sorted(local, key=lambda i: slots[i] not in owners)[:16]
         for slot in selected:
             if slots[slot] in owners:
@@ -75,13 +76,16 @@ def _assign(slots, pairs):
 
 def prepare(batch, weights, activations, *, device_ids, placement=None, sources=None):
     worker = batch.worker
-    rows = core_lists(placement, 20)
-    slots = tuple((child, rows[child][block]) for block in range(20) for child in range(4))
-    memories = require_die(worker, device_ids)
-    for memory, device in zip(memories, device_ids, strict=True):
-        if memory.get_base_addr(coreid=0).identity != memory.get_base_addr(coreid=0, deviceid=device).identity:
-            raise ValueError("WO deployment requires Worker Device order")
-    pairs = _resident(batch, sources, device_ids) if sources is not None else ()
+    device = device_id(worker, device_ids)
+    devices = (device,)
+    rows = tuple(
+        tuple(physical_core_id(region_owner(shard, block), placement) for block in range(20)) for shard in range(4)
+    )
+    memory = worker.device_memory()
+    slots = tuple((0, rows[child][block]) for block in range(20) for child in range(4))
+    if memory.get_base_addr(coreid=0).identity != memory.get_base_addr(coreid=0, deviceid=device).identity:
+        raise ValueError("WO deployment requires Worker Device order")
+    pairs = _resident(batch, sources, devices) if sources is not None else ()
     projections = _assign(slots, pairs)
     remote = {
         i
@@ -96,11 +100,11 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         length + L.TABLE_BYTES + (payload if projection is not None else 0)
         for projection, length in zip(projections, writable, strict=True)
     ]
-    windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[c::4]) for c in range(4)))
+    windows, cleanup = allocate_frames(batch, tuple(core for _, core in slots), sizes)
     initial = FrameInputs(batch)
     partials, tables, operands, arenas, outputs = [None] * 64, [], [], [], []
     for rank, (child, core) in enumerate(slots):
-        address = windows[child][rank // 4]
+        address = windows[rank]
 
         def field(offset, shape, dtype=DataType.UINT8, *, base=address, c=child, k=core):
             start = base + offset
@@ -146,7 +150,7 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         worker=worker,
         batch=batch,
         cleanup=cleanup,
-        device_ids=tuple(device_ids),
+        device_ids=devices,
         cores=rows,
         placement=slots,
         outputs=outputs,
@@ -156,4 +160,5 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         arenas=arenas,
         tables=directory.endpoints,
         operands=operands,
+        sources=pairs,
     )

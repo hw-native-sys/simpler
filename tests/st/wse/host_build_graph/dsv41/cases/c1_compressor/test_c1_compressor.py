@@ -6,60 +6,103 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Run each complete compressor on a single Device."""
 
-"""Original source cases; native execution is serialized by the validation owner."""
+from unittest.mock import patch
 
+import numpy as np
 import pytest
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import TaskArgs
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import remapped_rows
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from .application import cases
-from .resident import run_resident_case
-from .runner import run_case
+from simpler_setup.kernel_compiler import KernelCompiler
+from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor import application as c1_case
+from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor import runner as c1_runner
+from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program as c1
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
-@pytest.mark.parametrize("case", cases)
-def test_whole_operator(request, case, tmp_path, st_device_ids):
-    run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+@pytest.mark.parametrize("case", c1_case.cases)
+def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch):
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    build_dir = tmp_path / "build"
+    compiled = c1.build(build_dir=build_dir)
+    observed = {}
+    placement = list(range(30)) + list(range(36, 66)) + list(range(72, 102)) + list(range(108, 138))
+    placement[0] = 143
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+
+        def capture(deployment, entry):
+            deployment.wait(deployment.launch(entry), timeout=300)
+            results = {}
+            for batch in range(deployment.batches):
+                suffix = f"_{batch}" if deployment.batches > 1 else ""
+                results.update({name + suffix: value for name, value in c1_runner._outputs(deployment, batch).items()})
+            return results
+
+        def run(inputs):
+            deployment = c1.prepare(worker, inputs)
+            entry = compiled.register_device(deployment)
+            try:
+                with patch.object(KernelCompiler, "compile_orchestration", side_effect=AssertionError("late compile")):
+                    if case == "permuted_two_batches":
+                        positions = list(deployment.placement)
+                        first, second = 0, 1
+                        positions[first], positions[second] = positions[second], positions[first]
+                        with (
+                            patch.object(deployment, "placement", tuple(positions)),
+                            pytest.raises(ValueError, match="changed its prepared placement"),
+                        ):
+                            deployment.launch(entry)
+                        root = deployment.arguments
+                        changed = TaskArgs()
+                        for i in range(root.tensor_count()):
+                            source = 1 if i == 0 else i
+                            changed.add_tensor(root.tensor(source), root.tag(i))
+                        for i in range(root.scalar_count()):
+                            changed.add_scalar(root.scalar(i))
+                        with (
+                            patch.object(deployment, "arguments", changed),
+                            pytest.raises(ValueError, match="changed its prepared placement"),
+                        ):
+                            deployment.launch(entry)
+                    first_base = deployment.frames[0].address.base
+                    observed.update(capture(deployment, entry))
+                    if case == "permuted_two_batches":
+                        deployment.batch.close()
+                        reordered = dict(inputs, batches=inputs["batches"][::-1])
+                        deployment = c1.prepare(worker, reordered, placement=placement, arena_offset=18 * 1024**2)
+                        assert first_base != deployment.frames[0].address.base
+                        changed = capture(deployment, entry)
+                        assert not np.array_equal(changed["latent_0"], observed["latent_0"])
+                        for name in ("latent", "latent_out"):
+                            np.testing.assert_array_equal(changed[f"{name}_0"], observed[f"{name}_1"])
+                            np.testing.assert_array_equal(changed[f"{name}_1"], observed[f"{name}_0"])
+                return observed
+            finally:
+                deployment.batch.close()
+                worker.unregister(entry)
+
+        def compare(actual, expected=None, *, final_check=None, **kwargs):
+            if final_check is None:
+                c1_runner.compare(actual, expected, **kwargs)
+
+        c1_case.example(case, run, compare)
+        views = {key: dict(enumerate(rows)) for key, rows in observed.items()}
+        for check in c1_case.final_checks.values():
+            errors, count = check(case, views)
+            assert count > 0 and not errors, "\n".join(errors)
 
 
-def test_resident_whole_operator(request, tmp_path, st_device_ids):
-    run_resident_case(tmp_path / "norm", chip_level=requested_chip_level(request), device_ids=st_device_ids)
+def test_resident_whole_operator(tmp_path, st_platform, st_device_ids, monkeypatch):
+    from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor.resident import run_resident_case  # noqa: PLC0415
 
-
-def test_compressor_remapped(request, tmp_path, st_device_ids):
-    rows = remapped_rows(20)
-    run_case(
-        "fixed_batch",
-        tmp_path,
-        device_ids=st_device_ids,
-        chip_level=requested_chip_level(request),
-        placement=rows,
-        expected_rows=rows,
-    )
-
-
-@pytest.mark.parametrize("kind", ["tuple", "outer_iterator", "row_iterators"])
-def test_two_batches_remapped(request, tmp_path, st_device_ids, kind):
-    expected_rows = tuple(row[1:] + row[:1] for row in remapped_rows(20))
-    rows = expected_rows
-    if kind == "outer_iterator":
-        rows = iter(rows)
-    elif kind == "row_iterators":
-        rows = tuple(map(iter, rows))
-    run_case(
-        "two_batches",
-        tmp_path,
-        device_ids=st_device_ids,
-        placement=rows,
-        expected_rows=expected_rows,
-        chip_level=requested_chip_level(request, default=2),
-    )
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    run_resident_case(tmp_path / "norm", platform=st_platform, device_ids=st_device_ids)

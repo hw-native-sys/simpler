@@ -8,29 +8,24 @@
 # -----------------------------------------------------------------------------------------------------------
 """Check the submitted Scan and attention fields and their actual dispatch identities."""
 
-import json
 import struct
 from collections import Counter
 from contextlib import contextmanager
 from hashlib import sha256
-from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 from simpler import Worker, WorkerSpec
-from simpler.orchestrator import Orchestrator
 from simpler.task_interface import CallConfig, DataType, TensorArgType
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts import capture_counts
-from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import assert_scan_attention_graph
-from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect, grouped_arguments
+from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_cache_readers, read
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_attention_groups
-from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload as upload_fixed
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
-from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration import layout
 
 
 @contextmanager
@@ -55,57 +50,6 @@ def measure_initialization(path, *, pool):
     for row in sorted(sram, key=lambda e: (e["core"], e["offset"])):
         assert row["offset"] >= ends.get(row["core"], 0), "duplicate or overlapping static upload"
         ends[row["core"]] = row["offset"] + row["nbytes"]
-
-
-def invoke(worker, submit, config, devices, kernels, *, timeout):
-    """Require exactly one completion wait on each submitted Run."""
-    work = Path(config.output_prefix)
-    config.enable_dep_gen = True
-    captured = []
-    with collect(work, edge=True) as events:
-        grouped = Orchestrator.submit_next_level_group
-
-        def group(orch, handle, args, options, *, workers, **kwargs):
-            assert list(workers) == [0, 1, 2, 3] and len(args) == 4
-            captured.append((tuple(args), handle.digest.hex()))
-            return grouped(orch, handle, args, options, workers=workers, **kwargs)
-
-        with patch.object(Orchestrator, "submit_next_level_group", group):
-            run = submit()
-            run.wait(timeout=timeout)
-    ((args, digest),) = captured
-    tally = Counter(event["op"] for event in events)
-    assert tally["submit"] == tally["submit_next_level_group"] == 1
-    assert not tally["submit_next_level"] and not tally["h2d"]
-    (issued,) = [event for event in events if event["op"] == "submit"]
-    waits = [event for event in events if event["op"] == "wait"]
-    assert len(waits) == 1
-    assert issued["worker"] == id(worker) and issued["handle"] == id(run)
-    assert waits[-1]["handle"] == id(run) and all(wait["finalized"] for wait in waits)
-    assert waits[0]["start_ns"] >= issued["end_ns"]
-    if 134 in kernels:
-        check_attention_groups(work, devices)
-    counts = capture_counts(work)
-    assert counts["runs"] == counts["next_level"] == 1 and counts["dispatches"] == 4
-    assert counts["ordered_devices"] == list(devices)
-    assert counts["by_kernel"] == {
-        str(k): dict(role="compute", tasks=4, blocks=120 if k == 138 else 80) for k in kernels
-    }
-    for path in work.rglob("dispatch_identity.json"):
-        actual = json.loads(path.read_bytes())
-        assert actual["owner_instance_id"] == issued["owner_instance_id"] and actual["run_id"] == issued["run_id"]
-        assert actual["callable_digest"] == digest and actual["group_size"] == 4
-        assert actual["chip_rank"] == actual["group_index"]
-        if kernels == (138, 134):
-            assert_scan_attention_graph(json.loads(path.with_name("deps.json").read_bytes()))
-    report = dict(
-        counts=counts,
-        arguments=[grouped_arguments(device, task) for device, task in zip(devices, args, strict=True)],
-        completion_waits=1,
-        replay_checks=len(waits) - 1,
-    )
-    (work / "submitted.json").write_text(json.dumps(report, indent=2) + "\n")
-    return args
 
 
 def _physical(worker, tensor, device, core):
@@ -140,89 +84,89 @@ def poison_records(worker, binding, upload):
             upload(worker, fields["count"].address, b"\xff" * 4)
 
 
-def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
-    """Resolve the real compact ABI, including paired selection and KV delivery."""
-    devices = binding["device_ids"]
-    first, scalar = (150, 3) if scan is not None else (0, 0)
-    owners = inputs.get("scope_owners", range(120))
-    for child, task in enumerate(args):
-        assert task.tensor_count() == first + 81 and task.scalar_count() == scalar + 19
-        if scan is not None:
-            check_scan_args(scan, child, task)
-        assert int(task.scalar(scalar)) == child and int(task.scalar(scalar + 1)) == 2
-        assert [int(task.scalar(scalar + 2 + i)) for i in range(4)] == list(devices)
-        assert task.tensor(first + 80) == binding["plans"].pool[child]
-        assert task.tag(first + 80) == TensorArgType.INPUT
-        roles = int(task.scalar(scalar + 18))
-        assert roles >> 40 == (3 if scan is not None else 1)
+def check_reuse(worker, binding, inputs, placement=None):
+    """Check the standalone single-Device FA stage against its Host owners and SRAM operands."""
+    (device,) = binding["device_ids"]
+    check_cache_readers(worker, [(worker.device_memory().get_base_addr(memory="global"), inputs["pool"].nbytes)])
+    task = binding["tasks"]
+    assert task.tensor_count() == 321
+    assert task.scalar_count() in (5, 15) and int(task.scalar(0)) == 2
+    assert task.tensor(320) == binding["plans"].pool[0] and task.tag(320) == TensorArgType.INPUT
+    for shard in range(4):
+        roles = int(task.scalar(1 + shard))
+        assert roles >> 40 == 1
         for local in range(20):
-            t, h, lane = 2 * child + local // 10, local // 5 % 2, local % 5
-            key = t, h, lane
-            index = first + 4 * local
-            core = (int(task.scalar(scalar + 6 + child * 3 + local // 12)) >> (5 * (local % 12))) & 31
-            assert (child, core) == divmod(owners[FA_GROUPS[2 * t + h][lane]], 30)
-            device = devices[child]
+            block = 20 * shard + local
+            token, half, lane = 2 * shard + local // 10, local % 10 // 5, local % 5
+            index = 4 * block
+            owner = FA_GROUPS[2 * token + half][lane]
+            core = physical_core_id(owner, placement)
+            encoded = (
+                physical_core_id(owner)
+                if task.scalar_count() == 5
+                else int(task.scalar(5 + block // 8)) >> (8 * (block % 8)) & 255
+            )
+            assert encoded == binding["cores"][shard][local] == core
             work, query, window, pages = (task.tensor(index + i) for i in range(4))
             assert task.tag(index) == TensorArgType.INOUT
             assert all(task.tag(index + i) == TensorArgType.INPUT for i in (1, 2, 3))
-            address, size = _physical(worker, work, device, core)
-            assert _physical(worker, query, device, core) == (address + 64, 65536)
+            base = binding["allocations"][shard][local]
+            assert _physical(worker, work, device, core) == (base.base, base.nbytes)
+            assert _physical(worker, query, device, core) == (base.base + layout.QUERY, 65536)
             assert query.dtype == DataType.BFLOAT16.value
             _physical(worker, window, device, core)
             _physical(worker, pages, device, core)
-            base = binding["allocations"][child][local]
-            assert address == base.base and size == base.nbytes
-            ep = binding["endpoints"][key]
+            key = token, half, lane
+            fields = binding["endpoints"][key]
             meta = np.frombuffer(_read(worker, base, 64), "<u8")
+            assert tuple(meta[:3]) == (0, 0, 1)
             flags = int(meta[6])
-            assert tuple(map(int, meta[:3])) == (0, 0, 1)
-            assert (flags & 3) == ((t % 2) | h << 1)
-            assert (flags >> 3) & 7 == 0
-            active = bool(roles & (1 << local))
-            receiver = bool(flags & 4)
-            mask = 0 if active and scan is not None else 512
-            end = 197312 if lane else 262848
-            extra = end + 128 + mask
-            expected = extra
-            n = len(ids[t])
-            if lane:
-                first_id = 128 * (lane - 1)
-                selected = np.asarray(ids[t][first_id : first_id + 128], "<i4")
-                cap = min(128, max(0, (min(512, inputs["start"] + t + 1) if scan is not None else n) - first_id))
-                assert int(meta[5]) == cap and active == bool(cap)
-                assert receiver == (active and h == 0)
-                assert ("records" in ep) == ("count" in ep) == active
-                assert ("pages" in ep) == ("directory" in ep) == receiver
-                if receiver:
-                    assert native_span(pages) == (ep["pages"].address.base, ep["pages"].nbytes)
-                    count = int(meta[3])
-                    np.testing.assert_array_equal(read(worker, ep["pages"], "<u4", (count,)), inputs["table"][:count])
-                    assert ep["directory"].address.base == address + extra
-                    paired = binding["endpoints"][t, 1 - h, lane]["records"]
-                    _directory(worker, ep["directory"], (ep["selection"], paired))
-                    if int(meta[7]) == 0:
-                        np.testing.assert_array_equal(read(worker, ep["selection"], "<i4", (cap,)), selected)
-                    expected += 80
-                if active:
-                    assert ep["records"].address.base == address + expected
-                    assert ep["records"].nbytes == 320 * cap
-                    assert read(worker, ep["count"], "<u4", (1,))[0] == len(selected)
-                    records = read(worker, ep["records"], "u1", (cap, 320))
-                    slots = inputs["table"][selected // 128].astype("i8") * 128 + selected % 128
-                    np.testing.assert_array_equal(records[: len(selected)], inputs["pool"][slots])
-                    assert np.all(records[len(selected) :] == 0xA5)
-                    expected += cap * 320 + 4 * (scan is not None)
-                assert int(meta[5]) or not len(selected)
-            else:
-                assert not active and not receiver and int(meta[5]) == 128
-                assert binding.output_endpoints[2 * t + h].address.base == address + 230080
+            assert flags & 3 == ((token % 2) | half << 1)
+            end = layout.GATHERED_O if lane else layout.WORKSPACE_BYTES
+            expected = end + layout.SINK_BYTES + layout.MASK_BYTES
+            if not lane:
+                assert int(meta[5]) == 128 and not (roles & (1 << local))
+                assert binding.output_endpoints[2 * token + half].address.base == base.base + layout.OUTPUT
                 expected += 512
+            else:
+                selected = np.asarray(inputs["ids"][token][128 * (lane - 1) : 128 * lane], "<i4")
+                count = len(selected)
+                assert int(meta[5]) == count and bool(roles & (1 << local)) == bool(count)
+                assert ("records" in fields) == ("count" in fields) == bool(count)
+                primary = bool(flags & 4)
+                assert ("pages" in fields) == ("directory" in fields) == primary
+                if primary:
+                    assert native_span(pages) == (fields["pages"].address.base, fields["pages"].nbytes)
+                    words = int(meta[3])
+                    np.testing.assert_array_equal(
+                        read(worker, fields["pages"], "<u4", (words,)), inputs["table"][:words]
+                    )
+                    assert fields["directory"].address.base == base.base + expected
+                    paired = binding["endpoints"][token, 1 - half, lane]["records"]
+                    _directory(worker, fields["directory"], (fields["selection"], paired))
+                    if "roots" in inputs:
+                        root = physical_core_id(inputs["roots"][token], placement)
+                        assert (fields["selection"].child, fields["selection"].core) == (0, root)
+                        header = np.asarray([len(inputs["ids"][token]), *inputs["ids"][token]], "<i4")
+                        np.testing.assert_array_equal(
+                            read(worker, fields["selection"].slice(0, header.nbytes), "<i4", header.shape), header
+                        )
+                    else:
+                        np.testing.assert_array_equal(read(worker, fields["selection"], "<i4", (count,)), selected)
+                    expected += layout.PAIR_BYTES
+                if count:
+                    records = fields["records"]
+                    assert (records.address.base, records.nbytes) == (base.base + expected, 320 * count)
+                    assert read(worker, fields["count"], "<u4", (1,))[0] == count
+                    slots = inputs["table"][selected // 128].astype("i8") * 128 + selected % 128
+                    np.testing.assert_array_equal(read(worker, records, "u1", (count, 320)), inputs["pool"][slots])
+                    expected += 320 * count
             with worker._fixed_memory_lock:
                 buffer, origin, offset, reserved = worker._fixed_allocations[base.identity]
-                peak = max(o + s for _, w, o, s in worker._fixed_allocations.values() if w == origin)
+                peak = max(o + size for _, window, o, size in worker._fixed_allocations.values() if window == origin)
                 capacity = worker._fixed_sram_windows[device, core].nbytes
             Frame(device, core, "attention", offset, buffer.nbytes, reserved, peak, capacity).check(
-                {"frame": (0, size)}, {"frame": expected}
+                {"frame": (0, base.nbytes)}, {"frame": expected}
             )
 
 
@@ -233,22 +177,6 @@ def _read(worker, base, size):
         return bytes(host.host_view())
     finally:
         worker.release_buffer(host)
-
-
-def check_scan_args(scan, child, task):
-    source = scan.task_args[child]
-    assert source.tensor_count() == 150 and source.scalar_count() == 3
-    for i in range(150):
-        assert task.tensor(i) == source.tensor(i) and task.tag(i) == source.tag(i)
-    for i in range(3):
-        assert task.scalar(i) == source.scalar(i)
-    for local in range(30):
-        core = int(task.scalar(local // 12)) >> (5 * (local % 12)) & 31
-        arena = scan.arenas[2 * child + local // 15, local % 15]
-        assert (arena.child, arena.core, arena.device_id) == (child, core, scan.device_ids[child])
-        assert native_span(task.tensor(5 * local)) == (arena.address.base, arena.nbytes)
-        for field in range(5):
-            _physical(scan.batch.worker, task.tensor(5 * local + field), scan.device_ids[child], core)
 
 
 def _targets(scan, token):
@@ -353,68 +281,69 @@ def check_candidate_segments(worker, scan, *, require_moved):
         assert any(nonzero_prefix), "expected a merge stripe after the first block segment"
 
 
-def check_rebind(inputs, reference, platform, devices, work, chip_level, *, c2_reuse_mla=False):
-    """Compare replays and a same-address replacement with a fresh Worker at the public entry."""
+def run_reuse(worker, binding, handle, inputs, placement=None, *, compiled_for=None):
+    poison_records(worker, binding, upload)
+    with (
+        patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit,
+        patch.object(worker, "copy_to", wraps=worker.copy_to) as copies,
+    ):
+        binding["batch"].wait(
+            program.launch(worker, handle, binding, CallConfig(), compiled_for=compiled_for), timeout=300
+        )
+    submit.assert_called_once()
+    copies.assert_not_called()
+    check_reuse(worker, binding, inputs, placement)
+    return np.stack([read(worker, ep, "bf16", (32, 512)) for ep in binding.output_endpoints])
+
+
+def check_precision(actual, expected):
+    np.testing.assert_allclose(actual, expected, atol=0.002, rtol=0.016)
+    for observed, reference in zip(actual, expected, strict=True):
+        assert np.linalg.norm(observed.astype("f8") - reference) <= 0.008 * np.linalg.norm(reference.astype("f8"))
+
+
+def check_rebind(inputs, reference, platform, device, work, *, c2_reuse_mla=False):
+    """Compare a replay and same-address rebind with a fresh Worker."""
     changed = dict(inputs, q=np.bitwise_xor(inputs["q"], np.uint16(0x8000)))
     changed["ids"] = [row[::-1].copy() for row in inputs["ids"]]
-    expected = [reference(data)["attention"] for data in (inputs, changed)]
-    compiled = program.build_reuse(work / "build", c2_reuse_mla=c2_reuse_mla)
-    originals = {}
+    expected = [reference(sample)["attention"] for sample in (inputs, changed)]
+    observed = {}
     for fresh in (False, True):
-        worker = Worker(
-            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
-            platform=platform,
-            runtime="host_build_graph",
-        )
-        try:
+        with Worker(WorkerSpec(2, device_id=device), platform=platform, runtime="host_build_graph") as worker:
             worker.init()
-            handle = worker.register(compiled)
-            previous = locations = None
-            for version in [1] if fresh else [0, 1]:
-                data = changed if version else inputs
-                name = "fresh" if fresh else "changed" if version else "original"
-                with measure_initialization(work / f"prepare-{name}", pool=True) as prepared:
-                    binding = program.prepare(worker, data, device_ids=devices)
-                assert [e["memory"] for e in prepared if e["op"] == "h2d"].count("gm") == 1
-                assert len(prepared.initializers) == len([e for e in prepared if e["op"] == "h2d"]) - 1
-                where = [(ep.device_id, ep.core, ep.address.base) for ep in binding.output_endpoints]
-                if previous is not None:
-                    assert where == locations
-                    with np.testing.assert_raises_regex(ValueError, "generation"):
-                        previous.validate()
-                homes = [worker.device_memory(worker_id=i).get_base_addr(memory="global") for i in range(4)]
-                check_cache_readers(worker, [(home, data["pool"].nbytes) for home in homes])
-                for replay in (False, True):
-                    config = CallConfig()
-                    config.enable_chip_swimlane = chip_level
-                    config.output_prefix = str(work / f"{name}-{int(replay)}")
-                    args = invoke(
-                        worker,
-                        lambda: program.launch(worker, handle, binding, config),
-                        config,
-                        devices,
-                        (134,),
-                        timeout=1800,
-                    )
-                    check_reuse(worker, binding, args, data, data["ids"])
-                    if not replay:
-                        first = next(v for v in binding["endpoints"].values() if "directory" in v)
-                        for field in ("pages", "selection", "directory"):
-                            ep = first[field]
-                            with np.testing.assert_raises_regex(ValueError, "overlaps retained"):
-                                upload_fixed(worker, ep.address + (ep.nbytes - 1), b"\x00")
-                    bits = np.stack([read(worker, ep, "<u2", (32, 512)) for ep in binding.output_endpoints])
-                    actual = (bits.astype("<u4") << 16).view("<f4")
-                    np.testing.assert_allclose(actual, expected[version], atol=0.002, rtol=0.016)
-                    for row, target in zip(actual, expected[version], strict=True):
-                        delta = np.linalg.norm(row.astype("f8") - target)
-                        norm = np.linalg.norm(target.astype("f8"))
-                        assert delta <= 0.008 * norm
-                    np.testing.assert_array_equal(bits, originals.setdefault(version, bits))
-                previous, locations = binding, where
-            worker.unregister(handle)
-            binding["batch"].close()
+            binding = handle = previous = locations = manifest = compiled_for = None
+            try:
+                for version in (1,) if fresh else (0, 1):
+                    sample = changed if version else inputs
+                    with measure_initialization(work / f"prepare-{fresh}-{version}", pool=True):
+                        binding = program.prepare(worker, sample, c2_reuse_mla=c2_reuse_mla)
+                    where = [(ep.device_id, ep.core, ep.address.base) for ep in binding.output_endpoints]
+                    if previous is not None:
+                        assert where == locations
+                        with np.testing.assert_raises_regex(ValueError, "generation"):
+                            previous.validate()
+                    abi = binding["bindings"]
+                    if manifest != abi._layout():
+                        if handle is not None:
+                            worker.unregister(handle)
+                        handle = worker.register(program.build_device(binding, work / "build"))
+                        manifest = abi._layout()
+                        compiled_for = binding
+                    for replay in (False, True):
+                        actual = run_reuse(worker, binding, handle, sample, compiled_for=compiled_for)
+                        check_precision(actual, expected[version])
+                        np.testing.assert_array_equal(actual, observed.setdefault(version, actual))
+                        if not replay:
+                            fields = next(row for row in binding["endpoints"].values() if "directory" in row)
+                            for field in ("pages", "selection", "directory"):
+                                ep = fields[field]
+                                with np.testing.assert_raises_regex(ValueError, "overlaps retained"):
+                                    upload(worker, ep.address + (ep.nbytes - 1), b"\x00")
+                    previous, locations = binding, where
+            finally:
+                if binding is not None:
+                    binding["batch"].close()
+                if handle is not None:
+                    worker.unregister(handle)
             assert not worker._fixed_allocations
-        finally:
-            worker.close()
-    assert not np.array_equal(originals[0], originals[1])
+    assert not np.array_equal(observed[0], observed[1])

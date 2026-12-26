@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -34,7 +35,9 @@ public:
     explicit Composition(KernelResolver resolve = nullptr) :
         resolve_(resolve) {}
 
-    Tasks call(const ChipTaskArgs &args, void (*entry)(const ChipTaskArgs &), const Tasks &dependencies = {}) {
+    Tasks call(
+        const ChipTaskArgs &args, const std::function<void(const ChipTaskArgs &)> &entry, const Tasks &dependencies = {}
+    ) {
         if (!entry || current_) throw std::logic_error("native composition requires one active operator call");
         Tasks incoming = dependencies;
         for (uint32_t i = 0; i < args.explicit_dep_count(); ++i)

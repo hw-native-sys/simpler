@@ -51,7 +51,7 @@ unsigned deliver_cache(
         if (primary) __builtin_trap();
         return 0;
     }
-    auto pair = wse::init_group(args, sparse_attn_layout::PAIR_GROUP + (role & 1));
+    auto pair = wse::init_group(args, static_cast<unsigned>(args[sparse_attn_layout::FIELDS + 1]) >> 8);
     pipe_sync();
     pair.sync();
     const auto *table = primary ? sparse_tensor<peer::Endpoint>(args[8]) : nullptr;
@@ -132,7 +132,7 @@ static void execute_sparse_attn_native(int64_t *args) {
     // Blocks stay in logical peer order even when their physical Cores are remapped.
     const unsigned rank = get_block_idx(args) % HEAD_CORES, pe = get_pe_id(args);
     auto barrier = wse::init_group(args, args[FIELDS]);
-    auto publication = wse::init_group(args, args[FIELDS + 1]);
+    auto publication = wse::init_group(args, args[FIELDS + 1] & 255);
     const bool paged = meta[2] == 2, reuse = meta[2] == 1;
     const unsigned root = meta[2] ? (meta[6] >> 3) & 7 : 0;
     if (root >= HEAD_CORES || meta[2] > 2) __builtin_trap();

@@ -9,43 +9,58 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
 #include "layer_features.h"
 #if DSV41_ENGRAM
 #include "../../../../operators/engram/kernels/orchestration/deploy.h"
 #endif
 #include "../../../../operators/mla_prolog/kernels/orchestration/deploy.h"
-#include "../../../../operators/sparse_attn/kernels/orchestration/deploy.h"
-#include "output.h"
 #include "mla_bindings.h"
+#include "../../../../operators/sparse_attn/kernels/orchestration/deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+#if !DSV41_L0_FRONT_ONLY
+#include "output.h"
+#endif
+#if defined(DSV41_L0_WITH_SWA)
 #include "sparse_bindings.h"
+#endif
 
 namespace dsv41::l0_swa {
-inline orchestration::Tasks deploy(
-    orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &dependencies = {},
+inline orchestration::Tasks deploy_input_window(
+    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {},
     [[maybe_unused]] bool use_engram = true
 ) {
-    auto ready = dependencies;
+    namespace b = l0_bindings;
+    auto ready = incoming;
 #if DSV41_ENGRAM
     if (use_engram) {
-        auto input = l0_bindings::engram(args);
-        ready = graph.call(input->value, engram::deploy, dependencies);
+        const auto stage = b::engram(root);
+        ready = graph.call(stage->value, engram::deploy, incoming);
     }
 #endif
-    auto front_args = l0_bindings::front(args);
-    auto hc = mla_prolog::bindings::hc(front_args->value);
-    auto qa = mla_prolog::bindings::qa(front_args->value);
-    auto qkv = mla_prolog::bindings::qkv(front_args->value);
-    auto cache = mla_prolog::bindings::cache(front_args->value);
-    auto hidden = mla_prolog::bindings::hidden(front_args->value);
-    auto qr = mla_prolog::bindings::qr(front_args->value);
-    auto query = mla_prolog::bindings::query(front_args->value);
-    const auto front = mla_prolog::deploy(
+    const auto front = b::front(root);
+    namespace mla = mla_prolog::bindings;
+    const auto hc = mla::hc(front->value);
+    const auto qa = mla::qa(front->value);
+    const auto qkv = mla::qkv(front->value);
+    const auto cache = mla::cache(front->value);
+    const auto hidden = mla::hidden(front->value);
+    const auto qr = mla::qr(front->value);
+    const auto query = mla::query(front->value);
+    return mla_prolog::deploy(
         graph, {hc->value, qa->value, qkv->value, cache->value, hidden->value, qr->value, query->value}, ready
     );
-    auto attention_args = l0_bindings::swa(args);
-    auto storage = sparse_attn::bindings::storage(attention_args->value);
-    const auto attention = sparse_attn::deploy(graph, storage->value, front);
-    return deploy_output_ffn(graph, args, attention);
 }
+#if defined(DSV41_L0_WITH_SWA)
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {},
+    bool use_engram = true
+) {
+    const auto front = deploy_input_window(graph, root, incoming, use_engram);
+    const auto attention = l0_bindings::swa(root);
+    const auto stage = sparse_attn::bindings::attention(attention->value);
+    const auto attended = graph.call(stage->value, sparse_attn::deploy<true>, front);
+    return deploy_output_ffn(graph, root, attended);
+}
+#endif
 }  // namespace dsv41::l0_swa

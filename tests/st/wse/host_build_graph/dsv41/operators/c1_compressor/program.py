@@ -25,19 +25,17 @@ from .kernels.orchestration import deploy, layout
 __all__ = ["Program", "build", "children", "prepare"]
 
 
-@dataclass
+@dataclass(frozen=True)
 class Program:
     core: object
     orchestration: bytes
+    platform: str = "wsesim"
 
-    def chip(self, batches):
-        if batches not in (1, 2):
-            raise ValueError("expected one or two C1 batches")
+    def chip(self, batches, *, readers=0, cache=False, prefixes=0):
         return ChipCallable.build(
-            signature=[D.INOUT, D.IN] * deploy.BLOCKS
-            + [D.IN] * (deploy.BLOCKS * (batches - 1))
-            + [D.SCALAR] * deploy.SCALARS,
-            func_name="aicpu_orchestration_entry",
+            platform=self.platform,
+            signature=compressor_binding.root_signature(batches, readers, cache, prefixes, deploy.SCALARS),
+            func_name="dsv41_compressor_60",
             config_name="aicpu_orchestration_config",
             binary=self.orchestration,
             children=[(60, self.core)],
@@ -45,6 +43,10 @@ class Program:
 
     def register(self, worker, *, batches=1):
         return worker.register(self.chip(batches))
+
+    def register_device(self, binding):
+        binding.validate()
+        return binding.worker.register(self.chip(**compressor_binding.root_options(binding)))
 
 
 def children(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -66,11 +68,10 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None):
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    core = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)[0][1]
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    return Program(
-        core, KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
-    )
+    ((_, core),) = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+    return Program(core, binary, platform)
 
 
 class Deployment(deploy.Binding):
@@ -81,11 +82,9 @@ class Deployment(deploy.Binding):
         self.validate()
         config = config or CallConfig()
 
-        def root(orch, _args, _config):
-            storage.begin_writes(self.worker, self.writes)
-            orch.submit_next_level_group(entry, list(self.arguments), config, workers=list(range(4)))
-
-        completion = self.batch.launch(root)
+        completion = self.batch.launch(
+            entry, self.arguments, config, before_submit=lambda: storage.begin_writes(self.worker, self.writes)
+        )
         self._output_run = self.metadata["completion"] = completion
         self._confirmed = None
         return completion
@@ -99,7 +98,7 @@ class Deployment(deploy.Binding):
         ):
             raise ValueError("expected the actual C1 producing Run")
         if completion is not self._confirmed:
-            completion.wait(timeout=timeout)
+            self.batch.wait(completion, timeout=timeout)
             self._confirmed = completion
 
     def output_bindings(self, batch):
@@ -115,7 +114,7 @@ class Deployment(deploy.Binding):
         return result
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_offset=16 * 1024**2):
+def prepare(worker, inputs, *, device_ids=None, placement=None, arena_offset=16 * 1024**2):
     """Adopt completed standalone HC outputs before the next binding retires their producer."""
     _, sources = deploy.inputs_for_batches(inputs)
     upstream = []
@@ -123,15 +122,17 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_of
         if isinstance(source, dict):
             compressor_binding.activation(source, worker, None)
             publication = source["publication"]
-            publication.completion.wait()
+            publication.producer["batch"].wait(publication.completion)
             if all(producer is not publication.producer for producer in upstream):
                 upstream.append(publication.producer)
     with host_binding.preparation(worker, None, *upstream) as batch:
-        return deploy.prepare(
+        binding = deploy.prepare(
             batch,
             inputs,
             device_ids=device_ids,
             placement=placement,
             arena_offset=arena_offset,
             binding_type=Deployment,
+            standalone=True,
         )
+        return binding
