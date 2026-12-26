@@ -270,6 +270,7 @@ The declarations, function types and ownership contract are centralized in
 
 | Variable | Storage | SO | Purpose |
 | -------- | ------- | -- | ------- |
+| Task completion submitter token | `ModuleThreadValue` | `_task_interface` | A thread keeps one non-reused number. If unavailable, the task uses condition-variable waits. |
 | host-phase lane/generation and thread ID | `ModuleThreadValue` | host runtime SO | Borrowed producer identity; generation rejects stale passes |
 | `HostPhaseProducerLane` | `ModuleThreadValue` | producing host module | Buffer identity only; exclusive buffer owns the write cursor |
 | `RtSubmitPhaseState` | `ModuleThreadValue` | orchestration SO | Per-thread submission timing; no keys when the bound runtime lacks phase recording |

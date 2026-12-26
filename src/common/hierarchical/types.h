@@ -498,19 +498,21 @@ public:
     void fail(const std::string &message);
     void fail(std::exception_ptr error);
 
-    // The observer runs under mutex_ after this wait passes the success-fence checks.
-    bool wait_for_test(const std::function<void()> &before_gated_wait) const;
+    // The test observer runs under mutex_ in the selected wait branch.
+    enum class WaitPath { Poll, Block, Timed };
+    bool wait_for_test(std::optional<double> timeout, const std::function<void(WaitPath)> &on_wait) const;
 
 private:
-    template <typename BeforeGatedWait>
-    bool wait_impl(std::optional<double> timeout, const BeforeGatedWait &before_gated_wait) const;
+    template <typename OnWait>
+    bool wait_impl(std::optional<double> timeout, const OnWait &on_wait) const;
     void publish(std::exception_ptr error);
 
     mutable std::mutex mutex_;
     mutable std::condition_variable ready_;
     std::weak_ptr<RunState> gated_run_;
     bool attached_{false};
-    bool done_{false};
+    uint64_t submitter_token_{0};
+    std::atomic<bool> done_{false};
     std::exception_ptr error_;
 };
 
