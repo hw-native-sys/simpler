@@ -17,6 +17,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "common/module_thread_value.h"
+
 TaskSlot RunState::record_chip_submission(TaskSlot slot, const std::vector<int32_t> &targets) {
     TaskSlot common = INVALID_SLOT;
     for (size_t i = 0; i < targets.size(); ++i) {
@@ -75,35 +77,50 @@ void TaskSlotState::reset() {
     group_terminal_count.store(0, std::memory_order_relaxed);
 }
 
+namespace {
+
+// A thread ID can be reused while a task is still pending. Give each submitting
+// thread a module-local number and reserve zero for condition-variable waits.
+simpler::ModuleThreadValue<uint64_t> submitter_token;
+
+uint64_t current_submitter_token() noexcept {
+    if (const auto token = submitter_token.get()) return token;
+    static std::atomic<uint64_t> next{1};
+    auto token = next.load(std::memory_order_relaxed);
+    // Stop at wraparound. If no identity can be stored, waiting still works.
+    while (token && !next.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
+    return token && submitter_token.try_set(token) == 0 ? token : 0;
+}
+
+}  // namespace
+
 void TaskCompletion::attach(const std::shared_ptr<RunState> &run) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (attached_) throw std::invalid_argument("TaskCompletion is already attached to a submission");
     if (!run->success_fences.empty()) gated_run_ = run;
+    submitter_token_ = current_submitter_token();
     attached_ = true;
 }
 
-bool TaskCompletion::done() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return done_;
-}
+bool TaskCompletion::done() const { return done_.load(std::memory_order_acquire); }
 
 bool TaskCompletion::wait(std::optional<double> timeout) const {
-    return wait_impl(timeout, [] {});
+    return wait_impl(timeout, [](WaitPath) {});
 }
 
-bool TaskCompletion::wait_for_test(const std::function<void()> &before_gated_wait) const {
-    return wait_impl(std::nullopt, before_gated_wait);
+bool TaskCompletion::wait_for_test(std::optional<double> timeout, const std::function<void(WaitPath)> &on_wait) const {
+    return wait_impl(timeout, on_wait);
 }
 
-template <typename BeforeGatedWait>
-bool TaskCompletion::wait_impl(std::optional<double> timeout, const BeforeGatedWait &before_gated_wait) const {
+template <typename OnWait>
+bool TaskCompletion::wait_impl(std::optional<double> timeout, const OnWait &on_wait) const {
     using Clock = std::chrono::steady_clock;
     if (timeout && (!std::isfinite(*timeout) || *timeout < 0)) {
         throw std::invalid_argument("TaskCompletion timeout must be finite and non-negative");
     }
     std::unique_lock<std::mutex> lock(mutex_);
     if (!attached_) throw std::logic_error("TaskCompletion has no submission");
-    if (!timeout && !done_) {
+    if (!timeout && !done_.load(std::memory_order_relaxed)) {
         // Success may require the caller to finish submission and resolve a
         // predecessor outside its submit lock. Polling and bounded waits work.
         if (auto run = gated_run_.lock()) {
@@ -123,11 +140,10 @@ bool TaskCompletion::wait_impl(std::optional<double> timeout, const BeforeGatedW
                     );
                 }
             }
-            before_gated_wait();
         }
     }
     const auto ready = [this] {
-        return done_;
+        return done_.load(std::memory_order_relaxed);
     };
     if (timeout) {
         const auto now = Clock::now();
@@ -135,8 +151,16 @@ bool TaskCompletion::wait_impl(std::optional<double> timeout, const BeforeGatedW
         const auto limit = Clock::time_point::max() - now;
         const auto deadline =
             duration >= limit ? Clock::time_point::max() : now + std::chrono::duration_cast<Clock::duration>(duration);
+        on_wait(WaitPath::Timed);
         if (!ready_.wait_until(lock, deadline, ready)) return false;
+    } else if (submitter_token_ && submitter_token_ == submitter_token.get()) {
+        // The submitter needs this result to build the next group. Poll without
+        // holding the publisher's lock. The acquire also makes error_ visible.
+        on_wait(WaitPath::Poll);
+        lock.unlock();
+        while (!done()) {}
     } else {
+        on_wait(WaitPath::Block);
         ready_.wait(lock, ready);
     }
     if (error_) std::rethrow_exception(error_);
@@ -146,9 +170,9 @@ bool TaskCompletion::wait_impl(std::optional<double> timeout, const BeforeGatedW
 void TaskCompletion::publish(std::exception_ptr error) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (done_) return;
+        if (done_.load(std::memory_order_relaxed)) return;
         error_ = std::move(error);
-        done_ = true;
+        done_.store(true, std::memory_order_release);
     }
     ready_.notify_all();
 }

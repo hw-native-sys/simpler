@@ -8645,6 +8645,75 @@ TEST_F(ResidentFeedbackFixture, AlternatingTwoRunsRetireEachGroupWithoutAnIdleWo
     orchestrator.release_run(current.run_id);
 }
 
+TEST(TaskCompletionTest, SubmitterAndObserverSeeTheSameTerminalResult) {
+    using Path = TaskCompletion::WaitPath;
+    for (bool fail : {false, true}) {
+        auto run = std::make_shared<RunState>(1, PipelineSlotLease{});
+        TaskCompletion result;
+        EXPECT_THROW((void)result.wait(0.0), std::logic_error);
+        result.attach(run);
+        EXPECT_THROW(result.attach(run), std::invalid_argument);
+        std::optional<Path> timed;
+        EXPECT_FALSE(result.wait_for_test(0.0, [&](Path path) {
+            timed = path;
+        }));
+        EXPECT_EQ(timed, Path::Timed);
+
+        std::promise<Path> observing;
+        std::promise<Path> waiting;
+        auto observer = std::async(std::launch::async, [&] {
+            return result.wait_for_test(std::nullopt, [&](Path path) {
+                observing.set_value(path);
+            });
+        });
+        auto publisher = std::async(std::launch::async, [&] {
+            EXPECT_EQ(observing.get_future().get(), Path::Block);
+            EXPECT_EQ(waiting.get_future().get(), Path::Poll);
+            if (fail) result.fail("group failed");
+            else result.succeed();
+        });
+        auto wait = [&] {
+            return result.wait_for_test(std::nullopt, [&](Path path) {
+                waiting.set_value(path);
+            });
+        };
+        if (fail) {
+            EXPECT_THROW((void)wait(), std::runtime_error);
+            EXPECT_THROW((void)observer.get(), std::runtime_error);
+            result.succeed();
+            EXPECT_THROW((void)result.wait(0.0), std::runtime_error);
+        } else {
+            EXPECT_TRUE(wait());
+            EXPECT_TRUE(observer.get());
+            result.fail("late failure");
+            EXPECT_TRUE(result.wait(0.0));
+        }
+        publisher.get();
+        EXPECT_TRUE(result.done());
+    }
+}
+
+TEST(TaskCompletionTest, ObserverAfterSubmitterExitBlocksUntilPublication) {
+    using Path = TaskCompletion::WaitPath;
+    auto run = std::make_shared<RunState>(1, PipelineSlotLease{});
+    TaskCompletion result;
+    std::thread submitter([&] {
+        result.attach(run);
+    });
+    submitter.join();
+    EXPECT_THROW(result.attach(run), std::invalid_argument);
+
+    std::promise<Path> entered;
+    auto observer = std::async(std::launch::async, [&] {
+        return result.wait_for_test(std::nullopt, [&](Path path) {
+            entered.set_value(path);
+        });
+    });
+    EXPECT_EQ(entered.get_future().get(), Path::Block);
+    result.succeed();
+    EXPECT_TRUE(observer.get());
+}
+
 TEST_F(ResidentFeedbackFixture, FeedbackWaitAfterCloseDoesNotRequireSchedulerAcknowledgement) {
     std::unique_lock pause(scheduler.loop_mutex());
     auto result = std::make_shared<TaskCompletion>();
@@ -8655,7 +8724,8 @@ TEST_F(ResidentFeedbackFixture, FeedbackWaitAfterCloseDoesNotRequireSchedulerAck
         auto task = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0, {}, {}, result);
         EXPECT_THROW((void)result->wait(std::nullopt), std::logic_error);
         orchestrator.close_run_submission(run);
-        return result->wait_for_test([&] {
+        return result->wait_for_test(std::nullopt, [&](TaskCompletion::WaitPath path) {
+            EXPECT_EQ(path, TaskCompletion::WaitPath::Poll);
             entered.set_value(task);
         });
     });
@@ -8665,8 +8735,8 @@ TEST_F(ResidentFeedbackFixture, FeedbackWaitAfterCloseDoesNotRequireSchedulerAck
         FAIL() << "the builder did not enter wait() while the Scheduler was paused";
     }
     const auto task = waiting.get();
-    // done() takes the same lock that wait() releases when it parks.
-    EXPECT_FALSE(result->done());
+    // A zero-timeout wait takes the same lock that the submitter releases before polling.
+    EXPECT_FALSE(result->wait(0.0));
     pause.unlock();
     orchestrator.resolve_held_run(task.run_id, true);
     ASSERT_NO_FATAL_FAILURE(complete(0, task));

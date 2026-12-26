@@ -131,6 +131,15 @@ reclaiming the task slot. This allows the caller to observe the result before
 the orchestration function returns, including after the task's nested scope
 has closed. The run fence still reports failures and covers run-wide cleanup.
 
+Only the thread that submitted the task polls the native completion flag
+when it calls `TaskCompletion.wait()` without a timeout. Budget one logical
+CPU for this thread and allow the Scheduler to run concurrently.
+Other threads, including a later thread that reuses the submitter's ID,
+use a condition variable. So do timed waits and tasks for which the
+runtime could not store the submitter's identity. The Python binding
+releases the GIL during either wait. Both paths observe the same success
+or failure. This does not change `RunHandle.wait()`.
+
 An unresolved success dependency on this or an earlier FIFO entry can
 require the submitting thread to return from the callback first. While
 that fence is held, an unbounded wait for a pending task raises a logic
