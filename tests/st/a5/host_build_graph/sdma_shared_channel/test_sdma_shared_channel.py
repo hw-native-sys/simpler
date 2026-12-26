@@ -129,7 +129,7 @@ def cases(ranks):
         {
             "name": name,
             "platforms": ["a5"],
-            "manual": True,
+            "manual": ranks > 2,
             "config": {"device_count": ranks, "num_sub_workers": 0},
             "params": {"ranks": ranks, "elements": elements, "zero": zero},
         }

@@ -7129,21 +7129,42 @@ TEST_F(NativeAdmissionTest, ProgramRequiresAnSdmaQueueForEveryLaunchLaneBeforePu
         using GateRecoveryRunner::dma_workspace_addr_;
         using GateRecoveryRunner::dma_workspace_handle_;
         using GateRecoveryRunner::sdma_channel_count_;
-        InitRunner() {
+        explicit InitRunner(int clusters) {
             device_id_ = -1;
             worker_layout_.reset();
             reset_succeeds = true;
-            max_block_dim_ = 32;
+            max_block_dim_ = clusters;
         }
     };
     control().loader_start_rc = 0;
     auto env = test_runtime_env();
     const uint8_t binary = 1;
-    for (uint32_t width : {48U, 64U, 72U, 0U}) {
-        InitRunner runner;
+    struct Case {
+        int clusters;
+        uint32_t channels;
+        int query_rc;
+        int expected;
+    };
+    constexpr Case cases[] = {
+        {32, 48, 0, PTO_RUNTIME_ERR_UNSUPPORTED}, {32, 64, 0, 0}, {32, 72, 0, 0}, {32, 0, 507018, 507018},
+        {36, 64, 0, PTO_RUNTIME_ERR_UNSUPPORTED}, {36, 72, 0, 0},
+    };
+    for (const auto &[clusters, width, query_rc, expected] : cases) {
+        SCOPED_TRACE(::testing::Message() << "clusters=" << clusters << ", channels=" << width);
+        InitRunner runner(clusters);
         control().sdma_channels = width;
-        control().sdma_query_rc = width == 0 ? 507018 : 0;
-        const int expected = width == 48 ? PTO_RUNTIME_ERR_UNSUPPORTED : control().sdma_query_rc;
+        control().sdma_query_rc = query_rc;
+        std::vector<uint64_t> published;
+        control().aicpu_payload = [&published](void *, void *args, size_t bytes, const std::string &name) {
+            if (name == host::KernelNames::InitName) {
+                EXPECT_EQ(bytes, sizeof(InitArgs));
+                published.push_back(static_cast<const InitArgs *>(args)->dma_workspace_addr[DMA_WORKSPACE_SDMA]);
+            }
+            return control().loader_start_rc;
+        };
+        auto restore = RAIIScopeGuard([] {
+            control().aicpu_payload = {};
+        });
         ASSERT_EQ(
             simpler_init(
                 &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(),
@@ -7154,10 +7175,17 @@ TEST_F(NativeAdmissionTest, ProgramRequiresAnSdmaQueueForEveryLaunchLaneBeforePu
         EXPECT_EQ(runner.quarantine_rc, control().sdma_query_rc);
         ASSERT_NE(runner.dma_workspace_handle_, nullptr);
         EXPECT_EQ(runner.dma_workspace_owner() != nullptr, expected == 0);
-        EXPECT_EQ(runner.dma_workspace_addr_[DMA_WORKSPACE_SDMA] != 0, expected == 0);
-        if (!expected) EXPECT_EQ(runner.sdma_channel_count_, width);
+        const auto address = runner.dma_workspace_addr_[DMA_WORKSPACE_SDMA];
+        if (expected == 0) {
+            EXPECT_NE(address, 0U);
+            EXPECT_EQ(runner.sdma_channel_count_, width);
+            EXPECT_EQ(published, std::vector<uint64_t>{address});
+        } else {
+            EXPECT_EQ(address, 0U);
+            EXPECT_TRUE(published.empty());
+        }
         EXPECT_EQ(finalize_device(&runner), 0);
-        EXPECT_EQ(runner.terminal_reset_confirmed(), width == 0);
+        EXPECT_EQ(runner.terminal_reset_confirmed(), query_rc != 0);
         EXPECT_EQ(runner.dma_workspace_handle_, nullptr);
     }
 }

@@ -19,6 +19,7 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parents[3]
 _ONBOARD_PRECHECK = ".claude/skills/onboard-arch-precheck/check.sh"
+_A5_PREFETCH_KERNEL = "examples/a5/host_build_graph/prefetch_full_width/kernels/aiv/kernel_prefetch_copy.cpp"
 _WSE_PY_UT = "tests/ut/py/wse/test_wse_tile_operations.py"
 _WSE_PYTHON = "python/simpler/wse/_arena.py"
 
@@ -61,6 +62,7 @@ def _detect(tmp_path, files=None, *, base_sha=None):
         ("tests/st/wse/host_build_graph/test_equivalence.py", (False, False, True), (True, False)),
         ("src/a5/platform/sim/host/device_runner.cpp", (False, True, False), (True, True)),
         ("tests/st/a5/host_build_graph/vector_example/test_vector_example.py", (False, True, False), (True, True)),
+        (_A5_PREFETCH_KERNEL, (False, True, False), (True, True)),
         ("tests/support/a5/host_build_graph/spmd/kernels/record_slot_0.cpp", (False, True, False), (True, True)),
         ("src/a2a3/platform/sim/host/device_runner.cpp", (True, False, False), (True, True)),
         *[
@@ -206,6 +208,10 @@ def _selected_jobs(flags):
         (f"{_WSE_PYTHON}\npython/simpler/device_memory.py", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         ("tests/st/a5/host_build_graph/test_scene.py", "", "", ""),
+        (_A5_PREFETCH_KERNEL, "a5", "", ""),
+        (f"{_A5_PREFETCH_KERNEL}\n{_WSE_PY_UT}", "a5,wse", "", ""),
+        (f"{_A5_PREFETCH_KERNEL}\ntests/st/a5/host_build_graph/vector_example/test_vector_example.py", "a5", "a5", ""),
+        ("examples/a5/host_build_graph/prefetch_full_width/test_prefetch_full_width.py", "", "", ""),
         ("examples/a5/tensormap_and_ringbuffer/host_ddr_gather/run_write.py", "a5", "a5", ""),
         ("tests/st/common/kernel_eager_state/test_stateful_calls.py", "a5", "a5", ""),
         ("tests/st/a5/host_build_graph/vector_example/README.md", "", "", ""),

@@ -10,7 +10,11 @@
  */
 #include <gtest/gtest.h>
 
+#include <array>
+#include <vector>
+
 #include "supervisor.h"
+#include "kernel_prefetch_copy.cpp"
 
 namespace {
 using namespace simpler::percounter;
@@ -73,5 +77,69 @@ TEST_F(HbgDmaWorkspace, UnprovisionedSdmaAndInvalidKindsReturnNull) {
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), nullptr);
     EXPECT_EQ(get_dma_workspace(nullptr, -1), nullptr);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_KIND_COUNT), nullptr);
+}
+
+class FullWidthPrefetch : public HbgDmaWorkspace {
+protected:
+    static constexpr uint32_t width = 16384;
+
+    void run_kernel() {
+        lane.local.block_num = 1;
+        set_dma_workspace_addr(DMA_WORKSPACE_SDMA, reinterpret_cast<uint64_t>(&queue));
+        publish_dma_workspaces(control);
+        std::vector<float> input(width, 2.0f);
+        auto src = simpler::hbg::make_tensor_external(input.data(), &width, 1);
+        auto dst = simpler::hbg::make_tensor_external(output.data(), &width, 1);
+        const uint32_t fields = report.size();
+        auto stats = simpler::hbg::make_tensor_external(report.data(), &fields, 1, DataType::UINT64);
+        std::array<int64_t, 8> args{reinterpret_cast<int64_t>(&src),
+                                    reinterpret_cast<int64_t>(&dst),
+                                    reinterpret_cast<int64_t>(&stats),
+                                    1,
+                                    65,
+                                    0,
+                                    1,
+                                    1};
+        kernel_entry(args.data());
+    }
+
+    pto::PrefetchQueue queue;
+    std::vector<float> output = std::vector<float>(width, -1.0f);
+    std::array<uint64_t, 16> report{};
+};
+
+TEST_F(FullWidthPrefetch, RejectedPostDrainsLastAcceptedEventWithoutWritingOutput) {
+    queue.reject_at = 65;
+    const auto original = output;
+    run_kernel();
+    EXPECT_EQ(queue.attempts, 65);
+    EXPECT_EQ(queue.polls, (std::vector<int>{64, 64}));
+    EXPECT_EQ(output, original);
+}
+
+TEST_F(FullWidthPrefetch, WaitTimeoutDrainsPendingEventWithoutWritingOutput) {
+    queue.wait_timeout = true;
+    const auto original = output;
+    run_kernel();
+    EXPECT_EQ(queue.waited, 65);
+    EXPECT_EQ(queue.polls, (std::vector<int>{65, 65}));
+    EXPECT_EQ(output, original);
+}
+
+TEST_F(FullWidthPrefetch, FirstPostRejectedHasNoEventToDrain) {
+    queue.reject_at = 1;
+    const auto original = output;
+    run_kernel();
+    EXPECT_EQ(queue.attempts, 1);
+    EXPECT_EQ(queue.waited, -1);
+    EXPECT_TRUE(queue.polls.empty());
+    EXPECT_EQ(output, original);
+}
+
+TEST_F(FullWidthPrefetch, CompletedBatchWritesOutput) {
+    run_kernel();
+    EXPECT_EQ(queue.waited, 65);
+    EXPECT_EQ(report[2], 65U);
+    EXPECT_EQ(output.front(), 10.0f);
 }
 }  // namespace
