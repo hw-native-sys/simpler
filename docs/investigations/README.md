@@ -82,6 +82,8 @@ that ...".
 
 ## Index
 
+- [Prefetching all arguments in a staged A5 MIX window](2026-12-a5-mix-startup-prefetch.md) reduced startup cost, but the graph span remained longer for 12 calls than for 13 in every measured pair.
+
 - [A5 HBG recorder polling on EP8](2026-12-hbg-recorder-polling.md) improved one device trial but increased mean orchestration time and slowest-rank latency across the paired trials. The pool keeps its condition variable.
 
 - [A5 HBG ordinary entry with a MIX completion proof](2026-11-a5-hbg-ordinary-entry-floor.md) increased the seven-case L0 sum by 0.528%.

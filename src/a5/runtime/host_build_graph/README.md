@@ -364,8 +364,12 @@ four ordinary dispatch replicas share the task's argument vector
 and the same descriptors in the packet. Every replica uses the same kernel
 entry, completion credits and tensor buffers. A lane divides the logical cluster range into
 four reader groups and stages only a replica on its own physical die.
-A group on the other die, a partial window, Graph assembly, deferred work
-or diagnostic collection retains the normal binding and replica selection.
+A full-width MIX exit followed by another call in the window uses ordinary
+binding after START. This lets the lane prefetch each call's arguments while
+binding the window, including when the entire chain fits in twelve calls.
+The hardware barrier and completion credits stay the same. A group on the
+other die, a partial window, Graph assembly, deferred work or diagnostic
+collection also retains normal binding and replica selection.
 
 A staged lane checks the header's worker count against its launch shape.
 The supervisor already validates that same count against all discovered

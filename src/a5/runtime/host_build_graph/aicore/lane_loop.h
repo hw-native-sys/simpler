@@ -687,6 +687,13 @@ static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_
     const auto *base = image + displacement;
     for (uint32_t i = 0; i < total; ++i) {
         if (!percounter_window_row(rows[i])) return false;
+        // A full-width MIX handoff needs the ordinary window to overlap argument
+        // prefetch with binding after START publishes the argument base.
+        if (i + 1 < total &&
+            !calendar_can_stage_launch_handoff(
+                rows[i].dispatch_and_barriers, rows[i].block_count, cfg.cluster_count, cfg.cluster_lane == 0
+            ))
+            return false;
         const uint64_t offset = calendar_dispatch_offset(rows[i].dispatch_and_barriers);
         if (offset + displacement + sizeof(CalendarDispatch) > bytes) return false;
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(base) + offset), 0);
