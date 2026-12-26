@@ -153,11 +153,6 @@ extern "C" int prepared_run_config_compatible_impl(const HostApi *api) {
 
 extern "C" int runtime_calendar_pgo_supported_impl() { return 1; }
 
-extern "C" int set_run_calendar_start_gate_impl(Runtime *, uint64_t, uint64_t, uint64_t) {
-    // A single-card Worker never installs a cross-rank start gate.
-    return PTO_RUNTIME_ERR_UNSUPPORTED;
-}
-
 extern "C" int joined_native_launch_supported_impl(void) {
     // A queued device event wait orders use of the shared heap and scheduler scratch.
     return 1;

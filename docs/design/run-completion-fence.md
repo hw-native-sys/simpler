@@ -233,7 +233,7 @@ directly and have no implicit D2H.
 
 ```text
 AICore      kernel -> record CoreDone
-AICPU       kernel -> wait CoreDone -> output D2H -> record CpuDone
+AICPU       kernel -> wait CoreDone -> optional timing D2H -> output D2H -> record CpuDone
 Host        prove physical completion -> copy to borrowed outputs -> return slot
 ```
 
@@ -243,6 +243,27 @@ the runner reserves space for the outputs using the device staging alignment.
 Adjacent slices share a DMA transfer even when the binder placed them in a
 different order. Retirement copies only the tensor bytes to the caller in
 argument order.
+
+A5 Program runs on runner-owned streams also place the enabled
+[device timing](../dfx/device-phases.md) image after the tensor slices in
+this allocation. The AICPU stream queues the image before any tensor D2H
+and before its completion event. Retirement reads the completed image
+before releasing the slot. With no output tensors, the same boundary still
+covers the timing transfer. With timing disabled, no image space or DMA is
+required.
+
+If the SDK rejects the timing copy, the kernels have already been
+submitted and `CpuDone` has not been recorded. This is a partial launch
+even when timing is the only transfer. Launch and run finalization report
+the original SDK error. No staged output is delivered. The runner retains
+the in-flight resources through recovery and refuses further preparation,
+including after the failed run is finalized.
+
+A bounded drain can succeed while the A5 context still reports errors on
+later submissions. Close the failed Worker and let its owning runner
+perform device recovery before initializing a fresh Worker. If reset cannot
+be confirmed, the old resources stay quarantined. Never retry the partial
+launch as though its kernels had not run.
 
 A growing buffer can fit the pinned memory budget on its own even when the
 old and new buffers cannot coexist. A cached output can also leave too little

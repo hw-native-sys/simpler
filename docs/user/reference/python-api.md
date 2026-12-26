@@ -902,8 +902,8 @@ with samples or a plan created without DFX lacks the reference required to
 validate a subsequent call.
 
 For A5 HBG, each device plans and trains independently even when an L3
-Worker uses `submit_next_level_group`. A device start gate synchronizes
-execution and leaves each device's calendar independent.
+Worker uses `submit_next_level_group`. Each device starts independently.
+The program expresses cross-rank dependencies through its communication operations.
 
 ## `simpler.trace`
 

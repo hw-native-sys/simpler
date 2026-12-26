@@ -126,8 +126,8 @@ explicitly.
 ## Paired scheduler timing
 
 The native `run` above provides daily-style timing and device IDs. Use
-paired scheduler deltas from this entrypoint for diagnosis. A synchronized
-comparison also needs device-side release evidence for every timed dispatch.
+paired scheduler deltas from this entrypoint for diagnosis. Each device
+starts independently. Keep the application communication in both runs.
 
 For a short diagnostic A/B, prepare four fresh pass directories (`A1`, `B1`,
 `B2`, `A2`) on CPU under their respective runtime environments. For each
@@ -147,10 +147,9 @@ Save the log with `task-submit --log "$TASK_ID" > "$PASS_DIR/device.log"`
 after the task completes.
 The default prepare command still uses the Lib manifest sampling.
 
-For an EP2 experiment that records and checks device-side synchronization,
-follow the [pinned historical TP2 start-gate workflow](https://github.com/hw-native-sys/simpler/blob/d805d5a6721b32ab4cec6be075fd8fa567415fd1/.claude/skills/dsv41-scheduler-benchmark/references/dspark-8k.md#graph-calendar-key-comparison-on-ep2).
-A synchronized scheduler comparison requires release evidence for every
-rank and every timed dispatch. Use a separately verified gate for EP8.
+To assess coverage, measure the interval from one AICore end to the next
+AICore start on the same physical device. Keep Host enqueue skew separate.
+Clocks on different devices have independent origins.
 
 ## Timing, trace and Ideal
 
@@ -288,15 +287,13 @@ done
 Check the user-wide queue quota before each submission. After both jobs finish,
 run `compare --exact "$TRIAL/exact/first-1" --bucket "$TRIAL/bucket/first-1"
 --output "$TRIAL/comparison.json"` with the same adapter.
-With `--gate-runtime`, HBG synchronizes device start and keeps placement
-independent on each rank. Rebuild the wrapper and runtime together. The
-comparison verifies matching start epochs and peer arrivals on both devices.
 
-The comparison checks that each dispatch has one 32-row Markov cache
-lookup per rank. This TP1 recipe is a functional smoke test. The comparison
-records whether the cache was trained before sampling and whether it could
-verify device-start gate evidence. The synchronized EP2 workflow is the
-pinned historical TP2 recipe above.
+The comparison checks the outputs, both ranks' timings, and one 32-row
+Markov cache lookup per rank for each dispatch. It reports the maximum
+same-device AICore gap for each measured step, including the transition
+from warmup to sampling. It also reports Host enqueue skew. Passing the
+performance check requires no measured graph misses and P50 and P95
+within the configured limits for every active request count.
 
 ## Optional prefill requests
 

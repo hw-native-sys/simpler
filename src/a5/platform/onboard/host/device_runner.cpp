@@ -1274,7 +1274,7 @@ int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
     prepared.physical_complete = true;
     const int wait_rc = poll_boundary_waits(prepared);
     if (wait_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return wait_rc;
-    read_device_wall_ns(prepared.pipeline_slot);
+    read_device_wall_ns(prepared.pipeline_slot, prepared.phase_staging);
     if (prepared.dfx.chip_swimlane_enabled() && prepared.kernel_args.runtime_args_published() &&
         !publish_runtime_chip_swimlane_extensions(prepared.runtime, prepared.kernel_args.args.dfx_recording_key)) {
         LOG_WARN("Runtime chip-swimlane extension publication failed");
@@ -1357,7 +1357,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         return DrainOutcome::device_error(rc, prepared.physical_complete);
     }
 
-    read_device_wall_ns(prepared.pipeline_slot);
+    read_device_wall_ns(prepared.pipeline_slot, prepared.phase_staging);
 
     // Both this run's boundaries completed, so every wait queued on one of them
     // is discharged here — before anything this run owns is released, and while

@@ -2432,6 +2432,152 @@ TEST_F(NativeAdmissionTest, ProgramDownloadIsFencedAndScatteredAtRetirement) {
     EXPECT_EQ(control().d2h_calls, 0u);
 }
 
+#ifdef CONTEXT_ARCH_A5
+class TimedRunner : public FencedCompletionRunner {
+public:
+    static constexpr int threads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
+    DevicePhaseBufferStorage<threads> *image{nullptr};
+    DeviceRunTiming timing{};
+    TimedRunner() {
+        if (const char *env = std::getenv(key)) saved = env;
+        EXPECT_EQ(setenv(key, "1", 1), 0);
+        HostLogger::get_instance().set_level(simpler::log::LogLevel::TIMING, true);
+    }
+    ~TimedRunner() override {
+        if (saved) setenv(key, saved->c_str(), 1);
+        else unsetenv(key);
+        HostLogger::get_instance().set_level(level, true);
+    }
+    int prepare_execution(
+        Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+        std::unique_ptr<PreparedExecution> *out
+    ) override {
+        int rc = FencedCompletionRunner::prepare_execution(runtime, config, slot, identity, out);
+        if (rc != 0) return rc;
+        rc = ensure_device_wall_buffer(slot, (*out)->kernel_args);
+        if (rc != 0) return rc;
+        image = reinterpret_cast<DevicePhaseBufferStorage<threads> *>((*out)->kernel_args.args.device_wall_data_base);
+        return 0;
+    }
+    int retire_completed_execution(ActiveExecution &active) override {
+        const int rc = FencedCompletionRunner::retire_completed_execution(active);
+        if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+            const auto &prepared = *active.prepared;
+            read_device_wall_ns(prepared.pipeline_slot, prepared.phase_staging);
+            timing = device_run_timing(prepared.pipeline_slot);
+        }
+        return rc;
+    }
+
+private:
+    static constexpr char key[] = "SIMPLER_DEVICE_STRACE_ENABLE";
+    std::optional<std::string> saved;
+    const simpler::log::LogLevel level = static_cast<simpler::log::LogLevel>(HostLogger::get_instance().level());
+};
+
+TEST_F(NativeAdmissionTest, ProgramTimingUsesTheAicpuBoundaryEvenWithoutHostOutputs) {
+    TimedRunner runner;
+    runner.use_input_argument();
+    Attempt run(runner, 0, 10);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    auto *image = runner.image;
+    ASSERT_NE(image, nullptr);
+    reset_device_phase_buffer(image, runner.threads);
+    image->header.aicore_work = {500, 1500};
+    image->header.task_timing_tail_used = 1;
+    image->tail[3] = {700, 1200};
+    ASSERT_EQ(control().async_downloads.size(), 1u);
+    const auto &copy = control().async_downloads.front();
+    EXPECT_EQ(copy.stream, state->active_execution->prepared->streams.aicpu);
+    EXPECT_EQ(copy.event, runner.boundary_events(state->identity())[0]);
+    EXPECT_EQ(copy.source, image);
+    EXPECT_EQ(copy.bytes, sizeof(*image));
+    control().events_complete = false;
+    EXPECT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    EXPECT_EQ(runner.timing.aicore_end_cycle, 0u);
+    control().events_complete = true;
+    ASSERT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(runner.timing.aicore_start_cycle, 500u);
+    EXPECT_EQ(runner.timing.aicore_end_cycle, 1500u);
+    EXPECT_GT(runner.timing.task_slot_finish_ns[3], 0u);
+    EXPECT_EQ(control().d2h_calls, 0u);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ProgramTimingKeepsHostOutputSeparateAndRejectsStaleRecords) {
+    TimedRunner runner;
+    runner.use_output_argument();
+    for (const uint32_t generation : {0u, 1u}) {
+        Attempt run(runner, 0, 10 + generation);
+        ASSERT_EQ(run.prepare(), 0);
+        const auto copies = control().async_downloads.size();
+        auto *output = bound_runtime(run).get_orch_args().tensor(0).data_as<uint8_t>();
+        ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+        ASSERT_EQ(control().async_downloads.size(), copies + 2);
+        ASSERT_NE(runner.image, nullptr);
+        // The simulated launch expects generation zero. A missed entry can leave a previous generation behind.
+        reset_device_phase_buffer(runner.image, runner.threads, generation);
+        runner.image->header.aicore_work = {200, 400};
+        runner.image->tail[3] = {250, 350};
+        std::memset(output, 0x42, run.bytes.size());
+        ASSERT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        EXPECT_EQ(runner.timing.aicore_end_cycle, generation == 0 ? 400u : 0u);
+        EXPECT_EQ(runner.timing.task_slot_finish_ns[3], 0u);
+        EXPECT_EQ(run.bytes, std::vector<uint8_t>(run.bytes.size(), 0x42));
+        EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    }
+    EXPECT_EQ(control().d2h_calls, 0u);
+}
+
+TEST_F(NativeAdmissionTest, FailedProgramTimingEnqueuePreservesTheSdkErrorAndClosesAdmission) {
+    for (bool with_output : {false, true}) {
+        SCOPED_TRACE(with_output);
+        TimedRunner runner;
+        if (with_output) runner.use_output_argument();
+        else runner.use_input_argument();
+        Attempt run(runner, 0, 10);
+        ASSERT_EQ(run.prepare(), 0);
+        ASSERT_NE(runner.image, nullptr);
+        control().failed_download_source = runner.image;
+        control().async_copy_rc = -765;
+        ASSERT_EQ(simpler_launch_run(&runner, run.storage), -765);
+        control().failed_download_source = nullptr;
+        control().async_copy_rc = 0;
+        const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(run.storage);
+        ASSERT_NE(state->active_execution, nullptr);
+        EXPECT_EQ(state->active_execution->progress, LaunchProgress::Partial);
+        EXPECT_EQ(runner.recovery_calls, 1);
+        EXPECT_EQ(runner.recovery_rc, -765);
+        EXPECT_TRUE(control().async_downloads.empty());
+        EXPECT_TRUE(runner.holds(run.workspace));
+        EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -765);
+        EXPECT_FALSE(runner.holds(run.workspace));
+        EXPECT_EQ(run.bytes, std::vector<uint8_t>(run.bytes.size(), 0x71));
+        EXPECT_EQ(runner.timing.aicore_end_cycle, 0u);
+
+        // A successful cleanup of this run does not reopen a failed runner.
+        EXPECT_FALSE(runner.can_accept_run());
+        Attempt blocked(runner, 0, 11);
+        EXPECT_EQ(blocked.prepare(), PTO_RUNTIME_ERR_INTERNAL);
+        EXPECT_TRUE(blocked.empty());
+    }
+
+    TimedRunner fresh;
+    fresh.use_input_argument();
+    Attempt next(fresh, 0, 12);
+    ASSERT_EQ(next.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&fresh, next.storage), 0);
+    ASSERT_NE(fresh.image, nullptr);
+    reset_device_phase_buffer(fresh.image, fresh.threads);
+    fresh.image->header.aicore_work = {300, 600};
+    ASSERT_EQ(simpler_poll_run(&fresh, next.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(fresh.timing.aicore_end_cycle, 600u);
+    EXPECT_EQ(simpler_finalize_run(&fresh, next.storage), 0);
+}
+#endif
+
 TEST_F(NativeAdmissionTest, ProgramOutputGrowthReclaimsOnlyIdlePinnedStorage) {
     FencedCompletionRunner runner;
     runner.use_output_argument();

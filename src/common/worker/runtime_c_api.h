@@ -70,7 +70,6 @@
 
 #include "device_memory_info.h"
 #include "../runtime_status/error_codes.h"
-#include "../platform/include/common/calendar_start_gate.h"
 
 // Worker capacities and per-run options are defined in task_interface/call_config.h.
 #ifdef __cplusplus
@@ -89,7 +88,7 @@ typedef void *DeviceContextHandle;
 enum {
     PTO_PIPELINE_CONTRACT_ABI_VERSION = 2,
     PTO_PIPELINE_MAX_RESOURCES = 8,
-    SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION = 1,
+    SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION = 2,
 };
 
 /**
@@ -491,8 +490,8 @@ const PipelineContract *get_pipeline_contract(void);
 
 /**
  * Return the A5 host_build_graph Calendar host contract version supported by
- * this host runtime module (full physical-capacity register table and shared
- * allocation generation propagation). Exported only by A5
+ * this host runtime module (launch descriptor layout, physical-capacity
+ * register table and shared allocation generation). Exported only by A5
  * host_build_graph libhost_runtime.so (onboard and sim).
  */
 uint32_t simpler_a5_calendar_host_contract_version(void);
@@ -1141,24 +1140,6 @@ int simpler_run(
 int simpler_prepare_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
-);
-
-/**
- * Optional A5 HBG pre-START rendezvous for all explicitly declared ranks.
- * The caller initializes each mapped device window and the config/address
- * table described by CalendarStartGateConfig; storage stays live until run
- * retirement. Both Graph and ordinary runs use the same rendezvous. The
- * argument lifetime and retry rules of simpler_prepare_run() apply.
- */
-typedef struct CalendarStartGate {
-    uint64_t local_address;
-    uint64_t config_address;
-    uint64_t epoch;
-} CalendarStartGate;
-
-int simpler_prepare_run_with_calendar_start_gate(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor, const CalendarStartGate *gate
 );
 
 /** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls

@@ -331,7 +331,7 @@ class TestRuntimeBuilderGetBinaries:
 
         compiler.compile.side_effect = compile_target
         built = builder.get_binaries(name, build=True)
-        assert built.a5_calendar_host_contract_version == (1 if arch == "a5" else None)
+        assert built.a5_calendar_host_contract_version == (2 if arch == "a5" else None)
         for binary in (built.host_path, built.aicpu_path, built.aicore_path):
             assert binary is not None
             original = binary.read_bytes()
@@ -487,7 +487,7 @@ class TestRuntimeBuilderGetBinaries:
         assert expected_lock.exists()
         assert not (builder_a._LIB_DIR / builder_a._arch / builder_a._variant / name / ".runtime.lock").exists()
         resolved = builder_a.get_binaries(name, build=False)
-        assert resolved.a5_calendar_host_contract_version == (1 if arch == "a5" else None)
+        assert resolved.a5_calendar_host_contract_version == (2 if arch == "a5" else None)
         assert resolved.aicpu_path is not None
         assert resolved.host_path.read_bytes() == b"build-B-host"
         assert resolved.aicpu_path.read_bytes() == b"build-B-aicpu"

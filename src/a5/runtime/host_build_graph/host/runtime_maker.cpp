@@ -32,7 +32,6 @@
  *   - Ends the borrow of the accepted arguments. The platform owns the staging block.
  */
 
-#include "common/calendar_start_gate.h"
 #include "host/scheduler_notification_address.h"
 #include "host/scheduler_notifications.h"
 
@@ -162,18 +161,6 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
 }
 
 extern "C" int runtime_calendar_pgo_supported_impl() { return 1; }
-
-extern "C" int
-set_run_calendar_start_gate_impl(Runtime *runtime, uint64_t local_address, uint64_t config_address, uint64_t epoch) {
-    if (local_address == 0 || local_address % CALENDAR_START_GATE_ALIGNMENT != 0 ||
-        local_address > UINT64_MAX - CALENDAR_START_GATE_CONFIG_OFFSET ||
-        config_address != local_address + CALENDAR_START_GATE_CONFIG_OFFSET || epoch == 0)
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    runtime->dev.calendar_start_gate_local = local_address;
-    runtime->dev.calendar_start_gate_config = config_address;
-    runtime->dev.calendar_start_gate_epoch = epoch;
-    return 0;
-}
 
 extern "C" int joined_native_launch_supported_impl(void) {
     // A queued device event wait orders use of the shared heap and scheduler scratch.
