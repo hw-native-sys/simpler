@@ -34,6 +34,41 @@ struct PercounterUrmaTokenCheck {
     }
 };
 
+using UrmaTensorBase = HbgCompletionWriter<AsyncCtx, PercounterUrmaTokenCheck>;
+struct UrmaTensorWriter : UrmaTensorBase {
+    __aicore__ __attribute__((noinline)) void fail(int32_t code) { UrmaTensorBase::fail(code); }
+};
+
+struct PerPeerRuntime : comm::async::urma::WriterRuntime<UrmaTensorWriter> {
+    explicit __aicore__ PerPeerRuntime(UrmaTensorWriter &writer) :
+        comm::async::urma::WriterRuntime<UrmaTensorWriter>(writer, UINT32_MAX) {}
+};
+
+// select_domain checks the peer, PER_PEER layout and queue tables before
+// construction. Both bound and private sessions use that same workspace.
+template <>
+inline constexpr bool kCheckedPeerRows<PerPeerRuntime> = true;
+
+// The chunk loop starts after reserve and ends before finish. Every target
+// still goes through the original writer's serial, ownership and token checks.
+struct ReservedUrmaRuntime {
+    PerPeerRuntime &owner;
+
+    __aicore__ bool capacity_available(uint64_t required) const {
+        return owner.writer.error_code() == SIMPLER_ERROR_NONE && owner.pending_error == SIMPLER_ERROR_NONE &&
+               owner.open && static_cast<uint64_t>(owner.registered) + required <= owner.reservation.capacity;
+    }
+
+    __aicore__ bool register_target(const CompletionTarget &target) { return owner.register_target(target); }
+
+    __aicore__ void set_error(RequestError error) { owner.set_error(error); }
+};
+
+inline __aicore__ ReservedUrmaRuntime reserved_urma_runtime(PerPeerRuntime &runtime) { return {runtime}; }
+
+// The HBG submitter closes the reservation through finish_submit.
+inline __aicore__ bool complete_chunks(PerPeerRuntime &, bool submitted) { return submitted; }
+
 // One AIV owns the validated group until the kernel returns. WriterRuntime bounds
 // the registered prefix and closes the reservation before reporting a post error.
 struct UrmaPutWriter {
@@ -104,14 +139,11 @@ public:
             const bool submitted = submit_chunked_urma_request<PutOps>(runtime, desc);
             return !comm::async::urma::finish_submit(writer, runtime, submitted).failed();
         }
-        auto request = desc.op == UrmaOp::TPUT ?
-                           comm::async::urma::tput(desc.dst, desc.src, desc.workspace, desc.remote_rank) :
-                           comm::async::urma::tget(desc.dst, desc.src, desc.workspace, desc.remote_rank);
-        request.domain = workspace ? workspace : desc.domain;
-        HbgCompletionWriter<AsyncCtx, PercounterUrmaTokenCheck> writer{ctx_, PercounterUrmaTokenCheck{domain_}};
-        const auto result =
-            bound ? comm::async::submit_request(writer, request, *bound) : comm::async::submit_request(writer, request);
-        return !result.failed();
+        if (workspace) desc.domain = workspace;
+        UrmaTensorWriter writer{{ctx_, PercounterUrmaTokenCheck{domain_}}};
+        PerPeerRuntime runtime{writer};
+        const bool submitted = submit_chunked_urma_request(runtime, desc, bound);
+        return !comm::async::urma::finish_submit(writer, runtime, submitted).failed();
     }
 
     inline __aicore__ bool
