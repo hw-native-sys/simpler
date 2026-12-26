@@ -644,7 +644,7 @@ inline int publish_calendar_state(
                 phase.allow_cross_group_handoffs = !simulated;
                 auto initial = std::make_shared<CalendarPlan>();
                 if (!build_initial_outer_calendar(
-                        phase, cluster_count, plan.calendar_costs, task_count, initial.get()
+                        phase, cluster_count, plan.calendar_costs, task_count, initial.get(), !cache && !dfx_enabled
                     ) ||
                     (!initial->prepared &&
                      !range_calendar_detail::encode_calendar_protocol(phase, *initial, cluster_count)))

@@ -48,13 +48,21 @@ struct CalendarWaitPlan {
     // Empty without fused groups. Otherwise indexed by task, with zero for ordinary waits.
     std::vector<uint32_t> fused_fanin_credits;
 
+    // A transient outer seed has only the task inputs consumed by the barrier pass.
+    size_t barrier_input_rows{0};
+
+    bool has_barrier_inputs(size_t rows, size_t tasks) const {
+        return barrier_input_rows ? barrier_input_rows == rows && task_fanins.size() == tasks :
+                                    has_dimensions(rows, tasks);
+    }
+
     bool has_inline_wait(size_t task) const {
         return task_fanins[task].size() == 1 && !summarized_fanins[task] &&
                (fused_fanin_credits.empty() || fused_fanin_credits[task] == 0);
     }
 
     bool has_dimensions(size_t row_count, size_t task_count) const {
-        return row_waits.size() == row_count && row_assignments.size() == row_count &&
+        return !barrier_input_rows && row_waits.size() == row_count && row_assignments.size() == row_count &&
                row_input_owners.size() == row_count && task_fanins.size() == task_count &&
                summarized_fanins.size() == task_count &&
                (fused_fanin_credits.empty() || fused_fanin_credits.size() == task_count);
@@ -260,6 +268,11 @@ struct CalendarWaitEvents {
         count(cohort_base + tasks),
         join_tasks(join_count, tasks),
         gate_counts(tasks) {}
+
+    bool supports_prefixes(size_t workers) const {
+        constexpr size_t max_prefix_bytes = 64 * 1024 * 1024;
+        return count <= max_prefix_bytes / sizeof(uint32_t) / workers;
+    }
 
     size_t gate_of(size_t row) const {
         const auto join = rows[row].local_join;
@@ -498,6 +511,31 @@ inline void plan_control_waits(
     }
 }
 
+inline bool calendar_needs_done(
+    const std::vector<TaskInput> &tasks, const CalendarWaitChains &chains, const std::vector<uint64_t> &covered,
+    size_t task, size_t pred
+) {
+    if (tasks[pred].inline_completed || chains.orders(task, pred)) return false;
+    const size_t distance = task - pred;
+    return distance > calendar_wait_reach_width || (covered[task] & (uint64_t{1} << (distance - 1))) == 0;
+}
+
+template <typename NeedsDone>
+inline void collect_calendar_fanins(
+    const std::vector<TaskInput> &tasks, const CalendarWaitEvents &events, bool use_prefixes,
+    const NeedsDone &needs_done, CalendarWaitPlan &result
+) {
+    // Without control retirement proofs all gates of a task have the same DONE inputs.
+    for (size_t task = 0; task < tasks.size(); ++task) {
+        if (use_prefixes && !events.gate_counts[task]) continue;
+        const auto &input = tasks[task];
+        for (int32_t i = 0; i < input.fanin_count; ++i) {
+            const auto pred = input.fanin_ids[i];
+            if (needs_done(task, pred)) result.task_fanins[task].push_back(pred);
+        }
+    }
+}
+
 inline bool plan_calendar_waits(
     const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
     size_t join_count, CalendarWaitPlan &result, const std::vector<std::vector<int32_t>> &barrier_inputs = {}
@@ -510,8 +548,7 @@ inline bool plan_calendar_waits(
     const size_t task_count = tasks.size();
     CalendarWaitEvents events(rows, join_count, task_count);
     const size_t worker_count = indexes.size() - 1;
-    constexpr size_t max_prefix_bytes = 64 * 1024 * 1024;
-    const bool use_prefixes = events.count <= max_prefix_bytes / sizeof(uint32_t) / worker_count;
+    const bool use_prefixes = events.supports_prefixes(worker_count);
     std::vector<uint64_t> covered;
     if (!calendar_transitive_waits(tasks, covered)) return false;
     const CalendarWaitChains chains(tasks);
@@ -520,13 +557,12 @@ inline bool plan_calendar_waits(
             const auto &inputs = barrier_inputs[task];
             if (std::find(inputs.begin(), inputs.end(), static_cast<int32_t>(pred)) != inputs.end()) return false;
         }
-        if (tasks[pred].inline_completed || chains.orders(task, pred)) return false;
-        const size_t distance = task - pred;
-        return distance > calendar_wait_reach_width || (covered[task] & (uint64_t{1} << (distance - 1))) == 0;
+        return calendar_needs_done(tasks, chains, covered, task, pred);
     };
 
     if (!events.index_rows(tasks)) return false;
 
+    result.barrier_input_rows = 0;
     result.task_fanins.resize(task_count);
     result.row_waits.assign(row_count, false);
     result.summarized_fanins.resize(task_count);
@@ -539,15 +575,7 @@ inline bool plan_calendar_waits(
         gate_waits.resize(row_count + join_count);
         plan_control_waits(tasks, indexes, events, needs_done, result, gate_waits);
     } else {
-        // Without control retirement proofs all gates of a task have the same DONE inputs.
-        for (size_t task = 0; task < task_count; ++task) {
-            if (use_prefixes && !events.gate_counts[task]) continue;
-            const auto &input = tasks[task];
-            for (int32_t i = 0; i < input.fanin_count; ++i) {
-                const auto pred = input.fanin_ids[i];
-                if (needs_done(task, pred)) result.task_fanins[task].push_back(pred);
-            }
-        }
+        collect_calendar_fanins(tasks, events, use_prefixes, needs_done, result);
         if (!use_prefixes) {
             for (size_t row = 0; row < row_count; ++row)
                 result.row_waits[row] = !result.task_fanins[percounter_order_task_id(rows[row].entry)].empty();
