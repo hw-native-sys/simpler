@@ -83,7 +83,7 @@ def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
         _mpi_native_contexts={},
         _buffer_exports={},
     )
-    worker.register.return_value = handle
+    worker._register_direct.return_value = handle
     worker._submit_cancellable_l2.return_value = run, Mock()
     worker._chip_run_for.return_value = SimpleNamespace(_owner_recovery_required=False)
     with _CleanupReceiver(host, "token", ledger) as receiver:
@@ -112,7 +112,7 @@ def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
                 )
         finally:
             controller.close()
-        worker.register.assert_called_once_with(target)
+        worker._register_direct.assert_called_once_with(target)
         worker._close_framework.assert_called_once()
         assert receiver.failure and "fatal device error" in receiver.failure
         assert ledger.snapshot()[1].cleanup == "succeeded"

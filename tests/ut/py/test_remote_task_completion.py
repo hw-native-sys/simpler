@@ -319,7 +319,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
         _buffer_exports={1: object()} if protected == "export" else {},
     )
     if fatal:
-        worker.run.side_effect = RuntimeError("device execution failed")
+        worker._run_dispatched.side_effect = RuntimeError("device execution failed")
 
     def read():
         frame = next(frames)
@@ -362,7 +362,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
         if protected:
             assert b"device execution failed" in replies[1].payload
             assert b"task admission is closed" in replies[2].payload
-    worker.run.assert_called_once()
+    worker._run_dispatched.assert_called_once()
 
 
 @pytest.mark.parametrize(

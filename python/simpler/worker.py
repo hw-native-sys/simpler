@@ -6744,6 +6744,8 @@ class Worker:
 
     def _initialize(self, plan: WorkerPlan, *, local: bool = False) -> None:  # noqa: PLR0915
         self._worker_plan = plan
+        # A forked executor also inherits a copy of the root and its registration references.
+        self._root_pid = os.getpid() if plan.topology.worker_id is None else None
         self._use_default_l3_mpi = False
         level = plan.topology.level
         # Device buffers at a leaf name its own local device in slot zero.
@@ -8711,11 +8713,14 @@ class Worker:
 
     def child(self, key: str | WorkerTopology) -> WorkerRef:
         """Select a direct child by name or by node in this Worker's topology."""
-        if self.spec is None:
-            raise TypeError("child() requires Worker(spec)")
         return child_ref(self, self.topology, key)
 
+    def _require_application_root(self) -> None:
+        if self._root_pid != os.getpid():
+            raise RuntimeError("Registration and submission require the application root in its owning process")
+
     def _check_scope_open(self) -> None:
+        self._require_application_root()
         with self._hierarchical_start_cv:
             self._wait_out_init_locked("child")
 
@@ -9011,9 +9016,13 @@ class Worker:
           KeyError: handle was never registered.
           RuntimeError: the last registration still has an unretired use.
         """
+        self._require_application_root()
         if self.level >= 3:
             self._unregister_scoped(self.topology, handle_or_slot)
-            return
+        else:
+            self._unregister_direct(handle_or_slot)
+
+    def _unregister_direct(self, handle_or_slot) -> None:
         if self._pre_start_unregister_if_needed(handle_or_slot):
             return
         # Every post-start path takes the READY-only lease before touching the
@@ -16581,6 +16590,7 @@ class Worker:
         the final error when no earlier error exists. Use it to include outer
         copyback or cleanup in the predecessor-success boundary.
         """
+        self._require_application_root()
         submit_options = {}
         if completion_callback is not None:
             if self.level == 2 or not hasattr(completion_callback, "__call__"):
@@ -16624,13 +16634,13 @@ class Worker:
         assert self._orch is not None
         return active < self._orch._o._admissible_depth and self._cleanup_bearing_predecessor() is None
 
-    def _submit_dispatched(self, graph: Callable, args, config) -> RunHandle:
+    def _submit_dispatched(self, graph: Callable | CallableHandle, args, config) -> RunHandle:
         """Build one parent dispatch and keep its result owned by the receiving endpoint."""
         with self._submission_lease():
             return self._submit_locked(graph, args, config)
 
-    def _run_dispatched(self, graph: Callable, args, config) -> None:
-        """Execute the orchestration resolved by the parent-facing dispatch registry."""
+    def _run_dispatched(self, graph: Callable | CallableHandle, args, config) -> None:
+        """Run the program selected by the parent and wait for completion."""
         self._submit_dispatched(graph, args, config).wait()
 
     def prepare_submission(
@@ -16646,6 +16656,7 @@ class Worker:
         ticket keeps its owners until the model destroy notice and checked native
         release. Capture supports Kernels on direct L2 Workers.
         """
+        self._require_application_root()
         if self.level != 2:
             raise ValueError("prepare_submission requires a direct L2 Worker")
         stream = _nonzero_uint64(caller_stream, "caller_stream")

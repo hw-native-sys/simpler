@@ -423,7 +423,7 @@ def test_mpi_l2_keeps_channel_open_after_preparation_refusal(monkeypatch):
     with Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer") as owner:
         owner.init()
         run = Mock(side_effect=[RunPreparationRefused("prepare refused before launch"), None])
-        monkeypatch.setattr(owner, "run", run)
+        monkeypatch.setattr(owner, "_run_dispatched", run)
         monkeypatch.setattr(
             remote_l3_session,
             "decode_task_payload",
@@ -499,7 +499,7 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
             if interrupt is None:
                 raise RuntimeError("L2 task failed with a live external mapping")
 
-        monkeypatch.setattr(owner, "run", fail_task)
+        monkeypatch.setattr(owner, "_run_dispatched", fail_task)
         monkeypatch.setattr(
             remote_l3_session,
             "decode_task_payload",

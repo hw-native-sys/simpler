@@ -145,8 +145,11 @@ with Worker(pod, platform="a2a3sim", startup_hook=hook) as worker:
 
 Here `context.rank` is the scheduler's logical ID under its parent.
 `context.artifact_roots` maps each archive digest to its installed path.
-A hook may return a resource owner with `close()`. The rank releases it
-only after confirming that its Worker has drained. Declare programs in
+Use `context.inner_worker` to inspect the local topology and prepare local
+resources. It follows the [non-root Worker rules](callable-identity-registration.md#registration-on-a-worker-tree)
+even during startup. A hook can return an object whose `task_scope(args)`
+makes resources available to each dispatched task. If the object defines
+`close()`, the rank calls it after confirming that its Worker has drained. Declare programs in
 the application with `register()`. Initial and live registrations use
 the same [MPI controls](direct-mpi/protocol.md#control-payload).
 
