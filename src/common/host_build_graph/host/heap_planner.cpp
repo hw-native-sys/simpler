@@ -1320,7 +1320,9 @@ bool plan_and_rewrite_host_heap(
         ntasks,
     };
     bool has_other_header_matches = false;
-    const auto previous = placement_cache.find_mru(cache_header, has_other_header_matches);
+    const auto previous = options.use_placement_cache ?
+                              placement_cache.find_mru(cache_header, has_other_header_matches) :
+                              std::shared_ptr<const HeapPlacement>{};
     const int32_t *prev_tasks = nullptr;
     size_t prev_tasks_size = 0;
     const int32_t *prev_users = nullptr;
@@ -2446,7 +2448,7 @@ bool plan_and_rewrite_host_heap(
             aligned_ptr = scratch.buf_aligned_size.data();
 
             if (!fell_back_to_raw && stats != nullptr) reused_buffers = count_reused_buffers(plan_buffers, lifetimes);
-            if (!fell_back_to_raw) {
+            if (!fell_back_to_raw && options.use_placement_cache) {
                 try {
                     HeapPlacement placement;
                     if (build_flat_placement_snapshot(

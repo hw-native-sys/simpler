@@ -16,8 +16,11 @@
 
 #include "common/unified_log.h"
 #include "host_build_graph/shared_memory.h"
+#include "worker/runtime_c_api.h"
 
 namespace simpler::hbg {
+
+static_assert(MAX_HEAP_CAPACITY == SIMPLER_HBG_MAX_HEAP_BYTES, "HBG max heap constant mismatch");
 
 inline bool resolve_graph_task_capacity(uint64_t override_value, uint64_t *task_capacity) {
     *task_capacity = override_value == 0 ? CHIP_DEFAULT_GRAPH_TASKS : override_value;
@@ -48,13 +51,20 @@ inline bool resolve_graph_task_capacity(uint64_t override_value, uint64_t *task_
     return true;
 }
 
-inline bool resolve_graph_heap_capacity(uint64_t override_value, uint64_t *heap_capacity) {
-    *heap_capacity = override_value == 0 ? 256ULL * 1024 * 1024 : override_value;
-    if (*heap_capacity < 1024 || *heap_capacity > MAX_HEAP_CAPACITY) {
-        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
+inline bool validate_explicit_graph_heap_capacity(uint64_t heap_capacity) {
+    if (heap_capacity < SIMPLER_HBG_MIN_HEAP_BYTES || heap_capacity > SIMPLER_HBG_MAX_HEAP_BYTES) {
+        LOG_ERROR(
+            "HBG heap capacity must be in [%" PRIu64 ", %" PRIu64 "] bytes", uint64_t{SIMPLER_HBG_MIN_HEAP_BYTES},
+            uint64_t{SIMPLER_HBG_MAX_HEAP_BYTES}
+        );
         return false;
     }
     return true;
+}
+
+inline bool resolve_graph_heap_capacity(uint64_t override_value, uint64_t *heap_capacity) {
+    *heap_capacity = override_value == 0 ? 256ULL * 1024 * 1024 : override_value;
+    return validate_explicit_graph_heap_capacity(*heap_capacity);
 }
 
 }  // namespace simpler::hbg

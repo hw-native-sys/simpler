@@ -3453,6 +3453,12 @@ NB_MODULE(_task_interface, m) {
         )
 
         .def_ro("address_space", &ChipTensor::address_space)
+        .def_prop_ro(
+            "_buffer_size",
+            [](const ChipTensor &self) -> uint64_t {
+                return self.buffer.size;
+            }
+        )
 
         // Read-only views of the strided metadata (always contiguous for make()).
         .def_prop_ro(
@@ -3488,7 +3494,8 @@ NB_MODULE(_task_interface, m) {
         .def("__repr__", [](const ChipTensor &self) -> std::string {
             std::ostringstream os;
             os << "ChipTensor(data=0x" << std::hex << self.buffer.addr << std::dec << ", shapes=(";
-            for (uint32_t i = 0; i < self.ndims; ++i) {
+            const uint32_t count = std::min<uint32_t>(self.ndims, MAX_TENSOR_DIMS);
+            for (uint32_t i = 0; i < count; ++i) {
                 if (i) os << ", ";
                 os << self.shapes[i];
             }
@@ -3587,6 +3594,109 @@ NB_MODULE(_task_interface, m) {
                 return sizeof(ChipStorageTaskArgs);
             },
             "Return sizeof(ChipStorageTaskArgs) in bytes."
+        )
+        .def(
+            "_set_tensor_data_addr",
+            [](ChipStorageTaskArgs &self, int32_t i, uint64_t addr) {
+                if (i < 0 || i >= self.tensor_count()) {
+                    throw std::out_of_range("ChipStorageTaskArgs tensor index out of range");
+                }
+                self.tensor(i).buffer.addr = addr;
+            },
+            nb::arg("i"), nb::arg("addr"),
+            "Update tensor i's buffer address in place for L3 probe argument reconstruction."
+        )
+        .def(
+            "_set_tensor_view_backing",
+            [](ChipStorageTaskArgs &self, int32_t i, uint64_t addr, uint64_t buffer_size, uint64_t start_offset) {
+                if (i < 0 || i >= self.tensor_count()) {
+                    throw std::out_of_range("ChipStorageTaskArgs tensor index out of range");
+                }
+                ChipTensor &t = self.tensor(i);
+                t.buffer.addr = addr;
+                t.buffer.size = buffer_size;
+                t.start_offset = start_offset;
+            },
+            nb::arg("i"), nb::arg("addr"), nb::arg("buffer_size"), nb::arg("start_offset"),
+            "Update tensor i's buffer backing and start_offset for L3 probe view slicing."
+        )
+        .def(
+            "_to_bytes",
+            [](const ChipStorageTaskArgs &self) -> nb::bytes {
+                static_assert(std::is_trivially_copyable_v<ChipTensor>);
+                const int32_t tc = self.tensor_count();
+                const int32_t sc = self.scalar_count();
+                if (tc < 0 || static_cast<size_t>(tc) > CHIP_MAX_TENSOR_ARGS || sc < 0 ||
+                    static_cast<size_t>(sc) > CHIP_MAX_SCALAR_ARGS) {
+                    throw std::invalid_argument("ChipStorageTaskArgs._to_bytes: count out of range");
+                }
+                const size_t total =
+                    8 + static_cast<size_t>(tc) * sizeof(ChipTensor) + static_cast<size_t>(sc) * sizeof(uint64_t);
+                std::string out(total, '\0');
+                std::memcpy(out.data(), &tc, sizeof(tc));
+                std::memcpy(out.data() + 4, &sc, sizeof(sc));
+                if (tc > 0) {
+                    std::memcpy(out.data() + 8, self.tensor_data(), static_cast<size_t>(tc) * sizeof(ChipTensor));
+                }
+                if (sc > 0) {
+                    std::memcpy(
+                        out.data() + 8 + static_cast<size_t>(tc) * sizeof(ChipTensor), self.scalar_data(),
+                        static_cast<size_t>(sc) * sizeof(uint64_t)
+                    );
+                }
+                return nb::bytes(out.data(), out.size());
+            },
+            "Serialize active tensors and scalars for local L3 heap-probe control frames."
+        )
+        .def_static(
+            "_from_bytes",
+            [](nb::bytes data) -> ChipStorageTaskArgs {
+                static_assert(std::is_trivially_copyable_v<ChipTensor>);
+                if (data.size() < 8) {
+                    throw std::invalid_argument("ChipStorageTaskArgs._from_bytes: truncated header");
+                }
+                int32_t tc = 0;
+                int32_t sc = 0;
+                std::memcpy(&tc, data.c_str(), sizeof(tc));
+                std::memcpy(&sc, data.c_str() + 4, sizeof(sc));
+                if (tc < 0 || static_cast<size_t>(tc) > CHIP_MAX_TENSOR_ARGS || sc < 0 ||
+                    static_cast<size_t>(sc) > CHIP_MAX_SCALAR_ARGS) {
+                    throw std::invalid_argument("ChipStorageTaskArgs._from_bytes: count out of range");
+                }
+                const size_t expected =
+                    8 + static_cast<size_t>(tc) * sizeof(ChipTensor) + static_cast<size_t>(sc) * sizeof(uint64_t);
+                if (data.size() != expected) {
+                    throw std::invalid_argument("ChipStorageTaskArgs._from_bytes: payload length mismatch");
+                }
+                ChipStorageTaskArgs out;
+                const uint8_t *ptr = reinterpret_cast<const uint8_t *>(data.c_str()) + 8;
+                for (int32_t i = 0; i < tc; ++i) {
+                    ChipTensor t{};
+                    std::memcpy(&t, ptr + static_cast<size_t>(i) * sizeof(ChipTensor), sizeof(ChipTensor));
+                    if (t.ndims == 0 || t.ndims > MAX_TENSOR_DIMS) {
+                        throw std::invalid_argument("ChipStorageTaskArgs._from_bytes: tensor ndims out of range");
+                    }
+                    if (static_cast<uint32_t>(t.dtype) >= static_cast<uint32_t>(DataType::DATA_TYPE_NUM)) {
+                        throw std::invalid_argument("ChipStorageTaskArgs._from_bytes: invalid tensor dtype");
+                    }
+                    if (t.address_space != AddressSpace::HOST && t.address_space != AddressSpace::DEVICE) {
+                        throw std::invalid_argument("ChipStorageTaskArgs._from_bytes: invalid address_space");
+                    }
+                    if (t.transfer != TensorTransfer::NONE && t.transfer != TensorTransfer::H2D &&
+                        t.transfer != TensorTransfer::D2H && t.transfer != TensorTransfer::MAP) {
+                        throw std::invalid_argument("ChipStorageTaskArgs._from_bytes: invalid tensor transfer");
+                    }
+                    out.add_tensor(t);
+                }
+                const uint8_t *sptr = ptr + static_cast<size_t>(tc) * sizeof(ChipTensor);
+                for (int32_t i = 0; i < sc; ++i) {
+                    uint64_t s = 0;
+                    std::memcpy(&s, sptr + static_cast<size_t>(i) * sizeof(uint64_t), sizeof(uint64_t));
+                    out.add_scalar(s);
+                }
+                return out;
+            },
+            nb::arg("data"), "Deserialize a ChipStorageTaskArgs serialized by _to_bytes."
         );
 
     // --- TensorArgType enum ---
@@ -4849,6 +4959,61 @@ NB_MODULE(_task_interface, m) {
                    ", total_bytes=" + std::to_string(self.total_bytes) + ")";
         });
 
+    nb::class_<SimplerHeapProbeReport>(m, "HeapProbeReport")
+        .def(
+            nb::new_([](uint64_t required_heap_bytes, uint64_t planned_heap_bytes, uint64_t raw_heap_bytes,
+                        uint64_t configured_heap_bytes, uint64_t committed_heap_bytes, int32_t total_tasks,
+                        bool fell_back_to_raw) {
+                SimplerHeapProbeReport report{};
+                report.schema = HEAP_PROBE_REPORT_SCHEMA;
+                report.fell_back_to_raw = fell_back_to_raw ? 1u : 0u;
+                report.total_tasks = total_tasks;
+                report.raw_heap_bytes = raw_heap_bytes;
+                report.planned_heap_bytes = planned_heap_bytes;
+                report.required_heap_bytes = required_heap_bytes;
+                report.configured_heap_bytes = configured_heap_bytes;
+                report.committed_heap_bytes = committed_heap_bytes;
+                return report;
+            }),
+            nb::arg("required_heap_bytes"), nb::arg("planned_heap_bytes"), nb::arg("raw_heap_bytes"),
+            nb::arg("configured_heap_bytes"), nb::arg("committed_heap_bytes"), nb::arg("total_tasks"),
+            nb::arg("fell_back_to_raw") = false
+        )
+        .def_ro("required_heap_bytes", &SimplerHeapProbeReport::required_heap_bytes)
+        .def_ro("planned_heap_bytes", &SimplerHeapProbeReport::planned_heap_bytes)
+        .def_ro("raw_heap_bytes", &SimplerHeapProbeReport::raw_heap_bytes)
+        .def_ro("configured_heap_bytes", &SimplerHeapProbeReport::configured_heap_bytes)
+        .def_ro("committed_heap_bytes", &SimplerHeapProbeReport::committed_heap_bytes)
+        .def_ro("total_tasks", &SimplerHeapProbeReport::total_tasks)
+        .def_prop_ro(
+            "fell_back_to_raw",
+            [](const SimplerHeapProbeReport &self) -> bool {
+                return self.fell_back_to_raw != 0;
+            }
+        )
+        .def(
+            "__eq__",
+            [](const SimplerHeapProbeReport &self, const SimplerHeapProbeReport &other) {
+                return self.required_heap_bytes == other.required_heap_bytes &&
+                       self.planned_heap_bytes == other.planned_heap_bytes &&
+                       self.raw_heap_bytes == other.raw_heap_bytes &&
+                       self.configured_heap_bytes == other.configured_heap_bytes &&
+                       self.committed_heap_bytes == other.committed_heap_bytes &&
+                       self.total_tasks == other.total_tasks &&
+                       (self.fell_back_to_raw != 0) == (other.fell_back_to_raw != 0);
+            },
+            nb::is_operator()
+        )
+        .def("__repr__", [](const SimplerHeapProbeReport &self) {
+            return "HeapProbeReport(required_heap_bytes=" + std::to_string(self.required_heap_bytes) +
+                   ", planned_heap_bytes=" + std::to_string(self.planned_heap_bytes) +
+                   ", raw_heap_bytes=" + std::to_string(self.raw_heap_bytes) +
+                   ", configured_heap_bytes=" + std::to_string(self.configured_heap_bytes) +
+                   ", committed_heap_bytes=" + std::to_string(self.committed_heap_bytes) +
+                   ", total_tasks=" + std::to_string(self.total_tasks) +
+                   ", fell_back_to_raw=" + std::string(self.fell_back_to_raw != 0 ? "True" : "False") + ")";
+        });
+
     nb::class_<ChipWorkerNativeRun>(m, "_ChipWorkerNativeRun")
         .def_prop_ro("slot_id", &ChipWorkerNativeRun::slot_id)
         .def_prop_ro("generation", &ChipWorkerNativeRun::generation)
@@ -5441,6 +5606,37 @@ NB_MODULE(_task_interface, m) {
             },
             "Return the ACL_HBM_MEM free/total byte snapshot for this worker's device."
         )
+        .def_prop_ro(
+            "supports_heap_sizing", &ChipWorker::supports_heap_sizing,
+            "Whether this initialized runtime supports host-only HBG heap probing and pre-commit heap sizing."
+        )
+        .def(
+            "probe_heap",
+            [](const ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args) {
+                try {
+                    nb::gil_scoped_release release;
+                    return self.probe_heap(callable_id, &args);
+                } catch (const UnsupportedRuntimeOperation &e) {
+                    PyErr_SetString(PyExc_NotImplementedError, e.what());
+                    throw nb::python_error();
+                }
+            },
+            nb::arg("callable_id"), nb::arg("args"),
+            "Run host-only HBG orchestration and heap planning without allocating or committing the device heap."
+        )
+        .def(
+            "set_heap_capacity",
+            [](ChipWorker &self, uint64_t heap_bytes) {
+                try {
+                    nb::gil_scoped_release release;
+                    self.set_heap_capacity(heap_bytes);
+                } catch (const UnsupportedRuntimeOperation &e) {
+                    PyErr_SetString(PyExc_NotImplementedError, e.what());
+                    throw nb::python_error();
+                }
+            },
+            nb::arg("heap_bytes"), "Configure the HBG GM heap capacity before the first run commits the pool."
+        )
         .def_prop_ro("has_fixed_memory_windows", &ChipWorker::has_fixed_memory_windows)
         .def(
             "get_fixed_memory_window",
@@ -5757,30 +5953,54 @@ NB_MODULE(_task_interface, m) {
         return read_group_member(static_cast<const uint8_t *>(view.data()), view.size(), rank, count, generation);
     });
 
+    auto reconstruct_task_args = [](const TaskArgsView &view) -> TaskArgs {
+        TaskArgs args;
+        args.reserve(view.tensor_count, view.scalar_count);
+        for (int32_t i = 0; i < view.tensor_count; i++) {
+            TensorTransfer request;
+            const Tensor tensor = view.tensors(i, &request);
+            args.add_tensor(tensor, TensorArgType::INPUT, request);
+        }
+        for (int32_t i = 0; i < view.scalar_count; i++) {
+            args.add_scalar(view.scalars[i]);
+        }
+        std::vector<CcuTaskBinding> bindings;
+        for (uint32_t i = 0; i < view.ccu_binding_count; ++i)
+            bindings.push_back(view.ccu_binding(i));
+        args.set_ccu_bindings(std::move(bindings));
+        std::vector<CallableReference> refs;
+        refs.reserve(view.callable_ref_count);
+        for (uint32_t i = 0; i < view.callable_ref_count; ++i)
+            refs.push_back(view.callable_ref(i));
+        args.set_callable_refs(std::move(refs));
+        return args;
+    };
+
+    m.def(
+        "_write_args_to_bytes",
+        [](const TaskArgs &args) -> nb::bytes {
+            const size_t size = task_args_blob_size(args);
+            std::string out(size, '\0');
+            write_blob(reinterpret_cast<uint8_t *>(out.data()), args);
+            return nb::bytes(out.data(), out.size());
+        },
+        nb::arg("args"), "Serialize a TaskArgs into the wire blob format used by read_args_from_blob."
+    );
+
+    m.def(
+        "_read_args_from_bytes",
+        [reconstruct_task_args](nb::bytes data) -> TaskArgs {
+            TaskArgsView view = read_blob(reinterpret_cast<const uint8_t *>(data.c_str()), data.size());
+            return reconstruct_task_args(view);
+        },
+        nb::arg("data"), "Reconstruct a TaskArgs from bytes serialized by _write_args_to_bytes."
+    );
+
     m.def(
         "read_args_from_blob",
-        [](uint64_t blob_ptr, size_t capacity) -> TaskArgs {
+        [reconstruct_task_args](uint64_t blob_ptr, size_t capacity) -> TaskArgs {
             TaskArgsView view = read_blob(reinterpret_cast<const uint8_t *>(blob_ptr), capacity);
-            TaskArgs args;
-            args.reserve(view.tensor_count, view.scalar_count);
-            for (int32_t i = 0; i < view.tensor_count; i++) {
-                TensorTransfer request;
-                const Tensor tensor = view.tensors(i, &request);
-                args.add_tensor(tensor, TensorArgType::INPUT, request);
-            }
-            for (int32_t i = 0; i < view.scalar_count; i++) {
-                args.add_scalar(view.scalars[i]);
-            }
-            std::vector<CcuTaskBinding> bindings;
-            for (uint32_t i = 0; i < view.ccu_binding_count; ++i)
-                bindings.push_back(view.ccu_binding(i));
-            args.set_ccu_bindings(std::move(bindings));
-            std::vector<CallableReference> refs;
-            refs.reserve(view.callable_ref_count);
-            for (uint32_t i = 0; i < view.callable_ref_count; ++i)
-                refs.push_back(view.callable_ref(i));
-            args.set_callable_refs(std::move(refs));
-            return args;
+            return reconstruct_task_args(view);
         },
         nb::arg("blob_ptr"), nb::arg("capacity"),
         "Reconstruct a TaskArgs from the length-prefixed blob at blob_ptr. `capacity` bounds how far "
@@ -6328,5 +6548,7 @@ NB_MODULE(_task_interface, m) {
         },
         nb::arg("handle"), "Return fake-driver VA backing bytes for one native VMM record."
     );
+    m.attr("_HBG_MIN_HEAP_BYTES") = static_cast<uint64_t>(SIMPLER_HBG_MIN_HEAP_BYTES);
+    m.attr("_HBG_MAX_HEAP_BYTES") = static_cast<uint64_t>(SIMPLER_HBG_MAX_HEAP_BYTES);
     bind_worker(m);
 }

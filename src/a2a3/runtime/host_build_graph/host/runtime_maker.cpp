@@ -72,6 +72,7 @@
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/host/worker_capacity.h"
+#include "host_build_graph/host/heap_probe.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
 #include "../../../../common/runtime_status/error_log.h"
@@ -324,6 +325,10 @@ int resolve_worker_layout_impl(const RuntimeEnv &env, WorkerLayoutPtr &layout, P
     if (kernel_contract) *kernel_contract = *get_pipeline_contract();
     layout = std::move(candidate);
     return 0;
+}
+
+int set_worker_heap_capacity_impl(const WorkerLayout *current, uint64_t heap_bytes, WorkerLayoutPtr &updated) {
+    return simpler::hbg::set_worker_heap_capacity_common(current, heap_bytes, updated);
 }
 
 extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
@@ -1195,6 +1200,26 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
 extern "C" size_t
 runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *args, const ArgDirection *signature, size_t count) {
     return plan_host_staging(args, signature, count).retained_bytes;
+}
+
+extern "C" int probe_callable_heap_impl(
+    int32_t worker_count, uint64_t callable_content_hash, const ChipStorageTaskArgs *orch_args,
+    void *host_orch_func_ptr, const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout,
+    SimplerHeapProbeReport *out
+) {
+    simpler::hbg::HeapProbeArchConfig cfg{};
+    cfg.require_device_signature = true;
+    cfg.use_bind_plan_options = true;
+    cfg.required_heap_align_fn = [](uint64_t bytes) {
+        return required_heap_span(bytes);
+    };
+    cfg.log_fatal_fn = [](int32_t orch_error, int32_t status, bool application_fatal) {
+        LOG_RUNTIME_FAILURE_WITH_SOURCE(orch_error, SIMPLER_ERROR_NONE, status, application_fatal);
+    };
+    return simpler::hbg::probe_callable_heap_with_layout<HostOrchEntryPoints>(
+        worker_count, PLATFORM_CORES_PER_BLOCKDIM, callable_content_hash, orch_args, host_orch_func_ptr, signature,
+        sig_count, worker_layout, PLATFORM_AIC_CORES_PER_BLOCKDIM, PLATFORM_AIV_CORES_PER_BLOCKDIM, cfg, out
+    );
 }
 
 /**

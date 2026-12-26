@@ -854,7 +854,9 @@ entry at initialization, including those a backend ignores. A nonzero task
 window must be a power of two from 4 through `INT32_MAX`. A nonzero heap must
 be at least 1,024 bytes and a nonzero dependency pool must be from 4 through
 `INT32_MAX`. Backends may impose additional limits. Later edits to the Python
-object leave that worker unchanged. Create a new worker to change its settings.
+object leave that worker unchanged. Create a new worker to change its settings,
+except that A2/A3, A5, and A6 HBG allow adjusting the GM heap capacity before the
+first run commits the pool via `Worker.set_heap_capacity`.
 
 The root passes these settings to every chip in the tree, including remote
 L2 Workers launched by Direct MPI.
@@ -862,8 +864,47 @@ L2 Workers launched by Direct MPI.
 | Runtime | Task window | Heap | Dependency pool |
 | ------- | ----------- | ---- | --------------- |
 | TMR | `ring_task_window` per ring | `ring_heap` bytes per ring | `ring_dep_pool` per ring |
-| HBG on A2/A3 and A5 | `ring_task_window[0]` | `ring_heap[0]` bytes, default 256 MiB | Ignored |
+| HBG on A2/A3, A5, and A6 | `ring_task_window[0]` | `ring_heap[0]` bytes, default 256 MiB (may be resized before the first run via `Worker.set_heap_capacity`) | Ignored |
 | HBG on WSE | `ring_task_window[0]` | Measured from the graph | Ignored |
+
+## HBG Heap Sizing (`Worker.supports_heap_sizing`, `Worker.probe_heap`, `Worker.set_heap_capacity`, `HeapProbeReport`)
+
+On `host_build_graph` runtimes (`a2a3`, `a2a3sim`, `a5`, `a5sim`, and `a6`), the GM heap pool is
+lazily allocated on the first run and then remains fixed for the lifetime of the worker context.
+Before that first run, callers can check capability via `worker.supports_heap_sizing`, measure the
+exact host-planned heap demand of a registered chip callable without allocating or committing the
+device heap, and apply the measured capacity (any value in `[1024, 1 << 60]` bytes, not limited to
+powers of two):
+
+```python
+if worker.supports_heap_sizing:
+    report = worker.probe_heap(handle, args)
+    worker.set_heap_capacity(report.required_heap_bytes)
+```
+
+- `Worker.supports_heap_sizing -> bool`: returns `True` when this initialized, non-closed L2 or
+  local L3 worker runs an HBG runtime that supports host-only heap probing and pre-commit sizing,
+  and `False` otherwise (uninitialized/closed workers, TMR, WSE, L4, or Direct MPI L3).
+- `Worker.probe_heap(callable, args=None, *, worker_id=0) -> HeapProbeReport`: runs host-only
+  orchestration and heap planning on an idle L2 or local L3 chip worker without staging H2D
+  inputs, allocating/committing the GM heap pool, or launching device execution (on L3, probing
+  an unprepared callable triggers one-time callable registration on the target chip child; when
+  an L3 worker uses custom non-zero child IDs, pass `worker_id` explicitly).
+  Accepts either `TaskArgs` (or `None`) or `ChipStorageTaskArgs` (allowing `addr=0` shape-only
+  `DEVICE` placeholders alongside live `HOST/NONE` metadata tensors; caller host memory is
+  never mutated).
+- `Worker.set_heap_capacity(heap_bytes, worker_id=None) -> None`: updates the configured HBG
+  GM heap capacity on an idle L2 worker or on one/all local L3 chip children before the first
+  run commits the pool. When `worker_id=None` on a multi-chip L3 worker, updates are applied
+  serially per chip; if a later chip rejects the update (for example, because its pool is
+  already committed), earlier uncommitted chips keep the updated capacity. Raises `RuntimeError`
+  once committed or while a run is active, `TypeError` for non-integer or `bool` values,
+  `ValueError` if out of range, and `NotImplementedError` on runtimes without pre-commit sizing.
+- Low-level `ChipWorker` exposes the matching `ChipWorker.supports_heap_sizing`,
+  `ChipWorker.probe_heap(handle, args=None)`, and `ChipWorker.set_heap_capacity(heap_bytes)`
+  entries directly on a single chip worker.
+- `HeapProbeReport` fields: `required_heap_bytes`, `planned_heap_bytes`, `raw_heap_bytes`,
+  `configured_heap_bytes`, `committed_heap_bytes`, `total_tasks`, `fell_back_to_raw`.
 
 ## `CallConfig`
 

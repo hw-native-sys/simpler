@@ -2084,6 +2084,17 @@ int32_t ChipRunLane::with_callable_addition(const std::function<int32_t()> &oper
     return operation();
 }
 
+void ChipRunLane::with_idle_control(const std::function<void()> &operation) {
+    state_->validate_process();
+    std::lock_guard<std::mutex> lock(state_->mu);
+    if (state_->worker == nullptr) throw std::runtime_error("chip run lane is closed");
+    state_->require_usable();
+    if (!state_->fifo.empty() || !state_->completed.empty()) {
+        throw std::runtime_error("chip run lane has active or unfinalized runs");
+    }
+    operation();
+}
+
 std::pair<int, bool> ChipRunLane::observe_framework_submissions() {
     state_->validate_process();
     std::lock_guard<std::mutex> lock(state_->mu);

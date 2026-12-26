@@ -98,6 +98,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _mailbox_store_u64,
     _MpiDirectTransportHub,
     _publish_staged_and_wait_activate,
+    _read_args_from_bytes,
     _read_control_copy_request,
     _read_group_member,
     _region_vmm_granularity,
@@ -110,6 +111,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _worker_host_mapped_region_import_onboard,
     _worker_host_mapped_region_import_sim,
     _worker_host_mapped_region_peek_cleanup_error,
+    _write_args_to_bytes,
     _WseCallArgumentSnapshot,
     get_element_size,
     read_args_from_blob,
@@ -338,6 +340,7 @@ from .orchestrator import (
     _callback_frame_for,
     _callback_run,
     _check_domain_initializer_context,
+    _reject_remote_sidecar_args,
     direct_control,
 )
 from .remote_l3_protocol import DIRECT_MPI_TRANSPORT_PROFILE
@@ -364,6 +367,7 @@ from .task_interface import (
     CallConfig,
     ChipCallable,
     ChipDomainContext,
+    ChipStorageTaskArgs,
     CommBufferSpec,
     CommDomainHandle,
     CommMarkerCleanupError,
@@ -374,6 +378,7 @@ from .task_interface import (
     GlobalCommDomainHandle,
     GlobalCommDomainView,
     GroupTaskArgs,
+    HeapProbeReport,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
@@ -396,6 +401,7 @@ from .task_interface import (
     _require_data_args,
     _required_remote_access_for_tag,
     _start_host_log_writer,
+    _validate_heap_capacity_bytes,
     _validate_host_control_access,
     _Worker,
     mailbox_size,
@@ -461,6 +467,7 @@ _PIPELINE_LEASE_FMT = struct.Struct("=IIQ")
 _CHIP_STARTUP_FMT = struct.Struct("=I4xQ")
 assert _CHIP_STARTUP_FMT.size == _PIPELINE_LEASE_FMT.size
 _CHIP_FIXED_MEMORY_WINDOWS = 1
+_CHIP_HEAP_SIZING = 2
 _OFF_PIPELINE_LEASE = (_OFF_CONFIG + _CFG_FMT.size + 7) & ~7
 _OFF_ARGS = (_OFF_PIPELINE_LEASE + _PIPELINE_LEASE_FMT.size + 7) & ~7
 assert _OFF_ARGS % 8 == 0, "_OFF_ARGS must be 8-aligned for Tensor.data"
@@ -882,6 +889,23 @@ _CTRL_FIXED_MEMORY_WINDOW = 31
 # Chip-child command 32 belongs to Global CommDomain unmapping.
 _CTRL_WSE_GM_RANGE = 33
 _CTRL_OP_NAMES[_CTRL_WSE_GM_RANGE] = "wse_gm_range"
+_CTRL_SET_HEAP_CAPACITY = 34
+_CTRL_OP_NAMES[_CTRL_SET_HEAP_CAPACITY] = "set_heap_capacity"
+_CTRL_PROBE_HEAP = 35
+_CTRL_OP_NAMES[_CTRL_PROBE_HEAP] = "probe_heap"
+_HEAP_CTRL_OK = 0
+_HEAP_CTRL_UNSUPPORTED = 1
+_HEAP_CTRL_INVALID_ARGUMENT = 2
+_HEAP_CTRL_INVALID_STATE = 3
+_HEAP_CTRL_MSG_BYTES = 256
+_SET_HEAP_CAPACITY_FRAME = struct.Struct(f"<qQI{_HEAP_CTRL_MSG_BYTES}s")
+_PROBE_HEAP_REQ_HEADER = struct.Struct("<qI32sIII")
+_PROBE_HEAP_REPLY_OK = struct.Struct("<qQQQQQiI")
+_PROBE_HEAP_REPLY_ERR = struct.Struct(f"<qI{_HEAP_CTRL_MSG_BYTES}s")
+_PROBE_HEAP_MIN_PAYLOAD_BYTES = max(_PROBE_HEAP_REQ_HEADER.size, _PROBE_HEAP_REPLY_OK.size, _PROBE_HEAP_REPLY_ERR.size)
+_PROBE_INLINE_ENTRY = struct.Struct("<IQI")
+_PROBE_INLINE_FLAG_ZERO_FILL = 1
+_PROBE_INLINE_MAX_BYTES = 16 * 1024 * 1024
 _WSE_GM_FRAME = struct.Struct("<QIIQQQQ")
 assert _WSE_GM_FRAME.size == 48
 _CTRL_OP_NAMES[_CTRL_FIXED_MEMORY_WINDOW] = "fixed_memory_window"
@@ -1092,10 +1116,12 @@ class _SharedExclusiveLock:
     "no run may be admitted while I run" — a property of the worker. Two such
     commands on different chips do not need to exclude *each other*, and making
     them do so serializes every mailbox round-trip in the tree behind one
-    mutex. Admission takes this exclusively, control takes it shared.
+    mutex. L3+ admission and exclusive controls (buffer/device-memory release,
+    heap probe, pre-commit heap sizing) take this exclusively; shared controls
+    and L2 reservation publication take it shared.
 
-    Writer-preferring: once a submit is waiting, new shared holders queue behind
-    it, so a stream of control commands cannot starve admission.
+    Writer-preferring: once an exclusive caller is waiting, new shared holders
+    queue behind it, so a stream of shared holders cannot starve exclusive work.
     """
 
     def __init__(self) -> None:
@@ -2881,6 +2907,235 @@ def _ctrl_payload(buf: memoryview, *, what: str) -> Iterator[memoryview]:
             yield payload
 
 
+def _encode_heap_ctrl_msg(exc: BaseException) -> tuple[int, bytes]:
+    raw = str(exc).encode("utf-8", "replace")[:_HEAP_CTRL_MSG_BYTES]
+    return len(raw), raw.ljust(_HEAP_CTRL_MSG_BYTES, b"\x00")
+
+
+def _raise_heap_ctrl_error(
+    status: int, raw_msg: bytes, msg_len: int, *, api: str, worker_id: int | None = None
+) -> NoReturn:
+    msg = raw_msg[: min(int(msg_len), len(raw_msg))].decode("utf-8", "replace") or f"{api} failed"
+    if worker_id is not None and f"worker_id={worker_id}" not in msg:
+        msg = f"worker_id={worker_id}: {msg}"
+    if status == _HEAP_CTRL_UNSUPPORTED:
+        raise NotImplementedError(msg)
+    if status == _HEAP_CTRL_INVALID_ARGUMENT:
+        raise ValueError(msg)
+    raise RuntimeError(msg)
+
+
+def _pack_probe_chip_args(args: ChipStorageTaskArgs, target: ChipCallable | None = None) -> tuple[bytes, bytes]:
+    sanitized = ChipStorageTaskArgs._from_bytes(args._to_bytes())
+    inline_chunks: list[bytes] = []
+    host_none_regions: list[tuple[int, int, ArgDirection]] = []
+    total_inline = 0
+    for i in range(sanitized.tensor_count()):
+        t = sanitized.tensor(i)
+        transfer = sanitized.transfer(i)
+        if t.address_space == AddressSpace.HOST and transfer == TensorTransfer.NONE:
+            direction = target.sig(i) if target is not None and i < target.sig_count else None
+            if direction not in (ArgDirection.IN, ArgDirection.OUT, ArgDirection.INOUT):
+                raise ValueError(f"probe_heap: HOST/NONE tensor {i} requires a declared argument direction")
+            shapes = tuple(int(dim) for dim in t.shapes)
+            strides = tuple(int(st) for st in t.strides)
+            if not shapes:
+                raise ValueError(f"probe_heap: HOST/NONE tensor {i} must have at least one dimension")
+            is_empty = any(dim == 0 for dim in shapes)
+            nbytes = int(t._buffer_size)
+            addr = int(t.data)
+            elem = int(get_element_size(t.dtype))
+            if elem <= 0 or int(t.start_offset) > nbytes // elem:
+                raise ValueError(f"probe_heap: HOST/NONE tensor {i} start_offset exceeds backing buffer")
+            if not is_empty:
+                if any(st == 0 for st in strides):
+                    raise ValueError(f"probe_heap: HOST/NONE tensor {i} has zero stride")
+                extent_elems = 1 + sum((dim - 1) * st for dim, st in zip(shapes, strides))
+                if extent_elems > nbytes // elem - int(t.start_offset) or addr == 0 or nbytes > ((1 << 64) - 1) - addr:
+                    raise ValueError(
+                        f"probe_heap: HOST/NONE tensor {i} view exceeds backing buffer or has null address"
+                    )
+                base = addr + int(t.start_offset) * elem
+                span = extent_elems * elem
+                for other_base, other_end, other_dir in host_none_regions:
+                    if (
+                        base < other_end
+                        and other_base < base + span
+                        and (direction != ArgDirection.IN or other_dir != ArgDirection.IN)
+                    ):
+                        raise ValueError(f"probe_heap: HOST/NONE tensor {i} overlaps another HOST/NONE buffer")
+                host_none_regions.append((base, base + span, direction))
+                if total_inline + span > _PROBE_INLINE_MAX_BYTES:
+                    raise ValueError(
+                        f"probe_heap: total inline HOST/NONE metadata exceeds {_PROBE_INLINE_MAX_BYTES} bytes"
+                    )
+                if direction == ArgDirection.OUT:
+                    inline_chunks.append(_PROBE_INLINE_ENTRY.pack(i, span, _PROBE_INLINE_FLAG_ZERO_FILL))
+                else:
+                    raw = ctypes.string_at(base, span)
+                    inline_chunks.append(_PROBE_INLINE_ENTRY.pack(i, span, 0))
+                    inline_chunks.append(raw)
+                total_inline += span
+                sanitized._set_tensor_view_backing(i, 0, span, 0)
+            else:
+                sanitized._set_tensor_data_addr(i, 0)
+        # Keep HOST/H2D parent addresses intact in the descriptor so the chip
+        # child's validate_program_tensor_transfers performs the exact same
+        # overlapping-writer interval check; prepare_probe_device_args never
+        # dereferences HOST/H2D pointers and immediately replaces them with
+        # synthetic device addresses below HEAP_VIRTUAL_BASE (or 0 if empty).
+    return sanitized._to_bytes(), b"".join(inline_chunks)
+
+
+def _handle_ctrl_set_heap_capacity(cw: _ChipWorker, payload: memoryview) -> None:
+    if len(payload) != _SET_HEAP_CAPACITY_FRAME.size:
+        raise ValueError("invalid set_heap_capacity control payload size")
+    _, heap_bytes, _, _ = _SET_HEAP_CAPACITY_FRAME.unpack_from(payload, 0)
+    try:
+        cw.set_heap_capacity(int(heap_bytes))
+    except NotImplementedError as exc:
+        mlen, mbuf = _encode_heap_ctrl_msg(exc)
+        _SET_HEAP_CAPACITY_FRAME.pack_into(payload, 0, _HEAP_CTRL_UNSUPPORTED, 0, mlen, mbuf)
+    except ValueError as exc:
+        mlen, mbuf = _encode_heap_ctrl_msg(exc)
+        _SET_HEAP_CAPACITY_FRAME.pack_into(payload, 0, _HEAP_CTRL_INVALID_ARGUMENT, 0, mlen, mbuf)
+    except RuntimeError as exc:
+        mlen, mbuf = _encode_heap_ctrl_msg(exc)
+        _SET_HEAP_CAPACITY_FRAME.pack_into(payload, 0, _HEAP_CTRL_INVALID_STATE, 0, mlen, mbuf)
+    else:
+        _SET_HEAP_CAPACITY_FRAME.pack_into(payload, 0, _HEAP_CTRL_OK, 0, 0, b"")
+
+
+def _collect_expected_probe_host_none(chip_args: ChipStorageTaskArgs) -> set[int]:
+    non_empty_host_none: set[int] = set()
+    for i in range(chip_args.tensor_count()):
+        t = chip_args.tensor(i)
+        if t.address_space != AddressSpace.HOST or chip_args.transfer(i) != TensorTransfer.NONE:
+            continue
+        if int(t.data) != 0:
+            raise ValueError(f"probe_heap: HOST/NONE tensor {i} must carry addr=0 before inline payload patching")
+        shapes = tuple(int(dim) for dim in t.shapes)
+        if shapes and all(dim != 0 for dim in shapes):
+            non_empty_host_none.add(i)
+    return non_empty_host_none
+
+
+def _unpack_probe_chip_args(
+    body_bytes: bytes, inline_bytes: bytes
+) -> tuple[ChipStorageTaskArgs, list[ctypes.Array[ctypes.c_ubyte]]]:
+    chip_args = ChipStorageTaskArgs._from_bytes(body_bytes)
+    non_empty_host_none = _collect_expected_probe_host_none(chip_args)
+    retained_host_bufs: list[ctypes.Array[ctypes.c_ubyte]] = []
+    seen_indices: set[int] = set()
+    pos = 0
+    total_inline = 0
+    while pos < len(inline_bytes):
+        if pos + _PROBE_INLINE_ENTRY.size > len(inline_bytes):
+            raise ValueError("probe_heap inline host metadata truncated")
+        tensor_idx, nbytes, flags = _PROBE_INLINE_ENTRY.unpack_from(inline_bytes, pos)
+        pos += _PROBE_INLINE_ENTRY.size
+        if tensor_idx >= chip_args.tensor_count():
+            raise ValueError(f"probe_heap inline host metadata tensor index out of range: {tensor_idx}")
+        if tensor_idx in seen_indices:
+            raise ValueError(f"probe_heap inline host metadata duplicate tensor index: {tensor_idx}")
+        seen_indices.add(tensor_idx)
+        target_tensor = chip_args.tensor(int(tensor_idx))
+        if (
+            target_tensor.address_space != AddressSpace.HOST
+            or chip_args.transfer(int(tensor_idx)) != TensorTransfer.NONE
+        ):
+            raise ValueError(f"probe_heap inline host metadata tensor {tensor_idx} is not HOST/NONE")
+        if int(tensor_idx) not in non_empty_host_none:
+            raise ValueError(f"probe_heap inline host metadata tensor {tensor_idx} is an empty HOST/NONE tensor")
+        if nbytes == 0 or int(target_tensor.start_offset) != 0 or nbytes != int(target_tensor._buffer_size):
+            raise ValueError(f"probe_heap inline host metadata size mismatch on tensor {tensor_idx}")
+        if flags not in (0, _PROBE_INLINE_FLAG_ZERO_FILL):
+            raise ValueError(f"probe_heap inline host metadata has unknown flags {flags}")
+        if total_inline + nbytes > _PROBE_INLINE_MAX_BYTES:
+            raise ValueError(f"probe_heap: total inline HOST/NONE metadata exceeds {_PROBE_INLINE_MAX_BYTES} bytes")
+        total_inline += nbytes
+        if flags & _PROBE_INLINE_FLAG_ZERO_FILL:
+            cbuf = (ctypes.c_ubyte * nbytes)()
+        else:
+            if pos + nbytes > len(inline_bytes):
+                raise ValueError("probe_heap inline host metadata body truncated")
+            cbuf = (ctypes.c_ubyte * nbytes).from_buffer_copy(inline_bytes[pos : pos + nbytes])
+            pos += nbytes
+        chip_args._set_tensor_data_addr(int(tensor_idx), ctypes.addressof(cbuf))
+        retained_host_bufs.append(cbuf)
+    missing_inline = non_empty_host_none - seen_indices
+    if missing_inline:
+        raise ValueError(f"probe_heap: missing inline host payload for HOST/NONE tensor(s) {sorted(missing_inline)}")
+    return chip_args, retained_host_bufs
+
+
+def _handle_ctrl_probe_heap(
+    cw: _ChipWorker,
+    payload: memoryview,
+    *,
+    identity_table: dict[bytes, int],
+    registry: dict[int, ChipCallable],
+    prepared: set[int],
+    import_context: ImportContext,
+    device_id: int,
+) -> None:
+    if len(payload) < _PROBE_HEAP_MIN_PAYLOAD_BYTES:
+        raise ValueError("invalid probe_heap control payload size")
+    _, mode, digest, body_len, inline_len, _ = _PROBE_HEAP_REQ_HEADER.unpack_from(payload, 0)
+    body_start = _PROBE_HEAP_REQ_HEADER.size
+    inline_start = body_start + body_len
+    if inline_start + inline_len > len(payload):
+        raise ValueError("probe_heap control payload truncated")
+    body_bytes = bytes(payload[body_start:inline_start])
+    inline_bytes = bytes(payload[inline_start : inline_start + inline_len])
+    probe_registry: ImportRegistry | None = None
+    try:
+        if not cw.supports_heap_sizing:
+            raise NotImplementedError("probe_heap is not supported by this runtime")
+        cid = identity_table.get(digest)
+        if cid is None:
+            raise ValueError(f"probe_heap chip={device_id}: callable hash {_format_digest(digest)} not registered")
+        retained_host_bufs: list[ctypes.Array[ctypes.c_ubyte]] = []
+        if mode == 0:
+            task_args = _read_args_from_bytes(body_bytes)
+            if task_args._has_map():
+                raise ValueError("probe_heap does not support MAP tensors")
+            _validate_host_control_access(registry.get(int(cid)), task_args)
+            probe_registry = ImportRegistry(import_context)
+            chip_args = _materialize_chip_task_args(task_args, probe_registry)
+        elif mode == 1:
+            chip_args, retained_host_bufs = _unpack_probe_chip_args(body_bytes, inline_bytes)
+        else:
+            raise ValueError(f"probe_heap: unknown argument mode {mode}")
+        _ensure_prepared(cw, registry, prepared, int(cid), device_id=device_id)
+        report = cw.probe_heap(int(cid), chip_args)
+    except NotImplementedError as exc:
+        mlen, mbuf = _encode_heap_ctrl_msg(exc)
+        _PROBE_HEAP_REPLY_ERR.pack_into(payload, 0, _HEAP_CTRL_UNSUPPORTED, mlen, mbuf)
+    except ValueError as exc:
+        mlen, mbuf = _encode_heap_ctrl_msg(exc)
+        _PROBE_HEAP_REPLY_ERR.pack_into(payload, 0, _HEAP_CTRL_INVALID_ARGUMENT, mlen, mbuf)
+    except RuntimeError as exc:
+        mlen, mbuf = _encode_heap_ctrl_msg(exc)
+        _PROBE_HEAP_REPLY_ERR.pack_into(payload, 0, _HEAP_CTRL_INVALID_STATE, mlen, mbuf)
+    else:
+        _PROBE_HEAP_REPLY_OK.pack_into(
+            payload,
+            0,
+            _HEAP_CTRL_OK,
+            report.required_heap_bytes,
+            report.planned_heap_bytes,
+            report.raw_heap_bytes,
+            report.configured_heap_bytes,
+            report.committed_heap_bytes,
+            report.total_tasks,
+            1 if report.fell_back_to_raw else 0,
+        )
+    finally:
+        if probe_registry is not None:
+            probe_registry.close()
+
+
 def _ccu_control_requires_idle(buf: memoryview) -> bool:
     try:
         with _ctrl_payload(buf, what="CCU domain") as payload:
@@ -3420,15 +3675,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     if provider_region_store is None:
         raise RuntimeError(f"chip_process dev={device_id}: ProviderRegionStore is required before INIT_READY")
     provider_transaction_table = ProviderTransactionTable()
-    import_registry = ImportRegistry(
-        ImportContext(
-            deployment=DEVICE_AICPU,
-            device_owner_instance_id=owner_instance_id,
-            fork_inherited=fork_inherited,
-            shared_heap_files=shared_heap_files,
-            mailbox=True,
-        ),
+    import_context = ImportContext(
+        deployment=DEVICE_AICPU,
+        device_owner_instance_id=owner_instance_id,
+        fork_inherited=fork_inherited,
+        shared_heap_files=shared_heap_files,
+        mailbox=True,
     )
+    import_registry = ImportRegistry(import_context)
     if chip_count >= 1 and chip_rank is not None and _supports_local_host_mappings(chip_platform, chip_runtime):
         import_registry.host_mappings = ChildHostMappings(
             cw,
@@ -3738,6 +3992,20 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             elif sub_cmd == _CTRL_DEVICE_MEMORY_INFO:
                 info = cw.device_memory_info()
                 _DEVICE_MEMORY_INFO.pack_into(buf, _CTRL_OFF_RESULT, info.free_bytes, info.total_bytes)
+            elif sub_cmd == _CTRL_SET_HEAP_CAPACITY:
+                with _ctrl_payload(buf, what="set_heap_capacity") as payload:
+                    _handle_ctrl_set_heap_capacity(cw, payload)
+            elif sub_cmd == _CTRL_PROBE_HEAP:
+                with _ctrl_payload(buf, what="probe_heap") as payload:
+                    _handle_ctrl_probe_heap(
+                        cw,
+                        payload,
+                        identity_table=identity_table,
+                        registry=registry,
+                        prepared=prepared,
+                        import_context=import_context,
+                        device_id=device_id,
+                    )
             elif sub_cmd == _CTRL_DFX_FLUSH:
                 # Synchronous in the serve loop. The parent only issues this
                 # with no run outstanding, so no task frame is staged behind it
@@ -4501,7 +4769,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     break
                 if control_state == _CONTROL_REQUEST:
                     sub_cmd = struct.unpack_from("Q", buf, _OFF_CALLABLE)[0]
-                    registry_control = sub_cmd in (_CTRL_PREPARE, _CTRL_REGISTER, _CTRL_UNREGISTER, _CTRL_HOST_DDR)
+                    registry_control = sub_cmd in (
+                        _CTRL_PREPARE,
+                        _CTRL_REGISTER,
+                        _CTRL_UNREGISTER,
+                        _CTRL_HOST_DDR,
+                        _CTRL_SET_HEAP_CAPACITY,
+                        _CTRL_PROBE_HEAP,
+                    )
                     if sub_cmd == _CTRL_CCU_DOMAIN:
                         if ccu_control_requires_idle is None:
                             ccu_control_requires_idle = _ccu_control_requires_idle(buf)
@@ -4927,7 +5202,11 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     # child to reach _INIT_READY before dispatching the first task, so the
     # per-rank host-side stream sync budget only covers actual op execution
     # rather than absorbing peer-rank init skew.
-    capabilities = _CHIP_FIXED_MEMORY_WINDOWS if getattr(cw, "has_fixed_memory_windows", False) is True else 0
+    capabilities = 0
+    if getattr(cw, "has_fixed_memory_windows", False) is True:
+        capabilities |= _CHIP_FIXED_MEMORY_WINDOWS
+    if getattr(cw, "supports_heap_sizing", False) is True:
+        capabilities |= _CHIP_HEAP_SIZING
     _CHIP_STARTUP_FMT.pack_into(buf, _OFF_PIPELINE_LEASE, granted_sets, capabilities)
     _mailbox_store_i32(state_addr, _INIT_READY)
     sys.stderr.write(f"[chip_process pid={os.getpid()} dev={device_id}] ready\n")
@@ -6931,6 +7210,8 @@ class Worker:
         self._framework_observation_roots: dict[tuple[int, int, int, int], tuple[object, Callable[[], int]]] = {}
         self._framework_observation_error: BaseException | None = None
         self._chip_run_callable_ids: dict[int, int] = {}
+        self._active_probe_callable_ids: dict[int, int] = {}
+        self._active_probe_digests: dict[bytes, int] = {}
         self._chip_run_seq: int = 0
         # Mirrors _chip_runs' own lifecycle so release_buffer() sees the actual
         # L2 argument identities, which live outside the L3 orchestration resources.
@@ -8789,11 +9070,14 @@ class Worker:
                 grant = self._scoped_handles[token]
                 if grant.scope is not scope:
                     raise ValueError("only the original registration scope can unregister this handle")
-                if any(
-                    token in run._resources.callable_handle_ids
-                    for run in itertools.chain(self._accepted_run_handles, self._abandoned_run_handles)
+                if (
+                    any(
+                        token in run._resources.callable_handle_ids
+                        for run in itertools.chain(self._accepted_run_handles, self._abandoned_run_handles)
+                    )
+                    or self._active_probe_digests.get(state.digest, 0) > 0
                 ):
-                    raise RuntimeError("Worker.unregister: callable is referenced by an unretired run")
+                    raise RuntimeError("Worker.unregister: callable is referenced by an unretired run or active probe")
                 if pending:
                     # Purely forwarded programs all have slot -1, so fence the release by digest.
                     self._pending_unregister_hashids.add(state.digest)
@@ -9025,8 +9309,10 @@ class Worker:
                 raise TypeError("Worker.unregister expects a CallableHandle returned by Worker.register")
             with self._callable_transaction_lock(handle_or_slot.digest), self._registry_lock:
                 _, _, state = self._coerce_handle_state(handle_or_slot)
+                cid = state.slot_id
+                if self._active_probe_callable_ids.get(cid, 0) > 0:
+                    raise RuntimeError("Worker.unregister: callable is referenced by an active probe")
                 if state.ref_count == 1:
-                    cid = state.slot_id
                     if cid in self._chip_run_callable_ids.values():
                         raise RuntimeError("Worker.unregister: callable is referenced by an unretired L2 use")
                     assert self._chip_worker is not None
@@ -9661,7 +9947,11 @@ class Worker:
             # documented in issue #897.  A chip that fails or dies during init
             # raises here rather than spinning forever.
             self._await_children_ready(self._chip_shms, self._chip_pids, "chip", deadline)
-            self._chip_run_resource_set_counts, self._fixed_memory_chips = self._read_chip_startup_grants()
+            (
+                self._chip_run_resource_set_counts,
+                self._fixed_memory_chips,
+                self._heap_sizing_chips,
+            ) = self._read_chip_startup_grants()
 
         # Fork next-level Worker children (L4+ with Worker children).
         # Each child process eagerly inits the inner Worker, which forks its own
@@ -13575,6 +13865,7 @@ class Worker:
         self._fixed_by_window: dict[CanonicalIdentity, set[CanonicalIdentity]] = {}
         self._run_local_allocations: dict[CanonicalIdentity, _FixedPlacement] = {}
         self._fixed_memory_chips: set[int] = set()
+        self._heap_sizing_chips: set[int] = set()
         self._gm_source_references: dict = {}
         self._vmm_buffers: dict[CanonicalIdentity, _buffer_export._AllocationInfo] = {}
         self._buffer_exports: dict[int, _buffer_export._ExportLease] = {}
@@ -13669,11 +13960,11 @@ class Worker:
                     raise primary from cleanup
             raise
 
-    def _attach_source_buffers_locked(self, args: Any) -> tuple[CanonicalIdentity, ...]:
+    def _attach_source_buffers_locked(self, args: Any, *, api: str = "submit") -> tuple[CanonicalIdentity, ...]:
         """Reserve source uses and install consumer snapshots under the chip/provenance locks."""
         source = self._device_buffer_source
         if source is None:
-            self._child_prov_check_dispatch_locked(args, 0, api="submit")
+            self._child_prov_check_dispatch_locked(args, 0, api=api)
             return ()
         for identity in tuple(self._source_attachments):
             if not source.live(identity):
@@ -13693,7 +13984,7 @@ class Worker:
                 self._source_attachments.add(buffer.identity)
                 added.append(buffer.identity)
                 self._record_device_alloc(buffer)
-            self._child_prov_check_dispatch_locked(args, 0, api="submit")
+            self._child_prov_check_dispatch_locked(args, 0, api=api)
         except BaseException:
             for identity in added:
                 self._drop_device_alloc(identity)
@@ -15375,6 +15666,275 @@ class Worker:
             assert self._orch is not None
             return self._orch.device_memory_info(requested)
 
+    def set_heap_capacity(
+        self,
+        heap_bytes: int,
+        worker_id: int | WorkerTopology | None = None,
+    ) -> None:
+        """Configure the HBG GM heap capacity before the first run commits the pool.
+
+        On level-2 workers, *worker_id* may be ``None`` or ``0``. On local level-3
+        workers, ``worker_id=None`` updates every chip child, while an explicit
+        *worker_id* updates only that chip child. Raises ``RuntimeError`` once the
+        target chip's heap pool has been committed or while any run is in flight,
+        ``ValueError`` if *heap_bytes* is outside the valid HBG range, and
+        ``NotImplementedError`` on runtimes that do not support pre-commit heap sizing.
+        """
+        if threading.get_ident() in self._run_finalization_depth:
+            raise RuntimeError("Worker.set_heap_capacity: cannot be called from within run finalization")
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("Worker.set_heap_capacity: cannot be called from inside a graph callback")
+        with self._operation_lease("set_heap_capacity"), self._control_reservation("set_heap_capacity", exclusive=True):
+            self._require_hbg_heap_control_supported("set_heap_capacity")
+            capacity = _validate_heap_capacity_bytes(heap_bytes, api="Worker.set_heap_capacity")
+            if self.level == 2:
+                if worker_id is not None:
+                    self._next_level_slot(worker_id)
+                if self._device_buffer_source is not None:
+                    self._device_buffer_source._check_context()
+                with self._registry_lock:
+                    if self._chip_run_touched_identities or self._chip_runs:
+                        raise RuntimeError("Worker.set_heap_capacity: an L2 run is still in flight")
+                assert self._chip_worker is not None
+                self._chip_worker.set_heap_capacity(capacity)
+                return
+            if worker_id is None:
+                slots = list(range(len(self._chip_shms)))
+            else:
+                slot = self._next_level_slot(worker_id)
+                self._check_chip_worker_id(slot)
+                slots = [slot]
+            assert self._worker is not None
+            req = _SET_HEAP_CAPACITY_FRAME.pack(_HEAP_CTRL_OK, capacity, 0, b"")
+            for slot in slots:
+                reply = self._worker.control_payload(
+                    WorkerType.NEXT_LEVEL,
+                    slot,
+                    _CTRL_SET_HEAP_CAPACITY,
+                    req,
+                    self._py_control_timeout_s,
+                )
+                status, _, msg_len, raw_msg = _SET_HEAP_CAPACITY_FRAME.unpack(reply)
+                if status != _HEAP_CTRL_OK:
+                    _raise_heap_ctrl_error(
+                        status, raw_msg, msg_len, api="set_heap_capacity", worker_id=self._next_level_id(slot)
+                    )
+
+    @property
+    def supports_heap_sizing(self) -> bool:
+        """Whether this initialized worker supports host-only HBG heap probing and pre-commit sizing."""
+        with self._hierarchical_start_cv:
+            if self._lifecycle is not _Lifecycle.READY:
+                return False
+            if self.level == 2:
+                return self._chip_worker is not None and self._chip_worker.supports_heap_sizing
+            if self.level == 3 and self._chip_shms and not self._mpi_direct_worker_ids:
+                return len(self._heap_sizing_chips) == len(self._chip_shms)
+            return False
+
+    def _require_hbg_heap_control_supported(self, api: str) -> None:
+        if self.level == 2:
+            if self._chip_worker is None or not self._chip_worker.supports_heap_sizing:
+                raise NotImplementedError(f"{api} is not supported by this runtime")
+            return
+        if self.level == 3 and self._chip_shms and not self._mpi_direct_worker_ids:
+            if len(self._heap_sizing_chips) != len(self._chip_shms):
+                raise NotImplementedError(f"{api} is not supported by this runtime")
+            return
+        raise NotImplementedError(f"{api} is only supported on L2 and local L3 chip workers")
+
+    def probe_heap(
+        self,
+        callable: CallableHandle,
+        args: TaskArgs | ChipStorageTaskArgs | None = None,
+        *,
+        worker_id: int | WorkerTopology = 0,
+    ) -> HeapProbeReport:
+        """Run host-only HBG orchestration and heap planning without allocating or committing the device heap.
+
+        Accepts either address-free ``TaskArgs`` (or ``None``) or materialized
+        ``ChipStorageTaskArgs``. For zero-allocation sizing before allocating
+        device tensors, callers may pass ``ChipStorageTaskArgs`` with ``addr=0``
+        on ``DEVICE`` tensors alongside real ``HOST/NONE`` control metadata.
+        """
+        if threading.get_ident() in self._run_finalization_depth:
+            raise RuntimeError("Worker.probe_heap: cannot be called from within run finalization")
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("Worker.probe_heap: cannot be called from inside a graph callback")
+        with self._operation_lease("probe_heap"), self._control_reservation("probe_heap", exclusive=True):
+            self._require_hbg_heap_control_supported("probe_heap")
+            if self.level == 2:
+                return self._probe_heap_l2(callable, args, worker_id)
+            return self._probe_heap_l3(callable, args, worker_id)
+
+    def _validate_probe_host_buffers_locked(self, task_args: TaskArgs) -> None:
+        for i in range(task_args.tensor_count()):
+            descriptor = task_args.tensor(i).buffer
+            if descriptor.address_space != AddressSpace.HOST:
+                continue
+            identity = descriptor.identity
+            if bytes(identity.owner_instance_id) != self._owner_instance_id:
+                continue
+            owner = self._buffers.get(identity)
+            if owner is not None:
+                if not owner.closed and owner.to_descriptor() == descriptor:
+                    continue
+            elif self._orch is not None and self._orch._local_heap_address(descriptor) is not None:
+                continue
+            raise ValueError(f"Worker.probe_heap: tensor {i} references a released or changed Host buffer")
+
+    def _prepare_probe_task_args(self, args: TaskArgs | None, target: ChipCallable | None) -> TaskArgs:
+        task_args = TaskArgs() if args is None else args
+        _require_data_args(task_args)
+        _reject_remote_sidecar_args(task_args, kind="probe_heap")
+        task_args = _snapshot_local_task_args(task_args)
+        if task_args._has_map():
+            raise ValueError("Worker.probe_heap: MAP tensors are not supported")
+        _validate_host_control_access(target, task_args)
+        with self._registry_lock:
+            self._validate_probe_host_buffers_locked(task_args)
+        return task_args
+
+    def _probe_heap_l2(
+        self,
+        callable_handle: CallableHandle,
+        args: TaskArgs | ChipStorageTaskArgs | None,
+        worker_id: int | WorkerTopology,
+    ) -> HeapProbeReport:
+        self._next_level_slot(worker_id)
+        with self._registry_lock:
+            state = self._resolve_handle_locked(callable_handle, expected_namespace="LOCAL_CHIP")
+            if self._chip_run_touched_identities or self._chip_runs:
+                raise RuntimeError("Worker.probe_heap: an L2 run is still in flight")
+            cid = state.slot_id
+            target = self._callable_registry.get(cid)
+            self._active_probe_callable_ids[cid] = self._active_probe_callable_ids.get(cid, 0) + 1
+
+        def _release_active_probe() -> None:
+            with self._registry_lock:
+                rem = self._active_probe_callable_ids.get(cid, 0) - 1
+                if rem > 0:
+                    self._active_probe_callable_ids[cid] = rem
+                else:
+                    self._active_probe_callable_ids.pop(cid, None)
+
+        with contextlib.ExitStack() as cleanup:
+            cleanup.callback(_release_active_probe)
+            with contextlib.ExitStack() as prov_stack:
+                assert self._chip_worker is not None
+                if self._device_buffer_source is not None:
+                    self._device_buffer_source._check_context()
+                environment = self._chip_worker._execution_environment
+                borrowed = environment is not None and environment[4]
+                if isinstance(args, ChipStorageTaskArgs):
+                    if borrowed and any(args.transfer(i) == TensorTransfer.H2D for i in range(args.tensor_count())):
+                        raise ValueError("borrowed submission does not copy HOST tensors to DEVICE")
+                    chip_args = args
+                elif args is None or isinstance(args, TaskArgs):
+                    task_args = self._prepare_probe_task_args(args, target)
+                    if borrowed and any(
+                        task_args.transfer(i) == TensorTransfer.H2D for i in range(task_args.tensor_count())
+                    ):
+                        raise ValueError("borrowed submission does not copy HOST tensors to DEVICE")
+                    if self._names_device_allocation(task_args):
+                        prov_stack.enter_context(self._child_prov_worker_lock(0))
+                        with self._child_prov_lock:
+                            sources = self._attach_source_buffers_locked(task_args, api="probe_heap")
+                        if sources:
+                            assert self._device_buffer_source is not None
+                            cleanup.callback(self._device_buffer_source.release, sources)
+                    probe_registry = ImportRegistry(
+                        ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=self._owner_instance_id)
+                    )
+                    cleanup.callback(probe_registry.close)
+                    chip_args = _materialize_chip_task_args(task_args, probe_registry)
+                else:
+                    raise TypeError("Worker.probe_heap expects TaskArgs, ChipStorageTaskArgs, or None")
+                return self._chip_worker.probe_heap(cid, chip_args)
+
+    def _probe_heap_l3(
+        self,
+        callable_handle: CallableHandle,
+        args: TaskArgs | ChipStorageTaskArgs | None,
+        worker_id: int | WorkerTopology,
+    ) -> HeapProbeReport:
+        slot = self._next_level_slot(worker_id)
+        self._check_chip_worker_id(slot)
+        logical_wid = self._next_level_id(slot)
+        with self._registry_lock:
+            state = self._resolve_handle_locked(callable_handle, expected_namespace="LOCAL_CHIP")
+            grant = self._registration_for(callable_handle)
+            if grant is not None and grant.kind == "chip":
+                if slot not in grant.direct:
+                    raise ValueError(
+                        f"Worker.probe_heap: callable {state.hashid} is not registered on worker_id {logical_wid}"
+                    )
+            elif state.eligible_worker_ids and slot not in state.eligible_worker_ids:
+                raise ValueError(
+                    f"Worker.probe_heap: callable {state.hashid} is not registered on worker_id {logical_wid}"
+                )
+            digest = state.digest
+            target = state.target if isinstance(state.target, ChipCallable) else None
+            self._active_probe_digests[digest] = self._active_probe_digests.get(digest, 0) + 1
+        try:
+            with contextlib.ExitStack() as prov_stack:
+                if isinstance(args, ChipStorageTaskArgs):
+                    mode = 1
+                    body_bytes, inline_bytes = _pack_probe_chip_args(args, target)
+                elif args is None or isinstance(args, TaskArgs):
+                    mode = 0
+                    task_args = self._prepare_probe_task_args(args, target)
+                    if self._names_device_allocation(task_args):
+                        prov_stack.enter_context(self._child_prov_worker_lock(slot))
+                        with self._child_prov_lock:
+                            self._child_prov_check_dispatch_locked(task_args, slot, api="probe_heap")
+                    body_bytes = _write_args_to_bytes(task_args)
+                    inline_bytes = b""
+                else:
+                    raise TypeError("Worker.probe_heap expects TaskArgs, ChipStorageTaskArgs, or None")
+                header = _PROBE_HEAP_REQ_HEADER.pack(_HEAP_CTRL_OK, mode, digest, len(body_bytes), len(inline_bytes), 0)
+                req = header + body_bytes + inline_bytes
+                if len(req) < _PROBE_HEAP_MIN_PAYLOAD_BYTES:
+                    req += b"\x00" * (_PROBE_HEAP_MIN_PAYLOAD_BYTES - len(req))
+                assert self._worker is not None
+                reply = self._worker.control_payload(
+                    WorkerType.NEXT_LEVEL,
+                    slot,
+                    _CTRL_PROBE_HEAP,
+                    req,
+                    self._py_control_timeout_s,
+                )
+        finally:
+            with self._registry_lock:
+                rem = self._active_probe_digests.get(digest, 0) - 1
+                if rem > 0:
+                    self._active_probe_digests[digest] = rem
+                else:
+                    self._active_probe_digests.pop(digest, None)
+        status = struct.unpack_from("<q", reply, 0)[0]
+        if status != _HEAP_CTRL_OK:
+            _, msg_len, raw_msg = _PROBE_HEAP_REPLY_ERR.unpack_from(reply, 0)
+            _raise_heap_ctrl_error(status, raw_msg, msg_len, api="probe_heap", worker_id=logical_wid)
+        (
+            _,
+            required_heap_bytes,
+            planned_heap_bytes,
+            raw_heap_bytes,
+            configured_heap_bytes,
+            committed_heap_bytes,
+            total_tasks,
+            fell_back_to_raw,
+        ) = _PROBE_HEAP_REPLY_OK.unpack_from(reply, 0)
+        return HeapProbeReport(
+            required_heap_bytes=required_heap_bytes,
+            planned_heap_bytes=planned_heap_bytes,
+            raw_heap_bytes=raw_heap_bytes,
+            configured_heap_bytes=configured_heap_bytes,
+            committed_heap_bytes=committed_heap_bytes,
+            total_tasks=total_tasks,
+            fell_back_to_raw=bool(fell_back_to_raw),
+        )
+
     def flush_diagnostics(self, timeout: float | None = None) -> None:
         """Publish every diagnostic run this worker's chip children have closed.
 
@@ -17030,7 +17590,9 @@ class Worker:
         return self._control_admission(api)
 
     @contextlib.contextmanager
-    def _control_reservation(self, api: str, *, retiring_export: bool = False):
+    def _control_reservation(
+        self, api: str, *, retiring_export: bool = False, exclusive: bool = False
+    ) -> Iterator[None]:
         """Reserve this worker for one command that belongs to no run.
 
         A device memory, copy, or remote control operation outside a graph callback
@@ -17042,17 +17604,18 @@ class Worker:
         sampled check leaves the caller free to send its mailbox command after a
         submit admitted a run behind its back, so this takes the serializer
         submission itself holds — no run can be admitted between the check and
-        the command. It takes it *shared*: what the command needs is that no run
-        is admitted while it runs, which two commands on different chips can
-        guarantee at the same time. Re-entrant per thread: one control call may be built out of
-        others (a queue out of a region), and the second must join the
-        reservation rather than deadlock on it.
+        the command. By default it takes it *shared* (re-entrant per thread) so
+        independent per-chip controls can proceed concurrently. Setting
+        ``exclusive=True`` takes ``_submit_mu`` exclusively and refuses nested
+        control reservations, serializing multi-chip heap sizing and probing.
         """
         held = _held_control_reservations()
         if id(self) in held:
+            if exclusive:
+                raise RuntimeError(f"{api}: cannot be called while another control reservation is active")
             yield
             return
-        with self._submit_mu.shared():
+        with self._submit_mu.exclusive() if exclusive else self._submit_mu.shared():
             with self._hierarchical_start_cv:
                 if self._ordered_cleanup_error is not None and not retiring_export:
                     raise RuntimeError(
@@ -17076,10 +17639,11 @@ class Worker:
             finally:
                 held.discard(id(self))
 
-    def _read_chip_startup_grants(self) -> tuple[list[int], set[int]]:
-        """Read each ready child's run-slot grant and memory capability from its base frame."""
+    def _read_chip_startup_grants(self) -> tuple[list[int], set[int], set[int]]:
+        """Read each ready child's run-slot grant and capability flags from its base frame."""
         grants: list[int] = []
         fixed_memory_chips: set[int] = set()
+        heap_sizing_chips: set[int] = set()
         for worker_id, shm in enumerate(self._chip_shms):
             buf = shm.buf
             assert buf is not None
@@ -17092,7 +17656,9 @@ class Worker:
             grants.append(granted_sets)
             if capabilities & _CHIP_FIXED_MEMORY_WINDOWS:
                 fixed_memory_chips.add(worker_id)
-        return grants, fixed_memory_chips
+            if capabilities & _CHIP_HEAP_SIZING:
+                heap_sizing_chips.add(worker_id)
+        return grants, fixed_memory_chips, heap_sizing_chips
 
     @property
     def _automatic_admission_requested(self) -> bool:
@@ -17243,7 +17809,11 @@ class Worker:
         # dict for: `_materialize_l2_args` populates `self._chip_import_registry`, the very cache
         # `release_buffer` pops. Published any later, a release racing that window would see no
         # entry for a run that has already cached the mapping it is about to drop.
-        with contextlib.ExitStack() as reservation:
+        # Serialize reservation publication against exclusive controls (probe_heap /
+        # set_heap_capacity) in one place without holding _submit_mu across
+        # _LocalProgram.bind() (which enters _control_reservation), before_l2_launch,
+        # or blocking native lane submission.
+        with self._submit_mu.shared(), contextlib.ExitStack() as reservation:
             device_backed = self._names_device_allocation(args)
             window_ranges = None
             if device_backed:

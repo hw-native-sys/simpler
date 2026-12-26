@@ -23,6 +23,9 @@ _NEWLY_REQUIRED_PIPELINE_SYMBOLS = {
     "get_arena_bank_gm_heap_base_ctx",
     "get_pipeline_contract",
     "get_retained_temp_addr_ctx",
+    "simpler_heap_sizing_supported",
+    "simpler_probe_heap_bytes_ctx",
+    "simpler_set_heap_capacity_ctx",
     "supports_concurrent_native_prepare_ctx",
 }
 # Every host runtime exports both Kernel lifecycle entries, including simulators.

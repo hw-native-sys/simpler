@@ -461,6 +461,9 @@ void ChipWorker::init(
         enable_workspace_management_fn_ =
             module->optional<SimplerEnableWorkspaceManagementFn>("simpler_enable_workspace_management_ctx");
         get_workspace_report_fn_ = module->optional<SimplerGetWorkspaceReportFn>("simpler_get_workspace_report_ctx");
+        heap_sizing_supported_fn_ = module->optional<SimplerHeapSizingSupportedFn>("simpler_heap_sizing_supported");
+        probe_heap_bytes_fn_ = module->optional<SimplerProbeHeapBytesFn>("simpler_probe_heap_bytes_ctx");
+        set_heap_capacity_fn_ = module->optional<SimplerSetHeapCapacityFn>("simpler_set_heap_capacity_ctx");
         flush_diagnostics_fn_ = module->optional<SimplerFlushDiagnosticsFn>("simpler_flush_diagnostics_ctx");
         supports_concurrent_native_prepare_fn_ =
             module->required<SupportsConcurrentNativePrepareFn>("supports_concurrent_native_prepare_ctx");
@@ -1100,6 +1103,9 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     set_workspace_budget_fn_ = nullptr;
     enable_workspace_management_fn_ = nullptr;
     get_workspace_report_fn_ = nullptr;
+    heap_sizing_supported_fn_ = nullptr;
+    probe_heap_bytes_fn_ = nullptr;
+    set_heap_capacity_fn_ = nullptr;
     supports_concurrent_native_prepare_fn_ = nullptr;
     supports_joined_native_launch_fn_ = nullptr;
     supports_joined_diagnostic_launch_fn_ = nullptr;
@@ -2504,6 +2510,99 @@ DeviceMemoryInfo ChipWorker::device_memory_info() const {
         throw std::runtime_error("device_memory_info failed with code " + std::to_string(rc));
     }
     return info;
+}
+
+bool ChipWorker::supports_heap_sizing() const noexcept {
+    if (!initialized_ || probe_heap_bytes_fn_ == nullptr || set_heap_capacity_fn_ == nullptr) return false;
+    if (heap_sizing_supported_fn_ != nullptr) {
+        return heap_sizing_supported_fn_() != 0;
+    }
+    return true;
+}
+
+void ChipWorker::validate_idle_heap_control_ready(const char *op) const {
+    if (!initialized_) {
+        throw std::runtime_error("ChipWorker not initialized; call init() first");
+    }
+    validate_execution_process();
+    {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        if (native_runs_closing_) {
+            throw std::runtime_error(std::string(op) + ": ChipWorker context is closing or detached");
+        }
+    }
+    if (!run_lane_) {
+        throw std::runtime_error(std::string(op) + ": ChipWorker context is closing or detached");
+    }
+    validate_execution_context();
+}
+
+SimplerHeapProbeReport ChipWorker::probe_heap(int32_t callable_id, const ChipStorageTaskArgs *args) const {
+    validate_idle_heap_control_ready("probe_heap");
+    if (!supports_heap_sizing() || !probe_heap_bytes_fn_) {
+        throw UnsupportedRuntimeOperation("probe_heap is not supported by this runtime");
+    }
+    if (args == nullptr) {
+        throw std::invalid_argument("probe_heap requires non-null task arguments");
+    }
+    SimplerHeapProbeReport report{};
+    int rc = 0;
+    run_lane_->with_idle_control([&]() {
+        rc = probe_heap_bytes_fn_(device_ctx_, callable_id, args, &report, sizeof(report));
+    });
+    if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) {
+        throw UnsupportedRuntimeOperation("probe_heap is not supported by this runtime");
+    }
+    if (rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT) {
+        throw std::invalid_argument(
+            "probe_heap rejected arguments or unregistered callable_id=" + std::to_string(callable_id)
+        );
+    }
+    if (rc == PTO_RUNTIME_ERR_INVALID_STATE) {
+        throw std::runtime_error(
+            "probe_heap requires an idle initialized worker context (callable_id=" + std::to_string(callable_id) + ")"
+        );
+    }
+    if (rc != 0) {
+        throw std::runtime_error(
+            "probe_heap failed for callable_id=" + std::to_string(callable_id) + " with code " + std::to_string(rc)
+        );
+    }
+    if (report.schema != HEAP_PROBE_REPORT_SCHEMA) {
+        throw std::runtime_error("probe_heap returned an unrecognised report schema");
+    }
+    return report;
+}
+
+void ChipWorker::set_heap_capacity(uint64_t heap_bytes) {
+    validate_idle_heap_control_ready("set_heap_capacity");
+    if (!supports_heap_sizing() || !set_heap_capacity_fn_) {
+        throw UnsupportedRuntimeOperation("set_heap_capacity is not supported by this runtime");
+    }
+    int rc = 0;
+    run_lane_->with_idle_control([&]() {
+        rc = set_heap_capacity_fn_(device_ctx_, heap_bytes);
+    });
+    if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) {
+        throw UnsupportedRuntimeOperation("set_heap_capacity is not supported by this runtime");
+    }
+    if (rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT) {
+        throw std::invalid_argument(
+            "set_heap_capacity: heap_bytes=" + std::to_string(heap_bytes) + " must be in [" +
+            std::to_string(SIMPLER_HBG_MIN_HEAP_BYTES) + ", " + std::to_string(SIMPLER_HBG_MAX_HEAP_BYTES) + "] bytes"
+        );
+    }
+    if (rc == PTO_RUNTIME_ERR_INVALID_STATE) {
+        throw std::runtime_error(
+            "set_heap_capacity(" + std::to_string(heap_bytes) +
+            "): HBG heap capacity is already locked or a run is active; call before the first run"
+        );
+    }
+    if (rc != 0) {
+        throw std::runtime_error(
+            "set_heap_capacity(" + std::to_string(heap_bytes) + ") failed with code " + std::to_string(rc)
+        );
+    }
 }
 
 std::pair<uint64_t, uint64_t> ChipWorker::get_fixed_memory_window(int32_t core_id, int32_t device_id) const {

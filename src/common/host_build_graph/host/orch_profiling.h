@@ -92,18 +92,23 @@ inline uint64_t orch_now_ns() {
 // is for) and feeds the per-sub-step `g_orch_*_ns` cumulatives printed in the
 // cold-path log. Per-event records are a separate channel on a separate clock —
 // see ORCH_PHASE_END below.
-#define ORCH_STEP_START()              \
-    uint64_t _t0 = orch_now_ns(), _t1; \
+#define ORCH_STEP_START_IF(enabled)                                 \
+    const bool _orch_step_enabled = __builtin_expect((enabled), 1); \
+    uint64_t _t0 = _orch_step_enabled ? orch_now_ns() : 0, _t1 = 0; \
     (void)_t1
-#define ORCH_STEP_LAP(acc)   \
-    do {                     \
-        _t1 = orch_now_ns(); \
-        acc += (_t1 - _t0);  \
-        _t0 = _t1;           \
+#define ORCH_STEP_START() ORCH_STEP_START_IF(true)
+#define ORCH_STEP_LAP(acc)                             \
+    do {                                               \
+        if (__builtin_expect(_orch_step_enabled, 1)) { \
+            _t1 = orch_now_ns();                       \
+            acc += (_t1 - _t0);                        \
+            _t0 = _t1;                                 \
+        }                                              \
     } while (0)
 #else
 // The per-sub-step accumulators exist only in an ORCH_PROFILING build, so below that
 // level there is nothing to time.
+#define ORCH_STEP_START_IF(enabled) ((void)(enabled))
 #define ORCH_STEP_START()
 #define ORCH_STEP_LAP(acc)
 #endif
@@ -120,9 +125,10 @@ inline void orch_profiling_mark_done() {
 #if SIMPLER_DFX
 // Only the host orchestrator reaches these sites, so only the Orch* half of HostPhaseKind
 // appears at them; the bind kinds never do.
-#define ORCH_PHASE_START()                                                             \
-    const bool _orch_phase_active = __builtin_expect(host_phase_trace_is_active(), 0); \
+#define ORCH_PHASE_START_IF(enabled)                                                                \
+    const bool _orch_phase_active = __builtin_expect((enabled) && host_phase_trace_is_active(), 0); \
     const uint64_t _orch_phase_t0 = _orch_phase_active ? host_phase_now_ns() : 0
+#define ORCH_PHASE_START() ORCH_PHASE_START_IF(true)
 #define ORCH_PHASE_END_WITH_INDEX(phase, detail, index)                                                           \
     do {                                                                                                          \
         if (__builtin_expect(_orch_phase_active, 0)) {                                                            \
@@ -136,9 +142,10 @@ inline void orch_profiling_mark_done() {
 // For a phase that spans a submission rather than sitting inside one: the index
 // advances during the span, so the group is taken at the start or the record
 // files itself under the next submission.
-#define ORCH_PHASE_START_SPANNING(index) \
-    ORCH_PHASE_START();                  \
-    const uint32_t _orch_phase_group = static_cast<uint32_t>(index)
+#define ORCH_PHASE_START_SPANNING_IF(enabled, index) \
+    ORCH_PHASE_START_IF(enabled);                    \
+    const uint32_t _orch_phase_group = _orch_phase_active ? static_cast<uint32_t>(index) : 0u
+#define ORCH_PHASE_START_SPANNING(index) ORCH_PHASE_START_SPANNING_IF(true, index)
 #define ORCH_PHASE_END_SPANNING(phase, detail)                                                                    \
     do {                                                                                                          \
         if (__builtin_expect(_orch_phase_active, 0)) {                                                            \
@@ -149,6 +156,7 @@ inline void orch_profiling_mark_done() {
         }                                                                                                         \
     } while (0)
 #else
+#define ORCH_PHASE_START_IF(enabled) ((void)(enabled))
 #define ORCH_PHASE_START()
 #define ORCH_PHASE_END_WITH_INDEX(phase, detail, index) \
     do {                                                \
@@ -156,6 +164,7 @@ inline void orch_profiling_mark_done() {
 #define ORCH_PHASE_END(phase, detail) \
     do {                              \
     } while (0)
+#define ORCH_PHASE_START_SPANNING_IF(enabled, index) ((void)(enabled))
 #define ORCH_PHASE_START_SPANNING(index)
 #define ORCH_PHASE_END_SPANNING(phase, detail) \
     do {                                       \

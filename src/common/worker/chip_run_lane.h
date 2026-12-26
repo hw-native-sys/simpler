@@ -169,6 +169,7 @@ private:
     friend class ChipWorker;
     void release_terminal_fence() noexcept;
     int32_t with_callable_addition(const std::function<int32_t()> &operation);
+    void with_idle_control(const std::function<void()> &operation);
     std::pair<int, bool> observe_framework_submissions();
     void stop_admission_for_close();
     void detach_after_failed_teardown(std::exception_ptr error) noexcept;
