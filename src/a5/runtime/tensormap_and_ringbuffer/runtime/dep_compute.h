@@ -49,6 +49,7 @@
 #include <cstdint>
 
 #include "tensormap_and_ringbuffer/task_id.h"
+#include "utils/tensor_map_access.h"
 #include "tensormap.h"
 #include "types.h"  // TensorRef
 #include "tensor.h"
@@ -75,7 +76,7 @@ struct DepInputs {
  * For each non-OUTPUT tensor:
  *   - If owner_task_id is valid, emit(owner)
  *   - For INPUT/INOUT (and not manual_dep), tensor_map.lookup(*tensor) and emit
- *     each matching producer. INOUT+COVERED triggers tensor_map.remove_entry(entry).
+ *     each match except same-group INOUT peers. Only ordinary INOUT retires covered entries.
  *
  * @return true on success (or producer-skipped-silently); false if emit signaled
  *         fatal — caller should propagate (after any fatal bookkeeping done by emit).
@@ -115,7 +116,8 @@ compute_task_fanin(const DepInputs &inputs, ChipTensorMap &tensor_map, bool in_m
         }
 
         bool fatal = false;
-        tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
+        const auto access = simpler::tensor_map_access(ptype, *tensor);
+        tensor_map.lookup(*tensor, access.parallel_group, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) {
             // Ordering-only (DEP_WAIT): a modifier only rewrote a buffer someone
             // else allocated, so its lifetime rides that allocator's creator edge,
             // not this modifier edge. Retention-safety invariant that makes this
@@ -130,7 +132,7 @@ compute_task_fanin(const DepInputs &inputs, ChipTensorMap &tensor_map, bool in_m
                 fatal = true;
                 return false;  // stop iteration
             }
-            if (ptype == TensorArgType::INOUT && overlap_status == OverlapStatus::COVERED) {
+            if (access.replaces_covered && overlap_status == OverlapStatus::COVERED) {
                 tensor_map.remove_entry(entry);
             }
             return true;
@@ -160,7 +162,7 @@ register_task_outputs(const DepInputs &inputs, TaskId task_id, ChipTensorMap &te
         if (ptype == TensorArgType::INOUT || ptype == TensorArgType::OUTPUT_EXISTING) {
             const simpler::tmr::Tensor *tensor = &inputs.tensors[i].ref();
             if (!tensor->manual_dep) {
-                tensor_map.insert(*tensor, task_id);
+                tensor_map.insert(*tensor, task_id, simpler::tensor_map_access(ptype, *tensor).parallel_group);
             }
         }
     }

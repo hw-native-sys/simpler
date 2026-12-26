@@ -333,7 +333,7 @@ In steady state, the number of valid TensorMap entries ≈ `active_tasks × avg_
 When `OrchestratorState::submit_task` processes parameters:
 
 1. **INPUT/INOUT**: `ChipTensorMap::lookup` searches for overlapping producers (with chain truncation)
-2. For each producer found: `append_fanin_or_fail` adds the dependency
+2. `append_fanin_or_fail` adds each dependency except between overlapping INOUT writers in the same nonzero [parallel group](../../../../../docs/orchestrator.md#parallel-inout-writes-in-auto-scope). Grouped writes retain prior entries for peers and subsequent readers.
 3. **OUTPUT/INOUT**: `ChipTensorMap::insert` registers the current task as the new producer at bucket head
 4. Stale entries are pruned lazily during lookup (Layer 1) and periodically by cleanup (Layer 2)
 

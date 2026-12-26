@@ -115,9 +115,10 @@ extern uint64_t g_insert_count;
  *   version, ndims, dtype, manual_dep, is_contiguous   — overlap fast path
  *   shapes[5]                                          — overlap comparison (line 1)
  *
- * Cache line 2 (64B, slow-path / non-contiguous overlap):
+ * Cache line 2 (64B, grouped writes / non-contiguous overlap):
  *   prev_in_bucket / next_in_task / prev_in_task       — chain manipulation
  *   bucket_index                                       — bookkeeping
+ *   parallel_group / group_tail                        — skip consecutive peer writers
  *   extent_elem_cache                                  — overlap byte range end
  *   strides[5]                                          — reserved for L2 overlap (PR-2)
  *
@@ -142,15 +143,15 @@ struct alignas(64) ChipTensorMapEntry {
                                        //              entry never reads, and the padding after it
     uint32_t shapes[MAX_TENSOR_DIMS];  // 20B [44,64): mirrors simpler::hbg::Tensor::shapes
 
-    // === Cache line 2 (64B) — chain manipulation + non-contiguous overlap data ===
+    // === Cache line 2 (64B) — chain manipulation, grouped writes and non-contiguous overlap ===
     ChipTensorMapEntry *prev_in_bucket;  // 8B [64, 72)
     ChipTensorMapEntry *next_in_task;    // 8B [72, 80)
     ChipTensorMapEntry *prev_in_task;    // 8B [80, 88)
     int32_t bucket_index;                // 4B [88, 92): -1 when unlinked
-    uint32_t __padding2__;               // 4B [92, 96)
+    uint32_t parallel_group;             // 4B [92, 96): INOUT producer group
     uint64_t extent_elem_cache;          // 8B [96,104): non-contiguous extent (mirrors simpler::hbg::Tensor)
     uint32_t strides[MAX_TENSOR_DIMS];   // 20B [104,124): element strides, mirrors simpler::hbg::Tensor::strides
-    uint8_t __padding3__[4];             // 4B [124,128)
+    int32_t group_tail;                  // 4B [124,128): last peer in the bucket head's run, -1 if invalid
 
     /**
      * Copy overlap-relevant fields from a simpler::hbg::Tensor into this entry.
@@ -463,6 +464,12 @@ struct ChipTensorMap {
             entry.next_in_bucket->prev_in_bucket = entry.prev_in_bucket;
         }
 
+        // A removed slot may be reused immediately. Invalidate the shortcut
+        // even when unlinking an interior entry or promoting an old head.
+        auto *head = buckets[entry.bucket_index];
+        if (head != nullptr) {
+            head->group_tail = -1;
+        }
         free_entry_list[free_num++] = &entry;
         entry.bucket_index = -1;
         entry.next_in_bucket = nullptr;
@@ -522,7 +529,7 @@ struct ChipTensorMap {
      * Lookup producer for a tensor region
      *
      * Searches the hash table for matching regions and invokes the callback
-     * for each overlapping entry.
+     * for each overlapping entry outside the excluded group.
      *
      * The callback receives (ChipTensorMapEntry &, OverlapStatus) and should
      * return true to continue iteration, false to stop early. It is safe for
@@ -530,12 +537,17 @@ struct ChipTensorMap {
      * is latched before invocation.
      *
      * @param tensor    simpler::hbg::Tensor to look up
+     * @param excluded_group  Nonzero only for an INOUT skipping its peer writers
      * @param on_match  Callback invoked for each overlapping entry
      */
     template <typename Fn>
-    void lookup(const simpler::hbg::Tensor &tensor, Fn &&on_match) {
+    void lookup(const simpler::hbg::Tensor &tensor, uint32_t excluded_group, Fn &&on_match) {
         uint32_t bucket_index = hash(tensor.buffer.addr);
         ChipTensorMapEntry *cur_entry = buckets[bucket_index];
+        if (excluded_group != 0 && cur_entry != nullptr && cur_entry->parallel_group == excluded_group &&
+            cur_entry->group_tail >= 0) {
+            cur_entry = entry_pool[cur_entry->group_tail].next_in_bucket;
+        }
 
 #if SIMPLER_TENSORMAP_PROFILING
         g_lookup_count++;
@@ -552,7 +564,8 @@ struct ChipTensorMap {
             // Check if regions OVERLAP (not just exact match)
             // Since we hash only by base_ptr, all entries in this bucket have
             // potential to overlap. We must check actual byte-range overlap.
-            if (tensor.buffer.addr == cur_entry->buffer_addr) {
+            if (tensor.buffer.addr == cur_entry->buffer_addr &&
+                (excluded_group == 0 || cur_entry->parallel_group != excluded_group)) {
 #if SIMPLER_TENSORMAP_PROFILING
                 g_lookup_overlap_checks++;
 #endif
@@ -590,7 +603,7 @@ struct ChipTensorMap {
     template <typename AlreadySeenFn, typename Fn>
     void lookup_input_fast(const simpler::hbg::Tensor &tensor, AlreadySeenFn &&already_seen, Fn &&on_match) {
 #if SIMPLER_TENSORMAP_PROFILING
-        lookup(tensor, [&](ChipTensorMapEntry &entry, OverlapStatus) -> bool {
+        lookup(tensor, 0, [&](ChipTensorMapEntry &entry, OverlapStatus) -> bool {
             if (already_seen(entry.producer_task_id)) return true;
             return on_match(entry);
         });
@@ -676,10 +689,12 @@ struct ChipTensorMap {
      *
      * @param tensor            simpler::hbg::Tensor produced
      * @param producer_task_id  Task ID of producer
+     * @param parallel_group    Nonzero only for grouped INOUT writes
      */
-    void insert(const simpler::hbg::Tensor &tensor, TaskId producer_task_id) {
+    void insert(const simpler::hbg::Tensor &tensor, TaskId producer_task_id, uint32_t parallel_group = 0) {
         ChipTensorMapEntry *entry = new_entry();
         entry->copy_from_tensor(tensor);
+        entry->parallel_group = parallel_group;
         link_entry(entry, tensor.buffer.addr, producer_task_id);
     }
 
@@ -714,6 +729,14 @@ struct ChipTensorMap {
         // Insert at head of hash bucket
         entry->bucket_index = bucket_index;
         entry->next_in_bucket = buckets[bucket_index];
+        // Only consecutive peers at the bucket head share a tail.
+        if (entry->parallel_group != 0) {
+            auto *prev = entry->next_in_bucket;
+            entry->group_tail =
+                prev != nullptr && prev->parallel_group == entry->parallel_group && prev->group_tail >= 0 ?
+                    prev->group_tail :
+                    static_cast<int32_t>(entry - entry_pool.get());
+        }
         if (entry->next_in_bucket != nullptr) {
             entry->next_in_bucket->prev_in_bucket = entry;
         }

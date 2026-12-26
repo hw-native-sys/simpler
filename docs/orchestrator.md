@@ -691,6 +691,68 @@ covered writer remains relevant to the rest of its view.
   [WAR anti-dependencies](war-anti-dependency.md) (issue #1306) for the
   `add_dep` vs `INOUT` trade-off.
 
+### Parallel INOUT writes in AUTO scope
+
+TMR and HBG on A2/A3 and A5 support concurrent writes to overlapping views.
+Use a nonzero group only when the kernels can safely update the same storage
+in any order, for example split-K kernels using atomic addition. The caller
+guarantees this property. Floating-point accumulation order can vary.
+
+```cpp
+// C is an existing tensor. Keep the descriptor alive until submission.
+CoreTaskArgs init;
+init.add_inout(C);
+rt_submit_aic_task(ZERO_INIT, init);
+
+auto accumulator = C.with_parallel_group(1);
+for (int k = 0; k < 4; ++k) {
+    CoreTaskArgs partial;
+    partial.add_input(A, B);
+    partial.add_inout(accumulator);
+    partial.add_scalar(k);
+    rt_submit_aic_task(MATMUL_ATOMIC_ADD, partial);
+}
+
+CoreTaskArgs consume;
+consume.add_input(C);
+consume.add_output(D);
+rt_submit_aic_task(NORMALIZE, consume);
+```
+
+The four writers each wait for initialization. They can run in parallel
+and the reader waits for all four. The descriptor shares storage with C,
+leaves C unchanged and propagates the group to derived views. Group zero
+is the default and restores ordinary ordering. Only two overlapping
+`INOUT` accesses with the same nonzero group skip the modifier dependency.
+Creator, explicit and other argument dependencies still apply. An HBG
+Graph boundary group applies to outer submissions. Declare groups inside
+the recorded body separately.
+
+TensorMap keeps earlier producers during grouped writes so each peer can
+see the initializer and later readers see every writer. This increases
+live entries and can increase fanin. HBG allows up to 128 distinct predecessors
+per outer task, including the initializer and explicit dependencies. For
+larger groups, join batches of writers before reaching this limit.
+Use a different group for a subsequent ordered round. A pure reader does
+not fence later writes, so add an explicit dependency when reusing its
+storage requires WAR ordering.
+
+In TMR and HBG, a grouped writer skips consecutive writers of the same
+group at the head of a TensorMap bucket. Readers still visit all matching
+producers. If many readers need the same set of writers, a covering,
+ungrouped INOUT on a dummy task lets them share the join. After the split-K
+loop above and before submitting the readers, use the ungrouped descriptor.
+
+```cpp
+CoreTaskArgs join;
+join.add_inout(C);
+rt_submit_dummy_task(join);
+```
+
+The join waits on the writers and replaces the entries it covers. Later
+readers of C wait on the join. Use this only where the readers already
+need every writer, since a full-buffer join can delay partial reads.
+
 ### Retirement
 
 Before inserting a write, the builder journals its key on the slot.

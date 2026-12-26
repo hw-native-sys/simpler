@@ -21,6 +21,7 @@
 #include "shared_memory.h"
 #include "tensormap_and_ringbuffer/task_id.h"
 #include "support/shared_memory_fixture.h"
+#include "support/tmr_parallel_group_checks.h"
 
 class OrchestratorFaninTest : public ::testing::Test {
 protected:
@@ -225,6 +226,44 @@ static ChipTaskSlotState &slot_of(SharedMemoryHandle *sm, const TaskOutputTensor
     return sm->header->rings[t.task_id().ring()].get_slot_state_by_task_id(
         static_cast<int32_t>(t.task_id().local_id())
     );
+}
+
+TEST_F(OrchestratorFaninTest, ParallelGroupPreservesCreatorExplicitAndOtherInputEdges) {
+    check_parallel_group_fanin(orch, *sm_handle);
+}
+
+TEST_F(OrchestratorFaninTest, ParallelGroupKeepsBothBranchesAfterWaitReduction) {
+    orch.begin_scope();
+    const uint32_t shape[] = {4};
+    auto tensor = simpler::tmr::make_tensor_external(gm_heap.data(), shape, 1, DataType::FLOAT32);
+    CoreTaskArgs init;
+    init.add_inout(tensor);
+    auto seed = orch.submit_dummy_task(init);
+    ASSERT_TRUE(seed.task_id().is_valid());
+
+    auto grouped = tensor.with_parallel_group(1);
+    for (int i = 0; i < 2; ++i) {
+        CoreTaskArgs write;
+        write.add_inout(grouped);
+        auto task = orch.submit_dummy_task(write);
+        ASSERT_TRUE(task.task_id().is_valid());
+        auto *payload = slot_of(sm_handle, task).payload;
+        ASSERT_EQ(payload->fanin_actual_count, 1);
+        EXPECT_EQ(payload->fanin_inline_edges[0].slot_state(), &slot_of(sm_handle, seed));
+        EXPECT_EQ(payload->fanin_wait_count, 1);
+    }
+
+    CoreTaskArgs read;
+    read.add_input(tensor);
+    auto consumer = orch.submit_dummy_task(read);
+    ASSERT_TRUE(consumer.task_id().is_valid());
+    auto *payload = slot_of(sm_handle, consumer).payload;
+    ASSERT_EQ(payload->fanin_actual_count, 3);
+    EXPECT_EQ(payload->fanin_wait_count, 2);
+    for (int i = 0; i < 3; ++i) {
+        const auto &edge = payload->fanin_inline_edges[i];
+        EXPECT_EQ(edge.flags(), edge.slot_state() == &slot_of(sm_handle, seed) ? DEP_NONE : DEP_WAIT);
+    }
 }
 
 // Diamond A -> B -> C plus direct A -> C, all conservative RETAIN edges: the

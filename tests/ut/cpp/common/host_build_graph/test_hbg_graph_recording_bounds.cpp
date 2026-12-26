@@ -321,6 +321,58 @@ TEST_F(HbgGraphRecordingBoundsTest, PublishesReusedHeapOffsetsInTheGraph) {
     EXPECT_NE(offsets[0], offsets[1]);
 }
 
+TEST_F(HbgGraphRecordingBoundsTest, ParallelBoundaryOrdersShellsIndependentlyOfBodyWrites) {
+    std::array<float, 4> storage{};
+    const uint32_t shape[] = {4};
+    const auto base = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
+    const auto grouped = base.with_parallel_group(7);
+    orch.begin_scope();
+    GraphTaskArgs boundary;
+    boundary.add_inout(grouped);
+    const uint64_t key = 0x20E50A21;
+    const auto first = orch.graph_begin(key, boundary);
+    ASSERT_TRUE(first.recording);
+    ASSERT_TRUE(first.task_id.is_valid());
+    ASSERT_NE(first.params, nullptr);
+    ASSERT_TRUE(orch.graph_prepare(first.recording_handle, boundary));
+    const auto &param = first.params->tensor(0).ref();
+    EXPECT_EQ(param.parallel_group, 0u);
+    CoreTaskArgs write;
+    write.add_inout(param);
+    ASSERT_TRUE(orch.submit_dummy_task(write).task_id().is_valid());
+    ASSERT_TRUE(orch.submit_dummy_task(write).task_id().is_valid());
+    const auto inner_group = param.with_parallel_group(7);
+    CoreTaskArgs peer;
+    peer.add_inout(inner_group);
+    ASSERT_TRUE(orch.submit_dummy_task(peer).task_id().is_valid());
+    ASSERT_TRUE(orch.submit_dummy_task(peer).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+
+    const auto images = graph_host_images(*graph_state);
+    ASSERT_EQ(images.size(), 1u);
+    ASSERT_NE(images.front().object_offset, GRAPH_NO_OBJECT_OFFSET);
+    const auto *body =
+        reinterpret_cast<const Graph *>(graph_staging.data() + images.front().object_offset + sizeof(GraphImageHeader));
+    EXPECT_EQ(body->task_count, 4u);
+    EXPECT_EQ(body->root_count, 1u);
+    EXPECT_EQ(body->edge_count, 3u) << "both peers depend on the second ordered writer";
+
+    const auto second = orch.graph_begin(key, boundary);
+    ASSERT_FALSE(second.has_error);
+    ASSERT_FALSE(second.recording);
+    ASSERT_TRUE(second.task_id.is_valid());
+    EXPECT_EQ(orch.sm_header->tasks.storage_at(second.task_id.local_id()).payload.fanin_count, 0);
+    CoreTaskArgs read;
+    read.add_input(base);
+    const auto consumer = orch.submit_dummy_task(read).task_id();
+    ASSERT_TRUE(consumer.is_valid());
+    const auto &payload = orch.sm_header->tasks.storage_at(consumer.local_id()).payload;
+    ASSERT_EQ(payload.fanin_count, 2);
+    const auto *deps = payload.fanin_data();
+    EXPECT_NE(std::find(deps, deps + 2, first.task_id.local_id()), deps + 2);
+    EXPECT_NE(std::find(deps, deps + 2, second.task_id.local_id()), deps + 2);
+}
+
 // A manual-scope producer has no tensor-map output edge. The Graph shell must
 // preserve its explicit predecessor on the first recording, an in-flight reuse,
 // and a published cache hit. Those invocation edges never enter the Graph.

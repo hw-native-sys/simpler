@@ -82,6 +82,7 @@ init_tensor_from_create_info(simpler::tmr::Tensor &t, const TensorCreateInfo &ci
     t.owner_task_id = TaskId::invalid();  // caller (orchestrator) overwrites with actual task_id
     t.start_offset = 0;
     t.version = 0;
+    t.parallel_group = 0;
     t.ndims = ci.ndims;
     t.dtype = ci.dtype;
     t.manual_dep = ci.manual_dep;

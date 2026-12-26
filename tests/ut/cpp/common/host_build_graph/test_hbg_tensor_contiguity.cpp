@@ -94,6 +94,19 @@ TEST(HbgTensorContiguity, TensorMapRecognizesTheSameRowView) {
     EXPECT_EQ(entry.check_overlap(row), OverlapStatus::COVERED);
 }
 
+TEST(HbgTensorContiguity, ViewAndReshapePreserveParallelGroup) {
+    const uint32_t shape[] = {2, 64};
+    const uint32_t row_shape[] = {1, 64};
+    const uint32_t offsets[] = {1, 0};
+    const uint32_t flat_shape[] = {128};
+    const auto base = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x1000), shape, 2);
+    for (uint32_t group : {0U, 7U}) {
+        const auto tensor = base.with_parallel_group(group);
+        EXPECT_EQ(tensor.view(row_shape, offsets).parallel_group, group);
+        EXPECT_EQ(tensor.reshape(flat_shape, 1).parallel_group, group);
+    }
+}
+
 TEST(HbgTensorContiguity, NestedViewsKeepTheirCreatorAndRecomputeTheActiveGeometry) {
     const uint32_t shape[] = {4, 6, 8};
     auto tensor = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x1000), shape, 3);

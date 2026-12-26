@@ -294,7 +294,7 @@ task.
 > The one row with a plausible future device reader is `identity`: keying the L2
 > OverlapMap by it rather than by `buffer.addr` would make two views of one
 > backing bucket together by construction. That needs 32 B — which fits the
-> existing `_pad_cl2[36]` at `sizeof == 128`, i.e. **without** merging anything
+> existing `_pad_cl2[32]` at `sizeof == 128`, i.e. **without** merging anything
 > else. If it is ever done, the H2D copy-in step must mint a *new* identity for
 > each copy, because the device buffer is a distinct backing from the host
 > one it was copied from.

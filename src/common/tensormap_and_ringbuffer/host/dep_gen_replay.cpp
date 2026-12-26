@@ -741,9 +741,10 @@ void annot_pass(
             continue;
         }
 
-        tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
+        const uint32_t group = ptype == TensorArgType::INOUT ? tensor->parallel_group : 0;
+        tensor_map.lookup(*tensor, group, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
             emit_tensormap(entry.producer_task_id, i, *tensor, entry, overlap_status);
-            if (ptype == TensorArgType::INOUT && overlap_status == OverlapStatus::COVERED) {
+            if (ptype == TensorArgType::INOUT && group == 0 && overlap_status == OverlapStatus::COVERED) {
                 tensor_map.remove_entry(entry);
             }
             return true;

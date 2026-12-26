@@ -91,7 +91,8 @@ struct alignas(64) Tensor {
     // to avoid 4B padding between them (sizeof(Tensor) must stay 128).
     uint64_t extent_elem_cache;         // Cached extent_elem (see extent_elem()); maintained by ops
     uint32_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0 (type-enforced)
-    uint8_t _pad_cl2[36];               // Reserved for future extension
+    uint32_t parallel_group;            // Nonzero INOUT peers may write concurrently.
+    uint8_t _pad_cl2[32];               // Reserved for future extension
 
     // Default construction is public: the payload stores these by value in a
     // fixed array, which requires a default-constructible element. A
@@ -107,6 +108,13 @@ struct alignas(64) Tensor {
     Tensor(Tensor &&) = default;
     Tensor &operator=(Tensor &&) = default;
     ~Tensor() = default;
+
+    /// The caller guarantees that overlapping INOUT writes in the same nonzero group are safe to run concurrently.
+    Tensor with_parallel_group(uint32_t group) const {
+        Tensor result = *this;
+        result.parallel_group = group;
+        return result;
+    }
 
     // ========================================================================
     // Accessors / helpers
@@ -163,6 +171,7 @@ struct alignas(64) Tensor {
         ndims = in_ndims;
         dtype = in_dtype;
         version = in_version;
+        parallel_group = 0;
         manual_dep = in_manual_dep;
         is_contiguous = true;
         address_space = in_address_space;
@@ -197,6 +206,7 @@ struct alignas(64) Tensor {
         owner_task_id = other.owner_task_id;
         start_offset = other.start_offset;
         version = other.version;
+        parallel_group = other.parallel_group;
         ndims = other.ndims;
         dtype = other.dtype;
         manual_dep = other.manual_dep;
@@ -398,6 +408,7 @@ struct alignas(64) Tensor {
         }
         t.owner_task_id = TaskId::invalid();
         t.version = 0;
+        t.parallel_group = 0;
         t.manual_dep = false;
         t.refresh_derived();
         return t;
@@ -547,6 +558,7 @@ inline Tensor make_tensor_strided(
     t.ndims = ndims;
     t.dtype = dtype;
     t.version = version;
+    t.parallel_group = 0;
     t.manual_dep = manual_dep;
     t.address_space = address_space;
     t.start_offset = 0;

@@ -157,6 +157,7 @@ struct alignas(64) Tensor : TensorData {
         ndims = in_ndims;
         dtype = in_dtype;
         version = in_version;
+        parallel_group = 0;
         manual_dep = in_manual_dep;
         is_contiguous = true;
         address_space = in_address_space;
@@ -204,6 +205,14 @@ struct alignas(64) Tensor : TensorData {
     // ========================================================================
     // View operations (zero-copy metadata rewrites)
     // ========================================================================
+
+    /// Same-group INOUT writes must be safe to run concurrently. Zero restores ordinary ordering.
+    Tensor with_parallel_group(uint32_t group) const {
+        Tensor result;
+        result.init_from(*this);
+        result.parallel_group = group;
+        return result;
+    }
 
     /// Sub-tensor at per-dim offsets, with new per-dim shape.
     /// Updates start_offset += Σ off[i]·strides[i]; shapes := new_shape; stride unchanged.
@@ -349,6 +358,7 @@ struct alignas(64) Tensor : TensorData {
         }
         t.owner_task_id = TaskId::invalid();
         t.version = 0;
+        t.parallel_group = 0;
         t.manual_dep = false;
         t.refresh_derived();
         return t;
@@ -419,7 +429,7 @@ private:
     // Internal helpers
     // ------------------------------------------------------------------------
 
-    // view and reshape replace every axis. Carry only the storage and creator
+    // view and reshape replace every axis. Carry only the storage and dependency
     // metadata forward so neither operation copies the old shape first.
     void init_view_from(const Tensor &source, uint32_t rank, bool manual) {
         buffer = source.buffer;
@@ -429,6 +439,7 @@ private:
         dtype = source.dtype;
         ndims = rank;
         version = source.version;
+        parallel_group = source.parallel_group;
         manual_dep = manual;
     }
 
@@ -518,6 +529,7 @@ inline Tensor make_tensor_strided(
     t.ndims = ndims;
     t.dtype = dtype;
     t.version = version;
+    t.parallel_group = 0;
     t.manual_dep = manual_dep;
     t.address_space = address_space;
     t.start_offset = 0;

@@ -282,6 +282,8 @@ bool graph_capture_boundary(GraphBoundary &boundary, const GraphTaskArgs &args) 
             owned.buffer.addr = boundary.tensors[match.alias_rep].buffer.addr;
         }
         owned.owner_task_id = TaskId::make_param(i);
+        // A boundary group orders outer Graph submissions. Body writers opt in independently.
+        owned.parallel_group = 0;
         switch (args.tag(i)) {
         case TensorArgType::INPUT:
             boundary.params.add_input(owned);

@@ -436,11 +436,13 @@ from both kernel precompilation and execution. Run these cases explicitly on a
 configured pair.
 
 The A2/A3 Qwen and DeepSeek cases retain their `manual` markers. Per-PR runs
-them in `st-model-onboard-a2a3`, with Qwen golden verification enabled and
+all five cases in `st-model-onboard-a2a3`, with Qwen golden verification enabled and
 DeepSeek retaining its completion-only smoke checks. The main Per-PR sweep
 excludes them through `--manual exclude`. Daily keeps them in its full
 `--manual include` onboard sweep and does not call a separate model job.
-Kernel precompilation runs before `task-submit`; the model drivers still
+Both workflows precompile the TMR Qwen AUTO orchestration through its
+`precompile` marker. It shares the MANUAL kernels but has its own entry point.
+Kernel precompilation runs before `task-submit`. The model drivers still
 validate and load their compile cache inside the task and may compile again
 on a cache miss. Qwen input generation, torch golden computation, output
 readback and comparison also remain inside that allocation. Moving those CPU

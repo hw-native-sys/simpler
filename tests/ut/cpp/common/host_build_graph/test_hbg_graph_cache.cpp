@@ -743,6 +743,7 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromGraph) {
     storage.payload.scalar_data()[0] = 2718;
     execution->task_at(1).payload.scalar_data()[0] = 31415;
     storage.payload.tensor_data()[0].version = 1618;
+    storage.payload.tensor_data()[0].parallel_group = 7;
     storage.slot.completed_subtasks.store(1, std::memory_order_relaxed);
     storage.payload.published_block_count.store(1, std::memory_order_relaxed);
 
@@ -760,6 +761,7 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromGraph) {
     EXPECT_EQ(storage.payload.scalar_data()[0], 99U);
     EXPECT_EQ(execution->task_at(1).payload.scalar_data()[0], 18U);
     EXPECT_EQ(storage.payload.tensor_data()[0].version, 0);
+    EXPECT_EQ(storage.payload.tensor_data()[0].parallel_group, 0u);
     EXPECT_EQ(storage.task.task_id, TaskId::make_sub_task(/*parent_id=*/8, /*local_id=*/0));
     EXPECT_EQ(storage.task.packed_buffer_base, heap.base());
     EXPECT_EQ(storage.payload.tensor_data()[0].buffer.addr, reinterpret_cast<uint64_t>(second_boundary.data()));
