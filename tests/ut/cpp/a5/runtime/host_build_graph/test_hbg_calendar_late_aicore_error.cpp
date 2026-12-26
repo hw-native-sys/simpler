@@ -342,7 +342,7 @@ TEST_F(CalendarEagerSample, NextRunWithoutARequestCannotConfirmThePreviousSample
 struct alignas(128) CalendarGraphMockImage {
     static constexpr int32_t kWorkers = 6;
     simpler::percounter::PercounterControl control{};
-    uint32_t sink_index{0};
+    uint64_t sink_index{0};
     simpler::percounter::PercounterCounter counters[4]{};
     simpler::percounter::PercounterGraphInvocation invocations[2]{};
     simpler::percounter::PercounterGraphTemplate graph_template{1};
@@ -350,6 +350,7 @@ struct alignas(128) CalendarGraphMockImage {
     alignas(128) simpler::percounter::CalendarHeader calendar{};
     simpler::percounter::CalendarLane lanes[kWorkers]{};
     simpler::percounter::CalendarSpanRecord span{};
+    simpler::percounter::CalendarLaneSlice slices[kWorkers]{};
     uint32_t graph_order[2]{0, 1};
     simpler::percounter::CalendarGraphBinding bindings[2]{};
     uint64_t notify_slot{0};
@@ -374,13 +375,20 @@ struct alignas(128) CalendarGraphMockImage {
         calendar.graph_output_end = offsetof(CalendarGraphMockImage, rows) - cal;
         control.counters_offset = offsetof(CalendarGraphMockImage, counters);
         calendar.execution_bytes = static_cast<uint32_t>(sizeof(CalendarGraphMockImage) - cal);
-        for (uint32_t w = 0; w < workers; ++w)
+        span.slices_offset = offsetof(CalendarGraphMockImage, slices) - cal;
+        span.rows_offset = calendar.source_bytes;
+        span.binding_offset = calendar.dispatch_offset;
+        for (uint32_t w = 0; w < workers; ++w) {
+            lanes[w].dispatch_replica_stride = calendar.replica_stride;
             lanes[w].rows_offset =
                 static_cast<uint32_t>(offsetof(CalendarGraphMockImage, rows) + w * sizeof(rows[0]) - cal);
-        for (uint32_t g = 0; g < graphs; ++g)
-            invocations[g] = {offsetof(CalendarGraphMockImage, graph_template), 0, 1 + g, 1, 0, 0};
-        control.task_count = 2 + graphs;
+        }
         control.table_task_count = 2;
+        control.task_count = control.table_task_count + graphs;
+        for (uint32_t g = 0; g < graphs; ++g)
+            invocations[g] = {
+                offsetof(CalendarGraphMockImage, graph_template), 0, control.table_task_count + g, 1, 0, 0
+            };
         control.sink_count = 1;
         control.sinks_offset = offsetof(CalendarGraphMockImage, sink_index);
         control.graph_invocation_count = graphs;
@@ -400,12 +408,13 @@ using namespace simpler::percounter;
 
 constexpr uint32_t kBodySize = 12;
 
-std::vector<std::byte> scalar_graph() {
+std::vector<std::byte> scalar_graph(uint32_t boundary_tensors = 0) {
     std::vector<std::byte> image(sizeof(Graph));
     Graph graph{};
     graph.graph_key = 17;
     graph.task_count = graph.root_count = graph.scalar_arg_count = kBodySize;
     graph.boundary_scalar_count = 1;
+    graph.boundary_tensor_count = boundary_tensors;
     std::vector<GraphSubTask> tasks(kBodySize);
     std::vector<uint16_t> roots(kBodySize);
     for (uint32_t i = 0; i < kBodySize; ++i) {
@@ -670,6 +679,87 @@ TEST_F(CalendarInvocation, LastDispatchFailurePreservesReadyPrefixAndStopsFurthe
             image.prepare.cluster_ready[cluster].state,
             (uint64_t{1} << PERCOUNTER_GRAPH_READY_STEP_SHIFT) | PERCOUNTER_GRAPH_READY_FAILED
         );
+}
+
+TEST_F(CalendarInvocation, RelocatedOwnerBindsGraphShellFromPacketAndRejectsInvalidShell) {
+    struct alignas(ChipTaskStorage) Packet {
+        SharedMemoryHeader header{};
+        alignas(ChipTaskStorage) ChipTaskStorage tasks[kCount]{};
+        uint64_t scalars[kCount]{};
+        simpler::hbg::Tensor tensors[kCount]{};
+    } packet{};
+    TestGraphImageObject with_tensor{scalar_graph(/*boundary_tensors=*/1)};
+    runtime.publish_graph_section(GraphSectionSource::HostSnapshot, with_tensor.address(), with_tensor.section_bytes());
+    alignas(CalendarTaskBinding) CalendarTaskBinding bindings[kCount]{};
+    std::memset(bindings, 0xcc, sizeof(bindings));
+    packet.header.tasks.initial_storage = packet.tasks;
+    packet.header.tasks.total_tasks = kCount;
+    for (uint32_t rank = 0; rank < kCount; ++rank) {
+        packet.tasks[rank].bind_initial_task(shells[rank]);
+        packet.scalars[rank] = scalars[rank];
+        packet.tensors[rank] = make_test_boundary(0x1000 + 64 * rank);
+        packet.tasks[rank].payload.tensor_count = 1;
+        packet.tasks[rank].payload.bind_regions(&packet.tensors[rank], &packet.scalars[rank], nullptr);
+    }
+    runtime.set_gm_sm_ptr(&packet.header);
+    runtime.dev.host_total_tasks = kCount;
+    runtime.dev.sm_image_bytes = sizeof(packet);
+    image.control.argument_base_field = reinterpret_cast<uint64_t>(&packet.header.tasks.initial_storage);
+    image.control.graph_storage_address = reinterpret_cast<uint64_t>(bindings);
+    image.control.graph_storage_count = kCount;
+
+    uint64_t tasks = 0;
+    const uint32_t first = image.order[0];
+    const uint32_t second = image.order[1];
+    ASSERT_TRUE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
+    ASSERT_EQ(image.prepare.error, 0U);
+    EXPECT_EQ(tasks, kBodySize);
+    ASSERT_EQ(bindings[first].graph.slot.task_kind, TaskKind::GRAPH);
+    const auto *execution = graph_execution_from_outer_slot(bindings[first].graph.slot);
+    ASSERT_NE(execution, nullptr);
+    EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::MATERIALIZED);
+    ASSERT_EQ(execution->boundary_tensor_count, 1);
+    ASSERT_EQ(execution->boundary_tensors, &packet.tensors[first]);
+    EXPECT_EQ(execution->boundary_tensors[0].buffer.addr, 0x1000 + 64 * first);
+    for (uint32_t local = 0; local < kBodySize; ++local)
+        EXPECT_EQ(execution->kernel_arguments(local)[0], packet.scalars[first]);
+    const auto base = reinterpret_cast<uint64_t>(packet.tasks);
+    const auto original = reinterpret_cast<uint64_t>(execution->kernel_arguments(kBodySize - 1));
+    const auto copies = reinterpret_cast<uint64_t>(image.copies[first][kBodySize - 1]);
+    for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
+        const auto &dispatch = image.dispatches[first][r];
+        const auto expected = r == 0 ? original : copies + (r - 1) * sizeof(DispatchPayload);
+        EXPECT_EQ(dispatch.kernel_entry, entry);
+        ASSERT_EQ(dispatch.args_address, expected - base) << "replica " << r;
+        EXPECT_EQ(*reinterpret_cast<const uint64_t *>(base + dispatch.args_address), packet.scalars[first]);
+    }
+    EXPECT_EQ(reinterpret_cast<const uint8_t *>(&bindings[second])[0], 0xccU);
+
+    auto &source = packet.tasks[second];
+    const auto expect_rejected = [&](const char *reason) {
+        SCOPED_TRACE(reason);
+        reset_calendar_graph_prepare_counters(image.prepare, calendar_full_lane_cut(image.calendar));
+        image.prepare.next_graph_step = 1;
+        EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 1, &tasks));
+        EXPECT_EQ(image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+        EXPECT_EQ(image.prepare.error_invocation, second + 1);
+        EXPECT_EQ(reinterpret_cast<const uint8_t *>(&bindings[second])[0], 0xccU);
+    };
+
+    source.slot.task_kind = TaskKind::KERNEL;
+    expect_rejected("ordinary task");
+    source.slot.task_kind = TaskKind::GRAPH;
+    source.payload.image_arguments = &packet.tasks[first].payload;
+    expect_rejected("indirect packet arguments");
+
+    source.payload.bind_regions(&packet.tensors[second], reinterpret_cast<uint64_t *>(packet.tasks), nullptr);
+    expect_rejected("scalar inside task table");
+    source.payload.bind_regions(&packet.tensors[second], reinterpret_cast<uint64_t *>(&packet + 1), nullptr);
+    expect_rejected("scalar past packet");
+
+    source.payload.bind_regions(&packet.tensors[second], &packet.scalars[second], nullptr);
+    runtime.dev.sm_image_bytes = offsetof(Packet, tensors) + (second + 1) * sizeof(simpler::hbg::Tensor) - 1;
+    expect_rejected("truncated tensor descriptor");
 }
 
 }  // namespace graph_prepare_tests
@@ -1272,6 +1362,68 @@ TEST_F(OneshotRun, RejectsExecutorArtifactsWithDifferentCalendarProtocols) {
     AicoreLifecycleTestPeer::clear_topology_summary(matched);
     ASSERT_FALSE(matched.has_valid_topology_summary());
     EXPECT_EQ(percounter_post_handshake_init(&runtime, matched, kBudget), 0);
+}
+
+TEST_F(OneshotRun, RelocatedGraphInitSkipsPacketScanUntilOwnerPrepares) {
+    using simpler::percounter::CalendarTaskBinding;
+
+    struct alignas(ChipTaskStorage) Packet {
+        SharedMemoryHeader header{};
+        alignas(ChipTaskStorage) ChipTaskStorage tasks[2]{};
+    } packet{};
+    struct alignas(ChipTaskStorage) Workspace {
+        SharedMemoryHeader header{};
+        CalendarTaskBinding bindings[2]{};
+    } workspace{};
+    std::memset(workspace.bindings, 0xaa, sizeof(workspace.bindings));
+    packet.tasks[0].slot.task_kind = TaskKind::GRAPH;
+    packet.tasks[0].task.packed_buffer_base = packet.tasks[0].task.packed_buffer_end = &progress_word;
+    workspace.header.tasks.total_tasks = 2;
+    workspace.header.tasks.initial_storage = packet.tasks;
+
+    CalendarGraphMockImage graph_image{};
+    graph_image.init(kWorkers, 1, &progress_word);
+    graph_image.counters[0].completion_notify_address = graph_image.notify_slot;
+    graph_image.counters[0].completion_notify_target = 1;
+    graph_image.control.graph_storage_address = reinterpret_cast<uint64_t>(workspace.bindings);
+    graph_image.control.graph_storage_count = workspace.header.tasks.total_tasks;
+    graph_image.control.argument_base_field = reinterpret_cast<uint64_t>(&workspace.header.tasks.initial_storage);
+
+    prepare(2);
+    runtime.set_gm_sm_ptr(&workspace.header);
+    runtime.dev.host_total_tasks = 2;
+    runtime.dev.sm_image_bytes = sizeof(packet);
+    runtime.dev.image_section.bytes = sizeof(packet);
+    runtime.publish_scheduler_bootstrap(
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&graph_image.control),
+        reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(graph_image.control.rejected_exit)
+    );
+
+    ASSERT_NO_FATAL_FAILURE(start_prepared());
+    EXPECT_EQ(executor.early_graph_state_.load(), AicpuExecutor::kEarlyGraph);
+    EXPECT_EQ(reinterpret_cast<const uint8_t *>(&workspace.bindings[0])[0], 0xaaU);
+    EXPECT_EQ(reinterpret_cast<const uint8_t *>(&workspace.bindings[1])[0], 0xaaU);
+
+    // The shell has no Graph image. Localization fails after the owner binds it.
+    ack_all();
+    auto peer = std::async(std::launch::async, [&] {
+        return executor.run(&runtime);
+    });
+    const int leader_rc = executor.run(&runtime);
+    const int peer_rc = peer.get();
+    EXPECT_EQ(leader_rc, -SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(peer_rc, -SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(graph_image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+    EXPECT_EQ(graph_image.prepare.error_invocation, 1U);
+    EXPECT_EQ(workspace.bindings[0].graph.slot.task_kind, TaskKind::GRAPH);
+    EXPECT_EQ(workspace.bindings[0].graph.payload.image_arguments, &packet.tasks[0].payload);
+    EXPECT_EQ(reinterpret_cast<const uint8_t *>(&workspace.bindings[1])[0], 0xaaU);
+    ASSERT_TRUE(executor.completion_gate_.claim_cleanup());
+    executor.deinit(&runtime);
+    executor.handoff_run_terminal();
+    EXPECT_EQ(aicpu_finish_native_invocation(0, leader_rc), 0);
+    EXPECT_EQ(aicpu_finish_native_invocation(1, peer_rc), -SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(device_run_result_terminal(region).code, -SIMPLER_ERROR_INVALID_ARGS);
 }
 
 TEST_F(CalendarFinalizer, SupervisorDoesNotRenewAnAlreadyObservedCompletionAtFirstScan) {

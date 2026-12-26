@@ -203,8 +203,11 @@ replay without AICPU rebuilding these vectors in shared working memory.
 
 The RTS relocation count is 16 bits. If a launch needs more than 65,535
 ordinary Tensor pointers, AICPU binds that launch's vectors in working
-memory before START. Graph shells still need writable execution state.
-Graph materialization binds their child arguments in invocation storage.
+memory before START. Graph shells need writable execution state. On relocated
+launches without `args_dump`, the thread preparing each Graph initializes its
+shell slot from the RTS packet. For launches over the limit or with `args_dump`,
+AICPU binds the shells eagerly before START. Graph materialization binds child
+arguments in invocation storage.
 Treat descriptors and argument words as read-only. Order writes to tensor
 contents and indirect input tables before execution on the caller stream.
 
