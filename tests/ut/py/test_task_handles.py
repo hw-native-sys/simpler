@@ -34,12 +34,19 @@ def _dispatch(orch, args, _config):
     if previous is not None:
         with pytest.raises(KeyError, match="not live"):
             orch.submit_sub(previous, _args())
-    orch._last_program = args.handle(0)
-    with pytest.raises(ValueError, match="cannot unregister a borrowed"):
-        orch._worker.unregister(args.handle(0))
+    program = args.handle(0)
+    orch._last_program = program
+    worker = orch._worker
+    with pytest.raises(RuntimeError, match="application root"):
+        worker.register(_cpu, kind="sub")
+    with pytest.raises(RuntimeError, match="application root"):
+        worker.child(orch.topology.children[0])
+    for operation in (worker.unregister, worker.run, worker.submit):
+        with pytest.raises(RuntimeError, match="application root"):
+            operation(program)
     with pytest.raises(ValueError, match="cannot receive handle"):
-        orch.submit_sub(args.handle(0), args)
-    orch.submit_sub(args.handle(0), _args())
+        orch.submit_sub(program, args)
+    orch.submit_sub(program, _args())
 
 
 def _relay(orch, args, cfg):

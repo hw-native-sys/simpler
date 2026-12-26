@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Root programs execute only in the scope of their live registration."""
 
+import multiprocessing
 from functools import partial
 
 import pytest
@@ -284,3 +285,28 @@ def test_same_orchestration_runs_on_root_and_child(transport, require_mpi, tmp_p
         failed = root.submit(both, _request(0, both, cpu))
         with pytest.raises(RuntimeError, match="stage input must be nonzero"):
             failed.wait()
+
+
+def test_fork_does_not_transfer_registration_authority():
+    stage = WorkerSpec(3, name="stage", children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage]), transport="mailbox") as root:
+        child = root.child("stage")
+        entry = child.register(_stage, kind="orch")
+
+        def check_inherited_reference():
+            with pytest.raises(RuntimeError, match="application root"):
+                root.submit(entry)
+            with pytest.raises(RuntimeError, match="application root"):
+                child.unregister(entry)
+            with pytest.raises(RuntimeError, match="application root"):
+                child.register(_stage, kind="orch")
+
+        process = multiprocessing.get_context("fork").Process(target=check_inherited_reference)
+        process.start()
+        process.join(10)
+        if process.is_alive():
+            process.kill()
+            process.join()
+            pytest.fail("inherited Worker operation blocked in the child process")
+        assert process.exitcode == 0
+        child.unregister(entry)

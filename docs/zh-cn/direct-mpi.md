@@ -93,7 +93,7 @@ with Worker(pod, platform="a2a3sim", startup_hook=hook) as worker:
     worker.init()
 ```
 
-`context.rank` 是调度节点在父节点下的逻辑 ID，`context.artifact_roots` 将归档摘要映射到安装目录。钩子可以返回带 `close()` 的资源对象。执行进程确认 Worker 已完成清理后，才会关闭该对象。程序由应用进程调用 `register()` 统一登记，启动时和运行时都使用相同的 [MPI 控制协议](../direct-mpi/protocol.md#control-payload)逐层下发。
+`context.rank` 是调度节点在父节点下的逻辑 ID，`context.artifact_roots` 将归档摘要映射到安装目录。钩子可通过 `context.inner_worker` 查看本地拓扑、准备本地资源，启动期间也须遵守[非根 Worker 的权限约束](design/callable-identity-registration.md)。钩子返回的资源对象可通过 `task_scope(args)` 为下发的任务提供资源。执行进程确认 Worker 已完成清理后，才会调用该对象的 `close()`。程序由应用进程调用 `register()` 统一登记，启动时和运行时都使用相同的 [MPI 控制协议](../direct-mpi/protocol.md#control-payload)逐层下发。
 
 `close()` 停止接收新任务，等待在途任务结束，再关闭各进程。每个执行进程都要确认收到关闭命令，所有 rank 都要确认清理成功。缺少最终报告或清理失败时，即使启动器正常退出，`close()` 也会报错。如果 Supervisor 在关闭期间以非零状态退出，即使本地 MPI 已成功断开，也要先检查各 rank 的清理报告并重启应用，才能再次启动 MPI Worker。
 

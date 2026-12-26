@@ -141,6 +141,8 @@ def _hook_settings(directory, *, reject=False):
 import socket
 from pathlib import Path
 
+import pytest
+
 def blocked_task(_orch, args, _config):
     with socket.create_connection(("127.0.0.1", args.scalar(0)), timeout=10) as peer:
         assert peer.recv(1) == b"x"
@@ -150,6 +152,8 @@ class Prepare:
     def __init__(self, context):
         self.worker = context.inner_worker
         assert not self.worker._initialized
+        with pytest.raises(RuntimeError, match="application root"):
+            self.worker.register(blocked_task, kind="orch")
         assert self.worker._config["heap_ring_size"] == 1 << 20
         assert self.worker._config["runtime"] == "tensormap_and_ringbuffer"
         assert self.worker._config["collect_across_runs"]

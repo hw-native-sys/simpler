@@ -60,6 +60,7 @@ class WorkerRef:
 
     def unregister(self, handle: CallableHandle) -> None:
         """Release one registration held at this node."""
+        self._root._require_application_root()
         self._root._unregister_scoped(self._node, handle)
 
 
