@@ -18,7 +18,6 @@
 
 #include "aicore_lifecycle.h"
 #include "aicpu_executor.h"
-#include "common/calendar_start_gate.h"
 #include "aicpu/abort_aicore_startup.h"
 #include "args_dump_service.h"
 #include "calendar_task_timing.h"
@@ -98,58 +97,6 @@ join_retirement_barrier(Runtime *runtime, std::atomic<int32_t> &arrived, int32_t
         if (run_rc == 0) return -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
     }
     return run_rc;
-}
-
-static bool wait_for_calendar_start_gate(const Runtime *runtime) {
-    const uint64_t local = runtime->dev.calendar_start_gate_local;
-    if (local == 0) return true;
-    const uint64_t epoch = runtime->dev.calendar_start_gate_epoch;
-    const auto *config = reinterpret_cast<const CalendarStartGateConfig *>(runtime->dev.calendar_start_gate_config);
-    cache_invalidate_range(config, sizeof(*config));
-    const uint32_t rank = config->rank;
-    const uint32_t size = config->size;
-    const uint64_t arrivals = config->arrivals_offset;
-    if (size < 2 || rank >= size || size > CALENDAR_START_GATE_MAX_RANKS ||
-        arrivals % CALENDAR_START_GATE_ALIGNMENT != 0 ||
-        arrivals > UINT64_MAX - uint64_t{size} * CALENDAR_START_GATE_ALIGNMENT ||
-        arrivals < CALENDAR_START_GATE_CONFIG_OFFSET + sizeof(*config) + uint64_t{size} * sizeof(uint64_t))
-        return false;
-    const auto *addresses = reinterpret_cast<const uint64_t *>(config + 1);
-    cache_invalidate_range(addresses, size * sizeof(uint64_t));
-    if (addresses[rank] != local) return false;
-    for (uint32_t peer = 0; peer < size; ++peer)
-        if (addresses[peer] == 0 || addresses[peer] % CALENDAR_START_GATE_ALIGNMENT != 0 ||
-            addresses[peer] > UINT64_MAX - arrivals - uint64_t{size} * CALENDAR_START_GATE_ALIGNMENT)
-            return false;
-    const uint64_t begin = get_sys_cnt_aicpu();
-    auto *arrival =
-        reinterpret_cast<uint64_t *>(addresses[0] + arrivals + uint64_t{rank} * CALENDAR_START_GATE_ALIGNMENT);
-    __atomic_store_n(arrival, epoch, __ATOMIC_RELEASE);
-    if (rank == 0) {
-        if (!wait_with_scheduler_timeout([&] {
-                for (uint32_t peer = 0; peer < size; ++peer) {
-                    const auto *flag = reinterpret_cast<const uint64_t *>(
-                        local + arrivals + uint64_t{peer} * CALENDAR_START_GATE_ALIGNMENT
-                    );
-                    if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != epoch) return false;
-                }
-                return true;
-            }))
-            return false;
-        for (uint32_t peer = 1; peer < size; ++peer)
-            __atomic_store_n(reinterpret_cast<uint64_t *>(addresses[peer]), epoch, __ATOMIC_RELEASE);
-        __atomic_store_n(reinterpret_cast<uint64_t *>(local), epoch, __ATOMIC_RELEASE);
-    } else if (!wait_with_scheduler_timeout([local, epoch] {
-                   return __atomic_load_n(reinterpret_cast<const uint64_t *>(local), __ATOMIC_ACQUIRE) == epoch;
-               })) {
-        return false;
-    }
-    auto *result = reinterpret_cast<uint64_t *>(local + CALENDAR_START_GATE_RESULT_OFFSET);
-    result[0] = epoch;
-    result[1] = epoch;
-    result[2] = begin;
-    result[3] = get_sys_cnt_aicpu();
-    return true;
 }
 
 template <typename Predicate>
@@ -585,21 +532,6 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
     if (need_sync_prepare_calendar_) prepare_calendar(runtime, tidx, nthreads);
     else if (prepare_graphs_) flush_early_graph_timing(runtime, tidx);
-
-    if (is_leader && !init_failed_.load(std::memory_order_acquire) && !wait_for_calendar_start_gate(runtime)) {
-        record_lifecycle_timeout(runtime, "calendar start gate");
-        init_failed_.store(true, std::memory_order_release);
-        if (graph_prepare_initialized_.load(std::memory_order_acquire)) {
-            auto *control = simpler::percounter::percounter_control(runtime);
-            if (simpler::percounter::valid_calendar_graph_prepare_region(control)) {
-                simpler::percounter::calendar_abort_pending_graph_prepare(
-                    control, *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
-                                 control, control->graph_prepare_offset
-                             )
-                );
-            }
-        }
-    }
 
     // Only the leader can publish START. A follower timing out concurrently
     // must not issue EXIT before that publication or skip the late-reader ACK.

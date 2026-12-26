@@ -720,7 +720,7 @@ publish. Eviction drops the lookup reference. In-flight readers retain
 their selected rows. When training moves resource arrays to a new outer plan,
 their bytes transfer from training to encoded storage without increasing
 live or peak storage. Each chip can optimize ordinary placement within
-its own dependency windows, independently of a device start gate.
+its own dependency windows.
 
 For both outer and Graph `STORE` records, `training_us` starts after sample
 readback and cost extraction. It includes scoring and final encoding of the

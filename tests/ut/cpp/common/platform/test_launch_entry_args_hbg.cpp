@@ -26,8 +26,9 @@
 
 using namespace launch_entry_args_test;
 TEST_F(LaunchEntryArgs, DescriptorLayoutKeepsSharedStateAsAnExternalAddress) {
+    EXPECT_EQ(sizeof(DeviceRuntimeLaunchDesc), 256U);
     EXPECT_EQ(offsetof(DeviceRuntimeLaunchDesc, ccu_workspace_addr), 80U);
-    EXPECT_EQ(offsetof(DeviceRuntimeLaunchDesc, sm_image_bytes), 240U);
+    EXPECT_EQ(offsetof(DeviceRuntimeLaunchDesc, sm_image_bytes), 216U);
     EXPECT_LT(offsetof(DeviceRuntimeLaunchDesc, shared_state_addr), sizeof(DeviceRuntimeLaunchDesc));
 }
 

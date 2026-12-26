@@ -176,7 +176,6 @@ int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
 extern "C" size_t runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *, const ArgDirection *, size_t)
     __attribute__((weak));
-extern "C" int set_run_calendar_start_gate_impl(Runtime *, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern "C" int acquire_hbg_urma_run(void *, const uint64_t *, int32_t, UrmaRunLease *, bool) __attribute__((weak));
 __attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 /**
@@ -1867,8 +1866,7 @@ static int prepare_urma_report(OnboardNativeRunContext &state, bool caller_owns_
 
 static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor, bool independent_preparation,
-    const CalendarStartGate *calendar_gate = nullptr
+    const NativeRunDescriptor *descriptor, bool independent_preparation
 ) {
     // One prepare owns this module's thread-local workspace and diagnostic
     // transaction until its cleanup returns, including across host callbacks.
@@ -2184,12 +2182,6 @@ static int prepare_native_run(
         } else if (state->descriptor.ccu_workspace_addr != 0) {
             return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INVALID_ARGUMENT, thread_attached);
         }
-        if (calendar_gate != nullptr) {
-            rc = set_run_calendar_start_gate_impl(
-                state->runtime.get(), calendar_gate->local_address, calendar_gate->config_address, calendar_gate->epoch
-            );
-            if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
-        }
         // Bind owns the source image. Snapshot it before the launch transfers
         // it through RTS host input (HBG Kernel) or pinned metadata (Program).
         {
@@ -2265,15 +2257,6 @@ int simpler_prepare_run(
     const NativeRunDescriptor *descriptor
 ) {
     return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, false);
-}
-
-int simpler_prepare_run_with_calendar_start_gate(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor, const CalendarStartGate *gate
-) {
-    if (gate == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (set_run_calendar_start_gate_impl == nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, false, gate);
 }
 
 int simpler_prepare_caller_run(

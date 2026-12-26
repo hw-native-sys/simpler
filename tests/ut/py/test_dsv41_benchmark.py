@@ -11,8 +11,6 @@
 import importlib.util
 import json
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -340,45 +338,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
         self.assertEqual(trace.lookup_keys[7], ["markov"])
         self.assertEqual(trace.lookups_per_launch[1], {7: 1})
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "the gate wraps an ELF shared library")
-    def test_calendar_gate_only_synchronizes_device_start(self):
-        source = Path(__file__).parent / "support/dspark_gate"
-        common = ROOT / "src/common"
-        flags = [
-            "c++",
-            "-std=c++17",
-            f"-I{common}",
-            f"-I{common}/platform/include",
-            f"-I{source}",
-            f"-I{SCRIPT.parent}",
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "host_build_graph"
-            root.mkdir()
-            probe = root / "probe"
-            subprocess.run(
-                [
-                    *flags,
-                    "-ffunction-sections",
-                    "-Wl,--gc-sections",
-                    source / "probe.cpp",
-                    "-ldl",
-                    "-pthread",
-                    "-o",
-                    probe,
-                ],
-                check=True,
-            )
-            subprocess.run(
-                [*flags, "-shared", "-fPIC", source / "runtime.cpp", "-o", root / "libhost_runtime_impl.so"],
-                check=True,
-            )
-            for env in ({}, {"DSPARK_PHASE_SELECTION": "group"}):
-                with self.subTest(env=env):
-                    run = subprocess.run([probe], env=env, text=True, capture_output=True, check=True, timeout=15)
-                    self.assertEqual(run.stdout.splitlines(), ["start epoch=1", "start epoch=2"])
-
-    def test_calendar_comparison_verifies_matching_start_gate_epochs(self):
+    def test_calendar_comparison_uses_same_device_gaps_and_checks_rank_coverage(self):
         adapter_spec = importlib.util.spec_from_file_location(
             "dspark_calendar_hash", SCRIPT.with_name("dspark_calendar_hash.py")
         )
@@ -392,7 +352,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
         )
         common.update(sampling={"warmup": 8, "rounds": 8}, business_kernel_sha256={"kernel": "same"})
 
-        def make_arm(path, mode, gate):
+        def make_arm(path, mode):
             path.mkdir(exist_ok=True)
             (path / "prepared.json").write_text(json.dumps({**common, "calendar_mode": mode}))
             (path / "device-status.json").write_text(
@@ -402,7 +362,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                         "passed": True,
                         "inout_resets": len(order),
                         "active_requests_order": order,
-                        "runtime_identity": {"gate_sha256": "same" if gate == "CALENDAR" else None},
+                        "runtime_identity": {"runtime_sha256": {"host_path": "same"}},
                         "started_at_ns": 1,
                         "command": [],
                     }
@@ -419,19 +379,15 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     if miss:
                         lines.append(f"A5 calendar: STORE rows=32 pid={pid} kind={kind} key={key} training_us=5")
                     fields = f"pid={pid} inv={inv}"
+                    start = rank * 1_000_000 + inv * (1200 + 100 * rank)
                     lines.extend(
                         (
                             f"[STRACE] name=chip.run.runner_run.aicpu_launch {fields} ts=1000",
                             f"[STRACE] name=chip.run.runner_run.device_wall {fields} dev_id={rank}",
                             f"[STRACE] name=chip.run.runner_run.aicore_wall {fields} dur=10000 "
-                            "aicore_start_cycle=120 aicore_cnt_hz=100000000",
+                            f"aicore_start_cycle={start} aicore_end_cycle={start + 1000} aicore_cnt_hz=100000000",
                         )
                     )
-                    if gate:
-                        lines.append(
-                            f"[{gate}_START_GATE] epoch={inv} peer_epoch={inv} device={rank} rank={rank} "
-                            "gate_begin_cycles=10 gate_end_cycles=100"
-                        )
             (path / "benchmark.strace.log").write_text("\n".join(lines) + "\n")
 
         with tempfile.TemporaryDirectory() as directory:
@@ -441,49 +397,33 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 bucket=root / "bucket",
                 output=root / "result.json",
                 reference_outputs=None,
-                require_start_gate=True,
             )
             tensor = Mock()
             tensor.numel.return_value = 1
             outputs = {count: dict.fromkeys(adapter.OUTPUTS, tensor) for count in adapter.ACTIVE_REQUESTS}
             torch = SimpleNamespace(load=Mock(return_value=outputs), equal=Mock(return_value=True))
             with patch.dict("sys.modules", {"torch": torch}):
-                for gate, kind in (("CALENDAR", "calendar"), ("DEVICE", "device")):
-                    with self.subTest(gate=gate):
-                        make_arm(args.exact, "exact", gate)
-                        make_arm(args.bucket, "bucket", gate)
-                        adapter.compare(args)
-                        result = json.loads(args.output.read_text())
-                        self.assertTrue(result["start_gate_verified"])
-                        self.assertTrue(result["within_performance_limits"])
-                        self.assertEqual(result["verified_start_gate_epochs_per_rank"], {kind: len(order)})
-                make_arm(args.exact, "exact", "CALENDAR")
-                make_arm(args.bucket, "bucket", "CALENDAR")
+                make_arm(args.exact, "exact")
+                make_arm(args.bucket, "bucket")
+                adapter.compare(args)
+                result = json.loads(args.output.read_text())
+                self.assertTrue(result["within_performance_limits"])
+                for arm in ("exact", "bucket"):
+                    self.assertEqual(result[arm]["max_same_device_aicore_gap_us"], [3.0] * 8)
                 trace = args.bucket / "benchmark.strace.log"
                 good = trace.read_text()
-                trace.write_text(good.replace("gate_end_cycles=100", "gate_end_cycles=1", 1))
-                with self.assertRaisesRegex(ValueError, "invalid gate rendezvous"):
+                trace.write_text(good.replace("aicore_end_cycle=10600 ", "aicore_end_cycle=11600 ", 1))
+                with self.assertRaisesRegex(ValueError, "overlap"):
                     adapter.compare(args)
                 trace.write_text(good + "[STRACE] name=chip.run.bind.calendar.exchange dur=4\n")
                 with self.assertRaisesRegex(ValueError, "unexpected cross-rank"):
                     adapter.compare(args)
-                trace.write_text(good.replace("[CALENDAR_START_GATE]", "[OMITTED]"))
-                args.require_start_gate = False
-                with self.assertRaisesRegex(ValueError, "missing matching calendar start"):
+                trace.write_text(good.replace("aicore_wall pid=11 inv=12 ", "omitted pid=11 inv=12 "))
+                with self.assertRaisesRegex(ValueError, "missing timing"):
                     adapter.compare(args)
-                args.require_start_gate = True
-                make_arm(args.bucket, "bucket", "DEVICE")
-                with self.assertRaisesRegex(ValueError, "differ in verified_start_gate_epochs_per_rank"):
+                trace.write_text(good.replace("dev_id=1", "dev_id=0", 1))
+                with self.assertRaisesRegex(ValueError, "missing timing"):
                     adapter.compare(args)
-                make_arm(args.bucket, "bucket", None)
-                with self.assertRaisesRegex(ValueError, "missing matching"):
-                    adapter.compare(args)
-                args.require_start_gate = False
-                make_arm(args.exact, "exact", None)
-                adapter.compare(args)
-                result = json.loads(args.output.read_text())
-                self.assertFalse(result["start_gate_verified"])
-                self.assertFalse(result["within_performance_limits"])
 
     def test_restore_inouts_keeps_prefix_cache_pools_resident_and_restores_recurrent_state(self):
         class FakeTensor:
@@ -581,7 +521,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     self.assertNotIn("compressed_cache_pool", readback_seen)
                     self.assertIn("weights", readback_seen)
 
-    def test_gate_runtime_scope_handles_calendar_host_contract_version(self):
+    def test_runtime_identity_handles_calendar_host_contract_version(self):
         import simpler_setup.runtime_builder as rb_module  # noqa: PLC0415
         from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
 
@@ -604,22 +544,19 @@ class DSparkBenchmarkTests(unittest.TestCase):
             for name, path in paths.items():
                 path.write_bytes(f"stub-{name}".encode())
 
-            binaries = RuntimeBinaries(**paths, a5_calendar_host_contract_version=1)
+            binaries = RuntimeBinaries(**paths, a5_calendar_host_contract_version=2)
             fake_builder = Mock()
             fake_builder.get_binaries.return_value = binaries
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ASCEND_HOME_PATH", None)
-                with (
-                    patch.object(rb_module, "RuntimeBuilder", return_value=fake_builder) as mock_builder_cls,
-                    adapter.gate_runtime_scope(None) as identity,
-                ):
+                with patch.object(rb_module, "RuntimeBuilder", return_value=fake_builder) as mock_builder_cls:
+                    identity = adapter.runtime_identity()
                     mock_builder_cls.assert_called_once_with("a5")
                     fake_builder.get_binaries.assert_called_once_with("host_build_graph")
                     self.assertEqual(set(identity["runtime_sha256"]), set(paths))
                     for name, path in paths.items():
                         self.assertEqual(identity["runtime_sha256"][name], adapter.file_hash(path.resolve(strict=True)))
-                    self.assertEqual(identity["a5_calendar_host_contract_version"], 1)
-                    self.assertIsNone(identity["gate_sha256"])
+                    self.assertEqual(identity["a5_calendar_host_contract_version"], 2)
 
 
 if __name__ == "__main__":

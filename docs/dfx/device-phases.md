@@ -79,10 +79,18 @@ deep-dive — see [l2-timing.md](l2-timing.md).
   thread scans the task-timing dispatch records once and writes the header's
   `task_timing_tail_used` bit. This is outside the scheduler dispatch hot path;
   capture-disabled runs only pay a null-base check at this once-per-run point.
-* Host first reads only the header + phase prefix and reduces each phase across
-  threads as `max(end) - min(start)` (`DeviceRunnerBase::read_device_wall_ns`).
-  It copies the larger task-timing tail only when the header says at least one
-  tagged task was dispatched. It caches per-phase ns
+* With timing enabled, A5 Program runs on runner-owned streams queue a single
+  asynchronous D2H copy of the complete image into the slot's pinned output
+  storage. The AICPU stream waits for AICore completion before the copy and
+  records its completion event after it. This also applies to runs with no
+  Host output tensors. A rejected enqueue fails the run and closes runner
+  admission under the [partial launch rules](../design/run-completion-fence.md).
+  Direct readback, including the pinned-memory fallback,
+  reads the header and phases first and copies the tail only if used.
+* After completion, `DeviceRunnerBase::read_device_wall_ns` checks the phase
+  generation, reduces each phase across threads as `max(end) - min(start)`,
+  and reads task timings only if the header marks the tail in use.
+  It caches per-phase ns
   (`last_device_phase_ns`), and emits each non-zero phase as a `clk=dev`
   `[STRACE]` marker nested under `chip.run.runner_run.device_wall`
   (see [host-trace.md](host-trace.md)).
@@ -189,8 +197,10 @@ threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
   0..15 tag), co-located with the other per-task scheduling flags. The 16 slots
   are a fixed `TaskTimingRecord[16]` **tail** appended after the `AicpuPhaseRecord`
   region in the same device buffer — same base pointer and per-run reset.
-  A 32-byte header at the front lets the host skip the tail D2H entirely when
+  A 32-byte header at the front lets direct readback skip the tail D2H when
   no task was tagged (saving 1536 bytes on a2a3 and 3584 bytes on a5 per run).
+  The asynchronous path transfers the tail with the prefix because the device
+  sets this bit during execution.
   The tail is a distinct record type (dispatch/finish, not start/end) reduced by
   **min(dispatch) / max(finish)**, not an `AicpuPhase`
   (those fire once per run/thread; a slot takes many block/subtask events).

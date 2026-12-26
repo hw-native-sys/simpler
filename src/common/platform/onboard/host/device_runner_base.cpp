@@ -327,6 +327,7 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
     outcome.receipt = std::move(transaction.receipt);
     if (transaction.progress == LaunchProgress::NotStarted) {
         outcome.prepared->output_staging.reset();
+        outcome.prepared->phase_staging = nullptr;
         outcome.prepared->direct_output_copy = false;
         if (!outcome.prepared->diagnostic_window_open) {
             const bool withdrawn = withdraw_unlaunched_collectors_for_run(
@@ -1821,6 +1822,8 @@ int DeviceRunnerBase::acquire_transfer_storage_locked(
 }
 
 namespace {
+constexpr size_t kDevicePhaseBytes = device_phase_buffer_bytes(PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH);
+
 // Device slices can be packed in a different order from TaskArgs (e.g. INOUT before OUT).
 // Derive the mapping from the existing bindings, without retaining another per-run argument list.
 struct ProgramOutputLayout {
@@ -1848,15 +1851,27 @@ struct ProgramOutputLayout {
 }  // namespace
 
 int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
-    if (!prepared.runtime || !prepared.runtime->has_pending_outputs()) return 0;
+    if (!prepared.runtime) return 0;
+    constexpr std::string_view platform = SIMPLER_PLATFORM_NAME;
+    const bool stage_timing =
+        (platform == "a5" || platform == "a5sim") && prepared.kernel_args.args.device_wall_data_base != 0 &&
+        !execution_mode_latch().is_kernel() && !prepared.caller_owns_submission && prepared.caller_stream == nullptr;
+    const bool outputs = prepared.runtime->has_pending_outputs();
+    if (!outputs && !stage_timing) return 0;
     const auto &transfers = prepared.runtime->host_transfers();
+    const int count = outputs ? transfers.args->tensor_count() : 0;
     size_t bytes = 0;
-    for (int i = 0; i < transfers.args->tensor_count(); ++i) {
+    for (int i = 0; i < count; ++i) {
         if (!transfers.outputs[i]) continue;
         const size_t size = transfers.args->tensor(i).nbytes();
         const size_t aligned = RetainedTempBump::align_up(size);
         if (aligned < size || aligned > SIZE_MAX - bytes) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         bytes += aligned;
+    }
+    const size_t phase_offset = bytes;
+    if (stage_timing) {
+        if (bytes > SIZE_MAX - kDevicePhaseBytes) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        bytes += kDevicePhaseBytes;
     }
     const auto slot = prepared.pipeline_slot;
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
@@ -1876,17 +1891,27 @@ int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
         if (free_rc != 0) return free_rc;
         if (reclaimed) rc = acquire();
         if (out_of_memory) {
-            prepared.direct_output_copy = true;
+            prepared.direct_output_copy = outputs;
             return 0;
         }
     }
     if (rc != 0) return rc;
     prepared.output_staging = std::shared_ptr<std::byte>(storage.storage, static_cast<std::byte *>(out));
+    if (stage_timing) prepared.phase_staging = prepared.output_staging.get() + phase_offset;
     return 0;
 }
 
 int DeviceRunnerBase::queue_program_outputs(PreparedExecution &prepared, rtStream_t stream) {
     if (!prepared.output_staging) return 0;
+    if (prepared.phase_staging) {
+        // The device sets task_timing_tail_used during execution. One fenced DMA covers either outcome.
+        const auto *source = reinterpret_cast<const void *>(prepared.kernel_args.args.device_wall_data_base);
+        const int rc = aclrtMemcpyAsync(
+            prepared.phase_staging, kDevicePhaseBytes, source, kDevicePhaseBytes, ACL_MEMCPY_DEVICE_TO_HOST, stream
+        );
+        if (rc != 0) return rc;
+        if (!prepared.runtime->has_pending_outputs()) return 0;
+    }
     const auto &bound = prepared.runtime->get_orch_args();
     const auto &args = *prepared.runtime->host_transfers().args;
     const ProgramOutputLayout layout(*prepared.runtime);
@@ -1916,6 +1941,7 @@ int DeviceRunnerBase::queue_program_outputs(PreparedExecution &prepared, rtStrea
 void DeviceRunnerBase::finish_program_outputs(ActiveExecution &active, const HostApi &api) {
     auto &prepared = *active.prepared;
     auto staging = std::move(prepared.output_staging);
+    prepared.phase_staging = nullptr;
     const bool direct = std::exchange(prepared.direct_output_copy, false);
     // A cancelled producer leaves old contents in a reused OUT slice. Its queued
     // DMA has stopped, but those bytes must never reach the new caller.
@@ -1926,7 +1952,7 @@ void DeviceRunnerBase::finish_program_outputs(ActiveExecution &active, const Hos
         active.direct_output_rc = copy_back_host_outputs(*prepared.runtime, api);
         return;
     }
-    if (!staging) return;
+    if (!staging || !prepared.runtime->has_pending_outputs()) return;
     const auto &transfers = prepared.runtime->host_transfers();
     const ProgramOutputLayout layout(*prepared.runtime);
     for (int i = 0; i < transfers.args->tensor_count(); ++i) {
@@ -6113,7 +6139,7 @@ uint64_t DeviceRunnerBase::consume_device_fault_notices() noexcept {
     return own;
 }
 
-void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
+void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::byte *phase_staging) {
     // Pull the per-thread AICPU phase records back from the device buffer that
     // AICPU writes through via KernelArgs::device_wall_data_base. (We can't use
     // the device_k_args_ shadow here — CANN's rtAicpuKernelLaunchExWithArgs
@@ -6137,8 +6163,16 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
     constexpr int kThreads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
     using BufferPrefix = DevicePhaseBufferPrefixStorage<kThreads>;
     static_assert(sizeof(BufferPrefix) == task_timing_tail_offset(kThreads), "device-phase prefix layout drift");
+    if (phase_staging) std::atomic_thread_fence(std::memory_order_acquire);
+    const auto read = [&](void *dst, size_t offset, size_t bytes) -> int {
+        if (phase_staging) {
+            std::memcpy(dst, phase_staging + offset, bytes);
+            return 0;
+        }
+        return rtMemcpy(dst, bytes, static_cast<const std::byte *>(slot_ptr) + offset, bytes, RT_MEMCPY_DEVICE_TO_HOST);
+    };
     BufferPrefix buf{};
-    int wall_rc = rtMemcpy(&buf, sizeof(buf), slot_ptr, sizeof(buf), RT_MEMCPY_DEVICE_TO_HOST);
+    const int wall_rc = read(&buf, 0, sizeof(buf));
     if (wall_rc != 0) {
         LOG_WARN("rtMemcpy(device_phase) D2H failed: %d", wall_rc);
         return;
@@ -6192,14 +6226,11 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
         out.run_wall_end_cycles = run_wall_start + span_cycles[static_cast<int>(AicpuPhase::RunWall)];
     }
 
-    // A nonzero header means the last AICPU thread found at least one
-    // dispatched timing slot. The conditional callback D2Hs the optional tail
-    // and resolves it on the phase `origin` timeline.
+    // Only dispatched timing slots contribute to the phase timeline.
     constexpr int kTailRecords = task_timing_buffer_slots(kThreads);
     int tail_rc = read_task_timing_tail_if_used(buf.header, [&]() {
         TaskTimingRecord tail[kTailRecords] = {};
-        const void *tail_src = reinterpret_cast<const uint8_t *>(slot_ptr) + task_timing_tail_offset(kThreads);
-        int rc = rtMemcpy(tail, sizeof(tail), tail_src, sizeof(tail), RT_MEMCPY_DEVICE_TO_HOST);
+        const int rc = read(tail, task_timing_tail_offset(kThreads), sizeof(tail));
         if (rc != 0) return rc;
         resolve_task_timing_slots_ns(
             tail, kThreads, origin,

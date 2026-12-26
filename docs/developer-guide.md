@@ -104,7 +104,8 @@ through manifest publication while compiling targets in parallel within a build,
 records the three checksums after a successful build, and checks them when
 looking up prebuilt binaries. On A5, `ChipWorker::init` also verifies
 the loaded host runtime's Calendar contract version
-(`simpler_a5_calendar_host_contract_version`) before launch. Because `dlopen`
+(`simpler_a5_calendar_host_contract_version`) before launch. A5 contract v2
+requires a 256-byte launch descriptor. Because `dlopen`
 reuses an already-loaded `libhost_runtime.so` mapped from the same path, unload
 older runtime modules or restart the process (or deploy to a separate versioned
 directory) when upgrading or rolling back in place. If a build was interrupted

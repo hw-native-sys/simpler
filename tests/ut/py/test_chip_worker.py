@@ -2357,13 +2357,14 @@ class TestWorkerNativeChip:
             host_path=Path("host.so"),
             aicpu_path=Path("cpu.so"),
             aicore_path=Path("core.o"),
-            a5_calendar_host_contract_version=1,
+            a5_calendar_host_contract_version=2,
         )
         task_module._initialize_chip_runtime(fake, 0, bins_with_contract)
-        assert calls[-1][1] == {"required_a5_calendar_host_contract": 1}
+        assert calls[-1][1] == {"required_a5_calendar_host_contract": 2}
 
+    @pytest.mark.parametrize("loaded_contract", [None, 1], ids=["missing-symbol", "v1"])
     def test_in_place_calendar_upgrade_rejects_stale_loaded_host_and_succeeds_fresh_process(
-        self, tmp_path, kernel_symbol_runtime
+        self, tmp_path, kernel_symbol_runtime, loaded_contract
     ):
         from dataclasses import replace  # noqa: PLC0415
 
@@ -2378,9 +2379,9 @@ class TestWorkerNativeChip:
         from simpler_setup.runtime_compiler import place_binary  # noqa: PLC0415
 
         mismatch_log = tmp_path / "mismatch_lifecycle.log"
-        legacy_host = kernel_symbol_runtime()
-        upgraded_host = kernel_symbol_runtime(calendar_host_contract=1)
-        mismatched_host = kernel_symbol_runtime(calendar_host_contract=2, lifecycle_log=mismatch_log)
+        legacy_host = kernel_symbol_runtime(calendar_host_contract=loaded_contract)
+        upgraded_host = kernel_symbol_runtime(calendar_host_contract=2)
+        mismatched_host = kernel_symbol_runtime(calendar_host_contract=3, lifecycle_log=mismatch_log)
 
         lib_dir = tmp_path / "lib"
         rt_dir = lib_dir / "a5" / "sim" / "host_build_graph"
@@ -2403,14 +2404,15 @@ class TestWorkerNativeChip:
         aicpu_dest = rt_dir / "libaicpu_kernel.so"
         aicore_dest = rt_dir / "libaicore_kernel.so"
         shutil.copy2(legacy_host, host_dest)
-        aicpu_dest.write_bytes(b"aicpu-v0")
-        aicore_dest.write_bytes(b"aicore-v0")
+        aicpu_dest.write_bytes(b"aicpu-old")
+        aicore_dest.write_bytes(b"aicore-old")
 
         legacy_bins = RuntimeBinaries(
             host_path=host_dest,
             aicpu_path=aicpu_dest,
             aicore_path=aicore_dest,
             sim_context_path=sim_ctx_so,
+            a5_calendar_host_contract_version=loaded_contract,
         )
         legacy_worker = _ChipWorker()
         task_module._initialize_chip_runtime(legacy_worker, 0, legacy_bins)
@@ -2420,8 +2422,8 @@ class TestWorkerNativeChip:
 
             # Upgrade the directory in place while the legacy handle stays mapped.
             place_binary(upgraded_host, host_dest)
-            aicpu_dest.write_bytes(b"aicpu-v1")
-            aicore_dest.write_bytes(b"aicore-v1")
+            aicpu_dest.write_bytes(b"aicpu-v2")
+            aicore_dest.write_bytes(b"aicore-v2")
             _write_calendar_manifest(
                 rt_dir / "calendar.sha256",
                 {
@@ -2434,10 +2436,9 @@ class TestWorkerNativeChip:
             builder = RuntimeBuilder("a5sim")
             builder._LIB_DIR = lib_dir
             upgraded_bins = builder.get_binaries("host_build_graph", build=False)
-            assert upgraded_bins.a5_calendar_host_contract_version == 1
 
             stale_worker = _ChipWorker()
-            with pytest.raises(RuntimeError, match="A5 Calendar host contract"):
+            with pytest.raises(RuntimeError, match=rf"A5 Calendar host contract v2 \(loaded={loaded_contract or 0}\)"):
                 task_module._initialize_chip_runtime(stale_worker, 0, upgraded_bins)
             assert not stale_worker.initialized
             assert observer.test_program_inits() == baseline_inits
@@ -2474,7 +2475,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 builder = RuntimeBuilder("a5sim")
 builder._LIB_DIR = Path(sys.argv[1])
 bins = builder.get_binaries("host_build_graph", build=False)
-assert bins.a5_calendar_host_contract_version == 1
+assert bins.a5_calendar_host_contract_version == 2
 worker = _ChipWorker()
 task_module._initialize_chip_runtime(worker, 0, bins)
 try:

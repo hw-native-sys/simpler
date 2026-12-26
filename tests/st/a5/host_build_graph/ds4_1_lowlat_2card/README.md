@@ -138,26 +138,24 @@ the Worker and checks model results, payloads and counters on every round.
 
 ## Measure scheduling
 
-Build a separate device start gate for each runtime before acquiring devices.
 Give each segment a new output directory. The example runs one L0 segment
 with one warmup and five timed steps. Only `run` needs the allocation.
 After the job releases the devices, `report` reads the saved logs, verifies
-both ranks' gate epochs for every invocation and writes `results.json`.
+both ranks' timing records for every invocation and writes `results.json`.
+Use the same Simpler revision for `run` and `report`. If you switch revisions
+between capture and reporting, return to the capture revision to process
+the saved logs. An incompatible `run.json` leaves prior summaries intact.
 
 ```bash
-export LOWLAT_GATE="$PWD/build/lowlat-gate"
-python .claude/skills/dsv41-scheduler-benchmark/scripts/device_start_gate.py \
-  --runtime-dir "$PWD/build/lib/a5/onboard" --output-dir "$LOWLAT_GATE"
 export LOWLAT_OUT="$PWD/outputs/lowlat-a1"
 task-submit --device auto --device-num 2 \
-  --env TASKQUEUE_DEVICE_CONF --env LOWLAT_GATE --env LOWLAT_OUT \
-  --run 'bash .claude/skills/onboard-arch-precheck/check.sh a5 && python -m tests.st.a5.host_build_graph.ds4_1_lowlat_2card.measure run "$LOWLAT_OUT" --gate-runtime "$LOWLAT_GATE/runtime/a5/onboard" --rounds 5' &&
+  --env TASKQUEUE_DEVICE_CONF --env LOWLAT_OUT \
+  --run 'bash .claude/skills/onboard-arch-precheck/check.sh a5 && python -m tests.st.a5.host_build_graph.ds4_1_lowlat_2card.measure run "$LOWLAT_OUT" --rounds 5' &&
 python -m tests.st.a5.host_build_graph.ds4_1_lowlat_2card.measure report "$LOWLAT_OUT"
 ```
 
 For paired revisions submit four separate jobs in A, B, B, A order.
-Use each revision's own gate and record the ordered device IDs for each
-segment. Compare only segments with the same physical pair in the same
+Record the ordered device IDs for each segment. Compare only segments with the same physical pair in the same
 rank order. Report each segment mean and compare the ten timed samples
 per revision. Use the mean of the per-step rank maxima of `aicore_wall_us`
 for scheduling. The report also includes `device_wall_us`.
@@ -166,8 +164,8 @@ To collect L2, use a separate job and a new output directory. Replace
 `--rounds 5` with `--l2`, then run the same offline report command.
 Both ranks must supply a `deps.json` matching all 2233 edges. The audit
 checks every predecessor boundary and distinct workers for `sync_start`.
-Each report run removes the previous summary and both handoff files
-before validation. It writes the handoffs only after both ranks pass.
+After validating `run.json`, the reporter removes the previous summary
+and both handoff files. It writes the handoffs only after both ranks pass.
 Each `round0/rank*/d0/handoffs.json` contains wait sources and projection
 gaps from the last producer kernel return to the first consumer kernel
 entry. Counts are per execution and can change with scheduling.

@@ -45,7 +45,7 @@ def platform_embeds_pto_isa(platform: str) -> bool:
     return arch in {"a2a3", "a5"}
 
 
-_A5_CALENDAR_HOST_CONTRACT_VERSION = 1
+_A5_CALENDAR_HOST_CONTRACT_VERSION = 2
 
 
 def _binary_digest(path: Path) -> str:

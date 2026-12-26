@@ -29,9 +29,9 @@
  * chip swimlane orch/sched pools instead.
  *
  * The buffer layout is a fixed header followed by thread-major phase records
- * and a thread-major task-timing tail. The header lets the host decide whether
- * the optional tail contains any dispatched task before copying it from the
- * device.
+ * and a thread-major task-timing tail. The header tells the host whether to
+ * reduce the tail. With direct readback it also avoids a second D2H copy when
+ * no tagged task ran.
  */
 
 #pragma once
@@ -173,7 +173,7 @@ reduce_aicpu_phase_windows(const AicpuPhaseRecord *buf, int threads, uint64_t *o
 //
 // A fixed tail appended after the AicpuPhaseRecord region in the SAME device
 // buffer (same base pointer and per-run reset). The header controls whether
-// the host performs the tail's separate post-sync D2H copy.
+// the host interprets the tail, including when both arrived in one DMA.
 // Orchestration tags selected tasks with a slot id 0..NUM_TASK_TIMING_SLOTS-1;
 // the scheduler folds each tagged task's AICPU dispatch/finish cycles into that
 // slot. Unlike AicpuPhase (one {start,end} per run per thread), a slot receives

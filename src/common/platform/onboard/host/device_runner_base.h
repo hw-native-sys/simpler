@@ -1560,6 +1560,7 @@ public:
             identity(other.identity),
             runtime(std::exchange(other.runtime, nullptr)),
             output_staging(std::move(other.output_staging)),
+            phase_staging(std::exchange(other.phase_staging, nullptr)),
             direct_output_copy(std::exchange(other.direct_output_copy, false)),
             config(other.config),
             dfx(std::move(other.dfx)),
@@ -1608,6 +1609,8 @@ public:
         Runtime *runtime{nullptr};
         // The stream owns these bytes until its completion is proved. The slot may then reuse them.
         std::shared_ptr<std::byte> output_staging;
+        // The timing image follows the tensor slices in the same per-slot pinned allocation.
+        std::byte *phase_staging{nullptr};
         // Selected before submission only if the pinned allocation budget is exhausted.
         bool direct_output_copy{false};
         CallConfig config{};
@@ -2632,12 +2635,12 @@ protected:
 
     /**
      * Read and reduce this slot's device-phase/task-timing records after stream
-     * sync, into that slot's `DeviceRunTiming`. A D2H failure is a soft warning
+     * completion, into that slot's `DeviceRunTiming`. A direct D2H failure is a soft warning
      * and leaves the record zeroed, as do a capture-disabled run, a missing
      * buffer, and a run whose arming failed — the launch path continues after a
      * failed arm, and that run has no stamps of its own to read.
      */
-    void read_device_wall_ns(uint32_t pipeline_slot);
+    void read_device_wall_ns(uint32_t pipeline_slot, const std::byte *phase_staging = nullptr);
 
     /**
      * H2D the Runtime struct via the supplied per-execution kernel arguments. Log config

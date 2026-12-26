@@ -21,8 +21,6 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -177,73 +175,18 @@ def prepare(args, daily):
     write_json(args.output / "prepared.json", meta)
 
 
-@contextmanager
-def gate_runtime_scope(runtime):
+def runtime_identity():
     from simpler_setup.runtime_builder import RuntimeBuilder
 
     original = RuntimeBuilder("a5").get_binaries("host_build_graph")
-    identity = {
+    return {
         "runtime_sha256": {
             name: file_hash(path.resolve(strict=True))
             for name, path in vars(original).items()
             if isinstance(path, Path)
         },
         "a5_calendar_host_contract_version": original.a5_calendar_host_contract_version,
-        "gate_sha256": None,
     }
-    if runtime is None:
-        yield identity
-        return
-
-    from device_start_gate import file_stamp, validate_runtime_gate
-    from golden import runner
-    from simpler.comm_generation import CommGeneration
-
-    manifest = validate_runtime_gate(runtime, "host_build_graph")
-    if any(file_stamp(item["source"]) != item["stamp"] for item in manifest["original_binaries"].values()):
-        raise ValueError("the original runtime changed after preparation of the device-start gate")
-    expected = Path(manifest["wrappers"]["host_build_graph"]["original"]).resolve()
-    variant = runtime / "host_build_graph"
-    if original.host_path.resolve() != expected:
-        raise ValueError(f"device-start gate wraps {expected}, but the worker selected {original.host_path}")
-    snapshot = runtime.parents[1]
-    identity["gate_sha256"] = {
-        path: file_hash(snapshot / path)
-        for path in manifest["snapshot_files"]
-        if path.startswith("a5/onboard/host_build_graph/")
-        or path in ("a5/dispatcher/libsimpler_aicpu_dispatcher.so", "pto_isa_build.json")
-    }
-    get_binaries = RuntimeBuilder.get_binaries
-
-    def gated_binaries(builder, name, build=False, **kwargs):
-        if builder.platform != "a5" or name != "host_build_graph":
-            return get_binaries(builder, name, build=build, **kwargs)
-        if build:
-            raise ValueError("prepare the runtime and the device-start gate before allocating devices")
-        binaries = get_binaries(builder, name, **kwargs)
-        if binaries.host_path.resolve() != expected:
-            raise ValueError(f"device-start gate wraps {expected}, but the worker selected {binaries.host_path}")
-        return replace(
-            binaries,
-            host_path=variant / "libhost_runtime.so",
-            aicpu_path=variant / "libaicpu_kernel.so",
-            aicore_path=variant / "aicore_kernel.o",
-            dispatcher_path=runtime.parent / "dispatcher/libsimpler_aicpu_dispatcher.so",
-        )
-
-    def use_prepared_gate(host, _directory, *, device_gate):
-        # A second Golden shim would intercept prepare before this wrapper sees it.
-        if not device_gate or Path(host).resolve() != variant / "libhost_runtime.so":
-            raise ValueError("Golden selected a different device-start gate")
-        return host
-
-    with ExitStack() as stack:
-        generation = CommGeneration()
-        stack.callback(generation.close)
-        stack.enter_context(patch.dict(os.environ, {"DSPARK_GATE_ROOTINFO": generation.rootinfo_path}))
-        stack.enter_context(patch.object(RuntimeBuilder, "get_binaries", gated_binaries))
-        stack.enter_context(patch.object(runner, "_build_rank_start_adapter", use_prepared_gate, create=True))
-        yield identity
 
 
 def request_order(first):
@@ -264,7 +207,6 @@ def run(args, daily, meta):
         raise ValueError("TASK_DEVICE must contain two distinct devices")
     sampling = meta["sampling"]
     requests = request_order(args.first_active_requests)
-    gate_runtime = args.gate_runtime.resolve() if args.gate_runtime is not None else None
     attempt = args.output / f"first-{args.first_active_requests}"
     attempt.mkdir()
     write_json(attempt / "prepared.json", meta)
@@ -332,8 +274,8 @@ def run(args, daily, meta):
             torch.save(outputs, attempt / "decode-outputs.pt")
             return None
 
+    identity = runtime_identity()
     with (
-        gate_runtime_scope(gate_runtime) as runtime_identity,
         daily.cached_native_only(),
         entry["engram_projection_codegen"](),
         patch.object(runner, "_ordered_args", restore),
@@ -362,7 +304,7 @@ def run(args, daily, meta):
             "passed": result.passed,
             "error": result.error,
             "active_requests_order": rounds,
-            "runtime_identity": runtime_identity,
+            "runtime_identity": identity,
             "started_at_ns": started_at_ns,
             "command": sys.argv,
         },
@@ -389,8 +331,6 @@ def record_rank_value(records, fields, value):
 def read_arm_trace(stream, kind):
     trace = SimpleNamespace(
         device_ids=defaultdict(dict),
-        gates=defaultdict(dict),
-        calendar_gates=defaultdict(dict),
         launch_ts=defaultdict(dict),
         aicore=defaultdict(dict),
         cache_events=defaultdict(Counter),
@@ -406,21 +346,19 @@ def read_arm_trace(stream, kind):
         name = fields.get("name")
         if name in {"chip.run.bind.calendar.exchange", "chip.run.bind.calendar.election"}:
             raise ValueError("unexpected cross-rank calendar placement in independent replay")
-        if "[DEVICE_START_GATE]" in line or "[CALENDAR_START_GATE]" in line:
-            gates = trace.calendar_gates if "[CALENDAR_START_GATE]" in line else trace.gates
-            epoch, device, peer = (int(fields[key]) for key in ("epoch", "device", "peer_epoch"))
-            start, end = (int(fields[f"gate_{boundary}_cycles"]) for boundary in ("begin", "end"))
-            if peer != epoch or start <= 0 or end < start or device in gates[epoch]:
-                raise ValueError(f"invalid gate rendezvous: {line.rstrip()}")
-            gates[epoch][device] = (int(fields["rank"]), end)
-        elif "[STRACE]" in line:
+        if "[STRACE]" in line:
             if name == "chip.run.runner_run.aicpu_launch":
                 record_rank_value(trace.launch_ts, fields, int(fields["ts"]))
                 record_rank_value(trace.lookups_per_launch, fields, pending_lookups.pop(int(fields["pid"]), 0))
             elif name == "chip.run.runner_run.device_wall":
                 record_rank_value(trace.device_ids, fields, int(fields["dev_id"]))
             elif name == "chip.run.runner_run.aicore_wall":
-                values = tuple(int(fields[key]) for key in ("dur", "aicore_start_cycle", "aicore_cnt_hz"))
+                values = tuple(
+                    int(fields[key]) for key in ("dur", "aicore_start_cycle", "aicore_end_cycle", "aicore_cnt_hz")
+                )
+                duration, start, end, frequency = values
+                if duration <= 0 or frequency <= 0 or not 0 < start < end:
+                    raise ValueError(f"invalid AICore timing: {line.rstrip()}")
                 record_rank_value(trace.aicore, fields, values)
         elif "A5 calendar: " in line and "kind" in fields:
             trace.calendar_kinds.add(fields["kind"])
@@ -443,47 +381,30 @@ def read_arm_trace(stream, kind):
     return trace
 
 
-def start_timing(trace, invocations):
+def dispatch_timing(trace, invocations):
     enqueue_skew = []
+    max_gaps = []
     for invocation in invocations:
         launch = trace.launch_ts[invocation].values()
         enqueue_skew.append((max(launch) - min(launch)) / 1000.0)
-
-    def distribution(values):
-        return {
-            "p50_us": statistics.median(values),
-            "p95_us": statistics.quantiles(values, n=20, method="inclusive")[-1],
-        }
-
-    def gate_spread(gates):
-        if not gates:
-            return None
-        spreads = []
-        for invocation in invocations:
-            offsets = []
-            for pid, (_, start_tick, frequency) in trace.aicore[invocation].items():
-                _, gate_end = gates[invocation][trace.device_ids[invocation][pid]]
-                if start_tick < gate_end or frequency <= 0:
-                    raise ValueError(f"business AICore started before its gate at invocation {invocation}, pid {pid}")
-                offsets.append((start_tick - gate_end) * 1e6 / frequency)
-            spreads.append(max(offsets) - min(offsets))
-        return distribution(spreads)
-
+        # Each PID keeps the same physical device throughout the replay.
+        gaps = []
+        for pid, (_, start, _, frequency) in trace.aicore[invocation].items():
+            _, _, previous_end, previous_frequency = trace.aicore[invocation - 1][pid]
+            if frequency != previous_frequency or start < previous_end:
+                raise ValueError(f"clock change or AICore overlap at invocation {invocation}, pid {pid}")
+            gaps.append((start - previous_end) * 1e6 / frequency)
+        max_gaps.append(max(gaps))
     return {
-        "gate_epochs_per_rank": len(trace.gates),
-        "host_aicpu_enqueue_skew": distribution(enqueue_skew),
-        "gate_end_to_aicore_start_offset_spread": gate_spread(trace.gates),
-        "calendar_gate_epochs_per_rank": len(trace.calendar_gates),
-        "verified_start_gate_epochs_per_rank": {
-            gate: len(epochs)
-            for gate, epochs in (("device", trace.gates), ("calendar", trace.calendar_gates))
-            if epochs
+        "host_aicpu_enqueue_skew": {
+            "p50_us": statistics.median(enqueue_skew),
+            "p95_us": statistics.quantiles(enqueue_skew, n=20, method="inclusive")[-1],
         },
-        "calendar_gate_end_to_aicore_start_offset_spread": gate_spread(trace.calendar_gates),
+        "max_same_device_aicore_gap_us": max_gaps,
     }
 
 
-def parse_arm(output, *, require_start_gate=False):
+def parse_arm(output):
     meta = read_json(output / "prepared.json")
     status = read_json(output / "device-status.json")
     warmup, rounds = (meta["sampling"][phase] for phase in ("warmup", "rounds"))
@@ -520,19 +441,6 @@ def parse_arm(output, *, require_start_gate=False):
         set(row) != ranks or any(count != 1 for count in row.values()) for row in trace.lookups_per_launch.values()
     ):
         raise ValueError(f"{output} did not identify one 32-row Markov Graph lookup per dispatch and rank")
-    for gates, required, label in (
-        (trace.gates, require_start_gate and not trace.calendar_gates, "device start"),
-        (
-            trace.calendar_gates,
-            status["runtime_identity"]["gate_sha256"] is not None or (require_start_gate and not trace.gates),
-            "calendar start",
-        ),
-    ):
-        if (required or gates) and (
-            set(gates) != expected_invocations
-            or any(set(row) != devices or {event[0] for event in row.values()} != {0, 1} for row in gates.values())
-        ):
-            raise ValueError(f"{output} is missing matching {label} gate peer epochs")
     plans = len(requests) if meta["calendar_mode"] == "exact" else 1
     steady_keys = {}
     for pid, events in trace.cache_events.items():
@@ -561,7 +469,7 @@ def parse_arm(output, *, require_start_gate=False):
         "active_requests_order": observed_order,
         "first_active_requests": requests[0],
         "device_by_pid": trace.device_ids[1],
-        **start_timing(trace, samples),
+        **dispatch_timing(trace, samples),
         "training_us_by_key_and_pid": trace.training_us,
         "training_us_by_pid": {pid: sum(costs.values()) for pid, costs in trace.training_us.items()},
         "graph_events_by_pid": trace.cache_events,
@@ -594,16 +502,8 @@ def compare(args):
     )
     if any(exact[key] != bucket[key] for key in matched):
         raise ValueError("EP2 arms differ in input, sampling, workload source, or business kernels")
-    records = {
-        arm: parse_arm(path, require_start_gate=args.require_start_gate)
-        for arm, path in (("exact", args.exact), ("bucket", args.bucket))
-    }
-    for key in (
-        "verified_start_gate_epochs_per_rank",
-        "devices",
-        "runtime_identity",
-        "active_requests_order",
-    ):
+    records = {"exact": parse_arm(args.exact), "bucket": parse_arm(args.bucket)}
+    for key in ("devices", "runtime_identity", "active_requests_order"):
         if records["exact"][key] != records["bucket"][key]:
             raise ValueError(f"EP2 arms differ in {key}")
     exact_outputs = torch.load(args.exact / "decode-outputs.pt", map_location="cpu", weights_only=True)
@@ -630,8 +530,6 @@ def compare(args):
         for count in ACTIVE_REQUESTS
     }
     trained_before_sampling = all(not any(record["measured_graph_misses"].values()) for record in records.values())
-    gates = records["exact"]["verified_start_gate_epochs_per_rank"]
-    start_gate_verified = bool(gates)
     result = {
         **records,
         "run_order": sorted(records, key=lambda arm: records[arm]["started_at_ns"]),
@@ -645,10 +543,7 @@ def compare(args):
         "active_request_variant_percentage_deltas": variant_deltas,
         "performance_limits_pct": REGRESSION_LIMITS,
         "trained_before_sampling": trained_before_sampling,
-        "start_gate_verified": start_gate_verified,
-        "verified_start_gate_epochs_per_rank": gates,
         "within_performance_limits": trained_before_sampling
-        and start_gate_verified
         and all(
             delta <= REGRESSION_LIMITS[name] for variant in variant_deltas.values() for name, delta in variant.items()
         ),
@@ -670,13 +565,11 @@ def main():
             command.add_argument("--warmup", default=10, type=int)
             command.add_argument("--rounds", default=100, type=int)
         else:
-            command.add_argument("--gate-runtime", type=Path, help="validated test wrapper runtime/a5/onboard")
             command.add_argument("--first-active-requests", type=int, choices=ACTIVE_REQUESTS, default=1)
     command = stages.add_parser("compare")
     for flag in ("exact", "bucket", "output"):
         command.add_argument(f"--{flag}", required=True, type=Path)
     command.add_argument("--reference-outputs", type=Path)
-    command.add_argument("--require-start-gate", action="store_true")
     args = parser.parse_args()
     if args.stage == "compare":
         compare(args)

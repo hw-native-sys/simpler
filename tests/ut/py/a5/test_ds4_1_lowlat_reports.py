@@ -50,15 +50,27 @@ def test_requested_graph_must_exist_and_match_on_both_ranks(tmp_path):
     lowlat.audit(tmp_path, chip_swimlane=0, dep_gen=True)
 
 
-def test_failed_report_removes_stale_rank_outputs_before_gate_checks(tmp_path):
-    (tmp_path / "run.json").write_text(json.dumps({"devices": [6, 3], "gated_invocations": 1, "level": 2}))
-    (tmp_path / "runtime.log").write_text("")
+@pytest.mark.parametrize("counts", [{"gated_invocations": 1}, {"invocations": 2}])
+def test_incompatible_capture_preserves_previous_report(tmp_path, counts):
+    (tmp_path / "run.json").write_text(json.dumps({"devices": [6, 3], "level": 2, **counts}))
+    summaries = [tmp_path / "results.json", *(path / "handoffs.json" for path in lowlat.rank_directories(tmp_path))]
+    for path in summaries:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"previous": true}')
+    with pytest.raises(ValueError, match="same Simpler revision"):
+        measure.report(tmp_path)
+    for path in summaries:
+        assert path.read_text() == '{"previous": true}'
+
+
+def test_failed_report_removes_stale_rank_outputs_before_trace_checks(tmp_path):
+    (tmp_path / "run.json").write_text(json.dumps({"devices": [6, 3], "invocations": 1, "level": 2}))
     (tmp_path / "results.json").write_text("{}")
     for rank in range(2):
         directory = tmp_path / "round0" / f"rank{rank}" / "d0"
         directory.mkdir(parents=True)
         (directory / "handoffs.json").write_text("{}")
-    with pytest.raises(RuntimeError, match="start gates"):
+    with pytest.raises(FileNotFoundError, match="deps.json"):
         measure.report(tmp_path)
     assert not (tmp_path / "results.json").exists()
     assert not list(tmp_path.rglob("handoffs.json"))
@@ -85,29 +97,27 @@ def test_l2_publishes_both_ranks_only_after_validation(tmp_path, monkeypatch):
         assert json.loads((directory / "handoffs.json").read_text()) == expected
 
 
-def test_offline_report_verifies_gates_and_excludes_warmup(tmp_path, monkeypatch):
+def test_offline_report_requires_both_ranks_and_excludes_warmup(tmp_path, monkeypatch):
     def zip39(*iterables):
         return zip(*iterables)
 
     monkeypatch.setattr(full_model, "zip", zip39, raising=False)
-    (tmp_path / "run.json").write_text(json.dumps({"devices": [6, 3], "gated_invocations": 3, "level": 0}))
-    markers, spans = [], []
+    (tmp_path / "run.json").write_text(json.dumps({"devices": [6, 3], "invocations": 3, "level": 0}))
+    spans = []
     for rank, device in enumerate((6, 3)):
         for i, duration in enumerate(([999, 12, 31], [888, 16, 20])[rank], 1):
-            markers.append(f"[CALENDAR_START_GATE] rank={rank} device={device} epoch={i} peer_epoch={i}")
             base = f"[STRACE] v=1 pid={rank + 1} tid=1 inv={i} hid=0"
             spans += [
                 f"{base} depth=0 name=chip.run ts=1 dur=2000000",
                 f"{base} depth=2 name=chip.run.runner_run.device_wall ts=1 dur=1000000 dev_id={device}",
                 f"{base} depth=2 name=chip.run.runner_run.aicore_wall ts=1 dur={duration * 1000}",
             ]
-    log = tmp_path / "runtime.log"
-    log.write_text("\n".join(markers[:-1]))
-    (tmp_path / "host.1.log").write_text("\n".join(spans))
-    with pytest.raises(RuntimeError, match="start gates"):
+    log = tmp_path / "host.1.log"
+    log.write_text("\n".join(spans[:-3]))
+    with pytest.raises(ValueError, match="Expected 3 complete timed dispatches on device 3"):
         measure.report(tmp_path)
     assert not (tmp_path / "results.json").exists()
-    log.write_text("\n".join(markers))
+    log.write_text("\n".join(spans))
     measure.report(tmp_path)
     result = json.loads((tmp_path / "results.json").read_text())
     assert result["devices"] == [6, 3]
