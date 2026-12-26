@@ -111,11 +111,10 @@ Inspect existing context at the pinned revisions via `git show <sha>:<path>`
 and `git grep <pattern> <sha>`. A clean checkout at the exact SHA can supply
 that revision's files. Read large diffs by subsystem.
 
-Before delivery, refresh the PR discussion and recheck the head. Review new
-replies and resolutions even if the SHA is unchanged. If the head moved,
-reconcile the new diff and rerun affected checks, including those for resolved
-feedback. If that is impossible, identify the reviewed SHA and state which
-conclusions remain unverified at the latest head.
+Before delivery, recheck the PR head, target branch and discussion, including
+new replies and resolutions. If the head moved or the PR was retargeted,
+reconcile the diff and recheck affected paths and resolved feedback. If blocked,
+identify the reviewed SHA and conclusions still unverified for the current PR.
 
 Use [change breakdown](references/repository-checks.md#change-breakdown) to
 classify churn and flag the burden of reviewing and merging a large change.
@@ -246,6 +245,7 @@ Apply these repository checks alongside the source review:
 
 | Check | Trigger and evidence |
 | ----- | -------------------- |
+| [CI and intervening merges](references/repository-checks.md#ci-and-intervening-merges) | Before recommending **Approve** on an open PR, verify current checks and assess changes between the base CI tested and the latest target tip. |
 | [PTO-ISA pin](references/repository-checks.md#pto-isa-pin) | Read the pin at the reviewed head. Record the advisory or recommendation, the added or relocated includes, and any pin change. |
 | [Feature coverage](references/repository-checks.md#feature-coverage) | A scene case, coverage implementation, or onboard/framework workflow changes. Verify declarations, actual selection, and applicable execution evidence. |
 | [A5 stack realignment](references/repository-checks.md#a5-device-stack-realignment) | A device source under `src/a5/` changes. Use matching scanner evidence or record the limit. The scanner compiles device translation units and needs build authorization. |
@@ -256,8 +256,8 @@ After each pass, audit the review against every applicable requirement of this
 skill and its required references. Use the findings and checkpoint as evidence.
 
 - Reconcile all changed call paths, goals, quality dimensions, Standards,
-  and triggered checks. Record the evidence and its revision. Check that the
-  baseline comparison and each material conclusion use that evidence.
+  and triggered checks. Verify the baseline comparison and each conclusion
+  against pinned evidence. For PR approval, verify the CI and merge assessment.
 - Verify the changed lines behind each finding, its concrete effect, and its
   severity. Apply the same check to findings from any independent reviewer.
 - Match every closed concern to its assessment at the verified PR head or

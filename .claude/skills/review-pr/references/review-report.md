@@ -156,14 +156,19 @@ by the reviewed diff. State explicitly when there are no findings.
 Explain how the evidence and trade-offs justify the verdict.
 
 - **Approve** when the change meets the goals and contracts and the residual
-  costs and risks are acceptable. List applicable follow-ups.
-- **Request changes** for any confirmed Must-fix, unexplained scope mismatch,
-  or unresolved missing requirement. The first confirmed Must-fix settles the
-  recommendation. Finish the agreed scope, close gaps from the
-  [self-audit](../SKILL.md#review-self-audit), and report all substantiated
-  findings together.
+  costs and risks are acceptable. For an open PR, require a **Satisfied**
+  [CI and intervening merges](repository-checks.md#ci-and-intervening-merges)
+  check. A target branch advance alone does not block approval. List applicable
+  follow-ups.
+- **Request changes** for a confirmed integration break, any other Must-fix,
+  unexplained scope mismatch, or unresolved missing requirement. The first
+  confirmed Must-fix settles the recommendation. Finish the agreed scope,
+  close gaps from the [self-audit](../SKILL.md#review-self-audit), and report
+  all substantiated findings together.
 - **Needs discussion** when the method can work and a contested design choice,
-  deliberate scope reduction, or extra obligation needs agreement.
+  deliberate scope reduction, or extra obligation needs agreement. Unless
+  **Request changes** applies, use **Needs discussion** if required checks
+  have yet to pass or the risk of combining the changes remains unresolved.
 
 ### Review limits and appendices
 
@@ -198,9 +203,11 @@ files for the request, creation response, readback, and recovery listing.
    | Request changes | `REQUEST_CHANGES` | `CHANGES_REQUESTED` |
 
 2. Recheck the PR head immediately before posting. If it moved, reconcile
-   the revision according to the agreed review scope. Create the Review
-   through the REST API with `commit_id` set to the reviewed SHA. The
-   creation request binds the Review to that SHA even if the PR head
+   the revision according to the agreed review scope. Before posting approval,
+   refresh the target and checks too. If anything changed, repeat the affected
+   assessment and update the report. If approval no longer applies, stop
+   before posting it. Create the Review through the REST API with `commit_id`
+   set to the reviewed SHA. This binds the Review to that SHA even if the head
    advances after the check. Include the complete Markdown body, including
    when also leaving inline feedback.
    [Create a review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)

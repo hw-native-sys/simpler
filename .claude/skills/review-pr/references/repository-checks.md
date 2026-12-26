@@ -25,6 +25,38 @@ Count churn as additions plus deletions. These are review-size signals:
   A large Core change with no size justification weighs toward requesting changes
   or discussion.
 
+## CI and intervening merges
+
+Before recommending **Approve** on an open PR, refresh the PR head, target
+branch tip and checks together. A passing run can predate changes to the
+target even when the PR head stays the same.
+
+1. **Verify current CI.** Match the latest applicable runs to the PR and
+   reviewed head. Confirm required checks passed and explain skips against
+   the selection rules. Investigate failures. Pending, cancelled, missing or
+   superseded results cannot establish a pass.
+2. **Identify the tested base.** For automatic PR CI, find the tested merge
+   SHA in the first attempt's `referenced_workflows` entry for
+   `_detect-changes.yml` or in the test job's checkout logs. Verify the merge
+   has two parents and the second matches the reviewed head. The first is the
+   [tested base](../../../../docs/ci/pr-commands.md#execution-and-feedback).
+   Neither the PR diff's merge-base nor today's merge ref proves what ran.
+3. **Assess the combined change.** If the tested base equals the target tip,
+   record that there were no intervening changes. Otherwise inspect
+   `git log --oneline <tested-base>..<tip>` and `git diff <tested-base> <tip>`.
+   If history diverged, account for removed changes too. Check mergeability
+   against the current tip and trace affected contracts across files, including
+   callers, dependencies, build inputs and test selection. For example, a new
+   caller can depend on a signature another PR removed even when Git merges
+   cleanly.
+4. **Report the risk** in the Standards row. Link the run and record its
+   result, tested merge and parent SHAs, current target tip, relevant commits
+   and the evidence for the verdict. Explain why any overlap is safe or
+   which behavior could break. Mark missing evidence **Not verified**.
+   For unresolved interactions, name the smallest validation needed on the
+   combined revision. [Rerunning the old job](../../../../docs/ci.md#scheduling-constraints)
+   tests the original merge. Keep the review read-only.
+
 ## PTO-ISA pin
 
 Use `pto_isa.pin` from the reviewed head. A 40-hex SHA is active. An empty value
