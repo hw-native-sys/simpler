@@ -96,7 +96,10 @@ def window_members(domain: Any, workers: list[int], slot: str, shape: _Dims, dty
     cached = domain._window_views.get(slot)
     if cached is not None and cached[0] == layout:
         return cached[1]
-    views = tuple(domain[w].buffers[slot].tensor(shapes=shape, dtype=dtype) for w in workers)
+    # An L3 owner publishes workers and members in domain rank order, even without
+    # local mappings. A borrowed domain only grants this L3 its local contexts.
+    by_worker = dict(zip(domain.workers, domain.members)) or domain.contexts
+    views = tuple(by_worker[w].buffers[slot].tensor(shapes=shape, dtype=dtype) for w in workers)
     domain._window_views[slot] = (layout, views)
     return views
 

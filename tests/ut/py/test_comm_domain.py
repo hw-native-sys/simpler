@@ -269,6 +269,32 @@ def test_domain_rank_uses_caller_order_with_sparse_worker_ids(level, transport, 
         assert domain.freed
 
 
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
+def test_group_window_members_follow_requested_worker_ids(transport, require_mpi):
+    from simpler.group import window_members  # noqa: PLC0415
+
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    chips = [WorkerSpec(2, worker_id=7, device_id=0), WorkerSpec(2, worker_id=25, device_id=1)]
+    with Worker(WorkerSpec(3, children=chips), platform="a2a3sim", transport=transport) as worker:
+        worker.init()
+        domain = _retained(worker, [7, 25])
+
+        def views(workers):
+            return window_members(domain, workers, "payload", (32,), DataType.UINT8)
+
+        ordered = views([25, 7])
+        assert ordered[0].buffer == domain.member(1).buffers["payload"].to_descriptor()
+        assert ordered[1].buffer == domain.member(0).buffers["payload"].to_descriptor()
+        assert views([25, 7]) is ordered
+        assert views([7]) == ordered[1:]
+        with pytest.raises(KeyError):
+            views([0])
+        domain.release()
+        with pytest.raises(RuntimeError, match="released"):
+            views([7])
+
+
 def _close_with_domain_debt(worker):
     worker._expected_domain_debt = True
     with pytest.raises(RuntimeError, match="unconfirmed"):
