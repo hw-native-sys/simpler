@@ -839,6 +839,7 @@ TEST_F(WiringTest, DependencyPoolReclaimsOnceWithheldProgressIsPublished) {
 
     ring->fc.current_task_index.store(129, std::memory_order_release);
     ring->fc.last_task_alive.store(113, std::memory_order_release);
+    ring->get_slot_state_by_task_id(112).dep_pool_mark = 1;
     ring->get_slot_state_by_task_id(127).dep_pool_mark = 5;
     ring->get_slot_state_by_task_id(128).task_state.store(CHIP_TASK_PENDING);
     rss.last_task_alive = 128;
@@ -846,10 +847,11 @@ TEST_F(WiringTest, DependencyPoolReclaimsOnceWithheldProgressIsPublished) {
     rss.dep_pool.capacity = 8;
     rss.dep_pool.top = 9;
     rss.dep_pool.tail = 1;
-    rss.dep_pool.last_reclaimed = 64;
+    rss.dep_pool.last_reclaimed = 113;
 
-    // The pool is full, and the watermark it can see is not a reclaim point:
-    // cleanup runs every 64 retired tasks and 113 is under 64 + 64.
+    // The pool is full, and the published watermark (113) has already been
+    // reclaimed (slot 112's mark is 1); newer retirements up to 128 are
+    // withheld until publication is requested.
     ASSERT_EQ(rss.dep_pool.available(), 0);
     rss.dep_pool.reclaim(*ring, ring->fc.last_task_alive.load());
     ASSERT_EQ(rss.dep_pool.tail, 1);
@@ -857,7 +859,7 @@ TEST_F(WiringTest, DependencyPoolReclaimsOnceWithheldProgressIsPublished) {
     request_and_drain_publication();
     ASSERT_EQ(ring->fc.last_task_alive.load(), 128);
 
-    // 128 is a reclaim point, and task 127's mark says entries below 5 are dead.
+    // Once 128 is published, task 127's mark says entries below 5 are dead.
     EXPECT_TRUE(rss.dep_pool.ensure_space(*ring, 1));
     EXPECT_EQ(rss.dep_pool.tail, 5);
 }

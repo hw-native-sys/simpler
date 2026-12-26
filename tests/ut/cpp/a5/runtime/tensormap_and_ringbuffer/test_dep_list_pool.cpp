@@ -93,6 +93,45 @@ TEST_F(DepListPoolTest, EnsureSpaceDeadlockReturnsFalseAndLatchesError) {
     EXPECT_EQ(error_code.load(), SIMPLER_ERROR_FANIN_CAPACITY_EXCEEDED);
 }
 
+TEST_F(DepListPoolTest, EnsureSpaceReclaimsSubIntervalRetirementsWithoutDeadlock) {
+    // Fill the pool across two tasks (< CHIP_DEP_POOL_CLEANUP_INTERVAL), then retire only task 0.
+    // ensure_space() must reclaim task 0's entries immediately instead of waiting for 64 retirements.
+    ChipTaskSlotState slots[4]{};
+    for (int i = 0; i < 4; i++) {
+        ASSERT_NE(pool.alloc(), nullptr);
+    }
+    slots[0].dep_pool_mark = pool.top;  // 5
+    for (int i = 0; i < POOL_CAP - 4; i++) {
+        ASSERT_NE(pool.alloc(), nullptr);
+    }
+    slots[1].dep_pool_mark = pool.top;  // 9
+    ASSERT_EQ(pool.available(), 0);
+
+    SharedMemoryRingHeader ring{};
+    ring.fc.init();
+    ring.slot_states = slots;
+    ring.task_window_size = 4;
+    ring.task_window_mask = 3;
+    ring.fc.current_task_index.store(2, std::memory_order_release);
+    ring.fc.last_task_alive.store(1, std::memory_order_release);  // Only 1 task retired (< 64).
+
+    EXPECT_TRUE(pool.ensure_space(ring, 4));
+    EXPECT_EQ(error_code.load(), SIMPLER_ERROR_NONE);
+    EXPECT_EQ(pool.available(), 4);
+    EXPECT_EQ(pool.last_reclaimed, 1);
+
+    // Retiring task 1 (still < 64) must reclaim the remaining entries on the next pressure check.
+    for (int i = 0; i < 4; i++) {
+        ASSERT_NE(pool.alloc(), nullptr);
+    }
+    ASSERT_EQ(pool.available(), 0);
+    ring.fc.last_task_alive.store(2, std::memory_order_release);
+    EXPECT_TRUE(pool.ensure_space(ring, 4));
+    EXPECT_EQ(error_code.load(), SIMPLER_ERROR_NONE);
+    EXPECT_EQ(pool.available(), 4);
+    EXPECT_EQ(pool.last_reclaimed, 2);
+}
+
 // Prepend builds LIFO linked list: verify each slot_state pointer.
 TEST_F(DepListPoolTest, PrependChainCorrectness) {
     ChipTaskSlotState slots[5]{};
