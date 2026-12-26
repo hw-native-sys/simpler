@@ -84,6 +84,7 @@
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/host/worker_capacity.h"
+#include "host_build_graph/host/heap_probe.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
 #include "state.h"
@@ -337,6 +338,10 @@ int resolve_worker_layout_impl(const RuntimeEnv &env, WorkerLayoutPtr &layout, P
     if (kernel_contract) *kernel_contract = *get_pipeline_contract();
     layout = std::move(candidate);
     return 0;
+}
+
+int set_worker_heap_capacity_impl(const WorkerLayout *current, uint64_t heap_bytes, WorkerLayoutPtr &updated) {
+    return simpler::hbg::set_worker_heap_capacity_common(current, heap_bytes, updated);
 }
 
 extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
@@ -1349,6 +1354,25 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
  * builds that view alongside the object one.
  */
 extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
+
+extern "C" int probe_callable_heap_impl(
+    int32_t worker_count, uint64_t callable_content_hash, const ChipStorageTaskArgs *orch_args,
+    void *host_orch_func_ptr, const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout,
+    SimplerHeapProbeReport *out
+) {
+    simpler::hbg::CalendarCostProfile calendar_costs;
+    const auto cfg = simpler::hbg::make_calendar_graph_probe_config(
+        &calendar_costs, task_image::graph_storage_bytes, simpler::percounter::bind_calendar_cost_ops,
+        [](int32_t orch_error, int32_t status, bool /*application_fatal*/) {
+            LOG_RUNTIME_FAILURE(orch_error, SIMPLER_ERROR_NONE, status);
+        },
+        /*calendar_supported=*/true
+    );
+    return simpler::hbg::probe_callable_heap_with_layout<HostOrchEntryPoints>(
+        worker_count, PLATFORM_CORES_PER_BLOCKDIM, callable_content_hash, orch_args, host_orch_func_ptr, signature,
+        sig_count, worker_layout, PLATFORM_AIC_CORES_PER_BLOCKDIM, PLATFORM_AIV_CORES_PER_BLOCKDIM, cfg, out
+    );
+}
 
 /**
  * Per-run binding: build device-side argument storage (tensor copy-out, GM

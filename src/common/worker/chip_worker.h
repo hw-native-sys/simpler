@@ -629,6 +629,9 @@ public:
     uint64_t retained_temp_addr(uint32_t slot_id) const;
     size_t committed_device_memory() const;
     DeviceMemoryInfo device_memory_info() const;
+    bool supports_heap_sizing() const noexcept;
+    SimplerHeapProbeReport probe_heap(int32_t callable_id, const ChipStorageTaskArgs *args) const;
+    void set_heap_capacity(uint64_t heap_bytes);
     bool has_fixed_memory_windows() const noexcept { return initialized_ && get_fixed_memory_window_fn_ != nullptr; }
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id, int32_t device_id = -1) const;
     std::pair<uint64_t, uint64_t>
@@ -862,6 +865,10 @@ private:
     using SimplerAbortRunPlanFn = decltype(&simpler_abort_run_plan_ctx);
     using SimplerEnableWorkspaceManagementFn = decltype(&simpler_enable_workspace_management_ctx);
     using SimplerGetWorkspaceReportFn = decltype(&simpler_get_workspace_report_ctx);
+    using SimplerHeapSizingSupportedFn = decltype(&simpler_heap_sizing_supported);
+    using SimplerProbeHeapBytesFn = decltype(&simpler_probe_heap_bytes_ctx);
+    using SimplerSetHeapCapacityFn = decltype(&simpler_set_heap_capacity_ctx);
+    void validate_idle_heap_control_ready(const char *op) const;
     SimplerSetWorkspaceBudgetFn set_workspace_budget_fn_ = nullptr;
     SimplerAdmissibleRunResourceSetsFn admissible_run_resource_sets_fn_ = nullptr;
     SimplerAbortRunPlanFn abort_run_plan_fn_ = nullptr;
@@ -871,6 +878,9 @@ private:
     // init entry installs the manager for every caller.
     SimplerEnableWorkspaceManagementFn enable_workspace_management_fn_ = nullptr;
     SimplerGetWorkspaceReportFn get_workspace_report_fn_ = nullptr;
+    SimplerHeapSizingSupportedFn heap_sizing_supported_fn_ = nullptr;
+    SimplerProbeHeapBytesFn probe_heap_bytes_fn_ = nullptr;
+    SimplerSetHeapCapacityFn set_heap_capacity_fn_ = nullptr;
     // Latched when init accepted a budget. A caller protecting teardown reads
     // this, never "the last query worked", so a failed query cannot pass for a
     // context that never had a budget.

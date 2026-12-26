@@ -545,6 +545,10 @@ public:
     // header). Returns 0 on success, non-zero on failure.
     int bind_callable_to_runtime(Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args);
 
+    int probe_heap_bytes(int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out);
+    static bool heap_sizing_supported() noexcept;
+    int set_heap_capacity(uint64_t heap_bytes);
+
     // Publish this run's core geometry onto `Runtime` before the graph is
     // built: uses SIM_AUTO_BLOCKDIM, derives num_aicore,
     // and publishes worker_count plus the AIC/AIV-typed

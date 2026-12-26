@@ -990,6 +990,10 @@ int finalize_device(DeviceContextHandle ctx) {
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    if (runner->probe_active()) {
+        LOG_ERROR("finalize_device: heap probe must complete first");
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     if (runner->execution_mode_latch().is_kernel() && runner->native_runs_outstanding())
         return PTO_RUNTIME_ERR_INVALID_STATE;
     runner->clear_program_initialized();
@@ -1864,24 +1868,35 @@ static int prepare_urma_report(OnboardNativeRunContext &state, bool caller_owns_
     return 0;
 }
 
+struct PrepareThreadKey {
+    pthread_key_t key{};
+    int rc{pthread_key_create(&key, nullptr)};
+    ~PrepareThreadKey() {
+        if (rc == 0) pthread_key_delete(key);
+    }
+};
+
+static PrepareThreadKey &prepare_thread_key() {
+    static PrepareThreadKey key;
+    return key;
+}
+
+static bool prepare_thread_active() {
+    PrepareThreadKey &key = prepare_thread_key();
+    return key.rc == 0 && pthread_getspecific(key.key) != nullptr;
+}
+
 static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor, bool independent_preparation
 ) {
     // One prepare owns this module's thread-local workspace and diagnostic
     // transaction until its cleanup returns, including across host callbacks.
-    struct PrepareThreadKey {
-        pthread_key_t key{};
-        int rc{pthread_key_create(&key, nullptr)};
-        ~PrepareThreadKey() {
-            if (rc == 0) pthread_key_delete(key);
-        }
-    };
-    static PrepareThreadKey thread_key;
+    PrepareThreadKey &thread_key = prepare_thread_key();
     if (thread_key.rc != 0) return PTO_RUNTIME_ERR_INTERNAL;
     if (pthread_getspecific(thread_key.key) != nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (pthread_setspecific(thread_key.key, &thread_key) != 0) return PTO_RUNTIME_ERR_INTERNAL;
-    const auto prepare_scope = RAIIScopeGuard([] {
+    const auto prepare_scope = RAIIScopeGuard([&thread_key] {
         if (pthread_setspecific(thread_key.key, nullptr) != 0) {
             LOG_ERROR("simpler_prepare_run: could not release this thread's prepare ownership");
         }
@@ -3583,6 +3598,37 @@ int simpler_get_workspace_report_ctx(DeviceContextHandle ctx, SimplerWorkspaceRe
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
+
+int simpler_probe_heap_bytes_ctx(
+    DeviceContextHandle ctx, int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out, size_t out_bytes
+) {
+    static_assert(
+        std::is_trivially_copyable_v<SimplerHeapProbeReport> && std::is_standard_layout_v<SimplerHeapProbeReport> &&
+        sizeof(SimplerHeapProbeReport) == 56
+    );
+    if (ctx == NULL || orch_args == NULL || out == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (out_bytes < sizeof(SimplerHeapProbeReport)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (!DeviceRunnerBase::heap_sizing_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (prepare_thread_active()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->probe_heap_bytes(callable_id, orch_args, out);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int simpler_set_heap_capacity_ctx(DeviceContextHandle ctx, uint64_t heap_bytes) {
+    if (ctx == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (!DeviceRunnerBase::heap_sizing_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (prepare_thread_active()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->set_heap_capacity(heap_bytes);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int simpler_heap_sizing_supported(void) { return DeviceRunnerBase::heap_sizing_supported() ? 1 : 0; }
 
 int simpler_enable_automatic_admission_ctx(DeviceContextHandle ctx) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;

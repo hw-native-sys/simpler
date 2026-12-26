@@ -41,6 +41,9 @@ struct HeapPlanOptions {
     // Exceeding either bound falls back cleanly to the original bump layout.
     uint64_t max_host_bytes{kDefaultHeapPlannerMaxHostBytes};
     uint64_t max_conflict_checks{kDefaultHeapPlannerMaxConflictChecks};
+    // Dry-run probes disable the process-global placement cache so probe shapes
+    // never evict live entries or warm global state as a side effect.
+    bool use_placement_cache{true};
 };
 
 struct HeapPlanStats {

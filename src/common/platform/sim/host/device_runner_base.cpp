@@ -938,6 +938,15 @@ extern "C" int bind_callable_to_runtime_impl(
     const ArgDirection *signature, int sig_count, const WorkerLayout *layout
 );
 
+int set_worker_heap_capacity_impl(const WorkerLayout *current, uint64_t heap_bytes, WorkerLayoutPtr &updated)
+    __attribute__((weak));
+
+extern "C" int probe_callable_heap_impl(
+    int32_t worker_count, uint64_t callable_content_hash, const ChipStorageTaskArgs *orch_args,
+    void *host_orch_func_ptr, const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout,
+    SimplerHeapProbeReport *out
+) __attribute__((weak));
+
 int SimDeviceRunnerBase::bind_callable_to_runtime(
     Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args
 ) {
@@ -976,6 +985,133 @@ int SimDeviceRunnerBase::bind_callable_to_runtime(
         state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
         worker_layout_.get()
     );
+}
+
+namespace {
+
+struct SimNativeRunReleaseGuard {
+    SimDeviceRunnerBase *self{nullptr};
+    const void *token{nullptr};
+    void arm(SimDeviceRunnerBase *runner, const void *tok) noexcept {
+        self = runner;
+        token = tok;
+    }
+    void disarm() noexcept {
+        self = nullptr;
+        token = nullptr;
+    }
+    ~SimNativeRunReleaseGuard() noexcept {
+        if (self != nullptr && token != nullptr) {
+            self->release_native_run(token);
+        }
+    }
+};
+
+}  // namespace
+
+bool SimDeviceRunnerBase::heap_sizing_supported() noexcept {
+    return probe_callable_heap_impl != nullptr && set_worker_heap_capacity_impl != nullptr;
+}
+
+int SimDeviceRunnerBase::set_heap_capacity(uint64_t heap_bytes) {
+    if (set_worker_heap_capacity_impl == nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    int cap_token = 0;
+    LaunchPermit permit;
+    // release_native_run is lock-free; declaring release_guard after reg_lk ensures
+    // active_native_run_ clears before callable_registration_mu_ unlocks.
+    std::scoped_lock reg_lk(callable_registration_mu_);
+    SimNativeRunReleaseGuard release_guard;
+    if (!try_acquire_native_run(&cap_token, NativeRunIdentity{}, &permit)) {
+        LOG_ERROR("set_heap_capacity: refused while a native run or heap probe is active");
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    release_guard.arm(this, &cap_token);
+    if (!program_initialized_ || !worker_layout_ || !can_accept_run() || context_lease_.use_count() > 1) {
+        LOG_ERROR("set_heap_capacity: context must be initialized and idle");
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    WorkerLayoutPtr updated;
+    const int rc = set_worker_heap_capacity_impl(worker_layout_.get(), heap_bytes, updated);
+    if (rc != 0) return rc;
+    for (const auto &bank : arena_banks_) {
+        if (bank && bank->cached_gm_heap_size != 0) {
+            const size_t committed = bank->cached_gm_heap_size;
+            LOG_ERROR(
+                "set_heap_capacity: HBG heap capacity is already locked at %zu bytes; call before the first run",
+                committed
+            );
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+    }
+    worker_layout_ = std::move(updated);
+    return 0;
+}
+
+int SimDeviceRunnerBase::probe_heap_bytes(int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out) {
+    if (probe_callable_heap_impl == nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (orch_args == nullptr || out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+
+    int probe_token = 0;
+    LaunchPermit permit;
+    SimNativeRunReleaseGuard release_guard;
+    WorkerLayoutPtr layout;
+    void *host_orch_func_ptr = nullptr;
+    uint64_t callable_content_hash = 0;
+    std::vector<ArgDirection> signature;
+    {
+        std::scoped_lock reg_lk(callable_registration_mu_);
+        // Early returns and exceptions inside this scope clear active_native_run_
+        // before reg_lk unlocks, avoiding spurious busy failures on waiting callers.
+        SimNativeRunReleaseGuard lock_release_guard;
+        if (!try_acquire_native_run(&probe_token, NativeRunIdentity{}, &permit)) {
+            LOG_ERROR("probe_heap_bytes: refused while a native run or another heap probe is active");
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+        lock_release_guard.arm(this, &probe_token);
+        if (!program_initialized_ || !worker_layout_ || !can_accept_run() || context_lease_.use_count() > 1) {
+            LOG_ERROR("probe_heap_bytes: context must be initialized and idle");
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+        auto it = callables_.find(callable_id);
+        if (it == callables_.end()) {
+            LOG_ERROR("probe_heap_bytes: callable_id=%d not registered", callable_id);
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+        const auto &state = it->second;
+        auto block = chip_callable_buffers_.find(state.chip_buffer_hash);
+        if (block == chip_callable_buffers_.end()) {
+            LOG_ERROR("probe_heap_bytes: callable_id=%d has no retained registration block", callable_id);
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+        layout = worker_layout_;
+        host_orch_func_ptr = state.host_orch_func_ptr;
+        callable_content_hash = state.chip_buffer_hash;
+        signature = state.signature;
+        release_guard.arm(this, &probe_token);
+        lock_release_guard.disarm();
+    }
+
+    const int block_dim = SIM_AUTO_BLOCKDIM;
+    const int worker_count = block_dim * cores_per_blockdim_;
+    if (block_dim < 1 || worker_count > RUNTIME_MAX_WORKER) {
+        LOG_ERROR("probe_heap_bytes: invalid simulated worker count %d", worker_count);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+
+    const int rc = probe_callable_heap_impl(
+        worker_count, callable_content_hash, static_cast<const ChipStorageTaskArgs *>(orch_args), host_orch_func_ptr,
+        signature.empty() ? nullptr : signature.data(), static_cast<int>(signature.size()), layout.get(), out
+    );
+    if (rc != 0) return rc;
+    uint64_t committed = 0;
+    for (const auto &bank : arena_banks_) {
+        if (bank && bank->cached_gm_heap_size != 0) {
+            committed = static_cast<uint64_t>(bank->cached_gm_heap_size);
+            break;
+        }
+    }
+    out->committed_heap_bytes = committed;
+    return 0;
 }
 
 void SimDeviceRunnerBase::apply_call_config(const CallConfig &config) {

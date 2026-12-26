@@ -39,7 +39,10 @@
  *                   supports_joined_native_launch_ctx,
  *                   supports_joined_diagnostic_launch_ctx,
  *                   get_arena_bank_gm_heap_base_ctx,
- *                   get_retained_temp_addr_ctx
+ *                   get_retained_temp_addr_ctx,
+ *                   simpler_heap_sizing_supported,
+ *                   simpler_probe_heap_bytes_ctx,
+ *                   simpler_set_heap_capacity_ctx
  *   - ACL/stream:   ensure_acl_ready_ctx, create_comm_stream_ctx,
  *                   destroy_comm_stream_ctx
  *   - comm:         comm_init, comm_alloc_windows, comm_get_local_window_base,
@@ -407,7 +410,30 @@ enum {
     /* Bumped when a field changes meaning; a reader that does not recognise
        the value treats the whole record as absent. */
     WORKSPACE_REPORT_SCHEMA = 1,
+    HEAP_PROBE_REPORT_SCHEMA = 1,
 };
+
+#define SIMPLER_HBG_MIN_HEAP_BYTES 1024ULL
+#define SIMPLER_HBG_MAX_HEAP_BYTES (1ULL << 60)
+
+/**
+ * Host-only HBG GM heap sizing probe report.
+ *
+ * Produced by a pure-CPU dry-run of host orchestration, recorded Graph heap
+ * reservation, and host heap reuse planning without staging H2D inputs,
+ * committing device heap backing, or launching device execution.
+ */
+typedef struct SimplerHeapProbeReport {
+    uint32_t schema;
+    uint32_t fell_back_to_raw;
+    int32_t total_tasks;
+    uint32_t reserved;
+    uint64_t raw_heap_bytes;
+    uint64_t planned_heap_bytes;
+    uint64_t required_heap_bytes;
+    uint64_t configured_heap_bytes;
+    uint64_t committed_heap_bytes;
+} SimplerHeapProbeReport;
 
 /**
  * What the workspace manager of one device context currently accounts for.
@@ -797,6 +823,42 @@ int simpler_enable_workspace_management_ctx(DeviceContextHandle ctx);
  *         workspace.
  */
 int simpler_get_workspace_report_ctx(DeviceContextHandle ctx, SimplerWorkspaceReport *out, size_t out_bytes);
+
+/**
+ * Dry-run host orchestration and HBG heap reuse planning for `callable_id`
+ * with `orch_args` on `ctx` without allocating device heap or launching.
+ *
+ * `out_bytes` is the caller's `sizeof(SimplerHeapProbeReport)`. Requires an
+ * initialized context with no active or prepared native runs.
+ *
+ * @return 0 on success, PTO_RUNTIME_ERR_UNSUPPORTED on runtimes without host
+ *         heap planning (e.g. TMR / WSE), PTO_RUNTIME_ERR_INVALID_STATE when
+ *         the context is uninitialized or busy, PTO_RUNTIME_ERR_INVALID_ARGUMENT
+ *         for invalid arguments or unregistered callables.
+ */
+int simpler_probe_heap_bytes_ctx(
+    DeviceContextHandle ctx, int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out, size_t out_bytes
+);
+
+/**
+ * Update the configured HBG GM heap capacity (in bytes) on `ctx` strictly
+ * before the first committed preparation allocates and locks the fixed heap.
+ *
+ * Preserves the fixed-once-committed heap contract: refuses with
+ * PTO_RUNTIME_ERR_INVALID_STATE once any heap allocation is committed or while
+ * any native run is active or prepared.
+ *
+ * @return 0 on success, PTO_RUNTIME_ERR_UNSUPPORTED on TMR / WSE,
+ *         PTO_RUNTIME_ERR_INVALID_ARGUMENT if `heap_bytes` is out of range,
+ *         PTO_RUNTIME_ERR_INVALID_STATE if uninitialized, busy, or already locked.
+ */
+int simpler_set_heap_capacity_ctx(DeviceContextHandle ctx, uint64_t heap_bytes);
+
+/**
+ * Return 1 if this runtime module supports host-only HBG heap probing and
+ * pre-commit heap capacity sizing, or 0 otherwise (e.g. TMR / WSE).
+ */
+int simpler_heap_sizing_supported(void);
 
 /**
  * Let this context size its own run concurrency from the resources it proves.

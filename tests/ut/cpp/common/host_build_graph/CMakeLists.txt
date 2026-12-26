@@ -206,6 +206,35 @@ if(TARGET test_a2a3_hbg_bind_ledger)
         PRIVATE SIMPLER_TEST_HBG_MAKER_DECLARES_CALLER_WRITES=1)
 endif()
 
+hbg_case(test_hbg_heap_probe.cpp
+    SOURCES
+        ${SIMPLER_SRC}/@arch@/runtime/host_build_graph/host/runtime_maker.cpp
+        ${HBG_HOST_DIR}/orchestrator.cpp
+        ${HBG_HOST_DIR}/graph_recording.cpp
+        ${HBG_HOST_DIR}/heap_planner.cpp
+        ${HBG_HOST_DIR}/graph_submit.cpp
+        ${HBG_HOST_DIR}/graph_host_state.cpp
+        ${HBG_HOST_DIR}/orch_profiling.cpp
+        ${HBG_SHARED_RUNTIME_SOURCES}
+        ${HBG_HOST_DIR}/runtime_core.cpp
+        ${HBG_HOST_DIR}/dep_gen_host_graph.cpp
+        ${HBG_HOST_DIR}/graph_recorder_pool.cpp
+        ${HBG_HOST_DIR}/host_phase_trace.cpp
+        ${SIMPLER_SRC}/common/platform/shared/host/host_phase_records.cpp
+        ${HBG_HOST_DIR}/ready_queue_sizing.cpp
+        ${HBG_HOST_DIR}/host_tensor_access.cpp
+        ${SIMPLER_SRC}/common/platform/shared/host/platform_compile_info.cpp
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/args_dump_aicpu.cpp
+        ${SIMPLER_SRC}/common/log/host_log.cpp)
+
+if(TARGET test_a5_hbg_heap_probe)
+    target_include_directories(test_a5_hbg_heap_probe PRIVATE ${A5_HBG_DIR})
+    target_link_libraries(test_a5_hbg_heap_probe PRIVATE ${CMAKE_DL_LIBS})
+    target_sources(test_a5_hbg_heap_probe PRIVATE
+        ${A5_HBG_CALENDAR_SOURCES}
+        ${A5_HBG_DIR}/host/profiling.cpp)
+endif()
+
 # A2A3 uses AICPU dispatch and its drain/stall protocol.
 hbg_case(test_hbg_scheduler_drain.cpp ARCHS a2a3
     SOURCES

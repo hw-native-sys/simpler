@@ -50,6 +50,7 @@ __all__ = [
     "WorkerRef",
     "WorkerSpec",
     "WorkerTopology",
+    "HeapProbeReport",
     "RuntimeEnv",
     "NUL",
     "TIMING",
@@ -64,6 +65,7 @@ __all__ = [
 _LAZY_ATTRS = {
     "Worker": (f"{__name__}.worker", "Worker"),
     "WorkerRef": (f"{__name__}._registration_scope", "WorkerRef"),
+    "HeapProbeReport": (f"{__name__}.task_interface", "HeapProbeReport"),
     "RuntimeEnv": (f"{__name__}.task_interface", "RuntimeEnv"),
 }
 _LAZY_SUBMODULES = ("comm_endpoints", "task_interface", "trace")

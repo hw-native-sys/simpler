@@ -611,7 +611,7 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
     // for itself is asked here, before anything is built.
     {
         std::lock_guard<std::mutex> lk(native_run_mu_);
-        if (active_native_run_count_ != 0) return false;
+        if (probe_active_ || active_native_run_count_ != 0) return false;
         for (const NativeRunReservation &reservation : native_run_reservations_) {
             if (reservation.owner != nullptr) return false;
         }
@@ -2626,6 +2626,10 @@ int DeviceRunnerBase::recover_failed_close(int rc) {
 }
 
 int DeviceRunnerBase::finalize() {
+    if (probe_active()) {
+        LOG_ERROR("finalize: heap probe must complete first");
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     if (external_buffer_borrows_live()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (can_accept_run() && caller_device_buffers_.has_retained_caller_allocation()) {
         if (execution_mode_latch_.latched_mode() != SIMPLER_MODE_PROGRAM) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -3829,6 +3833,15 @@ extern "C" int bind_callable_to_runtime_impl(
     const ArgDirection *signature, int sig_count, const WorkerLayout *layout
 );
 
+int set_worker_heap_capacity_impl(const WorkerLayout *current, uint64_t heap_bytes, WorkerLayoutPtr &updated)
+    __attribute__((weak));
+
+extern "C" int probe_callable_heap_impl(
+    int32_t worker_count, uint64_t callable_content_hash, const ChipStorageTaskArgs *orch_args,
+    void *host_orch_func_ptr, const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout,
+    SimplerHeapProbeReport *out
+) __attribute__((weak));
+
 int DeviceRunnerBase::validate_caller_submission_args(int32_t callable_id, const void *args) const {
     if (args == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     const auto found = callables_.find(callable_id);
@@ -3901,6 +3914,131 @@ int DeviceRunnerBase::bind_callable_to_runtime(
         state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
         worker_layout_.get()
     );
+}
+
+int DeviceRunnerBase::validate_idle_control_locked(const char *op) {
+    const bool kernel_ready = !execution_mode_latch_.is_kernel() || kernel_exec_state_.accepts_dispatch();
+    if ((!program_initialized_ && !execution_mode_latch_.is_kernel()) || !kernel_ready || !worker_layout_ ||
+        device_id_ < 0 || !accepts_new_run()) {
+        LOG_ERROR("%s: context must be initialized and healthy", op);
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    if (probe_active_ || active_native_run_count_ != 0 || !native_run_observations_.empty() ||
+        prepared_storage_in_use() || std::any_of(prepare_plans_.begin(), prepare_plans_.end(), [](const auto &plan) {
+            return plan != nullptr;
+        })) {
+        LOG_ERROR("%s: refused while a run, parked prepare plan, or heap probe is active", op);
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    {
+        std::lock_guard<std::mutex> gate_lk(execution_gates_mu_);
+        if (!execution_gates_.empty()) {
+            LOG_ERROR("%s: refused while an execution gate is active", op);
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+    }
+    for (const NativeRunReservation &reservation : native_run_reservations_) {
+        if (reservation.owner != nullptr) {
+            LOG_ERROR("%s: refused while a native run reservation is active", op);
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+    }
+    return 0;
+}
+
+bool DeviceRunnerBase::heap_sizing_supported() noexcept {
+    return probe_callable_heap_impl != nullptr && set_worker_heap_capacity_impl != nullptr;
+}
+
+int DeviceRunnerBase::set_heap_capacity(uint64_t heap_bytes) {
+    if (set_worker_heap_capacity_impl == nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    const int context_rc = validate_current_context();
+    if (context_rc != 0) return context_rc;
+    // Lock order matches finalize_device / probe_heap_bytes:
+    // callable_registration_mu_ before native_run_mu_ before prepared_storage_mutex_.
+    std::lock_guard<std::mutex> reg_lk(callable_registration_mu_);
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (const int rc = validate_idle_control_locked("set_heap_capacity"); rc != 0) return rc;
+    WorkerLayoutPtr updated;
+    const int rc = set_worker_heap_capacity_impl(worker_layout_.get(), heap_bytes, updated);
+    if (rc != 0) return rc;
+    const size_t committed = heap_pool_ ? heap_pool_->capacity() : 0;
+    if (committed != 0) {
+        LOG_ERROR(
+            "set_heap_capacity: HBG heap capacity is already locked at %zu bytes; call before the first run", committed
+        );
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    worker_layout_ = std::move(updated);
+    return 0;
+}
+
+int DeviceRunnerBase::probe_heap_bytes(int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out) {
+    if (probe_callable_heap_impl == nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (orch_args == nullptr || out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    const int context_rc = validate_current_context();
+    if (context_rc != 0) return context_rc;
+
+    WorkerLayoutPtr layout;
+    std::shared_ptr<const PreparedRunResources::CallableUse> callable_use;
+    void *host_orch_func_ptr = nullptr;
+    uint64_t callable_content_hash = 0;
+    std::vector<ArgDirection> signature;
+    {
+        // Lock order matches register_callable / unregister_callable / finalize_device:
+        // callable_registration_mu_ before native_run_mu_ before prepared_storage_mutex_.
+        std::lock_guard<std::mutex> reg_lk(callable_registration_mu_);
+        std::lock_guard<std::mutex> run_lk(native_run_mu_);
+        if (const int rc = validate_idle_control_locked("probe_heap_bytes"); rc != 0) return rc;
+        if (execution_mode_latch_.is_kernel()) {
+            const int args_rc = validate_kernel_run_args(orch_args);
+            if (args_rc != 0) {
+                LOG_ERROR("probe_heap_bytes: kernel arguments require HOST/NONE or DEVICE/NONE");
+                return args_rc;
+            }
+        }
+        auto it = callables_.find(callable_id);
+        if (it == callables_.end()) {
+            LOG_ERROR("probe_heap_bytes: callable_id=%d not registered", callable_id);
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+        const auto &state = it->second;
+        auto block = chip_callable_buffers_.find(state.chip_buffer_hash);
+        if (block == chip_callable_buffers_.end() || block->second.release_pending) {
+            LOG_ERROR("probe_heap_bytes: callable_id=%d has no retained registration block", callable_id);
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+        layout = worker_layout_;
+        callable_use = state.use;
+        host_orch_func_ptr = state.host_orch_func_ptr;
+        callable_content_hash = state.chip_buffer_hash;
+        signature = state.signature;
+        probe_active_ = true;
+    }
+    RAIIScopeGuard release_probe([this, &callable_use]() {
+        // Release the callable reference before clearing probe_active_ so a racing
+        // unregister_callable cannot pass native_runs_outstanding() and observe a
+        // transient use_count() > 1 refusal.
+        callable_use.reset();
+        std::lock_guard<std::mutex> run_lk(native_run_mu_);
+        probe_active_ = false;
+    });
+
+    const int block_dim = resolve_block_dim();
+    if (block_dim < 1) return PTO_RUNTIME_ERR_INTERNAL;
+    const int worker_count = block_dim * cores_per_blockdim_;
+    if (worker_count > RUNTIME_MAX_WORKER) {
+        LOG_ERROR("probe_heap_bytes: block_dim (%d) exceeds RUNTIME_MAX_WORKER (%d)", block_dim, RUNTIME_MAX_WORKER);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+
+    const int rc = probe_callable_heap_impl(
+        worker_count, callable_content_hash, static_cast<const ChipStorageTaskArgs *>(orch_args), host_orch_func_ptr,
+        signature.empty() ? nullptr : signature.data(), static_cast<int>(signature.size()), layout.get(), out
+    );
+    if (rc != 0) return rc;
+    out->committed_heap_bytes = heap_pool_ ? static_cast<uint64_t>(heap_pool_->capacity()) : 0ULL;
+    return 0;
 }
 
 void DeviceRunnerBase::apply_call_config(const CallConfig &config) {
@@ -7006,6 +7144,7 @@ bool DeviceRunnerBase::try_reserve_native_run(
         return false;
     }
     std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (probe_active_) return false;
 
     for (const NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == nullptr) continue;
@@ -7115,8 +7254,14 @@ bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const 
     return false;
 }
 
+bool DeviceRunnerBase::probe_active() const {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    return probe_active_;
+}
+
 bool DeviceRunnerBase::native_runs_outstanding(bool include_caller_owners) const {
     std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (probe_active_) return true;
     for (const auto &observation : native_run_observations_) {
         if (include_caller_owners || !observation.caller_owned) return true;
     }
@@ -7137,6 +7282,7 @@ bool DeviceRunnerBase::fresh_callable_addition_allowed() const {
     bool bindings = false;
     {
         std::lock_guard<std::mutex> lock(native_run_mu_);
+        if (probe_active_) return false;
         for (const auto &row : native_run_observations_) {
             if (row.caller_owned) continue;
             if (row.kind == NativeRunObservation::Kind::RunOwner) return false;

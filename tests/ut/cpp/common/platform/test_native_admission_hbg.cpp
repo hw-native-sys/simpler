@@ -205,6 +205,8 @@ public:
         Runner(true, mode) {}
     size_t heap_leases() const { return heap_pool_->live_leases(); }
     size_t heap_allocations() const { return heap_pool_->current_base() != nullptr ? 1u : 0u; }
+    void mark_program_initialized() { program_initialized_ = true; }
+    void clear_program_initialized() { program_initialized_ = false; }
     bool fail_preparation{false};
     int prepare_execution(
         Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
@@ -215,6 +217,454 @@ public:
     }
 };
 }  // namespace
+
+TEST_F(NativeAdmissionTest, PreCommitHeapSizingAndProbeFollowPoolLockInvariant) {
+    HeapLeaseRunner runner(AdmissionMode::FixedGrant);
+    runner.mark_program_initialized();
+    runner.use_other_entry();
+    EXPECT_EQ(runner.pooled_heap_base(), nullptr);
+
+    // Pre-commit sizing accepts valid non-power-of-two capacities and rejects invalid ones.
+    EXPECT_EQ(runner.set_heap_capacity(0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(runner.set_heap_capacity(512), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(runner.set_heap_capacity(3 * kUnit), 0);
+    EXPECT_EQ(runner.set_heap_capacity(12 * kUnit), 0);
+    EXPECT_EQ(runner.pooled_heap_base(), nullptr);
+
+    // Probing before the first run does not allocate or commit the heap pool.
+    ChipStorageTaskArgs probe_args;
+    const uint32_t shape[] = {static_cast<uint32_t>(8 * kUnit)};
+    probe_args.add_tensor(
+        make_tensor_external(nullptr, shape, 1, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE)
+    );
+    SimplerHeapProbeReport pre_report{};
+    ASSERT_EQ(runner.probe_heap_bytes(1, &probe_args, &pre_report), 0);
+    EXPECT_EQ(pre_report.schema, HEAP_PROBE_REPORT_SCHEMA);
+    EXPECT_EQ(pre_report.configured_heap_bytes, 12 * kUnit);
+    EXPECT_EQ(pre_report.committed_heap_bytes, 0u);
+    EXPECT_GE(pre_report.required_heap_bytes, 8 * kUnit);
+    EXPECT_EQ(runner.pooled_heap_base(), nullptr);
+    EXPECT_EQ(runner.heap_allocations(), 0u);
+
+    // Preparing an 8 KiB graph now succeeds against the 12 KiB sized pool (would have failed at 4 KiB).
+    Attempt active(runner, 0, 1, 8 * kUnit);
+    ASSERT_EQ(active.prepare(), 0);
+    EXPECT_NE(runner.pooled_heap_base(), nullptr);
+    EXPECT_EQ(runner.heap_allocations(), 1u);
+
+    // While a run is prepared/active, both probe and resize are refused.
+    SimplerHeapProbeReport busy_report{};
+    EXPECT_EQ(runner.probe_heap_bytes(1, &probe_args, &busy_report), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.set_heap_capacity(16 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+
+    ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+    // After retirement, out-of-range capacities still return INVALID_ARGUMENT while valid resizes
+    // report INVALID_STATE (locked), and probing reports the committed pool size.
+    EXPECT_EQ(runner.set_heap_capacity(0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(runner.set_heap_capacity(512), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(runner.set_heap_capacity(16 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+    SimplerHeapProbeReport post_report{};
+    ASSERT_EQ(runner.probe_heap_bytes(1, &probe_args, &post_report), 0);
+    EXPECT_EQ(post_report.committed_heap_bytes, 12 * kUnit);
+    EXPECT_EQ(post_report.configured_heap_bytes, 12 * kUnit);
+}
+
+TEST_F(NativeAdmissionTest, HeapProbeAndSizingRefuseParkedPlanAndUnhealthyContext) {
+    HeapLeaseRunner runner(AdmissionMode::Automatic);
+    runner.mark_program_initialized();
+    runner.use_other_entry();
+
+    ChipStorageTaskArgs probe_args;
+    const uint32_t shape[] = {static_cast<uint32_t>(4 * kUnit)};
+    probe_args.add_tensor(
+        make_tensor_external(nullptr, shape, 1, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE)
+    );
+
+    // Park a prepare plan before any heap commits: resize and probe must be refused.
+    runner.set_prepare_plan(0, std::make_shared<int>(42));
+    SimplerHeapProbeReport report{};
+    EXPECT_EQ(runner.set_heap_capacity(8 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.probe_heap_bytes(1, &probe_args, &report), PTO_RUNTIME_ERR_INVALID_STATE);
+    runner.rollback_run_plan(0);
+
+    // Once the parked plan is discarded and context is idle, resize and probe succeed.
+    EXPECT_EQ(runner.set_heap_capacity(8 * kUnit), 0);
+    EXPECT_EQ(runner.probe_heap_bytes(1, &probe_args, &report), 0);
+    EXPECT_EQ(report.configured_heap_bytes, 8 * kUnit);
+
+    // Poisoning kernel execution state rejects both resize and probe.
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    runner.kernel_execution_state().poison(PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runner.set_heap_capacity(12 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.probe_heap_bytes(1, &probe_args, &report), PTO_RUNTIME_ERR_INVALID_STATE);
+}
+
+TEST_F(NativeAdmissionTest, KernelModeHeapProbeAndSizingEnforceBorrowedContextAndArgs) {
+    HeapLeaseRunner runner(AdmissionMode::FixedGrant);
+    runner.use_other_entry();
+
+    int borrowed_ctx_tag = 1;
+    int foreign_ctx_tag = 2;
+    struct BorrowedOpsState {
+        int current_device{0};
+        void *current_context{nullptr};
+        int next_stream{1};
+    } ops_state;
+    ops_state.current_context = &borrowed_ctx_tag;
+
+    KernelContextOps ops{};
+    ops.context = &ops_state;
+    ops.get_current_device = [](void *ctx, int *out) noexcept {
+        *out = static_cast<BorrowedOpsState *>(ctx)->current_device;
+        return 0;
+    };
+    ops.get_current_context = [](void *ctx, void **out) noexcept {
+        *out = static_cast<BorrowedOpsState *>(ctx)->current_context;
+        return 0;
+    };
+    ops.create_hidden_stream = [](void *ctx, void **out) noexcept {
+        auto *s = static_cast<BorrowedOpsState *>(ctx);
+        *out = reinterpret_cast<void *>(static_cast<uintptr_t>(0x1000 + (s->next_stream++)));
+        return 0;
+    };
+    ops.destroy_hidden_stream = [](void *, void *) noexcept {
+        return 0;
+    };
+    ops.create_event = [](void *ctx, void **out) noexcept {
+        auto *s = static_cast<BorrowedOpsState *>(ctx);
+        *out = reinterpret_cast<void *>(static_cast<uintptr_t>(0x2000 + (s->next_stream++)));
+        return 0;
+    };
+    ops.destroy_event = [](void *, void *) noexcept {
+        return 0;
+    };
+
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    ASSERT_EQ(runner.kernel_execution_state().initialize(0, ops), 0);
+    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+
+    const uint32_t shape[] = {static_cast<uint32_t>(4 * kUnit)};
+    ChipStorageTaskArgs dev_args;
+    dev_args.add_tensor(
+        make_tensor_external(nullptr, shape, 1, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE)
+    );
+    uint8_t host_buf[16] = {};
+    const uint32_t h_shape[] = {16};
+    ChipStorageTaskArgs h2d_args;
+    h2d_args.add_tensor(
+        make_tensor_external(host_buf, h_shape, 1, DataType::UINT8, AddressSpace::HOST, TensorTransfer::H2D)
+    );
+
+    // Matching borrowed context: HOST/H2D is rejected while DEVICE/NONE succeeds.
+    SimplerHeapProbeReport report{};
+    EXPECT_EQ(runner.probe_heap_bytes(1, &h2d_args, &report), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(runner.probe_heap_bytes(1, &dev_args, &report), 0);
+    EXPECT_EQ(runner.set_heap_capacity(12 * kUnit), 0);
+
+    // Foreign borrowed context: both probe and resize are refused before touching state.
+    ops_state.current_context = &foreign_ctx_tag;
+    EXPECT_EQ(runner.probe_heap_bytes(1, &dev_args, &report), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.set_heap_capacity(16 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+
+    // Restore matching context: once Kernel execution state is poisoned, idle/health state
+    // must be checked before Kernel-mode argument validation (returning INVALID_STATE even for H2D).
+    ops_state.current_context = &borrowed_ctx_tag;
+    runner.kernel_execution_state().poison(PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runner.probe_heap_bytes(1, &h2d_args, &report), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.probe_heap_bytes(1, &dev_args, &report), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(runner.set_heap_capacity(16 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+
+    // Verify same-thread prepare reentrancy refusal.
+    HeapLeaseRunner peer_runner(AdmissionMode::FixedGrant);
+    peer_runner.mark_program_initialized();
+    peer_runner.use_other_entry();
+
+    HeapLeaseRunner host_runner(AdmissionMode::FixedGrant);
+    host_runner.mark_program_initialized();
+    host_runner.use_other_entry();
+    ASSERT_EQ(host_runner.set_heap_capacity(12 * kUnit), 0);
+
+    bool callback_entered = false;
+    int nested_probe_rc = 0;
+    int nested_resize_rc = 0;
+    callback_hook = [&] {
+        callback_entered = true;
+        SimplerHeapProbeReport nested_report{};
+        nested_probe_rc =
+            simpler_probe_heap_bytes_ctx(&peer_runner, 1, &dev_args, &nested_report, sizeof(SimplerHeapProbeReport));
+        nested_resize_rc = simpler_set_heap_capacity_ctx(&peer_runner, 12 * kUnit);
+    };
+    auto clear_hook = RAIIScopeGuard([&] {
+        callback_hook = {};
+    });
+    Attempt active(host_runner, 0, 1, 4 * kUnit);
+    ASSERT_EQ(active.prepare(), 0);
+    EXPECT_TRUE(callback_entered);
+    EXPECT_EQ(nested_probe_rc, PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(nested_resize_rc, PTO_RUNTIME_ERR_INVALID_STATE);
+    ASSERT_EQ(simpler_finalize_run(&host_runner, active.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, HeapCapacityAndProbeSerializeWithUnregisterAndFinalize) {
+    // Part 1: Deterministic proof that both set_heap_capacity and probe_heap_bytes
+    // acquire callable_registration_mutex() before mutating/inspecting runner state,
+    // serializing with unregister_callable and finalize_device.
+    {
+        HeapLeaseRunner runner(AdmissionMode::FixedGrant);
+        runner.mark_program_initialized();
+        runner.use_other_entry();
+
+        ChipStorageTaskArgs probe_args;
+        const uint32_t shape[] = {static_cast<uint32_t>(4 * kUnit)};
+        probe_args.add_tensor(
+            make_tensor_external(nullptr, shape, 1, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE)
+        );
+
+        {
+            std::atomic<bool> resize_started{false};
+            std::atomic<bool> resize_done{false};
+            std::atomic<int> resize_rc{-1};
+            std::unique_lock<std::mutex> reg_lk(runner.callable_registration_mutex());
+            std::thread t_resize([&] {
+                resize_started.store(true, std::memory_order_release);
+                resize_rc.store(runner.set_heap_capacity(8 * kUnit), std::memory_order_release);
+                resize_done.store(true, std::memory_order_release);
+            });
+            while (!resize_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            EXPECT_FALSE(resize_done.load(std::memory_order_acquire));
+            reg_lk.unlock();
+            t_resize.join();
+            EXPECT_EQ(resize_rc.load(std::memory_order_acquire), 0);
+        }
+
+        {
+            std::atomic<bool> probe_started{false};
+            std::atomic<bool> probe_done{false};
+            std::atomic<int> probe_rc{-1};
+            SimplerHeapProbeReport report{};
+            std::unique_lock<std::mutex> reg_lk(runner.callable_registration_mutex());
+            std::thread t_probe([&] {
+                probe_started.store(true, std::memory_order_release);
+                probe_rc.store(runner.probe_heap_bytes(1, &probe_args, &report), std::memory_order_release);
+                probe_done.store(true, std::memory_order_release);
+            });
+            while (!probe_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            EXPECT_FALSE(probe_done.load(std::memory_order_acquire));
+            reg_lk.unlock();
+            t_probe.join();
+            EXPECT_EQ(probe_rc.load(std::memory_order_acquire), 0);
+            EXPECT_EQ(report.configured_heap_bytes, 8 * kUnit);
+        }
+    }
+
+    // Part 2: Deterministic mid-probe barrier proving that while probe_active_ is held
+    // (after probe_heap_bytes releases callable_registration_mu_), set_heap_capacity,
+    // a concurrent probe_heap_bytes, simpler_unregister_callable, and guarded finalize
+    // all observe native_runs_outstanding() == true and refuse mutation cleanly.
+    {
+        HeapLeaseRunner runner(AdmissionMode::FixedGrant);
+        runner.mark_program_initialized();
+        runner.use_other_entry();
+
+        ChipStorageTaskArgs probe_args;
+        const uint32_t shape[] = {static_cast<uint32_t>(4 * kUnit)};
+        probe_args.add_tensor(
+            make_tensor_external(nullptr, shape, 1, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE)
+        );
+
+        std::promise<void> entered_probe;
+        auto entered_future = entered_probe.get_future();
+        std::promise<void> release_probe;
+        auto release_future = release_probe.get_future().share();
+        bool released = false;
+        callback_hook = [&] {
+            entered_probe.set_value();
+            release_future.wait();
+        };
+
+        std::atomic<int> probe_rc{-1};
+        SimplerHeapProbeReport active_report{};
+        std::thread probe_thread([&] {
+            probe_rc.store(
+                simpler_probe_heap_bytes_ctx(&runner, 1, &probe_args, &active_report, sizeof(SimplerHeapProbeReport)),
+                std::memory_order_release
+            );
+        });
+        auto join_probe = RAIIScopeGuard([&] {
+            if (!released) {
+                released = true;
+                release_probe.set_value();
+            }
+            if (probe_thread.joinable()) probe_thread.join();
+            callback_hook = {};
+        });
+
+        ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_TRUE(runner.probe_active());
+        EXPECT_TRUE(runner.native_runs_outstanding());
+        EXPECT_EQ(simpler_set_heap_capacity_ctx(&runner, 12 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+        SimplerHeapProbeReport concurrent_report{};
+        EXPECT_EQ(
+            simpler_probe_heap_bytes_ctx(&runner, 1, &probe_args, &concurrent_report, sizeof(SimplerHeapProbeReport)),
+            PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        EXPECT_EQ(simpler_unregister_callable(&runner, 1), PTO_RUNTIME_ERR_INTERNAL);
+        EXPECT_EQ(runner.unregister_callable(1), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(finalize_device(&runner), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(runner.finalize(), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_TRUE(runner.program_initialized());
+
+        released = true;
+        release_probe.set_value();
+        probe_thread.join();
+        callback_hook = {};
+        EXPECT_EQ(probe_rc.load(std::memory_order_acquire), 0);
+        EXPECT_FALSE(runner.probe_active());
+        EXPECT_FALSE(runner.native_runs_outstanding());
+        EXPECT_TRUE(runner.program_initialized());
+        EXPECT_EQ(simpler_set_heap_capacity_ctx(&runner, 12 * kUnit), 0);
+        SimplerHeapProbeReport post_report{};
+        EXPECT_EQ(
+            simpler_probe_heap_bytes_ctx(&runner, 1, &probe_args, &post_report, sizeof(SimplerHeapProbeReport)), 0
+        );
+        EXPECT_EQ(post_report.configured_heap_bytes, 12 * kUnit);
+        EXPECT_EQ(simpler_unregister_callable(&runner, 999), 0);
+        EXPECT_EQ(finalize_device(&runner), 0);
+    }
+
+    // Part 2b: Even when a Program-mode context becomes unusable while a probe is
+    // executing, finalize_device and runner.finalize must refuse teardown instead of
+    // taking the terminal-reset abandon path and unloading callables under the probe.
+    {
+        HeapLeaseRunner runner(AdmissionMode::FixedGrant);
+        runner.mark_program_initialized();
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        runner.use_other_entry();
+
+        ChipStorageTaskArgs probe_args;
+        const uint32_t shape[] = {static_cast<uint32_t>(4 * kUnit)};
+        probe_args.add_tensor(
+            make_tensor_external(nullptr, shape, 1, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE)
+        );
+
+        std::promise<void> entered_probe;
+        auto entered_future = entered_probe.get_future();
+        std::promise<void> release_probe;
+        auto release_future = release_probe.get_future().share();
+        bool released = false;
+        callback_hook = [&] {
+            entered_probe.set_value();
+            release_future.wait();
+        };
+
+        std::atomic<int> probe_rc{-1};
+        SimplerHeapProbeReport active_report{};
+        std::thread probe_thread([&] {
+            probe_rc.store(
+                simpler_probe_heap_bytes_ctx(&runner, 1, &probe_args, &active_report, sizeof(SimplerHeapProbeReport)),
+                std::memory_order_release
+            );
+        });
+        auto join_probe = RAIIScopeGuard([&] {
+            if (!released) {
+                released = true;
+                release_probe.set_value();
+            }
+            if (probe_thread.joinable()) probe_thread.join();
+            callback_hook = {};
+        });
+
+        ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        runner.mark_device_unusable(-507018);
+        ASSERT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(finalize_device(&runner), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(runner.finalize(), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_TRUE(runner.probe_active());
+        EXPECT_TRUE(runner.program_initialized());
+
+        released = true;
+        release_probe.set_value();
+        probe_thread.join();
+        callback_hook = {};
+        EXPECT_EQ(probe_rc.load(std::memory_order_acquire), 0);
+        EXPECT_FALSE(runner.probe_active());
+        EXPECT_EQ(finalize_device(&runner), 0);
+    }
+
+    // Part 3: Concurrent stress between set_heap_capacity / probe_heap_bytes and the
+    // real C API unregister / finalize_device entry points.
+    for (int iter = 0; iter < 16; ++iter) {
+        HeapLeaseRunner runner(AdmissionMode::FixedGrant);
+        runner.mark_program_initialized();
+        runner.use_other_entry();
+
+        ChipStorageTaskArgs probe_args;
+        const uint32_t shape[] = {static_cast<uint32_t>(4 * kUnit)};
+        probe_args.add_tensor(
+            make_tensor_external(nullptr, shape, 1, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE)
+        );
+
+        std::atomic<bool> go{false};
+        std::atomic<bool> stop{false};
+        std::atomic<bool> unexpected_rc{false};
+
+        std::thread worker([&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int step = 0; step < 32 && !stop.load(std::memory_order_acquire); ++step) {
+                const int rc_set =
+                    simpler_set_heap_capacity_ctx(&runner, static_cast<uint64_t>((8 + (step % 4)) * kUnit));
+                if (rc_set != 0 && rc_set != PTO_RUNTIME_ERR_INVALID_STATE) {
+                    unexpected_rc.store(true, std::memory_order_release);
+                }
+                SimplerHeapProbeReport rep{};
+                const int rc_probe =
+                    simpler_probe_heap_bytes_ctx(&runner, 1, &probe_args, &rep, sizeof(SimplerHeapProbeReport));
+                if (rc_probe != 0 && rc_probe != PTO_RUNTIME_ERR_INVALID_STATE &&
+                    rc_probe != PTO_RUNTIME_ERR_INVALID_ARGUMENT) {
+                    unexpected_rc.store(true, std::memory_order_release);
+                }
+            }
+        });
+
+        auto join_worker = RAIIScopeGuard([&] {
+            stop.store(true, std::memory_order_release);
+            if (worker.joinable()) worker.join();
+        });
+
+        go.store(true, std::memory_order_release);
+        std::this_thread::yield();
+        const int unreg_rc = simpler_unregister_callable(&runner, 999);
+        EXPECT_TRUE(unreg_rc == 0 || unreg_rc == PTO_RUNTIME_ERR_INTERNAL);
+
+        // Retry finalize_device directly until no probe is active.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            const int fin_rc = finalize_device(&runner);
+            if (fin_rc == 0) break;
+            ASSERT_EQ(fin_rc, PTO_RUNTIME_ERR_INVALID_STATE);
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_release);
+        worker.join();
+
+        EXPECT_FALSE(unexpected_rc.load(std::memory_order_acquire));
+        SimplerHeapProbeReport post{};
+        EXPECT_EQ(simpler_set_heap_capacity_ctx(&runner, 8 * kUnit), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(
+            simpler_probe_heap_bytes_ctx(&runner, 1, &probe_args, &post, sizeof(SimplerHeapProbeReport)),
+            PTO_RUNTIME_ERR_INVALID_STATE
+        );
+    }
+}
 
 TEST_F(NativeAdmissionTest, OversizeGraphFailsBeforeHeapAllocationAndNextPrepareRecovers) {
     HeapLeaseRunner runner(AdmissionMode::FixedGrant);

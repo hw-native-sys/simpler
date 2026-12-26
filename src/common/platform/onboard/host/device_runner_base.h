@@ -270,6 +270,7 @@ public:
     void release_native_run_observation(const void *owner);
     bool owns_native_run_observation(const void *owner) const;
     bool native_runs_outstanding(bool include_caller_owners = true) const;
+    bool probe_active() const;
     bool has_retirable_predecessor(uint32_t preparing_slot) const;
     struct RunStreams;
     // Only fresh callable additions may ignore already-retired observer debt.
@@ -1394,6 +1395,24 @@ public:
      */
     int bind_callable_to_runtime(Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args);
 
+    /**
+     * Dry-run host orchestration and HBG heap reuse planning for `callable_id`
+     * without allocating device heap or launching. Refuses while any native run
+     * or another probe is active.
+     */
+    int probe_heap_bytes(int32_t callable_id, const void *orch_args, SimplerHeapProbeReport *out);
+
+    /**
+     * Update the configured HBG GM heap capacity strictly before ScratchPool
+     * commits its first allocation and while no native run or probe is active.
+     */
+    static bool heap_sizing_supported() noexcept;
+    int set_heap_capacity(uint64_t heap_bytes);
+
+private:
+    int validate_idle_control_locked(const char *op);
+
+public:
     /**
      * Number of distinct callable_ids the AICPU has been asked to
      * dlopen for. Monotonically increases when an AICPU load succeeds
@@ -3015,6 +3034,7 @@ protected:
     };
     const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
     mutable std::mutex native_run_mu_;
+    bool probe_active_{false};
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
     struct NativeRunObservation {
         enum class Kind { RunOwner, FrameworkBinding };
