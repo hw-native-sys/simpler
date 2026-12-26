@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include "launch.h"
+#include "common/entry_arg_limits.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "../common/launch_spec.h"
 
@@ -25,13 +26,12 @@ class AutoSram {
 public:
     AutoSram(
         const std::vector<SramAllocation> &windows, uint32_t device, const ChipTaskArgs &boundary,
-        const ArgDirection *signature, int sig_count, int32_t pool_count
+        const PlatformChipArgs &accepted, int32_t pool_count
     ) :
         windows_(windows),
         device_(device),
         boundary_(boundary),
-        signature_(signature),
-        sig_count_(sig_count),
+        accepted_(accepted),
         pool_count_(pool_count) {}
     void bind(int32_t external_tensors);
     bool active() const { return !pools_.empty(); }
@@ -84,8 +84,7 @@ private:
     const std::vector<SramAllocation> &windows_;
     uint32_t device_;
     const ChipTaskArgs &boundary_;
-    const ArgDirection *signature_;
-    int sig_count_;
+    const PlatformChipArgs &accepted_;
     int32_t pool_count_;
     std::map<uint32_t, Pool> pools_;
     std::map<uint64_t, Root> roots_;

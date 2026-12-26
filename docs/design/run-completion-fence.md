@@ -223,7 +223,7 @@ can still affect every outstanding run.
 
 ### Program Host output transfers
 
-On A2/A3 and A5, the callable direction selects the `HOST/H2D` outputs.
+On A2/A3 and A5, the invocation direction selects the `HOST/H2D` outputs.
 With pinned staging, the AICPU stream waits for its own AICore
 completion and queues asynchronous D2H into pinned Host storage before
 recording its completion event. The event covers the last device read of

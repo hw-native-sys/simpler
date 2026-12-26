@@ -237,11 +237,11 @@ std::string call_config_prefix(const CallConfig &config) {
     return std::string(config.output_prefix, config.output_prefix + n);
 }
 
-constexpr uint64_t HOST_INLINE_TRANSFER_MASK = 0x3;
-constexpr uint64_t HOST_INLINE_TAG_MASK = 0x7;
+constexpr uint64_t TENSOR_TRANSFER_MASK = 0x3;
+constexpr uint64_t TENSOR_TAG_MASK = 0x7;
 
-TensorTransfer host_inline_transfer(uint64_t flags) {
-    return static_cast<TensorTransfer>((flags >> HOST_INLINE_TRANSFER_SHIFT) & HOST_INLINE_TRANSFER_MASK);
+TensorTransfer tensor_arg_transfer(uint64_t flags) {
+    return static_cast<TensorTransfer>((flags >> TENSOR_TRANSFER_SHIFT) & TENSOR_TRANSFER_MASK);
 }
 
 void validate_desc_against_inline_payload(
@@ -249,32 +249,29 @@ void validate_desc_against_inline_payload(
 ) {
     const bool host_inline = desc.address_space == RemoteAddressSpace::HOST_INLINE;
     const bool host_fd = host_inline && (desc.flags & HOST_FD);
-    const bool has_l3_args = host_inline && (desc.flags & HOST_INLINE_L3_ARGS) != 0;
-    uint64_t valid_flags = host_inline ? HOST_INLINE_WRITEBACK : 0;
-    if (has_l3_args) {
+    ensure(desc.flags & TENSOR_ARG_PRESENT, "remote_wire: missing task argument metadata");
+    const uint64_t valid_flags = TENSOR_ARG_PRESENT | (TENSOR_TRANSFER_MASK << TENSOR_TRANSFER_SHIFT) |
+                                 (TENSOR_TAG_MASK << TENSOR_TAG_SHIFT) | (host_inline ? HOST_INLINE_WRITEBACK : 0);
+    const auto tag = static_cast<TensorArgType>((desc.flags >> TENSOR_TAG_SHIFT) & TENSOR_TAG_MASK);
+    const auto transfer = tensor_arg_transfer(desc.flags);
+    ensure(tensor_arg_direction(tag) != ArgDirection::SCALAR, "remote_wire: invalid task argument tag");
+    ensure(access_permits(tensor.buffer, tag), "remote_wire: tensor direction exceeds access grant");
+    const auto space = static_cast<AddressSpace>(tensor.buffer.address_space);
+    ensure(!tensor_transfer_error(space, transfer), "remote_wire: invalid task argument transfer");
+    if (host_inline) {
+        ensure(space == AddressSpace::HOST, "remote_wire: HOST_INLINE metadata requires a HOST tensor");
+        ensure(transfer != TensorTransfer::MAP || host_fd, "remote_wire: invalid HOST_INLINE transfer");
         ensure(
-            tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST),
-            "remote_wire: HOST_INLINE metadata requires a HOST tensor"
-        );
-        valid_flags |= HOST_INLINE_L3_ARGS | (HOST_INLINE_TRANSFER_MASK << HOST_INLINE_TRANSFER_SHIFT) |
-                       (HOST_INLINE_TAG_MASK << HOST_INLINE_TAG_SHIFT);
-        const auto tag = (desc.flags >> HOST_INLINE_TAG_SHIFT) & HOST_INLINE_TAG_MASK;
-        const auto transfer = host_inline_transfer(desc.flags);
-        ensure(tag <= static_cast<uint64_t>(TensorArgType::NO_DEP), "remote_wire: invalid HOST_INLINE argument tag");
-        ensure(
-            transfer == TensorTransfer::NONE || transfer == TensorTransfer::H2D ||
-                (host_fd && transfer == TensorTransfer::MAP),
-            "remote_wire: invalid HOST_INLINE transfer"
-        );
-        ensure(
-            (tag != static_cast<uint64_t>(TensorArgType::INPUT)) == ((desc.flags & HOST_INLINE_WRITEBACK) != 0),
+            tag_writes(tag) == ((desc.flags & HOST_INLINE_WRITEBACK) != 0),
             "remote_wire: HOST_INLINE argument tag disagrees with writeback"
         );
+    } else {
+        ensure(transfer != TensorTransfer::MAP, "remote_wire: MAP requires a shared Host descriptor");
     }
     if (host_fd) {
         ensure(
-            has_l3_args && !desc.owner_worker_id && !desc.buffer_id && !desc.generation && !desc.remote_addr &&
-                !desc.rkey_or_token && !desc.offset && !desc.inline_payload_len && !desc.inline_payload_offset &&
+            !desc.owner_worker_id && !desc.buffer_id && !desc.generation && !desc.remote_addr && !desc.rkey_or_token &&
+                !desc.offset && !desc.inline_payload_len && !desc.inline_payload_offset &&
                 desc.nbytes == tensor_extent_bytes(tensor) && !(desc.flags & ~(valid_flags | HOST_FD)),
             "remote_wire: invalid shared Host descriptor"
         );
@@ -320,7 +317,7 @@ void validate_desc_against_inline_payload(
 }  // namespace
 
 std::vector<HostStagingRange> plan_host_staging(
-    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none,
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool nested_orchestration, bool allow_host_none,
     bool local_host
 ) {
     std::vector<HostStagingRange> ranges;
@@ -334,7 +331,7 @@ std::vector<HostStagingRange> plan_host_staging(
         const auto transfer = args.transfer(i);
         const int fd = local_host && index < sidecar.host_fds.size() ? sidecar.host_fds[index] : -1;
         if (transfer == TensorTransfer::MAP) {
-            if (use_task_tags || fd < 0 ||
+            if (nested_orchestration || fd < 0 ||
                 ref.buffer.backend_kind != static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE))
                 throw std::invalid_argument("Direct MPI MAP requires a local chip and a shared Host Buffer");
         } else {
@@ -343,24 +340,7 @@ std::vector<HostStagingRange> plan_host_staging(
                 throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
         }
         const uint64_t size = tensor_extent_bytes(ref);
-        auto direction = index < sidecar.host_directions.size() ? sidecar.host_directions[index] : ArgDirection::SCALAR;
-        if (use_task_tags) {
-            // A Python orchestration has no CHIP signature. Its caller declares which
-            // bytes the orchestration reads and which must be returned.
-            switch (args.tag(i)) {
-            case TensorArgType::INPUT:
-                direction = ArgDirection::IN;
-                break;
-            case TensorArgType::OUTPUT:
-            case TensorArgType::OUTPUT_EXISTING:
-                direction = ArgDirection::OUT;
-                break;
-            case TensorArgType::INOUT:
-            case TensorArgType::NO_DEP:
-                direction = ArgDirection::INOUT;
-                break;
-            }
-        }
+        const auto direction = args.direction(i);
         const bool reads = direction == ArgDirection::IN || direction == ArgDirection::INOUT;
         const bool writes = direction == ArgDirection::OUT || direction == ArgDirection::INOUT;
         const auto access = static_cast<AccessMode>(ref.buffer.access);
@@ -400,7 +380,7 @@ std::vector<HostStagingRange> plan_host_staging(
             // HBG snapshots H2D inputs before Host orchestration. A NONE writer may
             // update the same storage without affecting that device snapshot.
             const auto prev = args.transfer(static_cast<int32_t>(j));
-            if (allow_host_none && !use_task_tags &&
+            if (allow_host_none && !nested_orchestration &&
                 ((transfer == TensorTransfer::H2D && !writes && prev == TensorTransfer::NONE) ||
                  (prev == TensorTransfer::H2D && !other.writes && transfer == TensorTransfer::NONE)))
                 continue;
@@ -682,9 +662,7 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
         auto transfer = legacy_tensor_transfer(space);
         if (!args.remote_desc.empty() && args.remote_desc[i].present) {
             const auto &desc = args.remote_desc[i].desc;
-            if (desc.address_space == RemoteAddressSpace::HOST_INLINE && (desc.flags & HOST_INLINE_L3_ARGS) != 0) {
-                transfer = host_inline_transfer(desc.flags);
-            }
+            transfer = tensor_arg_transfer(desc.flags);
         }
         if (args.transfers[i] != transfer) {
             throw std::runtime_error("remote_wire: tensor transfer cannot be represented by SLR3");

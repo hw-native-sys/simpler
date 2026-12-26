@@ -38,6 +38,10 @@ TEST(KernelEntryValidation, RunRejectsTransfersBeforeReadingAnyTensorBytes) {
         }
     }
     args.tensor(0).transfer = TensorTransfer::NONE;
+    args.tensor(0).tag = TensorArgType::NO_DEP;
+    EXPECT_EQ(validate_kernel_run_args(&args), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    args.tensor(0).tag = TensorArgType::INOUT;
+    EXPECT_EQ(validate_kernel_run_args(&args), 0);
     args.tensor(0).address_space = static_cast<AddressSpace>(255);
     EXPECT_EQ(validate_kernel_run_args(&args), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     EXPECT_EQ(validate_kernel_run_args(nullptr), PTO_RUNTIME_ERR_INVALID_ARGUMENT);

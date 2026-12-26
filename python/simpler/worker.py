@@ -396,7 +396,7 @@ from .task_interface import (
     _require_data_args,
     _required_remote_access_for_tag,
     _start_host_log_writer,
-    _validate_host_control_access,
+    _validate_chip_directions,
     _Worker,
     mailbox_size,
 )
@@ -4094,8 +4094,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if registration not in registrations:
                         registrations.append(registration)
                 staged.ccu_binding = ChipCcuRunSet(cw, base_comm_handle, registrations, dispatch_id, dispatch_id)
-            _validate_host_control_access(registry.get(staged.cid), args)
-            Worker._validate_map_aliases(registry.get(staged.cid), args)
+            _validate_chip_directions(registry.get(staged.cid), args)
+            Worker._validate_map_aliases(args)
             if staged.config.output_prefix:
                 _bind_host_log_session_directory()
             # Reserve before native admission; uncertain completion retains the use.
@@ -17055,7 +17055,7 @@ class Worker:
         return None
 
     @staticmethod
-    def _validate_map_aliases(target, args):
+    def _validate_map_aliases(args):
         if not args._has_map():
             return
         for i in range(args.tensor_count()):
@@ -17068,9 +17068,7 @@ class Worker:
                 copied = args.tensor(j)
                 if mapped.buffer.identity != copied.buffer.identity:
                     continue
-                readonly = target is not None and all(
-                    k < target.sig_count and target.sig(k) == ArgDirection.IN for k in (i, j)
-                )
+                readonly = all(args.direction(k) == ArgDirection.IN for k in (i, j))
                 if readonly:
                     continue
 
@@ -17136,10 +17134,10 @@ class Worker:
                 args = program.bind(local, args, config)
             if borrowed and any(args.transfer(i) == TensorTransfer.H2D for i in range(args.tensor_count())):
                 raise ValueError("borrowed submission does not copy HOST tensors to DEVICE")
-            _validate_host_control_access(self._callable_registry.get(callable_id), args)
+            _validate_chip_directions(self._callable_registry.get(callable_id), args)
             if borrowed and args._has_map():
                 raise ValueError("MAP requires an owning direct L2 Worker context")
-            self._validate_map_aliases(self._callable_registry.get(callable_id), args)
+            self._validate_map_aliases(args)
             return (*self._reserve_l2_args(callable_id, args, original_handle), local)
         except BaseException:
             if local is not None:
@@ -17196,10 +17194,8 @@ class Worker:
                 registry.host_mappings.acquire(run_id, args)
 
             chip_args = self._materialize_l2_args(args)
-            target = self._callable_registry.get(callable_id)
-            directions = [target.sig(i) for i in range(target.sig_count)] if target is not None else []
             snapshot = _WseCallArgumentSnapshot if self._config.get("platform") == "wsesim" else _CallArgumentSnapshot
-            values = snapshot(chip_args, directions)
+            values = snapshot(chip_args)
             chip_args = values.args
             # A native entry can fail without returning a handle or release proof.
             # The existing safe-use retirement boundary also owns these call values.
@@ -17988,7 +17984,7 @@ class Worker:
         """Materialize an L2 leaf's tensor args and run the kernel to completion."""
         if args is not None and args._has_map():
             raise ValueError("MAP requires Worker.run/submit lifetime reservations")
-        _validate_host_control_access(self._callable_registry.get(callable_id), TaskArgs() if args is None else args)
+        _validate_chip_directions(self._callable_registry.get(callable_id), TaskArgs() if args is None else args)
         chip_args = self._materialize_l2_args(args)
         assert self._chip_worker is not None
         self._chip_worker.run_materialized(callable_id, chip_args, cfg)

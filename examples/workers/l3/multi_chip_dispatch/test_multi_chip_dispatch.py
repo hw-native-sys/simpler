@@ -590,14 +590,14 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
 
     produce = worker.register(fill_intermediate, kind="sub")
 
-    def run(handle, left, right, expected, tag=TensorArgType.INPUT):
+    def run(handle, left, right, expected, *, no_dep=False):
         out.fill_(-77)
 
         def graph(orch, _args, config):
             task = TaskArgs()
-            task.add_tensor(make_tensor_arg(worker, left), tag)
-            task.add_tensor(make_tensor_arg(worker, right), tag)
-            task.add_tensor(make_tensor_arg(worker, out))
+            task.add_tensor(make_tensor_arg(worker, left), TensorArgType.INPUT, no_dep=no_dep)
+            task.add_tensor(make_tensor_arg(worker, right), TensorArgType.INPUT, no_dep=no_dep)
+            task.add_tensor(make_tensor_arg(worker, out), TensorArgType.OUTPUT_EXISTING)
             orch.submit_next_level(handle, task, config, worker=0)
 
         worker.run(worker.register(graph, kind="orch"))
@@ -614,7 +614,7 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
             assert 0 <= info.free_bytes <= info.total_bytes and info.total_bytes > 0
             assert tuple(info) == (info.free_bytes, info.total_bytes)
         run(first, lhs, rhs, 7)
-        run(first, lhs, lhs, 4, tag=TensorArgType.NO_DEP)
+        run(first, lhs, lhs, 4, no_dep=True)
         worker.unregister(first)
         run(second, lhs, rhs, 7)
 

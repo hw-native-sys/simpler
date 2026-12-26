@@ -105,7 +105,7 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return g_uses_entry_t
 
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi * /*api*/, const ChipStorageTaskArgs * /*orch_args*/, void * /*host_orch_func_ptr*/,
-    const ArgDirection * /*signature*/, int /*sig_count*/, const WorkerLayout *
+    const WorkerLayout *
 ) {
     ++g_bind_impl_calls;
     // Read the reference through the descriptor the delegate is handed, which
@@ -218,16 +218,18 @@ std::vector<uint8_t> make_child(const std::vector<uint8_t> &binary) {
 // A ChipCallable whose children claim `func_ids`, each carrying `binary`.
 // `orch_tag` makes two otherwise-identical callables differ in content, which
 // is what decides whether they dedup onto one pool entry.
-std::vector<uint8_t>
-make_chip(const std::vector<int32_t> &func_ids, const std::vector<uint8_t> &binary, uint8_t orch_tag) {
+std::vector<uint8_t> make_chip(
+    const std::vector<int32_t> &func_ids, const std::vector<uint8_t> &binary, uint8_t orch_tag,
+    const std::vector<ArgDirection> &signature = {}
+) {
     std::vector<std::vector<uint8_t>> children;
     children.reserve(func_ids.size());
     for (size_t i = 0; i < func_ids.size(); ++i)
         children.push_back(make_child(binary));
     const uint8_t orch[64] = {orch_tag};
     return make_chip_callable(
-        nullptr, 0, "orch_entry", orch, sizeof(orch), func_ids.data(), children.data(),
-        static_cast<int32_t>(func_ids.size()), "orch_config"
+        signature.data(), static_cast<int32_t>(signature.size()), "orch_entry", orch, sizeof(orch), func_ids.data(),
+        children.data(), static_cast<int32_t>(func_ids.size()), "orch_config"
     );
 }
 
@@ -268,7 +270,11 @@ protected:
             dlclose(orch_handle);
             return -1;
         }
-        return runner_.record_host_orch_callable(callable_id, hash_of(chip), orch_handle, orch_entry, {}, false);
+        const auto *entry = as_chip(chip);
+        const auto *first = entry->signature();
+        return runner_.record_host_orch_callable(
+            callable_id, hash_of(chip), orch_handle, orch_entry, {first, first + entry->sig_count()}, false
+        );
     }
 
     PoolRunner runner_;
@@ -391,6 +397,24 @@ TEST_F(SimCallablePoolTest, TheEntryViewIsBuiltOnlyWhereARuntimeReadsIt) {
     EXPECT_EQ(v.entry_table_size, 0u);
     EXPECT_EQ(v.entry_table_dev, 0u);
     EXPECT_NE(v.object_table_dev, 0u);
+}
+
+TEST_F(SimCallablePoolTest, BindingRejectsConflictsBeforeOrchestration) {
+    ASSERT_EQ(register_host_orch(7, make_chip({1}, kernel_, 0x66, {ArgDirection::OUT}), nullptr), 0);
+    ASSERT_EQ(register_host_orch(8, make_chip({1}, kernel_, 0x66), nullptr), 0);
+    Runtime runtime;
+    ChipStorageTaskArgs args{};
+    args.add_tensor(ChipTensor{});
+    EXPECT_EQ(runner_.bind_callable_to_runtime(runtime, 7, nullptr, &args), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(g_bind_impl_calls, 0);
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 7, nullptr, &args), 0);
+    EXPECT_EQ(g_bind_impl_calls, 1);
+    // The second callable has no declared direction and accepts either submission.
+    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 8, nullptr, &args), 0);
+    args.tensor(0).tag = TensorArgType::INPUT;
+    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 8, nullptr, &args), 0);
+    EXPECT_EQ(g_bind_impl_calls, 3);
 }
 
 // Two callable_ids registered from identical bytes share one pool entry, so

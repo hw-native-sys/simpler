@@ -89,13 +89,15 @@ def _make_kv(fixture, kind: str, pages: int) -> torch.Tensor:
     return result
 
 
-def _bind(specs, buffers, *, directions, cache_pages):
+def _bind(specs, buffers, *, cache_pages, seed_outputs=()):
+    tags = {"In": TensorArgType.INPUT, "Out": TensorArgType.OUTPUT_EXISTING, "InOut": TensorArgType.INOUT}
     args = TaskArgs()
     for spec in specs:
         name = spec["name"].split("__ssa_", 1)[0]
         dtype = _dtype(spec["dtype"])
         shape = _shape(name, spec["shape"], pages=cache_pages)
-        args.add_tensor(buffers[name].tensor(shape, torch_dtype_to_datatype(dtype).value), directions[name])
+        tag = TensorArgType.INOUT if name in seed_outputs else tags[spec["direction"]]
+        args.add_tensor(buffers[name].tensor(shape, torch_dtype_to_datatype(dtype).value), tag)
     return args
 
 
@@ -119,12 +121,6 @@ def main() -> int:
     chip = inspected.compile()
     metadata = json.loads((args.artifact / "distributed_meta.json").read_text())
     specs = metadata["params"]
-    directions = {
-        p["name"].split("__ssa_", 1)[0]: (
-            TensorArgType.INPUT if p["direction"] == "In" else TensorArgType.OUTPUT_EXISTING
-        )
-        for p in specs
-    }
     pages = int(fixture.manifest["physical_layout"]["num_pages"])
     host_values = {}
     for name, tensor in weights_mod.iter_kernel_weights(args.model):
@@ -173,7 +169,7 @@ def main() -> int:
 
         def submit_next_level(orch, _args, cfg):
             ensure_device_buffers(orch)
-            task_args = _bind(specs, device_buffers, directions=directions, cache_pages=pages)
+            task_args = _bind(specs, device_buffers, cache_pages=pages)
             orch.submit_next_level(chip_handle, task_args, cfg, worker=0)
 
         dispatch_entry = worker.register(submit_next_level, kind="orch")

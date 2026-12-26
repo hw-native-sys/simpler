@@ -40,6 +40,7 @@ struct ProgramRun {
         args.add_tensor(
             make_tensor_external(output.data(), shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D)
         );
+        args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
         args.add_scalar(uint64_t{elements});
         args.add_scalar(static_cast<uint64_t>(addend));
         NativeRunDescriptor desc{};

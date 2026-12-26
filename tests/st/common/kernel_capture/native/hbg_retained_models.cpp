@@ -135,6 +135,7 @@ int main(int argc, char **argv) {
         args.add_tensor(
             make_tensor_external(buffers[tensor], shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE)
         );
+        args.tensor(0).tag = TensorArgType::INOUT;
         args.add_scalar(increment);
         NativeRunDescriptor descriptor{};
         descriptor.generation = descriptor.dispatch_id = ++identity;

@@ -1538,7 +1538,7 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
                     host.tensor((2,), DataType.INT64, strides=(2,), byte_offset=16), TensorArgType.OUTPUT_EXISTING
                 )
                 view = worker.make_tensor_arg(overlap, shapes=(1000,) * 5, dtype=DataType.UINT8, strides=(1,) * 5)
-                args.add_tensor(view, TensorArgType.NO_DEP)
+                args.add_tensor(view, TensorArgType.INPUT, no_dep=True)
                 args.add_scalar(fail)
                 orch.submit_sub(update, args)
                 if nested and not fail:
@@ -2199,7 +2199,7 @@ def _forward_peer_windows(orch, args, _config):
     copy = args.handle(0)
     with pytest.raises(ValueError, match="access"):
         invalid = TaskArgs()
-        invalid.add_tensor(source, TensorArgType.NO_DEP)
+        invalid.add_tensor(source, TensorArgType.INOUT, no_dep=True)
         orch.submit_sub(copy, invalid, worker=15)
     child = TaskArgs()
     child.add_tensor(source, TensorArgType.INPUT)
@@ -2252,7 +2252,7 @@ def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, d
 def _check_read_only_window(orch, args, _config):
     from simpler.buffer import AccessMode, ImportContext, ImportRegistry, MappedArg  # noqa: PLC0415
     from simpler.comm_endpoints import HOST_CPU  # noqa: PLC0415
-    from simpler.task_interface import ArgDirection, TensorTransfer, _validate_host_control_access  # noqa: PLC0415
+    from simpler.task_interface import ArgDirection, TensorTransfer, _validate_chip_directions  # noqa: PLC0415
 
     tensor = args.tensor(0)
     assert tensor.buffer.access == AccessMode.READ
@@ -2260,7 +2260,7 @@ def _check_read_only_window(orch, args, _config):
     with orch.host_view(tensor) as values:
         assert values.readonly
         assert values.tolist() == [args.scalar(0), 44]
-    for tag in (TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.OUTPUT, TensorArgType.NO_DEP):
+    for tag in (TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.OUTPUT):
         with pytest.raises(ValueError, match="access"):
             TaskArgs().add_tensor(tensor, tag)
     with pytest.raises(ValueError, match="extends past"):
@@ -2270,12 +2270,14 @@ def _check_read_only_window(orch, args, _config):
     child.add_tensor(window, TensorArgType.INPUT, transfer=TensorTransfer.H2D)
     # An INPUT tag must not let a CHIP callable write the read-only window.
     writer = ChipCallable.build(signature=[ArgDirection.OUT], func_name="write", binary=b"x", children=[])
-    with pytest.raises(ValueError, match="HOST/H2D.*grant"):
-        _validate_host_control_access(writer, child)
+    with pytest.raises(ValueError, match="direction.*conflicts"):
+        _validate_chip_directions(writer, child)
     with closing(ImportRegistry(ImportContext(deployment=HOST_CPU))) as imports:
         imported = imports.materialize(tensor.buffer)
         assert ctypes.string_at(imported.base + tensor.byte_offset, 2) == bytes((args.scalar(0), 44))
-        mapped = MappedArg(imported, window.byte_offset, window.shapes, window.strides, window.dtype)
+        mapped = MappedArg(
+            imported, window.byte_offset, window.shapes, window.strides, window.dtype, TensorArgType.INPUT
+        )
         with mapped.buffer as data:
             assert data.readonly
             assert bytes(data) == bytes((42, args.scalar(0), 44, 45))

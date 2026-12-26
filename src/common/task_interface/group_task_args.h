@@ -32,6 +32,7 @@ struct GroupTaskArgs {
         int64_t offset_bytes;
         int64_t rank_stride_bytes;
         std::string name;
+        bool no_dep{false};
 
         Tensor view(size_t rank, size_t count, TensorTransfer *request = nullptr) const;
     };

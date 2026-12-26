@@ -36,7 +36,14 @@ TEST(GroupWire, LogicalRankSelectsItsOwnSourcesAndContext) {
     GroupTaskArgs plan;
     plan.tensors.push_back({{host_view(4)}, false, TensorArgType::INPUT, std::nullopt, 32, -8, "in"});
     plan.tensors.push_back(
-        {{host_view(9), host_view(7), host_view(8)}, true, TensorArgType::INOUT, TensorTransfer::NONE, 4, 0, "out"}
+        {{host_view(9), host_view(7), host_view(8)},
+         true,
+         TensorArgType::INOUT,
+         TensorTransfer::NONE,
+         4,
+         0,
+         "out",
+         true}
     );
     plan.scalars.emplace_back(uint64_t{123});
     plan.scalars.emplace_back(std::vector<uint64_t>{5, 2, 0});
@@ -53,7 +60,12 @@ TEST(GroupWire, LogicalRankSelectsItsOwnSourcesAndContext) {
     EXPECT_EQ(args.tensor(1).buffer.identity.buffer_id, 7u);
     EXPECT_EQ(args.tensor(1).byte_offset, 4u);
     EXPECT_EQ(args.transfer(1), TensorTransfer::NONE);
-    EXPECT_EQ(args.tag(1), TensorArgType::INPUT);  // Dependency tags stay with the parent.
+    EXPECT_EQ(args.tag(1), TensorArgType::INOUT);
+    EXPECT_EQ(args.direction(1), ArgDirection::INOUT);
+    EXPECT_FALSE(args.no_dep(1));
+    const auto expanded = plan.resolve(1, {5, 2, 0}, {{1, 2, 3}, {50, 20, 10}});
+    EXPECT_TRUE(expanded.no_dep(1));
+    EXPECT_EQ(expanded.tag(1), args.tag(1));
     ASSERT_EQ(args.scalar_count(), 3);
     EXPECT_EQ(args.scalar(0), 123u);
     EXPECT_EQ(args.scalar(1), 2u);
@@ -69,6 +81,20 @@ TEST(GroupWire, ValidatesOnlyTheSelectedTensorInEachColumn) {
     // The final source descriptor belongs to rank 1.
     wire[wire.size() - sizeof(Tensor)] ^= 0xFF;
     EXPECT_NO_THROW(read_group_member(wire.data(), wire.size(), 0, 2, 9));
+    EXPECT_THROW(read_group_member(wire.data(), wire.size(), 1, 2, 9), std::invalid_argument);
+}
+
+TEST(GroupWire, ManualOrderingPreservesWriteGrantChecksOnEveryRank) {
+    GroupTaskArgs plan;
+    auto read_only = host_view(7);
+    read_only.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    plan.tensors.push_back(
+        {{host_view(4), read_only}, true, TensorArgType::OUTPUT_EXISTING, std::nullopt, 0, 0, "out", true}
+    );
+    EXPECT_THROW(plan.resolve(1, {0, 1}, {}), std::invalid_argument);
+    std::vector<uint8_t> wire(group_wire_size(plan, 2));
+    write_group_wire(wire.data(), wire.size(), plan, 2, {}, 9);
+    EXPECT_EQ(read_group_member(wire.data(), wire.size(), 0, 2, 9).tag(0), TensorArgType::OUTPUT_EXISTING);
     EXPECT_THROW(read_group_member(wire.data(), wire.size(), 1, 2, 9), std::invalid_argument);
 }
 

@@ -134,6 +134,38 @@ def test_mapped_args_from_blob_delivers_tensors_and_scalars():
     assert torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4).tolist() == [1.0, 2.0, 3.0, 4.0]
 
 
+@pytest.mark.parametrize(
+    "tag", [TensorArgType.INPUT, TensorArgType.OUTPUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.INOUT]
+)
+def test_sub_receives_direction_on_shared_writable_backing(tag):
+    values = torch.zeros(4, dtype=torch.uint8).share_memory_()
+    backing = wrap_fork_inherited(
+        values.data_ptr(),
+        values.nbytes,
+        mint_owner_instance_id(),
+        1,
+        "L3",
+        access=AccessMode.READWRITE,
+        backend_kind=BackendKind.FORK_SHM,
+    )
+    registry = ImportRegistry(ImportContext(deployment=HOST_CPU))
+    try:
+        blob = ctypes.create_string_buffer(encode_blob([backing.tensor((4,), DataType.UINT8)], tags=[tag]))
+        arg = registry.mapped_args_from_blob(ctypes.addressof(blob), len(blob))[0]
+        assert arg.tag == tag
+        with arg.buffer.cast("B") as view:
+            if tag == TensorArgType.INPUT:
+                assert view.readonly
+                with pytest.raises(TypeError):
+                    view[0] = 7
+            else:
+                view[0] = 7
+                assert view[0] == values[0].item() == 7
+    finally:
+        registry.close()
+        backing.close()
+
+
 def test_make_tensor_arg_keeps_the_chip_rank_limit():
     x = torch.zeros((2, 1, 1, 1, 1, 32), dtype=torch.float32)
     chip = Worker(WorkerSpec(2, device_id=0))

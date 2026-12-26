@@ -1288,7 +1288,7 @@ class _TwoFrameLoopHarness:
         self._frame_generation = 0
         self._entry_generations: dict[int, int] = {}
         self.cw = _FakeTwoFrameChipWorker(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
-        self.registry = {7: object()}
+        self.registry = {7: ChipCallable.build(signature=[], func_name="entry", binary=b"host", children=[])}
         self.identity_table = {self.digest: 7}
         self.identity_refs = {self.digest: 1}
         self.prepared = {7}
@@ -2350,7 +2350,7 @@ def test_ccu_validation_failure_rejects_remaining_frames_before_native_submit(
     if fail_prepare:
         harness.cw.prepare_ccu_run_set.side_effect = RuntimeError("binding preparation failed")
     validate = Mock(side_effect=[ValueError("invalid host access"), None])
-    monkeypatch.setattr(worker_mod, "_validate_host_control_access", validate)
+    monkeypatch.setattr(worker_mod, "_validate_chip_directions", validate)
     submit = Mock(wraps=harness.cw._submit_chip_run_materialized)
     monkeypatch.setattr(harness.cw, "_submit_chip_run_materialized", submit)
     harness.publish(0, 1)
@@ -3252,7 +3252,9 @@ def test_poisoned_chip_acknowledges_retired_host_uses(monkeypatch, transfer, con
     # The native use retired safely, but the execution failure poisons admission.
     monkeypatch.setattr(_FakeChipRun, "_owner_recovery_required", False, raising=False)
     harness = _TwoFrameLoopHarness(chip_platform="a5", chip_runtime="tensormap_and_ringbuffer", owner_instance_id=owner)
-    harness.registry[7] = SimpleNamespace(sig_count=1, sig=lambda _index: ArgDirection.IN)
+    harness.registry[7] = ChipCallable.build(
+        signature=[ArgDirection.IN], func_name="entry", binary=b"host", children=[]
+    )
     harness.cw._validate_execution_context = Mock()
     harness.cw._quiesce_host_uses = Mock(return_value=False)
     harness.cw._map_host_ddr = Mock()
@@ -3326,7 +3328,9 @@ def test_poisoned_chip_keeps_host_cleanup_endpoint_until_parent_shutdown(monkeyp
         _FakeChipRun, "_owner_recovery_required", property(lambda run: run.lane_poisoned), raising=False
     )
     harness = _TwoFrameLoopHarness(chip_platform="a5", chip_runtime="tensormap_and_ringbuffer", owner_instance_id=owner)
-    harness.registry[7] = SimpleNamespace(sig_count=1, sig=lambda _index: ArgDirection.IN)
+    harness.registry[7] = ChipCallable.build(
+        signature=[ArgDirection.IN], func_name="entry", binary=b"host", children=[]
+    )
     harness.cw._validate_execution_context = Mock()
     harness.cw._host_ddr_mapping_supported = True
     harness.cw._map_host_ddr = Mock(return_value=0x400000)

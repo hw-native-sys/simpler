@@ -19,8 +19,26 @@
 #include "common/unified_log.h"
 #include "worker/runtime_c_api.h"
 
-// Contiguous H2D views copy exactly these bytes. Range arithmetic remains
-// checked even on the transitional native POD entry path.
+// Direct platform submissions bypass the Worker. A registration constrains
+// declared slots only. Every direction still comes from this call.
+inline int validate_entry_directions(const PlatformChipArgs *args, const std::vector<ArgDirection> &signature) {
+    // Missing storage is diagnosed by the runtime binder.
+    if (!args) return 0;
+    if (args->tensor_count() < 0 || args->tensor_count() > EntryArgLimits::kMaxTensorArgs)
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    for (int i = 0; i < args->tensor_count() && static_cast<size_t>(i) < signature.size(); ++i) {
+        const auto direction = args->tensor(i).direction();
+        if (direction != ArgDirection::SCALAR && direction == signature[i]) continue;
+        LOG_ERROR(
+            "bind: tensor %d direction %s conflicts with callable direction %s", i, arg_direction_name(direction),
+            arg_direction_name(signature[i])
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    return 0;
+}
+
+// Contiguous H2D views copy exactly these bytes.
 inline bool program_h2d_range_valid(const ChipTensor &tensor) {
     if (tensor.ndims == 0 || tensor.ndims > MAX_TENSOR_DIMS || tensor.dtype >= DataType::DATA_TYPE_NUM) return false;
     uint64_t bytes = get_element_size(tensor.dtype);
@@ -37,10 +55,7 @@ inline bool program_h2d_range_valid(const ChipTensor &tensor) {
 // Whole-call preflight precedes binder allocation and copying. HBG can consume
 // HOST/NONE locally; device orchestration cannot. HOST/H2D requires the layout
 // the packed device allocation represents.
-inline int validate_program_tensor_transfers(
-    const PlatformChipArgs *args, bool host_orchestration = false, const ArgDirection *signature = nullptr,
-    int sig_count = 0
-) {
+inline int validate_program_tensor_transfers(const PlatformChipArgs *args, bool host_orchestration = false) {
     if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > EntryArgLimits::kMaxTensorArgs) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
@@ -48,7 +63,9 @@ inline int validate_program_tensor_transfers(
         const auto &t = args->tensor(i);
         const char *reason = tensor_transfer_error(t.address_space, t.transfer);
         int status = PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        if (t.transfer == TensorTransfer::MAP) {
+        if (t.direction() == ArgDirection::SCALAR) {
+            reason = "tensor requires an invocation direction";
+        } else if (t.transfer == TensorTransfer::MAP) {
             reason = "MAP requires Worker submission preparation";
             status = PTO_RUNTIME_ERR_UNSUPPORTED;
         }
@@ -57,11 +74,6 @@ inline int validate_program_tensor_transfers(
             if (t.transfer == TensorTransfer::NONE) {
                 if (!host_orchestration) {
                     reason = "HOST/NONE requires host orchestration";
-                } else if (signature == nullptr || i >= sig_count ||
-                           (signature[i] != ArgDirection::IN && signature[i] != ArgDirection::OUT &&
-                            signature[i] != ArgDirection::INOUT)) {
-                    reason = "HOST/NONE requires a declared argument direction";
-                    status = PTO_RUNTIME_ERR_INVALID_ARGUMENT;
                 }
             } else if (!program_h2d_range_valid(t)) {
                 reason = "HOST/H2D view exceeds its backing or address range";
@@ -78,10 +90,6 @@ inline int validate_program_tensor_transfers(
         return status;
     }
     // Independent device copies cannot preserve a writable source alias.
-    // Missing signatures retain the existing conservative INOUT behavior.
-    const auto writes = [signature, sig_count](int index) {
-        return signature == nullptr || index >= sig_count || signature[index] != ArgDirection::IN;
-    };
     struct H2dSpan {
         uint64_t start;
         uint64_t end;
@@ -98,7 +106,7 @@ inline int validate_program_tensor_transfers(
         if (a.transfer != TensorTransfer::H2D || a.buffer.addr == 0) continue;
         const uint64_t bytes = a.nbytes();
         if (bytes == 0) continue;
-        const H2dSpan span{a.buffer.addr, a.buffer.addr + bytes, i, writes(i)};
+        const H2dSpan span{a.buffer.addr, a.buffer.addr + bytes, i, a.direction() != ArgDirection::IN};
         if (heap_spans.empty()) {
             if (span_count < kInlineH2dSpans) {
                 inline_spans[span_count++] = span;

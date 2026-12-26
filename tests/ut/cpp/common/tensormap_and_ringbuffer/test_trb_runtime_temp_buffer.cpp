@@ -43,7 +43,7 @@
 extern "C" int runtime_initialize_worker(const HostApi *api, const WorkerLayout *layout);
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
+    const WorkerLayout *layout
 );
 extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
@@ -272,6 +272,7 @@ ChipStorageTaskArgs make_args(std::vector<uint8_t> &input, std::vector<uint8_t> 
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(input));
     args.add_tensor(make_tensor(output));
+    args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
     return args;
 }
 
@@ -301,11 +302,8 @@ protected:
         g_fake = &fake_;
         ASSERT_EQ(resolve_worker_layout_impl(small_kernel_env(), layout_, nullptr), 0);
     }
-    int bind_runtime(
-        Runtime &runtime, const HostApi &api, const ChipStorageTaskArgs &args, const ArgDirection *signature,
-        int sig_count
-    ) {
-        return bind_callable_to_runtime_impl(&runtime, &api, &args, nullptr, signature, sig_count, layout_.get());
+    int bind_runtime(Runtime &runtime, const HostApi &api, const ChipStorageTaskArgs &args) {
+        return bind_callable_to_runtime_impl(&runtime, &api, &args, nullptr, layout_.get());
     }
     void TearDown() override {
         fake_.release_all();
@@ -353,7 +351,7 @@ TEST_F(TrbRuntimeTempBufferTest, WorkerInitConstructsTheInstanceBeforeFirstBind)
     EXPECT_EQ(instance->orchestrator.scheduler, &instance->scheduler);
     Runtime runtime;
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     EXPECT_EQ(fake_.instances_created, 1);
     EXPECT_EQ(fake_.copy_to_count, 0);
     EXPECT_EQ(runtime.get_prebuilt_arena_base(), fake_.runtime_arena->base());
@@ -396,11 +394,11 @@ TEST_F(TrbRuntimeTempBufferTest, WorkerInitCanRetryAfterArenaAllocationFailure) 
 TEST_F(TrbRuntimeTempBufferTest, CancelledPreparationLeavesTheInstanceUsable) {
     ChipStorageTaskArgs args;
     Runtime cancelled, successor;
-    ASSERT_EQ(bind_runtime(cancelled, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(cancelled, api_, args), 0);
     auto *const instance = fake_.instance;
     ASSERT_NE(instance, nullptr);
     ASSERT_EQ(release_run_bindings_impl(&cancelled, &api_), 0);
-    ASSERT_EQ(bind_runtime(successor, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(successor, api_, args), 0);
     EXPECT_EQ(fake_.instances_created, 1);
     EXPECT_EQ(fake_.copy_to_count, 0);
     ASSERT_EQ(instance, fake_.runtime_arena->region_ptr(successor.get_prebuilt_runtime_offset()));
@@ -412,7 +410,7 @@ TEST_F(TrbRuntimeTempBufferTest, RetainedInstanceIsCreatedInTheSelectedBank) {
     const auto api = make_host_api(1);
     Runtime runtime;
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind_runtime(runtime, api, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(runtime, api, args), 0);
     ASSERT_EQ(fake_.instances_created, 1);
     EXPECT_EQ(fake_.instance_bank, 1u);
     EXPECT_EQ(fake_.copy_to_count, 0);
@@ -423,13 +421,13 @@ TEST_F(TrbRuntimeTempBufferTest, FailedCreationRefusesBindAndRetriesBeforePublis
     fake_.create_status = -73;
     Runtime runtime;
     ChipStorageTaskArgs args;
-    EXPECT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), -73);
+    EXPECT_EQ(bind_runtime(runtime, api_, args), -73);
     EXPECT_EQ(fake_.instances_created, 0);
     EXPECT_EQ(fake_.copy_to_count, 0);
     EXPECT_EQ(runtime.get_prebuilt_arena_base(), nullptr);
     EXPECT_FALSE(runtime.scope_stats_capacity().values);
     fake_.create_status = 0;
-    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     EXPECT_EQ(fake_.instances_created, 1);
     EXPECT_EQ(runtime.get_prebuilt_arena_base(), fake_.runtime_arena->base());
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
@@ -439,7 +437,7 @@ TEST_F(TrbRuntimeTempBufferTest, SeparateWorkersKeepIndependentInstancesAndCapac
     FakeHostApi second_owner;
     Runtime first, second;
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind_runtime(first, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(first, api_, args), 0);
     ASSERT_NE(fake_.instance, nullptr);
 
     g_fake = &second_owner;
@@ -453,7 +451,7 @@ TEST_F(TrbRuntimeTempBufferTest, SeparateWorkersKeepIndependentInstancesAndCapac
     std::copy_n(heaps, CHIP_MAX_RING_DEPTH, env.ring_heap);
     std::copy_n(pools, CHIP_MAX_RING_DEPTH, env.ring_dep_pool);
     ASSERT_EQ(resolve_worker_layout_impl(env, second_layout, nullptr), 0);
-    ASSERT_EQ(bind_callable_to_runtime_impl(&second, &second_api, &args, nullptr, nullptr, 0, second_layout.get()), 0);
+    ASSERT_EQ(bind_callable_to_runtime_impl(&second, &second_api, &args, nullptr, second_layout.get()), 0);
     ASSERT_EQ(second_owner.instances_created, 1);
     EXPECT_NE(first.get_prebuilt_arena_base(), second.get_prebuilt_arena_base());
     EXPECT_NE(first.get_gm_sm_ptr(), second.get_gm_sm_ptr());
@@ -477,9 +475,9 @@ TEST_F(TrbRuntimeTempBufferTest, SuccessfulValidateCopiesOnlyOutputTensor) {
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     std::memset(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), 0x2a, output.size());
 
@@ -503,8 +501,8 @@ TEST_F(TrbRuntimeTempBufferTest, ResetFailureReportsThreadStatusWithoutHeaderOrO
     std::vector<uint8_t> output(64, 0x7b);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[1] = {ArgDirection::OUT};
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     api_.set_observed_run_status(-SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED);
     testing::internal::CaptureStderr();
     const int rc = finish_run(runtime, 507018);
@@ -522,9 +520,9 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     std::vector<uint8_t> output(64, 0x7b);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     // A previous pipeline slot can already belong to a successor. Only
     // this execution's bound region supplies the terminal snapshot.
     publish_error(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
@@ -564,9 +562,9 @@ TEST_F(TrbRuntimeTempBufferTest, ThreadFailureWithoutAHeaderSnapshotKeepsItsExec
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     std::memset(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), 0x2a, output.size());
     // Published by whichever run occupies the arena next, which is exactly what
@@ -601,9 +599,9 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionTreatsAShortTerminalRecordAsNone
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     // A record whose length is not this runtime's error tail describes nothing
     // this runtime can read, so it reads as absent rather than being decoded at
     // whatever offsets happen to fit. Absent and unreadable are deliberately the
@@ -625,13 +623,12 @@ TEST_F(TrbRuntimeTempBufferTest, TemporaryBufferSlicesWithoutChangingCopies) {
     std::vector<uint8_t> input(64, 7);
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args = make_args(input, output);
-    ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
 
     // A single device_malloc backs the whole run (two
     // 64-byte tensors pack to 2 * 1024-aligned = 2048 bytes), sliced in place.
     fake_.reset();
     Runtime buffer_runtime = make_runtime();
-    ASSERT_EQ(bind_runtime(buffer_runtime, api_, args, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(buffer_runtime, api_, args), 0);
     EXPECT_EQ(fake_.device_malloc_count, 1);
     // Over-sized by the headroom RetainedTempBump may spend aligning its base.
     EXPECT_EQ(fake_.retained_size, align_up(64, kAlign) * 2 + kAlign - 1);
@@ -657,9 +654,9 @@ TEST_F(TrbRuntimeTempBufferTest, MixedHostAndDeviceArgsKeepTheirOriginalTransfer
     args.add_tensor(make_tensor(host_input));
     args.add_tensor(make_tensor(device_input, true));
     args.add_tensor(make_tensor(host_output));
-    ArgDirection signature[3] = {ArgDirection::IN, ArgDirection::IN, ArgDirection::OUT};
+    args.tensor(2).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 3), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     const auto &bound = runtime.get_orch_args();
     ASSERT_EQ(bound.tensor_count(), 3);
     EXPECT_NE(bound.tensor(0).data_as<uint8_t>(), host_input.data());
@@ -683,17 +680,16 @@ TEST_F(TrbRuntimeTempBufferTest, SecondSameShapeRunReusesRetainedBuffer) {
     std::vector<uint8_t> input(64, 7);
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args = make_args(input, output);
-    ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
 
     fake_.reset();
     Runtime run1 = make_runtime();
-    ASSERT_EQ(bind_runtime(run1, api_, args, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(run1, api_, args), 0);
     ASSERT_EQ(finish_run(run1, 0), 0);
     EXPECT_EQ(fake_.device_malloc_count, 1);
     void *first_addr = fake_.retained_addr;
 
     Runtime run2 = make_runtime();
-    ASSERT_EQ(bind_runtime(run2, api_, args, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(run2, api_, args), 0);
     ASSERT_EQ(finish_run(run2, 0), 0);
     // Same shape → no new allocation, same retained buffer.
     EXPECT_EQ(fake_.device_malloc_count, 1);
@@ -702,14 +698,12 @@ TEST_F(TrbRuntimeTempBufferTest, SecondSameShapeRunReusesRetainedBuffer) {
 }
 
 TEST_F(TrbRuntimeTempBufferTest, LargerRunGrowsSmallerRunKeepsBuffer) {
-    ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
-
     fake_.reset();
     std::vector<uint8_t> small_in(64, 1);
     std::vector<uint8_t> small_out(64, 0);
     ChipStorageTaskArgs small = make_args(small_in, small_out);
     Runtime run1 = make_runtime();
-    ASSERT_EQ(bind_runtime(run1, api_, small, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(run1, api_, small), 0);
     ASSERT_EQ(finish_run(run1, 0), 0);
     EXPECT_EQ(fake_.device_malloc_count, 1);
     // Over-sized by the headroom RetainedTempBump may spend aligning its base.
@@ -720,7 +714,7 @@ TEST_F(TrbRuntimeTempBufferTest, LargerRunGrowsSmallerRunKeepsBuffer) {
     std::vector<uint8_t> big_out(4096, 0);
     ChipStorageTaskArgs big = make_args(big_in, big_out);
     Runtime run2 = make_runtime();
-    ASSERT_EQ(bind_runtime(run2, api_, big, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(run2, api_, big), 0);
     ASSERT_EQ(finish_run(run2, 0), 0);
     EXPECT_EQ(fake_.device_malloc_count, 2);
     EXPECT_EQ(fake_.device_free_count, 1);
@@ -729,7 +723,7 @@ TEST_F(TrbRuntimeTempBufferTest, LargerRunGrowsSmallerRunKeepsBuffer) {
 
     // Smaller run again: retained buffer is big enough, no free/malloc.
     Runtime run3 = make_runtime();
-    ASSERT_EQ(bind_runtime(run3, api_, small, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(run3, api_, small), 0);
     ASSERT_EQ(finish_run(run3, 0), 0);
     EXPECT_EQ(fake_.device_malloc_count, static_cast<int>(after_grow_mallocs));
     EXPECT_EQ(fake_.device_free_count, 1);
@@ -744,9 +738,9 @@ TEST_F(TrbRuntimeTempBufferTest, ChildMemoryIsPassThroughAndPureOutSkipsStaging)
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(child, true));
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
+    args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     // The pure-OUT tensor still gets a retained slice (one 1024-aligned slot,
     // no per-tensor malloc), but its buffer is handed to the kernel with no
     // staging; the child is passed through.
@@ -768,9 +762,8 @@ TEST_F(TrbRuntimeTempBufferTest, BindNamesTheBufferAndStagingMovesTheBytes) {
     std::vector<uint8_t> input(64, 7);
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args = make_args(input, output);
-    ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 2), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     const auto &bound = runtime.get_orch_args();
     ASSERT_EQ(bound.tensor_count(), 2);
     EXPECT_EQ(fake_.copy_to_count, 0);
@@ -799,9 +792,8 @@ TEST_F(TrbRuntimeTempBufferTest, StagingMovesWhateverTheCallerHoldsNow) {
     std::vector<uint8_t> input(64, 1);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(input));
-    ArgDirection signature[1] = {ArgDirection::IN};
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     const auto *slice = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
     ASSERT_EQ(stage_inputs(runtime), 0);
@@ -822,9 +814,8 @@ TEST_F(TrbRuntimeTempBufferTest, StagingRejectsAnInputWithNoHostSource) {
     Runtime runtime = make_runtime();
     ChipStorageTaskArgs args;
     args.add_tensor(null_source_tensor(64));
-    ArgDirection signature[1] = {ArgDirection::IN};
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     auto *slice = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
     ASSERT_NE(slice, nullptr);
@@ -844,9 +835,9 @@ TEST_F(TrbRuntimeTempBufferTest, StagingIgnoresAnOutputWithNoHostSource) {
     Runtime runtime = make_runtime();
     ChipStorageTaskArgs args;
     args.add_tensor(null_source_tensor(64));
-    ArgDirection signature[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     EXPECT_FALSE(runtime.has_pending_outputs());
     const int copies_before = fake_.copy_to_count;
@@ -862,9 +853,9 @@ TEST_F(TrbRuntimeTempBufferTest, CopyBackLeavesTheBindingsForTheReleaseToEnd) {
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_TRUE(runtime.has_pending_outputs());
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     void *backing = fake_.retained_addr;
@@ -894,13 +885,12 @@ TEST_F(TrbRuntimeTempBufferTest, CopyBackFailureStillDeliversTheLastArgument) {
     for (int i = 1; i < CHIP_MAX_TENSOR_ARGS - 1; ++i)
         args.add_tensor(make_tensor(device, true));
     args.add_tensor(make_tensor(last));
-    std::vector<ArgDirection> signature(CHIP_MAX_TENSOR_ARGS, ArgDirection::IN);
-    signature.front() = ArgDirection::OUT;
-    signature.back() = ArgDirection::INOUT;
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+    args.tensor(CHIP_MAX_TENSOR_ARGS - 1).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature.data(), CHIP_MAX_TENSOR_ARGS), 0);
-    // Callable registration can change before a retired run delivers its results.
-    std::fill(signature.begin(), signature.end(), ArgDirection::IN);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
+    // The upload and output masks are fixed at bind time.
+    args.tensor(0).tag = args.tensor(CHIP_MAX_TENSOR_ARGS - 1).tag = TensorArgType::INPUT;
     ASSERT_EQ(stage_inputs(runtime), 0);
     ASSERT_EQ(fake_.copy_to_count, 1);
     const auto &bound = runtime.get_orch_args();
@@ -926,9 +916,9 @@ TEST_F(TrbRuntimeTempBufferTest, AnUnlaunchedRunReadsNoDeviceStatus) {
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(output));
-    ArgDirection signature[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     auto *header = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
     ASSERT_NE(header, nullptr);
     header->orch_error_code.store(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, std::memory_order_relaxed);
@@ -950,9 +940,8 @@ TEST_F(TrbRuntimeTempBufferTest, FailedInputStagingKeepsTheRunsBindings) {
     std::vector<uint8_t> input(64, 9);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(input));
-    ArgDirection signature[1] = {ArgDirection::IN};
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     const auto *slice = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
     // The next H2D is this run's only input.
@@ -973,9 +962,8 @@ TEST_F(TrbRuntimeTempBufferTest, GrowAllocationFailureFailsBindWithoutLeak) {
     std::vector<uint8_t> input(64, 1);
     std::vector<uint8_t> output(64, 0);
     ChipStorageTaskArgs args = make_args(input, output);
-    ArgDirection signature[2] = {ArgDirection::IN, ArgDirection::OUT};
 
-    EXPECT_EQ(bind_runtime(runtime, api_, args, signature, 2), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(bind_runtime(runtime, api_, args), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(fake_.device_malloc_count, 1);
     EXPECT_EQ(fake_.retained_addr, nullptr);
     EXPECT_EQ(fake_.retained_size, 0u);
@@ -990,9 +978,8 @@ TEST_F(TrbRuntimeTempBufferTest, FailedCreationDoesNotFreeRetainedBuffer) {
     std::vector<uint8_t> input(64, 9);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(input));
-    ArgDirection signature[1] = {ArgDirection::IN};
 
-    EXPECT_EQ(bind_runtime(runtime, api_, args, signature, 1), -7);
+    EXPECT_EQ(bind_runtime(runtime, api_, args), -7);
     // Worker creation failure leaves the staging allocation on the slot.
     EXPECT_EQ(fake_.device_malloc_count, 1);
     EXPECT_EQ(fake_.device_free_count, 0);
@@ -1010,13 +997,12 @@ TEST_F(TrbRuntimeTempBufferTest, ConcurrentPreparationUsesFixedWorkerCapacities)
 }
 
 TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsLeaveTheActiveInstanceUntouched) {
-    const ArgDirection signature[] = {ArgDirection::IN};
     std::vector<uint8_t> input(64, 3);
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor(input, true));
     args.add_scalar(uint64_t{0x1234});
     Runtime first;
-    ASSERT_EQ(bind_runtime(first, api_, args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(first, api_, args), 0);
     ASSERT_EQ(fake_.instances_created, 1);
     auto *const base = static_cast<uint8_t *>(fake_.runtime_arena->base());
     auto *const sm = first.get_gm_sm_ptr();
@@ -1033,7 +1019,7 @@ TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsLeaveTheActiveInstanceUn
         ChipStorageTaskArgs next_args;
         next_args.add_tensor(make_tensor(input, true));
         next_args.add_scalar(i);
-        ASSERT_EQ(bind_runtime(next, api_, next_args, signature, 1), 0);
+        ASSERT_EQ(bind_runtime(next, api_, next_args), 0);
         EXPECT_EQ(next.get_prebuilt_arena_base(), base);
         EXPECT_EQ(next.get_prebuilt_runtime_offset(), first.get_prebuilt_runtime_offset());
         EXPECT_EQ(next.get_gm_sm_ptr(), sm);
@@ -1050,7 +1036,7 @@ TEST_F(TrbRuntimeTempBufferTest, CompatibleRetainedBindsLeaveTheActiveInstanceUn
     Runtime staged;
     ChipStorageTaskArgs host_args;
     host_args.add_tensor(make_tensor(input));
-    ASSERT_EQ(bind_runtime(staged, api_, host_args, signature, 1), 0);
+    ASSERT_EQ(bind_runtime(staged, api_, host_args), 0);
     ASSERT_EQ(stage_inputs(staged), 0);
     EXPECT_EQ(fake_.copy_to_count, 1);
     EXPECT_EQ(std::memcmp(base, active.data(), bytes), 0);
@@ -1156,7 +1142,7 @@ TEST_F(TrbRuntimeTempBufferTest, KernelRequirementsMatchRealBindWithoutQuerySide
     EXPECT_EQ(fake_.copy_to_count, 0);
     Runtime runtime = make_runtime();
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_HEAP), fake_.gm_heap.size());
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_SM), fake_.gm_sm->total_size());
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_RUNTIME_IMAGE), fake_.runtime_arena->total_size());
@@ -1225,11 +1211,10 @@ TEST_F(TrbRuntimeTempBufferTest, RejectsUnsupportedTransferBeforeReadingEarlierA
         ChipStorageTaskArgs args;
         args.add_tensor(first);
         args.add_tensor(invalid);
-        const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
         EXPECT_EQ(
-            bind_runtime(runtime, api_, args, sig, 2),
-            transfer == TensorTransfer::NONE || transfer == TensorTransfer::MAP ? PTO_RUNTIME_ERR_UNSUPPORTED :
-                                                                                  PTO_RUNTIME_ERR_INVALID_ARGUMENT
+            bind_runtime(runtime, api_, args), transfer == TensorTransfer::NONE || transfer == TensorTransfer::MAP ?
+                                                   PTO_RUNTIME_ERR_UNSUPPORTED :
+                                                   PTO_RUNTIME_ERR_INVALID_ARGUMENT
         );
         EXPECT_EQ(fake_.copy_to_count, 0);
         EXPECT_EQ(fake_.device_malloc_count, 0);
@@ -1240,18 +1225,17 @@ TEST_F(TrbRuntimeTempBufferTest, HostBindingStagesOnlyTheDenseSingletonViewAndPr
     Runtime runtime = make_runtime();
     std::vector<uint8_t> storage(127, 0x37);
     const uint32_t shape[] = {64, 1};
-    const ArgDirection sig[] = {ArgDirection::IN};
     const uint32_t gapped_strides[] = {2, 64};
     ChipStorageTaskArgs gapped;
     gapped.add_tensor(make_tensor_strided(storage.data(), shape, gapped_strides, 2, DataType::UINT8));
-    EXPECT_EQ(bind_runtime(runtime, api_, gapped, sig, 1), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(bind_runtime(runtime, api_, gapped), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_EQ(fake_.device_malloc_count, 0);
     EXPECT_FALSE(runtime.has_pending_outputs());
 
     const uint32_t dense_strides[] = {1, 64};
     ChipStorageTaskArgs dense;
     dense.add_tensor(make_tensor_strided(storage.data(), shape, dense_strides, 2, DataType::UINT8));
-    ASSERT_EQ(bind_runtime(runtime, api_, dense, sig, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, dense), 0);
     ASSERT_EQ(stage_inputs(runtime), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     const auto &bound = runtime.get_orch_args().tensor(0);
@@ -1278,13 +1262,13 @@ TEST_F(TrbRuntimeTempBufferTest, RejectsUnsupportedHostLayoutBeforeReadingEarlie
             unsupported.start_offset = 1;
             unsupported.buffer.size = 5;
         }
-        for (auto direction : {ArgDirection::IN, ArgDirection::OUT, ArgDirection::INOUT}) {
+        for (auto direction : {TensorArgType::INPUT, TensorArgType::OUTPUT_EXISTING, TensorArgType::INOUT}) {
             SCOPED_TRACE(static_cast<int>(direction));
             ChipStorageTaskArgs args;
             args.add_tensor(first);
             args.add_tensor(unsupported);
-            const ArgDirection sig[] = {ArgDirection::IN, direction};
-            EXPECT_EQ(bind_runtime(runtime, api_, args, sig, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
+            args.tensor(1).tag = direction;
+            EXPECT_EQ(bind_runtime(runtime, api_, args), PTO_RUNTIME_ERR_UNSUPPORTED);
             EXPECT_EQ(fake_.copy_to_count, 0);
             EXPECT_EQ(fake_.device_malloc_count, 0);
             EXPECT_EQ(fake_.setup_static_arena_count, 0);
@@ -1304,9 +1288,9 @@ TEST_F(TrbRuntimeTempBufferTest, AcceptsStridedDeviceViewWithOffsetWithoutTensor
     tensor.buffer.size = storage.size();
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
-    const ArgDirection sig[] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind_runtime(runtime, api_, args, sig, 1), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     EXPECT_EQ(fake_.retained_queries, 0);
     EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(fake_.device_malloc_count, 0);
@@ -1329,8 +1313,8 @@ TEST_F(TrbRuntimeTempBufferTest, RejectsOverlappingWritableH2dCopiesBeforeAlloca
     ChipStorageTaskArgs args;
     args.add_tensor(first);
     args.add_tensor(overlap);
-    const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::INOUT};
-    EXPECT_EQ(bind_runtime(runtime, api_, args, sig, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
+    args.tensor(1).tag = TensorArgType::INOUT;
+    EXPECT_EQ(bind_runtime(runtime, api_, args), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_EQ(fake_.copy_to_count, 0);
     EXPECT_EQ(fake_.device_malloc_count, 0);
 }
@@ -1343,8 +1327,7 @@ TEST_F(TrbRuntimeTempBufferTest, AcceptsOverlappingReadOnlyH2dCopies) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     args.add_tensor(tensor);
-    const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
-    EXPECT_EQ(bind_runtime(runtime, api_, args, sig, 2), 0);
+    EXPECT_EQ(bind_runtime(runtime, api_, args), 0);
 }
 
 TEST_F(TrbRuntimeTempBufferTest, ManagedResourceStatusesSurviveBothAdapterBridges) {
@@ -1352,14 +1335,13 @@ TEST_F(TrbRuntimeTempBufferTest, ManagedResourceStatusesSurviveBothAdapterBridge
         Runtime runtime = make_runtime();
         ChipStorageTaskArgs empty_args;
         fake_.arena_status = status;
-        EXPECT_EQ(bind_runtime(runtime, api_, empty_args, nullptr, 0), status);
+        EXPECT_EQ(bind_runtime(runtime, api_, empty_args), status);
         EXPECT_EQ(fake_.copy_to_count, 0);
         fake_.arena_status = 0;
         fake_.staging_status = status;
         ChipStorageTaskArgs host_args;
         host_args.add_tensor(null_source_tensor(16));
-        const ArgDirection signature[] = {ArgDirection::IN};
-        EXPECT_EQ(bind_runtime(runtime, api_, host_args, signature, 1), status);
+        EXPECT_EQ(bind_runtime(runtime, api_, host_args), status);
         EXPECT_EQ(fake_.copy_to_count, 0);
     }
 }
@@ -1367,7 +1349,7 @@ TEST_F(TrbRuntimeTempBufferTest, ManagedResourceStatusesSurviveBothAdapterBridge
 TEST_F(TrbRuntimeTempBufferTest, DeviceBuildBindsPoolsInsideItsOwnArena) {
     Runtime runtime;
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     auto *instance = fake_.instance;
     ASSERT_NE(instance, nullptr);
     auto &arena = *fake_.runtime_arena;
@@ -1403,7 +1385,7 @@ TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdA
     PipelineContract contract;
     ASSERT_EQ(resolve_worker_layout_impl(env, layout_, &contract), 0);
     env = {};
-    ASSERT_EQ(bind_runtime(cold, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(cold, api_, args), 0);
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_HEAP), fake_.gm_heap.size());
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_SM), fake_.gm_sm->total_size());
     EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_RUNTIME_IMAGE), fake_.runtime_arena->total_size());
@@ -1427,7 +1409,7 @@ TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdA
     // of the instance under device execution.
     instance->prebuilt_layout.sizing.heap_sizes[0] = 0;
     Runtime warm;
-    ASSERT_EQ(bind_runtime(warm, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(warm, api_, args), 0);
     ASSERT_TRUE(warm.scope_stats_capacity().values);
     const auto &actual = *warm.scope_stats_capacity().values;
     EXPECT_EQ(actual.task_window, expected.task_window);
@@ -1444,11 +1426,11 @@ TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdA
 TEST_F(TrbRuntimeTempBufferTest, FailedRebindClearsPriorScopeCapacity) {
     ChipStorageTaskArgs args;
     Runtime runtime;
-    ASSERT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), 0);
+    ASSERT_EQ(bind_runtime(runtime, api_, args), 0);
     ASSERT_TRUE(runtime.scope_stats_capacity().values);
     ASSERT_EQ(finish_run(runtime, 0, 0), 0);
     fake_.arena_status = PTO_RUNTIME_ERR_INTERNAL;
-    EXPECT_EQ(bind_runtime(runtime, api_, args, nullptr, 0), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(bind_runtime(runtime, api_, args), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_TRUE(runtime.scope_stats_capacity().required);
     EXPECT_FALSE(runtime.scope_stats_capacity().values);
 }

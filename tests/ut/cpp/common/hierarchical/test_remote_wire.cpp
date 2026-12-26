@@ -41,6 +41,22 @@ Tensor remote_arg_tensor() {
     return tensor;
 }
 
+remote_l3::RemoteTaskArgsWire device_args() {
+    remote_l3::RemoteTaskArgsWire args;
+    auto tensor = remote_arg_tensor();
+    tensor.buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+    args.tensors.push_back(tensor);
+    RemoteTensorDesc desc{};
+    desc.address_space = RemoteAddressSpace::REMOTE_DEVICE;
+    desc.owner_worker_id = 3;
+    desc.buffer_id = 9;
+    desc.generation = 1;
+    desc.nbytes = 4;
+    desc.flags = remote_l3::tensor_arg_flags(TensorArgType::INOUT, TensorTransfer::NONE);
+    args.remote_desc = {{true, desc}};
+    return args;
+}
+
 }  // namespace
 
 TEST(RemoteWire, BoundScalarsPreserveExplicitTaskDependencies) {
@@ -264,6 +280,7 @@ TEST(RemoteWire, HostInlineDescriptorBoundsAreChecked) {
     RemoteTensorSidecar sidecar;
     sidecar.present = true;
     sidecar.desc.address_space = RemoteAddressSpace::HOST_INLINE;
+    sidecar.desc.flags = remote_l3::tensor_arg_flags(TensorArgType::INPUT, TensorTransfer::H2D);
     sidecar.desc.owner_worker_id = 0;
     sidecar.desc.buffer_id = 0;
     sidecar.desc.offset = 0;
@@ -283,36 +300,30 @@ TEST(RemoteWire, HostInlineDescriptorBoundsAreChecked) {
     EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
 }
 
+TEST(RemoteWire, DeviceDescriptorRequiresCallDirectionWithoutHostWriteback) {
+    auto args = device_args();
+    auto &flags = args.remote_desc[0].desc.flags;
+    const auto wire = remote_l3::encode_remote_task_args(args);
+    const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
+    ASSERT_EQ(decoded.remote_desc.size(), 1u);
+    EXPECT_EQ(decoded.remote_desc[0].desc.flags, flags);
+
+    flags |= remote_l3::HOST_INLINE_WRITEBACK;
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+    flags = 0;
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+    flags = remote_l3::tensor_arg_flags(TensorArgType::NO_DEP, TensorTransfer::NONE);
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+}
+
 TEST(RemoteWire, NonHostInlineDescriptorRejectsInlinePayloadFields) {
-    remote_l3::RemoteTaskArgsWire args;
-    args.tensors.push_back(remote_arg_tensor());
-
-    RemoteTensorSidecar sidecar;
-    sidecar.present = true;
-    sidecar.desc.address_space = RemoteAddressSpace::REMOTE_DEVICE;
-    sidecar.desc.owner_worker_id = 3;
-    sidecar.desc.buffer_id = 9;
-    sidecar.desc.generation = 1;
-    sidecar.desc.nbytes = 4;
-    sidecar.desc.inline_payload_len = 1;
-    args.remote_desc.push_back(sidecar);
-
+    auto args = device_args();
+    args.remote_desc[0].desc.inline_payload_len = 1;
     EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
 }
 
 TEST(RemoteWire, NonHostInlineDescriptorRejectsMissingBufferIdentity) {
-    remote_l3::RemoteTaskArgsWire args;
-    args.tensors.push_back(remote_arg_tensor());
-
-    RemoteTensorSidecar sidecar;
-    sidecar.present = true;
-    sidecar.desc.address_space = RemoteAddressSpace::REMOTE_DEVICE;
-    sidecar.desc.owner_worker_id = 3;
-    sidecar.desc.buffer_id = 9;
-    sidecar.desc.generation = 1;
-    sidecar.desc.nbytes = 4;
-    args.remote_desc.push_back(sidecar);
-
+    auto args = device_args();
     args.remote_desc[0].desc.buffer_id = 0;
     EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
 
@@ -487,13 +498,19 @@ TEST(RemoteWire, StagedL3HostMetadataRequiresHostTensorInBothDirections) {
         desc.owner_worker_id = 0;
         desc.nbytes = args.inline_payload.size();
         desc.inline_payload_len = desc.nbytes;
-        desc.flags = remote_l3::host_inline_l3_args_flags(TensorArgType::INPUT, transfer);
+        desc.flags = remote_l3::tensor_arg_flags(TensorArgType::INPUT, transfer);
         args.remote_desc = {{true, desc}};
         auto wire = remote_l3::encode_remote_task_args(args);
         const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
         ASSERT_EQ(decoded.remote_desc.size(), 1u);
         EXPECT_EQ(decoded.remote_desc[0].desc.flags, desc.flags);
         EXPECT_EQ(decoded.inline_payload, args.inline_payload);
+
+        args.remote_desc[0].desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
+        EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+        args.remote_desc[0].desc.flags = remote_l3::tensor_arg_flags(TensorArgType::INOUT, transfer);
+        EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+        args.remote_desc[0].desc.flags = desc.flags;
 
         args.transfers.clear();
         args.tensors[0].buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);

@@ -32,7 +32,7 @@ _DESC_HEAD = struct.Struct("<HBBB3x")
 _DESC_TAIL = struct.Struct("<QIH2x32s")
 
 # Tensor, 168 B: buffer @0, byte_offset u64 @88, ndims u32 @96, shapes[8] @100, strides[8] @132,
-# dtype u8 @164, _pad[3]. Invocation slots encode transfer at byte 165.
+# dtype u8 @164, _pad[3]. Invocation slots encode transfer at byte 165 and direction at byte 166.
 _TENSOR_TAIL = struct.Struct("<QI8I8IB3x")
 
 # Leading sentinel of a BufferDescriptor, frozen by buffer.h and deliberately not exported to Python
@@ -58,11 +58,13 @@ def encode_tensor(t) -> bytes:
     return head + identity + tail + view
 
 
-def encode_blob(tensors=(), scalars=(), transfers=None) -> bytes:
+def encode_blob(tensors=(), scalars=(), transfers=None, tags=None) -> bytes:
     """A task-args blob in `write_blob` format: [i32 count][i32 count][Tensor...][u64 scalar...]."""
     slots = []
     for i, tensor in enumerate(tensors):
         slot = bytearray(encode_tensor(tensor))
         slot[165] = (1 if int(tensor.buffer.address_space) == 0 else 0) if transfers is None else int(transfers[i])
+        if tags is not None:
+            slot[166] = int(tags[i].value)
         slots.append(bytes(slot))
     return struct.pack("=ii", len(tensors), len(scalars)) + b"".join(slots) + struct.pack(f"<{len(scalars)}Q", *scalars)

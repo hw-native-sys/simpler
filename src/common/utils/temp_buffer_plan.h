@@ -57,21 +57,16 @@ inline size_t packed_temp_bytes(const PlatformChipArgs *orch_args) {
     return required;
 }
 
-inline bool is_read_only_staging_arg(const ArgDirection *signature, size_t count, size_t index) {
-    return signature != nullptr && index < count && signature[index] == ArgDirection::IN;
-}
-
 struct HostStagingPlan {
     size_t execution_input_bytes{0};
     size_t retained_bytes{0};
 };
 
-inline HostStagingPlan
-plan_host_staging(const ChipStorageTaskArgs *args, const ArgDirection *signature, size_t signature_count) {
+inline HostStagingPlan plan_host_staging(const ChipStorageTaskArgs *args) {
     HostStagingPlan plan;
     for (int i = 0; i < args->tensor_count(); ++i) {
         const size_t bytes = packed_tensor_staging_bytes(args->tensor(i));
-        if (is_read_only_staging_arg(signature, signature_count, i)) {
+        if (args->tensor(i).direction() == ArgDirection::IN) {
             plan.execution_input_bytes += bytes;
         } else {
             plan.retained_bytes += bytes;

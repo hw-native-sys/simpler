@@ -319,7 +319,7 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
 
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
+    const WorkerLayout *layout
 ) {
     if (runtime == nullptr) {
         LOG_ERROR("Runtime pointer is null");
@@ -335,7 +335,7 @@ extern "C" int bind_callable_to_runtime_impl(
         LOG_ERROR("orch_args pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int transfer_status = validate_program_tensor_transfers(orch_args, false, signature, sig_count);
+    const int transfer_status = validate_program_tensor_transfers(orch_args, false);
     if (transfer_status != 0) return transfer_status;
     // trb runs orchestration on the device — there is no host-side orch
     // function pointer to invoke. The c_api signature accepts one for
@@ -372,7 +372,7 @@ extern "C" int bind_callable_to_runtime_impl(
     int64_t t_prebuilt_start = _now_ms();
     if (const int rc = bind_runtime_arena(runtime, api, *layout); rc != 0) return rc;
     runtime->set_orch_args(device_args);
-    if (required_temp_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+    if (required_temp_bytes != 0) runtime->bind_host_args(*orch_args);
     int64_t t_prebuilt_end = _now_ms();
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);

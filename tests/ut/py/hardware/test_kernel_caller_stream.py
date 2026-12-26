@@ -77,7 +77,13 @@ def _close_case(lib, ctx, *, device, run, pending, streams, device_buffers, host
 
 
 def _run(arch, runtime, device, faults_path=None):
-    from simpler.task_interface import AddressSpace, ChipStorageTaskArgs, ChipTensor, DataType  # noqa: PLC0415
+    from simpler.task_interface import (  # noqa: PLC0415
+        AddressSpace,
+        ChipStorageTaskArgs,
+        ChipTensor,
+        DataType,
+        TensorArgType,
+    )
 
     chip = _callable(arch, runtime)
     image = ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size()))
@@ -144,8 +150,11 @@ def _run(arch, runtime, device, faults_path=None):
         assert lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image)) == 0
         storage, run = _native_run_storage(lib)
         args = ChipStorageTaskArgs()
-        for ptr in device_buffers:
-            args.add_tensor(ChipTensor.make(ptr.value, (size,), DataType.FLOAT32, address_space=AddressSpace.DEVICE))
+        for i, ptr in enumerate(device_buffers):
+            args.add_tensor(
+                ChipTensor.make(ptr.value, (size,), DataType.FLOAT32, address_space=AddressSpace.DEVICE),
+                TensorArgType.INPUT if i < 2 else TensorArgType.OUTPUT_EXISTING,
+            )
         views = []
         for ptr in host_buffers:
             assert ptr.value is not None

@@ -69,7 +69,7 @@ struct GroupAccess {
     bool complete{true};
     bool reads_collected{true};
 
-    void add(const Tensor &view, TensorArgType tag, int32_t target);
+    void add(const Tensor &view, TensorArgType tag, int32_t target, bool no_dep = false);
 };
 
 class LocalGroupTemplate {
@@ -593,7 +593,7 @@ private:
     // Walk the tags of each TaskArgs in `args_list`, accumulating producer
     // edges (explicit wait/retain deps plus retained INPUT/INOUT deps) and
     // registering outputs in the tensormap (for
-    // OUTPUT/INOUT/OUTPUT_EXISTING tags). NO_DEP tags are skipped.
+    // OUTPUT/INOUT/OUTPUT_EXISTING tags). Manually ordered arguments are skipped.
     // `target_worker_ids` maps NEXT_LEVEL args_list[i] to its exact worker for
     // TensorKey construction. It is empty for SUB tasks.
     void infer_deps(

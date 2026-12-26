@@ -253,13 +253,8 @@ struct HostApiOps {
         void *runner_ctx, uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value,
         size_t json_size
     );
-    // Declare which caller device allocations this run produces. Taken from the orchestration
-    // signature, which is the only place the direction of an argument is known, so a runtime that
-    // gives a caller device tensor an output direction says so here. Holding an allocation is not
-    // producing it — see host/caller_device_buffers.h — which is why this is a separate statement
-    // from the reference the lane takes on the same spans. Zero when the statement is recorded; a
-    // non-zero code is a failure the declaring run must not continue past, since an undeclared
-    // producer reads to every other run as a buffer with no producer.
+    // The run declares its writable device arguments separately from the lane's storage references.
+    // Failure to publish a producer must stop the run before orchestration.
     int (*declare_caller_device_writes)(
         void *runner_ctx, uint64_t run_id, const struct CallerBufferSpan *spans, uint32_t count
     );
@@ -633,8 +628,7 @@ public:
     /**
      * Declare which caller device allocations this run produces.
      *
-     * Made from the orchestration signature during this run's own bind, which is the one moment
-     * an argument's direction is known here.
+     * The bind uses the directions of this call's device arguments.
      *
      * @return true when the statement stands — including on a platform that publishes no such
      *         entry, where there is nothing to record and no other run can be reading one. False

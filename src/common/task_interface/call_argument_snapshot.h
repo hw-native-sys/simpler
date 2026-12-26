@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -37,20 +38,27 @@ std::shared_ptr<const Storage> snapshot_chip_args(ChipArgsView args) {
 template <typename Storage>
 class BasicCallArgumentSnapshot {
 public:
-    BasicCallArgumentSnapshot(const Storage &args, const std::vector<ArgDirection> &directions) {
+    explicit BasicCallArgumentSnapshot(const Storage &args) {
         args_.copy_from(args);
+        struct Control {
+            uint64_t begin;
+            uint64_t end;
+            int32_t index;
+            bool writes;
+        };
+        // Check original addresses before private copies hide writable aliases.
+        std::vector<Control> controls;
         for (int32_t i = 0; i < args_.tensor_count(); ++i) {
-            auto &tensor = args_.tensor(i);
+            const auto &tensor = args_.tensor(i);
             if (tensor.address_space != AddressSpace::HOST || tensor.transfer != TensorTransfer::NONE) continue;
-            if (static_cast<size_t>(i) >= directions.size())
-                throw std::invalid_argument("HOST/NONE snapshot requires callable direction");
-            // Writable HOST arguments retain their externally visible destination.
-            if (directions[i] != ArgDirection::IN) {
-                has_writable_host_arguments_ = true;
-                continue;
-            }
+            if (tensor.direction() == ArgDirection::SCALAR)
+                throw std::invalid_argument("HOST/NONE snapshot requires a tensor direction");
+            const bool writes = tensor.direction() != ArgDirection::IN;
+            has_writable_host_arguments_ |= writes;
             if (tensor.ndims == 0 || tensor.ndims > MAX_TENSOR_DIMS)
                 throw std::invalid_argument("HOST control snapshot has invalid rank");
+            if (writes && std::find(tensor.shapes, tensor.shapes + tensor.ndims, 0u) != tensor.shapes + tensor.ndims)
+                continue;
             const auto element_size = get_element_size(tensor.dtype);
             if (element_size == 0) throw std::invalid_argument("HOST control snapshot has invalid dtype");
             for (uint32_t dim = 0; dim < tensor.ndims; ++dim) {
@@ -64,6 +72,17 @@ public:
                 bytes > std::numeric_limits<size_t>::max() - sizeof(uint64_t) || tensor.buffer.addr == 0 ||
                 tensor.buffer.addr > std::numeric_limits<uintptr_t>::max() - bytes)
                 throw std::invalid_argument("HOST control snapshot exceeds backing bounds");
+            const Control view{tensor.buffer.addr + offset, tensor.buffer.addr + bytes, i, writes};
+            for (const auto &other : controls) {
+                if ((writes || other.writes) && view.begin < other.end && other.begin < view.end)
+                    throw std::invalid_argument("overlapping HOST/NONE arguments with a writer");
+            }
+            controls.push_back(view);
+        }
+        for (const auto &view : controls) {
+            if (view.writes) continue;
+            auto &tensor = args_.tensor(view.index);
+            const auto bytes = view.end - tensor.buffer.addr;
             auto storage = std::make_shared<std::vector<uint64_t>>((bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
             std::memcpy(storage->data(), reinterpret_cast<const void *>(tensor.buffer.addr), bytes);
             tensor.buffer.addr = reinterpret_cast<uintptr_t>(storage->data());

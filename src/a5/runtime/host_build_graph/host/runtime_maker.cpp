@@ -1367,7 +1367,7 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
  */
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout
+    const WorkerLayout *worker_layout
 ) {
     if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
@@ -1382,7 +1382,7 @@ extern "C" int bind_callable_to_runtime_impl(
         LOG_ERROR("orch_args pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int transfer_status = validate_program_tensor_transfers(orch_args, true, signature, sig_count);
+    const int transfer_status = validate_program_tensor_transfers(orch_args, true);
     if (transfer_status != 0) return transfer_status;
     // host_build_graph host-orch: register_callable_impl resolved the
     // orchestration entry on the host and passed it here as host_orch_func_ptr;
@@ -1395,7 +1395,7 @@ extern "C" int bind_callable_to_runtime_impl(
     // keeps its bound addresses even if the caller relocates the argument container.
     const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
         const int rc = resume_host_plan(runtime, api, plan);
-        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args);
         return rc;
     };
 
@@ -1435,7 +1435,7 @@ extern "C" int bind_callable_to_runtime_impl(
     for (int i = 0; i < tensor_count; ++i) {
         const ChipTensor &t = orch_args->tensor(i);
         if (t.address_space == AddressSpace::HOST && t.transfer == TensorTransfer::NONE &&
-            !tensor_access.add(t, signature[i])) {
+            !tensor_access.add(t, t.direction())) {
             LOG_ERROR("host-orch: invalid or overlapping HOST argument %d", i);
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
@@ -1480,14 +1480,8 @@ extern "C" int bind_callable_to_runtime_impl(
             const size_t size = static_cast<size_t>(t.nbytes());
             if (size == 0) continue;
 
-            // Pure write-only OUTPUT buffers are never read by the kernel and hold
-            // no meaningful host content, so they need no copy-in — the kernel
-            // defines what it writes and any unwritten bytes are undefined.
-            // IN / INOUT (read-before-write) are copied in H2D before orchestration.
-            const bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
-            const bool needs_copy_in = !is_pure_output;
-            // Read-only INPUT tensors are never written by the kernel, so skip D2H.
-            const bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
+            const bool needs_copy_in = t.direction() != ArgDirection::OUT;
+            const bool needs_copy_back = t.direction() != ArgDirection::IN;
             staged_slot[static_cast<size_t>(i)] = static_cast<int>(staged_args.size());
             staged_args.push_back(
                 {i, reinterpret_cast<void *>(static_cast<uintptr_t>(t.buffer.addr)), nullptr, size, needs_copy_in,

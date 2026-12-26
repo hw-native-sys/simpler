@@ -16,7 +16,7 @@ is an argument-level request, chosen independently on each call:
 | ------- | ------- |
 | omitted | HOST defaults to H2D; DEVICE defaults to NONE. |
 | `NONE` | Keep native placement without H2D staging; HOST/NONE is explicit. |
-| `H2D` | Use ordinary Program-managed staging, with copies governed by callable direction. |
+| `H2D` | Use ordinary Program-managed staging, with copies governed by the invocation direction. |
 | `MAP` | Prepare/reuse the owning L2 context's mapping and pass its Device address. |
 
 `TaskArgs.add_tensor(..., transfer=TensorTransfer.MAP)` only records intent.

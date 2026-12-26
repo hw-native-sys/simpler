@@ -219,8 +219,8 @@ declared signature. The existing registration's two entry-count fields both
 use an unconstrained sentinel (UINT32_MAX) for ProgramMode; KernelMode registers
 exact counts (including zero) and enforces them at preparation and device
 entry. Both paths independently check the delivered descriptor's counts and
-argument bounds. This does not introduce any additional launch section or
-change the callable signature used for Program IO binding. The AICPU entry
+argument bounds. Program IO binding uses the per-argument invocation
+directions and checks them against declared signature entries. The AICPU entry
 binds the arguments to the descriptor in its own RTS packet. HBG's recorded
 Graph image and execution image ranges are
 packet-relative fields of its descriptor. The execution image length includes

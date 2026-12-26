@@ -948,6 +948,7 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
         ChipStorageTaskArgs,
         ChipTensor,
         DataType,
+        TensorArgType,
         TensorTransfer,
     )
 
@@ -994,6 +995,7 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
     for backing, size in zip(backings, sizes):
         args.add_tensor(
             ChipTensor.make(backing.value, (size // 8,), DataType.INT64, address_space=AddressSpace.DEVICE),
+            TensorArgType.INOUT,
             transfer=TensorTransfer.NONE,
         )
     for scalar in (1, *shape, fixture["stall_ms"] if failure else 0):
@@ -1215,7 +1217,13 @@ def _build_stream_callable(arch, runtime, error_origin, failure, output):
 
 
 def _probe(arch, runtime, error_origin, device, failure, output):
-    from simpler.task_interface import AddressSpace, ChipStorageTaskArgs, ChipTensor, DataType  # noqa: PLC0415
+    from simpler.task_interface import (  # noqa: PLC0415
+        AddressSpace,
+        ChipStorageTaskArgs,
+        ChipTensor,
+        DataType,
+        TensorArgType,
+    )
 
     from tests.ut.py.hardware.test_kernel_mode_c_api import (  # noqa: PLC0415
         CallConfig,
@@ -1274,7 +1282,10 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     storage, run = _native_run_storage(lib)
     args = ChipStorageTaskArgs()
     if device_tensor.value is not None:
-        args.add_tensor(ChipTensor.make(device_tensor.value, (1,), DataType.INT32, address_space=AddressSpace.DEVICE))
+        args.add_tensor(
+            ChipTensor.make(device_tensor.value, (1,), DataType.INT32, address_space=AddressSpace.DEVICE),
+            TensorArgType.INOUT,
+        )
     descriptor = NativeRunDescriptor(generation=1)
     assert lib.simpler_prepare_run(ctx, run, 0, args.__ptr__(), ctypes.byref(config), ctypes.byref(descriptor)) == 0
     assert lib.simpler_launch_run_on_stream(ctx, run, caller, None) == 0

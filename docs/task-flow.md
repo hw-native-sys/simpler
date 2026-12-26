@@ -97,11 +97,13 @@ of explicit `TaskArgs`.
 The C++ builder in
 [`task_args_wire.h`](../src/common/task_interface/task_args_wire.h)
 stores vectors of `Tensor` records, scalar values, tensor tags, transfer
-requests, explicit dependencies, CCU bindings and callable references.
+requests, dependency settings, CCU bindings and callable references.
 `add_dep` adds a retaining dependency and
 `add_dep_wait` adds an ordering-only dependency. Tensors must be added before
-scalars. `TensorArgType` has five values: `INPUT`, `OUTPUT`, `INOUT`,
-`OUTPUT_EXISTING`, and `NO_DEP`.
+scalars. A [Program tensor argument](user/reference/python-api.md#tensor-argument-directions)
+accepts `INPUT`, `OUTPUT`, `INOUT` or `OUTPUT_EXISTING`. The separate
+`no_dep=True` option disables inference for that entry. The `NO_DEP`
+scheduling tag belongs only to `CoreTaskArgs`.
 
 Each `Tensor` embeds its `BufferDescriptor` and a strided view. It carries no
 materialized address. `ChipTensor` is the device descriptor produced only at
@@ -124,10 +126,11 @@ The local mailbox path rejects these remote sidecars.
 | **③ Dispatch wire (PROCESS only)** | explicit argument blob or a local CHIP template reference | shm mailbox | endpoint | child decoder and ImportRegistry |
 | **④ L2 ABI edge** | `PlatformChipArgs` containing `ChipTensor` records | child-owned materialization | child materializer | native chip runtime |
 
-### Tags and explicit dependencies stay parent-side
+### Direction crosses the boundary, scheduling decisions stay local
 
-Tags drive TensorMap dependency inference, and explicit `TaskHandle` dependencies
-add host-graph edges. Both stay at the submitting scheduler. A
+The tag travels with the invocation. Each submitting scheduler uses it for
+TensorMap inference unless the entry has `no_dep=True`. The flag and explicit
+`TaskHandle` dependencies stay at that scheduler. A
 `CallableHandle` added with `TaskArgs.add_handle()` travels to a nested
 scheduler as an opaque 32-byte reference. The receiver resolves it within
 the granted subtree. `args.handle(i)` uses insertion order independently
@@ -153,7 +156,9 @@ offset H + 168T + 8S       CcuTaskBinding bindings[B]   (24 bytes each)
 offset H + 168T + 8S + 24B CallableReference refs[R]    (32 bytes each)
 ```
 
-The ordinary header implies `B = R = 0`. The extended header requires
+Within each 168-byte tensor slot, bytes 165 and 166 encode the transfer and
+tag respectively. Byte 167 is reserved. The ordinary header implies
+`B = R = 0`. The extended header requires
 version 2 and at least one nonzero extension count. Each task can carry up
 to 4,096 references, subject to the space left in the 64 KiB request frame.
 `read_blob` checks all counts against the available bytes. Direct MPI uses
@@ -163,14 +168,17 @@ The shared segment contains a group header followed by tensor and scalar
 columns. Each column stores one value for broadcast or one value per logical
 rank. [`read_group_member`](../src/common/task_interface/group_task_args.cpp)
 checks the header generation and column bounds, selects the appropriate
-source and applies the tensor's
-byte offset and rank stride. The resulting `TaskArgs` belongs to the child.
+source and applies the tensor's byte offset and rank stride. A tensor column
+also supplies its tag and transfer request to each member. The resulting
+`TaskArgs` belongs to the child.
 
 ### TaskArgsView — the interface type
 
 `read_blob` returns a non-owning view of each array. The accessors
 `tensors(i)`, `ccu_binding(i)` and `callable_ref(i)` check the index and
-copy one record. The tensor region can start at either header boundary,
+copy one record. Decoding a tensor validates its tag, grant and transfer.
+Use `tag(i)` and `transfer(i)` to inspect the per-call metadata.
+The tensor region can start at either header boundary,
 so readers must use `tensors(i)` to obtain an aligned, validated record.
 The caller keeps the storage alive until the receiver has copied the
 arguments. A staged endpoint owns an immutable frame snapshot.
@@ -261,7 +269,7 @@ run has returned its execution slot.
 
 For staged tensors, the original tensor index identifies both the host view in
 the accepted snapshot and the device address in the bound entry arguments.
-The runtime freezes transfer directions at bind. On A2/A3 and A5, the
+The runtime freezes the invocation directions at bind. On A2/A3 and A5, the
 AICPU stream normally waits for AICore completion after its own kernel and
 performs [output D2H](design/run-completion-fence.md#program-host-output-transfers).
 Physical retirement finishes the Host copy before releasing the slot,
@@ -628,8 +636,8 @@ object whose tensor data is mapped into the child's address space:
 fn(args)    # args: MappedArgs with mapped tensors and scalars
 ```
 
-The submitted tensor descriptors and scalars cross the mailbox; dependency
-tags stay parent-side. The control plane installs programs when the child
+The mailbox carries tensor descriptors, tags, transfers and scalars. The
+control plane installs programs when the child
 is ready, both during startup and for later registrations.
 
 ### L4+ recursion — no extra leaf type
@@ -671,8 +679,8 @@ Where the data goes after submit:
 2. The slot owns explicit `TaskArgs` or leases one shared local CHIP template.
    The template stores each broadcast value once and each member list in
    logical rank order.
-   Tags and explicit handles are consumed during the same submit call for dep
-   inference and **never carried across the dispatch boundary**.
+   Each member retains its tensor tags and transfer requests across dispatch.
+   The parent consumes `no_dep` and explicit dependency handles at submit.
 3. `CallConfig` — copied into `slot.config` (parent heap, POD)
 4. `PipelineSlotLease` — copied from the owning run into
    `slot.pipeline_lease`; local chip mailboxes forward `{slot_id, generation}`
@@ -947,13 +955,14 @@ submitted `CallableIdentity` carries the 32-byte digest plus scheduling
 metadata; each child resolves that digest to its own local slot immediately
 before execution.
 
-### Why tags live only on user-side `TaskArgs`
+### Why tags travel with the arguments
 
-Tags (IN/OUT/INOUT/…) are used by `Orchestrator::submit_*` to derive TensorMap
-dependencies and nothing else. Scheduler, WorkerThread, child, runtime.so, and
-kernels do not inspect them. Keeping tags only in Layer ① simplifies the blob
-and makes the "tags are Orchestrator input" rule explicit. Both native
-snapshot types use `void` as the TensorTag parameter.
+The same invocation direction governs dependencies, grant checks, Host
+snapshots and staged input and output copies. L2 materialization writes the
+execution transfer and tag into bytes 70 and 71 of each `ChipTensor`. A
+declared callable signature checks the direction for agreement. When the
+signature is empty the invocation still specifies which values the callee
+needs and which it may change.
 
 ### Why no `WorkerPayload` wrapper
 
@@ -1010,4 +1019,6 @@ consumes the materialized `PlatformChipArgs` snapshot.
 - [`../src/common/task_interface/task_args_wire.h`](../src/common/task_interface/task_args_wire.h)
   — the L3+ `TaskArgs`, `TaskArgsView`, and the mailbox blob codec
 - [`../src/common/task_interface/tensor.h`](../src/common/task_interface/tensor.h)
-  — `ChipTensor` POD and `TensorArgType` enum
+  — `ChipTensor` POD
+- [`../src/common/task_interface/arg_direction.h`](../src/common/task_interface/arg_direction.h)
+  — `TensorArgType` and its mapping to `ArgDirection`

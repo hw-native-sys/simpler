@@ -222,9 +222,6 @@ inline RemoteTaskArgsSidecar parse_remote_task_args_sidecar(nb::handle obj) {
         binding.scalar_index = nb::cast<uint32_t>(item.attr("scalar_index"));
         sidecar.domain_contexts.push_back(binding);
     }
-    for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("host_directions"))) {
-        sidecar.host_directions.push_back(nb::cast<ArgDirection>(item));
-    }
     sidecar.host_socket = nb::cast<int>(obj.attr("host_socket"));
     for (nb::handle fd : nb::borrow<nb::iterable>(obj.attr("host_fds"))) {
         sidecar.host_fds.push_back(nb::cast<int>(fd));

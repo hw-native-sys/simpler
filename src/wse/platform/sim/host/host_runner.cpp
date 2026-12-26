@@ -42,6 +42,7 @@
 #include "cpu_sim_context.h"
 #include "host_build_graph/common/kernel_mode.h"
 #include "host/raii_scope_guard.h"
+#include "utils/program_tensor_args.h"
 
 // The HBG runtime transfers this thread's completed graph to the Host exporter.
 extern "C" int dep_gen_host_graph_take(simpler::dfx::host_graph::HostGraphExport *out);
@@ -649,12 +650,12 @@ int WseHostRunner::unregister_callable(int32_t callable_id) {
 
 bool WseHostRunner::has_callable(int32_t callable_id) const { return callables_.count(callable_id) != 0; }
 
-// Runtime binding consumes the registration-owned entry pointer and signature.
+// Runtime binding consumes the registration-owned entry pointer.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *layout,
-    const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id
+    const WorkerLayout *layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
+    const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
+    uint32_t device_id
 );
 
 int WseHostRunner::bind_callable_to_runtime(
@@ -671,6 +672,8 @@ int WseHostRunner::bind_callable_to_runtime(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const auto &state = it->second;
+    const auto *args = static_cast<const PlatformChipArgs *>(orch_args);
+    if (const int rc = validate_entry_directions(args, state.signature); rc != 0) return rc;
 
     auto block = chip_callable_buffers_.find(state.chip_buffer_hash);
     if (block == chip_callable_buffers_.end()) {
@@ -686,12 +689,9 @@ int WseHostRunner::bind_callable_to_runtime(
     );
     runtime.set_active_callable_id(callable_id);
 
-    // Per-run binding. host_orch_func_ptr + signature come from CallableState and
-    // stay inside the runner — no longer returned to the c_api.
     return bind_callable_to_runtime_impl(
-        &runtime, api, static_cast<const PlatformChipArgs *>(orch_args), state.host_orch_func_ptr,
-        state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
-        worker_layout_.get(), global_memory_windows(), kernel_sync_windows(), sram_allocations(), device_id_
+        &runtime, api, args, state.host_orch_func_ptr, worker_layout_.get(), global_memory_windows(),
+        kernel_sync_windows(), sram_allocations(), device_id_
     );
 }
 
