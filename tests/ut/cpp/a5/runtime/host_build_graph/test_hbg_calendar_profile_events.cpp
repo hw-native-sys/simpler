@@ -10,6 +10,7 @@
  */
 
 #include "inner_kernel.h"
+#include "calendar_test_arguments.h"
 #include "runtime_types.h"
 #include "scheduler/profiling_record.h"
 
@@ -46,7 +47,7 @@ struct ProfiledLane {
     uint32_t dropped{0};
     alignas(32) uint32_t lifecycle{0};
     alignas(32) uint32_t done{0};
-    DispatchPayload arguments{};
+    TestKernelArguments arguments{};
     LaneConfig cfg{};
 
     ProfiledLane(

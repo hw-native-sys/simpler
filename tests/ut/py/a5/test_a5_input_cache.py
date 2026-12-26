@@ -45,6 +45,31 @@ def test_mte_and_bypass_only_still_require_real_tensor_slots(monkeypatch):
     assert struct.unpack_from("<4sBBBB", footer) == (b"HCP1", 1, 0, 2, 2)
 
 
+@pytest.mark.parametrize("slot", [32, 48, 49, 64, 254])
+def test_descriptor_access_in_wide_signature(monkeypatch, slot):
+    program = [
+        f"LD_IO.b64 X1, [X0], #{slot * 8}, #0",
+        "LD_IO.b64 X2, [X1], #0, #0",
+        "LD_IO.b32 X3, [X2], #8, #0",
+        "RET",
+    ]
+    footer = _package(monkeypatch, program)
+    assert struct.unpack_from("<4sBBBB", footer) == (b"HCP1", 2, 1, slot + 1, 2)
+    assert struct.unpack_from("<BBHI", footer, 16) == (slot, 0, 4, 8)
+
+
+@pytest.mark.parametrize("slot", [255, 510])
+def test_descriptor_access_above_proof_capacity_retains_raw_code(monkeypatch, slot):
+    program = [f"LD_IO.b64 X1, [X0], #{slot * 8}, #0", "LD_IO.b64 X2, [X1], #0, #0", "RET"]
+    assert not _package(monkeypatch, program)
+
+
+def test_last_scalar_does_not_require_a_tensor(monkeypatch):
+    footer = _package(monkeypatch, [f"LD_IO.b64 X1, [X0], #{8183 * 8}, #0", "RET"])
+    assert struct.unpack_from("<4sBBBB", footer) == (b"HCP1", 1, 0, 0, 2)
+    assert not _package(monkeypatch, [f"LD_IO.b64 X1, [X0], #{8184 * 8}, #0", "RET"])
+
+
 def test_scaled_view_covers_scalar_read_write_and_register_index(monkeypatch):
     footer = _package(
         monkeypatch,
@@ -75,7 +100,7 @@ def test_ranges_over_multiple_cache_lines_and_both_branch_arms(monkeypatch):
     "body",
     [
         ["LD_IO.b64 X3, [X2], #0, #0", "LD_IO.b32 X4, [X3], #0, #0"],
-        ["LD_IO.b64 X3, [X0], #360, #0", "LD_IO.b32 X4, [X3], #0, #0"],
+        ["LD_IO.b64 X3, [X0], #4088, #0", "LD_IO.b32 X4, [X3], #0, #0"],
         ["ADD.s64 X3, X2, X4", "LD_IO.b32 X4, [X3], #0, #0"],
         ["ST_IO.b64 X5, [X1], #0, #0"],
         ["ST_IO.b64 X1, [X2], #0, #0"],

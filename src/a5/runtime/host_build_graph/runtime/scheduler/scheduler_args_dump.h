@@ -32,6 +32,7 @@ struct alignas(64) SchedulerArgsDumpHeader {
     uint64_t total_size;
     uint64_t dump_level;
     uint64_t initialized_count;
+    uint64_t extensions_offset;
 };
 
 // The mutable cache line is accessed only by GM atomics after publication.
@@ -51,6 +52,7 @@ struct alignas(64) SchedulerArgsDumpTask {
     uint64_t scalars_address;
     uint64_t argument_region_base;
     uint64_t argument_region_bytes;
+    // For more than 64 tensors this is the OR of all output words stored in the extension.
     uint64_t output_tensor_mask;
     int32_t kernel_id[3];
     uint16_t tensor_count;
@@ -58,6 +60,8 @@ struct alignas(64) SchedulerArgsDumpTask {
     ArgsDumpTaskMetadata dump_metadata;
     uint64_t active_mask;
     uint64_t expected_participants;
+    uint64_t scalar_region_base;
+    uint64_t scalar_region_bytes;
 };
 
 // A selected output snapshot cannot precede deferred completion. The existing
@@ -179,6 +183,7 @@ struct SchedulerArgsDumpLayout {
     uint64_t acknowledgements_offset{0};
     uint64_t observed_ticks_offset{0};
     uint64_t pending_workers_offset{0};
+    uint64_t extensions_offset{0};
     uint64_t total_size{0};
 };
 
@@ -191,7 +196,8 @@ inline bool scheduler_args_dump_reserve_array(
 }
 
 inline bool scheduler_args_dump_plan_layout(
-    uint64_t task_count, uint64_t selected_count, uint64_t worker_count, bool enabled, SchedulerArgsDumpLayout *layout
+    uint64_t task_count, uint64_t selected_count, uint64_t worker_count, bool enabled, SchedulerArgsDumpLayout *layout,
+    uint64_t extension_words = 0
 ) {
     if (layout == nullptr || selected_count > task_count || task_count > INT32_MAX ||
         worker_count > SCHEDULER_WORKER_CAPACITY)
@@ -226,6 +232,9 @@ inline bool scheduler_args_dump_plan_layout(
         !scheduler_args_dump_reserve_array(
             &cursor, worker_count, sizeof(uint32_t), alignof(uint32_t), &next.pending_workers_offset
         ) ||
+        !scheduler_args_dump_reserve_array(
+            &cursor, extension_words, sizeof(uint64_t), alignof(uint64_t), &next.extensions_offset
+        ) ||
         !scheduler_layout_checked_align(cursor, alignof(SchedulerArgsDumpHeader), &next.total_size))
         return false;
     *layout = next;
@@ -253,6 +262,7 @@ inline bool scheduler_args_dump_init_image(
     header->acknowledgements_offset = layout.acknowledgements_offset;
     header->observed_ticks_offset = layout.observed_ticks_offset;
     header->pending_workers_offset = layout.pending_workers_offset;
+    header->extensions_offset = layout.extensions_offset;
     header->total_size = layout.total_size;
     header->dump_level = static_cast<uint64_t>(level);
     auto *indices = reinterpret_cast<uint32_t *>(bytes + layout.task_indices_offset);

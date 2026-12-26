@@ -106,9 +106,7 @@ build_graph_tasks(const BodyTaskShape *shapes, int32_t task_count, uint64_t work
         task.kernel_ids = shape.kernel_ids;
         task.prefetch = shape.prefetch;
         if (!dummy && task.prefetch.argument_bytes) {
-            const auto tensors = task.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor);
-            if (tensors > MAX_TENSOR_ARGS) return fail(TemplateStatus::MALFORMED, "too many tensor arguments", i);
-            const auto bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors);
+            const auto bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(task.prefetch);
             if (bytes > UINT64_MAX - next.argument_bytes)
                 return fail(TemplateStatus::MALFORMED, "argument copy size overflow", i);
             next.argument_bytes += bytes;
@@ -167,7 +165,7 @@ inline TemplateResult read_graph_tasks(
     GraphExecutionStorageLayout layout{};
     if (!graph_execution_storage_layout(
             recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
+            recorded_graph.edge_count, &layout, GraphArgumentStorage::EXTERNAL_KERNEL_ARGUMENTS
         ))
         return TemplateResult{TemplateStatus::MALFORMED, "the Graph's counts are out of range", -1};
 
@@ -180,6 +178,7 @@ inline TemplateResult read_graph_tasks(
             return TemplateResult{TemplateStatus::MALFORMED, "the body tensor array is out of range", -1};
     }
     std::vector<BodyTaskShape> shapes(n);
+    uint64_t arg_cursor = 0;
     for (int32_t i = 0; i < recorded_graph.task_count; ++i) {
         GraphSubTask source{};
         if (!graph_image_load_element<GraphSubTask>(
@@ -193,20 +192,18 @@ inline TemplateResult read_graph_tasks(
                               attrs.timing_slot()};
         shape.may_defer = source.may_defer != 0;
         shape.phase_anchor = source.phase_anchor != 0;
-        if (source.tensor_count < 0 || source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count < 0 ||
-            source.scalar_count > MAX_SCALAR_ARGS || source.tensor_offset < 0 ||
+        if (!simpler::hbg::kernel_args_fit(source.tensor_count, source.scalar_count) || source.tensor_offset < 0 ||
             source.tensor_offset > recorded_graph.tensor_arg_count ||
-            source.tensor_count > recorded_graph.tensor_arg_count - source.tensor_offset)
+            source.tensor_count > recorded_graph.tensor_arg_count - source.tensor_offset ||
+            source.kernel_args_offset != arg_cursor)
             return TemplateResult{TemplateStatus::MALFORMED, "a body task has invalid argument spans", i};
-        const size_t arguments_offset =
-            layout.arguments_offset + static_cast<size_t>(i) * GRAPH_KERNEL_ARGUMENT_WORDS * sizeof(uint64_t);
-        const size_t tensor_offset =
-            layout.tensors_offset + static_cast<size_t>(source.tensor_offset) * sizeof(simpler::hbg::Tensor);
-        const size_t distance = source.tensor_count == 0 ? 0 : arguments_offset - tensor_offset;
-        if (distance > UINT32_MAX)
-            return TemplateResult{TemplateStatus::MALFORMED, "a body task's argument span is too large", i};
-        shape.prefetch =
-            calendar_argument_prefetch(source.tensor_count, source.scalar_count, static_cast<uint32_t>(distance));
+        if (!source.active_mask.is_empty()) {
+            arg_cursor += simpler::hbg::kernel_vector_bytes(source.tensor_count, source.scalar_count);
+            shape.prefetch = calendar_argument_prefetch(source.tensor_count, source.scalar_count, 0);
+        }
+        if (arg_cursor > recorded_graph.kernel_args_bytes ||
+            (i + 1 == recorded_graph.task_count && arg_cursor != recorded_graph.kernel_args_bytes))
+            return TemplateResult{TemplateStatus::MALFORMED, "inconsistent Graph kernel argument pool", i};
         std::copy_n(source.kernel_id, shape.kernel_ids.size(), shape.kernel_ids.begin());
         if (source.predicate_slot != 0) {
             if (source.predicate_slot > recorded_graph.predicate_count)

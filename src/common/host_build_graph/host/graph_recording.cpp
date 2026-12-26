@@ -22,6 +22,27 @@
 #include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/host/heap_planner.h"
 
+bool GraphRecording::claim_tensors(RecordedSubTask &task, int32_t count) {
+    const auto slots = static_cast<size_t>(count);
+    if (slots > BLOCK_SLOTS) return false;
+    size_t start = static_cast<size_t>(task_tensor_cursor);
+    if (__builtin_expect(start + slots > GRAPH_RECORD_TENSOR_POOL_ELEMS, 0) && slots != 0) {
+        size_t index = std::max(start, GRAPH_RECORD_TENSOR_POOL_ELEMS) - GRAPH_RECORD_TENSOR_POOL_ELEMS;
+        if (index % BLOCK_SLOTS + slots > BLOCK_SLOTS) index += BLOCK_SLOTS - index % BLOCK_SLOTS;
+        if (index / BLOCK_SLOTS == extra_tensor_blocks.size()) {
+            std::unique_ptr<simpler::hbg::Tensor[]> block(new (std::nothrow) simpler::hbg::Tensor[BLOCK_SLOTS]);
+            if (!block) return false;
+            extra_tensor_blocks.push_back(std::move(block));
+        }
+        start = GRAPH_RECORD_TENSOR_POOL_ELEMS + index;
+    }
+    if (start + slots > INT32_MAX) return false;
+    task.tensor_count = count;
+    task.tensor_offset = static_cast<int32_t>(start);
+    task_tensor_cursor = static_cast<int32_t>(start + slots);
+    return true;
+}
+
 namespace {
 
 // Whether a tensor the body derived from boundary parameter `param_index` is one this
@@ -52,45 +73,9 @@ bool graph_recording_init_tensor_map(GraphRecording &recording) {
     return recording.tensor_map.init(CHIP_TENSORMAP_NUM_BUCKETS, GRAPH_RECORD_TENSORMAP_POOL_SIZE, SUB_TASK_MAX_NUM);
 }
 
-// Stand this thread's retained storage up at the cap, so no body it records grows any of
-// it and no recorded task allocates.
-//
-// Capacity kept across recordings is otherwise the high-water mark of the bodies this
-// thread happened to record, and which body a thread gets is decided by one FIFO the
-// recorder pool's workers all wait on (GraphAsyncRecordingState::start notifies one
-// worker; whichever wakes takes the next job). So the assignment is not stable across
-// binds: a thread that recorded a narrow body first extends its slots and reallocates
-// every array the first time a wider one lands on it, on whatever bind that happens to
-// be. Measured on dsv4, whose eight Graphs differ in size, a warm bind still created
-// 1336 of the 1679 `tasks` slots that body needed. Standing everything up at the cap makes a
-// thread's storage independent of the order it saw bodies in.
-//
-// Each bound is a per-task cap times the sub-task cap, so these are the recorded
-// body's own limits rather than a worst case invented here: the tensor pool is one entry
-// per tensor argument (CORE_MAX_TENSOR_ARGS), the two scalar
-// arrays one per scalar argument (CORE_MAX_SCALAR_ARGS), and predicates at
-// most one per task.
-//
-// internal_fanins is the one array left growing, and the reason is the size it grows to
-// rather than the bound it could reach. It has no per-sub-task cap: CHIP_MAX_FANIN
-// bounds a global task's inline fanin, but a sub-task's producers travel in the
-// Graph's own CSR, which the scheduler reads directly, so the only limits are uint16
-// producer indices and each producer being an earlier task of the same body — a structural
-// 1024 x 1023 / 2 edges, 4.2 MB.
-// What decides whether growth costs anything is not that bound but whether a reallocation
-// crosses glibc's mmap threshold, since a freed block below it is reused off the heap
-// without re-faulting (see the entry cited above). A dsv4 body holds ~630 edges, 5 KB, two
-// orders of magnitude under the threshold — so buying 4.2 MB of address space per recorder
-// thread for it would be sizing an array to a worst case, which is the opposite of what
-// the reservations above do. Re-decide this with a measurement if a workload's bodies ever
-// get dense enough to push it past ~128 KB.
-//
-// The tensor pool is 4 MB and the rest ~1.3 MB per recorder thread, next to the 2.17 MB
-// hazard map. Default construction writes each tensor's TaskId invalid sentinel,
-// touching the pool throughout its allocation during recorder stand-up.
-//
-// Returns false when the pool cannot be allocated, which the caller treats like a hazard
-// map it could not stand up.
+// Reserve the inline argument budget for every slot. Wide signatures grow
+// the scalar vectors and borrow additional stable descriptor blocks. Dependency
+// rows use a separate growable array of the actual fanin indices.
 bool graph_recording_reserve_storage(GraphRecording &recording) {
     constexpr size_t kSubTaskCap = static_cast<size_t>(SUB_TASK_MAX_NUM);
     recording.task_tensor_pool.reset(new (std::nothrow) simpler::hbg::Tensor[GRAPH_RECORD_TENSOR_POOL_ELEMS]);
@@ -419,6 +404,7 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
         return std::nullopt;
     }
 
+    uint64_t kernel_args_bytes = 0;
     int32_t total_tensors = 0;
     int32_t total_scalars = 0;
     int32_t total_fanins = 0;
@@ -447,6 +433,11 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
             source.fanin_offset > recorded_fanins || source.fanin_count > recorded_fanins - source.fanin_offset) {
             return std::nullopt;
         }
+        if (!source.active_mask.is_empty()) {
+            const auto bytes = simpler::hbg::kernel_vector_bytes(source.tensor_count, source.scalar_count);
+            if (bytes == 0 || kernel_args_bytes > UINT32_MAX - bytes) return std::nullopt;
+            kernel_args_bytes += bytes;
+        }
         total_tensors += source.tensor_count;
         total_scalars += source.scalar_count;
         total_fanins += source.fanin_count;
@@ -463,6 +454,7 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     recorded_graph.boundary_tensor_count = recording.bound_boundary().params.tensor_count();
     recorded_graph.boundary_scalar_count = recording.bound_boundary().params.scalar_count();
     recorded_graph.tensor_arg_count = total_tensors;
+    recorded_graph.kernel_args_bytes = static_cast<uint32_t>(kernel_args_bytes);
     recorded_graph.scalar_arg_count = total_scalars;
     recorded_graph.predicate_count = predicate_count;
     size_t execution_storage_bytes = 0;
@@ -492,6 +484,10 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
         !graph_layout_section<GraphPredicate>(predicate_count, &image_bytes, &recorded_graph.off_predicates)) {
         return std::nullopt;
     }
+    uint32_t dump_offset = 0;
+    if (!graph_layout_section<uint64_t>(recording.dump_extensions.size(), &image_bytes, &dump_offset)) {
+        return std::nullopt;
+    }
     recorded_graph.total_bytes = static_cast<uint32_t>(image_bytes);
     return recorded_graph;
 }
@@ -509,6 +505,10 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         "a Graph image base must carry the alignment its section offsets assume"
     );
     std::memset(image, 0, recorded_graph.total_bytes);
+    const size_t dump_bytes = recording.dump_extensions.size() * sizeof(uint64_t);
+    if (dump_bytes > recorded_graph.total_bytes) return false;
+    const auto dump_offset = recorded_graph.total_bytes - dump_bytes;
+    if (dump_bytes) std::memcpy(image + dump_offset, recording.dump_extensions.data(), dump_bytes);
     const size_t total_tensors = recorded_graph.tensor_arg_count;
     const size_t total_scalars = recorded_graph.scalar_arg_count;
     const size_t total_fanins = recorded_graph.edge_count;
@@ -527,6 +527,7 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         graph_image_section<GraphScalarInheritance>(image, recorded_graph.off_scalar_inheritance);
     auto *predicates = graph_image_section<GraphPredicate>(image, recorded_graph.off_predicates);
     uint64_t required_heap = 0;
+    uint32_t kernel_cursor = 0;
     size_t tensor_cursor = 0;
     size_t scalar_cursor = 0;
     size_t fanin_cursor = 0;
@@ -599,9 +600,17 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         task.tensor_count = source.tensor_count;
         task.scalar_count = source.scalar_count;
         task.total_output_size = static_cast<int32_t>(source.total_output_size);
+        task.kernel_args_offset = kernel_cursor;
+        if (!source.active_mask.is_empty()) {
+            const auto bytes = simpler::hbg::kernel_vector_bytes(source.tensor_count, source.scalar_count);
+            if (bytes == 0 || bytes > recorded_graph.kernel_args_bytes - kernel_cursor) return false;
+            kernel_cursor += bytes;
+        }
         task.tensor_offset = static_cast<int32_t>(tensor_cursor);
         task.scalar_offset = static_cast<int32_t>(scalar_cursor);
         task.dump_metadata = source.dump_metadata;
+        if (args_dump_extension_layout(task.tensor_count, task.scalar_count).words != 0 && dump_bytes != 0)
+            task.dump_metadata.extension_offset += dump_offset;
         task.predicate_slot = 0;
         if (source.predicate_index >= 0) {
             if (static_cast<size_t>(source.predicate_index) >= recording.predicates.size()) return false;
@@ -637,8 +646,9 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
                 inheritance.inherited() ? 0 : recording.scalars[source.scalar_offset + scalar_index];
         }
     }
-    if (tensor_cursor != total_tensors || scalar_cursor != total_scalars || fanin_cursor != total_fanins ||
-        root_cursor != root_count || predicate_cursor != predicate_count) {
+    if (kernel_cursor != recorded_graph.kernel_args_bytes || tensor_cursor != total_tensors ||
+        scalar_cursor != total_scalars || fanin_cursor != total_fanins || root_cursor != root_count ||
+        predicate_cursor != predicate_count) {
         return false;
     }
     recorded_graph.required_heap = required_heap;
@@ -661,8 +671,7 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
     for (int32_t i = 0; i < boundary_params.tensor_count(); ++i) {
         if (boundary_params.tensor(i).ref().ndims > MAX_TENSOR_DIMS) return false;
     }
-    constexpr size_t header_bytes = offsetof(Graph, off_predicates) + sizeof(Graph::off_predicates);
-    std::memcpy(image, &recorded_graph, header_bytes);
+    std::memcpy(image, &recorded_graph, sizeof(recorded_graph));
     return true;
 }
 

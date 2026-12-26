@@ -74,6 +74,62 @@ protected:
     }
 };
 
+TEST_F(HbgGraphRecordingBoundsTest, WideSubtasksKeepOutputAndRecordAlignedKernelPrefixes) {
+    orch.wide_arguments = true;
+    orch.begin_scope();
+    GraphTaskArgs boundary;
+    boundary.add_scalar(0xDEADull);
+    const auto graph = orch.graph_begin(0x381902, boundary);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    const uint32_t shape[] = {16};
+    TensorCreateInfo output(shape, 1, DataType::FLOAT32);
+    CoreTaskArgs producer;
+    producer.add_output(output);
+    const auto first = orch.submit_task(kernels, producer);
+    ASSERT_EQ(first.size(), 1u);
+    const auto *borrowed = &first.get_ref(0);
+    const int32_t count = 65;
+    for (int i = 0; i < count; ++i) {
+        CoreTaskArgs next;
+        for (int j = 0; j < 511; ++j)
+            next.add_input(*borrowed);
+        next.add_scalar(graph.params->scalar(0));
+#if SIMPLER_DFX
+        next.dump();
+#endif
+        ASSERT_TRUE(orch.submit_task(kernels, next).task_id().is_valid()) << i;
+    }
+    EXPECT_EQ(&first.get_ref(0), borrowed);
+    EXPECT_EQ(first.get_ref(0).shapes[0], shape[0]);
+    const auto *recording = active_graph_recording(&orch);
+    ASSERT_NE(recording, nullptr);
+    const auto layout = graph_layout_image(*recording);
+    ASSERT_TRUE(layout.has_value());
+    std::vector<std::byte> image(layout->total_bytes);
+    ASSERT_TRUE(graph_pack_image(*recording, *layout, image.data()));
+    const auto &header = *reinterpret_cast<const Graph *>(image.data());
+    const auto *tasks = reinterpret_cast<const GraphSubTask *>(image.data() + header.off_sub_tasks);
+    EXPECT_EQ(header.kernel_args_bytes, 64u + 4096u * count);
+    EXPECT_EQ(tasks[0].kernel_args_offset, 0u);
+    EXPECT_EQ(tasks[count].kernel_args_offset, 64u + 4096u * (count - 1));
+    EXPECT_EQ(tasks[count].tensor_offset, 1 + 511 * (count - 1));
+    EXPECT_EQ(tasks[count].scalar_offset, count - 1);
+#if SIMPLER_DFX
+    const auto offset = tasks[count].dump_metadata.extension_offset;
+    ASSERT_GT(offset, tasks[count - 1].dump_metadata.extension_offset);
+    ASSERT_EQ(offset + 25 * sizeof(uint64_t), header.total_bytes);
+    const auto *words = reinterpret_cast<const uint64_t *>(image.data() + offset);
+    EXPECT_EQ(words[15], UINT64_MAX);
+    EXPECT_EQ(words[23], 0u);
+    EXPECT_EQ(static_cast<uint8_t>(words[24]), static_cast<uint8_t>(DataType::UINT64));
+#endif
+    EXPECT_TRUE(orch.graph_end());
+    orch.end_scope();
+}
+
 TEST_F(HbgGraphRecordingBoundsTest, PackedImageIsIndependentOfPreviousBufferContents) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};

@@ -22,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -126,19 +127,22 @@ TEST_F(HbgScratchRetentionTest, OutputLayoutInitializesOnlyCreatedOutputPosition
     args.add_input(input);
     args.add_output(created);
     OutputLayout layout;
-    std::memset(&layout, 0xA5, sizeof(layout));
-    calculate_output_layout(args, layout);
+    constexpr uint64_t poison = 0xA5A5A5A5A5A5A5A5ULL;
+    std::fill_n(layout.offsets.data(), MAX_TENSOR_ARGS, poison);
+    std::fill_n(layout.buffer_sizes.data(), MAX_TENSOR_ARGS, poison);
+    layout.total_output_size = poison;
+    ASSERT_TRUE(calculate_output_layout(args, layout));
     const uint64_t bytes = CHIP_ALIGN_UP(created.buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
     EXPECT_EQ(layout.offsets[1], 0u);
     EXPECT_EQ(layout.offsets[3], bytes);
     EXPECT_EQ(layout.buffer_sizes[1], bytes);
     EXPECT_EQ(layout.buffer_sizes[3], bytes);
     EXPECT_EQ(layout.total_output_size, 2 * bytes);
-    EXPECT_EQ(layout.offsets[0], 0xA5A5A5A5A5A5A5A5ULL);
-    EXPECT_EQ(layout.buffer_sizes[2], 0xA5A5A5A5A5A5A5A5ULL);
+    EXPECT_EQ(layout.offsets[0], poison);
+    EXPECT_EQ(layout.buffer_sizes[2], poison);
     CoreTaskArgs no_outputs;
     no_outputs.add_input(input);
-    calculate_output_layout(no_outputs, layout);
+    ASSERT_TRUE(calculate_output_layout(no_outputs, layout));
     EXPECT_EQ(layout.total_output_size, 0);
 }
 

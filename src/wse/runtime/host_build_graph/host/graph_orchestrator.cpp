@@ -283,7 +283,7 @@ struct PreparedTask {
 };
 
 namespace simpler::hbg {
-void calculate_output_layout(const CoreTaskArgs &args, OutputLayout &layout) {
+bool calculate_output_layout(const CoreTaskArgs &args, OutputLayout &layout) {
     layout.total_output_size = 0;
     for (int32_t i = 0; i < args.tensor_count(); i++) {
         if (args.tag(i) != TensorArgType::OUTPUT) {
@@ -293,6 +293,7 @@ void calculate_output_layout(const CoreTaskArgs &args, OutputLayout &layout) {
         layout.buffer_sizes[i] = CHIP_ALIGN_UP(args.tensor(i).create_info().buffer_size_bytes(), PACKED_OUTPUT_ALIGN);
         layout.total_output_size += layout.buffer_sizes[i];
     }
+    return true;
 }
 }  // namespace simpler::hbg
 
@@ -734,7 +735,7 @@ TaskOutputTensors OrchestratorState::submit_task_with_resource_deps(
 TaskOutputTensors wse::submit_placed_task(
     OrchestratorState *orch, int32_t kernel, const CoreTaskArgs &args, const DepInputs &dependencies
 ) {
-    if (orch->is_fatal() || !require_device_arguments(orch, args)) return {};
+    if (orch->is_fatal() || !require_device_arguments(orch, args) || !orch->accept_core_signature(args)) return {};
 
     // The shared Graph image carries the single SS kernel entry in its first slot.
     const auto active_mask = LaneMask::aic();
@@ -768,7 +769,7 @@ TaskOutputTensors wse::submit_placed_task(
 // bucket; dispatch loop short-circuits to completion. Accepts the same Arg
 // shape as submit_task; scalars are permitted but never consumed.
 TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args) {
-    if (!require_device_arguments(this, args)) return {};
+    if (!require_device_arguments(this, args) || !accept_core_signature(args)) return {};
     auto *orch = this;
 
     if (orch->is_fatal()) {
@@ -804,7 +805,7 @@ TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args)
 }
 
 TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
-    if (!require_device_arguments(this, args)) return {};
+    if (!require_device_arguments(this, args) || !accept_core_signature(args)) return {};
     auto *orch = this;
     // Orchestration API should short-circuit after fatal, but keep this entry
     // robust as a no-op in case a caller reaches it directly.

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "dispatch_payload.h"
+#include "host_build_graph/kernel_argument_layout.h"
 #include "host_build_graph/tensor.h"
 #include "scheduler/wire_types.h"
 #include "scheduler/scheduler_graph.h"
@@ -20,9 +21,9 @@ namespace simpler::percounter {
 inline constexpr CalendarArgumentPrefetch
 calendar_argument_prefetch(uint32_t tensor_count, uint32_t scalar_count, uint32_t tensor_distance) {
     constexpr uint32_t line = CALENDAR_PREFETCH_LINE_BYTES;
-    static_assert(alignof(DispatchPayload) == line && sizeof(simpler::hbg::Tensor) % line == 0);
+    static_assert(sizeof(simpler::hbg::Tensor) % line == 0);
     static_assert(
-        MAX_TENSOR_ARGS * sizeof(simpler::hbg::Tensor) <= UINT16_MAX && sizeof(DispatchPayload) <= UINT16_MAX
+        line == simpler::hbg::KERNEL_ARGUMENT_LINE && sizeof(simpler::hbg::Tensor) == simpler::hbg::KERNEL_TENSOR_STRIDE
     );
     const uint32_t argument_bytes = (tensor_count + scalar_count) * sizeof(uint64_t);
     const uint32_t tensor_bytes = tensor_count * sizeof(simpler::hbg::Tensor);
@@ -35,22 +36,18 @@ calendar_argument_prefetch(uint32_t tensor_count, uint32_t scalar_count, uint32_
 // Validate the kernel argument binding before inserting it in the calendar.
 inline SchedulerGraphResult percounter_prepare_argument_metadata(
     PercounterCounter &counter, const uint64_t *functions, uint32_t mask, uint64_t arguments_address,
-    const DispatchPayload *arguments, uint32_t tensor_count, uint32_t scalar_count
+    int32_t tensor_count, int32_t scalar_count
 ) {
-    if (functions == nullptr || (mask & ~7U) != 0 || tensor_count > MAX_TENSOR_ARGS || scalar_count > MAX_SCALAR_ARGS ||
-        tensor_count + scalar_count > SPMD_LOCAL_CONTEXT_INDEX ||
+    if (functions == nullptr || (mask & ~7U) != 0 || !simpler::hbg::kernel_args_fit(tensor_count, scalar_count) ||
         ((mask != 0 || tensor_count + scalar_count != 0) &&
-         (arguments_address == 0 || arguments_address % alignof(DispatchPayload) != 0 ||
-          arguments_address > UINT64_MAX - sizeof(DispatchPayload))))
+         (arguments_address == 0 || arguments_address % simpler::hbg::KERNEL_ARGUMENT_LINE != 0 ||
+          arguments_address > UINT64_MAX - simpler::hbg::kernel_vector_bytes(tensor_count, scalar_count))))
         return SchedulerGraphResult::INVALID_ARGUMENTS;
     for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
         if ((mask & (1U << lane)) && functions[lane] == 0) return SchedulerGraphResult::INVALID_CALLABLE;
     counter.arguments_address = arguments_address;
-    // An in-packet vector gets its distance from the packed layout.
-    // A separate working vector uses args[0] across address spaces.
-    const uint32_t distance =
-        tensor_count == 0 || !arguments ? 0 : static_cast<uint32_t>(arguments_address - arguments->args[0]);
-    counter.prefetch = calendar_argument_prefetch(tensor_count, scalar_count, distance);
+    // Descriptors can live in a different allocation. The first slot names their actual base.
+    counter.prefetch = calendar_argument_prefetch(tensor_count, scalar_count, 0);
     for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
         counter.function_addresses[lane] = functions[lane];
     return SchedulerGraphResult::OK;

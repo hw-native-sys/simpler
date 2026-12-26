@@ -9,18 +9,24 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-/** Immutable kernel argument vector, shared by every execution of one task. */
-
 #pragma once
-
-#include <cstdint>
-#include <type_traits>
 
 #include "kernel_args.h"
 
-struct alignas(64) DispatchPayload {
-    uint64_t args[MAX_TENSOR_ARGS + MAX_SCALAR_ARGS];
+namespace simpler::percounter {
+
+// A transient view of the run's main vectors, excluding the separately bounded replica tail.
+struct CalendarArgumentPool {
+    uint64_t base;
+    uint64_t bytes;
+
+    uint64_t address(uint32_t line, uint32_t size) const {
+        const uint64_t offset = static_cast<uint64_t>(line) * simpler::hbg::KERNEL_ARGUMENT_LINE;
+        if (size == 0 || base == 0 || base % simpler::hbg::KERNEL_ARGUMENT_LINE != 0 || bytes > UINT64_MAX - base ||
+            offset > bytes || size > bytes - offset)
+            return 0;
+        return base + offset;
+    }
 };
 
-static_assert(sizeof(DispatchPayload) == 384);
-static_assert(std::is_standard_layout_v<DispatchPayload> && std::is_trivially_copyable_v<DispatchPayload>);
+}  // namespace simpler::percounter

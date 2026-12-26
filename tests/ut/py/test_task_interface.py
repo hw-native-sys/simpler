@@ -3185,6 +3185,34 @@ class TestArgDirection:
 
 
 class TestCoreCallable:
+    @pytest.mark.parametrize("tensor_count,scalar_count", [(33, 5), (1, 17), (41, 5), (65, 17), (511, 7673)])
+    def test_variable_directions_round_trip(self, tensor_count, scalar_count):
+        signature = [ArgDirection.IN] * (tensor_count - 1) + [ArgDirection.INOUT] + [ArgDirection.SCALAR] * scalar_count
+        binary = bytes(range(59))
+        core = CoreCallable.build(signature=signature, binary=binary)
+        chip = ChipCallable.build(
+            signature=[], func_name="wide", binary=b"", children=[(3, core), (7, core)], ccu_modules=[b"ccu"]
+        )
+        restored = ChipCallable.from_bytes(ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()))
+        assert restored.ccu_modules == [b"ccu"]
+        for i in range(2):
+            child = restored.child(i)
+            assert child.binary_size == len(binary)
+            assert child.buffer_size() == 64 + len(binary) + len(signature)
+            assert [child.sig(j) for j in range(child.sig_count)] == signature
+
+    @pytest.mark.parametrize(
+        "directions,diagnostic",
+        [
+            ([ArgDirection.IN] * 512, "tensor count 512.*511"),
+            ([ArgDirection.SCALAR] * 8185, "argument count 8185.*8184"),
+        ],
+        ids=["too-many-tensors", "too-many-directions"],
+    )
+    def test_wide_signature_limits(self, directions, diagnostic):
+        with pytest.raises(ValueError, match=diagnostic):
+            CoreCallable.build(signature=directions, binary=b"")
+
     def test_build_and_access(self):
         sig = [ArgDirection.IN, ArgDirection.OUT, ArgDirection.SCALAR]
         binary = b"\x01\x02\x03\x04"
@@ -3286,6 +3314,19 @@ class TestChipCallable:
             binary=binary,
         )
 
+    def test_wide_direction_tail_is_validated_before_use(self):
+        child = self._make_child([ArgDirection.IN] * 65, b"code")
+        chip = ChipCallable.build(signature=[], func_name="wide", binary=b"orch", children=[(1, child)])
+        raw = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
+        with pytest.raises(ValueError, match="invalid CoreCallable"):
+            ChipCallable.from_bytes(raw[:-1])
+        with pytest.raises(ValueError, match="signature direction"):
+            ChipCallable.from_bytes(raw[:-1] + b"\xff")
+        older = bytearray(raw)
+        struct.pack_into("<I", older, 17556, 3)
+        with pytest.raises(ValueError, match="wire version"):
+            ChipCallable.from_bytes(bytes(older))
+
     @pytest.mark.parametrize("child_count", [1025, 1427, ChipCallable.MAX_CHILDREN - 1, ChipCallable.MAX_CHILDREN])
     def test_large_child_count(self, child_count):
         child = self._make_child([], b"\x01")
@@ -3362,7 +3403,7 @@ class TestChipCallable:
         )
         expected_aligns = [16, 256, 64, 4096]
         chip_header_size = 17568
-        core_binary_offset = 192
+        core_binary_offset = 64
         for i, expected_align in enumerate(expected_aligns):
             assert chip.child(i).binary_align == expected_align
             assert chip.child_offset(i) % 16 == 0

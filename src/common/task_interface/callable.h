@@ -11,27 +11,10 @@
 /**
  * Callable - Binary artifact with typed argument signature (host→device serialization format)
  *
- * Two concrete types, both using fixed-size arrays + flexible array member (FAM) storage:
- *
- *   CoreCallable = Callable<void, MaxSig, 0>              — leaf kernel binary
- *   ChipCallable = Callable<CoreCallable, MaxSig, MaxChildren> — orchestration + child kernels
- *
- * CoreCallable includes resolved_addr_ — a platform-resolved dispatch address
- * (binary code addr on onboard, func_ptr on sim) used by AICPU dispatch.
- * Binary data is placed at CALLABLE_ALIGN boundary within storage_ for
- * device-optimal alignment; binary_data() accounts for this automatically.
- *
- * Both types use placement-new via make_callable() factory functions.
- * The returned vector<uint8_t> owns the memory; reinterpret_cast to access.
- *
- * Higher-level callables (L3 HostCallable) are Python-only objects that
- * reference ChipCallable(s) by pointer. At L3+ submit, callables are passed as
- * an opaque uint64 Callable handle (see docs/task-flow.md); they never cross
- * the host-device boundary.
- *
- * Type aliases:
- *   CoreCallable = Callable<void, CORE_MAX_TENSOR_ARGS, 0>       — leaf kernel binary
- *   ChipCallable = Callable<CoreCallable, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_CHILDREN> — orchestration + child kernels
+ * CoreCallable is a kernel header followed by its executable bytes and
+ * one direction byte per signature entry. Its device entry is at a constant
+ * offset from the header, even when the Host cannot read the device object.
+ * ChipCallable holds an orchestration binary and aligned CoreCallable images.
  */
 
 #pragma once
@@ -49,7 +32,7 @@
 #include "ccu_module_package.h"
 #include "core_input_cache_proof.h"
 
-inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION = 3U;
+inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION = 4U;
 inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION_MASK = 0xffffU;
 inline constexpr uint32_t CHIP_CALLABLE_DISABLE_CALENDAR_PGO = 1U << 16;
 
@@ -62,58 +45,32 @@ inline int32_t count_scalar_args(const ArgDirection *signature, int32_t sig_coun
     return scalar_count;
 }
 
-// ============================================================================
-// Forward declaration
-// ============================================================================
-
-template <typename Child, int MaxSig, int MaxChildren>
-struct Callable;
-
-// ============================================================================
-// Static leaf: Callable<void, MaxSig, 0> — FAM, no children
-// ============================================================================
-
-template <int MaxSig>
-struct Callable<void, MaxSig, 0> {
-    ArgDirection signature_[MaxSig];
+struct CoreCallable {
     int32_t sig_count_;
     uint32_t binary_size_;
     uint64_t resolved_addr_;
     uint32_t binary_align_;
-    alignas(8) char storage_[];
+    uint32_t reserved_;
+    CoreInputCacheProof input_cache_proof_;
+    uint8_t storage_[];
 
+    const uint8_t *signature_data() const { return storage_ + binary_size_; }
     ArgDirection sig(int32_t i) const {
-        if (i < 0 || i >= sig_count_) throw std::out_of_range("Callable: sig index out of range");
-        return signature_[i];
+        if (i < 0 || i >= sig_count_) throw std::out_of_range("CoreCallable: sig index out of range");
+        return static_cast<ArgDirection>(signature_data()[i]);
     }
     int32_t sig_count() const { return sig_count_; }
     uint32_t binary_size() const { return binary_size_; }
     uint64_t resolved_addr() const { return resolved_addr_; }
     void set_resolved_addr(uint64_t addr) { resolved_addr_ = addr; }
     uint32_t binary_align() const { return binary_align_; }
-    CoreInputCacheProof input_cache_proof() const {
-        CoreInputCacheProof proof{};
-        if constexpr (MaxSig == CORE_MAX_TENSOR_ARGS) std::memcpy(&proof, storage_, sizeof(proof));
-        return proof;
-    }
-
-    // Binary data is placed at the next CALLABLE_ALIGN boundary after the fixed fields.
-    // storage_ sits between the fixed fields and the aligned binary; binary_data()
-    // skips the padding automatically.
-    const void *binary_data() const { return reinterpret_cast<const char *>(this) + binary_data_offset(); }
-
-    static constexpr size_t binary_data_offset() {
-        // sizeof(), not a manual member-size sum, so compiler padding can't overlap the binary.
-        return (sizeof(Callable<void, MaxSig, 0>) + CALLABLE_ALIGN - 1) & ~(static_cast<size_t>(CALLABLE_ALIGN) - 1);
-    }
+    CoreInputCacheProof input_cache_proof() const { return input_cache_proof_; }
+    const void *binary_data() const { return storage_; }
+    static constexpr size_t binary_data_offset() { return offsetof(CoreCallable, storage_); }
+    size_t buffer_size() const { return binary_data_offset() + binary_size_ + static_cast<size_t>(sig_count_); }
 
 private:
-    Callable() = default;
-
-    template <int MS>
-    friend std::vector<uint8_t> make_callable(
-        const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size, uint32_t binary_align
-    );
+    CoreCallable() = default;
 };
 
 // ============================================================================
@@ -204,7 +161,6 @@ private:
 // Type aliases
 // ============================================================================
 
-using CoreCallable = Callable<void, CORE_MAX_TENSOR_ARGS, 0>;
 using ChipCallable = Callable<CoreCallable, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_CHILDREN>;
 
 // storage_ holds CoreCallable children at offsets padded so each child kernel
@@ -253,15 +209,12 @@ static_assert(offsetof(ChipCallable, ccu_modules_offset_) == 17560, "ChipCallabl
 static_assert(offsetof(ChipCallable, ccu_modules_size_) == 17564, "ChipCallable wire ABI: CCU module size changed");
 static_assert(offsetof(ChipCallable, storage_) == 17568, "ChipCallable wire ABI: storage offset changed");
 static_assert(sizeof(ChipCallable) == 17568, "ChipCallable wire ABI: header size changed");
-static_assert(offsetof(CoreCallable, signature_) == 0, "CoreCallable wire ABI: signature offset changed");
-static_assert(offsetof(CoreCallable, sig_count_) == 128, "CoreCallable wire ABI: sig_count offset changed");
-static_assert(offsetof(CoreCallable, binary_size_) == 132, "CoreCallable wire ABI: binary_size offset changed");
-static_assert(offsetof(CoreCallable, resolved_addr_) == 136, "CoreCallable wire ABI: resolved_addr offset changed");
-static_assert(offsetof(CoreCallable, binary_align_) == 144, "CoreCallable wire ABI: binary_align offset changed");
-static_assert(offsetof(CoreCallable, storage_) == 152, "CoreCallable wire ABI: storage offset changed");
-static_assert(sizeof(CoreCallable) == 152, "CoreCallable wire ABI: header size changed");
-static_assert(CoreCallable::binary_data_offset() == 192, "CoreCallable wire ABI: binary data offset changed");
-static_assert(offsetof(CoreCallable, storage_) + sizeof(CoreInputCacheProof) <= CoreCallable::binary_data_offset());
+static_assert(offsetof(CoreCallable, sig_count_) == 0, "CoreCallable wire ABI: sig_count offset changed");
+static_assert(offsetof(CoreCallable, binary_size_) == 4, "CoreCallable wire ABI: binary_size offset changed");
+static_assert(offsetof(CoreCallable, resolved_addr_) == 8, "CoreCallable wire ABI: resolved_addr offset changed");
+static_assert(offsetof(CoreCallable, binary_align_) == 16, "CoreCallable wire ABI: binary_align offset changed");
+static_assert(offsetof(CoreCallable, input_cache_proof_) == 24, "CoreCallable wire ABI: proof offset changed");
+static_assert(sizeof(CoreCallable) == CALLABLE_ALIGN && CoreCallable::binary_data_offset() == CALLABLE_ALIGN);
 
 inline uint32_t resolve_callable_binary_align(uint32_t requested) {
     if (requested == CALLABLE_BINARY_ALIGN_UNKNOWN) return CALLABLE_BINARY_ALIGN_UNKNOWN;
@@ -291,61 +244,69 @@ inline bool try_compute_aligned_child_offset(
     return true;
 }
 
-// ============================================================================
-// Factory: make_callable for static leaf
-// ============================================================================
-
-template <int MaxSig>
-std::vector<uint8_t> make_callable(
-    const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size, uint32_t binary_align
-) {
-    if (sig_count < 0 || sig_count > MaxSig) {
+inline void validate_core_signature_size(int32_t count) {
+    if (count < 0 || count > CORE_SIGNATURE_LIMIT) {
         throw std::invalid_argument(
-            "make_callable: requested tensor count " + std::to_string(sig_count) + " exceeds supported tensor count " +
-            std::to_string(MaxSig)
+            "CoreCallable requested argument count " + std::to_string(count) + " is outside supported range [0, " +
+            std::to_string(CORE_SIGNATURE_LIMIT) + "]"
         );
     }
+}
+
+template <typename T>
+inline void validate_core_signature(const T *signature, int32_t count) {
+    int32_t tensors = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t direction = static_cast<int32_t>(signature[i]);
+        if (direction < static_cast<int32_t>(ArgDirection::SCALAR) ||
+            direction > static_cast<int32_t>(ArgDirection::INOUT))
+            throw std::invalid_argument("invalid CoreCallable signature direction");
+        if (direction != static_cast<int32_t>(ArgDirection::SCALAR)) ++tensors;
+    }
+    if (tensors > CORE_SIGNATURE_TENSOR_LIMIT)
+        throw std::invalid_argument(
+            "CoreCallable requested tensor count " + std::to_string(tensors) + " exceeds supported tensor count " +
+            std::to_string(CORE_SIGNATURE_TENSOR_LIMIT)
+        );
+}
+
+inline std::vector<uint8_t> make_core_callable(
+    const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size,
+    uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN
+) {
+    validate_core_signature_size(sig_count);
     if (sig_count > 0 && sig == nullptr)
-        throw std::invalid_argument("make_callable: sig is required when sig_count > 0");
+        throw std::invalid_argument("make_core_callable: sig is required when sig_count > 0");
     if (binary_size > 0 && binary == nullptr)
-        throw std::invalid_argument("make_callable: binary is required when binary_size > 0");
+        throw std::invalid_argument("make_core_callable: binary is required when binary_size > 0");
+    validate_core_signature(sig, sig_count);
     const uint32_t resolved_align = resolve_callable_binary_align(binary_align);
 
     CoreInputCacheProof proof{};
-    if constexpr (MaxSig == CORE_MAX_TENSOR_ARGS) {
-        if (binary != nullptr && binary_size > sizeof(proof)) {
-            const uint32_t text_size = binary_size - sizeof(proof);
-            std::memcpy(&proof, static_cast<const uint8_t *>(binary) + text_size, sizeof(proof));
-            if (core_input_cache_proof_matches_text(proof, binary, text_size)) {
-                binary_size = text_size;
-            } else {
-                proof = {};
-            }
+    if (binary_size > sizeof(proof)) {
+        const uint32_t text_size = binary_size - sizeof(proof);
+        std::memcpy(&proof, static_cast<const uint8_t *>(binary) + text_size, sizeof(proof));
+        if (core_input_cache_proof_matches_text(proof, binary, text_size)) {
+            binary_size = text_size;
+        } else {
+            proof = {};
         }
     }
-    using T = Callable<void, MaxSig, 0>;
-    size_t aligned_header = T::binary_data_offset();
-    size_t total_size = aligned_header + binary_size;
-    std::vector<uint8_t> buf(total_size, 0);
 
-    T *obj = reinterpret_cast<T *>(buf.data());
-    for (int32_t i = 0; i < sig_count; ++i) {
-        obj->signature_[i] = sig[i];
-    }
+    const size_t total_size = CoreCallable::binary_data_offset() + binary_size + static_cast<size_t>(sig_count);
+    if (total_size > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument("CoreCallable size exceeds wire size limit");
+    std::vector<uint8_t> buf(total_size, 0);
+    auto *obj = reinterpret_cast<CoreCallable *>(buf.data());
     obj->sig_count_ = sig_count;
     obj->binary_size_ = binary_size;
-    obj->resolved_addr_ = 0;
     obj->binary_align_ = resolved_align;
-    if constexpr (MaxSig == CORE_MAX_TENSOR_ARGS) std::memcpy(obj->storage_, &proof, sizeof(proof));
-    if (binary_size > 0) std::memcpy(buf.data() + aligned_header, binary, binary_size);
-
+    obj->input_cache_proof_ = proof;
+    if (binary_size > 0) std::memcpy(obj->storage_, binary, binary_size);
+    for (int32_t i = 0; i < sig_count; ++i) {
+        obj->storage_[binary_size + i] = static_cast<uint8_t>(sig[i]);
+    }
     return buf;
-}
-
-template <int MaxSig>
-std::vector<uint8_t>
-make_callable(const ArgDirection *sig, int32_t sig_count, const void *binary, uint32_t binary_size) {
-    return make_callable<MaxSig>(sig, sig_count, binary, binary_size, CALLABLE_BINARY_ALIGN_UNKNOWN);
 }
 
 // ============================================================================
@@ -513,11 +474,11 @@ inline void validate_chip_callable_buffer(const void *raw, size_t size) {
             ) ||
             offset != expected_offset)
             throw std::invalid_argument("invalid ChipCallable child alignment");
-        if (child.sig_count_ < 0 || child.sig_count_ > CORE_MAX_TENSOR_ARGS ||
-            child.binary_size_ > storage_size - offset - CoreCallable::binary_data_offset())
+        validate_core_signature_size(child.sig_count_);
+        if (child.buffer_size() > storage_size - offset || child.reserved_ != 0)
             throw std::invalid_argument("invalid CoreCallable header fields");
-        validate_signature(child.signature_, child.sig_count_);
-        end = offset + CoreCallable::binary_data_offset() + child.binary_size_;
+        validate_core_signature(child.signature_data(), child.sig_count_);
+        end = offset + child.buffer_size();
     }
     if (callable->ccu_modules_size_ != 0) {
         if (callable->ccu_modules_offset_ != end || callable->ccu_modules_offset_ > storage_size ||

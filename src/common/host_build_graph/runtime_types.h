@@ -238,9 +238,15 @@ enum class TaskKind : uint8_t {
 struct OutputLayout {
     // Only OUTPUT positions are written and read. Avoid clearing two full
     // arrays for every submission, including tasks without created outputs.
-    uint64_t offsets[MAX_TENSOR_ARGS];
-    uint64_t buffer_sizes[MAX_TENSOR_ARGS];
+    simpler::hbg::ArgumentColumn<uint64_t, MAX_TENSOR_ARGS> offsets;
+    simpler::hbg::ArgumentColumn<uint64_t, MAX_TENSOR_ARGS> buffer_sizes;
     uint64_t total_output_size = 0;
+
+    bool prepare(int32_t tensor_count) {
+        total_output_size = 0;
+        return tensor_count <= MAX_TENSOR_ARGS ||
+               (offsets.reserve(0, tensor_count) && buffer_sizes.reserve(0, tensor_count));
+    }
 };
 
 // =============================================================================
@@ -271,6 +277,9 @@ struct alignas(64) TaskDescriptor {
     // Per-slot kernel IDs (INVALID_KERNEL_ID = inactive)
     int32_t kernel_id[SUBTASK_SLOT_COUNT];
 
+    // Calendar tasks name a 64-byte line in the run's GM argument pool.
+    uint32_t kernel_args_line;
+
     // Packed output buffer (all outputs packed into single contiguous buffer)
     void *packed_buffer_base;  // Start of packed buffer in GM Heap
     void *packed_buffer_end;   // End of packed buffer (for heap reclamation)
@@ -282,6 +291,7 @@ struct alignas(64) TaskDescriptor {
     // is shared. Carved out of the pad below, so the descriptor's size and
     // `packed_buffer_base` offset are unchanged.
     uint32_t graph_image_offset;
+    uint32_t kernel_args_bytes;  // One Kernel vector or the entire Graph invocation.
 
     // Calendar Graphs keep execution storage separate from their packed outputs.
     uint64_t graph_execution_address;
@@ -294,8 +304,7 @@ struct alignas(64) TaskDescriptor {
     const TaskPayload &to_payload() const;
 };
 
-// A 4-byte alignment pad follows kernel_id[3]; the scheduler and shared-memory
-// ABI depend on the descriptor size and packed_buffer_base offset staying fixed.
+static_assert(offsetof(TaskDescriptor, kernel_args_line) == 20 && offsetof(TaskDescriptor, kernel_args_bytes) == 44);
 static_assert(sizeof(TaskDescriptor) == 64, "TaskDescriptor size is part of the shared-memory ABI");
 static_assert(offsetof(TaskDescriptor, packed_buffer_base) == 24, "packed_buffer_base offset must be unchanged");
 static_assert(
@@ -493,7 +502,8 @@ struct TaskPayload {
      * @param result  Materialized output tensors (from TensorCreateInfo path)
      */
     void init(
-        const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, const OutputLayout &layout
+        const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, const OutputLayout &layout,
+        [[maybe_unused]] std::vector<uint64_t> *dump_extensions = nullptr
     ) {
         tensor_count = args.tensor_count();
         scalar_count = args.scalar_count();
@@ -532,9 +542,7 @@ struct TaskPayload {
         predicate = DispatchPredicate{};
         dump_metadata = {};
 #if SIMPLER_DFX
-        dump_metadata.dump_arg_mask = args.dump_arg_mask();
-        dump_metadata.dump_arg_flags = args.dump_arg_index_ambiguous_mask();
-        memcpy(dump_metadata.scalar_dtypes, args.scalar_dtypes(), args.scalar_count() * sizeof(uint8_t));
+        args.dump_selection().snapshot(dump_metadata, tensor_count, scalar_count, dump_extensions);
 #endif
 
         reset_execution_state();

@@ -317,19 +317,17 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     (void)percounter_report_graph_prepare_error(progress, header);
 }
 
-// RTS has already relocated ordinary vectors. Only Graph shells, ArgsDump
-// references and packets beyond the RTS table limit need device binding.
+// The RTS packet base becomes known at launch. Bind its descriptor addresses directly into the final pool.
 static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::PercounterControl *control) {
     using namespace simpler::percounter;
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
     const bool direct = runtime->dev.image_section.bytes != 0 && runtime->dev.host_total_tasks > 0;
-    const bool relocated = control->argument_base_field != 0;
-    if (header == nullptr) return !direct && !relocated;
+    if (!direct) return control->argument_base_field == 0;
+    if (header == nullptr || control->argument_base_field != reinterpret_cast<uint64_t>(&header->tasks.initial_storage))
+        return false;
     cache_invalidate_range(header, sizeof(*header));
     const auto *tasks = header->tasks.initial_storage;
-    if (tasks == nullptr) return !direct && !relocated;
-    if (relocated && control->argument_base_field != reinterpret_cast<uint64_t>(&header->tasks.initial_storage))
-        return false;
+    if (!tasks) return false;
     const uint64_t count = control->graph_storage_count;
     const uint64_t calendar = runtime->dev.scheduler_bootstrap.packet_calendar_offset;
     const uint64_t bytes = calendar ? calendar : runtime->dev.sm_image_bytes;
@@ -338,13 +336,23 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
         count > (bytes - sizeof(*header)) / sizeof(*tasks) ||
         control->graph_storage_address != reinterpret_cast<uint64_t>(header + 1))
         return false;
-    if (relocated && !control->graph_invocation_count && !control->args_dump_offset) return true;
-    auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
+    const auto pool = calendar_argument_pool(*control);
+    if (!pool.base) return false;
+    auto *shells = reinterpret_cast<ChipTaskStorage *>(header + 1);
     cache_invalidate_range(tasks, bytes - sizeof(*header));
+    uint64_t cursor = 0;
     for (uint64_t i = 0; i < count; ++i) {
-        if (!relocated || tasks[i].slot.task_kind == TaskKind::GRAPH) {
-            if (!bind_calendar_launch_arguments(bindings[i], tasks[i])) return false;
-            if (relocated) cache_flush_range(&bindings[i], sizeof(bindings[i].graph));
+        const auto &source = tasks[i];
+        if (uint64_t{source.task.kernel_args_line} * simpler::hbg::KERNEL_ARGUMENT_LINE != cursor ||
+            source.task.kernel_args_bytes > pool.bytes - cursor)
+            return false;
+        cursor += source.task.kernel_args_bytes;
+        if (source.slot.task_kind == TaskKind::GRAPH) {
+            if (!control->graph_invocation_count) return false;
+            bind_calendar_graph_shell(shells[i], source);
+            cache_flush_range(shells + i, sizeof(ChipTaskStorage));
+        } else if (!source.slot.active_mask.is_empty() && !bind_calendar_launch_arguments(pool, source)) {
+            return false;
         }
         if (control->args_dump_offset && !bind_calendar_args_dump_child(
                                              percounter_region<void>(control, control->args_dump_offset), i, tasks[i],
@@ -352,7 +360,8 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
                                          ))
             return false;
     }
-    if (!relocated) cache_flush_range(bindings, count * sizeof(*bindings));
+    if (cursor != pool.bytes) return false;
+    if (cursor) cache_flush_range(reinterpret_cast<void *>(pool.base), cursor);
     wmb();
     return true;
 }

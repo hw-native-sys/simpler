@@ -113,10 +113,11 @@ struct GraphSubTask {
     // that count's type.
     int32_t tensor_offset;
     int32_t scalar_offset;
+    uint32_t kernel_args_offset;  // Byte offset within the invocation's kernel argument range.
     ArgsDumpTaskMetadata dump_metadata;
 };
 
-inline constexpr uint64_t GRAPH_IMAGE_OBJECT_MAGIC = 0x4752415048455844ULL;
+inline constexpr uint64_t GRAPH_IMAGE_OBJECT_MAGIC = 0x4752415048455845ULL;
 
 // Every Graph object is [GraphImageHeader][Graph image], aligned to
 // this and padded to a multiple of it. A Graph section is reached as an offset
@@ -206,6 +207,7 @@ struct Graph {
     uint32_t off_scalars;
     uint32_t off_scalar_inheritance;
     uint32_t off_predicates;
+    uint32_t kernel_args_bytes;
 };
 
 static_assert(std::is_trivially_copyable_v<GraphScalarInheritance>);
@@ -217,6 +219,8 @@ static_assert(std::is_standard_layout_v<GraphSubTask>);
 // padding of every sub-task visible in changes to the wire layout.
 static_assert(sizeof(GraphSubTask) == 80, "a GraphSubTask field changed the wire layout");
 static_assert(offsetof(GraphSubTask, active_mask) == 12);
+static_assert(offsetof(GraphSubTask, kernel_args_offset) == 44 && offsetof(GraphSubTask, dump_metadata) == 48);
+static_assert(sizeof(Graph) == 104 && offsetof(Graph, kernel_args_bytes) == 100);
 static_assert(std::is_trivially_copyable_v<GraphPredicate>);
 static_assert(std::is_standard_layout_v<GraphPredicate>);
 static_assert(std::is_trivially_copyable_v<Graph>);

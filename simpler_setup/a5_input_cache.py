@@ -28,10 +28,10 @@ _ELF_FLAGS = {"aiv": 0x990000, "aic": 0x9A0000}
 _CORE_MASK = {"aiv": 2, "aic": 1}
 _LINE = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8}|[0-9a-f]{16})\s+(\S+)(.*)$", re.MULTILINE)
 _MASK = (1 << 64) - 1
-# A5 host_build_graph/kernel_args.h, intrinsic.h and TensorData. Descriptor loads
-# require min_tensor_count at bind, even when there are no Scalar data accesses.
-_MAX_TENSORS = 32
-_CONTEXT_SIZES = {48: 8, 49: 48}
+# A5 HBG encodes the prefetch spans in 16-bit byte counts. A descriptor
+# access must also fit HCP1's one-byte min_tensor_count.
+_MAX_ARGUMENT_BYTES = (1 << 16) - 64
+_MAX_PROVEN_TENSORS = 255
 
 
 class _Unproven(ValueError):
@@ -135,7 +135,7 @@ def _add(left: _Value, right: _Value) -> _Value:
     if isinstance(right, int):
         if isinstance(left, int):
             return (left + right) & _MASK
-        if isinstance(left, _Address) and left.kind in ("args", "stack", "slot", "context", "data", "start", "pc"):
+        if isinstance(left, _Address) and left.kind in ("args", "stack", "slot", "data", "start", "pc"):
             offset = left.offset + right
             if -(1 << 31) <= offset <= (1 << 32) - 1:
                 return replace(left, offset=offset)
@@ -313,17 +313,14 @@ class _Verifier:
         pos = addr.offset
         if addr.kind == "stack" and -32768 <= pos and pos + width <= 0:
             return self.spill(state, pos, width, store, value)
-        if state.wrote_gm and addr.kind in ("args", "slot", "context"):
+        if state.wrote_gm and addr.kind in ("args", "slot"):
             # A GM store through an alias could have changed a descriptor or
             # an args[] slot. Its previous pointer provenance is no longer valid.
             raise _Unproven("metadata loaded after a possible aliasing GM write")
-        if addr.kind == "args" and not store and 0 <= pos and pos + width <= 400:
+        if addr.kind == "args" and not store and 0 <= pos and pos + width <= _MAX_ARGUMENT_BYTES:
             slot = pos // 8
-            if width == 8 and pos % 8 == 0:
-                if slot < _MAX_TENSORS:
-                    return _Address("slot", slot)
-                if slot in _CONTEXT_SIZES:
-                    return _Address("context", slot)
+            if width == 8 and pos % 8 == 0 and slot < _MAX_PROVEN_TENSORS:
+                return _Address("slot", slot)
             return None
         if addr.kind == "slot" and not store and 0 <= pos and pos + width <= 96:
             self.min_tensors = max(self.min_tensors, addr.slot + 1)
@@ -331,8 +328,6 @@ class _Verifier:
                 return _Address("data", addr.slot)
             if width == 8 and pos == 24:
                 return _Address("start", addr.slot, scale=1)
-            return None
-        if addr.kind == "context" and not store and 0 <= pos and pos + width <= _CONTEXT_SIZES[addr.slot]:
             return None
         if not _business(addr) or (store and not isinstance(value, int) and value != _INDIRECT):
             raise _Unproven("escaped or writable metadata")

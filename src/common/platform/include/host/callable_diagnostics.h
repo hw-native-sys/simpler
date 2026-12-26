@@ -57,6 +57,6 @@ inline void log_callable_image(
             text_offset, child.binary_align(), child.resolved_addr(), child.resolved_addr() + child.binary_size(),
             child.binary_size(), code_hash
         );
-        previous_end = text_offset + child.binary_size();
+        previous_end = child_offset + child.buffer_size();
     }
 }

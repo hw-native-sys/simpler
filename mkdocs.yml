@@ -137,6 +137,7 @@ nav:
       - A5 HBG Calendar 的 Graph 全展开设计: zh-cn/design/a5-hbg-calendar-graph-expansion.md
       - A5 HBG AICPU 按实例领取并展开整张 Graph: zh-cn/design/a5-hbg-graph-invocation-ownership.md
       - A5 HBG 顶层与 Graph 日历直接展开: zh-cn/design/a5-hbg-calendar-direct-assembly.md
+      - A5 HBG 单个 Core Task 的变长参数下发设计: zh-cn/design/a5-hbg-variable-kernel-arguments.md
       - WSE Auto Scope 阶段一的通信 Task 与 3D SRAM 管理: zh-cn/design/wse/wse-hbg-write-notify.md
       - Local Host DDR access: design/a5-host-ddr.md
       - Run completion fences: design/run-completion-fence.md

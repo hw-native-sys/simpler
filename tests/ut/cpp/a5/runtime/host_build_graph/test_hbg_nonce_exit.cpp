@@ -35,6 +35,8 @@
 
 void aicore_execute(Runtime *runtime, int block_idx, CoreType core_type);
 
+#include "calendar_test_arguments.h"
+
 namespace {
 alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
 alignas(64) std::array<uint8_t, PLATFORM_SSBUF_SIZE> ssbuf{};
@@ -213,7 +215,7 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
     }
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    TestKernelArguments arguments{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
@@ -316,7 +318,7 @@ void check_calendar_handshake_exit(
     }
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    TestKernelArguments arguments{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
@@ -436,7 +438,7 @@ void check_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_
     calendar.lanes[worker_id].business_end = 1;
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    TestKernelArguments arguments{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
@@ -589,7 +591,7 @@ void check_calendar_oneshot_exit(int worker_id, CoreType type, bool assigned) {
     }
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    TestKernelArguments arguments{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
@@ -695,7 +697,7 @@ void check_monotonic_replay_without_gate_clear(int worker_id, CoreType type) {
     calendar.lanes[worker_id].business_end = 1;
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    TestKernelArguments arguments{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };

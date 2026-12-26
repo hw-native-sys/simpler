@@ -156,7 +156,9 @@ chip_dev + offsetof(ChipCallable, storage_) + child_offset(i) + CoreCallable::bi
 - `chip_dev` — aligned at upload to `max(CALLABLE_ALIGN, max_i child.binary_align())`
   (over-allocating when a child requires alignment stricter than `CALLABLE_ALIGN`).
 - `offsetof(ChipCallable, storage_)` — aligned to `CALLABLE_CHILD_ALIGN` (`16`), currently `17568`.
-- `CoreCallable::binary_data_offset()` — rounds up to `CALLABLE_ALIGN` (`64`), currently `192`.
+- `CoreCallable::binary_data_offset()` — the fixed 64-byte child header.
+  The variable-length direction table follows the executable bytes. Its
+  length affects placement of the next child only.
 - `child_offset(i)` — padded per child in `make_callable` so that
   `offsetof(ChipCallable, storage_) + child_offset(i) + CoreCallable::binary_data_offset()`
   is a multiple of the child's effective alignment,

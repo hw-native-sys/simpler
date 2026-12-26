@@ -29,8 +29,7 @@ struct CcuCallableArtifacts {
     static CcuCallableArtifacts capture(const ChipCallable &callable) {
         size_t storage_size = callable.binary_size();
         for (int32_t i = 0; i < callable.child_count(); ++i) {
-            const size_t child_size =
-                CoreCallable::binary_data_offset() + static_cast<size_t>(callable.child(i).binary_size());
+            const size_t child_size = callable.child(i).buffer_size();
             const size_t child_end = static_cast<size_t>(callable.child_offset(i)) + child_size;
             if (child_end > storage_size) storage_size = child_end;
         }

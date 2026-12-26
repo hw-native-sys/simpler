@@ -220,7 +220,7 @@ struct CalendarGraphWriter {
         const auto done =
             counter.completion_notify_address ? a5_soc_sram_add_address(counter.completion_notify_address) : 0;
         const auto word = calendar_argument_prefetch_word(prefetch);
-        const uint64_t copy_bytes = prefetch.tensor_bytes + sizeof(DispatchPayload);
+        const uint64_t copy_bytes = calendar_argument_copy_bytes(prefetch);
         prefetch.tensor_distance = prefetch.tensor_bytes;
         const auto copy_word = calendar_argument_prefetch_word(prefetch);
         for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {

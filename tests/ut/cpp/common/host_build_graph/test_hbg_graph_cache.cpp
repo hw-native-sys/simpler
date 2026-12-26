@@ -343,9 +343,7 @@ TEST_F(GraphConfigRegistryTest, ClearingStartsANewBindNamespace) {
 // public there however Arg hides their names -- so tags_, tensors_ and scalars_ would be
 // readable raw, each without the array that qualifies it.
 static_assert(
-    !std::is_convertible_v<
-        const CoreTaskArgs *,
-        const TaskArgsTpl<TensorRef, uint64_t, MAX_TENSOR_ARGS, MAX_SCALAR_ARGS, TensorArgType> *>,
+    !std::is_convertible_v<const CoreTaskArgs *, const simpler::hbg::CoreArgumentStorage *>,
     "Arg must not be convertible to its storage base"
 );
 

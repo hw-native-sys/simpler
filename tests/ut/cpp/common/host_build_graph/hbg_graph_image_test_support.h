@@ -178,6 +178,10 @@ std::vector<std::byte> make_test_graph_image(
     recorded_graph.graph_key = graph_key;
     recorded_graph.required_heap = 128;
     recorded_graph.task_count = 2;
+    for (auto &task : tasks) {
+        task.kernel_args_offset = recorded_graph.kernel_args_bytes;
+        if (!task.active_mask.is_empty()) recorded_graph.kernel_args_bytes += 64;
+    }
     recorded_graph.edge_count = 1;
     recorded_graph.root_count = 1;
     recorded_graph.boundary_tensor_count = boundary_variant == TestBoundary::WITH_TENSOR ? 1 : 0;
@@ -301,7 +305,7 @@ public:
         const auto *recorded_graph = reinterpret_cast<const Graph *>(graph_image.data());
         heap_bytes_ = static_cast<size_t>(recorded_graph->required_heap);
         size_t execution_bytes = recorded_graph->execution_storage_bytes;
-        if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS) {
+        if (argument_storage != GraphArgumentStorage::SCALARS) {
             GraphExecutionStorageLayout layout{};
             always_assert(graph_execution_storage_layout(
                 recorded_graph->task_count, recorded_graph->tensor_arg_count, recorded_graph->scalar_arg_count,
@@ -312,10 +316,11 @@ public:
         storage_ = std::make_unique<AlignedStorage>(heap_bytes_ + execution_bytes, fill);
         storage_entry_.task.packed_buffer_base = base();
         storage_entry_.task.packed_buffer_end = end();
-        if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS) {
+        if (argument_storage != GraphArgumentStorage::SCALARS) {
             storage_entry_.task.packed_buffer_end = execution();
             storage_entry_.task.graph_execution_address = reinterpret_cast<uint64_t>(execution());
             storage_entry_.task.graph_execution_bytes = execution_bytes;
+            storage_entry_.task.kernel_args_bytes = recorded_graph->kernel_args_bytes;
         }
         storage_entry_.slot.task_kind = TaskKind::GRAPH;
         storage_entry_.payload.bind_regions(boundary_tensors_.data(), boundary_scalars_.data(), nullptr);

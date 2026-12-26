@@ -586,6 +586,7 @@ bool bind_recorded_graphs(
             LOG_ERROR("host-orch: invalid Graph execution storage");
             return false;
         }
+        task.kernel_args_bytes = recorded_graph->kernel_args_bytes;
         task.graph_execution_address = storage_addr;
         task.graph_execution_bytes = storage_end - storage_addr;
         // Protocol source capture names the original Graph by its section
@@ -786,9 +787,10 @@ int create_scheduler_state(
         }
         if (!plan.launch_image && !inline_dispatch_task && (payload.tensor_count || payload.scalar_count)) {
             const auto tensors = static_cast<uint32_t>(payload.tensor_count);
-            if (tensors > MAX_TENSOR_ARGS) return PTO_RUNTIME_ERR_INTERNAL;
+            if (!simpler::hbg::kernel_args_fit(payload.tensor_count, payload.scalar_count))
+                return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
             const auto bytes = (simpler::percounter::CALENDAR_DISPATCH_REPLICAS - 1) *
-                               simpler::percounter::calendar_argument_copy_bytes(tensors);
+                               simpler::percounter::calendar_argument_copy_bytes(tensors, payload.scalar_count);
             if (bytes > UINT64_MAX - lookup.argument_bytes) return PTO_RUNTIME_ERR_INTERNAL;
             lookup.argument_bytes += bytes;
         }
@@ -818,7 +820,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
     // Graph shells remain indexed by their original task id.
-    const uint64_t slots = plan.packet_arguments() && !plan.packet.has_graph ? 0 : total_tasks;
+    const uint64_t slots = plan.arguments.has_graph ? total_tasks : 0;
     const uint64_t working_bytes = plan.launch_image ? simpler::percounter::calendar_working_bytes(slots) : image_bytes;
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
@@ -945,6 +947,7 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    orchestrator.wide_arguments = true;
     // Initialize the host SM header (ring flow control) so submit_task can run.
     SharedMemoryHandle host_sm_handle;
     if (!host_sm_handle.init(host_sm, sm_size, task_capacity)) {
@@ -1137,11 +1140,13 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.fanin_pool_cursor),
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
+        !orch_state.argument_blocks.empty(),
     };
+    if (!orchestrator.finalize_argument_mirror(plan.expanded_mirror, host_sm, sm_size))
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     plan.launch_image = nt != 0 && api->launch_owns_execution_image();
-    plan.device_segments = task_image::layout(
-        static_cast<const char *>(host_sm), task_capacity, bind_usage, plan.launch_image ? &plan.packet : nullptr
-    );
+    plan.device_segments =
+        task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage, &plan.arguments);
     const uint64_t image_bytes = plan.device_segments.end;
     runtime->dev.sm_image_bytes = image_bytes;
 
@@ -1168,6 +1173,7 @@ int32_t run_host_orchestration(
     plan.heap_bytes = heap_bytes;
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
+    plan.dump_extensions = std::move(orchestrator.dump_extensions);
     plan.indirect_inputs = std::move(orchestrator.indirect_inputs);
     plan.phase_anchors = std::move(orchestrator.phase_anchors);
     plan.calendar_contract = std::move(orchestrator.calendar);
@@ -1256,7 +1262,8 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
 
     LOG_INFO("Registering %d kernel(s) in register_callable_impl", callable->child_count());
     if (upload_and_collect_child_addrs(
-            callable, api, &out->kernel_addrs, &out->chip_buffer_dev, &out->chip_buffer_hash, &out->aicore_image_hash
+            callable, api, &out->kernel_addrs, &out->chip_buffer_dev, &out->chip_buffer_hash, &out->aicore_image_hash,
+            CORE_SIGNATURE_LIMIT
         ) != 0) {
         LOG_ERROR("Failed to upload ChipCallable buffer");
         return PTO_RUNTIME_ERR_INTERNAL;

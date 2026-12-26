@@ -15,7 +15,6 @@
 #include <type_traits>
 
 #include "../utils/fnv1a_64.h"
-#include "arg_direction.h"
 
 enum class CoreInputCacheMode : uint8_t { UNKNOWN = 0, NO_CACHED_READS = 1, SCALAR_RANGES = 2 };
 
@@ -34,7 +33,7 @@ inline constexpr uint8_t CORE_INPUT_CACHE_AIV = 2;
 inline constexpr uint8_t CORE_INPUT_CACHE_BOTH = CORE_INPUT_CACHE_AIC | CORE_INPUT_CACHE_AIV;
 
 // The compiler appends this footer to an extracted A5 image. CoreCallable packing moves
-// it into the aligned child header, outside the executable image. Legacy headers contain zeroes.
+// it into the aligned child header, outside the executable image.
 struct CoreInputCacheProof {
     uint32_t magic;
     CoreInputCacheMode mode;
@@ -60,8 +59,8 @@ inline uint64_t core_input_cache_proof_digest(const CoreInputCacheProof &proof, 
 
 inline bool core_input_cache_proof_matches_text(const CoreInputCacheProof &proof, const void *text, size_t size) {
     if (proof.magic != CORE_INPUT_CACHE_PROOF_MAGIC || proof.core_mask == 0 ||
-        proof.core_mask > CORE_INPUT_CACHE_BOTH || proof.min_tensor_count > CORE_MAX_TENSOR_ARGS ||
-        proof.range_count > CORE_INPUT_CACHE_MAX_RANGES || size == 0 || text == nullptr)
+        proof.core_mask > CORE_INPUT_CACHE_BOTH || proof.range_count > CORE_INPUT_CACHE_MAX_RANGES || size == 0 ||
+        text == nullptr)
         return false;
     const auto expected_mode =
         proof.range_count == 0 ? CoreInputCacheMode::NO_CACHED_READS : CoreInputCacheMode::SCALAR_RANGES;

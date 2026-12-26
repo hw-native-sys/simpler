@@ -285,6 +285,124 @@ bool append_fanin_or_fail(
 }
 }  // namespace simpler::hbg
 
+namespace {
+sm_layout::ExpandedMirror make_argument_block(size_t bytes) {
+    return sm_layout::ExpandedMirror(
+        static_cast<std::byte *>(::operator new(bytes, std::align_val_t{CHIP_ALIGN_SIZE}, std::nothrow))
+    );
+}
+
+}  // namespace
+
+// The block owns its own relative-pointer anchor. The task slot can be
+// farther than INT32_MAX from it and accesses it via image_arguments.
+bool OrchestratorState::claim_argument_regions(TaskPayload &payload, int32_t tensors, int32_t scalars) {
+    constexpr size_t line_slots = ARG_POOL_ALIGN / sizeof(uint64_t);
+    const uint64_t capacity = task_allocator.capacity();
+    const auto scalar_span = CHIP_ALIGN_UP(static_cast<uint64_t>(scalars), line_slots);
+    const auto tensor_end = static_cast<uint64_t>(tensor_pool_cursor) + tensors;
+    const auto scalar_end = static_cast<uint64_t>(scalar_pool_cursor) + scalar_span;
+    debug_assert(static_cast<uint64_t>(fanin_pool_cursor) + CHIP_MAX_FANIN <= capacity * CHIP_MAX_FANIN);
+    if (__builtin_expect(tensor_end <= capacity * MAX_TENSOR_ARGS && scalar_end <= capacity * MAX_SCALAR_ARGS, 1)) {
+        payload.bind_regions(
+            tensor_pool + tensor_pool_cursor, scalar_pool + scalar_pool_cursor, fanin_pool + fanin_pool_cursor
+        );
+    } else {
+        const sm_layout::BindUsage usage{0, 0, tensor_end, scalar_end, true};
+        const auto extent = sm_layout::segment_offsets(sm_layout::host_argument_extents(capacity, usage));
+        if (!wide_arguments || extent.end > static_cast<uint64_t>(INT32_MAX)) {
+            report_fatal(
+                SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
+                "Host argument mirror requires %" PRIu64 " bytes, capacity %" PRIu64, extent.end,
+                wide_arguments ? static_cast<uint64_t>(INT32_MAX) : SharedMemoryHandle::calculate_size(capacity)
+            );
+            return false;
+        }
+        constexpr size_t fanin_bytes = CHIP_MAX_FANIN * sizeof(int32_t);
+        static_assert(fanin_bytes % CHIP_ALIGN_SIZE == 0);
+        const size_t bytes = sizeof(TaskPayload) + fanin_bytes +
+                             static_cast<size_t>(tensors) * sizeof(simpler::hbg::Tensor) +
+                             scalar_span * sizeof(uint64_t);
+        if (bytes > argument_remaining) {
+            const size_t block_bytes = std::max<size_t>(64 * 1024, bytes);
+            auto block = make_argument_block(block_bytes);
+            if (!block) {
+                report_fatal(
+                    SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
+                    "Host argument allocation failed, requested %zu bytes", block_bytes
+                );
+                return false;
+            }
+            argument_blocks.push_back(std::move(block));
+            argument_tail = argument_blocks.back().get();
+            argument_remaining = block_bytes;
+        }
+        auto *anchor = new (argument_tail) TaskPayload{};
+        auto *fanin = reinterpret_cast<int32_t *>(argument_tail + sizeof(TaskPayload));
+        auto *descriptors = reinterpret_cast<simpler::hbg::Tensor *>(argument_tail + sizeof(TaskPayload) + fanin_bytes);
+        anchor->bind_regions(descriptors, reinterpret_cast<uint64_t *>(descriptors + tensors), fanin);
+        payload.image_arguments = anchor;
+        argument_tail += bytes;
+        argument_remaining -= bytes;
+    }
+    tensor_pool_cursor = static_cast<int32_t>(tensor_end);
+    scalar_pool_cursor = static_cast<int32_t>(scalar_end);
+    return true;
+}
+
+// Called only after borrowed descriptors and all asynchronous recorders are
+// done. The prepare plan owns the combined mirror through any upload retries.
+bool OrchestratorState::finalize_argument_mirror(
+    sm_layout::ExpandedMirror &owned, void *&host_sm, uint64_t &bytes
+) const {
+    if (argument_blocks.empty()) return true;
+    const uint64_t capacity = task_allocator.capacity();
+    const auto count = static_cast<uint64_t>(task_allocator.active_count());
+    const sm_layout::BindUsage usage{
+        count, static_cast<uint64_t>(fanin_pool_cursor), static_cast<uint64_t>(tensor_pool_cursor),
+        static_cast<uint64_t>(scalar_pool_cursor), true
+    };
+    const auto offsets = sm_layout::segment_offsets(sm_layout::host_argument_extents(capacity, usage));
+    if (offsets.end > static_cast<uint64_t>(INT32_MAX)) return false;
+    auto mirror = make_argument_block(offsets.end);
+    if (!mirror) {
+        LOG_ERROR("Unable to allocate expanded argument mirror of %" PRIu64 " bytes", offsets.end);
+        return false;
+    }
+    auto *dst = mirror.get();
+    const auto *src = static_cast<const std::byte *>(host_sm);
+    std::memcpy(dst, src, offsets.storage + count * sizeof(ChipTaskStorage));
+    std::memcpy(dst + offsets.task_states, src + offsets.task_states, count * sizeof(std::atomic<ChipTaskState>));
+    auto *storage = reinterpret_cast<ChipTaskStorage *>(dst + offsets.storage);
+    auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(dst + offsets.tensor_pool);
+    auto *scalars = reinterpret_cast<uint64_t *>(dst + offsets.scalar_pool);
+    auto *fanins = reinterpret_cast<int32_t *>(dst + offsets.fanin_pool);
+    uint64_t tc = 0, sc = 0, fc = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto &source = sm_header->tasks.storage_at(i).payload;
+        auto &target = storage[i].payload;
+        const auto ts = static_cast<uint64_t>(source.tensor_count);
+        const auto ss = static_cast<uint64_t>(source.scalar_count);
+        const auto fs = static_cast<uint64_t>(source.fanin_count);
+        if (ts > usage.tensor_elems - tc || ss > usage.scalar_elems - sc || fs > usage.fanin_elems - fc) return false;
+        target.bind_regions(tensors + tc, scalars + sc, fanins + fc);
+        if (ts != 0) std::memcpy(tensors + tc, source.tensor_data(), ts * sizeof(*tensors));
+        if (ss != 0) std::memcpy(scalars + sc, source.scalar_data(), ss * sizeof(*scalars));
+        if (fs != 0) std::memcpy(fanins + fc, source.fanin_data(), fs * sizeof(*fanins));
+        tc += ts;
+        sc += CHIP_ALIGN_UP(ss, ARG_POOL_ALIGN / sizeof(uint64_t));
+        fc += CHIP_ALIGN_UP(fs, ARG_POOL_ALIGN / sizeof(int32_t));
+    }
+    if (tc != usage.tensor_elems || sc != usage.scalar_elems || fc != usage.fanin_elems) return false;
+    auto *header = reinterpret_cast<SharedMemoryHeader *>(dst);
+    header->tasks.task_storage = storage;
+    header->tasks.task_states = reinterpret_cast<std::atomic<ChipTaskState> *>(dst + offsets.task_states);
+    bytes = offsets.end;
+    host_sm = dst;
+    owned = std::move(mirror);
+    return true;
+}
+
 struct PreparedTask {
     TaskId task_id = TaskId::invalid();
     TaskAllocResult alloc_result = {-1, nullptr, nullptr};
@@ -305,14 +423,15 @@ static inline void set_slot_task_attrs(OrchestratorState *orch, ChipTaskSlotStat
 }
 
 namespace simpler::hbg {
-void calculate_output_layout(const CoreTaskArgs &args, OutputLayout &layout) {
-    layout.total_output_size = 0;
+bool calculate_output_layout(const CoreTaskArgs &args, OutputLayout &layout) {
+    if (!layout.prepare(args.tensor_count())) return false;
     for (int32_t i = 0; i < args.tensor_count(); i++) {
         if (args.tag(i) != TensorArgType::OUTPUT) {
             continue;
         }
         append_output_to_layout(layout, i, args.tensor(i).create_info());
     }
+    return true;
 }
 }  // namespace simpler::hbg
 
@@ -347,23 +466,7 @@ static bool prepare_task(
     out->task = &storage.task;
     out->payload = &storage.payload;
 
-    // Bind the three argument regions before prefetch() and init(), both of which
-    // dereference them. The scalar cursor advances in whole cache lines because init()
-    // rounds its scalar memcpy up to one; a packed advance would let that rounding
-    // write into the next task's region. A tensor region is aligned for any count,
-    // simpler::hbg::Tensor being two cache lines. The fanin cursor advances at publish, not
-    // here — see the comment where it does.
-    const uint64_t max_tasks = static_cast<uint64_t>(orch->task_allocator.capacity());
-    const int32_t scalar_span = CHIP_ALIGN_UP(args.scalar_count(), ARG_POOL_ALIGN / (int32_t)sizeof(uint64_t));
-    debug_assert(static_cast<uint64_t>(orch->tensor_pool_cursor) + args.tensor_count() <= max_tasks * MAX_TENSOR_ARGS);
-    debug_assert(static_cast<uint64_t>(orch->scalar_pool_cursor) + scalar_span <= max_tasks * MAX_SCALAR_ARGS);
-    debug_assert(static_cast<uint64_t>(orch->fanin_pool_cursor) + CHIP_MAX_FANIN <= max_tasks * CHIP_MAX_FANIN);
-    out->payload->bind_regions(
-        orch->tensor_pool + orch->tensor_pool_cursor, orch->scalar_pool + orch->scalar_pool_cursor,
-        orch->fanin_pool + orch->fanin_pool_cursor
-    );
-    orch->tensor_pool_cursor += args.tensor_count();
-    orch->scalar_pool_cursor += scalar_span;
+    if (!orch->claim_argument_regions(*out->payload, args.tensor_count(), args.scalar_count())) return false;
 
     // Init-on-write: this slot's dynamic scheduling fields and progress state are
     // initialized here, as the orchestrator claims the slot. whole-graph-resident
@@ -623,11 +726,14 @@ static TaskOutputTensors submit_task_common(
     ORCH_PHASE_START();
     TaskOutputTensors result;
     OutputLayout layout;
-    layout.total_output_size = 0;
-    static_assert(MAX_TENSOR_ARGS <= 32);
+    if (__builtin_expect(!layout.prepare(args.tensor_count()), 0)) {
+        orch->report_fatal(SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__, "Unable to allocate output layout");
+        return {};
+    }
     // Keep only the indices selected by this validation pass. TensorMap insertion
     // must still wait until all reads and covered-entry removals have finished.
-    uint32_t output_mask = 0;
+    constexpr size_t word_bits = 64;
+    std::array<uint64_t, (simpler::hbg::KERNEL_TENSOR_LIMIT + word_bits - 1) / word_bits> output_masks{};
     const int32_t tc = args.tensor_count();
     const auto *tags = args.tag_data();
     const auto *tensors = args.tensor_data();
@@ -645,7 +751,7 @@ static TaskOutputTensors submit_task_common(
                 return result;
             }
             if (is_registrable_output_arg(tag, t)) {
-                output_mask |= uint32_t{1} << i;
+                output_masks[i / word_bits] |= uint64_t{1} << (i % word_bits);
             }
         }
     }
@@ -757,14 +863,19 @@ static TaskOutputTensors submit_task_common(
     ORCH_STEP_LAP(g_orch_lookup_ns);
 
     // === STEP 4: Register outputs/inouts in TensorMap (must be separate from lookup) ===
-    if (output_mask && !orch->in_manual_scope()) {
-        if (orch->tensor_map.free_entries() < tc && !ensure_tensormap_capacity(orch, __builtin_popcount(output_mask))) {
-            return result;
+    if ((output_masks[0] || tc > static_cast<int32_t>(word_bits)) && !orch->in_manual_scope()) {
+        const size_t words = (static_cast<size_t>(tc) + word_bits - 1) / word_bits;
+        if (orch->tensor_map.free_entries() < tc) {
+            int32_t needed = 0;
+            for (size_t w = 0; w < words; ++w)
+                needed += __builtin_popcountll(output_masks[w]);
+            if (needed && !ensure_tensormap_capacity(orch, needed)) return result;
         }
-        while (output_mask) {
-            const int index = __builtin_ctz(output_mask);
-            orch->tensor_map.insert(tensors[index].ref(), task_id);
-            output_mask &= output_mask - 1;
+        for (size_t w = 0; w < words; ++w) {
+            for (uint64_t mask = output_masks[w]; mask; mask &= mask - 1) {
+                const size_t index = w * word_bits + __builtin_ctzll(mask);
+                orch->tensor_map.insert(tensors[index].ref(), task_id);
+            }
         }
     }
 
@@ -779,7 +890,7 @@ static TaskOutputTensors submit_task_common(
     task.packed_buffer_base = prepared.alloc_result.packed_base;
     task.packed_buffer_end = prepared.alloc_result.packed_end;
 
-    payload.init(args, result, prepared.alloc_result, layout);
+    payload.init(args, result, prepared.alloc_result, layout, &orch->dump_extensions);
     payload.predicate = resolved_predicate;
     ORCH_STEP_LAP(g_orch_args_ns);
 
@@ -798,7 +909,7 @@ static TaskOutputTensors submit_task_common(
     // The region's length is settled, so the cursor closes it at the real count. The
     // equality holds only while nothing between the bind and here bound another fanin
     // region, which is what makes the deferred advance safe.
-    debug_assert(orch->fanin_pool_cursor == static_cast<int32_t>(payload.fanin_data() - orch->fanin_pool));
+    debug_assert(payload.image_arguments || payload.fanin_data() == orch->fanin_pool + orch->fanin_pool_cursor);
     orch->fanin_pool_cursor += CHIP_ALIGN_UP(payload.fanin_count, ARG_POOL_ALIGN / (int32_t)sizeof(int32_t));
 
     // Early-dispatch qualification, decided once here where the fanin region is
@@ -970,7 +1081,7 @@ TaskOutputTensors OrchestratorState::submit_task(
     uint32_t count
 ) {
     auto *orch = this;
-    if (orch->is_fatal()) {
+    if (orch->is_fatal() || !orch->accept_core_signature(args)) {
         return TaskOutputTensors{};
     }
     const bool recording = active_graph_recording(orch) != nullptr;
@@ -1077,7 +1188,7 @@ TaskOutputTensors OrchestratorState::submit_task(
 // shape as submit_task; scalars are permitted but never consumed.
 TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args) {
     auto *orch = this;
-    if (orch->is_fatal()) {
+    if (orch->is_fatal() || !orch->accept_core_signature(args)) {
         return TaskOutputTensors{};
     }
     const bool recording = active_graph_recording(orch) != nullptr;
@@ -1115,7 +1226,7 @@ TaskOutputTensors OrchestratorState::submit_dummy_task(const CoreTaskArgs &args)
 
 TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     auto *orch = this;
-    if (orch->is_fatal()) {
+    if (orch->is_fatal() || !orch->accept_core_signature(args)) {
         return TaskOutputTensors{};
     }
     const int32_t tc = args.tensor_count();
@@ -1160,7 +1271,10 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     ORCH_PHASE_START();
 
     OutputLayout layout;
-    layout.total_output_size = 0;
+    if (__builtin_expect(!layout.prepare(tc), 0)) {
+        report_fatal(SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__, "Unable to allocate output layout");
+        return {};
+    }
     if (!arg_err) {
         const auto *tags = args.tag_data();
         const auto *tensors = args.tensor_data();
@@ -1228,15 +1342,8 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     TaskDescriptor &task = storage.task;
     TaskPayload &payload = storage.payload;
 
-    debug_assert(
-        static_cast<uint64_t>(orch->tensor_pool_cursor) + tc <=
-        static_cast<uint64_t>(orch->task_allocator.capacity()) * MAX_TENSOR_ARGS
-    );
-    simpler::hbg::Tensor *const dst_tensors = orch->tensor_pool + orch->tensor_pool_cursor;
-    payload.bind_regions(
-        dst_tensors, orch->scalar_pool + orch->scalar_pool_cursor, orch->fanin_pool + orch->fanin_pool_cursor
-    );
-    orch->tensor_pool_cursor += tc;
+    if (!orch->claim_argument_regions(payload, tc, 0)) return {};
+    auto *const dst_tensors = payload.tensor_data();
 
     slot_state.reset_for_reuse();
     slot_state.total_required_subtasks = 0;

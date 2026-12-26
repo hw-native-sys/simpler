@@ -44,8 +44,8 @@ protected:
         const uint8_t first[] = {1, 2, 3, 4};
         const uint8_t second[124] = {5, 6, 7, 8};
         std::vector<uint8_t> children[] = {
-            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, first, sizeof(first), 256),
-            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, second, sizeof(second), 4),
+            make_core_callable(nullptr, 0, first, sizeof(first), 256),
+            make_core_callable(nullptr, 0, second, sizeof(second), 4),
         };
         const int32_t ids[] = {17, 3};
         const uint8_t orch[] = {0x7f, 'E', 'L', 'F'};
@@ -66,7 +66,9 @@ TEST_F(CallableDiagnosticsTest, DefaultTimingReportsImagePlacementAndChildLayout
     patch_chip_callable_scratch_for_device(source, layout, kChipDev, image_bytes.data());
     auto &image = *reinterpret_cast<ChipCallable *>(image_bytes.data());
 
-    log_callable_image(4, &image, 0x1234, {kAllocBase, kChipDev, 18507, 18252, 256}, image);
+    log_callable_image(
+        4, &image, 0x1234, {kAllocBase, kChipDev, layout.total_size + 255, layout.total_size, 256}, image
+    );
     const auto output = collect();
     EXPECT_NE(output.find("[TIMING] log_callable_image: Callable image: device=4"), std::string::npos);
     EXPECT_NE(
@@ -74,20 +76,20 @@ TEST_F(CallableDiagnosticsTest, DefaultTimingReportsImagePlacementAndChildLayout
         std::string::npos
     );
     EXPECT_NE(
-        output.find("alloc_bytes=18507 upload_bytes=18252 header_bytes=17568 orchestration_bytes=4 children=2"),
+        output.find("alloc_bytes=18123 upload_bytes=17868 header_bytes=17568 orchestration_bytes=4 children=2"),
         std::string::npos
     );
     EXPECT_NE(
         output.find(
-            "func_id=17 child_offset=17728 child_padding=156 text_offset=17920 text_align=256 "
-            "code_begin=0x104700 code_end_exclusive=0x104704 code_bytes=4 code_fnv1a64=0xbe7a5e775165785d"
+            "func_id=17 child_offset=17600 child_padding=28 text_offset=17664 text_align=256 "
+            "code_begin=0x104600 code_end_exclusive=0x104604 code_bytes=4 code_fnv1a64=0xbe7a5e775165785d"
         ),
         std::string::npos
     );
     EXPECT_NE(
         output.find(
-            "func_id=3 child_offset=17936 child_padding=12 text_offset=18128 text_align=16 "
-            "code_begin=0x1047d0 code_end_exclusive=0x10484c code_bytes=124"
+            "func_id=3 child_offset=17680 child_padding=12 text_offset=17744 text_align=16 "
+            "code_begin=0x104650 code_end_exclusive=0x1046cc code_bytes=124"
         ),
         std::string::npos
     );

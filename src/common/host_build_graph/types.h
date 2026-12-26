@@ -29,17 +29,22 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <memory>
+#include <new>
+#include <vector>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 #include "assert_compat.h"
-#include "aicpu/dump_arg_selection.h"
+#include "host/dump_arg_selection.h"
 #include "common/device_phase.h"
 #include "data_type.h"
 #include "host_build_graph/entry_args.h"  // EntryArgsStorage
 #include "profiling_config.h"
 #include "host_build_graph/submit_types.h"
+#include "host_build_graph/kernel_argument_layout.h"
 #include "task_args.h"
 #include "tensor.h"
 #include "host_build_graph/tensor_create_info.h"  // runtime-only TensorCreateInfo + materialization helpers
@@ -110,14 +115,18 @@ public:
     /// Borrow a materialized output tensor by index (lvalue only).
     const simpler::hbg::Tensor &get_ref(uint32_t index) const & {
         always_assert(index < output_count_);
-        return *tensors_[index];
+        return *(index < MAX_TENSOR_ARGS ? tensors_[index] : extra_[index - MAX_TENSOR_ARGS]);
     }
     const simpler::hbg::Tensor &get_ref(uint32_t index) const && = delete;
 
     /// Runtime-internal: append one materialized output simpler::hbg::Tensor.
     void materialize_output(const simpler::hbg::Tensor &tensor) {
-        always_assert(output_count_ < MAX_TENSOR_ARGS);
-        tensors_[output_count_++] = &tensor;
+        if (__builtin_expect(output_count_ < MAX_TENSOR_ARGS, 1)) {
+            tensors_[output_count_] = &tensor;
+        } else {
+            extra_.push_back(&tensor);
+        }
+        ++output_count_;
     }
 
     void set_task_id(TaskId id) { task_id_ = id; }
@@ -127,9 +136,8 @@ public:
 private:
     TaskId task_id_;
     uint32_t output_count_;
-    // Upper bound: a task cannot have more outputs than total tensor args
-    // (every OUTPUT/OUTPUT_EXISTING slot is one of the Arg's tensor slots).
     const simpler::hbg::Tensor *tensors_[MAX_TENSOR_ARGS];
+    std::vector<const simpler::hbg::Tensor *> extra_;
 };
 
 using TaskSubmitResult = TaskOutputTensors;
@@ -228,7 +236,7 @@ inline constexpr bool is_inheritable_scalar_v = std::is_same_v<std::decay_t<T>, 
 /**
  * Aggregated argument container for rt_submit_task
  *
- * Inherits storage from TaskArgsTpl<TensorRef, uint64_t, MAX_TENSOR_ARGS, MAX_SCALAR_ARGS, TensorArgType>.
+ * Core slots spill to contiguous columns; Chip and Graph boundary slots have fixed capacities.
  * Each tensor slot stores a TensorRef union (simpler::hbg::Tensor* or TensorCreateInfo)
  * discriminated by the corresponding tag(). Each scalar slot stores a value; the parallel
  * scalar_inherited_ array names where that value came from, or is null when the parameter
@@ -271,9 +279,89 @@ struct CoreTaskPredicate {
     int64_t target{0};
 };
 
+namespace simpler::hbg {
+
+// Each column is contiguous. Only the initialized prefix participates in a move
+// to wider storage. TensorRef slots hold borrowed pointers, never their targets.
+template <typename T, size_t Inline>
+class ArgumentColumn {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T slots_[Inline];
+    T *data_ = slots_;
+    size_t capacity_ = Inline;
+
+public:
+    ArgumentColumn() = default;
+    ArgumentColumn(const ArgumentColumn &) = delete;
+    ArgumentColumn &operator=(const ArgumentColumn &) = delete;
+    ~ArgumentColumn() {
+        if (data_ != slots_) delete[] data_;
+    }
+
+    T *data() { return data_; }
+    const T *data() const { return data_; }
+    T &operator[](size_t i) { return data_[i]; }
+    const T &operator[](size_t i) const { return data_[i]; }
+
+    bool reserve(size_t size, size_t requested) {
+        if (requested <= capacity_) return true;
+        const size_t capacity = std::max(requested, capacity_ * 2);
+        auto *next = new (std::nothrow) T[capacity];
+        if (!next) return false;
+        std::memcpy(static_cast<void *>(next), data_, size * sizeof(T));
+        if (data_ != slots_) delete[] data_;
+        data_ = next;
+        capacity_ = capacity;
+        return true;
+    }
+};
+
 template <size_t MaxT, size_t MaxS>
-class Arg : private TaskArgsTpl<TensorRef, uint64_t, MaxT, MaxS, TensorArgType> {
-    using Base = TaskArgsTpl<TensorRef, uint64_t, MaxT, MaxS, TensorArgType>;
+inline constexpr bool is_core_arg = MaxT == MAX_TENSOR_ARGS && MaxS == MAX_SCALAR_ARGS;
+
+struct CoreArgumentStorage {
+    ArgumentColumn<TensorRef, MAX_TENSOR_ARGS> tensors_;
+    ArgumentColumn<TensorArgType, MAX_TENSOR_ARGS> tags_;
+    ArgumentColumn<uint64_t, MAX_SCALAR_ARGS> scalars_;
+    int32_t tensor_count_{0};
+    int32_t scalar_count_{0};
+    std::unique_ptr<char[]> capacity_error_;
+
+    int32_t tensor_count() const { return tensor_count_; }
+    int32_t scalar_count() const { return scalar_count_; }
+    TensorRef &tensor(int32_t i) { return tensors_[i]; }
+    const TensorRef &tensor(int32_t i) const { return tensors_[i]; }
+    TensorArgType &tag(int32_t i) { return tags_[i]; }
+    const TensorArgType &tag(int32_t i) const { return tags_[i]; }
+    const TensorRef *tensor_data() const { return tensors_.data(); }
+    const TensorArgType *tag_data() const { return tags_.data(); }
+    const uint64_t *scalar_data() const { return scalars_.data(); }
+    const uint64_t *scalars() const { return scalar_data(); }
+    uint64_t scalar(int32_t i) const { return scalars_[i]; }
+    void clear() { tensor_count_ = scalar_count_ = 0; }
+
+    const char *capacity_error(size_t t, size_t s) {
+        constexpr size_t bytes = 160;
+        if (!capacity_error_) capacity_error_.reset(new (std::nothrow) char[bytes]);
+        if (!capacity_error_) return "Core task argument capacity exceeded";
+        std::snprintf(
+            capacity_error_.get(), bytes,
+            "Core task arguments requested tensors=%zu scalars=%zu, supported tensors=%zu total=%zu", t, s,
+            size_t{KERNEL_TENSOR_LIMIT}, size_t{KERNEL_ARGUMENT_LIMIT}
+        );
+        return capacity_error_.get();
+    }
+};
+
+template <size_t MaxT, size_t MaxS>
+using ArgumentStorage = std::conditional_t<
+    is_core_arg<MaxT, MaxS>, CoreArgumentStorage, TaskArgsTpl<TensorRef, uint64_t, MaxT, MaxS, TensorArgType>>;
+
+}  // namespace simpler::hbg
+
+template <size_t MaxT, size_t MaxS>
+class Arg : private simpler::hbg::ArgumentStorage<MaxT, MaxS> {
+    using Base = simpler::hbg::ArgumentStorage<MaxT, MaxS>;
 
 public:
     // The base's own API, re-exported one name at a time. Private inheritance is what
@@ -359,6 +447,7 @@ public:
     }
 
 #if SIMPLER_DFX
+    const HbgDumpArgSelection &dump_selection() const { return dump_arg_selection_; }
     uint64_t dump_arg_mask() const { return dump_arg_selection_.dump_arg_mask(); }
     uint64_t dump_arg_index_ambiguous_mask() const { return dump_arg_selection_.dump_arg_index_ambiguous_mask(); }
 #else
@@ -469,10 +558,7 @@ public:
     void add_scalar(Args &&...args) {
         static_assert(sizeof...(Args) >= 1, "add_scalar: at least one argument required");
         static_assert((is_supported_scalar_arg_v<Args> && ...), "add_scalar: all types must be arithmetic or enum");
-        if (scalar_count_ + sizeof...(Args) > MaxS) {
-            set_error(scalar_cap_msg());
-            return;
-        }
+        if (!check_add_scalar_capacity(sizeof...(Args))) return;
         (add_scalar_one(std::forward<Args>(args)), ...);
     }
 
@@ -480,10 +566,7 @@ public:
     template <typename T>
     void add_scalars(const T *values, int count) {
         static_assert(is_supported_scalar_arg_v<T>, "add_scalars: element type must be arithmetic or enum");
-        if (count < 0 || scalar_count_ + count > MaxS) {
-            set_error(scalar_cap_msg());
-            return;
-        }
+        if (!check_add_scalar_capacity(count) || count == 0) return;
         if constexpr (std::is_same_v<std::remove_cv_t<T>, uint64_t>) {
             memcpy(&scalars_[scalar_count_], values, static_cast<size_t>(count) * sizeof(uint64_t));
         } else {
@@ -492,7 +575,7 @@ public:
             }
         }
 #if SIMPLER_DFX
-        dump_arg_selection_.clear_scalar_metadata(scalar_count_, count);
+        dump_arg_selection_.record_scalar_sources(scalar_count_, values, count, dtype_of<std::remove_cv_t<T>>());
 #endif
         scalar_count_ += count;
     }
@@ -501,13 +584,13 @@ public:
     // materialization need. A slot is always a value, so this is one memcpy: no
     // discriminator to consult, nothing to resolve.
     void pack_scalars(uint64_t *out) const {
-        memcpy(out, scalars_, static_cast<size_t>(scalar_count_) * sizeof(uint64_t));
+        if (scalar_count_ != 0) memcpy(out, Base::scalar_data(), static_cast<size_t>(scalar_count_) * sizeof(uint64_t));
     }
 
     // Base of the slot array. Its only use is turning an origin pointer into a boundary
     // parameter index; named apart from a value accessor because what it hands out is an
     // identity baseline rather than a run of values.
-    const void *scalar_slot_base() const { return scalars_; }
+    const void *scalar_slot_base() const { return Base::scalar_data(); }
 
 #if SIMPLER_DFX
     const uint8_t *scalar_dtypes() const { return dump_arg_selection_.scalar_dtypes(); }
@@ -566,6 +649,27 @@ protected:
     };
 
     static constexpr const char *scalar_cap_msg() { return kScalarCapMsg.data; }
+
+    bool check_add_scalar_capacity(int32_t count) {
+        if (count < 0) {
+            set_error("negative scalar count");
+            return false;
+        }
+        const size_t requested = static_cast<size_t>(scalar_count_) + static_cast<size_t>(count);
+        if (__builtin_expect(requested <= MaxS, 1)) return true;
+        if constexpr (simpler::hbg::is_core_arg<MaxT, MaxS>) {
+            if (requested > static_cast<size_t>(simpler::hbg::KERNEL_ARGUMENT_LIMIT - tensor_count_)) {
+                if (!has_error_) set_error(this->capacity_error(tensor_count_, requested));
+            } else if (!scalars_.reserve(scalar_count_, requested)) {
+                set_error("unable to allocate scalar slots");
+            } else {
+                return true;
+            }
+        } else {
+            set_error(scalar_cap_msg());
+        }
+        return false;
+    }
 
     // Add one value. T is still known here, which is why a slot of any width is stored
     // correctly: deferring the conversion would need the width, and the slot has nowhere
@@ -688,11 +792,20 @@ private:
             );
             return false;
         }
-        if (__builtin_expect(tensor_count_ + count > static_cast<int32_t>(MaxT), 0)) {
+        const size_t requested = static_cast<size_t>(tensor_count_) + static_cast<size_t>(count);
+        if (__builtin_expect(requested <= MaxT, 1)) return true;
+        if constexpr (simpler::hbg::is_core_arg<MaxT, MaxS>) {
+            if (requested > simpler::hbg::KERNEL_TENSOR_LIMIT) {
+                if (!has_error_) set_error(this->capacity_error(requested, scalar_count_));
+            } else if (!tensors_.reserve(tensor_count_, requested) || !tags_.reserve(tensor_count_, requested)) {
+                set_error("unable to allocate tensor slots");
+            } else {
+                return true;
+            }
+        } else {
             set_error(tensor_cap_msg());
-            return false;
         }
-        return true;
+        return false;
     }
 
 public:
@@ -738,7 +851,7 @@ private:
     // These argument objects cross orchestration/runtime SO boundaries, whose
     // DFX settings may differ. Keep following fields and derived scalar origins
     // at the same offsets; only diagnostic operations are conditional.
-    DumpArgSelection dump_arg_selection_;
+    HbgDumpArgSelection dump_arg_selection_;
 
     // Caller-owned dependency array; lifetime must extend through submit.
     const TaskId *explicit_deps_{nullptr};
@@ -802,6 +915,7 @@ public:
     using Base::tensor_data;
 #if SIMPLER_DFX
     using Base::dump;
+    using Base::dump_selection;
 #endif
     using Base::dump_arg_index_ambiguous_mask;
     using Base::dump_arg_mask;
@@ -834,10 +948,7 @@ public:
             ((is_supported_scalar_arg_v<Args> || is_inheritable_scalar_v<Args>) && ...),
             "add_scalar: all types must be arithmetic, enum, or a Graph boundary scalar"
         );
-        if (__builtin_expect(this->scalar_count_ + sizeof...(Args) > MaxS, 0)) {
-            this->set_error(Base::scalar_cap_msg());
-            return;
-        }
+        if (!reserve_scalar_slots(sizeof...(Args))) return;
         (add_scalar_one(std::forward<Args>(args)), ...);
     }
 
@@ -847,11 +958,8 @@ public:
     // variadic form above.
     template <typename T>
     void add_scalars(const T *values, int count) {
+        if (!reserve_scalar_slots(count)) return;
         if constexpr (is_inheritable_scalar_v<T>) {
-            if (count < 0 || this->scalar_count_ + count > MaxS) {
-                this->set_error(Base::scalar_cap_msg());
-                return;
-            }
             for (int i = 0; i < count; ++i) {
                 add_scalar_one(values[i]);
             }
@@ -913,6 +1021,18 @@ protected:
     }
 
 private:
+    bool reserve_scalar_slots(int32_t count) {
+        if (!this->check_add_scalar_capacity(count)) return false;
+        if constexpr (simpler::hbg::is_core_arg<MaxT, MaxS>) {
+            const size_t requested = static_cast<size_t>(this->scalar_count_) + count;
+            if (__builtin_expect(requested > MaxS, 0) && !scalar_inherited_.reserve(this->scalar_count_, requested)) {
+                this->set_error("unable to allocate scalar origin slots");
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Add one slot. What it ends up being is decided by T alone: a handle names a parameter
     // and the slot follows it, anything else is a value of this slot's own.
     template <typename T>
@@ -965,7 +1085,10 @@ protected:
     // own. These addresses are compared and subtracted, never dereferenced -- one may point
     // at a caller local that has already gone out of scope. That is safe precisely because
     // the value was copied at add_scalar time.
-    std::array<const void *, MaxS> scalar_inherited_;
+    std::conditional_t<
+        simpler::hbg::is_core_arg<MaxT, MaxS>, simpler::hbg::ArgumentColumn<const void *, MaxS>,
+        std::array<const void *, MaxS>>
+        scalar_inherited_;
 };
 
 // =============================================================================

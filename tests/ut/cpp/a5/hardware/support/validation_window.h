@@ -20,7 +20,9 @@ struct WindowImage {
     DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
     CalendarDispatch dispatch[3];
     CalendarExecutionRow rows[3];
-    DispatchPayload payload[3];
+    struct alignas(64) {
+        uint64_t args[8];
+    } payload[3];
     uint64_t counter[3];
     uint32_t done[3];
     uint32_t entered[3];

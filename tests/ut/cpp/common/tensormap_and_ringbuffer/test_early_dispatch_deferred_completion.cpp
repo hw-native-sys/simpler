@@ -222,7 +222,7 @@ protected:
     std::unique_ptr<RuntimeContext> runtime = std::make_unique<RuntimeContext>();
     std::unique_ptr<AICoreCompletionMailbox> mailbox = std::make_unique<AICoreCompletionMailbox>();
     std::vector<char> heap = std::vector<char>(kHeapBytes * CHIP_MAX_RING_DEPTH);
-    std::vector<uint8_t> callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    std::vector<uint8_t> callable = make_core_callable(nullptr, 0, nullptr, 0);
     uint64_t callables[1]{};
     std::array<uint32_t, 6> conditions{};
     std::vector<uint64_t> registers = std::vector<uint64_t>(6 * (0x6000 / sizeof(uint64_t)));

@@ -40,8 +40,8 @@ void init_incore_state(bool is_vector_core) { current_state = is_vector_core ? E
 TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
     for (int lane : {0, 1, 2}) {
         current_state = EntryState::Dirty;
-        DispatchPayload payload{};
 #ifdef TEST_CALENDAR_DISPATCH
+        alignas(64) int64_t args[8]{};
         using namespace simpler::percounter;
         LaneConfig cfg{};
         cfg.cluster_lane = lane;
@@ -56,7 +56,7 @@ TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
         program.row.block_count = 1;
         program.row.dispatch_and_barriers = offsetof(Program, dispatch);
         program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(observe_and_dirty);
-        program.dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
+        program.dispatch.args_address = reinterpret_cast<uint64_t>(args);
         program.dispatch.extra_offset = offsetof(Program, extra);
         CalendarLane calendar{};
         calendar.rows_offset = offsetof(Program, row);
@@ -64,10 +64,12 @@ TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
         calendar.business_end = 1;
         calendar.flags = CALENDAR_LANE_PLAIN_CALLS;
 #else
+        DispatchPayload payload{};
+        auto &args = payload.args;
         payload.function_bin_addr = reinterpret_cast<uint64_t>(observe_and_dirty);
 #endif
         for (int dispatch = 0; dispatch < 2; ++dispatch) {
-            payload.args[0] = -1;
+            args[0] = -1;
 #ifdef TEST_CALENDAR_DISPATCH
             CalendarSyncState boundaries{};
             ASSERT_TRUE((percounter_calendar_execute_lane<false, false, true>(
@@ -76,7 +78,7 @@ TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
 #else
             execute_task(&payload, lane == 0 ? CoreType::AIC : CoreType::AIV);
 #endif
-            EXPECT_EQ(payload.args[0], static_cast<int64_t>(lane == 0 ? EntryState::Cube : EntryState::Vector));
+            EXPECT_EQ(args[0], static_cast<int64_t>(lane == 0 ? EntryState::Cube : EntryState::Vector));
             EXPECT_EQ(current_state, EntryState::Dirty);
         }
     }

@@ -4189,6 +4189,8 @@ NB_MODULE(_task_interface, m) {
             [](std::vector<ArgDirection> signature, nb::bytes binary) -> PyCoreCallable {
                 if (binary.size() > std::numeric_limits<uint32_t>::max())
                     throw std::invalid_argument("CoreCallable binary exceeds wire size limit");
+                if (signature.size() > static_cast<size_t>(INT32_MAX))
+                    throw std::invalid_argument("CoreCallable signature exceeds wire size limit");
                 uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN;
                 if (!PyBytes_CheckExact(binary.ptr())) {
                     const nb::object extracted_type =
@@ -4199,7 +4201,7 @@ NB_MODULE(_task_interface, m) {
                 }
                 auto bin_ptr = reinterpret_cast<const void *>(binary.c_str());
                 auto bin_size = static_cast<uint32_t>(binary.size());
-                auto buf = make_callable<CORE_MAX_TENSOR_ARGS>(
+                auto buf = make_core_callable(
                     signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size, binary_align
                 );
                 return PyCoreCallable{std::move(buf)};
@@ -4362,8 +4364,8 @@ NB_MODULE(_task_interface, m) {
                     std::memcpy(&proof, artifact.c_str() + size, sizeof(proof));
                     if (!core_input_cache_proof_matches_text(proof, text, size)) continue;
                     if (!copy) copy.emplace(self);
-                    const size_t offset =
-                        offsetof(ChipCallable, storage_) + parent.child_offset(i) + offsetof(CoreCallable, storage_);
+                    const size_t offset = offsetof(ChipCallable, storage_) + parent.child_offset(i) +
+                                          offsetof(CoreCallable, input_cache_proof_);
                     std::memcpy(copy->buffer_.data() + offset, &proof, sizeof(proof));
                 }
                 return copy;
@@ -4463,7 +4465,7 @@ NB_MODULE(_task_interface, m) {
                 // Reconstruct a PyCoreCallable by copying the child's raw bytes
                 auto offset = parent.child_offset(i);
                 const uint8_t *child_start = reinterpret_cast<const uint8_t *>(parent.storage_ + offset);
-                const size_t child_size = CoreCallable::binary_data_offset() + c.binary_size();
+                const size_t child_size = c.buffer_size();
                 std::vector<uint8_t> child_buf(child_start, child_start + child_size);
                 return PyCoreCallable{std::move(child_buf)};
             },

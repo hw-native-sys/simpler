@@ -696,8 +696,7 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
             auto expected_replica_prefetch = counter.prefetch;
             expected_replica_prefetch.tensor_distance = expected_replica_prefetch.tensor_bytes;
             const uint64_t expected_prefetch_word = calendar_argument_prefetch_word(expected_replica_prefetch);
-            const uint32_t copy_bytes =
-                calendar_argument_copy_bytes(counter.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+            const uint32_t copy_bytes = calendar_argument_copy_bytes(counter.prefetch);
             for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
                 const uint32_t offset = patch.offset + replica * actual.header.outer_stride;
                 const auto rep = actual.load<CalendarDispatch>(offset);
@@ -1026,10 +1025,8 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
                 auto expected_prefetch = counter.prefetch;
                 expected_prefetch.tensor_distance = expected_prefetch.tensor_bytes;
                 EXPECT_EQ(rep_d.prefetch_word, calendar_argument_prefetch_word(expected_prefetch));
-                const uint64_t expected_args =
-                    counter.argument_replica_base + expected_prefetch.tensor_bytes +
-                    (replica - 1) *
-                        calendar_argument_copy_bytes(expected_prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+                const uint64_t expected_args = counter.argument_replica_base + expected_prefetch.tensor_bytes +
+                                               (replica - 1) * calendar_argument_copy_bytes(expected_prefetch);
                 EXPECT_EQ(rep_d.args_address, expected_args);
             } else {
                 EXPECT_EQ(rep_d.args_address, base_d.args_address);

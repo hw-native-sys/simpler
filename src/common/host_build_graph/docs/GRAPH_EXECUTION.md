@@ -723,23 +723,24 @@ task's tensors in one pass rather than switching element stride on the `GRAPH`
 kind. Graph scheduling never dispatches the outer payload as a kernel payload;
 device materialization reads the boundary from it directly.
 
-Sub-tasks consume no task-table slots. One execution storage range holds their
-descriptors, payloads, slot state, argument pools, fanin rows and completion states:
-`[GraphExecution][ChipTaskStorage...][tensor pool][scalar pool][fanin rows][fanin indices][task_states]`.
-The state array is last because a byte needs no alignment, so appending it moves no other
-region. A2/A3 places this storage in the shell's heap block, after `required_heap`
-bytes of packed outputs. A5 Calendar uses a separate address in the shell for
-execution storage and gives each serial Graph the same packed output address.
+Sub-tasks consume no outer task-table slots. Each invocation has its own
+`GraphExecution`, child records, Tensor descriptors, fanin CSR and task states.
+Each child names its descriptors by `tensor_offset` and `tensor_count`.
+On A2/A3 the execution storage follows `required_heap` bytes of packed outputs
+and contains the Scalar pool indexed by `scalar_offset`.
 
-A sub-task's payload holds no argument array of its own — it names each region by
-a delta, like any other payload. Its pools are the tensor and scalar regions of the
-execution storage, sized by the Graph's `tensor_arg_count` / `scalar_arg_count` and
-indexed by the task's own `tensor_offset` / `scalar_offset`, so its arguments occupy the
-same span in the pool as in the Graph's arg table. The payload still carries no
-fanin region: sub-task dependencies come from the fanin CSR, so such a task's
-`fanin_count` stays 0 and its fanin delta unbound. That CSR is the execution's own
-private copy of the recorded Graph's fanin CSR. The materializer copies `task_count + 1` row offsets and `edge_count` indices from its launch arguments
-into the two regions after the scalar pool so other threads can read them.
+A5 Calendar places execution storage separately from the packed output range
+that serial invocations share. The run's scheduler owns one GM argument pool
+for ordinary kernels and Graph children. Each invocation takes a distinct
+`kernel_args_bytes` slice. Within it, `kernel_args_offset` is a byte offset
+to a child's vector of Tensor pointers followed by Scalar values. Rebinding
+uses the current boundary and output heap. The child payload's Tensor delta
+stays local to execution storage. Its Scalar delta stays unbound because the
+argument pool may be more than 2 GiB away. Diagnostics read the vector tail.
+
+The child payload's fanin count is zero. The materializer copies the
+`task_count + 1` row offsets and `edge_count` indices into the invocation's
+CSR so other threads can observe dependencies independently of the packet.
 
 The Host computes the execution-storage size before allocating it. It records
 the Graph image's position in the run's section as the outer
@@ -1032,7 +1033,7 @@ slower path:
 - more than `MAX_RECORDED_GRAPHS_PER_RUN` (16) distinct Graph keys, including
   unpublished recordings; a published key retained in flight counts once;
 - insufficient task-window capacity or insufficient heap for an immediate reservation;
-- a boundary drawing more than the argument pools hold, or a Graph owning
+- argument storage exceeding the available pools (including A5 Host spill blocks), or a Graph owning
   more than `INT32_MAX` heap bytes;
 - a submission against a key whose recording failed.
 

@@ -58,7 +58,7 @@ struct RecordedSubTask {
     // This task's slice of the recording's tensor pool, as an offset so the task
     // carries no address into storage the recording owns. The element addresses are handed
     // to the caller through TaskOutputTensors and have to stay valid while the rest of the
-    // body records, which the pool satisfies by being allocated at the cap and never growing.
+    // body records, so the pool grows only in separate blocks.
     int32_t tensor_offset{0};
     int32_t tensor_count{0};
     int32_t scalar_offset{0};
@@ -143,6 +143,11 @@ struct GraphBoundary {
     uint64_t param_used_heap_size{0};
 };
 
+// The initial allocation covers a body with the inline tensor budget per task.
+// Extra blocks never move once their outputs are borrowed.
+constexpr size_t GRAPH_RECORD_TENSOR_POOL_ELEMS =
+    static_cast<size_t>(SUB_TASK_MAX_NUM) * static_cast<size_t>(CORE_MAX_TENSOR_ARGS);
+
 // Storage for one recorded body, owned by the recorder thread and reset per
 // recording rather than allocated per recording — see recorder_recording().
 struct GraphRecording {
@@ -161,25 +166,19 @@ struct GraphRecording {
     // is not bounded by SUB_TASK_MAX_NUM while it runs -- what bounds it is the storage
     // each further task claims, which exhausts memory long before the counter's range.
     int32_t task_count{0};
-    // Every recorded task's tensor arguments, packed end to end in one region this
-    // recording bumps through, and the reason a task holds an offset rather than its own
-    // buffer: a body's tensors then occupy the bytes they need instead of a page per task
-    // (a per-task buffer at the cap is 32 x 128 B = exactly one page, so dsv4's 1679 tasks
-    // touched 1679 pages to hold ~210 KB). Allocated once per thread at the cap and never
-    // grown, which is what keeps a task's borrowed element addresses valid for the rest of
-    // the recording. `new[]` default construction writes each Tensor's TaskId invalid
-    // sentinel, touching the pool during stand-up. Each element a task uses is
-    // value-initialized before it is filled.
+    // A task owns a contiguous span within one block. Image packing removes
+    // gaps between blocks, so tensor_offset in the recording is host-local.
     std::unique_ptr<simpler::hbg::Tensor[]> task_tensor_pool;
+    static constexpr size_t BLOCK_SLOTS = 1024;
+    static_assert(BLOCK_SLOTS >= simpler::hbg::KERNEL_TENSOR_LIMIT);
+    std::vector<std::unique_ptr<simpler::hbg::Tensor[]>> extra_tensor_blocks;
     int32_t task_tensor_cursor{0};
-    // Flat per-task arrays, indexed by the ranges on RecordedSubTask. Held here rather
-    // than on each recorded task so recording a graph pays no allocation per task per array,
-    // and reserved to the sub-task cap by graph_recording_reserve_storage so it pays no
-    // growth either.
+    // Scalar values and origins are only borrowed by index.
     std::vector<uint64_t> scalars;
     // The wire form directly: recording resolves an inherited slot into a boundary
     // parameter index as it classifies, so there is no host-side kind left to translate.
     std::vector<GraphScalarInheritance> scalar_inheritance;
+    std::vector<uint64_t> dump_extensions;
     std::vector<int32_t> internal_fanins;
     simpler::hbg::CalendarContract calendar;
     // Indexed by local producer, stamped with the recipient's local ID.
@@ -215,8 +214,14 @@ struct GraphRecording {
 
     bool in_manual_scope() const { return scope_stack_top >= manual_begin_depth; }
 
+    bool claim_tensors(RecordedSubTask &task, int32_t count);
+
     simpler::hbg::Tensor *task_tensors(const RecordedSubTask &task) const {
-        return task_tensor_pool.get() + task.tensor_offset;
+        const auto offset = static_cast<size_t>(task.tensor_offset);
+        if (offset < GRAPH_RECORD_TENSOR_POOL_ELEMS || task.tensor_count == 0)
+            return task_tensor_pool.get() + (task.tensor_count ? offset : 0);
+        const auto index = offset - GRAPH_RECORD_TENSOR_POOL_ELEMS;
+        return extra_tensor_blocks[index / BLOCK_SLOTS].get() + index % BLOCK_SLOTS;
     }
 
     // The entry's boundary this recording is bound to. graph_prepare binds it and
@@ -241,13 +246,6 @@ struct GraphRecording {
 // SIMPLER_ERROR_INVALID_ARGS -- the outer shell is already submitted by then, so there
 // is no ordinary-path fallback left to take.
 constexpr int32_t GRAPH_RECORD_TENSORMAP_POOL_SIZE = 16384;
-
-// Elements in the recording's tensor pool: every sub-task a body can hold, times
-// every tensor argument one such task can carry. An in-cap body therefore always fits, and
-// the bump cursor is checked anyway because a body that overshoots SUB_TASK_MAX_NUM keeps
-// recording so it can finish.
-constexpr size_t GRAPH_RECORD_TENSOR_POOL_ELEMS =
-    static_cast<size_t>(SUB_TASK_MAX_NUM) * static_cast<size_t>(CORE_MAX_TENSOR_ARGS);
 
 // Turn one task's scalar slots into wire source refs. A slot is BOUNDARY exactly when it
 // inherits a parameter of THIS recording's boundary, which the subtraction below both

@@ -3132,15 +3132,15 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     // The arithmetic is 64-bit over sources the ChipCallable wire ABI caps at
     // 32 bits: `layout.total_size` is the header plus a `storage_used` bounded
     // by one `uint32_t` binary size plus one `uint32_t` child offset plus a
-    // CoreCallable header, the tables add at most `CHIP_MAX_FUNC_ID`
+    // CoreCallable header and direction table, the tables add at most `CHIP_MAX_FUNC_ID`
     // eight-byte entries each, and each alignment step adds less than one line.
     // The static_assert states that bound, so no checked addition is needed
     // here.
     static_assert(sizeof(size_t) >= 8, "the chip-callable tail sizing below assumes a 64-bit size_t");
     static_assert(
         static_cast<uint64_t>(offsetof(ChipCallable, storage_)) + UINT32_MAX + UINT32_MAX +
-                CoreCallable::binary_data_offset() + 2 * CALLABLE_ALIGN + CALLABLE_MAX_BINARY_ALIGN +
-                2 * static_cast<uint64_t>(CHIP_MAX_FUNC_ID) * sizeof(uint64_t) <
+                CoreCallable::binary_data_offset() + CORE_SIGNATURE_LIMIT + 2 * CALLABLE_ALIGN +
+                CALLABLE_MAX_BINARY_ALIGN + 2 * static_cast<uint64_t>(CHIP_MAX_FUNC_ID) * sizeof(uint64_t) <
             static_cast<uint64_t>(SIZE_MAX),
         "a ChipCallable plus alignment headroom and both function tables must not overflow size_t"
     );

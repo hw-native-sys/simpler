@@ -192,21 +192,66 @@ def _prefer_shared_l3(
     if any(shared & assigned != cpus for shared, cpus in reports.items()):
         return placements
 
-    # A strict majority identifies at most one whole cache per rank and
-    # avoids shrinking a large mask to a small fraction of its capacity.
-    selected: list[ChipAffinity] = []
-    width = None
-    for mask, node in placements:
-        minimum = max(_MIN_CORES_PER_RANK, len(mask & core_ids) // 2 + 1)
-        group = next((cpus for cpus in reports if cpus <= mask and len(cpus & core_ids) >= minimum), None)
-        if group is None:
+    # Prefer whole caches inside the existing disjoint masks. Pick the
+    # largest width available to every rank, then the lowest CPU at that width.
+    groups = sorted(reports, key=min)
+    choices = []
+    for mask, _ in placements:
+        by_width = {}
+        for group in groups:
+            if group <= mask:
+                by_width.setdefault(len(group & core_ids), group)
+        choices.append(by_width)
+    width = max(set.intersection(*(set(c) for c in choices)), default=0)
+    if width >= _MIN_CORES_PER_RANK:
+        return tuple(ChipAffinity(c[width], p.memory_node) for c, p in zip(choices, placements))
+
+    # A split at a rank boundary can leave usable caches stranded. Repack
+    # within each NUMA node only on a complete, uniform cache topology.
+    return _share_l3(placements, cores, reports, core_ids)
+
+
+def _share_l3(
+    placements: tuple[ChipAffinity, ...],
+    cores: dict[int, list[frozenset[int]]],
+    reports: dict[frozenset[int], set[int]],
+    core_ids: set[int],
+) -> tuple[ChipAffinity, ...]:
+    if any(shared != cpus for shared, cpus in reports.items()):
+        return placements
+    sizes = {len(group & core_ids) for group in reports}
+    if len(sizes) != 1 or min(sizes) < _MIN_CORES_PER_RANK:
+        return placements
+    size = sizes.pop()
+    plans = []
+    width = size
+    for siblings in cores.values():
+        node = frozenset().union(*siblings)
+        ranks = [i for i, p in enumerate(placements) if p.cpus <= node]
+        if not ranks:
+            continue
+        groups = [group for group in reports if group <= node]
+        if len(groups) * size != len(siblings):
             return placements
-        count = len(group & core_ids)
-        if width is not None and count != width:
-            return placements
-        width = count
-        selected.append(ChipAffinity(group, node))
-    return tuple(selected)
+        # Round-robin across caches before giving a cache another rank.
+        busiest = (len(ranks) + len(groups) - 1) // len(groups)
+        width = min(width, size // busiest)
+        plans.append((ranks, groups))
+    width = max(_MIN_CORES_PER_RANK, width)
+    result = list(placements)
+    by_id = {min(s): s for node in cores.values() for s in node}
+    for ranks, groups in plans:
+        caches = [sorted(group & core_ids) for group in groups]
+        # Use every cache-local slice first. At high density a cache may
+        # have fewer than three cores left. Combine tails on this node only.
+        end = size - size % width
+        order = [c for start in range(0, end, width) for cache in caches for c in cache[start : start + width]]
+        order.extend(c for cache in caches for c in cache[end:])
+        for i, rank in enumerate(ranks):
+            ids = order[i * width : (i + 1) * width]
+            mask = frozenset().union(*(by_id[c] for c in ids))
+            result[rank] = ChipAffinity(mask, placements[rank].memory_node)
+    return tuple(result)
 
 
 def plan_chip_affinity(

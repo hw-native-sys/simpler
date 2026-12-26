@@ -17,9 +17,14 @@
 namespace simpler::percounter {
 
 // Each copy places contiguous descriptors immediately before its kernel argument vector.
-inline constexpr size_t calendar_argument_copy_bytes(uint32_t tensor_count) {
-    static_assert(sizeof(DispatchPayload) % 128 == 0 && sizeof(simpler::hbg::Tensor) % 128 == 0);
-    return size_t{tensor_count} * sizeof(simpler::hbg::Tensor) + sizeof(DispatchPayload);
+inline constexpr size_t calendar_argument_copy_bytes(CalendarArgumentPrefetch prefetch) {
+    return prefetch.argument_bytes == 0 ?
+               0 :
+               prefetch.tensor_bytes + ((size_t{prefetch.argument_bytes} + 127) & ~size_t{127});
+}
+
+inline constexpr size_t calendar_argument_copy_bytes(uint32_t tensors, uint32_t scalars) {
+    return calendar_argument_copy_bytes(calendar_argument_prefetch(tensors, scalars, 0));
 }
 
 inline void calendar_copy_arguments(
@@ -37,7 +42,8 @@ inline void calendar_copy_arguments(
     if (scalars != 0) std::memcpy(slots + tensors, arguments + tensors, size_t{scalars} * sizeof(*slots));
     const size_t used = size_t{tensors} + scalars;
     const size_t used_bytes = used * sizeof(*slots);
-    if (used_bytes < sizeof(DispatchPayload)) std::memset(slots + used, 0, sizeof(DispatchPayload) - used_bytes);
+    const size_t padding = calendar_argument_copy_bytes(tensors, scalars) - descriptor_bytes - used_bytes;
+    if (padding) std::memset(slots + used, 0, padding);
 }
 
 }  // namespace simpler::percounter

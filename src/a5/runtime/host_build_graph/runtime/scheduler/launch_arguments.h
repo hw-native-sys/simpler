@@ -14,49 +14,50 @@
 #include <new>
 
 #include "dispatch_payload.h"
+#include "scheduler/wire_types.h"
 #include "host_build_graph/shared_memory.h"
 
 namespace simpler::percounter {
 
-// Only packets exceeding the RTS relocation count need ordinary GM slots.
-// A Graph shell always needs its own writable execution state.
-struct CalendarBoundArgs {
-    DispatchPayload arguments;
-    DispatchPredicate predicate;
-};
-union CalendarTaskBinding {
-    CalendarBoundArgs ordinary;
-    ChipTaskStorage graph;
-};
-static_assert(offsetof(CalendarBoundArgs, arguments) == 0);
-static_assert(sizeof(SharedMemoryHeader) % alignof(CalendarTaskBinding) == 0);
-
-inline constexpr uint64_t calendar_working_bytes(uint64_t tasks) {
-    return sizeof(SharedMemoryHeader) + tasks * sizeof(CalendarTaskBinding);
+inline CalendarArgumentPool calendar_argument_pool(PercounterControl &control) {
+    const auto offset = control.args_pool_offset;
+    if (offset < sizeof(control) || offset > control.image_bytes ||
+        control.args_pool_bytes > control.image_bytes - offset ||
+        offset > UINT64_MAX - reinterpret_cast<uint64_t>(&control))
+        return {};
+    return {reinterpret_cast<uint64_t>(&control) + offset, control.args_pool_bytes};
 }
 
-// Build the ABI vector in writable memory. All tensor descriptors and
-// source pools stay at their original, packet-relative addresses.
-inline bool bind_calendar_launch_arguments(CalendarTaskBinding &binding, const ChipTaskStorage &source) {
-    if (source.slot.task_kind == TaskKind::GRAPH) {
-        auto *shell = new (&binding.graph) ChipTaskStorage{};
-        shell->bind_initial_task(source);
-        shell->slot.reset_execution_state();
-        shell->payload.reset_execution_state();
-        return true;
-    }
+// A Graph shell has mutable execution state and remains indexed by its outer task id.
+inline constexpr uint64_t calendar_working_bytes(uint64_t tasks) {
+    return sizeof(SharedMemoryHeader) + tasks * sizeof(ChipTaskStorage);
+}
+
+inline void bind_calendar_graph_shell(ChipTaskStorage &shell, const ChipTaskStorage &source) {
+    new (&shell) ChipTaskStorage{};
+    shell.bind_initial_task(source);
+    shell.slot.reset_execution_state();
+    shell.payload.reset_execution_state();
+}
+
+// The destination is the final kernel vector. Only the descriptors' addresses cross into this pool.
+inline void write_kernel_arguments(
+    uint64_t *args, uint64_t descriptor_base, uint32_t tensors, const uint64_t *scalar_data, uint32_t scalars
+) {
+    for (uint32_t j = 0; j < tensors; ++j)
+        args[j] = descriptor_base + uint64_t{j} * sizeof(simpler::hbg::Tensor);
+    if (scalars) std::memcpy(args + tensors, scalar_data, scalars * sizeof(uint64_t));
+}
+
+inline bool bind_calendar_launch_arguments(const CalendarArgumentPool &pool, const ChipTaskStorage &source) {
     const auto &payload = source.payload;
-    if (static_cast<uint32_t>(payload.tensor_count) > MAX_TENSOR_ARGS ||
-        static_cast<uint32_t>(payload.scalar_count) > MAX_SCALAR_ARGS)
-        return false;
-    auto *bound = new (&binding.ordinary) CalendarBoundArgs;
-    bound->predicate = payload.predicate;
-    auto *args = bound->arguments.args;
-    const auto *tensors = payload.tensor_data();
-    for (int32_t j = 0; j < payload.tensor_count; ++j)
-        args[j] = reinterpret_cast<uint64_t>(tensors + j);
-    if (payload.scalar_count)
-        std::memcpy(args + payload.tensor_count, payload.scalar_data(), payload.scalar_count * sizeof(uint64_t));
+    const uint32_t bytes = simpler::hbg::kernel_vector_bytes(payload.tensor_count, payload.scalar_count);
+    const auto target = pool.address(source.task.kernel_args_line, bytes);
+    if (!target || bytes != source.task.kernel_args_bytes) return false;
+    write_kernel_arguments(
+        reinterpret_cast<uint64_t *>(target), reinterpret_cast<uint64_t>(payload.tensor_data()), payload.tensor_count,
+        payload.scalar_data(), payload.scalar_count
+    );
     return true;
 }
 
