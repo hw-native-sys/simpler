@@ -86,6 +86,7 @@ struct TestEvent {
     bool postFailed{};
     bool wait_result{};
     mutable uint32_t wait_calls{};
+    volatile uint32_t *advance_serial_on_post{};
 
     bool Wait(const AsyncSession &) const {
         ++wait_calls;
@@ -324,6 +325,9 @@ AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session
     auto outcome = script.events.at(index);
     outcome.urmaActiveSlotMask = outcome.urmaJettyCount ? 1U << active_slot : 0;
     if (!outcome.postFailed) ++session.rt.urma.nextWqeSeq;
+    if (outcome.advance_serial_on_post != nullptr) {
+        *outcome.advance_serial_on_post = *outcome.advance_serial_on_post + 1;
+    }
     return outcome;
 }
 template <DmaEngine Engine, typename Dst, typename Src>

@@ -87,6 +87,23 @@ inline __aicore__ uint64_t jetty_prefix_count(uint64_t end, uint32_t jetties, ui
     return end / jetties + (jetty < end % jetties);
 }
 
+// Only a backend that has validated this peer and both complete queue tables
+// for the same workspace may reuse the layout during preflight.
+template <typename Runtime>
+inline constexpr bool kCheckedPeerRows = false;
+
+template <typename Runtime>
+inline __aicore__ bool preflight_queue_row(__gm__ uint8_t *workspace, uint32_t peer, uint32_t jetty, uint32_t &row) {
+    if constexpr (!kCheckedPeerRows<Runtime>) {
+        return queue_row_for(workspace, peer, jetty, row);
+    } else {
+        const auto rows = reinterpret_cast<const __gm__ UrmaInfo *>(workspace)->rowsPerPeer;
+        if (jetty >= rows) return false;
+        row = peer * rows + jetty;
+        return true;
+    }
+}
+
 template <typename Runtime, typename Session>
 inline __aicore__ bool
 preflight_urma_request(Runtime &runtime, const Session &session, uint64_t chunks, uint32_t peer) {
@@ -101,24 +118,26 @@ preflight_urma_request(Runtime &runtime, const Session &session, uint64_t chunks
         return false;
     }
     auto *info = reinterpret_cast<__gm__ UrmaInfo *>(session.contextGm);
-    const bool per_peer = info->layout == UrmaLayout::PER_PEER;
+    const bool per_peer = kCheckedPeerRows<Runtime> || info->layout == UrmaLayout::PER_PEER;
     // At most UINT32_MAX chunks and eight jetties keep the product below 2^35.
     if (!per_peer && !runtime.capacity_available(chunks * jetties)) {
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
     }
     // The ISA round-robin cursor wraps at 2^32, including for non-power-of-two widths.
+    // A single per-peer queue receives every chunk even across sequence wrap.
     const uint64_t first = session.rt.urma.nextWqeSeq;
     const uint64_t end = first + chunks;
     constexpr uint64_t wrap = uint64_t{1} << 32;
     const uint64_t split = end < wrap ? end : wrap;
     for (uint32_t j = 0; j < jetties; ++j) {
-        const uint64_t required = per_peer ?
+        const uint64_t required = (kCheckedPeerRows<Runtime> ? jetties != 1 : per_peer) ?
                                       jetty_prefix_count(split, jetties, j) - jetty_prefix_count(first, jetties, j) +
                                           jetty_prefix_count(end - split, jetties, j) :
                                       chunks;
         uint32_t row = 0;
-        if (session.qpIdxBase > UINT32_MAX - j || !queue_row_for(session.contextGm, peer, session.qpIdxBase + j, row)) {
+        if (session.qpIdxBase > UINT32_MAX - j ||
+            !preflight_queue_row<Runtime>(session.contextGm, peer, session.qpIdxBase + j, row)) {
             runtime.set_error(RequestError::INVALID);
             return false;
         }
@@ -310,6 +329,16 @@ inline __aicore__ bool submit_urma_request_once(
 }
 
 #if defined(PTO_URMA_SUPPORTED)
+template <typename Runtime>
+inline __aicore__ Runtime &reserved_urma_runtime(Runtime &runtime) {
+    return runtime;
+}
+
+template <typename Runtime>
+inline __aicore__ bool complete_chunks(Runtime &runtime, bool submitted) {
+    return runtime.finish() && submitted;
+}
+
 template <typename Runtime, typename DstTensor, typename SrcTensor, typename Session>
 inline __aicore__ bool submit_tensor_chunks(
     Runtime &runtime, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, Session &session, uint64_t elem_count
@@ -328,6 +357,7 @@ inline __aicore__ bool submit_tensor_chunks(
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
     }
+    auto &&post = reserved_urma_runtime(runtime);
     bool submitted = true;
     const uint64_t chunk_elems = pto::comm::urma::kUrmaMaxWqeTransferBytes / sizeof(RawDType);
     for (uint64_t offset = 0; offset < elem_count;) {
@@ -340,13 +370,13 @@ inline __aicore__ bool submit_tensor_chunks(
         };
         // The ISA indexes staging with the full group width and advances its own cursor.
         const uint32_t slot = session.rt.urma.nextWqeSeq % jetties;
-        if (!submit_urma_request_once(runtime, chunk_desc, session, per_peer, slot)) {
+        if (!submit_urma_request_once(post, chunk_desc, session, per_peer, slot)) {
             submitted = false;
             break;
         }
         offset += current_elems;
     }
-    return runtime.finish() && submitted;
+    return complete_chunks(runtime, submitted);
 }
 
 // The caller has checked a per-peer workspace and built a private, immediate session.

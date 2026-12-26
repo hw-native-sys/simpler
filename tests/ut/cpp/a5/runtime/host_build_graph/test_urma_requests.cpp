@@ -529,6 +529,29 @@ TEST_P(HbgUrmaRequest, PartialSubmissionPreservesEveryReturnedTargetBeforeReport
     expect_target(1, row + 1, second.urmaTargetBbPerJetty[1], second.urmaTargetCqePerJetty[1]);
 }
 
+TEST_P(HbgUrmaRequest, ChangedReservationSerialRejectsSecondTargetAndPreservesFirst) {
+    script.post_from_queue = false;
+    TestEvent first{};
+    first.urmaJettyBase = 0;
+    TestEvent second = first;
+    second.advance_serial_on_post = &image.group.reservation_serial;
+    script.events = {first, second};
+    const uint32_t initial_serial = image.group.reservation_serial;
+
+    // A bound PUT and an unbound GET both use the checked completion writer.
+    pto::comm::AsyncSession session;
+    const bool bound = GetParam() == UrmaOp::TPUT;
+    if (bound) {
+        ASSERT_TRUE(make_session(session, 1));
+    }
+    EXPECT_FALSE(send(limit + 1, domain, bound ? &session : nullptr));
+    ASSERT_EQ(script.submissions.size(), 2u);
+    EXPECT_EQ(image.group.reservation_serial, initial_serial + 2);
+    EXPECT_EQ(image.group.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    ASSERT_EQ(image.group.count, 1u);
+    expect_target(0, row, first.urmaTargetBbPerJetty[0], first.urmaTargetCqePerJetty[0]);
+}
+
 TEST_P(HbgUrmaRequest, PerPeerTensorRequestKeepsFullSessionGroupAndRegistersActiveSlotOnly) {
     pto::comm::AsyncSession session;
     ASSERT_TRUE(make_session(session));
