@@ -72,6 +72,15 @@ For Direct MPI, omit `comm_profile` or set it to
 `"a5-fabric-v1"` on A5 hardware and `"sim"` on A5Sim. Worker construction
 rejects a mismatch with the root platform.
 
+For both runtimes, standalone and nested L3 workers negotiate
+[L2 staging](direct-mpi/protocol.md#direct-mpi-l2-staging) at startup.
+The grant includes the running task. A grant of one keeps dispatch serial.
+With a larger grant, the scheduler can queue independent successors on the
+same L2. Only the oldest eligible successor can launch early, after the
+predecessor has launched and the runtime has confirmed native preparation.
+With staging-capable L2 children, a nested L3 can also negotiate
+[two requests from L4](direct-mpi/protocol.md#two-l4-requests-to-the-same-l3).
+
 On real A5 devices in one superpod, global Device domains map HBM windows
 through Fabric V2. Local mailbox domains use IPC for peer mappings.
 [Domain teardown](comm-domain.md#unified-creation-and-reuse) keeps owner

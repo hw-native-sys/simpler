@@ -326,7 +326,6 @@ def _supports_l2_staging(topology: MpiDirectTopology, spec: MpiDirectExecutorSpe
     return (
         spec.level == 2
         and (topology.executor_for_rank(spec.parent_rank).level if spec.parent_rank else topology.controller_level) == 3
-        and spec.platform in ("a2a3", "a2a3sim")
         and supports_direct_mpi(spec.platform, spec.runtime)
     )
 

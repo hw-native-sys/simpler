@@ -311,9 +311,13 @@ The **identity directory** bounds how many slots a context can name. Its
 limit comes from the 64 KiB run-state table, computed as
 `64 KiB / MAILBOX_RUN_ENTRY_STRIDE − MAILBOX_REQUEST_FRAMES`.
 The same limit applies to direct L2 without allocating a mailbox.
-Simulation, nested Workers and Direct MPI startup use the native
-bootstrap count (`kDefaultRunResourceSets`) subject to backend limits.
-Each endpoint still enforces its own submission and staging capabilities.
+Simulation and backends without automatic admission use the native
+bootstrap count (`kDefaultRunResourceSets`), subject to backend limits.
+For [Direct MPI L2 staging](direct-mpi/protocol.md#direct-mpi-l2-staging),
+each standalone or nested L3 negotiates a grant with each L2. The L2
+advertises the smaller of its native slot count and Host staging budget.
+The L3 applies its own memory and receipt limits. Runtime resource
+reports can further restrict admission within this bound.
 
 Direct L2 takes a free slot when the preceding run allows preparation.
 The first prepare on a slot allocates its host runtime storage. A call keeps

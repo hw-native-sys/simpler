@@ -16836,6 +16836,10 @@ class Worker:
         a grant of execution slots, a free-slot count, or a memory reservation:
         native admission still enforces the resources each endpoint can hold.
         """
+        # MPI L2 ranks own their slot directories. Their negotiated grant can
+        # exceed the L3 bootstrap count without enlarging any local mailbox.
+        if self.level == 3 and any(spec.platform in ("a2a3", "a5") for spec in self._mpi_direct_worker_specs):
+            return _AUTOMATIC_IDENTITY_DIRECTORY_SETS
         return self._chip_directory_size()
 
     def _chip_directory_size(self) -> int:

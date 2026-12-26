@@ -22,6 +22,7 @@ from _task_interface import _ChipRunCancelledBeforeLaunch
 from simpler import Worker, WorkerSpec, mpi_direct_runtime, remote_l3_session
 from simpler._parent_cancel import SessionCancellation, bind_parent_run
 from simpler.callable_identity import CallableHandle
+from simpler.mpi_direct_topology import MpiDirectExecutorSpec
 from simpler.remote_l3_protocol import Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
 from simpler.task_interface import CallConfig, TaskArgs
 
@@ -539,7 +540,7 @@ def test_early_launch_preserves_control_order_and_rejects_wrong_activation(monke
         channel.defer_early_launch(9)
 
 
-def _l2_executor_setup(monkeypatch):
+def _l2_executor_setup(monkeypatch, platform, runtime):
     digest = _mock_chip_registration(monkeypatch)
     worker = Mock(
         level=2,
@@ -549,9 +550,17 @@ def _l2_executor_setup(monkeypatch):
         _chip_worker=Mock(_run_slot_grant=3, _admissible_run_resource_sets=3),
     )
     worker._mpi_staging_grant = 3
-    spec = Mock(level=2, worker_id=3, rank=1, parent_rank=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-    spec.to_dict.return_value = {"worker_id": 3}
-    spec.comm_profile = "sim"
+    spec = MpiDirectExecutorSpec(
+        level=2,
+        worker_id=3,
+        rank=1,
+        host="127.0.0.1",
+        platform=platform,
+        runtime=runtime,
+        device_ids=(0,),
+        comm_profile="sim",
+        global_device_ranks=(0,),
+    )
     topology = Mock(controller_level=3, heartbeat_interval_s=1, session_timeout_s=5)
     topology.children_of.return_value = (spec,)
     topology.device_members.return_value = ()
@@ -564,10 +573,11 @@ def _l2_executor_setup(monkeypatch):
     return worker, spec, topology
 
 
-def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
+def _l2_command_stream(monkeypatch, fault, handoff, cancelled, *, expect_host_none):
     output = ctypes.create_string_buffer(b"successor")
 
-    def materialize(payload, *_args, host_writebacks, **_kwargs):
+    def materialize(payload, *_args, host_writebacks, chip_host_none, **_kwargs):
+        assert chip_host_none is expect_host_none
         if handoff and payload == b"next":
             host_writebacks.append(SimpleNamespace(base=ctypes.addressof(output), nbytes=len(output.value)))
         return TaskArgs(), []
@@ -622,13 +632,19 @@ def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
         "duplicate_launch",
     ],
 )
-def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault):
-    worker, spec, topology = _l2_executor_setup(monkeypatch)
+@pytest.mark.parametrize(
+    ("platform", "runtime"),
+    [("a2a3sim", "tensormap_and_ringbuffer"), ("a5sim", "tensormap_and_ringbuffer"), ("a5sim", "host_build_graph")],
+)
+def test_mpi_l2_progress_keeps_front_owned_until_drain(monkeypatch, fault, platform, runtime):
+    worker, spec, topology = _l2_executor_setup(monkeypatch, platform, runtime)
     if fault == "peer_cancel_domain":
         worker._global_node_domains = {1: Mock()}
     cancelled = fault.startswith("peer_cancel")
     handoff = cancelled or fault in ("handoff", "duplicate_launch")
-    output, replies, incoming, enqueue = _l2_command_stream(monkeypatch, fault, handoff, cancelled)
+    output, replies, incoming, enqueue = _l2_command_stream(
+        monkeypatch, fault, handoff, cancelled, expect_host_none=runtime == "host_build_graph"
+    )
     front, successor, cancel = Mock(_run_id=1, _terminal=False), Mock(_run_id=2), Mock()
     chip = Mock(
         launched=False,

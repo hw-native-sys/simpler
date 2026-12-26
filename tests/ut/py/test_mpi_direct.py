@@ -1081,6 +1081,47 @@ def test_a5_keeps_mailbox_by_default(platform, runtime):
         assert worker._owned_mpi_launch is None
 
 
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_a5_staging_budget_follows_l2_placement(monkeypatch, runtime, nested):
+    from simpler import remote_l3_limits as limits  # noqa: PLC0415
+
+    # One local L2 and two remote L2s sharing their host's staging budget.
+    monkeypatch.setattr(limits, "_available_host_bytes", lambda: 8 * limits.MAX_FRAME_BYTES)
+    shm = SimpleNamespace(f_bavail=6, f_frsize=limits.MAX_FRAME_BYTES)
+    monkeypatch.setattr(limits.os, "statvfs", lambda _path: shm, raising=False)
+    local, peer = "192.0.2.10", "192.0.2.20"
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [local])
+    stage = WorkerSpec(
+        3,
+        host=local,
+        children=[
+            WorkerSpec(2, device_id=0),
+            WorkerSpec(2, host=peer, device_id=0),
+            WorkerSpec(2, host=peer, device_id=1),
+            WorkerSpec(kind="sub"),
+        ],
+    )
+    tree = WorkerSpec(4, host=local, children=[stage]) if nested else stage
+    with Worker(tree, platform="a5", runtime=runtime, transport="mpi") as worker:
+        launch = worker._owned_mpi_launch
+        assert launch is not None
+        topology = launch.topology
+        parent_rank = 0
+        if nested:
+            (parent,) = topology.children_of(0)
+            assert runtime_mod._supports_l3_staging(topology, parent)
+            parent_rank = parent.rank
+        local_chip, peer_a, peer_b, sub = topology.children_of(parent_rank)
+        assert not runtime_mod._supports_l2_staging(topology, sub)
+        for chip, grant in ((local_chip, 6), (peer_a, 3), (peer_b, 3)):
+            with runtime_mod._create_rank_worker(topology, chip) as child:
+                assert child._mpi_staging_grant == grant
+        shm.f_bavail = 1
+        with runtime_mod._create_rank_worker(topology, peer_a) as child:
+            assert child._mpi_staging_grant == 1
+
+
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
 def test_a5_hbg_mpi_forwards_pgo_only_to_chips(platform):
     tree = WorkerSpec(

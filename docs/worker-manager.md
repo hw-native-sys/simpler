@@ -176,7 +176,7 @@ Resource reports can tighten or widen admission within that bound at
 physical retirement. See [automatic admission](task-flow.md#automatic-run-admission).
 
 A nested Worker follows its own runtime grant. Remote endpoints have one
-ordered command lane. A2/A3 Direct MPI L2 endpoints with a TMR or HBG
+ordered command lane. A2/A3 and A5 Direct MPI L2 endpoints with a TMR or HBG
 grant above one can also stage up to `grant - 1` successors under a
 standalone or nested L3.
 The scheduler tracks capacity by logical worker ID and uses the minimum
