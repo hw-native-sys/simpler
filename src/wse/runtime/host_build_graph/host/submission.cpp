@@ -173,6 +173,15 @@ TaskOutputTensors submit_impl(
             if (args.predicate().op != PredicateOp::NONE || args.allow_early_resolve())
                 throw std::invalid_argument("managed WSE graphs require unconditional tasks with ordinary completion");
         }
+        if (!launch.collective_peers.empty()) {
+            std::set<std::pair<uint32_t, uint32_t>> unique;
+            for (const auto &peer : launch.collective_peers) {
+                if (peer.device_id == state.device_id || peer.core_id >= uint32_t(orch.total_cluster_count) ||
+                    !unique.emplace(peer.device_id, peer.core_id).second)
+                    throw std::invalid_argument("Invalid or duplicate remote collective Core");
+            }
+            captured.collective_peers = launch.collective_peers;
+        }
         if (!launch.group_ids.empty()) {
             std::lock_guard lock(state.launches_mutex);
             std::set<uint32_t> ids;

@@ -434,12 +434,8 @@ extern "C" void kernel_entry(int64_t *args) {
             reinterpret_cast<BF *>(io + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::PRE_NORM)
         );
         pipe_sync();
-        constexpr auto stride = layout::TABLE_STRIDE;
-        const auto *ranks =
-            reinterpret_cast<const std::array<uint32_t, layout::RANKS> *>(arena + layout::TABLE + pe * stride);
-        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(ranks + 1);
         // Keep the FP64 totals for RMSNorm and round the coefficient statistics to FP32.
-        static_assert(2 * kStatSlots * sizeof(double) == layout::PAYLOAD);
+        static_assert(8 * kStatSlots * sizeof(double) == layout::PAYLOAD);
         auto *partial = reinterpret_cast<double *>(arena + layout::PARTIAL);
         auto *total = reinterpret_cast<double *>(arena + layout::TOTAL);
         for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
@@ -451,9 +447,18 @@ extern "C" void kernel_entry(int64_t *args) {
             TCVT(wide, value);
             TSTORE(dst, wide);
         }
-        wse::allreduce<double>(
-            args, wse::GroupRanks<layout::RANKS>{group, *ranks}, *buffers, layout::PAYLOAD, wse::ReduceOp::SUM
-        );
+        // One Core submits all eight rows together after every local producer finishes.
+        pipe_sync();
+        auto block = wse::init_block_group(args);
+        block.sync();
+        if (pe == 0) {
+            const auto *collective =
+                reinterpret_cast<const wse::CollectiveGroup<layout::RANKS> *>(arena + layout::TABLE);
+            const auto *buffers =
+                reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(collective + 1);
+            wse::allreduce<double>(args, *collective, *buffers, layout::PAYLOAD, wse::ReduceOp::SUM);
+        }
+        block.sync();
         for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
             GlobalRow<double, kStatSlots> src(total + row * kStatSlots);
             GlobalRow<float, kStatSlots> dst(statistics + row * kStatSlots);
@@ -471,6 +476,6 @@ extern "C" void kernel_entry(int64_t *args) {
             reinterpret_cast<BF *>(io + layout::NORM)
         );
         pipe_sync();
-        wse::init_block_group(args).sync();
+        block.sync();
     });
 }

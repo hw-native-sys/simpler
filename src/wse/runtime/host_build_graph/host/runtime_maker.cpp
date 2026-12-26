@@ -32,6 +32,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -319,7 +320,6 @@ struct HostOrchEntryPoints {
     OrchestrationEntryFunc entry{nullptr};
     OrchestrationBindFunc bind{nullptr};
     // Lets the .so release what it holds for a bind, once that bind's entry has returned.
-    // Optional: a .so built before this entry point existed holds nothing per bind.
     OrchestrationFinishFunc finish{nullptr};
     int32_t pool_count{0};
 };
@@ -647,6 +647,9 @@ bool create_scheduler_state(
     const uint32_t core_count = worker_count / WSE_PE_PER_CORE;
     std::vector<WseNodePlan> plans(count);
     std::vector<WseCommPlan> communications;
+    // Application SRAM windows are shared by every task in this run.
+    std::set<std::pair<uint32_t, uint32_t>> peer_keys;
+    std::vector<wse::CollectiveMember> collective_peers;
     std::vector<wse::CalendarTask> tasks(count);
     const SchedulerGraphAccess access(view);
     uint64_t expected = 0;
@@ -741,6 +744,10 @@ bool create_scheduler_state(
             plan.group_count = launches[ref]->groups.size();
             plan.groups_offset = reserve(plan.group_count * sizeof(uint32_t), alignof(uint32_t));
         }
+        if (launches[ref]) {
+            for (const auto &peer : launches[ref]->collective_peers)
+                if (peer_keys.emplace(peer.device_id, peer.core_id).second) collective_peers.push_back(peer);
+        }
         plan.wait_count = task.waits.size();
         plan.waits_offset = task.waits.empty() ? 0 : reserve(task.waits.size() * sizeof(uint32_t), alignof(uint32_t));
         expected += !plan.host_done;
@@ -754,6 +761,8 @@ bool create_scheduler_state(
         LOG_ERROR("WSE failed to plan the Core and PE calendars");
         return false;
     }
+    const auto peers_offset =
+        reserve(collective_peers.size() * sizeof(wse::CollectiveMember), alignof(wse::CollectiveMember));
     const auto comm_offset = reserve(communications.size() * sizeof(WseCommPlan), alignof(WseCommPlan));
     const uint64_t indices_offset = reserve(calendar.indices.size() * sizeof(uint32_t), alignof(uint32_t));
     const uint64_t rows_offset =
@@ -792,6 +801,9 @@ bool create_scheduler_state(
         }
     }
     auto *descriptor = reinterpret_cast<WseGraphDescriptor *>(descriptor_bytes);
+    descriptor->collective_peers_offset = peers_offset;
+    descriptor->collective_peer_count = collective_peers.size();
+    copy_table(peers_offset, collective_peers);
     descriptor->comm_offset = comm_offset;
     descriptor->comm_count = communications.size();
     copy_table(comm_offset, communications);
@@ -1073,7 +1085,7 @@ int32_t run_host_orchestration(
     // Finish the DSO's per-bind state on every exit, then unbind the stack-owned context.
     // The context remains reachable until finish returns.
     RAIIScopeGuard orch_finish([entry_points]() {
-        if (entry_points->finish != nullptr) entry_points->finish();
+        entry_points->finish();
         entry_points->bind(nullptr);
     });
 
@@ -1351,21 +1363,15 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         // The orch .so has its own framework_bind_orch_context and the context
         // pointer it sets (orchestration/common.cpp is compiled into it); resolve it
         // now so the per-run bind can set it before the .so's inline rt_submit_* run.
-        auto check_abi = reinterpret_cast<OrchCheckAbi>(dlsym(handle, "framework_check_orch_abi"));
-        if (!check_abi || !check_abi(ORCH_ABI_VERSION, sizeof(OrchOps), 0)) {
-            LOG_ERROR("host-orch: incompatible orchestration ABI or Calendar capabilities");
-            dlclose(handle);
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        auto check_wse = reinterpret_cast<WseOrchCheckAbi>(dlsym(handle, "framework_check_wse_orch_abi"));
-        if (!check_wse || !check_wse(WSE_ORCH_ABI_VERSION, sizeof(WseOrchOps))) {
-            LOG_ERROR("host-orch: incompatible WSE orchestration ABI, rebuild the orchestration library");
-            dlclose(handle);
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
         void *bind_sym = dlsym(handle, "framework_bind_orch_context");
         if (bind_sym == nullptr) {
             LOG_ERROR("host-orch: orch .so does not export framework_bind_orch_context: %s", dlerror());
+            dlclose(handle);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        auto finish = reinterpret_cast<OrchestrationFinishFunc>(dlsym(handle, "framework_finish_orch"));
+        if (!finish) {
+            LOG_ERROR("host-orch: orch .so does not export framework_finish_orch: %s", dlerror());
             dlclose(handle);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -1380,11 +1386,7 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         eps->pool_count = pool_count;
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
-        // Optional, and looked up without failing the registration: a .so built before this
-        // entry point existed holds nothing per bind. dlerror() is drained here so the next
-        // caller does not read this miss as its own failure.
-        eps->finish = reinterpret_cast<OrchestrationFinishFunc>(dlsym(handle, "framework_finish_orch"));
-        (void)dlerror();
+        eps->finish = finish;
         out->host_dlopen_handle = handle;
         out->host_orch_func_ptr = eps;
         LOG_INFO("host-orch: loaded orchestration entry '%s' on host", orch_func_name);

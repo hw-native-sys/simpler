@@ -100,7 +100,7 @@ void trial(
     }
     char error[256]{};
     auto create = [&] {
-        return wse_create_run_with_gm_windows_v4(
+        return wse_create_run_with_gm_windows(
             &wire.descriptor, 2, regions, 2, 1, windows.data(), windows.size(), &binding, 3, error, sizeof(error), ports
         );
     };

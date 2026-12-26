@@ -1,6 +1,8 @@
 # WSE collectives within a GM domain
 
-Declare a static resource table in the kernel's layout header. Each rank binds one application
+Plan capacities at compile time. During Host orchestration, write each Core's group
+and buffer records to its local SRAM before submitting the task. The kernel reads
+these records by const reference. Each rank binds one application
 SRAM window. Group ranks select distinct (Device, Core) pairs. Offsets and lengths
 are bytes relative to the owning Core's window. Rank 0 is the root for rooted
 operations. All ranks agree on member order. Each AllToAllV rank supplies its own arguments. The other operations share a resource table.
@@ -14,8 +16,8 @@ rank before placing its buffers. No physical mapping, DMA or allocation is neede
 ```cpp
 #include <wse/collective_requirements.h>
 
-constexpr auto req = wse::allreduce_requirements<double>(80, 0, 512);
-static_assert(req.scratch_bytes == 1016 && req.counter_count == 13);
+constexpr auto req = wse::allreduce_requirements<double>(80, 0, 2048);
+static_assert(req.scratch_bytes == 4064 && req.counter_count == 13);
 static_assert(req.alignment == 8);
 ```
 
@@ -40,11 +42,11 @@ The queries size auxiliary storage. Window bounds and actual read/write
 conflicts are checked by the primitive where visible. For AllToAllV,
 deployment validates conflicts across independent send lists.
 
-For HC FFN each PE reduces 512 bytes of FP64 data. Ranks 0 through 15
-require 1016 bytes and 13 counters, ranks 16 through 63 need 504 bytes
+For HC FFN each Core reduces 2048 bytes of FP64 data. Ranks 0 through 15
+require 4064 bytes and 13 counters, ranks 16 through 63 need 2016 bytes
 and 12 counters, and ranks 64 through 79 need only one counter. The
 [operator](../../../tests/st/wse/host_build_graph/dsv41/operators/hc_ffn/kernels/orchestration/layout.h)
-takes the maximum across all ranks and rounds the scratch stride to 1024 bytes
+takes the maximum across all ranks and rounds the scratch stride to 4096 bytes
 to preserve its existing 64-byte layout.
 
 ## Resource lifetime
@@ -54,9 +56,9 @@ send as soon as its source is ready, even if its peer has yet to subscribe.
 
 | Phase | Responsibility |
 | ----- | -------------- |
-| Layout | Define per-rank byte offsets and capacities for source, destination, required scratch and counters in the static table. |
-| Before launch | Bind each Core's SRAM window, reserve the ranges and establish how counters will be initialized. |
-| Execution | Use the reserved ranges directly. DMA makes the payload visible before adding its byte count to the receiver's counter. |
+| Layout | Choose logical ranks, query per-rank requirements and budget space for metadata, data, scratch and counters. |
+| Before launch | Bind physical Cores, write the group and buffer records into each local workspace and initialize the counters. |
+| Execution | Read the local table and use the reserved ranges directly. DMA makes the payload visible before adding its byte count to the receiver's counter. |
 
 Zero both arrays at deployment before any producer can send. Each receive
 advances its own target by the expected remote bytes for that step. For example,
@@ -67,28 +69,32 @@ Each slot has a single receiver. Independent operations need disjoint slots.
 
 ## Logical rank selection
 
-The DSv4.1 operators retain their existing input reads, synchronized starts
-and registered PE membership. The Host precomputes the parent indices in
-logical rank order and each rank's buffer offsets and capacities.
-`wse::GroupRanks<N>{group, indices, first}` selects parent rank
-`first + indices[i]` for logical rank `i`. The optional base defaults to zero.
-WO Input selects eight PE 0 members on one Device. HC FFN selects the same
-PE lane on 80 Cores across four Devices. The selection consumes no Group ID
-and has no barrier. Both operators read the buffer records directly from SRAM.
+All ten primitives take a [`wse::CollectiveGroup<N>`](../platform/include/wse/collective_group.h).
+Each Core has one logical rank. The Host stores the local rank and the same
+ordered array of distinct `{device_id, core_id}` pairs in each Core's SRAM.
+The array order determines buffer indices, roots and AllToAllV destinations.
+No synchronization Group ID or registration is required.
+
+One thread issues the collective for its Core. The operator must order local
+producers before that call and local consumers after it. The group itself
+does not elect a thread. WO Input gathers eight heads per group. HC FFN
+combines all eight rows in one 80-Core AllReduce across four Devices.
+These operators retain the original input synchronization separately.
 
 ## Device membership
 
-All ten primitives accept local and cross-Device groups. Use `rt_define_wse_group`
-for local pairs. For a cross-Device invocation, each participating child declares
-the same ordered physical endpoints and binds the group to its local launch.
+Bind local SRAM windows as tensor operands. For cross-Device operations,
+list the remote Cores needed by this launch once per child. For example,
+given an ordered group spanning Devices 4 and 6 in the same GM domain,
 
 ```cpp
-// With four Devices per GM domain, Devices 4 and 6 share a domain.
-rt_define_wse_domain_group(0, {{6, 1, 0}, {4, 1, 0}});
-launch.group_ids = {0};
+for (const auto &member : group.members)
+    if (member.device_id != rt_wse_device_id())
+        launch.collective_peers.push_back(member);
 ```
 
-Submit the children together. Bind each local application window as a tensor and
+The runtime uses this list to publish remote SRAM windows. Rank order comes
+from the group in SRAM. Submit the children together. Bind each local application window as a tensor and
 keep all sources live through completion. Initialize counters and targets before any child
 can send. Each process resolves the physical Device and Core to its own mapping
 and adds the corresponding rank's byte offset. DMA writes the payload to peer
@@ -140,10 +146,12 @@ require three butterfly steps per phase. Physical Core IDs can be bound later.
 
 Each rank sums 128 KiB of FP32 data. Scratch receives 64, 32 and 16 KiB
 in consecutive ReduceScatter steps. AllGather writes directly to the output.
-Each step has one arrival word and one target. Each window needs 368 KiB plus 48 bytes.
+Each step has one arrival word and one target. Data, scratch and counters use 368 KiB plus 48 bytes. The table below needs another 324 bytes per Core.
 
 ```cpp
-#include <wse/collective.h>
+#include <wse/collective_group.h>
+#include <wse/collective_requirements.h>
+#include <cstring>
 
 inline constexpr uint32_t INPUT_BYTES   = 128 * 1024;
 inline constexpr uint32_t OUTPUT_BYTES  = INPUT_BYTES;
@@ -159,55 +167,71 @@ inline constexpr uint32_t TOTAL_BYTES    = NOTIFY_OFFSET + wse::collective_count
 static_assert(TOTAL_BYTES == 376880);
 ```
 
-### 2. Build the resource table at compile time
+### 2. Reserve space for the local table
 
-These eight ranks use identical offsets in separate windows. For asymmetric
-layouts, fill the table by rank and size each window independently.
+The shared layout header defines the table type and its offset. The Host fills
+the records after binding the physical Cores. The same layout works for an
+asymmetric deployment when the Host fills each record from its owner's offsets.
 
 ```cpp
-inline constexpr auto buffers = [] {
-    std::array<wse::CollectiveBuffer, 8> table{};
-    for (auto &b : table) {
-        b = {SRC_OFFSET,     INPUT_BYTES,
-             DST_OFFSET,     OUTPUT_BYTES,
-             SCRATCH_OFFSET, SCRATCH_BYTES,
-             NOTIFY_OFFSET,  COUNTER_COUNT};
-    }
-    return table;
-}();
+struct AllReduceTable {
+    wse::CollectiveGroup<8> group;
+    std::array<wse::CollectiveBuffer, 8> buffers;
+};
+inline constexpr uint32_t TABLE_OFFSET = TOTAL_BYTES;
+static_assert(TABLE_OFFSET % alignof(AllReduceTable) == 0);
+inline constexpr uint32_t WINDOW_BYTES = TABLE_OFFSET + sizeof(AllReduceTable);
+static_assert(WINDOW_BYTES == 377204);
 ```
 
-### 3. Place ranks and prepare SRAM before launch
+### 3. Bind Cores and construct the records on the Host
 
-Use PE 0 of Cores 1, 3, 5, 7, 9, 11, 13 and 15 in rank order on one Device.
-Bind at least `TOTAL_BYTES` per Core, reserve the ranges above and clear 48 bytes
-starting at `NOTIFY_OFFSET` before any producer can send.
-
-### 4. Register the ordered members and bind the group during host orchestration
-
-This excerpt shows only group 0 of the [local test](../../../tests/st/wse/host_build_graph/collective/orchestration.cpp).
-Block placement and arguments are omitted.
+Reserve at least `WINDOW_BYTES` in each application window. This example uses
+identical offsets on Cores 1, 3, 5, 7, 9, 11, 13 and 15 in rank order.
 
 ```cpp
-std::vector<wse::GroupMember> members;
-for (unsigned r = 0; r < 8; ++r) members.push_back({2 * r + 1, 0});
-rt_define_wse_group(0, members);
-launch.group_ids = {0};
-rt_submit_wse_task(0, invocation, launch);
-```
-
-### 5. Look up the bound group and use the reserved ranges in the kernel
-
-Every member passes group ID 0 to `init_group`. No group barrier is needed.
-In the first exchange, rank 0 resolves rank 4 to Core 9 through the group
-and uses `buffers[4]` to locate its scratch and counter within that window.
-
-```cpp
-extern "C" void kernel_entry(int64_t *args) {
-    auto group = wse::init_group(args, 0);
-    wse::allreduce(args, group, buffers, INPUT_BYTES, wse::ReduceOp::SUM);
+AllReduceTable table{};
+for (unsigned r = 0; r < 8; ++r) {
+    table.group.members[r] = {rt_wse_device_id(), 2 * r + 1};
+    table.buffers[r] = {SRC_OFFSET, INPUT_BYTES, DST_OFFSET, OUTPUT_BYTES,
+                        SCRATCH_OFFSET, SCRATCH_BYTES, NOTIFY_OFFSET, COUNTER_COUNT};
 }
 ```
+
+### 4. Install one copy per Core before the first launch
+
+Set each local rank and clear only the arrival and target words. Replays reuse
+the table and advance the counters. Reinitialize on a fresh deployment after
+all previous users have retired.
+
+```cpp
+for (unsigned r = 0; r < 8; ++r) {
+    table.group.local_rank = r;
+    auto base = rt_wse_local_sram(table.group.member(r).core_id).base;
+    std::memset(reinterpret_cast<void *>(base + NOTIFY_OFFSET), 0,
+                wse::collective_counter_bytes(COUNTER_COUNT));
+    std::memcpy(reinterpret_cast<void *>(base + TABLE_OFFSET), &table, sizeof(table));
+}
+```
+
+### 5. Read the local table and call AllReduce
+
+The kernel includes `wse/collective.h` and the shared layout header.
+Rank 0 resolves rank 4 to Core 9 and uses `table.buffers[4]` for its scratch and counters.
+
+```cpp
+void reduce_core(int64_t *args, uint64_t base) {
+    const auto &table = *reinterpret_cast<const AllReduceTable *>(base + TABLE_OFFSET);
+    wse::allreduce(args, table.group, table.buffers, INPUT_BYTES, wse::ReduceOp::SUM);
+}
+```
+
+The [test orchestration](../../../tests/st/wse/host_build_graph/collective/layout.h)
+also prepares subgroup records, sparse layouts and per-rank AllToAllV descriptors.
+The [managed DMA handoff test](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
+uses a graph-allocated scratch tensor. The Host stores relative offsets in SRAM.
+Once the graph has assigned the tensor address, the kernel adds its offset to
+the destination and notification fields in a local copy.
 
 Each buffer record contains the source offset and capacity, destination offset
 and capacity, scratch offset and capacity, then counter offset and count.
@@ -322,15 +346,16 @@ completion or an indefinite wait.
 
 ## Completion and reuse
 
-All primitives share the calling PE's two slots with ordinary DMA.
-Consume every earlier ticket on that PE with `dma_wait_source` before entry.
+All primitives share the issuer's two slots with ordinary DMA.
+Consume every earlier ticket on that thread with `dma_wait_source` before entry.
 Even a completed transfer holds a slot until its ticket is consumed. WSESim
-rejects a busy caller before that PE makes a local copy or submits DMA.
+rejects a busy caller before it makes a local copy or submits DMA.
 This is a local check. It does not synchronize peers or roll back their writes.
 
 Each primitive blocks until this rank's output is available and its own tickets have
 been consumed. No operation calls a group barrier. A receiver may subscribe
-after the write arrives. The [DMA API](sram.md#write-with-notify-and-receiver-subscriptions)
+after the write arrives. WSESim bounds each collective notification wait
+to 15 seconds even without a registered synchronization Group. The [DMA API](sram.md#write-with-notify-and-receiver-subscriptions)
 distinguishes local source reuse from incoming data visibility.
 
 Replay keeps the same SRAM and advances the targets without a Host upload.
@@ -345,11 +370,14 @@ WSESim validates the group, windows,
 capacities, counter counts and write ranges visible to the caller before issuing DMA. See the [test layouts](../../../tests/st/wse/host_build_graph/collective/layout.h)
 for independent invocations and asymmetric offsets.
 
-## Binary compatibility
+## Building and deploying WSE components
 
-Regenerate old layouts that reserved only four bytes per counter.
-The buffer record still has eight fields, but each logical slot now uses eight bytes.
-Rebuild the simulator, PE executor and kernels together. The DMA port now
-consumes a ticket in one call and Group lookup returns a Device endpoint.
-DeviceRunner requires `wse_create_run_with_gm_windows_v4` and the kernel loader
-requires `wse_linx_bind_kernel_v3` before passing the new port layouts.
+Rebuild and deploy the Runtime, orchestration libraries, PE Executor and kernels
+together. Start a fresh Worker with the new binaries and replace any cached
+callables. The launch descriptor includes the remote collective members.
+Each counter slot needs eight bytes for the arrival and target words.
+
+WSE registration checks the orchestration entry, context binding and cleanup
+exports. DeviceRunner loads `wse_create_run_with_gm_windows`. The kernel loader
+checks the simulator family and resolves `wse_linx_bind_kernel` and `kernel_entry`.
+These interfaces have no version suffix or fallback.

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <utility>
 #include <vector>
+#include "wse/collective_group.h"
 #include "wse/group_types.h"
 #include "host_build_graph/host/orch_ops.h"
 
@@ -32,6 +33,8 @@ struct WseLaunchSpec {
     std::vector<WseBlockPlacement> placement;
     std::vector<const CoreTaskArgs *> block_args;
     std::vector<uint32_t> group_ids;
+    // Expose only named remote SRAM windows. No synchronization slots are allocated.
+    std::vector<wse::CollectiveMember> collective_peers;
 };
 
 // A managed SRAM root can become readable before its writer retires.
@@ -47,10 +50,6 @@ struct WseCommSpec {
     // Explicitly continue a transfer into the same slot in this unrolled HBG.
     TaskId previous_round{TaskId::invalid()};
 };
-
-// Bump for changes to the WSE callbacks or their argument layouts, even at unchanged size.
-inline constexpr uint32_t WSE_ORCH_ABI_VERSION = 5;
-using WseOrchCheckAbi = bool (*)(uint32_t version, uint32_t bytes);
 
 struct WseOrchOps : OrchOps {
     uint32_t device_id;

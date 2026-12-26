@@ -93,7 +93,7 @@ inline void deploy(const ChipTaskArgs &args) {
         launch.placement.emplace_back(local.core_at(block));
         launch.block_args.push_back(&blocks[block]);
     }
-    orchestration::prepare_tables<layout::RANKS, 1>(
+    orchestration::prepare_tables<layout::RANKS>(
         placement, frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
     );
     CoreTaskArgs invocation;

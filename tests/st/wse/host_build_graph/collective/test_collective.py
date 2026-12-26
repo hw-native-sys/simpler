@@ -72,6 +72,17 @@ def rank_input(r):
     return data
 
 
+def check_table(out, rank, members):
+    # The Host installs the group followed by the first eight broadcast buffer records.
+    words = memoryview(out).cast("B")[502000:].cast("I")
+    assert words[0] == rank
+    for peer, endpoint in enumerate(members):
+        assert tuple(words[1 + 2 * peer : 3 + 2 * peer]) == endpoint
+        start = 17 + 8 * peer
+        offset = 32 * peer
+        assert tuple(words[start : start + 8]) == (offset, 256, offset + 256, 256, offset + 512, 2048, offset + 2560, 6)
+
+
 def check_rank(r, out, rounds=1):
     base = 20480 + r * 8
     assert out[base + LARGE_ELEMENTS : base + 2 * LARGE_ELEMENTS] == array(
@@ -122,9 +133,14 @@ def check_rank(r, out, rounds=1):
 
 
 @pytest.mark.device_count(1)
-def test_collective(st_platform, st_device_ids):
+@pytest.mark.parametrize("mapped", [False, True], ids=["ordered", "reversed"])
+def test_collective(st_platform, st_device_ids, mapped):
     entry = build_callable(
-        st_platform, Path(__file__).parent, "orchestration.cpp", [D.INOUT] * 8, [("kernel.cpp", [D.INOUT])]
+        st_platform,
+        Path(__file__).parent,
+        "orchestration.cpp",
+        [D.INOUT] * 8 + [D.SCALAR],
+        [("kernel.cpp", [D.INOUT])],
     )
     worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     try:
@@ -132,19 +148,25 @@ def test_collective(st_platform, st_device_ids):
         memory = worker.device_memory()
         args = TaskArgs()
         windows = []
-        for r in range(8):
-            w = memory.get_base_addr(coreid=2 * r + 1)
-            windows.append(w)
+        for core_index in range(8):
+            r = 7 - core_index if mapped else core_index
+            w = memory.get_base_addr(coreid=2 * core_index + 1)
+            windows.append((r, w))
             data = rank_input(r)
             worker.copy_to(w, data)
             args.add_tensor(w.tensor(shapes=(WINDOW_FLOATS,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
+        args.add_scalar(int(mapped))
+        members = [(st_device_ids[0], 2 * i + 1) for i in range(8)]
+        if mapped:
+            members.reverse()
         registration = worker.register(entry)
         # Replay the same SRAM without a second upload. Each run retires before the next.
         for rounds in (1, 2, 3):
             worker.run(registration, args, CallConfig())
-            for r, w in enumerate(windows):
+            for r, w in windows:
                 out = array("f", [0]) * WINDOW_FLOATS
                 worker.copy_from(out, w)
+                check_table(out, r, members)
                 check_rank(r, out, rounds)
     finally:
         worker.close()
@@ -205,7 +227,9 @@ def test_domain_collectives(st_platform, st_device_ids, kernel, capfd):
             worker.submit(program).wait(timeout=120)
             for r, w in enumerate(windows):
                 worker.copy_from(host, w)
-                check_rank(r, array("f", bytes(host.host_view())))
+                out = array("f", bytes(host.host_view()))
+                check_table(out, r, [(devices[i % 4], 1 + 2 * (i // 4)) for i in range(8)])
+                check_rank(r, out)
         finally:
             worker.release_buffer(host)
     finally:

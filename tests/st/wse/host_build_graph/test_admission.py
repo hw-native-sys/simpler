@@ -90,26 +90,7 @@ def admission_artifacts(tmp_path_factory):
         missing.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
         subprocess.run(["c++", "-shared", "-fPIC", str(missing), "-o", str(path / f"missing-{arch}.so")], check=True)
     subprocess.run(
-        ["c++", "-shared", "-fPIC", str(source), str(path / "missing-wse.cpp"), "-o", str(path / "legacy-wse.so")],
-        check=True,
-    )
-    # An older image can have both the target metadata and the old LINX binder.
-    legacy = path / "legacy-binder.cpp"
-    legacy.write_text(
-        'extern "C" void *wse_linx_bind_kernel(void *entry) { return entry; }\n'
-        'extern "C" void *wse_linx_bind_kernel_v2(void *entry) { return entry; }\n'
-    )
-    subprocess.run(
-        [
-            "c++",
-            "-shared",
-            "-fPIC",
-            str(source),
-            str(path / "missing-wse.cpp"),
-            str(legacy),
-            "-o",
-            str(path / "old-port.so"),
-        ],
+        ["c++", "-shared", "-fPIC", str(source), str(path / "missing-wse.cpp"), "-o", str(path / "missing-binder.so")],
         check=True,
     )
     return path, marker
@@ -128,7 +109,7 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
     runtime = _ROOT / "build/lib" / arch / "sim/host_build_graph/libhost_runtime.so"
     assert runtime.exists(), f"required runtime not built: {runtime}"
     opposite = "a5" if arch == "wse" else "wse"
-    invalid = [opposite, "untagged", "unknown", f"missing-{arch}", "legacy-wse", "old-port"]
+    invalid = [opposite, "untagged", "unknown", f"missing-{arch}", "missing-binder"]
     marker.unlink(missing_ok=True)
     result = subprocess.run(
         [
@@ -155,40 +136,21 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
 
 
 @pytest.mark.device_count(1)
-def test_wse_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_host_log):
+@pytest.mark.parametrize("missing", ["framework_bind_orch_context", "framework_finish_orch"])
+def test_wse_orchestration_entry_points(st_platform, st_device_ids, tmp_path, capfd, drain_host_log, missing):
     compiler = KernelCompiler(st_platform)
     source = tmp_path / "probe.cpp"
-    source.write_text(
-        '#include "orchestration_api.h"\n'
-        'extern "C" unsigned common_version() { return ORCH_ABI_VERSION; }\n'
-        'extern "C" unsigned common_size() { return sizeof(OrchOps); }\n'
-        'extern "C" unsigned wse_size() { return sizeof(WseOrchOps); }\n'
-        'extern "C" void probe(const ChipTaskArgs &) {}\n'
-    )
-    binary = compiler.compile_orchestration("host_build_graph", str(source))
-    shared = tmp_path / "probe.so"
-    shared.write_bytes(binary)
-    library = ctypes.CDLL(str(shared))
-    check = library.framework_check_wse_orch_abi
-    check.argtypes = [ctypes.c_uint32] * 2
-    check.restype = ctypes.c_bool
-    size = library.wse_size()
-    assert check(5, size)
-    assert not any(check(version, size) for version in range(1, 5))
-    assert not check(5, size - 1)
-
-    # A library can implement the common table exactly and still lack WSE callbacks.
+    exports = {
+        "framework_bind_orch_context": 'extern "C" void framework_bind_orch_context(void *) {}',
+        "framework_finish_orch": 'extern "C" void framework_finish_orch() {}',
+    }
     source.write_text(
         'extern "C" void probe(const void *) {}\n'
-        'extern "C" void framework_bind_orch_context(void *) {}\n'
-        'extern "C" void framework_finish_orch() {}\n'
         'extern "C" int simpler_host_log_bind_state(void *) { return 0; }\n'
-        'extern "C" bool framework_check_orch_abi(unsigned v, unsigned n, unsigned caps) {\n'
-        f"    return v == {library.common_version()} && n == {library.common_size()} && caps == 0;\n"
-        "}\n"
+        + "\n".join(body for name, body in exports.items() if name != missing)
     )
-    stale = tmp_path / "common_only.so"
-    subprocess.run([compiler.host_gxx.cxx_path, "-shared", "-fPIC", str(source), "-o", str(stale)], check=True)
+    incomplete = tmp_path / "incomplete.so"
+    subprocess.run([compiler.host_gxx.cxx_path, "-shared", "-fPIC", str(source), "-o", str(incomplete)], check=True)
 
     def chip(image):
         return ChipCallable.build(signature=[], func_name="probe", binary=image, children=[])
@@ -196,9 +158,10 @@ def test_wse_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drai
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         with pytest.raises(RuntimeError):
-            worker.register(chip(stale.read_bytes()))
-        assert "incompatible WSE orchestration ABI" in drain_host_log(capfd)
-        worker.register(chip(binary))
+            worker.register(chip(incomplete.read_bytes()))
+        assert f"does not export {missing}" in drain_host_log(capfd)
+        source.write_text('#include "orchestration_api.h"\nextern "C" void probe(const ChipTaskArgs &) {}\n')
+        worker.register(chip(compiler.compile_orchestration("host_build_graph", str(source))))
 
 
 def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_host=False):

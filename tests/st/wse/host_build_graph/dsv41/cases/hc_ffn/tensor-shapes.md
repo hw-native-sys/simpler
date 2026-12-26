@@ -36,20 +36,21 @@ AllReduce buffer and per-PE scratch.
 Host BF16 inputs accept raw `uint16` bits or numeric values converted to BF16.
 The coefficients, scale, bias and Fn inputs are cast to FP32 before encoding.
 Before launch each rank receives its packed Fn, scales, bias, 64 gamma values,
-and Host activation shards. C++ orchestration builds four tables of 2,880 bytes each. Each table
-contains 80 parent PE ranks and 80 complete buffer records. The frame reserves
+and Host activation shards. C++ orchestration builds one 3,204-byte table per Core. It contains
+the local rank, 80 ordered Device and Core pairs and 80 complete buffer records. The frame reserves
 38,976 bytes for fixed inputs and outputs. Host inputs add 4,096 bytes for
 residual, 1,024 for attention and 768 for coefficients when present.
 Local resident inputs use their original allocations.
 
 Each rank needs a 64-byte workspace header. Statistics, scratch for computation,
-pre-normalization values and AllReduce resources occupy 24,256 bytes.
+pre-normalization values and AllReduce resources occupy 15,680 bytes.
 C++ orchestration reserves another 5,888 bytes for three remote input slots,
-bringing the total to 30,208 bytes. The kernel receives the rank, Group ID
+bringing the total to 21,632 bytes. The kernel receives the rank, Group ID
 and a mask selecting which slots to fill. Local inputs are read directly.
 Each Device launches 20 Blocks.
-Each owner reads its remote inputs before computing. Each PE reduces
-512 bytes of FP64 statistics across 80 Cores.
+Each owner reads its remote inputs before computing. After all threads finish widening their rows, one thread per Core issues
+a single AllReduce over 2,048 bytes of FP64 statistics across 80 Cores.
+All threads wait for the result before converting their rows back to FP32.
 
 The Simpler CPU reference runs Recipes HC Post and HC Pre, then applies standalone RMSNorm to the BF16 pre-mix output. HC Pre and RMSNorm use `1e-20` for RMS and Sinkhorn uses `1e-6`.
 

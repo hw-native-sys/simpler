@@ -8,13 +8,14 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "layout.h"
+#include <wse/collective.h>
+#include "collective_test_group.h"
 
 extern "C" void kernel_entry(int64_t *args) {
-    const auto group = wse::init_group(args, 0);
-    // Complete admission, then silently omit the root's push. No PE reports
-    // an error until a receiver's notification deadline expires.
-    group.sync();
+    const auto &window = *reinterpret_cast<const Tensor *>(args[0]);
+    const auto &t = *reinterpret_cast<const TestTables *>(window.buffer.addr + TABLE_OFFSET);
+    const auto &group = t.group;
+    // Omit the root push. Receivers must time out without a synchronization Group.
     if (group.rank() == 0) return;
-    wse::broadcast(args, group, broadcast, 131);
+    wse::broadcast(args, group, t.broadcast, 131);
 }

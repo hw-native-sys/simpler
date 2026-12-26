@@ -51,7 +51,10 @@ inline void deploy(const ChipTaskArgs &args) {
         placement[rank] = {devices[owner / 30], owner % 30, offset};
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({devices[owner / 30], owner % 30, pe});
-        if (owner / 30 != child) continue;
+        if (owner / 30 != child) {
+            launch.collective_peers.push_back({devices[owner / 30], owner % 30});
+            continue;
+        }
         if (slot >= blocks.size()) throw std::invalid_argument("HC Block count");
         auto &block = blocks[slot];
         auto &frame = views[slot];
@@ -85,7 +88,7 @@ inline void deploy(const ChipTaskArgs &args) {
         ++slot;
     }
     if (slot != blocks.size()) throw std::invalid_argument("HC local Block count");
-    orchestration::prepare_tables<layout::RANKS, layout::LANES>(
+    orchestration::prepare_tables<layout::RANKS>(
         placement, frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
     );
     orchestration::define_group(id, members, true);

@@ -29,32 +29,22 @@ constexpr unsigned WORK = COEFF + ACTIVATION_BYTES[2];
 constexpr unsigned PRE_NORM = WORK + 2048;
 constexpr unsigned TABLE = PRE_NORM + 1024;
 constexpr unsigned RANKS = 80;
-constexpr unsigned LANES = 4;
-constexpr unsigned PAYLOAD = 64 * sizeof(double);
+constexpr unsigned PAYLOAD = 8 * 32 * sizeof(double);
 constexpr auto REQ = wse::uniform_requirements(RANKS, PAYLOAD, wse::allreduce_requirements<double>);
 constexpr unsigned ALIGNMENT = 64;
-constexpr unsigned TABLE_STRIDE = RANKS * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer));
-constexpr unsigned PARTIAL = TABLE + LANES * TABLE_STRIDE;
-constexpr unsigned TOTAL = PARTIAL + LANES * PAYLOAD;
-constexpr unsigned SCRATCH = TOTAL + LANES * PAYLOAD;
+constexpr unsigned TABLE_BYTES = sizeof(wse::CollectiveGroup<RANKS>) + RANKS * sizeof(wse::CollectiveBuffer);
+constexpr unsigned PARTIAL = TABLE + (TABLE_BYTES + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned TOTAL = PARTIAL + PAYLOAD;
+constexpr unsigned SCRATCH = TOTAL + PAYLOAD;
 constexpr unsigned SCRATCH_STRIDE = (REQ.scratch_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
-constexpr unsigned NOTIFY = SCRATCH + LANES * SCRATCH_STRIDE;
+constexpr unsigned NOTIFY = SCRATCH + SCRATCH_STRIDE;
 constexpr unsigned COUNTERS = REQ.counter_count;
 constexpr unsigned READY = 0;
-constexpr unsigned END = NOTIFY + wse::collective_counter_bytes(LANES * COUNTERS);
+constexpr unsigned END = NOTIFY + wse::collective_counter_bytes(COUNTERS);
 constexpr unsigned REQUIRED = (END + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
 static_assert(ALIGNMENT % REQ.alignment == 0 && SCRATCH % ALIGNMENT == 0 && PAYLOAD % ALIGNMENT == 0);
 
-constexpr wse::CollectiveBuffer buffer(uint32_t base, unsigned pe) {
-    return {
-        base + PARTIAL + pe * PAYLOAD,
-        PAYLOAD,
-        base + TOTAL + pe * PAYLOAD,
-        PAYLOAD,
-        base + SCRATCH + pe * SCRATCH_STRIDE,
-        SCRATCH_STRIDE,
-        base + NOTIFY + pe * uint32_t(wse::collective_counter_bytes(COUNTERS)),
-        COUNTERS
-    };
+constexpr wse::CollectiveBuffer buffer(uint32_t base) {
+    return {base + PARTIAL, PAYLOAD, base + TOTAL, PAYLOAD, base + SCRATCH, SCRATCH_STRIDE, base + NOTIFY, COUNTERS};
 }
 }  // namespace layout

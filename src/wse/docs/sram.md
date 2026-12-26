@@ -609,8 +609,8 @@ threshold. `dma_test(args, ready)` uses an acquire load and returns true at
 `counter >= threshold`. `dma_wait_notify` checks the same condition before sleeping,
 so late subscribers also observe completion. Linux uses a process-shared
 futex so a remote Device process can wake the receiver. Waiters recheck
-cancellation periodically. Other hosts yield between checks. For a task bound
-to a Group, an unsatisfied blocking wait fails after 15 seconds. The deadline
+cancellation periodically. Other hosts yield between checks. Collective waits and waits in tasks bound
+to a Group fail after 15 seconds if the threshold remains unmet. The deadline
 starts at the wait and leaves nonblocking subscriptions and tests unaffected.
 Several PEs can wait on the same word. A subscription consumes no event slot
 and needs no release. It neither resets the counter nor reserves the buffer.

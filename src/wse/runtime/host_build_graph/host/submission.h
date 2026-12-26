@@ -31,6 +31,7 @@ struct WseKernelLaunch {
     WseCommPlan comm{};
     std::vector<uint32_t> groups;
     std::vector<WseBlockArguments> blocks;
+    std::vector<wse::CollectiveMember> collective_peers;
 };
 struct WseLaunchRecords {
     std::vector<WsePoolPlan> pools;

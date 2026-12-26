@@ -163,26 +163,27 @@ def test_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_ho
         "}\n"
     )
     binary = compiler.compile_orchestration(RUNTIME, str(source))
-    shared = tmp_path / "probe.so"
-    shared.write_bytes(binary)
-    library = ctypes.CDLL(str(shared))
-    check = library.framework_check_orch_abi
-    check.argtypes = [ctypes.c_uint32] * 3
-    check.restype = ctypes.c_bool
-    size = library.table_size()
-    assert check(3, size, 0) and check(3, size, 1)
-    assert not check(2, size, 0) and not check(4, size, 0)
-    assert not check(3, size - 1, 0) and not check(3, size + 1, 0)
-    assert not check(3, size, 3)
+    if not wse:
+        shared = tmp_path / "probe.so"
+        shared.write_bytes(binary)
+        library = ctypes.CDLL(str(shared))
+        check = library.framework_check_orch_abi
+        check.argtypes = [ctypes.c_uint32] * 3
+        check.restype = ctypes.c_bool
+        size = library.table_size()
+        assert check(3, size, 0) and check(3, size, 1)
+        assert not check(2, size, 0) and not check(4, size, 0)
+        assert not check(3, size - 1, 0) and not check(3, size + 1, 0)
+        assert not check(3, size, 3)
 
-    source.write_text(
-        'extern "C" void probe(const void *) {}\n'
-        'extern "C" void framework_bind_orch_context(void *) {}\n'
-        'extern "C" void framework_finish_orch() {}\n'
-        'extern "C" int simpler_host_log_bind_state(void *) { return 0; }\n'
-    )
-    missing = tmp_path / "missing.so"
-    subprocess.run(["c++", "-shared", "-fPIC", str(source), "-o", str(missing)], check=True)
+        source.write_text(
+            'extern "C" void probe(const void *) {}\n'
+            'extern "C" void framework_bind_orch_context(void *) {}\n'
+            'extern "C" void framework_finish_orch() {}\n'
+            'extern "C" int simpler_host_log_bind_state(void *) { return 0; }\n'
+        )
+        missing = tmp_path / "missing.so"
+        subprocess.run(["c++", "-shared", "-fPIC", str(source), "-o", str(missing)], check=True)
     source.write_text('#include <cstdint>\nextern "C" void kernel_entry(int64_t *) {}\n')
     kernel = compiler.compile_incore(str(source), core_type="" if wse else "aiv", pto_isa_root=ensure_pto_isa_root())
     child = CoreCallable.build(signature=[], binary=kernel)
@@ -193,9 +194,10 @@ def test_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_ho
     worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=RUNTIME)
     try:
         worker.init()
-        with pytest.raises(RuntimeError):
-            worker.register(chip(missing.read_bytes()))
-        assert "incompatible orchestration ABI" in drain_host_log(capfd)
+        if not wse:
+            with pytest.raises(RuntimeError):
+                worker.register(chip(missing.read_bytes()))
+            assert "incompatible orchestration ABI" in drain_host_log(capfd)
         handle = worker.register(chip(binary))
         for count in (0, 1):
             args = TaskArgs()

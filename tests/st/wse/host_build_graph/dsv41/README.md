@@ -137,17 +137,17 @@ and plans intermediate values, remote input copies and communication resources.
 During the first launch, [C++ orchestration](common/orchestration/collective_plan.h)
 validates the local frames against the SRAM windows and the space required
 by each operator's `layout.h`. An undersized workspace fails before submission
-with the required and available byte counts. C++ builds parent PE indices and
+with the required and available byte counts. C++ writes the ordered Device and Core pairs, local rank and
 `CollectiveBuffer` records in local SRAM before submitting tasks. A byte
 in the workspace marks the tables ready for replay. Changes to allocation
 or placement require a fresh deployment.
 
 The kernel shares the orchestration's `layout.h` and reads the table
-through `wse::GroupRanks` without registering another Group. For WO Input
-the indices are relative to the Device's 64 PE members. HC FFN has four
-tables, one per PE lane. C++ orchestration zeroes the writable notification state
-once. WO Input reserves three counter and target pairs per Core. HC FFN
-reserves 13 pairs per PE. Each collective advances its receive targets by
+as a `wse::CollectiveGroup<N>` followed by buffer records. One thread per
+Core issues the collective. WO Input uses eight-Core groups. HC FFN has
+one 80-Core group for all eight rows. C++ orchestration zeroes the writable
+notification state once. WO Input reserves three counter and target pairs
+per Core. HC FFN reserves 13 pairs per Core. Each collective advances its receive targets by
 the expected byte counts on replay. The input Group barriers still order
 input accesses. Replay requires no Host writes to the notification state.
 Retire each run before reusing its buffers and redeploy before 32-bit overflow.
