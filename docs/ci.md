@@ -88,6 +88,9 @@ GitHub Actions still applies its [default 360-minute job limit](https://docs.git
 It counts all steps and queue waits, so several long waits can still exhaust it.
 Two-machine Network1 uses a separate shared deadline.
 
+Daily also runs [vLLM eager integration](#vllm-eager-integration-a2a3)
+on A2/A3 through `_st-vllm-eager-a2a3.yml` when model inputs are configured.
+
 ## GitHub Actions Jobs
 
 `ci.yml` and `daily.yml` define
@@ -827,6 +830,61 @@ coverage alone. Compare inventories under the CI dependency versions before enab
 mandatory verification there. Platform-scoped exemptions permit the specified skip;
 they do not independently establish that the capability is absent.
 
+### vLLM eager integration (a2a3)
+
+`st-vllm-eager-a2a3` is the Daily integration watch for the fixed-shape
+Qwen3-14B vLLM path tracked by issue #2715. Tests declare
+`@pytest.mark.test_environment("vllm_torch_npu")`. The dedicated A3 job installs
+the pinned vLLM 0.20.2 / vLLM-Ascend 0.20.2rc1 pair with Torch-NPU 2.10.0 using
+the staged upstream recipe, then runs the native vLLM baseline and the Simpler
+decode smoke in separate processes. The same exclusive task then runs the
+target-version framework eager suite through the `torch_npu_2_10` profile, so
+the existing `test_environment("torch_npu")` declarations are qualified on
+Torch-NPU 2.10.0 with their own plan/JUnit receipt. The heavy cases are marked
+`manual`, so Daily includes them while ordinary PR sweeps exclude them. The
+Daily job is skipped while `VLLM_MODEL_DIR` is unconfigured: its inputs are
+maintainer-owned repository variables, and without them the job would install
+the whole stack and then fail on the missing model.
+
+The runner must provide the model, verified HBG artifact and frozen prompt IDs
+through the `VLLM_MODEL_DIR`, `VLLM_ARTIFACT` and `VLLM_PROMPT_IDS` repository
+variables. `VLLM_ADAPTER_ROOT` selects the adapter checkout, or the
+`qwen3_14b_serving_effective` directory that contains the fixed-shape adapter
+runner; when it is unset the in-repo
+`examples/a2a3/host_build_graph/qwen3_14b_serving_effective/run_vllm_eager.py`
+(merged with #2758) is used. A checkout that supports the official stage-0
+release layout is required; an adapter predating #2758 needs the legacy
+`hbg_artifact_manifest.json` and a 4096-row rope cache, so it cannot consume
+this release unchanged. Its runner validates the canonical 3338-token prompt
+(`83d41b1d59bda5281cf2489944632d71247d38c4fdf37bf347d4935297d4d00d`), so
+`VLLM_PROMPT_IDS` must name that prompt file rather than another
+3338-token workload.
+`VLLM_ATB_ENV` pins the NNAL/ATB 9.0.0 environment script, and
+`VLLM_SOURCE_DIR` / `VLLM_ASCEND_SOURCE_DIR` may point at cached source
+checkouts. Without an explicit script, discovery tries versioned directories
+and `latest` before the top-level `atb/set_env.sh`. The selected installation
+must report exactly `9.0.0` in `version.info`. Missing metadata or mismatched
+versions fail validation.
+
+The action resolves the runner through the same helper the ST fixture uses, so
+the executed adapter and the retained receipt cannot diverge: `identity.json`
+records the resolved runner path, its sha256, and — when it is a checkout — the
+checkout HEAD and whether the runner file is modified. The staged install also
+records its deliberate dependency overrides: `numpy==1.26.4` is pinned for
+triton-ascend, opencv 4.13 is installed with `--no-deps` even though its
+metadata asks for `numpy>=2`, and `import cv2` verifies the combination. The
+`pip check` output is retained, and the install fails if a declared package
+(Torch, vLLM, triton-ascend, NumPy, OpenCV) reports any deviation beyond those
+two known ones. Custom `vllm_ascend_C` kernels are off by default
+(`compile_custom_kernels: "0"`); enabling the build requires clang/clang++ and
+has not been validated in this job.
+
+The job retains `identity.json`, the environment status/freeze files, the
+plan/JUnit and per-case logs. Both backends run the 16-request cohort (Gate 4a)
+and one active request with isolated fixed-shape padding (Gate 4b) through the
+same adapter contract. It does not qualify numerical equivalence beyond the
+two-token smoke; the 128-token gate remains with #2429.
+
 ### Framework environment qualification (a2a3 and a5)
 
 The environment suite is named `st-framework-<arch>` and uses `_st-framework.yml`
@@ -874,6 +932,14 @@ same `manual_mode` contract as other scene-test jobs: PR callers default
 to `exclude`, while Daily passes `include`. The existing
 framework cases are automated, but a future manual case in this environment is
 discovered and included by Daily without another workflow edit.
+
+The same declared suite has a target-version qualification profile,
+`torch_npu_2_10`. It selects the `test_environment("torch_npu")` cases with the
+vLLM-Ascend 0.20.2rc1 constraints in
+`.github/actions/setup-vllm-eager/constraints.txt` (CPU Torch 2.10.0 and
+torch_npu 2.10.0). The profile reuses the existing declarations instead of
+duplicating cases; its receipt plan records both the selected profile and the
+declared suite it qualifies.
 
 The dedicated environment uses `--system-site-packages` and installs local,
 pinned wheels for CPU Torch 2.7.1 and torch_npu 2.7.1.post4. CPU Torch comes
