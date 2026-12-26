@@ -16,6 +16,9 @@ arrive via args and be mapped from its Ref.
 """
 
 import ctypes
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 import torch
@@ -28,7 +31,7 @@ from simpler.buffer import (
     mint_owner_instance_id,
     wrap_fork_inherited,
 )
-from simpler.comm_endpoints import HOST_CPU
+from simpler.comm_endpoints import DEVICE_AICPU, HOST_CPU
 from simpler.task_interface import (
     CallConfig,
     ChipStorageTaskArgs,
@@ -161,6 +164,224 @@ def test_make_tensor_arg_memoizes_handle_per_storage():
     assert r1.byte_offset == 0
     assert r2.byte_offset == 16  # t[4:12] starts 4 float32 = 16 B into the storage
     assert len(w._fork_tensor_handles) == 1
+
+
+@pytest.mark.parametrize("rewrap", [False, True], ids=["numpy", "from_numpy"])
+def test_live_storage_aliases_share_permissions_host_view_and_dependencies(rewrap):
+    pytest.importorskip("numpy")
+    source = torch.ones(4).share_memory_()
+    array = source.numpy()
+    alias = torch.from_numpy(array) if rewrap else array
+    result = torch.zeros_like(source).share_memory_()
+
+    def produce(args):
+        torch.frombuffer(args[0].buffer, dtype=torch.float32).fill_(9)
+
+    def consume(args):
+        values = torch.frombuffer(args[0].buffer, dtype=torch.float32)
+        torch.frombuffer(args[1].buffer, dtype=torch.float32).copy_(values)
+
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub", worker_id=i) for i in (0, 1)])
+    with Worker(spec, transport="mailbox") as worker:
+        original, other, again = (worker.make_tensor_arg(x, (4,), _F32) for x in (source, alias, source))
+        assert original.buffer == other.buffer == again.buffer
+        writer = worker.register(produce, kind="sub")
+        reader = worker.register(consume, kind="sub")
+        worker.init()
+
+        def submit(orch, args, _cfg):
+            with orch.host_view(args.tensor(0)) as view:
+                assert view.tolist() == [1.0] * 4
+            write = TaskArgs()
+            write.add_tensor(other, TensorArgType.INOUT)
+            orch.submit_sub(writer, write, worker=0)
+            read = TaskArgs()
+            read.add_tensor(again, TensorArgType.INPUT)
+            read.add_tensor(worker.make_tensor_arg(result, (4,), _F32), TensorArgType.OUTPUT_EXISTING)
+            orch.submit_sub(reader, read, worker=1)
+
+        inputs = TaskArgs()
+        inputs.add_tensor(original, TensorArgType.INPUT)
+        worker.run(worker.register(submit, kind="orch"), inputs)
+        assert result.tolist() == [9.0] * 4
+
+
+def test_live_storage_rejects_conflicting_extent_without_evicting_handle():
+    pytest.importorskip("numpy")
+    source = torch.ones(4).share_memory_()
+    prefix = torch.from_numpy(source.numpy()[:2])
+    with Worker(WorkerSpec(3)) as worker:
+        original = worker.make_tensor_arg(source, (4,), _F32)
+        with pytest.raises(ValueError, match="live Host storage"):
+            worker.make_tensor_arg(prefix, (2,), _F32)
+        assert worker.make_tensor_arg(source, (4,), _F32).buffer == original.buffer
+
+
+def test_numpy_slice_retains_torch_storage_origin_and_permissions():
+    pytest.importorskip("numpy")
+    source = torch.ones(4).share_memory_()
+    with Worker(WorkerSpec(3)) as worker:
+        view = worker.make_tensor_arg(source.numpy()[1:], (3,), _F32)
+        original = worker.make_tensor_arg(source, (4,), _F32)
+        assert view.buffer == original.buffer
+        assert view.byte_offset == 4
+        TaskArgs().add_tensor(view, TensorArgType.INOUT)
+        with pytest.raises(ValueError, match="live Host storage"):
+            worker.make_tensor_arg(torch.from_numpy(source.numpy()[1:]), (3,), _F32)
+
+
+def test_owner_host_is_local_to_the_materializer_and_the_submitting_worker():
+    tensor = torch.zeros(4)
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(2, device_id=0)) as owner, Worker(spec, platform="a2a3sim", transport="mpi") as other:
+        view = owner.make_tensor_arg(tensor, (4,), _F32)
+        assert view.buffer.backend_kind == BackendKind.OWNER_HOST
+        args = TaskArgs()
+        args.add_tensor(view, TensorArgType.INOUT)
+        assert owner._materialize_l2_args(args).tensor(0).data == tensor.data_ptr()
+        for deployment in (HOST_CPU, DEVICE_AICPU):
+            child = ImportContext(deployment, device_owner_instance_id=owner._owner_instance_id, mailbox=True)
+            with pytest.raises(ValueError, match="owner-local"):
+                ImportRegistry(child).materialize(view.buffer)
+        with pytest.raises(ValueError, match="owner-local"):
+            other._bind_mpi_host_buffers(args)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Host mapping permissions")
+def test_mpi_private_file_numpy_alias_first_and_expired_owner(tmp_path):
+    pytest.importorskip("numpy")
+    path = tmp_path / "private.bin"
+    path.write_bytes(bytes(16))
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, platform="a2a3sim") as worker:
+        tensor = torch.from_file(str(path), shared=False, size=4, dtype=torch.float32)
+        alias = torch.from_numpy(tensor.numpy())
+        first = worker.make_tensor_arg(alias, (4,), _F32)
+        assert first.buffer.backend_kind == BackendKind.OWNER_HOST
+        assert worker.make_tensor_arg(tensor, (4,), _F32).buffer == first.buffer
+        del alias
+        args = TaskArgs()
+        args.add_tensor(first, TensorArgType.INOUT)
+        worker._bind_mpi_host_buffers(args)
+        del tensor
+        with pytest.raises(ValueError, match="owner-local"):
+            worker._bind_mpi_host_buffers(args)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Host mapping permissions")
+def test_read_only_file_cannot_be_an_owner_writeback_target(tmp_path):
+    np = pytest.importorskip("numpy")
+    path = tmp_path / "readonly.bin"
+    path.write_bytes(bytes(16))
+    mapping = np.memmap(path, dtype=np.float32, mode="r")
+    tensor = torch.from_numpy(mapping)
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, platform="a2a3sim") as mpi, Worker(WorkerSpec(2, device_id=0)) as chip:
+        for worker in (mpi, chip):
+            view = worker.make_tensor_arg(tensor, (4,), _F32)
+            TaskArgs().add_tensor(view, TensorArgType.INPUT)
+            with pytest.raises(ValueError, match="access not granted"):
+                TaskArgs().add_tensor(view, TensorArgType.INOUT)
+
+
+def test_concurrent_first_use_publishes_one_fork_handle(monkeypatch):
+    source = torch.ones(4).share_memory_()
+    barrier = Barrier(2, timeout=30)
+    with Worker(WorkerSpec(3)) as worker:
+        classify = worker._fork_tensor_backend
+
+        def classify_together(*args):
+            barrier.wait()
+            return classify(*args)
+
+        monkeypatch.setattr(worker, "_fork_tensor_backend", classify_together)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left, right = pool.map(lambda x: worker.make_tensor_arg(x, (2,), _F32), (source[:2], source[2:]))
+        assert left.buffer == right.buffer
+        assert (left.byte_offset, right.byte_offset) == (0, 8)
+        for view in (left, right):
+            TaskArgs().add_tensor(view, TensorArgType.INOUT)
+
+
+def test_private_file_mapping_only_grants_forked_readers(tmp_path):
+    path = tmp_path / "private.bin"
+    path.write_bytes(bytes(16))
+    tensor = torch.from_file(str(path), shared=False, size=4, dtype=torch.float32)
+    with Worker(WorkerSpec(3)) as host, Worker(WorkerSpec(2, device_id=0)) as chip:
+        whole = host.make_tensor_arg(tensor, shapes=(4,), dtype=_F32)
+        view = host.make_tensor_arg(tensor[1:], shapes=(3,), dtype=_F32)
+        assert whole.buffer.identity == view.buffer.identity
+        assert view.byte_offset == 4
+        TaskArgs().add_tensor(view, TensorArgType.INPUT)
+        for direction in (TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING):
+            with pytest.raises(ValueError, match="access not granted"):
+                TaskArgs().add_tensor(view, direction)
+            TaskArgs().add_tensor(chip.make_tensor_arg(tensor, shapes=(4,), dtype=_F32), direction)
+        assert view.buffer.backend_kind == BackendKind.FORK_COW
+
+
+def test_shared_file_without_vma_or_reliable_torch_metadata_is_read_only(tmp_path, monkeypatch):
+    target = torch.from_file(str(tmp_path / "output.bin"), shared=True, size=4, dtype=torch.float32)
+    with Worker(WorkerSpec(3), transport="mailbox") as worker:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(torch, "__version__", "2.4.1")
+        view = worker.make_tensor_arg(target, shapes=(4,), dtype=_F32)
+        TaskArgs().add_tensor(view, TensorArgType.INPUT)
+        for direction in (TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING):
+            with pytest.raises(ValueError, match="access not granted"):
+                TaskArgs().add_tensor(view, direction)
+
+
+def test_forked_subworker_reads_private_file_and_writes_shared_output(tmp_path):
+    source_path = tmp_path / "input.bin"
+    source_path.write_bytes(bytes(16))
+    source = torch.from_file(str(source_path), shared=False, size=4, dtype=torch.float32)
+    source.fill_(3.0)
+    if sys.platform != "linux" and tuple(map(int, torch.__version__.split(".")[:2])) < (2, 5):
+        target = torch.zeros_like(source).share_memory_()
+    else:
+        target = torch.from_file(str(tmp_path / "output.bin"), shared=True, size=4, dtype=torch.float32)
+        target.zero_()
+
+    def copy(args):
+        values = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=2)
+        output = torch.frombuffer(args[1].buffer, dtype=torch.float32, count=2)
+        output.add_(values)
+
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, transport="mailbox") as worker:
+        handle = worker.register(copy, kind="sub")
+        worker.init()
+
+        def submit(orch, _args, _cfg):
+            args = TaskArgs()
+            args.add_tensor(worker.make_tensor_arg(source[1:3], shapes=(2,), dtype=_F32), TensorArgType.INPUT)
+            args.add_tensor(worker.make_tensor_arg(target[1:3], shapes=(2,), dtype=_F32), TensorArgType.INOUT)
+            orch.submit_sub(handle, args)
+
+        entry = worker.register(submit, kind="orch")
+        for value in (7.0, 13.0):
+            target[1:3].fill_(value)
+            worker.run(entry)
+            assert target.tolist() == [0.0, value + 3.0, value + 3.0, 0.0]
+
+
+def test_private_file_mapping_cannot_reuse_a_shared_grant(tmp_path):
+    path = tmp_path / "reused.bin"
+    path.write_bytes(bytes(16))
+    with Worker(WorkerSpec(3)) as worker:
+        old = torch.zeros(4, dtype=torch.float32).share_memory_()
+        written = worker.make_tensor_arg(old, shapes=(4,), dtype=_F32)
+        TaskArgs().add_tensor(written, TensorArgType.INOUT)
+        old_handle = worker._fork_tensor_handles.pop(old.data_ptr())
+        del old
+        private = torch.from_file(str(path), shared=False, size=4, dtype=torch.float32)
+        # Simulate the allocator reusing the released mapping's address.
+        worker._fork_tensor_handles[private.data_ptr()] = old_handle
+        view = worker.make_tensor_arg(private, shapes=(4,), dtype=_F32)
+        with pytest.raises(ValueError, match="access not granted"):
+            TaskArgs().add_tensor(view, TensorArgType.INOUT)
+        assert written.buffer.identity != view.buffer.identity
 
 
 def test_make_tensor_arg_share_memory_output_across_fork():

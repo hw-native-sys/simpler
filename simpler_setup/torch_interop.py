@@ -30,6 +30,8 @@ Requires torch >= 2.3 (for ``torch.uint16`` / ``torch.uint32``).
 
 from __future__ import annotations
 
+import re
+import sys
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -124,6 +126,31 @@ def make_chip_tensor_arg(tensor) -> ChipTensor:
         )
     shapes = tuple(int(s) for s in tensor.shape)
     return ChipTensor.make(tensor.data_ptr(), shapes, dt)
+
+
+def _shared_storage_metadata(storage) -> bool:
+    """Classify fixed-size shared storage on systems without Linux VMA permissions."""
+    torch: Any = sys.modules.get("torch")
+    if torch is None or not isinstance(storage, torch.UntypedStorage):
+        return False
+    try:
+        if storage._get_shared_fd() >= 0:
+            return True
+    except AttributeError:
+        return False
+    except RuntimeError as exc:
+        # The file_system allocator uses a shared name instead of an open fd.
+        return (
+            "couldn't retrieve a shared file descriptor" in str(exc)
+            and torch.multiprocessing.get_sharing_strategy() == "file_system"
+        )
+    # Mapped files have fd -1. Only Torch >= 2.5 restricts filename to MAP_SHARED.
+    version = re.match(r"(\d+)\.(\d+)", torch.__version__)
+    return (
+        version is not None
+        and tuple(map(int, version.groups())) >= (2, 5)
+        and getattr(storage, "filename", None) is not None
+    )
 
 
 def make_tensor_arg(worker, tensor):

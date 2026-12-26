@@ -33,6 +33,7 @@ from simpler import WorkerSpec, remote_l3_session
 from simpler import mpi_direct_protocol as protocol_mod
 from simpler import mpi_direct_worker_launch as worker_launch_mod
 from simpler import remote_l3_protocol as wire
+from simpler.buffer import BackendKind
 from simpler.mpi_direct_cleanup import MpiDirectCleanupLedger
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, MpiDirectTag
 from simpler.mpi_direct_runtime import _pre_mpi_gate
@@ -1716,6 +1717,56 @@ def _run_mpi_subworker_case(expression):
 def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, platform, require_mpi):
     require_mpi(native=True, default_mpich=True)
     _run_mpi_subworker_case(f"_subworker_host_copy_case(nested={nested!r}, platform={platform!r})")
+
+
+def _update_private_file_views(args):
+    (value,) = struct.unpack_from("<f", args[0].buffer)
+    struct.pack_into("<f", args[0].buffer, 0, value + 47)
+    struct.pack_into("<f", args[1].buffer, 0, 23)
+    if args.scalar(0):
+        raise ValueError("injected failure after updating both views")
+
+
+def _private_file_copy_case(path):
+    import torch  # noqa: PLC0415
+
+    Path(path).write_bytes(bytes(16))
+    target = torch.from_file(path, shared=False, size=4, dtype=torch.float32)
+    target[1] = 3
+    with Worker(_cpu_stage(7), platform="a2a3sim", transport="mpi") as worker:
+        update = worker.register(_update_private_file_views, kind="sub")
+        value = worker.make_tensor_arg(target[1:2], shapes=(1,), dtype=DataType.FLOAT32)
+        assert value.buffer.backend_kind == BackendKind.OWNER_HOST
+        worker.init()
+        assert worker._mpi_direct_session is not None
+        target[1] = 7
+        output = worker.make_tensor_arg(target[2:3], shapes=(1,), dtype=DataType.FLOAT32)
+        assert output.buffer.identity == value.buffer.identity
+
+        def submit(orch, args, _config):
+            orch.submit_sub(update, args)
+
+        entry = worker.register(submit, kind="orch")
+
+        def run(fail):
+            args = TaskArgs()
+            args.add_tensor(value, TensorArgType.INOUT)
+            args.add_tensor(output, TensorArgType.OUTPUT_EXISTING)
+            args.add_scalar(fail)
+            worker.run(entry, args)
+
+        with pytest.raises(RuntimeError, match="injected failure after updating both views"):
+            run(1)
+        assert target.tolist() == [0, 7, 0, 0]
+        run(0)
+        assert target.tolist() == [0, 54, 23, 0]
+        assert Path(path).read_bytes() == bytes(16)
+
+
+@pytest.mark.direct_mpi
+def test_mpi_subworker_writes_back_private_file_views_only_on_success(tmp_path, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(f"_private_file_copy_case({str(tmp_path / 'private.bin')!r})")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU-only default transport policy")

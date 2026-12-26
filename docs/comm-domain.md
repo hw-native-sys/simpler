@@ -1372,6 +1372,27 @@ are legal:
 | **fork-inherited (fork children only)** | `tensor.share_memory_()` **before `Worker.init()`**, named with `worker.make_tensor_arg(t, shapes, dtype)` (FORK_SHM) | the child inherits the MAP_SHARED page at the fork; it resolves to that same VA |
 | **worker-allocated shared memory** | `worker.create_buffer(nbytes)` after the children exist, named with `handle.tensor(shapes, dtype)` (POSIX_SHM) | the child maps the shm by identity on first receipt, **zero-copy** |
 
+For `torch.from_file(shared=False)`, the writer determines whether an output
+can reach the caller.
+
+| Execution | Access to the private mapping |
+| --------- | ----------------------------- |
+| Mailbox | A forked child reads the inherited contents. `TaskArgs` rejects `INOUT` and `OUTPUT_EXISTING` because child writes stay private. |
+| Direct L2 | The caller accesses its own storage in process. |
+| Direct MPI on Linux | The owner copies inputs at dispatch and writes back successful outputs to a verified writable file mapping. A failed SubWorker task leaves the original view unchanged. |
+
+Keep the backing alive and stable through completion. Name aliases on the
+same Worker. Torch views and their NumPy views share a Buffer identity and
+use byte offsets. A separately wrapped, overlapping storage with a different
+extent is ambiguous. Slice the original Tensor before calling
+`make_tensor_arg` to preserve the storage origin.
+
+Use `torch.from_file(shared=True)` to share a writable file. On Linux, Simpler
+checks the fixed-size mapping in `/proc/self/maps` when naming the storage.
+On other platforms, shared file outputs require Torch 2.5 or newer to
+distinguish private mappings. If sharing cannot be confirmed, use
+`worker.create_buffer()` for writable storage.
+
 After direct A5 L2 device initialization has been attempted, a top-level A5/TMR
 L3 Worker starts its chip children in new interpreters. Use `create_buffer` for
 inputs on this path and for host tensors created after `Worker.init()`:

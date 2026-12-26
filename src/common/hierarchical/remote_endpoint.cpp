@@ -531,7 +531,7 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
     wire.inline_payload.resize(layout.arena_size);
     for (auto &backing : layout.backings) {
         const auto &desc = backing.descriptor;
-        if (is_fork_host_buffer(desc)) {
+        if (is_host_va_buffer(desc)) {
             uint64_t base = 0;
             std::memcpy(&base, desc.body, sizeof(base));
             if (base == 0 || base > std::numeric_limits<uintptr_t>::max() - backing.size)

@@ -3062,7 +3062,8 @@ NB_MODULE(_task_interface, m) {
         .value("VMM_SHAREABLE", BackendKind::VMM_SHAREABLE)
         .value("SHARED_FD_SLICE", BackendKind::SHARED_FD_SLICE)
         .value("POSIX_SHM_WINDOW", BackendKind::POSIX_SHM_WINDOW)
-        .value("FORK_SHM_WINDOW", BackendKind::FORK_SHM_WINDOW);
+        .value("FORK_SHM_WINDOW", BackendKind::FORK_SHM_WINDOW)
+        .value("OWNER_HOST", BackendKind::OWNER_HOST);
 
     // --- CanonicalIdentity ---
     // Equality and hashing fold exactly the three meaningful fields, so a decode with dirty wire

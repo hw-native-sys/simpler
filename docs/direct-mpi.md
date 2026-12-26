@@ -150,9 +150,12 @@ only after confirming that its Worker has drained. Declare programs in
 the application with `register()`. Initial and live registrations use
 the same [MPI controls](direct-mpi/protocol.md#control-payload).
 
-On one host, Direct MPI shares ordinary Host tensors by file descriptor.
-Across hosts, it stages readable views at dispatch and returns writable views on successful
-completion. Use [resident remote buffers](direct-mpi/buffers.md#resident-remote-buffers)
+On one host, Direct MPI can share exportable Host buffers by file descriptor.
+For a writable private file mapping on Linux, the owner stages the requested
+view even when the SubWorker runs on the same host. It copies inputs at
+dispatch and writes outputs back to the owner's mapping only on success.
+The file itself remains unchanged. Across hosts, Direct MPI stages readable
+views and returns writable views on successful completion. Use [resident remote buffers](direct-mpi/buffers.md#resident-remote-buffers)
 to keep Host data on a selected L3 across runs. Two L3 ranks on one host
 can share a window of that allocation through `remote_export()` and
 `remote_import()`. Use [communication domains](comm-domain.md) for shared
