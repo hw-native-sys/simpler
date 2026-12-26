@@ -235,12 +235,12 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
                 pmu_aicore_record_task(pmu_ring, pmu_reg_base, task_id);
             }
 
-            last_reg_val = reg_val;
-            write_reg(RegId::COND, MAKE_FIN_VALUE(task_id));
-
             if (dump_args_enabled) {
                 pipe_barrier(PIPE_ALL);
             }
+
+            last_reg_val = reg_val;
+            write_reg(RegId::COND, MAKE_FIN_VALUE(task_id));
 
             // Performance profiling: record task execution. task_token is
             // the task identity (already in AICore cache from the dispatch
