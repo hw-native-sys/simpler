@@ -36,7 +36,14 @@ def _worker(platform, devices, runtime):
 
 @scene_level(SceneTestLevel.NODE)
 @pytest.mark.runtime(_TMR)
-@pytest.mark.parametrize("engine", ["device", pytest.param("sdma", marks=pytest.mark.sdma), "urma"])
+@pytest.mark.parametrize(
+    "engine",
+    [
+        pytest.param("device", marks=pytest.mark.requires_capability("a5_fabric")),
+        pytest.param("sdma", marks=pytest.mark.sdma),
+        "urma",
+    ],
+)
 def test_mpi_device_domain(st_platform, st_device_ids, require_mpi, engine):
     from examples.a5.tensormap_and_ringbuffer.sdma_async_completion_demo import (  # noqa: PLC0415
         test_sdma_async_completion_demo as sdma,
