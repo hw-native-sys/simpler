@@ -614,6 +614,7 @@ class AdapterProfile(str, Enum):
     # These profiles do not currently travel in a `GlobalDomainCommand`, which is why
     # `global_comm_domain._ADAPTER_PROFILE_IDS` does not number them. They still enter the same
     # Buffer candidate/service judgment as the profiles used by region planning.
+    OWNER_HOST_VA = "OWNER_HOST_VA"
     FORK_INHERITED_VA = "FORK_INHERITED_VA"
     DEVICE_LOCAL = "DEVICE_LOCAL"
     # A host endpoint reaching a chip-owned `DEVICE_MALLOC` Buffer by asking that chip to copy. The
@@ -853,6 +854,7 @@ class DefaultRegionAccessService:
             AdapterProfile.HOST_SVM_MAP,
             AdapterProfile.HOST_VMM_COPY,
             AdapterProfile.HOST_SHM_MAP,
+            AdapterProfile.OWNER_HOST_VA,
             AdapterProfile.FORK_INHERITED_VA,
             AdapterProfile.DEVICE_LOCAL,
             AdapterProfile.OWNER_DEVICE_COPY,
@@ -1077,6 +1079,10 @@ def buffer_adapter_candidates(query: BufferAccessQuery) -> tuple[_AdapterCandida
     the exclusion is structural rather than merely unimplemented it stays here instead, so that an
     injected service cannot override it.
     """
+    if query.backend_kind is BackendKind.OWNER_HOST:
+        if query.same_node and query.same_endpoint and query.consumer_deployment is HOST_CPU:
+            return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.OWNER_HOST_VA),)
+        return _explicit_transfer_candidates("an owner-local Host address cannot be imported by a child")
     if query.backend_kind in _FORK_BACKENDS and not query.fork_inherited:
         return _explicit_transfer_candidates(
             "fork-inherited VA is unavailable in a new interpreter; use a shared Buffer"

@@ -471,6 +471,7 @@ class Buffer:
     # handle a caller still holds derives a fresh descriptor on every call and a field it changes
     # stays visible to the provenance comparison that rejects it.
     _descriptor: BufferDescriptor | None = field(default=None, init=False, compare=False, repr=False)
+    _fork_storages: weakref.WeakSet | None = field(default=None, init=False, compare=False, repr=False)
 
     _source_registration: tuple[_DeviceBufferSource, CanonicalIdentity] | None = field(
         default=None, init=False, compare=False, repr=False
@@ -880,7 +881,10 @@ def wrap_fork_inherited(
     access: AccessMode = AccessMode.READ,
     backend_kind: BackendKind = BackendKind.FORK_COW,
 ) -> Buffer:
-    """Wrap a pre-fork, fork-inherited host allocation as a zero-copy ``Buffer``.
+    """Wrap a Host address as a ``Buffer`` for its owner or forked children.
+
+    ``OWNER_HOST`` is local to the owning process. Direct L2 can use it in process and Direct MPI
+    stages its bytes. A forked child cannot import this address.
 
     Memory allocated before the children were forked is present in every child at the *same* virtual
     address; the backend body is that base VA (u64 LE) and the consumer materializes to the same VA
@@ -1177,7 +1181,11 @@ def select_adapter(
         # A device descriptor reaching a device materializer has already passed the owner-side
         # exact-worker check. Region planning sets this false for consumer attachments, which is
         # what distinguishes DEVICE_LOCAL from a same-node DEVICE_PEER over the same backend.
-        same_endpoint=desc.address_space == AddressSpace.DEVICE and context.deployment in (DEVICE_AICORE, DEVICE_AICPU),
+        same_endpoint=(
+            context.host_owner_instance_id == bytes(desc.identity.owner_instance_id)
+            if desc.backend_kind == BackendKind.OWNER_HOST
+            else desc.address_space == AddressSpace.DEVICE and context.deployment in (DEVICE_AICORE, DEVICE_AICPU)
+        ),
         fork_inherited=context.fork_inherited,
         host_file_attached=_host_file_attached(desc, context),
     )
@@ -1286,6 +1294,7 @@ def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemoryAtta
 _RESOLVERS: dict[
     AdapterProfile, Callable[[BufferDescriptor], tuple[int, SharedMemory | SharedMemoryAttachment | None]]
 ] = {
+    AdapterProfile.OWNER_HOST_VA: _resolve_body_as_va,
     AdapterProfile.FORK_INHERITED_VA: _resolve_body_as_va,
     AdapterProfile.DEVICE_LOCAL: _resolve_body_as_va,
     AdapterProfile.HOST_SHM_MAP: _resolve_host_shm_map,
@@ -1510,6 +1519,9 @@ class ImportContext:
     fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
     mailbox: bool = False
+    # Only the in-process materializer has the Host owner nonce. A forked chip
+    # shares its device owner with its parent but cannot write the parent's private pages.
+    host_owner_instance_id: bytes | None = None
 
     def borrows_mailbox_storage(self, desc: BufferDescriptor) -> bool:
         """Inherited addresses and registered heap files outlive each individual task."""

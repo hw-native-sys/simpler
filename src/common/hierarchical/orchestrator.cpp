@@ -2509,7 +2509,7 @@ void Orchestrator::validate_remote_sidecars(
                 const auto &targets = eligible_worker_ids[g];
                 const bool mapped = args.transfer(i) == TensorTransfer::MAP &&
                                     ref.buffer.backend_kind == static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE);
-                if ((mapped || is_fork_host_buffer(ref.buffer)) && manager_ != nullptr && !targets.empty() &&
+                if ((mapped || is_host_va_buffer(ref.buffer)) && manager_ != nullptr && !targets.empty() &&
                     std::all_of(targets.begin(), targets.end(), [this](int32_t id) {
                         return manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id)->caps().supports_host_staging;
                     })) {

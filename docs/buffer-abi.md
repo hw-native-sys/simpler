@@ -577,6 +577,7 @@ gates, or keys on it.
 | `POSIX_SHM_WINDOW` | a window in a named mapping | a 1–24 byte shm name followed by the window's byte origin (u64 LE) | a peer import on a Direct MPI L3 |
 | `FORK_SHM_WINDOW` | the local address of the window | the nonzero window base and the byte origin in the owner allocation (two u64 LE values) | a Direct MPI L3 staging a peer window for a child |
 | `SHARED_FD_SLICE` | a view of an anonymous memory file or a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | Linux Direct MPI `create_buffer` and `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
+| `OWNER_HOST` | address in the owner process only | exactly 8 bytes, a non-zero u64 LE base | direct L2 access or Direct MPI staging and copyback. A child cannot import this address |
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |

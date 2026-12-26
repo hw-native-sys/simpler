@@ -89,6 +89,9 @@ enum class AccessMode : uint8_t {
 // page the parent reads; a write to a copy-on-write page splits it into a private copy the parent
 // never sees, silently. FORK_COW therefore grants READ only, and that is enforced on decode.
 //
+// OWNER_HOST names a VA usable only in the owning process, including in-process L2 execution
+// and Direct MPI staging and writeback. It grants no access through fork inheritance.
+//
 // VMM_WINDOW and VMM_SHAREABLE are distinct tags: the former's body is an already-valid owner-chip
 // device VA that cannot leave that context, while the latter carries a shareable handle an importer
 // maps for itself.
@@ -103,6 +106,7 @@ enum class BackendKind : uint8_t {
     SHARED_FD_SLICE = 7,
     POSIX_SHM_WINDOW = 8,
     FORK_SHM_WINDOW = 9,
+    OWNER_HOST = 10,
 };
 
 /**
@@ -210,10 +214,11 @@ inline uint64_t host_window_origin(const BufferDescriptor &descriptor) {
     return origin;
 }
 
-inline bool is_fork_host_buffer(const BufferDescriptor &descriptor) {
+inline bool is_host_va_buffer(const BufferDescriptor &descriptor) {
     const auto kind = static_cast<BackendKind>(descriptor.backend_kind);
     return descriptor.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
-           (kind == BackendKind::FORK_SHM || kind == BackendKind::FORK_COW || kind == BackendKind::FORK_SHM_WINDOW);
+           (kind == BackendKind::FORK_SHM || kind == BackendKind::FORK_COW || kind == BackendKind::FORK_SHM_WINDOW ||
+            kind == BackendKind::OWNER_HOST);
 }
 
 // Field-wise, so neither the struct padding nor the unused tail of `body` takes part: two decodes of
@@ -281,7 +286,7 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
     if (h.address_space > static_cast<uint8_t>(AddressSpace::DEVICE))
         reject("invalid BufferDescriptor: address_space out of range");
     if (h.access > static_cast<uint8_t>(AccessMode::READWRITE)) reject("invalid BufferDescriptor: access out of range");
-    if (h.backend_kind > static_cast<uint8_t>(BackendKind::FORK_SHM_WINDOW))
+    if (h.backend_kind > static_cast<uint8_t>(BackendKind::OWNER_HOST))
         reject("invalid BufferDescriptor: backend_kind out of range");
     if (h.body_len > DESC_MAX_BYTES) reject("invalid BufferDescriptor: body_len exceeds DESC_MAX_BYTES");
     if (h.identity.generation == 0) reject("invalid BufferDescriptor: generation 0 is reserved (uninitialized)");
@@ -315,6 +320,7 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
     case BackendKind::FORK_SHM_WINDOW:
     case BackendKind::FORK_SHM:
     case BackendKind::FORK_COW:
+    case BackendKind::OWNER_HOST:
     case BackendKind::DEVICE_MALLOC:
     case BackendKind::VMM_WINDOW: {
         if (backing_len != BACKEND_ADDRESS_BODY_BYTES)

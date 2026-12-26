@@ -7073,7 +7073,7 @@ class Worker:
         # so each level's orch sees only its own handles. No map here — H' relabels the backing;
         # a compute leaf maps lazily. Lifetime is worker-scoped for now.
         self._reexport_by_source: dict[CanonicalIdentity, Buffer] = {}
-        # make_tensor_arg memo: a pre-fork host tensor's storage base -> its FORK_SHM handle, so every ref
+        # make_tensor_arg memo: a Host tensor's storage base -> its handle, so every ref
         # over the same storage shares one canonical identity (dependencies key on it). Worker-scoped.
         self._fork_tensor_handles: dict[int, Buffer] = {}
         # L2 leaf only: the in-process consumer import cache. An L2 Worker materializes its own tensor
@@ -13810,6 +13810,7 @@ class Worker:
         return ImportContext(
             deployment=HOST_CPU,
             device_owner_instance_id=self._owner_instance_id,
+            host_owner_instance_id=self._owner_instance_id,
             shared_heap_files=self._shared_heap_files,
             mailbox=mailbox,
         )
@@ -15799,7 +15800,11 @@ class Worker:
         with self._registry_lock:
             if self._chip_import_registry is None:
                 registry = ImportRegistry(
-                    ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=self._owner_instance_id)
+                    ImportContext(
+                        deployment=DEVICE_AICPU,
+                        device_owner_instance_id=self._owner_instance_id,
+                        host_owner_instance_id=self._owner_instance_id,
+                    )
                 )
                 owner = weakref.ref(self)
                 chip = self._chip_worker
@@ -15965,6 +15970,14 @@ class Worker:
         entry = self._mpi_host_loans.get(identity)
         return entry[0] if entry else self._buffers.get(identity)
 
+    @staticmethod
+    def _matches_host_descriptor(handle: Buffer, descriptor: BufferDescriptor) -> bool:
+        return (
+            not handle.closed
+            and handle.to_descriptor() == descriptor
+            and (handle._fork_storages is None or bool(handle._fork_storages))
+        )
+
     def _host_view_storage(self, descriptor: BufferDescriptor) -> memoryview:
         """Resolve the backing at its granted origin. Tensor offsets apply to this view."""
         identity = descriptor.identity
@@ -15995,9 +16008,13 @@ class Worker:
             handle = frame.mailbox_inputs.get(identity) if frame is not None and frame.mailbox_inputs else None
             if handle is None:
                 handle = self._reexport_by_source.get(identity)
-            if handle is None and descriptor.backend_kind in (BackendKind.FORK_COW, BackendKind.FORK_SHM):
+            if handle is None and descriptor.backend_kind in (
+                BackendKind.FORK_COW,
+                BackendKind.FORK_SHM,
+                BackendKind.OWNER_HOST,
+            ):
                 handle = self._fork_tensor_handles.get(int.from_bytes(descriptor.body[:8], "little"))
-            if handle is None or handle.closed or handle.to_descriptor() != descriptor:
+            if handle is None or not self._matches_host_descriptor(handle, descriptor):
                 raise ValueError("host_view requires a live Host buffer matching the descriptor")
             if self._host_import_registry is None:
                 self._host_import_registry = ImportRegistry(self._owner_endpoint_context(mailbox=True))
@@ -16042,6 +16059,11 @@ class Worker:
             descriptor = args.tensor(index).buffer
             if descriptor.backend_kind in shared:
                 has_shared = True
+            elif descriptor.backend_kind == BackendKind.OWNER_HOST:
+                with self._registry_lock:
+                    handle = self._fork_tensor_handles.get(int.from_bytes(descriptor.body, "little"))
+                    if handle is None or not self._matches_host_descriptor(handle, descriptor):
+                        raise ValueError("Direct MPI requires live owner-local storage registered by this Worker")
             elif descriptor.backend_kind == BackendKind.FORK_SHM_WINDOW:
                 window = self._mpi_host_windows.get(descriptor.identity)
                 if window is None or window.descriptor != descriptor:
@@ -16129,52 +16151,89 @@ class Worker:
             orch._heap_scopes[-1][int(identity.buffer_id)] = (handle, handle.to_descriptor(), int(va))
         return handle
 
-    def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):
-        """Name a **pre-fork** host tensor as a ``Tensor`` over a memoized ``FORK_SHM`` handle.
+    def _fork_tensor_backend(self, tensor, storage, base: int, nbytes: int) -> BackendKind:
+        shared = getattr(tensor, "is_shared", lambda: False)()
+        if storage is None or storage.resizable():
+            if self.level == 2:
+                return BackendKind.OWNER_HOST
+            return BackendKind.FORK_SHM if shared else BackendKind.FORK_COW
 
-        The torch (or buffer-protocol) tensor MUST be allocated before ``init()`` so its VA is
-        fork-inherited by the children (the mainline "fork-inherited" contract). A ``share_memory_()``
-        tensor is MAP_SHARED — read-write across the fork, so usable as an OUTPUT the parent reads back;
-        a plain tensor is COW read-only (input only). The handle is memoized by the tensor's storage
-        base, so every ref over the same storage shares one canonical identity and dependencies key on
-        it; the ``byte_offset`` this computes is what then separates two views that do not intersect.
-        After direct A5 L2 initialization, top-level A5 tensormap_and_ringbuffer L3 chip children
-        use new interpreters and require an explicit shared Buffer. Direct L2 accepts up to five
-        dimensions. L3+ accepts up to eight and can slice a view down to chip rank before dispatch.
-        ``dtype`` is the ``DataType`` int value.
-        """
-        shapes = tuple(shapes)
-        if self.level == 2 and not 1 <= len(shapes) <= MAX_TENSOR_DIMS:
-            raise ValueError(f"Tensor ndims must be in [1, {MAX_TENSOR_DIMS}], got {len(shapes)}")
-        untyped_storage = getattr(tensor, "untyped_storage", None)
-        st = None
-        if callable(untyped_storage):
-            st = untyped_storage()
-            base, nbytes = int(st.data_ptr()), int(st.nbytes())
-            byte_offset = int(tensor.data_ptr()) - base  # the view's start within its storage
-        else:
-            base, nbytes = host_ptr_nbytes(tensor)
-            byte_offset = 0
-        # Memoized per storage base so every view of one storage shares an identity and their
-        # dependencies key together — a real dependency between two views cannot then hide behind a
-        # differing offset, and the byte ranges tell the intersecting pairs from the disjoint ones
-        # under that one key. The allocator reuses addresses, though, so a hit whose size no
-        # longer matches is a *different* storage that happens to sit where the last one did: it must
-        # get a fresh identity, or the two would fuse into one node in the dependency graph.
+        # Torch can report is_shared() for both kinds of file mapping. NumPy
+        # wrappers can also lose the flag while still naming a shared mapping.
+        if sys.platform != "linux":
+            from simpler_setup.torch_interop import _shared_storage_metadata  # noqa: PLC0415
+
+            if self.level == 2:
+                return BackendKind.OWNER_HOST
+            return BackendKind.FORK_SHM if shared and _shared_storage_metadata(storage) else BackendKind.FORK_COW
+
+        mpi = self._mpi_direct_session is not None or self._use_default_l3_mpi
+        try:
+            with open("/proc/self/maps", "rb") as mappings:
+                for line in mappings:
+                    bounds, permissions, _, _, inode, *_ = line.split(None, 5)
+                    left, right = bounds.split(b"-")
+                    if int(right, 16) <= base:
+                        continue
+                    if int(left, 16) > base or base + nbytes > int(right, 16):
+                        break
+                    if permissions == b"rw-s":
+                        return BackendKind.FORK_SHM
+                    # A private Torch file is a valid destination for owner-side
+                    # copyback. Ordinary COW inputs keep their read-only grant.
+                    if permissions == b"rw-p" and (self.level == 2 or (mpi and inode != b"0")):
+                        return BackendKind.OWNER_HOST
+                    break
+        except OSError:
+            pass
+        return BackendKind.FORK_COW
+
+    def _live_fork_handle(self, base: int, nbytes: int, storage) -> Buffer | None:
+        """Look up a live range under _registry_lock. A new wrapper can own the same bytes."""
         handle = self._fork_tensor_handles.get(base)
-        if handle is not None and handle.nbytes != nbytes:
-            handle = None
         if handle is None:
-            # Copy-on-write only bites when a fork stands between the writer and this process. An
-            # L2 leaf consumes its own args in-process, so any host tensor is writable there; at L3+
-            # the consumer is a forked child, and only a MAP_SHARED allocation carries its writes
-            # back. Measuring this rather than assuming it is what stops a plain tensor from being
-            # accepted as an OUTPUT and then silently losing every write in the child.
-            shared = self.level == 2 or bool(getattr(tensor, "is_shared", lambda: False)())
-            # The backend tag records whether a consumer's writes reach this process, which is what
-            # the FORK_COW rejection protects. At L2 the consumer IS this process, so they reach it
-            # trivially and FORK_COW's contract — a write splitting into a private copy the owner
-            # never sees — is the one that would be false; the tag therefore follows `shared`.
+            return None
+        owners = handle._fork_storages
+        if owners is None:
+            return handle if handle.nbytes == nbytes else None
+        if not owners:
+            return None
+        if handle.nbytes != nbytes:
+            raise ValueError("make_tensor_arg: conflicting extent for live Host storage")
+        if storage is not None and storage not in owners:
+            owners.add(storage)
+        return handle
+
+    @staticmethod
+    def _host_tensor_range(tensor: Any) -> tuple[Any, Any, int, int, int]:
+        if hasattr(tensor, "untyped_storage"):
+            owner = tensor
+            ptr = int(tensor.data_ptr())
+        else:
+            ptr, nbytes = host_ptr_nbytes(tensor)
+            # NumPy slices can have several .base links to the exporting Tensor.
+            owner = tensor
+            while hasattr(owner, "__array_interface__") and getattr(owner, "base", None) is not None:
+                owner = owner.base
+            if not hasattr(owner, "untyped_storage"):
+                return tensor, None, ptr, nbytes, 0
+        storage = owner.untyped_storage()
+        base = int(storage.data_ptr())
+        return owner, storage, base, int(storage.nbytes()), ptr - base
+
+    def _publish_fork_handle(self, base: int, nbytes: int, storage, backend: BackendKind) -> Buffer:
+        fixed = storage is not None and not storage.resizable()
+        with self._registry_lock:
+            handle = self._live_fork_handle(base, nbytes, storage)
+            if handle is not None:
+                return handle
+
+            # A separately wrapped subrange has no offset linking it to the original.
+            # Publishing another identity would hide dependencies on overlapping bytes.
+            if fixed:
+                for address, other in self._fork_tensor_handles.items():
+                    if other._fork_storages and address < base + nbytes and base < address + other.nbytes:
+                        raise ValueError("make_tensor_arg: overlapping extent for live Host storage")
             identity = self._burn_buffer_identity()
             handle = wrap_fork_inherited(
                 base,
@@ -16183,12 +16242,39 @@ class Worker:
                 int(identity.buffer_id),
                 f"L{self.level}",
                 generation=int(identity.generation),
-                access=AccessMode.READWRITE if shared else AccessMode.READ,
-                backend_kind=BackendKind.FORK_SHM if shared else BackendKind.FORK_COW,
+                access=AccessMode.READ if backend == BackendKind.FORK_COW else AccessMode.READWRITE,
+                backend_kind=backend,
             )
             handle.freeze_descriptor()
+            if storage is not None:
+                handle._fork_storages = weakref.WeakSet([storage])
             self._fork_tensor_handles[base] = handle
-        return handle.tensor(shapes=shapes, dtype=dtype, strides=strides, byte_offset=byte_offset)
+            return handle
+
+    def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):
+        """Name a Host tensor and share its Buffer identity across live aliases.
+
+        Mailbox children inherit allocations made before ``init()``. Only shared writable
+        mappings such as ``share_memory_()`` can carry their outputs. Direct MPI stages
+        writable private file views and copies successful outputs back in the owner.
+        Direct L2 consumes Host addresses in process. Keep the storage alive through completion.
+
+        After direct A5 L2 initialization, top-level A5 tensormap_and_ringbuffer L3 chip children
+        use new interpreters and require an explicit shared Buffer. Direct L2 accepts up to five
+        dimensions. L3+ accepts up to eight and can slice a view down to chip rank before dispatch.
+        ``dtype`` is the ``DataType`` int value.
+        """
+        shapes = tuple(shapes)
+        if self.level == 2 and not 1 <= len(shapes) <= MAX_TENSOR_DIMS:
+            raise ValueError(f"Tensor ndims must be in [1, {MAX_TENSOR_DIMS}], got {len(shapes)}")
+        owner, storage, base, nbytes, offset = self._host_tensor_range(tensor)
+        with self._registry_lock:
+            handle = self._live_fork_handle(base, nbytes, storage)
+        if handle is None:
+            # VMA lookup can block. Publish only after checking for a concurrent winner.
+            backend = self._fork_tensor_backend(owner, storage, base, nbytes)
+            handle = self._publish_fork_handle(base, nbytes, storage, backend)
+        return handle.tensor(shapes=shapes, dtype=dtype, strides=strides, byte_offset=offset)
 
     def _bind_mpi_subworker_buffers(self, members: list[TaskArgs]) -> list[TaskArgs]:
         if not self._mpi_subworker_specs:

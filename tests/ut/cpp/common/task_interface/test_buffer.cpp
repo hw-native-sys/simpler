@@ -136,6 +136,7 @@ TEST(BufferAbi, EnumValuesAreFrozen) {
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE), 7);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::POSIX_SHM_WINDOW), 8);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::FORK_SHM_WINDOW), 9);
+    EXPECT_EQ(static_cast<uint8_t>(BackendKind::OWNER_HOST), 10);
 }
 
 // --- memcpy round trip -------------------------------------------------------------------------
@@ -383,8 +384,23 @@ TEST(BufferAbi, VmmShareableRejectsMalformedBody) {
     EXPECT_THROW(validate_buffer_descriptor(negative_device), std::invalid_argument);
 
     BufferDescriptor out_of_range = make_vmm_shareable_descriptor();
-    out_of_range.backend_kind = 10;
+    out_of_range.backend_kind = 11;
     EXPECT_THROW(validate_buffer_descriptor(out_of_range), std::invalid_argument);
+}
+
+TEST(BufferAbi, OwnerHostAcceptsWritableHostAddressesOnlyInHostSpace) {
+    Tensor t = make_tensor();
+    t.buffer.backend_kind = static_cast<uint8_t>(BackendKind::OWNER_HOST);
+    t.buffer.access = static_cast<uint8_t>(AccessMode::READWRITE);
+    set_address_body(t, 0x7F0000000000ULL);
+    EXPECT_NO_THROW(validate_tensor(t));
+    EXPECT_TRUE(is_host_va_buffer(t.buffer));
+    t.buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+    EXPECT_FALSE(is_host_va_buffer(t.buffer));
+    EXPECT_THROW(validate_tensor(t), std::invalid_argument);
+    t.buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    set_address_body(t, 0);
+    EXPECT_THROW(validate_tensor(t), std::invalid_argument);
 }
 
 TEST(BufferAbi, HostWindowRequiresValidBackingAndRepresentableSpan) {

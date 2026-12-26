@@ -338,7 +338,7 @@ std::vector<HostStagingRange> plan_host_staging(
                 ref.buffer.backend_kind != static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE))
                 throw std::invalid_argument("Direct MPI MAP requires a local chip and a shared Host Buffer");
         } else {
-            if (!is_fork_host_buffer(ref.buffer)) continue;
+            if (!is_host_va_buffer(ref.buffer)) continue;
             if (transfer != TensorTransfer::H2D && !(allow_host_none && transfer == TensorTransfer::NONE))
                 throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
         }
