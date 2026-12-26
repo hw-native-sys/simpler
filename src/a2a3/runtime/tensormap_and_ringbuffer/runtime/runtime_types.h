@@ -561,7 +561,8 @@ struct alignas(64) ChipTaskSlotState {
     // ranges through claim_block_range().
     std::atomic<int16_t> next_block_idx{0};
 
-    int32_t claim_block_range(int32_t block_limit, int32_t max_count, int32_t &start) {
+    __attribute__((visibility("hidden"))) int32_t
+    claim_block_range(int32_t block_limit, int32_t max_count, int32_t &start) {
         int16_t current = next_block_idx.load(std::memory_order_relaxed);
         while (current < block_limit && max_count > 0) {
             int32_t count = block_limit - current;
