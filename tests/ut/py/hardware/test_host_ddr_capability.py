@@ -18,7 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 from simpler import WorkerSpec
-from simpler.task_interface import ArgDirection, CallConfig, DataType, TaskArgs, TensorTransfer
+from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, DataType, TaskArgs, TensorTransfer
 from simpler.worker import Worker, _Lifecycle
 
 
@@ -32,7 +32,9 @@ def worker():
         _execution_environment=None,
         _submit_chip_run_direct=Mock(),
     )
-    worker._callable_registry[1] = SimpleNamespace(sig_count=1, sig=lambda _: ArgDirection.IN)
+    worker._callable_registry[1] = ChipCallable.build(
+        signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[]
+    )
     yield worker
     worker._chip_worker = None
     worker.close()

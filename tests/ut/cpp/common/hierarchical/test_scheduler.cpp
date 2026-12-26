@@ -4138,7 +4138,6 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
             sidecar.tensors[0].desc.buffer_id = id;
             sidecar.tensors[0].desc.generation = 1;
             sidecar.tensors[0].desc.nbytes = 1;
-            sidecar.host_directions = {ArgDirection::IN, ArgDirection::OUT};
             sidecar.host_socket = 1;
             sidecar.host_fds = {-1, 2};
             const auto bound_generation = stale_binding && chip == 1 ? generation + 1 : generation;

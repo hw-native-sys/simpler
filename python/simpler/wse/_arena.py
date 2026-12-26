@@ -62,7 +62,7 @@ def _bind(requirements, tensors, scalars, run, args, config):
     # TaskArgs stores scalars last. Keep the caller's descriptors and raw scalar bits intact.
     bound = TaskArgs()
     for i in range(tensors):
-        bound.add_tensor(args.tensor(i), args.tag(i), transfer=args.transfer(i))
+        bound.add_tensor(args.tensor(i), args.tag(i), transfer=args.transfer(i), no_dep=args.no_dep(i))
     for pool in pools.values():
         bound.add_tensor(pool.tensor((pool.nbytes,), DataType.UINT8), TensorArgType.INOUT)
     for i in range(scalars):

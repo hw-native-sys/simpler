@@ -19,25 +19,12 @@
 #include <type_traits>
 #include <utility>
 
+#include "arg_direction.h"
 #include "assert_compat.h"
 #include "data_type.h"
 #include "tensor_geometry.h"
 
 #include "buffer_handle.h"
-
-/**
- * TensorArgType - Distinguishes inputs, outputs, and in-place updates.
- *
- * A per-tensor tag carried by TaskArgs (drives dependency inference at submit
- * time; stripped before the args cross the dispatch boundary).
- */
-enum class TensorArgType : uint8_t {
-    INPUT = 0,            // Read-only input buffer
-    OUTPUT = 1,           // Write-only output buffer (runtime allocates)
-    INOUT = 2,            // Read-then-write: modifier for downstream
-    OUTPUT_EXISTING = 3,  // Write-only existing tensor: skips OverlapMap lookup, depends on creator
-    NO_DEP = 4,           // No-dependency existing tensor: skips OverlapMap lookup, no publish
-};
 
 // `OverlapStatus` / `Segment` (overlap geometry) live in the runtime
 // tensormap.h. `TensorCreateInfo` (submit-time create-info for
@@ -84,7 +71,10 @@ struct ChipTensor {
     AddressSpace address_space;  // Physical location of the resolved backing
     TensorTransfer transfer;     // Per-call request; independent of location and access grants
 
+    TensorArgType tag;  // This invocation's access, independent of the buffer grant.
+
     ChipTensor() = default;
+    constexpr ArgDirection direction() const noexcept { return tensor_arg_direction(tag); }
 
     /// Number of logical elements covered by the view (NOT the extent).
     /// ndims > 0 is a construction-time invariant, so the loop always runs once.
@@ -144,6 +134,7 @@ struct ChipTensor {
         dtype = in_dtype;
         address_space = in_address_space;
         transfer = in_transfer;
+        tag = TensorArgType::INPUT;
         start_offset = 0;
         uint32_t s = 1;
         for (int32_t i = static_cast<int32_t>(in_ndims) - 1; i >= 0; --i) {
@@ -193,6 +184,7 @@ static_assert(
     "ChipTensor crosses the runtime.so ABI as raw bytes"
 );
 static_assert(sizeof(ChipTensor) == 72, "ChipTensor is the 72-byte L2 argument ABI");
+static_assert(offsetof(ChipTensor, tag) == 71, "ChipTensor invocation direction is runtime ABI");
 static_assert(offsetof(ChipTensor, transfer) == 70, "ChipTensor transfer is runtime ABI");
 
 // =============================================================================

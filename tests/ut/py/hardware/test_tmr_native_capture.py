@@ -88,7 +88,13 @@ def _bind(lib):
 
 class _Recording:
     def __init__(self, lib, ctx, caller, node):
-        from simpler.task_interface import AddressSpace, ChipStorageTaskArgs, ChipTensor, DataType  # noqa: PLC0415
+        from simpler.task_interface import (  # noqa: PLC0415
+            AddressSpace,
+            ChipStorageTaskArgs,
+            ChipTensor,
+            DataType,
+            TensorArgType,
+        )
 
         self.lib, self.ctx, self.caller = lib, ctx, caller
         self.device = [ctypes.c_void_p() for _ in range(3)]
@@ -102,9 +108,10 @@ class _Recording:
         self.views[2][:] = [_POISON] * _COUNT
         assert lib.aclrtMemcpy(self.device[2], _BYTES, self.host[2], _BYTES, 1) == 0
         self.args = ChipStorageTaskArgs()
-        for ptr in self.device:
+        for i, ptr in enumerate(self.device):
             self.args.add_tensor(
-                ChipTensor.make(ptr.value, (_COUNT,), DataType.FLOAT32, address_space=AddressSpace.DEVICE)
+                ChipTensor.make(ptr.value, (_COUNT,), DataType.FLOAT32, address_space=AddressSpace.DEVICE),
+                TensorArgType.INPUT if i < 2 else TensorArgType.OUTPUT_EXISTING,
             )
         self.storage, self.run = _native_run_storage(lib)
         self.descriptor = NativeRunDescriptor(generation=node, dispatch_id=node)

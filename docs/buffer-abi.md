@@ -30,7 +30,7 @@ forget it on.
 | ---- | ---------- | -------------- |
 | **`Buffer`** | An owned backing (POSIX shm / fork-COW / device malloc) with a canonical identity + lifecycle. Stays with the Worker that created it. | owner side (L3+) |
 | **`Tensor`** | A **self-describing task argument**: the full buffer descriptor embedded + a strided view `(byte_offset, shapes, strides, dtype)`. The wire element of `TaskArgs`. Carries no materialized address. | `simpler.task_interface` (public import) |
-| **`ChipTensor`** | A task argument as it arrives at the chip runtime: a resolved address plus a strided view, and nothing else. Exists **only** at the L2 device-runtime boundary. | L2 leaf |
+| **`ChipTensor`** | A resolved address, strided view, location, transfer request and invocation tag at the chip runtime boundary. | L2 leaf |
 | **`simpler::{hbg,tmr}::Tensor`** | One runtime's working form — a `ChipTensor`'s geometry plus what that runtime decided about it (producing task, overlap version, dependency treatment, derived caches). `Runtime::set_orch_args` adopts each argument into it, on the host. | inside one runtime |
 
 **You never build a `ChipTensor` for the L3+ submit path.** Name a `Tensor` over a buffer and submit it;
@@ -82,14 +82,13 @@ That is self-consistent, but it charges the device for host-side fields:
 
 #### What each type carries, and what the other has no use for
 
-Only the middle block means the same thing in both — the geometry of the view.
-Everything above it answers *"where does this live?"*, everything below it is
-*"what has the L2 runtime decided about it?"*, and neither question is open on
-the other side of materialization.
+Materialization resolves storage while preserving the view geometry and
+the caller's directions. A mapping can change where the chip sees the
+storage and which transfer it performs.
 
 Both types have a member called `buffer`, and they are not the same thing: on the
 wire it is the `BufferDescriptor` that says how to find the backing, on the device
-it is the resolved `addr` + `size`. That is the whole of what materialization does.
+it is the resolved `addr` + `size`.
 
 | `Tensor` (168 B, wire) | rel | `ChipTensor` (72 B, L2 argument) |
 | ---------------------- | --- | -------------------------------- |
@@ -103,15 +102,16 @@ it is the resolved `addr` + `size`. That is the whole of what materialization do
 | — | ⟂ | `buffer.addr` |
 | `byte_offset` (bytes) | ≈ | `start_offset` (elements) |
 | `shapes[8]` / `strides[8]` / `ndims` / `dtype` | ≈ | `shapes[5]` / `strides[5]` / `ndims` / `dtype` |
-| `buffer.address_space` | = | `address_space` |
-| `TaskArgs.transfer(i)` (per-call metadata) | = | `PlatformChipArgs.tensor(i).transfer` (internal ABI carrier) |
+| `buffer.address_space` | ≈ | `address_space` |
+| `TaskArgs.transfer(i)` (per-call metadata) | ≈ | `PlatformChipArgs.tensor(i).transfer` |
+| `TaskArgs.tag(i)` (per-call metadata) | = | `PlatformChipArgs.tensor(i).tag` |
 
 `AddressSpace` describes the backing's physical HOST/DEVICE location. `Tensor` holds
 only the backing descriptor and view geometry. `TensorTransfer` belongs to each
 TaskArgs entry: `NONE` borrows storage, `H2D` requests Program-managed device storage,
 `MAP` requests local direct Device access to Host storage, and `D2H` is reserved
-and rejected. Callable direction still controls input copies
-and output copy-back. An `OUT` argument skips the input copy. The caller
+and rejected. The [caller's tag](user/reference/python-api.md#tensor-argument-directions)
+controls input copies and output copy-back. An `OUT` argument skips the input copy. The caller
 lends the full `OUT` or `INOUT` destination exclusively through release and can
 consume it only on success. See [Program Host outputs](execution-model.md#program-host-outputs)
 for failure and timeout rules. Buffer identity, import grants and
@@ -151,7 +151,8 @@ identity remains common for grants, aliasing and dependency tracking. Overlappin
 H2D/MAP arguments with a callable writer are rejected before preparation.
 
 A `Tensor` occupies 168 bytes, including the 88-byte `BufferDescriptor`.
-Byte 165 carries the invocation transfer and bytes 166–167 are padding. No mapping reference is stored in
+In a mailbox tensor slot, byte 165 carries `TensorTransfer`, byte 166 carries
+`TensorArgType`, and byte 167 is reserved. No mapping reference is stored in
 a Tensor or transmitted on the wire. Mapping ownership stays in the consumer's
 registry. For a local A3 or A5 TMR L3 Worker, each consuming child establishes or reuses
 its mapping while preparing its MAP arguments, alongside native H2D handling.
@@ -166,7 +167,7 @@ native ChipWorker execution reject MAP. L3 HBG accepts HOST/NONE control
 views. TMR requires H2D or an eligible MAP for Host inputs. See the
 [L3 shared-table contract](design/a5-host-ddr.md#l3-shared-tables).
 
-MAP supports callable IN / OUT / INOUT and ordinary TensorArgType grant checks.
+MAP supports IN / OUT / INOUT and ordinary TensorArgType grant checks.
 Device writes go directly to Host backing without a D2H copy. Finish CPU writes
 before submission; wait for Device writers before reading their results on CPU,
 and for all Device uses before modifying or releasing Host storage. Successful
@@ -197,20 +198,20 @@ args.add_tensor(view, transfer=TensorTransfer.H2D)
 ```
 
 The two entries above share one view and independently request transfer; neither
-changes `view`. Omitted transfer in `TaskArgs.add_tensor` or the transitional L2
-`ChipStorageTaskArgs.add_tensor` keeps HOST/H2D and DEVICE/NONE. The L2
+changes `view`. Both `TaskArgs.add_tensor` and L2
+`ChipStorageTaskArgs.add_tensor` default to `INPUT`, with HOST/H2D or DEVICE/NONE
+when the transfer is omitted. The L2
 `ChipTensor.make(..., address_space=...)` constructor selects location only;
 `child_memory` remains a compatibility spelling and cannot be combined with
 `address_space`. Both spellings use the same add-time defaults.
 
-Mailbox slots preserve each request in byte 165. Standalone Tensor values
-do not carry it. Re-export preserves the request alongside
-the view. L2 materialization lowers MAP to DEVICE/NONE and preserves native requests.
+Standalone Tensor values carry neither the tag nor the transfer request.
+Re-export preserves both alongside the view. L2 materialization lowers MAP
+to DEVICE/NONE and preserves native requests.
 Program chip binders accept HOST/H2D and DEVICE/NONE. Kernel submissions reject
-implicit Host transfers. For Program HOST/H2D the callable signature selects
-upload for IN, writeback for OUT, and both for INOUT. A restricted Host grant
-must cover the callable's access even if the dependency tag requests less.
-A missing direction conservatively requires read and write access.
+implicit Host transfers. For Program HOST/H2D the invocation direction selects
+upload for IN, writeback for OUT, and both for INOUT. A declared callable
+direction must match. An absent signature leaves the caller's tag in force.
 For read-only HOST/H2D inputs, HBG and TMR copy the tensor bytes into device
 staging. They stage those bytes in the pipeline slot's retained temporary
 buffer, except on A2/A3 HBG Program runs with a managed workspace and
@@ -238,9 +239,9 @@ for contiguous views. DEVICE/NONE views retain their strides and offsets without
 transport. Host-only leaves can use HOST/NONE.
 HBG registers HOST/NONE view bounds before copying any tensor. `get_tensor_data`
 reads only HOST/NONE IN/INOUT, and `set_tensor_data` writes only HOST/NONE
-OUT/INOUT. Before importing a public HOST/NONE argument, each chip entry also
-checks that its Buffer grant covers the callable direction; a weaker TaskArgs
-tag cannot authorize additional host writes. Strided HOST/NONE views retain their strides. Direct MPI transfers only
+OUT/INOUT. Before importing a public HOST/NONE argument, each chip entry
+checks that its Buffer grant covers the invocation direction.
+Strided HOST/NONE views retain their strides. Direct MPI transfers only
 the addressed elements when staging a copy and skips gaps on writeback. Overlapping
 HOST/NONE views with a writer are rejected. Empty views bind but have no readable
 or writable elements. Bind does not create a device allocation for these views.
@@ -255,12 +256,11 @@ device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
-[Direct MPI](direct-mpi/protocol.md#task-payload) represents location defaults and carries transfer metadata
-for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 or A5 `host_build_graph`
-L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
-The 72-byte `ChipTensor` uses byte 70 for the request. Local endpoints must use the same build, as for every
-existing layout change. ChipTensor remains a transitional materialized ABI carrier,
-not a second public transfer-policy model.
+[Direct MPI](direct-mpi/protocol.md#remotetensordesc) carries the tag and
+transfer in each remote descriptor's flags. The encoder rejects requests the
+selected endpoint cannot represent. The 72-byte `ChipTensor` uses byte 70 for
+the execution transfer and byte 71 for the invocation tag. Local endpoints
+must use the same build.
 
 **Dead on the device** (`Tensor`-only): `magic` discriminates untrusted bytes at
 a decode boundary the device does not have. `identity` / `backend_kind` / `body`
@@ -427,7 +427,10 @@ ta.add_tensor(Tensor(out_h, shapes=(SIZE,), dtype=DataType.FLOAT32), TensorArgTy
 orch.submit_next_level(chip_handle, ta, cfg, worker=0)
 ```
 
-`TaskArgs` carries `Tensor`s. Tags drive dependency inference. The scheduler
+`TaskArgs` carries `Tensor`s. By default the scheduler looks up prior writers
+for `INPUT` and `INOUT` and publishes every writable view. A pure output
+only publishes. Use explicit dependencies to order conflicting overwrites
+and [writes after reads](orchestrator.md#semantics). The scheduler
 groups views by the identity of the underlying allocation. For an imported
 window it adds the window's byte origin to the view offset exactly once.
 It checks for conflicts in allocation coordinates in two stages:
@@ -526,8 +529,9 @@ on WSE or `ChipStorageTaskArgs` on other platforms. Direct L2,
 serial/staged chip-child dispatch, and the compatibility `ChipWorker` use it.
 Endpoint/callable checks and accepted backing references precede conversion;
 import-cache closure stays with each caller, including after a failed conversion.
-This conversion resolves addresses and preserves views, transfer requests and
-scalar bits. It does not copy tensor contents or authorize external allocations.
+This conversion resolves addresses and lowers MAP to DEVICE/NONE. It
+preserves views, directions, other transfers and scalar bits. It does not
+copy tensor contents or authorize external allocations.
 
 A `Tensor` on the wire is materialized differently by each consumer:
 
@@ -608,25 +612,30 @@ mapping, including when reusing a mapping for another window.
 
 ## What a submit checks
 
-Every submitted argument list must satisfy two conditions.
+Every submitted argument list must satisfy the following conditions.
 
 - **`access ⊆ granted`.** A tag may only request what the backing grants.
-  `INPUT` needs READ, `OUTPUT_EXISTING` needs WRITE, `INOUT` needs READWRITE.
-  For imported Host windows, `OUTPUT` also needs WRITE and `NO_DEP` needs READWRITE. Python
-  checks the grant in `add_tensor`. Changing a tag or replacing a view forces a
+  `INPUT` needs READ, `OUTPUT` and `OUTPUT_EXISTING` need WRITE, and `INOUT`
+  needs READWRITE. Python checks the grant in `add_tensor`. Changing a tag or replacing a view forces a
   new check at submit. A child writing through a read-only copy-on-write
   backing would otherwise silently lose its writes.
 - **Write overlap within one task.** Each `OUTPUT`, `OUTPUT_EXISTING` or
   `INOUT` must be disjoint from every later argument on the same backing,
-  including `INPUT` and `NO_DEP`. A read-only H2D input may overlap a
+  including `INPUT`. A read-only H2D input may overlap a
   HOST/NONE writer because staging snapshots it before host orchestration.
+  Two HOST/NONE views with a writer must be disjoint in either order.
   Reordering other arguments can change the result of this check.
   Separate device copies of a host backing can hide the overlap from the
   L2 dependency map.
+- **Signature agreement.** At every declared tensor position, the
+  invocation direction must match the chip callable's signature. Setting
+  `no_dep=True` skips only the submitting scheduler's TensorMap processing.
 
 The host binding's build type controls repeated validation. In Release
-(`NDEBUG` defined), L3 trusts the caller to satisfy the write overlap rule
-within each task. Violations can silently corrupt results. L3 reuses the
+(`NDEBUG` defined), chip submissions still reject overlapping HOST/NONE
+views with a writer before snapshots detach the input addresses. For other
+within-task overlaps, L3 trusts the caller to satisfy the rule. Violations
+can silently corrupt results. L3 reuses the
 grant and transfer checks from construction for unchanged arguments. It
 rechecks invalidated grants and transfers even when overlap diagnostics
 are disabled. Both builds compare views across tasks to infer dependencies.

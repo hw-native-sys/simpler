@@ -34,7 +34,7 @@ from real_worker_submit import (
 from reference_fixture import ReferenceFixture
 from safetensors.torch import load_file, save_file
 from simpler import WorkerSpec
-from simpler.task_interface import CallConfig, TensorArgType
+from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
 from weights import iter_kernel_weights, rope_tables
@@ -190,12 +190,6 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
     artifact = inspect_artifact(args.artifact)
     chip = artifact.compile()
     specs = json.loads((args.artifact / "distributed_meta.json").read_text())["params"]
-    directions = {
-        p["name"].split("__ssa_", 1)[0]: TensorArgType.INPUT
-        if p["direction"] == "In"
-        else TensorArgType.OUTPUT_EXISTING
-        for p in specs
-    }
     report = {
         "status": "running",
         "steps_requested": args.steps,
@@ -262,7 +256,7 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
             for name, value in values.items():
                 _view(hosts[name], tuple(value.shape), value.dtype).copy_(value)
                 worker.copy_to(devices[name], hosts[name])
-            task_args = _bind(specs, devices, directions=directions, cache_pages=fixture.num_pages)
+            task_args = _bind(specs, devices, cache_pages=fixture.num_pages)
 
             handle = worker.submit(dispatch_entry, args=task_args, config=config)
             run_id = handle._run_id

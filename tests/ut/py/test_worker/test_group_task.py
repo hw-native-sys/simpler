@@ -29,7 +29,7 @@ from contextlib import closing
 from multiprocessing.shared_memory import SharedMemory
 
 from simpler import Worker, WorkerSpec
-from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited
+from simpler.buffer import AccessMode, BackendKind, mint_owner_instance_id, wrap_fork_inherited
 from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
@@ -62,7 +62,9 @@ def _sync_args(ptr: int, tag: TensorArgType) -> TaskArgs:
     needs to yield a unique canonical identity (here the handle buffer_id).
     """
     args = TaskArgs()
-    ref = wrap_fork_inherited(ptr, 1, _OID, buffer_id=ptr).tensor(shapes=(1,), dtype=_U8)
+    ref = wrap_fork_inherited(
+        ptr, 1, _OID, buffer_id=ptr, access=AccessMode.READWRITE, backend_kind=BackendKind.FORK_SHM
+    ).tensor(shapes=(1,), dtype=_U8)
     args.add_tensor(ref, tag)
     return args
 

@@ -12,6 +12,7 @@ import ctypes
 
 import pytest
 from simpler.buffer import (
+    AccessMode,
     AddressSpace,
     ImportContext,
     ImportRegistry,
@@ -22,10 +23,12 @@ from simpler.buffer import (
 )
 from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.task_interface import (
+    ArgDirection,
     ChipStorageTaskArgs,
     DataType,
     TaskArgs,
     Tensor,
+    TensorArgType,
     _materialize_chip_task_args,
     read_args_from_blob,
 )
@@ -81,12 +84,14 @@ def test_materialization_preserves_views_transfers_and_scalar_bits(mailbox):
         transfers = [TensorTransfer.NONE, TensorTransfer.H2D, TensorTransfer.NONE]
         bits = (0xFFFFFFFFFFFFFFFF, 0x8000000000000001, 0x7FC00001)
         args = TaskArgs()
-        for view, transfer in zip(views, transfers, strict=True):
-            args.add_tensor(view, transfer=transfer)
+        tags = [TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.INOUT]
+        directions = [ArgDirection.IN, ArgDirection.OUT, ArgDirection.INOUT]
+        for view, tag, transfer in zip(views, tags, transfers, strict=True):
+            args.add_tensor(view, tag, transfer=transfer, no_dep=True)
         for word in bits:
             args.add_scalar(word)
         if mailbox:
-            blob = ctypes.create_string_buffer(encode_blob(views, bits, transfers))
+            blob = ctypes.create_string_buffer(encode_blob(views, bits, transfers, tags))
             args = read_args_from_blob(ctypes.addressof(blob), len(blob))
         image = _materialize_chip_task_args(args, registry)
         imported = registry.require(host.identity)
@@ -99,6 +104,9 @@ def test_materialization_preserves_views_transfers_and_scalar_bits(mailbox):
             assert tensor.dtype.value == view.dtype
             assert tensor.address_space == (AddressSpace.HOST if i < 2 else AddressSpace.DEVICE)
             assert image.transfer(i) == transfers[i]
+            assert args.tag(i) == image.tag(i) == tags[i]
+            assert args.direction(i) == image.direction(i) == directions[i]
+            assert args.no_dep(i) == (not mailbox)
         assert tuple(image.scalar(i) for i in range(len(bits))) == bits
 
         args.clear()
@@ -110,6 +118,23 @@ def test_materialization_preserves_views_transfers_and_scalar_bits(mailbox):
     finally:
         registry.close()
         host.close()
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_materialization_rechecks_grant_after_direction_change(registered):
+    from _task_interface import _RegisteredImports, materialize_task_args  # noqa: PLC0415
+
+    device = wrap_device_malloc(0x1000, 64, mint_owner_instance_id(), 1)
+    device.access = AccessMode.READ
+    args = TaskArgs()
+    args.add_tensor(device.tensor((1,), DataType.FLOAT32), no_dep=True)
+    args.set_tag(0, TensorArgType.OUTPUT)
+    binding = (device.base, int(AddressSpace.DEVICE), int(TensorTransfer.NONE))
+    with pytest.raises(ValueError, match="access grant"):
+        if registered:
+            _RegisteredImports().materialize(args, False, lambda *_: binding)
+        else:
+            materialize_task_args(args, [binding])
 
 
 @pytest.mark.parametrize(("wse", "tensors", "scalars"), [(False, 256, 128), (True, 1024, 512)])

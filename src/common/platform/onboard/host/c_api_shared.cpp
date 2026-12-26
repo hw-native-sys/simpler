@@ -174,8 +174,7 @@ int runtime_calendar_pgo_supported_impl(void) __attribute__((weak));
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
-extern "C" size_t runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *, const ArgDirection *, size_t)
-    __attribute__((weak));
+extern "C" size_t runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *) __attribute__((weak));
 extern "C" int acquire_hbg_urma_run(void *, const uint64_t *, int32_t, UrmaRunLease *, bool) __attribute__((weak));
 __attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 /**
@@ -2073,8 +2072,7 @@ static int prepare_native_run(
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
         const int reclaim_rc = runner->reclaim_workspace_obsolete(
-            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args), callable_id,
-            retained_staging_bytes
+            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args), retained_staging_bytes
         );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
         const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot, independent_preparation);

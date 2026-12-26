@@ -139,17 +139,9 @@ from .comm_domain import CommDomainRef, normalize_workspace_engines, seal_host_m
 from .comm_endpoints import DEVICE_AICPU
 
 
-def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -> None:
-    """Check callable-side host access before descriptors become address-only PODs."""
-    if not args._has_host_control():
-        return
-    for i in args._host_control_slots():
-        buffer = args.tensor(i).buffer
-        direction = target.sig(i) if target is not None and i < target.sig_count else None
-        if direction is None or not _ti_module._host_access_permits(buffer.access, direction):
-            raise ValueError(
-                f"argument {i}: HOST/{args.transfer(i).name} access grant does not cover callable direction {direction}"
-            )
+def _validate_chip_directions(target: ChipCallable | None, args: TaskArgs) -> None:
+    """Reject conflicting declarations and insufficient grants before any argument is imported."""
+    _ti_module._validate_chip_directions(target, args)
 
 
 def _materialize_chip_task_args(
@@ -817,14 +809,13 @@ class _RemoteTaskArgsSidecar:
     tensors: tuple[_RemoteTensorSidecar | None, ...] = ()
     inline_payload: bytes = b""
     domain_contexts: tuple[_DomainContextBinding, ...] = ()
-    host_directions: tuple[ArgDirection, ...] = ()
     host_socket: int = -1
     host_fds: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
 class RemoteTensorRef:
-    """A tensor argument that lives on, or travels to, a remote worker.
+    """A Host tensor argument that lives on, or travels to, a remote worker.
 
     ``nbytes`` defaults to the byte size of the tensor view. An explicit
     range must cover the view and fit within the handle.
@@ -986,7 +977,7 @@ def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
 
 
 def _task_args_add_remote_tensor(
-    self: TaskArgs, tensor: Any, tag: TensorArgType, transfer: TensorTransfer | None
+    self: TaskArgs, tensor: Any, tag: TensorArgType, transfer: TensorTransfer | None, no_dep: bool
 ) -> None:
     """Handle non-``Tensor`` arguments passed to ``TaskArgs.add_tensor``.
 
@@ -994,6 +985,8 @@ def _task_args_add_remote_tensor(
     """
     if not isinstance(tensor, RemoteTensorRef):
         raise TypeError(f"TaskArgs.add_tensor requires a Tensor or RemoteTensorRef, got {type(tensor).__name__}")
+    if transfer == TensorTransfer.MAP:
+        raise ValueError("MAP requires a shared Host FD, which RemoteTensorRef does not carry")
     from .buffer import AddressSpace, remote_sidecar_tensor
 
     handle = tensor.handle
@@ -1009,9 +1002,8 @@ def _task_args_add_remote_tensor(
         owner_worker_id=0 if inline else handle._owner_slot,
         buffer_id=0 if inline else int(handle._buffer_id),
         generation=0 if inline else int(handle._generation),
-        address_space=(
-            AddressSpace.DEVICE if handle.address_space == RemoteAddressSpace.REMOTE_DEVICE else AddressSpace.HOST
-        ),
+        # REMOTE_DEVICE routes the sidecar to its owner. remote_malloc allocates Host storage.
+        address_space=AddressSpace.HOST,
         byte_offset=handle._offset + tensor.offset,
     )
     # Validate weak-key usability and prepare sidecar storage before mutating the native argument
@@ -1027,7 +1019,7 @@ def _task_args_add_remote_tensor(
     # Invoke the native C++ binding directly so TaskArgs subclasses overriding add_tensor are not
     # re-entered with the internal placeholder, and commit sidecars/payload only after native append succeeds.
     try:
-        TaskArgs.add_tensor(self, placeholder, tag, transfer=transfer)
+        TaskArgs.add_tensor(self, placeholder, tag, transfer=transfer, no_dep=no_dep)
     except BaseException:
         if created_storage:
             with _REMOTE_TASK_ARGS_STORAGE_LOCK:
@@ -1183,7 +1175,7 @@ def _required_remote_access_for_tag(tag: TensorArgType) -> int:
         return _REMOTE_BUFFER_ACCESS_READ
     if tag in (TensorArgType.OUTPUT, TensorArgType.OUTPUT_EXISTING):
         return _REMOTE_BUFFER_ACCESS_WRITE
-    if tag in (TensorArgType.INOUT, TensorArgType.NO_DEP):
+    if tag == TensorArgType.INOUT:
         return _REMOTE_BUFFER_ACCESS_READ_WRITE
     raise ValueError(f"unsupported TensorArgType for remote tensor: {tag!r}")
 
@@ -2330,7 +2322,7 @@ class ChipWorker:
             config = self._run_config(config, kwargs)
             if isinstance(args, TaskArgs):
                 args = _ti_module._snapshot_local_task_args(args)
-                _validate_host_control_access(state.target, args)
+                _validate_chip_directions(state.target, args)
                 for i in range(args.tensor_count()):
                     if args.tensor(i).buffer.address_space == AddressSpace.DEVICE:
                         raise ValueError(

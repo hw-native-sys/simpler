@@ -291,13 +291,12 @@ class _DeferredNotify:
                 orch.copy_to_domain(domain, rank, partial, buffer="partial")
                 args.add_tensor(member.buffers["partial"].tensor((elements,), DataType.FLOAT32))
             args.add_tensor(member.buffers["mailbox"].tensor((elements,), DataType.FLOAT32), TensorArgType.INOUT)
-            if rank == 0:
-                args.add_tensor(
-                    member.buffers["result"].tensor((elements,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING
-                )
-            else:
-                # The CHIP signature drives Host writeback even with the default dependency tag.
-                args.add_tensor(make_tensor_arg(self.worker, self.host_result))
+            result = (
+                member.buffers["result"].tensor((elements,), DataType.FLOAT32)
+                if rank == 0
+                else make_tensor_arg(self.worker, self.host_result)
+            )
+            args.add_tensor(result, TensorArgType.OUTPUT_EXISTING)
             args.add_tensor(member.buffers["notify_counter"].tensor((1,), DataType.INT32))
             if not use_template:
                 args.add_domain_context(domain, rank)

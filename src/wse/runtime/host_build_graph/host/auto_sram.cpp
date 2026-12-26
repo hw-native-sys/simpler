@@ -129,7 +129,7 @@ void AutoSram::bind(int32_t external_tensors) {
     const auto count = boundary_.tensor_count();
     require(pools_.empty(), "WSE SRAM pools already bound");
     require(
-        signature_ && pool_count_ > 0 && count >= pool_count_ && count <= sig_count_,
+        pool_count_ > 0 && count >= pool_count_ && count == accepted_.tensor_count(),
         "missing registered WSE graph storage operands"
     );
     if (external_tensors != count - pool_count_)
@@ -140,7 +140,8 @@ void AutoSram::bind(int32_t external_tensors) {
     for (auto i = external_tensors; i < count; ++i) {
         const auto &view = boundary_.tensor(i).ref();
         require(
-            signature_[i] == ArgDirection::INOUT && view.is_contiguous && view.dtype == DataType::UINT8,
+            accepted_.tensor(i).direction() == ArgDirection::INOUT && view.is_contiguous &&
+                view.dtype == DataType::UINT8,
             "WSE SRAM pool must be a contiguous INOUT byte argument"
         );
         const auto [base, bytes, core] = resolve(view);
@@ -286,14 +287,14 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
 bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
     // An explicit boundary view constrains access even inside a writable GM mapping.
     bool touches_boundary = false;
-    for (int i = 0; signature_ && i < boundary_.tensor_count() && i < sig_count_; ++i) {
+    for (int i = 0; i < boundary_.tensor_count(); ++i) {
         const auto &arg = boundary_.tensor(i).ref();
         if (!arg.is_device_memory() || !arg.buffer.size || !overlaps(arg.buffer.addr, arg.buffer.size, start, bytes))
             continue;
         const auto [base, length, owner] = span(arg);
         if (!overlaps(base, length, start, bytes)) continue;
         touches_boundary = true;
-        const auto direction = signature_[i];
+        const auto direction = accepted_.tensor(i).direction();
         if (direction != ArgDirection::INOUT && direction != ArgDirection::OUT &&
             (write || direction != ArgDirection::IN))
             continue;

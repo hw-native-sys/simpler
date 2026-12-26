@@ -362,9 +362,8 @@ public:
         };
         submission_storage_[0]->fence = std::make_unique<RunCompletionFence>(std::move(ops));
     }
-    void use_input_argument() { callables_.at(1).signature = {ArgDirection::IN}; }
-    void use_output_argument() { callables_.at(1).signature = {ArgDirection::OUT}; }
-    void use_separate_input_output_arguments() { callables_.at(1).signature = {ArgDirection::IN, ArgDirection::OUT}; }
+    void use_input_argument() { use_argument(TensorArgType::INPUT); }
+    void use_output_argument() { use_argument(TensorArgType::OUTPUT_EXISTING); }
     std::array<void *, 2> boundary_events(const NativeRunIdentity &identity) const {
         return {
             submission_storage_[identity.pipeline_slot]->fence->boundary_event(
@@ -1066,11 +1065,12 @@ protected:
         ASSERT_NO_FATAL_FAILURE(complete_output(run, run.bytes));
     }
     void run_mixed(FixedBudgetProgramRunner &runner, uint64_t epoch, size_t input_bytes, uint32_t output_bytes) {
-        runner.use_separate_input_output_arguments();
+        runner.use_input_argument();
         std::vector<uint8_t> output(output_bytes);
         Attempt next(runner, 0, epoch, input_bytes);
         ChipTensor tensor;
         tensor.init_external(output.data(), output.size(), &output_bytes, 1, DataType::UINT8, AddressSpace::HOST);
+        tensor.tag = TensorArgType::OUTPUT_EXISTING;
         next.args.add_tensor(tensor);
         ASSERT_EQ(next.prepare(), 0);
         const auto &bound = bound_runtime(next).get_orch_args();
@@ -1427,12 +1427,13 @@ TEST_F(NativeAdmissionTest, FailedIdleInputEvictionReturnsInternalBeforeSubmissi
     constexpr size_t budget = 64 * 1024 * 1024;
     constexpr size_t input_bytes = budget / 8;
     ASSERT_EQ(runner.install_workspace_with_budget(budget), 0);
-    runner.use_separate_input_output_arguments();
+    runner.use_input_argument();
     Attempt first(runner, 0, 1, input_bytes);
     uint8_t output{};
     const uint32_t shape[] = {1};
     ChipTensor tensor;
     tensor.init_external(&output, sizeof(output), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    tensor.tag = TensorArgType::OUTPUT_EXISTING;
     first.args.add_tensor(tensor);
     ASSERT_EQ(first.prepare(), 0);
     const auto &bound = bound_runtime(first).get_orch_args();
@@ -1717,6 +1718,7 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                     reinterpret_cast<void *>(buffer), 256, shape, 1, DataType::UINT8, AddressSpace::DEVICE
                 );
                 ChipStorageTaskArgs args;
+                tensor.tag = TensorArgType::INOUT;
                 args.add_tensor(tensor);
                 CallConfig config{};
                 auto actual_state = [&]() {
@@ -1871,6 +1873,7 @@ TEST_F(NativeAdmissionTest, LaneObserverErrorsSurviveCompletedProgramDownloads) 
                 const uint32_t shape[] = {static_cast<uint32_t>(host.size())};
                 tensor.init_external(host.data(), host.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
                 ChipStorageTaskArgs args;
+                tensor.tag = TensorArgType::INOUT;
                 args.add_tensor(tensor);
                 ChipRun run = lane.submit(1, args, config, PipelineSlotLease{slot, 0, 1}, run_id, run_id);
                 const auto upload =
@@ -2326,15 +2329,13 @@ TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
 }
 
 TEST_F(NativeAdmissionTest, ProgramRefreshesHostOperandsAndReusesResidentInput) {
-    class MixedRunner : public FencedCompletionRunner {
-    public:
-        MixedRunner() { callables_.at(1).signature = {ArgDirection::IN, ArgDirection::INOUT, ArgDirection::IN}; }
-    } runner;
+    FencedCompletionRunner runner;
     std::array<uint8_t, 16> input{}, inout{}, resident{};
     const uint32_t shape[] = {input.size()};
     ChipTensor source, state, weight;
     source.init_external(input.data(), input.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
     state.init_external(inout.data(), inout.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    state.tag = TensorArgType::INOUT;
     weight.init_external(resident.data(), resident.size(), shape, 1, DataType::UINT8, AddressSpace::DEVICE);
     resident.fill(3);
     for (uint64_t epoch : {1u, 2u}) {
@@ -2377,15 +2378,14 @@ TEST_F(NativeAdmissionTest, ProgramRefreshesHostOperandsAndReusesResidentInput) 
 }
 
 TEST_F(NativeAdmissionTest, ProgramDownloadIsFencedAndScatteredAtRetirement) {
-    class MixedRunner : public FencedCompletionRunner {
-    public:
-        MixedRunner() { callables_.at(1).signature = {ArgDirection::OUT, ArgDirection::INOUT}; }
-    } runner;
+    FencedCompletionRunner runner;
+    runner.use_output_argument();
     std::array<uint8_t, 19> other{};
     ChipTensor tensor;
     const uint32_t shape[] = {other.size()};
     tensor.init_external(other.data(), other.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
     Attempt active(runner, 0, 10);
+    tensor.tag = TensorArgType::INOUT;
     active.args.add_tensor(tensor);
     ASSERT_EQ(active.prepare(), 0);
     const auto &bound = bound_runtime(active).get_orch_args();
@@ -2647,10 +2647,8 @@ TEST_F(NativeAdmissionTest, ProgramOutputGrowthReclaimsOnlyIdlePinnedStorage) {
 }
 
 TEST_F(NativeAdmissionTest, ProgramDownloadFailuresDistinguishReservationFromPartialSubmission) {
-    class SparseOutputRunner : public FencedCompletionRunner {
-    public:
-        SparseOutputRunner() { callables_.at(1).signature = {ArgDirection::OUT, ArgDirection::OUT, ArgDirection::OUT}; }
-    } runner;
+    FencedCompletionRunner runner;
+    runner.use_output_argument();
     std::array<uint8_t, 19> other{};
     ChipTensor tensor;
     const uint32_t shape[] = {other.size()};
@@ -2660,8 +2658,10 @@ TEST_F(NativeAdmissionTest, ProgramDownloadFailuresDistinguishReservationFromPar
     // Fail the second download after the first has reached the stream.
     ChipTensor discarded;
     discarded.init_external(nullptr, other.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    discarded.tag = TensorArgType::OUTPUT;
     Attempt rejected(runner, 0, 10);
     rejected.args.add_tensor(discarded);
+    tensor.tag = TensorArgType::OUTPUT_EXISTING;
     rejected.args.add_tensor(tensor);
     ASSERT_EQ(rejected.prepare(), 0);
     const auto pinned = control().live_host_allocations;
@@ -3161,7 +3161,7 @@ TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
         GTEST_SKIP() << "the A2/A3 onboard HBG host path is exercised over CPU transport";
     }
     FencedCompletionRunner runner;
-    runner.use_separate_input_output_arguments();
+    runner.use_input_argument();
     constexpr size_t input_bytes = 4 * 1024 * 1024;
     constexpr uint32_t output_bytes = 4096;
     struct Call {
@@ -3171,6 +3171,7 @@ TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
             ChipTensor tensor;
             const uint32_t shape[] = {output_bytes};
             tensor.init_external(output.data(), output.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+            tensor.tag = TensorArgType::OUTPUT_EXISTING;
             attempt.args.add_tensor(tensor);
         }
         Attempt attempt;
@@ -3437,6 +3438,7 @@ static void check_retirement_pending_program_lane(bool blocking) {
             const uint32_t shape[] = {static_cast<uint32_t>(host[index].size())};
             tensor.init_external(host[index].data(), host[index].size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
             ChipStorageTaskArgs args;
+            tensor.tag = TensorArgType::INOUT;
             args.add_tensor(tensor);
             return lane.submit(1, args, config, PipelineSlotLease{slot, 0, id}, id, id);
         };
@@ -5469,7 +5471,7 @@ TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
     for (bool save_graph : {false, true}) {
         SCOPED_TRACE(save_graph);
         FencedCompletionRunner runner;
-        runner.use_separate_input_output_arguments();
+        runner.use_input_argument();
         ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
         launched(runner, 0);
         constexpr uint32_t input_bytes = 8 * kUnit;
@@ -5478,6 +5480,7 @@ TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
         ChipTensor tensor;
         const uint32_t shape[] = {sizeof(output)};
         tensor.init_external(output, sizeof(output), shape, 1, DataType::UINT8, AddressSpace::HOST);
+        tensor.tag = TensorArgType::OUTPUT_EXISTING;
         candidate.args.add_tensor(tensor);
         const int prior_callbacks = callbacks;
         const auto uploads_begin = control().uploads.size();
@@ -9739,6 +9742,7 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
         const uint32_t shape[] = {static_cast<uint32_t>(host_bytes.size())};
         tensor.init_external(host_bytes.data(), host_bytes.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
         ChipStorageTaskArgs args;
+        tensor.tag = TensorArgType::INOUT;
         args.add_tensor(tensor);
         CallConfig config{};
 

@@ -68,7 +68,7 @@ from simpler.comm_endpoints import (
     buffer_adapter_candidates,
 )
 from simpler.host_ddr_l3 import ChildHostMappings
-from simpler.task_interface import ChipStorageTaskArgs, ChipTensor, TaskArgs, Tensor
+from simpler.task_interface import ChipStorageTaskArgs, ChipTensor, TaskArgs, Tensor, TensorArgType
 
 _OID = bytes(range(0xA0, 0xA0 + OWNER_INSTANCE_ID_BYTES))
 
@@ -1011,7 +1011,7 @@ def test_posix_shm_mapping_keeps_backing_view():
         )
         imported = registry.materialize(descriptor)
         assert imported.shm is not None and imported.shm.buf is not None
-        arg = MappedArg(imported, 4, (3,), (1,), DataType.INT32.value)
+        arg = MappedArg(imported, 4, (3,), (1,), DataType.INT32.value, TensorArgType.INPUT)
         with arg.buffer as view:
             assert len(view) == len(imported.shm.buf) - arg.byte_offset
     finally:
@@ -1043,9 +1043,9 @@ def test_imported_windows_share_mapping_but_keep_their_own_bounds_and_access():
         assert reader.shm is writer.shm
         assert BufferCapability.DIRECT_STORE not in reader.capabilities
         assert BufferCapability.DIRECT_LOAD not in writer.capabilities
-        with MappedArg(writer, 0, (4,), (1,), DataType.UINT8.value).buffer as output:
+        with MappedArg(writer, 0, (4,), (1,), DataType.UINT8.value, TensorArgType.OUTPUT_EXISTING).buffer as output:
             output[:] = b"WXYZ"
-        with MappedArg(reader, 0, (4,), (1,), DataType.UINT8.value).buffer as view:
+        with MappedArg(reader, 0, (4,), (1,), DataType.UINT8.value, TensorArgType.INPUT).buffer as view:
             assert view.readonly and bytes(view) == b"cWXY"
         with pytest.raises(ValueError, match="short of"):
             registry.materialize(window(5, AccessMode.WRITE))
@@ -1217,7 +1217,7 @@ def test_mapped_arg_buffer_is_read_only_for_a_read_access_descriptor():
     buf = wrap_fork_inherited(addr, 16, oid, buffer_id=1)  # default: access=READ, backend=FORK_COW
     reg = ImportRegistry(ImportContext(deployment=HOST_CPU))
     imported = reg.materialize(buf.to_descriptor())
-    arg = MappedArg(imported, byte_offset=0, shapes=(16,), strides=(1,), dtype=DataType.UINT8)
+    arg = MappedArg(imported, byte_offset=0, shapes=(16,), strides=(1,), dtype=DataType.UINT8, tag=TensorArgType.INPUT)
 
     view = arg.buffer
     assert view.readonly
@@ -1644,7 +1644,7 @@ def test_shm_slices_share_one_mapping_and_bound_sub_views():
         second = registry.materialize(_slice_descriptor(backing, 1024, 16, 3))
         assert first.shm is second.shm
         assert second.base - first.base == 896
-        argument = MappedArg(second, 4, (3,), (1,), DataType.INT32.value)
+        argument = MappedArg(second, 4, (3,), (1,), DataType.INT32.value, TensorArgType.OUTPUT_EXISTING)
         view = argument.buffer
         try:
             assert len(view) == 12
@@ -1805,7 +1805,7 @@ def test_shared_fd_close_failure_retains_mapping_for_retry():
     )
     try:
         imported = registry.materialize(_slice_descriptor(backing, 16, 16, 2))
-        view = MappedArg(imported, 0, (4,), (1,), DataType.INT32.value).buffer
+        view = MappedArg(imported, 0, (4,), (1,), DataType.INT32.value, TensorArgType.INPUT).buffer
         with pytest.raises(BufferError):
             registry.close()
         assert imported.identity in registry._by_identity

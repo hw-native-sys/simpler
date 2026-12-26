@@ -2312,13 +2312,16 @@ Tensor index_tensor(const Tensor &src, nb::handle key) {
 
 void add_group_tensor(
     GroupTaskArgsBuilder &self, nb::handle tensor, TensorArgType tag, nb::handle shape, nb::handle strides,
-    int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer, std::string name
+    int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer, std::string name,
+    bool no_dep
 ) {
+    validate_tensor_tag(tag);
     if (shape.is_none() != strides.is_none()) {
         throw std::invalid_argument("GroupTaskArgs requires shape and strides together");
     }
     const bool per_rank = nb::isinstance<nb::list>(tensor) || nb::isinstance<nb::tuple>(tensor);
-    GroupTaskArgs::TensorSlot slot{{}, per_rank, tag, transfer, offset_bytes, rank_stride_bytes, std::move(name)};
+    GroupTaskArgs::TensorSlot slot{{},    per_rank, tag, transfer, offset_bytes, rank_stride_bytes, std::move(name),
+                                   no_dep};
     if (per_rank) {
         if (!nb::try_cast(tensor, slot.sources)) {
             throw nb::type_error("GroupTaskArgs expects a sequence of Tensor views");
@@ -2448,9 +2451,13 @@ nb::typed<nb::object, Storage> allocate_chip_args() {
 }
 
 // Each binding belongs to one argument, including aliases with different access requests.
-ChipTensor
-materialize_one(const Tensor &r, TensorTransfer request, uint64_t base, int space_value, int transfer_value) {
+ChipTensor materialize_one(
+    const Tensor &r, TensorArgType tag, TensorTransfer request, uint64_t base, int space_value, int transfer_value
+) {
     validate_tensor(r);
+    if (!access_permits(r.buffer, tag)) {
+        throw std::invalid_argument("materialize: access grant does not cover TaskArgs direction");
+    }
     if (r.ndims > MAX_TENSOR_DIMS) {
         throw std::invalid_argument(
             "materialize: ChipTensor supports at most " + std::to_string(MAX_TENSOR_DIMS) + " dimensions, got " +
@@ -2479,16 +2486,18 @@ materialize_one(const Tensor &r, TensorTransfer request, uint64_t base, int spac
     if (!base || base > UINT64_MAX - r.byte_offset || base + r.byte_offset > UINT64_MAX - extent) {
         throw std::invalid_argument("materialize: invalid address range");
     }
-    return make_tensor_strided(
+    auto tensor = make_tensor_strided(
         reinterpret_cast<void *>(static_cast<uintptr_t>(base + r.byte_offset)), r.shapes, r.strides, r.ndims, r.dtype,
         space, transfer
     );
+    tensor.tag = tag;
+    return tensor;
 }
 
-ChipTensor materialize_one(const Tensor &r, TensorTransfer request, nb::tuple binding) {
+ChipTensor materialize_one(const Tensor &r, TensorArgType tag, TensorTransfer request, nb::tuple binding) {
     if (binding.size() != 3) throw std::invalid_argument("materialize: expected base, address space and transfer");
     return materialize_one(
-        r, request, nb::cast<uint64_t>(binding[0]), nb::cast<int>(binding[1]), nb::cast<int>(binding[2])
+        r, tag, request, nb::cast<uint64_t>(binding[0]), nb::cast<int>(binding[1]), nb::cast<int>(binding[2])
     );
 }
 
@@ -3337,6 +3346,13 @@ NB_MODULE(_task_interface, m) {
             return os.str();
         });
 
+    // --- TensorArgType enum ---
+    nb::enum_<TensorArgType>(m, "TensorArgType")
+        .value("INPUT", TensorArgType::INPUT)
+        .value("OUTPUT", TensorArgType::OUTPUT)
+        .value("INOUT", TensorArgType::INOUT)
+        .value("OUTPUT_EXISTING", TensorArgType::OUTPUT_EXISTING);
+
     // --- ChipTensor ---
     // The unified strided tensor descriptor. Constructed contiguous via make()
     // (row-major strides, start_offset == 0); see src/common/task_interface/tensor.h.
@@ -3503,8 +3519,9 @@ NB_MODULE(_task_interface, m) {
 
         .def(
             "add_tensor",
-            [](ChipStorageTaskArgs &self, const ChipTensor &t, nb::object transfer) {
+            [](ChipStorageTaskArgs &self, const ChipTensor &t, TensorArgType tag, nb::object transfer) {
                 ChipTensor arg = t;
+                arg.tag = tag;
                 arg.transfer =
                     transfer.is_none() ? legacy_tensor_transfer(t.address_space) : nb::cast<TensorTransfer>(transfer);
                 if (const char *error = tensor_transfer_error(arg.address_space, arg.transfer)) {
@@ -3512,8 +3529,22 @@ NB_MODULE(_task_interface, m) {
                 }
                 self.add_tensor(arg);
             },
-            nb::arg("t"), nb::kw_only(), nb::arg("transfer") = nb::none(),
-            "Add a ChipTensor with a per-call transfer request. Defaults: HOST/H2D, DEVICE/NONE."
+            nb::arg("t"), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(), nb::arg("transfer") = nb::none(),
+            "Add a ChipTensor with the invocation direction and transfer request."
+        )
+        .def(
+            "tag",
+            [](const ChipStorageTaskArgs &self, int32_t i) {
+                if (i < 0 || i >= self.tensor_count()) throw std::out_of_range("tag index out of range");
+                return self.tensor(i).tag;
+            }
+        )
+        .def(
+            "direction",
+            [](const ChipStorageTaskArgs &self, int32_t i) {
+                if (i < 0 || i >= self.tensor_count()) throw std::out_of_range("direction index out of range");
+                return self.tensor(i).direction();
+            }
         )
         .def(
             "transfer",
@@ -3588,14 +3619,6 @@ NB_MODULE(_task_interface, m) {
             "Return sizeof(ChipStorageTaskArgs) in bytes."
         );
 
-    // --- TensorArgType enum ---
-    nb::enum_<TensorArgType>(m, "TensorArgType")
-        .value("INPUT", TensorArgType::INPUT)
-        .value("OUTPUT", TensorArgType::OUTPUT)
-        .value("INOUT", TensorArgType::INOUT)
-        .value("OUTPUT_EXISTING", TensorArgType::OUTPUT_EXISTING)
-        .value("NO_DEP", TensorArgType::NO_DEP);
-
     nb::class_<TaskHandle>(m, "TaskHandle");
 
     // Check exactly the descriptors that will be dispatched, including explicit groups.
@@ -3649,6 +3672,7 @@ NB_MODULE(_task_interface, m) {
             "add_tensor", &add_group_tensor, nb::arg("tensor"), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(),
             nb::arg("shape") = nb::none(), nb::arg("strides") = nb::none(), nb::arg("offset_bytes") = 0,
             nb::arg("rank_stride_bytes") = 0, nb::arg("transfer") = nb::none(), nb::arg("name") = "",
+            nb::arg("no_dep") = false,
             "Snapshot a shared Tensor or one per logical rank. Strides count elements and offsets count bytes."
         )
         .def(
@@ -3829,7 +3853,7 @@ NB_MODULE(_task_interface, m) {
         .def(
             "add_tensor",
             [remote_add_tensor_hook](
-                nb::handle self_obj, nb::handle tensor_obj, TensorArgType tag, nb::handle transfer
+                nb::handle self_obj, nb::handle tensor_obj, TensorArgType tag, nb::handle transfer, bool no_dep
             ) {
                 TaskArgs *self = nullptr;
                 if (!nb::try_cast<TaskArgs *>(self_obj, self) || self == nullptr) {
@@ -3844,18 +3868,19 @@ NB_MODULE(_task_interface, m) {
                         transfer.is_none() ?
                             legacy_tensor_transfer(static_cast<AddressSpace>(t->buffer.address_space)) :
                             nb::cast<TensorTransfer>(transfer);
-                    self->add_tensor(*t, tag, request);
+                    self->add_tensor(*t, tag, request, no_dep);
                     return;
                 }
                 nb::object hook = *remote_add_tensor_hook ? (*remote_add_tensor_hook)() : nb::none();
                 if (!hook.is_none()) {
-                    hook(self_obj, tensor_obj, tag, transfer);
+                    hook(self_obj, tensor_obj, tag, transfer, no_dep);
                     return;
                 }
                 throw nb::type_error("TaskArgs.add_tensor requires a Tensor");
             },
             nb::arg("tensor").none(), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(),
-            nb::arg("transfer") = nb::none(),
+            nb::arg("transfer") = nb::none(), nb::arg("no_dep") = false,
+            "no_dep=True skips automatic dependency inference while preserving the access direction. "
             "Add a Tensor arg (the self-describing wire view built by Buffer.tensor) or RemoteTensorRef with an "
             "optional TensorArgType tag (default INPUT) and transfer (default HOST/H2D, DEVICE/NONE)."
         )
@@ -3922,11 +3947,13 @@ NB_MODULE(_task_interface, m) {
             "set_tag",
             [](TaskArgs &self, int32_t i, TensorArgType tag) {
                 if (i < 0 || i >= self.tensor_count()) throw std::out_of_range("TaskArgs set_tag index out of range");
-                self.tag(i) = tag;
+                self.set_tag(i, tag);
             },
             nb::arg("i"), nb::arg("tag"), "Set the TensorArgType tag for the tensor at index i."
         )
 
+        .def("no_dep", &TaskArgs::no_dep, nb::arg("i"))
+        .def("direction", &TaskArgs::direction, nb::arg("i"))
         .def("transfer", &TaskArgs::transfer, nb::arg("i"), "Return the per-call transfer request.")
         .def(
             "tensor_count",
@@ -4032,11 +4059,11 @@ NB_MODULE(_task_interface, m) {
 
     nb::class_<wse::ChipArgs>(m, "_WseChipArgs");
     nb::class_<WseCallArgumentSnapshot>(m, "_WseCallArgumentSnapshot")
-        .def(nb::init<const wse::ChipArgs &, const std::vector<ArgDirection> &>())
+        .def(nb::init<const wse::ChipArgs &>())
         .def_prop_ro("args", &WseCallArgumentSnapshot::args, nb::rv_policy::reference_internal);
 
     nb::class_<CallArgumentSnapshot>(m, "_CallArgumentSnapshot")
-        .def(nb::init<const ChipStorageTaskArgs &, const std::vector<ArgDirection> &>())
+        .def(nb::init<const ChipStorageTaskArgs &>())
         .def_prop_ro("args", &CallArgumentSnapshot::args, nb::rv_policy::reference_internal);
 
     // --- ProvenanceTable ---
@@ -4200,7 +4227,26 @@ NB_MODULE(_task_interface, m) {
         .value("OUT", ArgDirection::OUT)
         .value("INOUT", ArgDirection::INOUT);
 
-    m.def("_host_access_permits", &host_access_permits);
+    m.def("_validate_call_direction", [](const PyChipCallable &target, int32_t i, TensorArgType tag) {
+        if (i < 0) throw std::out_of_range("negative argument index");
+        validate_call_direction(&target.get(), i, tag);
+    });
+    m.def(
+        "_validate_chip_directions",
+        [](const PyChipCallable *target, const TaskArgs &args) {
+            const auto *chip = target ? &target->get() : nullptr;
+            for (int32_t i = 0; i < args.tensor_count(); ++i) {
+                validate_call_direction(chip, i, args.tag(i));
+                const auto &buffer = args.tensor(i).buffer;
+                if (!access_permits(buffer, args.tag(i)))
+                    throw std::invalid_argument(
+                        "argument " + std::to_string(i) + ": access grant does not cover TaskArgs direction " +
+                        arg_direction_name(args.direction(i))
+                    );
+            }
+        },
+        nb::arg("target").none(), nb::arg("args")
+    );
 
     m.def(
         "arg_direction_name",
@@ -5701,11 +5747,13 @@ NB_MODULE(_task_interface, m) {
                         try {
                             if (imported.is_valid()) {
                                 out.add_tensor(materialize_one(
-                                    tensor, request, nb::cast<uint64_t>(nb::getattr(imported, base_key)),
+                                    tensor, args.tag(i), request, nb::cast<uint64_t>(nb::getattr(imported, base_key)),
                                     nb::cast<int>(nb::getattr(imported, space_key)), static_cast<int>(request)
                                 ));
                             } else {
-                                out.add_tensor(materialize_one(tensor, request, nb::cast<nb::tuple>(binding)));
+                                out.add_tensor(
+                                    materialize_one(tensor, args.tag(i), request, nb::cast<nb::tuple>(binding))
+                                );
                             }
                         } catch (...) {
                             conversion_error = std::current_exception();
@@ -5735,7 +5783,9 @@ NB_MODULE(_task_interface, m) {
             auto result = allocate_chip_args<ChipStorageTaskArgs>();
             auto &out = *nb::inst_ptr<ChipStorageTaskArgs>(result);
             for (int32_t i = 0; i < args.tensor_count(); i++) {
-                out.add_tensor(materialize_one(args.tensor(i), args.transfer(i), nb::cast<nb::tuple>(resolved[i])));
+                out.add_tensor(
+                    materialize_one(args.tensor(i), args.tag(i), args.transfer(i), nb::cast<nb::tuple>(resolved[i]))
+                );
             }
             for (int32_t i = 0; i < args.scalar_count(); i++) {
                 out.add_scalar(args.scalar(i));
@@ -5764,8 +5814,9 @@ NB_MODULE(_task_interface, m) {
             args.reserve(view.tensor_count, view.scalar_count);
             for (int32_t i = 0; i < view.tensor_count; i++) {
                 TensorTransfer request;
-                const Tensor tensor = view.tensors(i, &request);
-                args.add_tensor(tensor, TensorArgType::INPUT, request);
+                TensorArgType tag;
+                const Tensor tensor = view.tensors(i, &request, &tag);
+                args.add_tensor(tensor, tag, request);
             }
             for (int32_t i = 0; i < view.scalar_count; i++) {
                 args.add_scalar(view.scalars[i]);

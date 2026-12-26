@@ -631,9 +631,7 @@ public:
 
     const HostTensorTransfers &host_transfers() const { return host_.transfers_; }
     bool has_pending_outputs() const { return host_.transfers_.outputs.any(); }
-    void bind_host_args(const PlatformChipArgs &args, const ArgDirection *signature, int count) {
-        host_.transfers_.bind(args, signature, count);
-    }
+    void bind_host_args(const PlatformChipArgs &args) { host_.transfers_.bind(args); }
     void clear_host_args() { host_.transfers_ = {}; }
 
     void set_retained_temp_bounds(void *base, size_t size) {

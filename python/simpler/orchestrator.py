@@ -39,7 +39,6 @@ import contextlib
 import operator
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import replace
 from typing import Any, cast
 
 from _task_interface import _CompletionCallbackThread, _group_host_sources, _GroupArgsExpander
@@ -59,7 +58,6 @@ from .buffer import (
 from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
 from .task_interface import (
-    ArgDirection,
     CallConfig,
     ChipCallable,
     CommBufferSpec,
@@ -80,7 +78,7 @@ from .task_interface import (
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
     _require_data_args,
-    _validate_host_control_access,
+    _validate_chip_directions,
     _validate_remote_sidecar_access,
     get_element_size,
 )
@@ -152,20 +150,8 @@ def _split_next_level_args(
         if worker is not None and worker._host_buffers is not None:
             # A caller can reuse mutable TaskArgs between Host admission and native publication.
             args = args._copy_for_submit()
-        _validate_host_control_access(chip, args)
+        _validate_chip_directions(chip, args)
     return args, sidecar
-
-
-def _with_mpi_host_directions(
-    args: TaskArgs, sidecar: _RemoteTaskArgsSidecar, chip: ChipCallable
-) -> _RemoteTaskArgsSidecar:
-    if args._has_map():
-        from .worker import Worker  # noqa: PLC0415
-
-        Worker._validate_map_aliases(chip, args)  # noqa: SLF001
-    sig_count = chip.sig_count
-    directions = tuple(chip.sig(i) if i < sig_count else ArgDirection.SCALAR for i in range(args.tensor_count()))
-    return replace(sidecar, host_directions=directions)
 
 
 def _reject_remote_sidecar_args(args: object, *, kind: str) -> None:
@@ -577,8 +563,7 @@ class Orchestrator:
                             c_args, remote_sidecar, cpp_worker_id, pending=pending
                         )
                     if remote_chip:
-                        assert chip is not None
-                        remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
+                        worker._validate_map_aliases(c_args)
                 if worker is not None:
                     worker._record_submission_uses(
                         [c_args],
@@ -838,13 +823,8 @@ class Orchestrator:
                             c_args_list[index], remote_sidecars[index] = worker._bind_mpi_host_views(
                                 c_args_list[index], member, worker_id, pending=pending
                             )
-                    if any(remote_chips):
-                        assert chip is not None
-                        for index, remote_chip in enumerate(remote_chips):
-                            if remote_chip:
-                                remote_sidecars[index] = _with_mpi_host_directions(
-                                    c_args_list[index], remote_sidecars[index], chip
-                                )
+                        if remote_chips[index]:
+                            worker._validate_map_aliases(c_args_list[index])
                 if worker is not None:
                     worker._record_submission_uses(
                         c_args_list,

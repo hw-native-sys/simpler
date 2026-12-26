@@ -346,9 +346,7 @@ public:
     HostTensorTransfers transfers_;
     const HostTensorTransfers &host_transfers() const { return transfers_; }
     bool has_pending_outputs() const { return transfers_.outputs.any(); }
-    void bind_host_args(const ChipStorageTaskArgs &args, const ArgDirection *signature, int count) {
-        transfers_.bind(args, signature, count);
-    }
+    void bind_host_args(const ChipStorageTaskArgs &args) { transfers_.bind(args); }
     void clear_host_args() { transfers_ = {}; }
 
     simpler::dfx::scope_stats_runs::CapacityMetadata scope_stats_capacity_;

@@ -19,7 +19,9 @@ from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.host_ddr_l3 import ChildHostMappings, ParentHostMappings, _Action, _decode, _encode
 from simpler.task_interface import (
     AddressSpace,
+    ArgDirection,
     CallConfig,
+    ChipCallable,
     DataType,
     TaskArgs,
     TensorTransfer,
@@ -584,7 +586,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         _StagedRun=SimpleNamespace,
         chip_platform="a2a3",
         import_registry=group.imports[0],
-        registry={1: SimpleNamespace(sig_count=1, sig=lambda _index: worker_module.ArgDirection.IN)},
+        registry={1: ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[])},
         cw=SimpleNamespace(_submit_chip_run_materialized=native),
         _mailbox_load_i32=Mock(return_value=0),
         _mailbox_store_i32=Mock(),

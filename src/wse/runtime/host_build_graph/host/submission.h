@@ -49,12 +49,12 @@ struct WseLaunchState {
     explicit WseLaunchState(
         const std::vector<wse::GlobalMemoryWindow> &windows, const std::vector<wse::KernelSyncWindow> &sync,
         const std::vector<wse::SramAllocation> &local_windows, uint32_t device, const ChipTaskArgs &boundary,
-        const ArgDirection *signature, int sig_count, int32_t pool_count
+        const PlatformChipArgs &accepted, int32_t pool_count
     ) :
         global_windows(windows),
         sync_windows(sync),
         device_id(device),
-        sram(local_windows, device, boundary, signature, sig_count, pool_count) {}
+        sram(local_windows, device, boundary, accepted, pool_count) {}
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
     const std::vector<wse::KernelSyncWindow> &sync_windows;
     uint32_t device_id;

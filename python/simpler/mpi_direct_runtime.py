@@ -760,7 +760,7 @@ def _execute_subworker_task(function, args) -> bytes:
         HOST_INLINE_WRITEBACK,
         MAX_INLINE_PAYLOAD_BYTES,
         RemoteAddressSpace,
-        decode_host_inline_l3_args,
+        decode_tensor_argument,
     )
     from .remote_l3_session import _tensor_extent_bytes  # noqa: PLC0415
 
@@ -785,7 +785,6 @@ def _execute_subworker_task(function, args) -> bytes:
             or desc is None
             or desc.address_space != RemoteAddressSpace.HOST_INLINE
             or tensor.buffer.address_space != AddressSpace.HOST
-            or decode_host_inline_l3_args(desc.flags, tensor.buffer.address_space) is None
         ):
             raise ValueError("MPI SubWorker requires inline Host tensor arguments")
         extent = _tensor_extent_bytes(tensor)
@@ -799,7 +798,8 @@ def _execute_subworker_task(function, args) -> bytes:
             descriptor=tensor.buffer,
             staged_view=arena_view[start : start + desc.nbytes],
         )
-        views.append(MappedArg(backing, tensor.byte_offset, tensor.shapes, tensor.strides, tensor.dtype))
+        tag, _ = decode_tensor_argument(desc, tensor.buffer)
+        views.append(MappedArg(backing, tensor.byte_offset, tensor.shapes, tensor.strides, tensor.dtype, tag))
         if desc.flags & HOST_INLINE_WRITEBACK:
             writeback_size += extent
             if writeback_size > MAX_INLINE_PAYLOAD_BYTES:

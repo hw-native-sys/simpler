@@ -85,7 +85,12 @@ public:
     }
     int latch_test_kernel() { return execution_mode_latch().latch(SIMPLER_MODE_KERNEL); }
     void set_max_block_dim(int limit) { max_block_dim_ = limit; }
-    void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
+    TensorArgType argument_tag{TensorArgType::INPUT};
+    void use_argument(TensorArgType tag) {
+        argument_tag = tag;
+        callables_.at(1).signature = {tensor_arg_direction(tag)};
+    }
+    void use_inout_argument() { use_argument(TensorArgType::INOUT); }
     size_t scheduler_capacity(uint32_t slot) const { return run_resource_cost(slot).scheduler_bytes; }
     using DeviceRunnerBase::ensure_device_run_result_region;
     int prepare_result(uint32_t slot = 0, uint64_t epoch = 1) {
@@ -284,6 +289,7 @@ struct Attempt {
         ChipTensor tensor;
         uint32_t shape[] = {static_cast<uint32_t>(bytes.size())};
         tensor.init_external(bytes.data(), bytes.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+        tensor.tag = runner.argument_tag;
         args.add_tensor(tensor);
     }
     ~Attempt() {

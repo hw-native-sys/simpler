@@ -157,7 +157,7 @@ int peer_cancel_supported_impl(void) { return 1; }
 
 int bind_callable_to_runtime_impl(
     Runtime * /*runtime*/, const HostApi * /*api*/, const ChipStorageTaskArgs * /*orch_args*/,
-    void * /*host_orch_func_ptr*/, const ArgDirection * /*signature*/, int /*sig_count*/, const WorkerLayout *
+    void * /*host_orch_func_ptr*/, const WorkerLayout *
 ) {
     return 0;
 }
@@ -400,12 +400,12 @@ struct PreparedRunWith {
         std::memset(backing, 0x42, N);
         runner.set_retained_temp_buffer(0, backing, N);
         const uint32_t shape[] = {N};
-        static constexpr ArgDirection signature[] = {ArgDirection::OUT};
         host_args.add_tensor(make_tensor_external(output.data(), shape, 1, DataType::UINT8, AddressSpace::HOST));
         ChipStorageTaskArgs device_args;
         device_args.add_tensor(make_tensor_external(backing, shape, 1, DataType::UINT8, AddressSpace::DEVICE));
         state()->runtime->set_orch_args(device_args);
-        state()->runtime->bind_host_args(host_args, signature, 1);
+        host_args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+        state()->runtime->bind_host_args(host_args);
         return backing;
     }
 

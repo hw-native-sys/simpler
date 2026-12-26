@@ -58,11 +58,13 @@ def _buffer_args(buf) -> TaskArgs:
     return args
 
 
-def _group_args(first, second, *, template: bool) -> list[TaskArgs] | GroupTaskArgs:
+def _group_args(
+    first, second, *, template: bool, tag=TensorArgType.INPUT, no_dep=False
+) -> list[TaskArgs] | GroupTaskArgs:
     if not template:
         return [_buffer_args(first), _buffer_args(second)]
     args = GroupTaskArgs()
-    args.add_tensor([buf.tensor((16,), _F32) for buf in (first, second)])
+    args.add_tensor([buf.tensor((16,), _F32) for buf in (first, second)], tag, no_dep=no_dep)
     return args
 
 
@@ -169,16 +171,20 @@ class TestTouchedIdentityTracking:
             buf_b.close()
 
     @pytest.mark.parametrize(
-        ("submission", "direction", "access", "accepted"),
+        ("submission", "direction", "tag", "access", "error"),
         [
-            ("single", ArgDirection.INOUT, AccessMode.READ, False),
-            ("explicit", ArgDirection.INOUT, AccessMode.READ, False),
-            ("template", ArgDirection.INOUT, AccessMode.READ, False),
-            ("template", ArgDirection.INOUT, AccessMode.READWRITE, True),
-            ("template", ArgDirection.IN, AccessMode.READ, True),
+            ("single", ArgDirection.INOUT, TensorArgType.INOUT, AccessMode.READ, "argument 0.*grant"),
+            ("explicit", ArgDirection.INOUT, TensorArgType.INOUT, AccessMode.READ, "argument 0.*grant"),
+            ("template", ArgDirection.INOUT, TensorArgType.INOUT, AccessMode.READ, "rank 1.*grant"),
+            ("template", ArgDirection.INOUT, TensorArgType.INOUT, AccessMode.READWRITE, None),
+            ("template", ArgDirection.IN, TensorArgType.INPUT, AccessMode.READ, None),
+            ("single", ArgDirection.INOUT, TensorArgType.INPUT, AccessMode.READWRITE, "direction.*conflicts"),
+            ("explicit", ArgDirection.INOUT, TensorArgType.INPUT, AccessMode.READWRITE, "direction.*conflicts"),
+            ("template", ArgDirection.INOUT, TensorArgType.INPUT, AccessMode.READWRITE, "direction.*conflicts"),
         ],
     )
-    def test_chip_checks_host_grants_before_dispatch(self, submission, direction, access, accepted):
+    @pytest.mark.parametrize("no_dep", [False, True])
+    def test_chip_checks_host_grants_before_dispatch(self, submission, direction, tag, access, error, no_dep):
         from simpler import WorkerSpec  # noqa: PLC0415
 
         spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
@@ -193,17 +199,23 @@ class TestTouchedIdentityTracking:
             second = create_host_shared_buffer(64, _OID, buffer_id=2)
             try:
                 second.access = access
-                if accepted:
-                    orch.submit_next_level_group(handle, _group_args(first, second, template=True), workers=[0, 1])
+                if submission == "template":
+                    args = _group_args(first, second, template=True, tag=tag, no_dep=no_dep)
+                else:
+                    # Simulate a late change after add_tensor's initial permission check.
+                    args = [TaskArgs(), TaskArgs()]
+                    for rank, buf in enumerate((first, second)):
+                        args[rank].add_tensor(buf.tensor((16,), _F32), no_dep=no_dep)
+                        args[rank].set_tag(0, tag if rank else TensorArgType.INOUT)
+                if error is None:
+                    orch.submit_next_level_group(handle, args, workers=[0, 1])
                     native.submit_next_level_group.assert_called_once()
                     assert worker._building_run_resources.touched_identities == {first.identity, second.identity}
                     return
-                prefix = "rank 1, worker 1, " if submission == "template" else ""
-                with pytest.raises(ValueError, match=prefix + "argument 0.*HOST/H2D.*grant"):
+                with pytest.raises(ValueError, match=error):
                     if submission == "single":
-                        orch.submit_next_level(handle, _buffer_args(second), worker=1)
+                        orch.submit_next_level(handle, args[1], worker=1)
                     else:
-                        args = _group_args(first, second, template=submission == "template")
                         orch.submit_next_level_group(handle, args, workers=[0, 1])
                 native.submit_next_level.assert_not_called()
                 native.submit_next_level_group.assert_not_called()
@@ -214,8 +226,8 @@ class TestTouchedIdentityTracking:
                 first.close()
                 second.close()
 
-    @pytest.mark.parametrize("tag", [TensorArgType.INPUT, TensorArgType.NO_DEP])
-    def test_group_template_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch, tag):
+    @pytest.mark.parametrize("no_dep", [False, True])
+    def test_group_template_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch, no_dep):
         w = _l3()
         w._chip_shms = [object(), object()]
         orch = _fake_orchestrator(w, monkeypatch)
@@ -225,7 +237,7 @@ class TestTouchedIdentityTracking:
         try:
             template = GroupTaskArgs()
             template.add_tensor(host.tensor((16,), _F32))
-            template.add_tensor([buf.tensor((16,), _F32) for buf in devices], tag)
+            template.add_tensor([buf.tensor((16,), _F32) for buf in devices], TensorArgType.INPUT, no_dep=no_dep)
             with w._child_prov_lock:
                 w._record_device_alloc(devices[0])
             with pytest.raises(ValueError, match="logical rank 1"):
@@ -255,7 +267,9 @@ class TestTouchedIdentityTracking:
                 w._record_device_alloc(replacement)
             changed = GroupTaskArgs()
             changed.add_tensor(host.tensor((16,), _F32))
-            changed.add_tensor([devices[0].tensor((16,), _F32), replacement.tensor((16,), _F32)], tag)
+            changed.add_tensor(
+                [devices[0].tensor((16,), _F32), replacement.tensor((16,), _F32)], TensorArgType.INPUT, no_dep=no_dep
+            )
             orch.submit_next_level_group(object(), changed, workers=[0, 1])
             assert w._building_run_resources.touched_identities == {
                 host.identity,

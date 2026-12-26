@@ -1192,9 +1192,8 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
  */
 extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
 
-extern "C" size_t
-runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *args, const ArgDirection *signature, size_t count) {
-    return plan_host_staging(args, signature, count).retained_bytes;
+extern "C" size_t runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *args) {
+    return plan_host_staging(args).retained_bytes;
 }
 
 /**
@@ -1214,7 +1213,7 @@ runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *args, const 
  */
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout
+    const WorkerLayout *worker_layout
 ) {
     if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
@@ -1229,7 +1228,7 @@ extern "C" int bind_callable_to_runtime_impl(
         LOG_ERROR("orch_args pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int transfer_status = validate_program_tensor_transfers(orch_args, true, signature, sig_count);
+    const int transfer_status = validate_program_tensor_transfers(orch_args, true);
     if (transfer_status != 0) return transfer_status;
     // host_build_graph host-orch: register_callable_impl resolved the
     // orchestration entry on the host and passed it here as host_orch_func_ptr;
@@ -1242,7 +1241,7 @@ extern "C" int bind_callable_to_runtime_impl(
     // keeps its bound addresses even if the caller relocates the argument container.
     const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
         const int rc = resume_host_plan(runtime, api, plan);
-        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args);
         return rc;
     };
 
@@ -1282,7 +1281,7 @@ extern "C" int bind_callable_to_runtime_impl(
     for (int i = 0; i < tensor_count; ++i) {
         const ChipTensor &t = orch_args->tensor(i);
         if (t.address_space == AddressSpace::HOST && t.transfer == TensorTransfer::NONE &&
-            !tensor_access.add(t, signature[i])) {
+            !tensor_access.add(t, t.direction())) {
             LOG_ERROR("host-orch: invalid or overlapping HOST argument %d", i);
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
@@ -1297,10 +1296,8 @@ extern "C" int bind_callable_to_runtime_impl(
     const BindPhaseMark args_phase = bind_phase_begin();
     RetainedTempBump bump;
     RetainedTempBump execution_inputs;
-    const size_t direction_count = sig_count > 0 ? static_cast<size_t>(sig_count) : 0;
-    const HostStagingPlan staging = api->can_split_staging() ?
-                                        plan_host_staging(orch_args, signature, direction_count) :
-                                        HostStagingPlan{0, packed_temp_bytes(orch_args)};
+    const HostStagingPlan staging =
+        api->can_split_staging() ? plan_host_staging(orch_args) : HostStagingPlan{0, packed_temp_bytes(orch_args)};
     if (staging.execution_input_bytes != 0) {
         const size_t input_bytes = RetainedTempBump::allocation_bytes(staging.execution_input_bytes);
         const size_t retained_bytes = RetainedTempBump::allocation_bytes(staging.retained_bytes);
@@ -1325,18 +1322,7 @@ extern "C" int bind_callable_to_runtime_impl(
         if (t.is_device_memory()) {
             always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "caller tensor reaches into the virtual heap window");
             LOG_DEBUG("  ChipTensor %d: child memory, pass-through (0x%" PRIx64 ")", i, t.buffer.addr);
-            // The signature supplies the caller-write set. An uncovered device
-            // argument cannot be classified as read-only or writable.
-            if (signature == nullptr || i >= sig_count) {
-                LOG_ERROR(
-                    "host-orch: device tensor %d has no entry in this callable's %d-entry signature. A device "
-                    "argument is passed through by address, so its direction is the only thing its handling "
-                    "depends on -- give the callable a signature that covers every tensor it is called with",
-                    i, sig_count
-                );
-                return runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS);
-            }
-            const bool writes = signature[i] == ArgDirection::OUT || signature[i] == ArgDirection::INOUT;
+            const bool writes = t.direction() != ArgDirection::IN;
             if (writes) written_spans.push_back(CallerBufferSpan{t.buffer.addr, t.buffer.size});
             device_args.add_tensor(t);
             continue;
@@ -1359,7 +1345,7 @@ extern "C" int bind_callable_to_runtime_impl(
             continue;
         }
 
-        const bool read_only = is_read_only_staging_arg(signature, direction_count, i);
+        const bool read_only = t.direction() == ArgDirection::IN;
         auto &buffer = read_only && staging.execution_input_bytes != 0 ? execution_inputs : bump;
         void *dev_ptr = buffer.acquire(size);
         if (dev_ptr == nullptr) {
@@ -1370,15 +1356,7 @@ extern "C" int bind_callable_to_runtime_impl(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
 
-        // Pure write-only OUTPUT buffers are never read by the kernel and hold
-        // no meaningful host content, so they need no copy-in — the
-        // kernel defines what it writes and any unwritten bytes are undefined.
-        // IN / INOUT (read-before-write) are copied in H2D. The copy happens here
-        // rather than in copy_in_run_inputs_impl because the orchestrator below
-        // runs on the host and reads these tensors while it builds the graph;
-        // that function documents what makes the earlier copy sound.
-        bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
-        bool needs_copy_in = !is_pure_output;
+        const bool needs_copy_in = t.direction() != ArgDirection::OUT;
         if (needs_copy_in) {
             int rc = api->copy_to_device(dev_ptr, host_ptr, size);
             if (rc != 0) {

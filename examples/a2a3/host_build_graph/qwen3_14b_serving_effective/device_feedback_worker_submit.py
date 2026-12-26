@@ -35,7 +35,7 @@ from reference_worker_submit import (
     validate_kv,
 )
 from simpler import WorkerSpec
-from simpler.task_interface import CallConfig, TensorArgType
+from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from simpler_setup.tools.strace_timing import parse_spans
@@ -259,7 +259,8 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
         reference_digest = _sha256(fixture.root / "SHA256SUMS")
         kv_reference = load_kv_reference(args.kv_reference, reference_digest)
         artifact = inspect_artifact(args.artifact)
-        chip = artifact.compile(seed_outputs=("out",))
+        seed_outputs = ("out",)
+        chip = artifact.compile(seed_outputs=seed_outputs)
         report.update(
             code_head=_source_head(Path(__file__).resolve().parents[4]),
             source_hashes=artifact.source_hashes,
@@ -276,13 +277,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
             },
         )
         specs = json.loads((args.artifact / "distributed_meta.json").read_text())["params"]
-        directions = {
-            p["name"].split("__ssa_", 1)[0]: TensorArgType.INPUT
-            if p["direction"] == "In"
-            else TensorArgType.OUTPUT_EXISTING
-            for p in specs
-        }
-        directions["out"] = TensorArgType.INOUT
         worker = Worker(
             WorkerSpec(3, children=[WorkerSpec(2, device_id=args.device)]), platform="a2a3", runtime="host_build_graph"
         )
@@ -328,7 +322,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
                 value = values[name].reshape(-1) if name == "block_table" else values[name]
                 _view(metadata[frame][name], tuple(value.shape), value.dtype).copy_(value)
             buffers = _feedback_buffers(resident, output, metadata[frame], previous_output)
-            return _bind(specs, buffers, directions=directions, cache_pages=fixture.num_pages)
+            return _bind(specs, buffers, seed_outputs=seed_outputs, cache_pages=fixture.num_pages)
 
         def dispatch(orch, request, cfg):
             orch.submit_next_level(chip_handle, request, cfg, worker=0)

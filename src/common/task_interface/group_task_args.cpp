@@ -81,9 +81,12 @@ struct TensorColumn {
     int64_t offset_bytes;
     int64_t rank_stride_bytes;
     uint32_t width;
-    uint32_t transfer;
+    uint8_t transfer;
+    TensorArgType tag;
+    uint16_t reserved;
 };
 static_assert(std::is_trivially_copyable_v<TensorColumn> && std::is_standard_layout_v<TensorColumn>);
+static_assert(sizeof(TensorColumn) == 24);
 
 template <typename T>
 T consume(const uint8_t *&src, size_t &remaining, size_t width = 1, size_t index = 0) {
@@ -137,7 +140,7 @@ TaskArgs GroupTaskArgs::resolve(size_t rank, const std::vector<int32_t> &workers
     for (size_t i = 0; i < tensors.size(); ++i) {
         TensorTransfer request;
         const Tensor tensor = checked_tensor(i, rank, workers.at(rank), workers.size(), &request);
-        args.add_tensor(tensor, tensors[i].tag, request);
+        args.add_tensor(tensor, tensors[i].tag, request, tensors[i].no_dep);
     }
     for (size_t i = 0; i < scalars.size(); ++i) {
         const auto &slot = scalars[i];
@@ -291,9 +294,14 @@ void write_group_wire(
     for (const auto &slot : plan.tensors) {
         if (slot.sources.size() != (slot.per_rank ? count : 1))
             throw std::invalid_argument("GroupTaskArgs tensor slot has the wrong number of sources");
+        validate_tensor_tag(slot.tag);
         const TensorColumn column{
-            slot.offset_bytes, slot.rank_stride_bytes, static_cast<uint32_t>(slot.sources.size()),
-            slot.transfer ? static_cast<uint32_t>(*slot.transfer) : kDefaultTransfer
+            slot.offset_bytes,
+            slot.rank_stride_bytes,
+            static_cast<uint32_t>(slot.sources.size()),
+            slot.transfer ? static_cast<uint8_t>(*slot.transfer) : kDefaultTransfer,
+            slot.tag,
+            0
         };
         put(&column);
         put(slot.sources.data(), slot.sources.size());
@@ -332,14 +340,16 @@ TaskArgs read_group_member(const uint8_t *src, size_t size, size_t rank, size_t 
     args.reserve(header.tensors, header.scalars);
     for (uint32_t i = 0; i < header.tensors; ++i) {
         const auto col = consume<TensorColumn>(src, size);
-        if (col.transfer > kDefaultTransfer) {
+        if (col.reserved) {
             throw std::invalid_argument("invalid Group tensor column");
         }
         Tensor tensor = consume<Tensor>(src, size, col.width, index(col.width));
         std::optional<TensorTransfer> transfer;
         if (col.transfer != kDefaultTransfer) transfer = static_cast<TensorTransfer>(col.transfer);
         const auto request = apply_view(tensor, rank, col.offset_bytes, col.rank_stride_bytes, transfer);
-        args.add_tensor(tensor, TensorArgType::INPUT, request);
+        if (!access_permits(tensor.buffer, col.tag))
+            throw std::invalid_argument("Group tensor access not granted by the buffer");
+        args.add_tensor(tensor, col.tag, request);
     }
     for (uint32_t i = 0; i < header.scalars; ++i) {
         const auto width = consume<uint32_t>(src, size);

@@ -435,8 +435,6 @@ struct RemoteTaskArgsSidecar {
     std::vector<RemoteTensorSidecar> tensors;
     std::vector<uint8_t> inline_payload;
     std::vector<DomainContextBinding> domain_contexts;
-    // Local CHIP signature for Direct MPI staging. Dependency tags stay on TaskArgs.
-    std::vector<ArgDirection> host_directions;
     // Sender-local only. Run pins keep these descriptors valid through dispatch.
     int host_socket{-1};
     std::vector<int> host_fds;
@@ -457,7 +455,6 @@ struct RemoteTaskArgsSidecar {
         tensors.clear();
         inline_payload.clear();
         domain_contexts.clear();
-        host_directions.clear();
         host_socket = -1;
         host_fds.clear();
         prepare_host = false;

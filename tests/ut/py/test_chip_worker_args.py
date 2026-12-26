@@ -308,7 +308,7 @@ def test_whole_call_rejection_precedes_any_import(chip, backing, monkeypatch, re
         args.set_tag(1, TensorArgType.OUTPUT_EXISTING)
     else:
         args = TaskArgs()
-        args.add_tensor(Tensor(backing, shapes=(1,), dtype=DataType.FLOAT32))
+        args.add_tensor(Tensor(backing, shapes=(1,), dtype=DataType.FLOAT32, byte_offset=12), TensorArgType.INOUT)
         args.add_tensor(Tensor(backing, shapes=(2,), strides=(2,), dtype=DataType.FLOAT32))
 
     def forbidden(*_):
@@ -457,27 +457,30 @@ def test_invalid_config_does_not_retain_imports(chip, backing):
 def test_host_none_request_survives_public_binding(chip, backing):
     worker, handle = chip
     args = TaskArgs()
-    args.add_tensor(Tensor(backing, shapes=(2,), dtype=DataType.FLOAT32), transfer=TensorTransfer.NONE)
+    args.add_tensor(
+        Tensor(backing, shapes=(2,), dtype=DataType.FLOAT32), TensorArgType.INOUT, transfer=TensorTransfer.NONE
+    )
     worker.run(handle, args)
     assert worker._impl.runs[0].transfer(0) == TensorTransfer.NONE
 
 
 @pytest.mark.parametrize("direction", [ArgDirection.OUT, ArgDirection.INOUT])
 @pytest.mark.parametrize("transfer", [TensorTransfer.NONE, TensorTransfer.H2D])
-def test_host_grant_checked_against_callable_before_import(chip, backing, monkeypatch, direction, transfer):
+@pytest.mark.parametrize("access", [AccessMode.READ, AccessMode.READWRITE])
+def test_input_cannot_become_writable_before_import(chip, backing, monkeypatch, direction, transfer, access):
     worker, _ = chip
     handle = worker.register_callable(
         ChipCallable.build(signature=[direction], func_name="write", binary=b"y", children=[])
     )
-    backing.access = AccessMode.READ
+    backing.access = access
     args = TaskArgs()
     args.add_tensor(Tensor(backing, shapes=(2,), dtype=DataType.FLOAT32), TensorArgType.INPUT, transfer=transfer)
 
     def forbidden(*_):
-        raise AssertionError("readonly host control reached import")
+        raise AssertionError("conflicting directions reached import")
 
     monkeypatch.setattr(ImportRegistry, "_materialize_chip_args", forbidden)
-    with pytest.raises(ValueError, match=f"HOST/{transfer.name}.*grant"):
+    with pytest.raises(ValueError, match="direction.*conflicts"):
         worker.run(handle, args)
     assert worker._impl.runs == []
     assert worker._argument_imports is None

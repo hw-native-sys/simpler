@@ -1568,6 +1568,7 @@ def test_logical_buffer_registration_and_automatic_sidecar(mutation):
         RemoteBufferHandle,
         RemoteTensorRef,
         TensorArgType,
+        TensorTransfer,
         _remote_sidecar_for,
     )
 
@@ -1627,6 +1628,10 @@ def test_logical_buffer_registration_and_automatic_sidecar(mutation):
                 assert worker._prepare_buffer_references(args, sidecar, 3) == prepared
                 assert _remote_sidecar_for(args) == sidecar and sidecar.tensors[0] is None
                 assert args.tensor(0).buffer == reference.to_descriptor() and args.tensor(0).byte_offset == 4
+                assert args.tensor(0).buffer.address_space == AddressSpace.DEVICE
+                assert args.transfer(0) == TensorTransfer.NONE
+                assert args.tensor(1).buffer.address_space == AddressSpace.HOST
+                assert args.transfer(1) == TensorTransfer.H2D
                 assert args.scalar(0) == 19 and args.tag(0) == TensorArgType.INOUT
                 ordinary_sidecar = prepared.tensors[1]
                 assert ordinary_sidecar is not None and ordinary_sidecar.handle is ordinary

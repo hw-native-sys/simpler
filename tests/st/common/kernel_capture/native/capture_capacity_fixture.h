@@ -188,6 +188,7 @@ public:
         ChipTensor in{}, out{};
         in.init_external(input, bytes, shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE);
         out.init_external(model.output, bytes, shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE);
+        out.tag = TensorArgType::OUTPUT_EXISTING;
         in.start_offset = out.start_offset = model.offset;
         ChipStorageTaskArgs args;
         args.add_tensor(in);

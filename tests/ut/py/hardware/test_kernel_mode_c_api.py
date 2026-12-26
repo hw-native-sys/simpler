@@ -1974,6 +1974,7 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         ChipStorageTaskArgs,
         ChipTensor,
         DataType,
+        TensorArgType,
         TensorTransfer,
     )
 
@@ -2033,7 +2034,9 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
 
         def arguments(addr, space, transfer):
             args = ChipStorageTaskArgs()
-            args.add_tensor(ChipTensor.make(addr, (1,), DataType.INT32, address_space=space), transfer=transfer)
+            args.add_tensor(
+                ChipTensor.make(addr, (1,), DataType.INT32, address_space=space), TensorArgType.INOUT, transfer=transfer
+            )
             args.add_scalar(7)
             args.add_scalar(int(space == AddressSpace.HOST))
             return args

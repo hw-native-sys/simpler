@@ -48,6 +48,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     CanonicalIdentity,
     DataType,
     Tensor,
+    TensorArgType,
     TensorTransfer,
     _RegisteredImports,
     _StorageReceipt,
@@ -1417,7 +1418,8 @@ class MappedArg:
     ``torch.frombuffer(arg.buffer, dtype=<from arg.dtype>, count=prod(arg.shapes))`` — reads/writes
     for a shared-backed argument are visible to its owner. Staged arguments use a private
     copy whose writable views reach the parent on successful completion. Failed tasks discard
-    staged writes. The view is read-only when the descriptor's ``access`` is
+    staged writes. An INPUT exposes a read-only view even on a writable backing. The descriptor
+    also restricts access when its ``access`` is
     ``AccessMode.READ``, where ``buffer`` is a read-only view (a ``FORK_COW`` backing's writes are
     invisible to the owner and are the reason ``access`` is forced to ``READ`` for it).
     """
@@ -1427,12 +1429,14 @@ class MappedArg:
     shapes: tuple[int, ...]
     strides: tuple[int, ...]
     dtype: int  # DataType value
+    tag: TensorArgType
 
     @property
     def buffer(self) -> memoryview:
         """A memoryview over the mapped backing at this view's origin (``byte_offset``); read-only
-        when the descriptor's ``access`` is ``AccessMode.READ``."""
-        return self.imported._host_view(self.byte_offset)
+        for INPUT or when the descriptor grants only ``AccessMode.READ``."""
+        view = self.imported._host_view(self.byte_offset)
+        return view.toreadonly() if self.tag == TensorArgType.INPUT else view
 
 
 class MappedArgs(Sequence):
@@ -1732,7 +1736,7 @@ class ImportRegistry:
                         f"({t.buffer.backend_kind.name}); it cannot be mapped into a host process"
                     )
                 imported = self._materialize_locked(t.buffer)
-                tensors.append(MappedArg(imported, t.byte_offset, t.shapes, t.strides, t.dtype))
+                tensors.append(MappedArg(imported, t.byte_offset, t.shapes, t.strides, t.dtype, args.tag(i)))
         return MappedArgs(tensors, tuple(args.scalar(i) for i in range(args.scalar_count())))
 
     def require(

@@ -204,6 +204,20 @@ private:
 using CoreCallable = Callable<void, CORE_MAX_TENSOR_ARGS, 0>;
 using ChipCallable = Callable<CoreCallable, 0, CHIP_MAX_CHILDREN>;
 
+// A declared signature constrains calls. It never supplies missing invocation data.
+inline void validate_call_direction(const ChipCallable *chip, int32_t index, TensorArgType tag) {
+    const auto actual = tensor_arg_direction(tag);
+    if (actual == ArgDirection::SCALAR)
+        throw std::invalid_argument("argument " + std::to_string(index) + " requires a tensor direction");
+    if (!chip || index >= chip->sig_count()) return;
+    const auto expected = chip->sig(index);
+    if (actual != expected)
+        throw std::invalid_argument(
+            "argument " + std::to_string(index) + ": TaskArgs direction " + arg_direction_name(actual) +
+            " conflicts with callable direction " + arg_direction_name(expected)
+        );
+}
+
 // storage_ holds CoreCallable children at offsets padded so each child kernel
 // binary's offset from ChipCallable's base (offsetof(storage_) + child_offset +
 // CoreCallable::binary_data_offset()) is a multiple of its extracted alignment

@@ -90,6 +90,7 @@ def _run(arch, runtime, device, borrowed):
         ChipTensor,
         DataType,
         ExecutionContextRefused,
+        TensorArgType,
     )
     from simpler.worker import RunHandle, Worker, _Lifecycle  # noqa: PLC0415
 
@@ -147,11 +148,13 @@ def _run(arch, runtime, device, borrowed):
             args = ChipStorageTaskArgs()
             current_device = []
             current_host = []
-            for _ in range(3):
+            for tag in (TensorArgType.INPUT, TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING):
                 address = _allocate_device(worker, lib, nbytes, borrowed)
                 device_buffers.append(address)
                 current_device.append(address)
-                args.add_tensor(ChipTensor.make(address, (size,), DataType.FLOAT32, address_space=AddressSpace.DEVICE))
+                args.add_tensor(
+                    ChipTensor.make(address, (size,), DataType.FLOAT32, address_space=AddressSpace.DEVICE), tag
+                )
                 host = ctypes.c_void_p()
                 assert lib.aclrtMallocHost(ctypes.byref(host), nbytes) == 0
                 assert host.value is not None
