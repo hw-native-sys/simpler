@@ -164,6 +164,9 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
     if (bytes > 0 && ring.size == 0) {
         throw std::runtime_error("Ring: heap disabled (heap_bytes=0) but alloc(bytes>0) requested");
     }
+    if (bytes > UINT64_MAX - (HEAP_ALIGN - 1)) {
+        throw std::runtime_error("Ring: requested allocation exceeds per-ring heap size");
+    }
     uint64_t aligned = bytes > 0 ? align_up(bytes, HEAP_ALIGN) : 0;
     if (aligned > ring.size) {
         throw std::runtime_error("Ring: requested allocation exceeds per-ring heap size");
@@ -385,6 +388,9 @@ uint64_t Ring::heap_tail(int32_t ring_idx) const {
 void Ring::shutdown() {
     shutdown_.store(true, std::memory_order_release);
     for (HeapRing &r : rings_) {
+        {
+            std::lock_guard<std::mutex> rlk(r.mu);
+        }
         r.cv.notify_all();
     }
 }
@@ -397,7 +403,21 @@ bool Ring::try_bump_ring_heap_locked(HeapRing &r, uint64_t aligned, void *&out_p
     uint64_t top = r.top;
     uint64_t tail = r.tail;
 
-    // Case 1: heap fully live forward (top >= tail). Space either after top
+    // Empty heap ring: rebase both cursors to 0 so the full contiguous
+    // [0, r.size) span is available. Only non-zero slabs enter r.positions,
+    // so an empty deque guarantees no older release can overwrite r.tail.
+    if (r.positions.empty()) {
+        if (aligned <= r.size) {
+            r.tail = 0;
+            out_ptr = r.base;
+            r.top = aligned;
+            out_end = r.top;
+            return true;
+        }
+        return false;
+    }
+
+    // Case 1: heap fully live forward (top > tail). Space either after top
     // to the end of the region, or (after wrap) from 0 to tail-1.
     if (top >= tail) {
         uint64_t at_end = r.size - top;
