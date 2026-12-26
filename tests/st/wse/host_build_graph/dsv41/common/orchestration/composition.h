@@ -57,7 +57,6 @@ private:
     };
     inline static thread_local Call *current_ = nullptr;
     KernelResolver resolve_;
-    std::map<uint32_t, TaskId> core_tail_;
     std::map<uint32_t, std::vector<wse::GroupEndpoint>> groups_;
     friend void define_group(uint32_t, const std::vector<wse::GroupEndpoint> &, bool);
     friend TaskOutputTensors submit(int32_t, CoreTaskArgs &, const WseLaunchSpec &);
@@ -127,17 +126,11 @@ inline TaskOutputTensors submit(int32_t kernel, CoreTaskArgs &source, const WseL
     Tasks dependencies = call->dependencies;
     for (uint32_t i = 0; i < source.explicit_dep_count(); ++i)
         dependencies.push_back(source.explicit_dep(i));
-    for (const auto &placement : launch.placement) {
-        const auto previous = call->graph.core_tail_.find(placement.core_id);
-        if (previous != call->graph.core_tail_.end()) dependencies.push_back(previous->second);
-    }
     dependencies = joined({}, dependencies);
     args.set_dependencies(dependencies.data(), dependencies.size());
     if (call->graph.resolve_) kernel = call->graph.resolve_(kernel);
     auto task = rt_submit_wse_task(kernel, args, launch);
     if (rt_is_fatal()) throw std::runtime_error("native task preparation failed: " + std::to_string(kernel));
-    for (const auto &placement : launch.placement)
-        call->graph.core_tail_[placement.core_id] = task.task_id();
     auto &terminal = call->terminal;
     terminal.erase(
         std::remove_if(
