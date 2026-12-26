@@ -141,10 +141,28 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
         }
     }
 
-    const uint64_t index = percounter_gm_fetch_add(cfg.control->async_registered, uint64_t{1});
-    if (index >= cfg.async_completion_capacity) {
-        percounter_fail(cfg, SchedulerGraphResult::ASYNC_REGISTRATION_FAILED, task);
-        return false;
+    const uint64_t base = counter.calendar_slot_base;
+    const uint32_t block = static_cast<uint32_t>(percounter_order_block_idx(entry));
+    uint64_t index;
+    if (base != 0) {
+        index = base - 1 + block;
+        if (block >= CALENDAR_DEFER_SLOT_BITS || index >= cfg.async_completion_capacity) {
+            percounter_fail(cfg, SchedulerGraphResult::ASYNC_REGISTRATION_FAILED, task);
+            return false;
+        }
+        percounter_gm_fetch_add_issue(cfg.control->async_registered, uint64_t{1});
+    } else {
+        const uint64_t reserved = cfg.control->async_slot_rows;
+        if (reserved != 0) {
+            index = percounter_gm_fetch_add(cfg.control->async_list_cursor, uint64_t{1});
+            percounter_gm_fetch_add_issue(cfg.control->async_registered, uint64_t{1});
+        } else {
+            index = percounter_gm_fetch_add(cfg.control->async_registered, uint64_t{1});
+        }
+        if (index >= cfg.async_completion_capacity - reserved) {
+            percounter_fail(cfg, SchedulerGraphResult::ASYNC_REGISTRATION_FAILED, task);
+            return false;
+        }
     }
     auto *group = &cfg.async_completions[index];
     group->calendar_defer_owner = 0;
@@ -168,7 +186,7 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
     }
 
     auto &head = counter.calendar_defer_head;
-    uint64_t previous = percounter_gm_read(head);
+    uint64_t previous = base == 0 ? percounter_gm_read(head) : 0;
     group->next = previous;
     const uint64_t bytes = offsetof(PercounterAsyncCompletion, entries) + count * sizeof(DeferredCompletionEntry);
     for (uint64_t offset = 0; offset < bytes; offset += 64)
@@ -183,15 +201,19 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
 
     if (barrier_only) percounter_gm_fetch_add(counter.calendar_barrier_defer_pending, uint64_t{1});
 
-    // The head only grows. A later registration can be observed immediately
-    // through an already-set defer bit, so its record is visible before CAS.
+    // The record is visible before publication, even when the defer bit is already set.
     const uint64_t ref = index + 1;
-    for (;;) {
-        const uint64_t observed = percounter_gm_compare_exchange(head, previous, ref);
-        if (observed == previous) break;
-        previous = observed;
-        percounter_gm_store(group->next, previous);
-        percounter_memory_barrier();
+    if (base != 0) {
+        // Each bit has a single writer and is published once, so the addition cannot carry.
+        percounter_gm_fetch_add_issue(head, uint64_t{1} << block);
+    } else {
+        for (;;) {
+            const uint64_t observed = percounter_gm_compare_exchange(head, previous, ref);
+            if (observed == previous) break;
+            previous = observed;
+            percounter_gm_store(group->next, previous);
+            percounter_memory_barrier();
+        }
     }
     percounter_memory_barrier();
     const uint64_t issued = percounter_task_event_clock(cfg);
@@ -214,9 +236,10 @@ inline __aicore__ void percounter_calendar_record_defer_completion(uint64_t addr
     });
 }
 
-// A direct dependency wait can keep one owned group between list visits.
+// A direct dependency wait can keep one owned group between registration scans.
 // The registration and its queue binding stay live until the run retires.
 inline constexpr uint32_t CALENDAR_URMA_PROBE_INTERVAL = 32;
+inline constexpr uint8_t CALENDAR_URMA_CLAIM_DEFERRALS = 2;
 
 struct CalendarUrmaFastPoll {
     UrmaPollCache urma{};
@@ -226,6 +249,18 @@ struct CalendarUrmaFastPoll {
     uint32_t polls{0};
     bool row_busy{false};
     bool exclusive{false};
+    uint8_t claim_deferrals{0};
+
+    inline __aicore__ void arm(uint64_t next_ref, uint64_t command, uint64_t timing, bool is_exclusive) {
+        // Switching between pending probes must not replenish a busy lane's budget.
+        if (ref == 0) claim_deferrals = CALENDAR_URMA_CLAIM_DEFERRALS;
+        ref = next_ref;
+        completion = command;
+        sample = timing;
+        polls = 0;
+        row_busy = false;
+        exclusive = is_exclusive;
+    }
 };
 static_assert(sizeof(CalendarUrmaFastPoll) == 88);
 
@@ -255,7 +290,7 @@ inline __aicore__ void percounter_calendar_finish_defer(
 static inline __attribute__((noinline, cold)) __aicore__ bool
 percounter_calendar_settle_urma(const LaneConfig &cfg, uint32_t task, CalendarUrmaFastPoll &fast) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::AsyncPoll);
-    // Both periodic probes and list rescans can retry a row whose publisher
+    // Both periodic probes and registration scans can retry a row whose publisher
     // advanced CQ tail before releasing ownership.
     if (fast.row_busy && percounter_gm_read(fast.urma.owner->value) != 0) return true;
     const auto result = fast.urma.poll_locked(&fast.row_busy);
@@ -335,7 +370,7 @@ percounter_calendar_probe_urma(const LaneConfig &cfg, uint32_t task, CalendarUrm
         if (!fast.row_busy && !fast.urma.needs_locked_poll()) return CalendarUrmaStep::Pending;
     } else {
         // An already advanced tail can require one last locked poll. Even a busy
-        // row must give the list its turn before another batch of probes.
+        // row must allow a scan before another batch of probes.
         if (fast.polls > CALENDAR_URMA_PROBE_INTERVAL || !fast.urma.target_reached()) {
             fast.polls = 0;
             return CalendarUrmaStep::Scan;
@@ -356,14 +391,30 @@ inline __aicore__ void percounter_calendar_disarm_probe(__gm__ UrmaRowOwner *own
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_service_defer(
     const LaneConfig &cfg, uint32_t task, uint64_t *cursor, CalendarUrmaFastPoll *fast = nullptr
 ) {
-    const uint64_t ref = *cursor != 0 ? *cursor : percounter_gm_read(cfg.counters[task].calendar_defer_head);
-    if (ref == 0) return true;
+    const uint64_t base = cfg.counters[task].calendar_slot_base;
+    uint64_t ref = *cursor;
+    if (ref == 0) {
+        ref = percounter_gm_read(cfg.counters[task].calendar_defer_head);
+        if (ref == 0) return true;
+        // Order this snapshot before reading any of its slots, including late publications.
+        if (base != 0) percounter_memory_barrier();
+    }
+    if (base != 0) {
+        // Each observer drains a private snapshot. New publications appear on its next sweep.
+        const uint32_t width = CALENDAR_DEFER_SLOT_BITS - static_cast<uint32_t>(__builtin_clzll(ref));
+        const uint32_t lane = cfg.cluster_index * cfg.aiv_per_cluster + cfg.cluster_lane;
+        const uint32_t start = lane % width;
+        // The highest set bit is at width - 1, at or above every possible start.
+        const uint32_t slot = static_cast<uint32_t>(__builtin_ctzll(ref & (UINT64_MAX << start)));
+        *cursor = ref & ~(uint64_t{1} << slot);
+        ref = base + slot;
+    }
     if (ref > cfg.async_completion_capacity) {
         percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
         return false;
     }
     auto &group = cfg.async_completions[ref - 1];
-    *cursor = percounter_gm_read(group.next);
+    if (base == 0) *cursor = percounter_gm_read(group.next);
     if (fast && fast->ref == ref) {
         if (fast->exclusive) return percounter_calendar_poll_exclusive(cfg, task, *fast) != CalendarUrmaStep::Stop;
         return percounter_calendar_settle_urma(cfg, task, *fast);
@@ -372,6 +423,12 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
     auto &owner_word = group.calendar_defer_owner;
     uint64_t owner = percounter_gm_read(owner_word);
     if (owner == 0) {
+        // A pending exclusive probe has one cache slot. Give idle observers first choice
+        // without blocking a sole observer or skipping a record this lane already owns.
+        if (base != 0 && fast && fast->exclusive && fast->claim_deferrals != 0) {
+            --fast->claim_deferrals;
+            return true;
+        }
         owner = percounter_gm_compare_exchange(owner_word, uint64_t{0}, lane);
         if (owner == 0) {
             owner = lane;
@@ -432,12 +489,7 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
             fast->urma.cq_tail = next.cq_tail;
             fast->urma.probe_address = next.probe_address;
             fast->urma.depth = next.depth;
-            fast->completion = completion;
-            fast->sample = sample;
-            fast->ref = ref;
-            fast->polls = 0;
-            fast->row_busy = false;
-            fast->exclusive = exclusive;
+            fast->arm(ref, completion, sample, exclusive);
         }
         return true;
     }
@@ -468,12 +520,9 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
             probe->probe_address = saved_address;
         } else if ((remaining & (remaining - 1)) == 0) {
             percounter_calendar_disarm_probe(displaced);
-            fast->completion = percounter_gm_read(group.completion_add_cmd);
-            fast->sample = percounter_gm_read(group.calendar_sample);
-            fast->polls = 0;
-            fast->row_busy = false;
-            fast->exclusive = false;
-            fast->ref = ref;
+            fast->arm(
+                ref, percounter_gm_read(group.completion_add_cmd), percounter_gm_read(group.calendar_sample), false
+            );
         } else {
             // A multi-condition group stays on the regular cursor.
             fast->ref = 0;
@@ -2419,7 +2468,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 return false;
             if constexpr (CheckDefer) {
                 if (__builtin_expect(async_touched, false)) {
-                    if (!percounter_calendar_seal(cfg, extra, sample, entry, barrier_only, &deferred)) return false;
+                    // Fixed slots need the block index even when task profiling is off.
+                    const auto source = profile_tasks ? entry : percounter_order_entry(extra->task_id, block, blocks);
+                    if (!percounter_calendar_seal(cfg, extra, sample, source, barrier_only, &deferred)) return false;
                     percounter_ssbuf_store_field(&cfg.lane_context->async_touched, uint32_t{0});
                 }
             }

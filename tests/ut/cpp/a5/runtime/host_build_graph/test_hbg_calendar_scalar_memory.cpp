@@ -106,6 +106,31 @@ TEST(PercounterScalarMemory, UrmaPollingKeepsTheCallersTracePolicy) {
     EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicStoreIssue), 0);
 }
 
+TEST(PercounterScalarMemory, BitmapSnapshotOrdersSlotReadsOncePerSweep) {
+    PercounterControl control{};
+    PercounterCounter counter{};
+    PercounterAsyncCompletion groups[2]{};
+    LaneConfig cfg{};
+    cfg.control = &control;
+    cfg.counters = &counter;
+    cfg.async_completions = groups;
+    cfg.async_completion_capacity = 2;
+    control.async_slot_rows = 2;
+    counter.calendar_slot_base = 1;
+    counter.calendar_defer_head = 3;
+    groups[0].calendar_defer_owner = groups[1].calendar_defer_owner = UINT64_MAX;
+    uint64_t cursor = 0;
+    Observation observation;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor));
+    ASSERT_EQ(cursor, 2U);
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor));
+    ASSERT_EQ(cursor, 0U);
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor));
+    const auto load = ProfilePhase::BypassLoad;
+    const auto fence = ProfilePhase::DsbAll;
+    EXPECT_EQ(observation.phases(), (std::vector{load, fence, load, load, load, fence, load}));
+}
+
 TEST(PercounterScalarMemory, ExclusiveScanKeepsTheProbeAcrossFirstReadyAndBusyPeers) {
     simpler::test::UrmaQueueFixture queues;
     UrmaRowOwner owners[simpler::test::kRows]{};
@@ -118,6 +143,8 @@ TEST(PercounterScalarMemory, ExclusiveScanKeepsTheProbeAcrossFirstReadyAndBusyPe
     image.control.image_bytes = sizeof(image);
     LaneConfig cfg{};
     cfg.control = &image.control;
+    PercounterCounter counter{};
+    cfg.counters = &counter;
     PercounterAsyncCompletion groups[3]{};
     cfg.async_completions = groups;
     cfg.async_completion_capacity = 3;
@@ -209,6 +236,8 @@ TEST(PercounterScalarMemory, BusyUrmaRowSkipsCasAcrossProbeBoundaryAndListRescan
     PercounterAsyncCompletion groups[2]{};
     LaneConfig cfg{};
     cfg.control = &control;
+    PercounterCounter counter{};
+    cfg.counters = &counter;
     cfg.async_completions = groups;
     cfg.async_completion_capacity = 2;
     groups[0].next = 2;

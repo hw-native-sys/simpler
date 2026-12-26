@@ -66,10 +66,12 @@ inline __aicore__ PERCOUNTER_SSBUF PercounterSsbufRegion *percounter_ssbuf_regio
     return reinterpret_cast<PERCOUNTER_SSBUF PercounterSsbufRegion *>(hardware_base + PERCOUNTER_SSBUF_REGION_OFFSET);
 }
 
-// Each defer head owns its own GM atomic sector.
+inline constexpr uint32_t CALENDAR_DEFER_SLOT_BITS = 64;
+
+// Each task publishes its defer list or bitmap in a separate GM atomic sector.
 struct alignas(128) PercounterCounter {
     uint64_t completion_notify_address;
-    uint64_t calendar_defer_head;
+    uint64_t calendar_defer_head;  // Published block bits for fixed slots, list head otherwise.
     uint32_t completion_notify_target;
     uint32_t calendar_defer_bit;
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
@@ -82,8 +84,10 @@ struct alignas(128) PercounterCounter {
     uint64_t calendar_barrier_sim_entered;
     uint64_t calendar_predicate_decision;  // Replay generation and latched predicate verdict.
     uint16_t kernel_ids[PLATFORM_CORES_PER_BLOCKDIM];
+    uint64_t calendar_slot_base;  // One-based first completion record. Zero selects the list.
 };
 static_assert(sizeof(PercounterCounter) == 128);
+static_assert(offsetof(PercounterCounter, calendar_slot_base) == 120);
 static_assert(std::is_trivially_copyable_v<PercounterCounter> && std::is_standard_layout_v<PercounterCounter>);
 
 inline constexpr uint32_t PERCOUNTER_ASYNC_CAPACITY = MAX_COMPLETIONS_PER_TASK;
@@ -299,6 +303,9 @@ struct alignas(128) PercounterControl {
     UrmaRunBindings urma;
     uint64_t urma_report_address;  // Owned by the queue lease, outside the replayable image.
 
+    uint64_t async_slot_rows;    // Fixed slots occupy the end of the completion array.
+    uint64_t async_list_cursor;  // Mixed runs allocate list records from the front.
+
     // The host requests a cold PGO sample. Only successful completion validates it.
     // This cache line occupies padding before the shared AICore counters.
     alignas(64) uint32_t calendar_sample_armed;
@@ -308,7 +315,7 @@ struct alignas(128) PercounterControl {
     // Only the first failing lane writes this before publishing lane_error.
     kernel_validation::Failure kernel_failure;
 
-    // Allocation precedes the corresponding block's completed publication.
+    // Actual registrations, including fixed slots, precede their completion credits.
     // Both counters are monotone; equality after all blocks ran permits exit.
     alignas(128) uint64_t async_registered;
     uint64_t async_settled;
@@ -340,6 +347,8 @@ static_assert(
     "the supervisor's error word must not share a line with the counts lanes increment"
 );
 static_assert(offsetof(PercounterControl, async_completions_offset) == 192);
+static_assert(offsetof(PercounterControl, calendar_sample_armed) == 320);
+static_assert(offsetof(PercounterControl, async_registered) == 384);
 static_assert(offsetof(PercounterControl, cluster_count) % 128 == 0);
 static_assert(offsetof(PercounterControl, dma_workspace) == PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET);
 static_assert(

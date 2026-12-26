@@ -40,7 +40,10 @@ inline __aicore__ const __gm__ UrmaRunBinding *sample_group(
     if (task >= control->task_count) return nullptr;
     auto *image = reinterpret_cast<__gm__ uint8_t *>(control);
     auto *counters = reinterpret_cast<__gm__ PercounterCounter *>(image + control->counters_offset);
-    const uint64_t ref = percounter_gm_fetch_add(counters[task].calendar_defer_head, uint64_t{0});
+    // Each GET has one AIV block. Bit zero publishes that task's own slot.
+    if (percounter_gm_fetch_add(counters[task].calendar_defer_head, uint64_t{0}) != 1) return nullptr;
+    percounter_memory_barrier();
+    const uint64_t ref = counters[task].calendar_slot_base;
     if (ref == 0 || ref > control->async_completion_capacity) return nullptr;
     auto *groups = reinterpret_cast<__gm__ PercounterAsyncCompletion *>(image + control->async_completions_offset);
     auto &group = groups[ref - 1];

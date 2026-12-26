@@ -1117,6 +1117,7 @@ inline int publish_calendar_state(
             );
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        input.bind_defer_slots(*control, counters[id]);
         if (plan.packet_arguments() && tensors != 0) {
             const uint64_t distance = host_image + device_segments.storage + arguments_address -
                                       reinterpret_cast<uint64_t>(payload.tensor_data());
