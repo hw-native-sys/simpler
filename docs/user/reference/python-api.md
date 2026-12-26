@@ -101,6 +101,14 @@ to select a child. Read the resolved ID from `worker.topology` when needed.
 An omitted address inherits the parent's address. Use one IPv4 address per
 machine and install matching Linux MPICH, mpi4py and Simpler builds on both.
 
+Direct MPI SubWorkers always operate on private Host copies, including on
+the same host. Each task can stage up to 512 MiB and return up to 512 MiB.
+Staging counts overlapping mapping prefixes once and includes leading offsets.
+Writeback counts each writable view's extent,
+including stride gaps. If either total exceeds 1 MiB, the Worker uses ordered
+chunks and reserves staging space against its 2 GiB budget. Only successful,
+uncancelled tasks copy writable elements back. See the [Direct MPI protocol](../../direct-mpi/protocol.md).
+
 ```python
 from simpler import Worker, WorkerSpec
 

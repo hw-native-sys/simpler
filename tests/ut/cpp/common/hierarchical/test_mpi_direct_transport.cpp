@@ -83,6 +83,118 @@ TEST(MpiDirectTransportHub, RoutesRawSlr3FramesWithoutEnvelope) {
     EXPECT_EQ(hub->pending_frame_bytes(), 0U);
 }
 
+TEST(MpiDirectTransportHub, NativeSendReusePreservesPendingBytesAndInFlightFrames) {
+    auto hub = ready_hub();
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0);
+    transport.expect_hello_ready();
+    const auto first = remote_l3::encode_control_frame(
+        {remote_l3::FrameType::CONTROL, SESSION_ID, WORKER_ID, 1},
+        {remote_l3::ControlName::WRITE_HOST_STAGE, 1, std::vector<uint8_t>(24)}, remote_l3::STAGE_CHUNK_BYTES
+    );
+    const auto next = make_frame(remote_l3::FrameType::CONTROL, 2, std::vector<uint8_t>((2 << 20) - 1, 34));
+    transport.submit_frame(first);
+    auto a = hub->poll_outbound(0.0);
+    ASSERT_TRUE(a);
+    transport.submit_frame(first);
+    auto b = hub->poll_outbound(0.0);
+    ASSERT_TRUE(b);
+    const auto *storage = b->frame.data();
+    hub->complete_native_outbound(b->ticket, std::move(b->frame));
+    EXPECT_EQ(hub->pending_frame_bytes(), first.size());
+    transport.submit_frame(next);
+    auto c = hub->poll_outbound(0.0);
+    ASSERT_TRUE(c);
+    EXPECT_EQ(c->frame.data(), storage);
+    EXPECT_EQ(c->frame, next);
+    EXPECT_EQ(a->frame, first);
+    EXPECT_EQ(hub->pending_frame_bytes(), first.size() + next.size());
+    hub->complete_native_outbound(c->ticket, std::move(c->frame));
+    hub->complete_native_outbound(a->ticket, std::move(a->frame));
+    EXPECT_EQ(hub->pending_frame_bytes(), 0u);
+}
+
+TEST(MpiDirectTransportHub, ProgressUploadTransfersStorageOnlyAfterCredit) {
+    using namespace remote_l3;
+    auto hub = std::make_shared<MpiDirectTransportHub>(MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 10.0);
+    transport.submit_frame(make_frame(FrameType::TASK, 1, std::vector<uint8_t>(MAX_FRAME_PAYLOAD_BYTES)));
+    auto blocker = hub->poll_outbound(0.0);
+    ASSERT_TRUE(blocker);
+    auto upload = encode_control_frame(
+        {FrameType::CONTROL, SESSION_ID, WORKER_ID, 2}, {ControlName::OPEN_SUB_INOUT, 1, std::vector<uint8_t>(8)},
+        2 << 20
+    );
+    upload.back() = 73;
+    const auto snapshot = upload;
+    const auto *storage = upload.data();
+    EXPECT_FALSE(transport.try_submit_progress_frame(std::move(upload)));
+    EXPECT_EQ(upload.data(), storage);
+    EXPECT_EQ(upload, snapshot);
+    EXPECT_EQ(hub->pending_frame_bytes(), MAX_FRAME_BYTES);
+    hub->complete_outbound(blocker->ticket);
+
+    ASSERT_TRUE(transport.try_submit_progress_frame(std::move(upload)));
+    auto sent = hub->poll_outbound(0.0);
+    ASSERT_TRUE(sent);
+    EXPECT_EQ(sent->frame.data(), storage);
+    EXPECT_EQ(sent->frame, snapshot);
+    EXPECT_EQ(hub->pending_frame_bytes(), snapshot.size());
+    EXPECT_EQ(transport.take_stage_buffer().capacity(), 0u);
+    hub->complete_native_outbound(sent->ticket, std::move(sent->frame));
+    // Re-encoding a shorter masked chunk must clear stale bytes, including the holes.
+    auto next = encode_control_frame(
+        {FrameType::CONTROL, SESSION_ID, WORKER_ID, 3}, {ControlName::WRITE_HOST_STAGE, 1, std::vector<uint8_t>(24)},
+        (2 << 20) - 16, nullptr, transport.take_stage_buffer()
+    );
+    EXPECT_EQ(next.data(), storage);
+    EXPECT_EQ(next.back(), 0);
+    EXPECT_EQ(decode_frame_header(next.data(), next.size()).sequence, 3u);
+    EXPECT_EQ(transport.take_stage_buffer().capacity(), 0u);
+    EXPECT_EQ(hub->pending_frame_bytes(), 0u);
+}
+
+TEST(MpiDirectTransportHub, NativeReadbackTransfersOnlyCompletedLargeReplies) {
+    auto hub = ready_hub();
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0);
+    transport.expect_hello_ready();
+    auto deliver = [&](uint64_t seq, std::vector<uint8_t> &frame) {
+        transport.submit_progress_frame(make_frame(remote_l3::FrameType::CONTROL, seq));
+        auto send = hub->poll_outbound(0.0);
+        ASSERT_TRUE(send);
+        hub->complete_outbound(send->ticket);
+        hub->deliver_native(MPI_RANK, MpiDirectTag::COMMAND_REPLY, frame);
+    };
+    using Type = remote_l3::FrameType;
+    auto first = make_frame(Type::CONTROL_REPLY, 1, std::vector<uint8_t>(2 << 20, 21));
+    const auto *storage = first.data();
+    deliver(1, first);
+    EXPECT_TRUE(first.empty());
+    std::vector<uint8_t> result;
+    ASSERT_TRUE(transport.poll_progress_reply(Type::CONTROL_REPLY, 1, result));
+    EXPECT_EQ(result.data(), storage);
+    EXPECT_EQ(result.back(), 21);
+    transport.recycle_stage_reply(std::move(result));
+
+    auto ack = make_frame(Type::CONTROL_REPLY, 2, {1});
+    const auto *small = ack.data();
+    deliver(2, ack);
+    EXPECT_EQ(ack.data(), small);
+    ASSERT_TRUE(transport.poll_progress_reply(Type::CONTROL_REPLY, 2, result));
+    EXPECT_EQ(result, ack);
+
+    auto next = make_frame(Type::CONTROL_REPLY, 3, std::vector<uint8_t>(3 << 20, 42));
+    const auto *second = next.data();
+    deliver(3, next);
+    ASSERT_EQ(next.data(), storage);
+    ASSERT_FALSE(next.empty());
+    next.back() = 99;
+    ASSERT_TRUE(transport.poll_progress_reply(Type::CONTROL_REPLY, 3, result));
+    EXPECT_EQ(result.data(), second);
+    EXPECT_EQ(result.back(), 42);
+    EXPECT_EQ(hub->pending_frame_bytes(), 0U);
+}
+
 TEST(MpiDirectTransportHub, RemoteChipHelloDoesNotEnableTaskCancel) {
     auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
     hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");

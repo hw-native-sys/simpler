@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace remote_l3 {
 namespace {
@@ -174,6 +175,9 @@ bool valid_control_name(uint32_t v) {
     case ControlName::WRITE_HOST_STAGE:
     case ControlName::READ_HOST_STAGE:
     case ControlName::CLOSE_HOST_STAGE:
+    case ControlName::OPEN_SUB_INOUT:
+    case ControlName::CLOSE_SUB_INOUT:
+    case ControlName::TAKE_SUB_CHUNK:
     case ControlName::RETIRE_L3_DEVICE_EXPORT:
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
@@ -284,8 +288,9 @@ void validate_desc_against_inline_payload(
         ensure(
             tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) && desc.generation != 0 &&
                 desc.offset == 0 && desc.nbytes == tensor_extent_bytes(tensor) && desc.nbytes > 0 &&
-                desc.nbytes <= MAX_STAGE_BYTES && desc.inline_payload_len == 0 && desc.inline_payload_offset == 0 &&
-                desc.owner_worker_id == 0 && !desc.buffer_id && !desc.remote_addr && !desc.rkey_or_token &&
+                desc.nbytes <= MAX_STAGE_BYTES && desc.inline_payload_len == 0 &&
+                desc.inline_payload_offset <= MAX_STAGE_BYTES - desc.nbytes && desc.owner_worker_id == 0 &&
+                !desc.buffer_id && !desc.remote_addr && !desc.rkey_or_token &&
                 !(desc.flags & ~(valid_flags | HOST_STAGED)),
             "remote_wire: invalid staged Host descriptor"
         );
@@ -417,18 +422,23 @@ std::vector<HostStagingRange> plan_host_staging(
     return ranges;
 }
 
-std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<uint8_t> &payload) {
-    ensure(payload.size() <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: frame payload exceeds maximum");
+static std::vector<uint8_t> frame_prefix(const FrameHeader &header, size_t length, std::vector<uint8_t> out = {}) {
+    ensure(length <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: frame payload exceeds maximum");
     ensure((header.flags & ~FRAME_FLAGS_KNOWN) == 0, "remote_wire: unknown frame flags");
-    std::vector<uint8_t> out;
-    out.reserve(FRAME_HEADER_BYTES + payload.size());
+    out.clear();
+    out.reserve(FRAME_HEADER_BYTES + length);
     put_bytes(out, MAGIC, sizeof(MAGIC));
     put_u32(out, static_cast<uint32_t>(header.frame_type));
     put_u64(out, header.session_id);
     put_i32(out, header.worker_id);
     put_u64(out, header.sequence);
-    put_u32(out, static_cast<uint32_t>(payload.size()));
+    put_u32(out, static_cast<uint32_t>(length));
     put_u32(out, header.flags);
+    return out;
+}
+
+std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<uint8_t> &payload) {
+    auto out = frame_prefix(header, payload.size());
     put_bytes(out, payload.data(), payload.size());
     return out;
 }
@@ -847,15 +857,36 @@ CompletionPayload decode_completion(
     return payload;
 }
 
-std::vector<uint8_t> encode_control(const ControlPayload &payload) {
+static void append_control(std::vector<uint8_t> &out, const ControlPayload &payload, size_t trailing_bytes) {
     ensure(valid_control_name(static_cast<uint32_t>(payload.control_name)), "remote_wire: unknown control name");
     ensure(payload.control_version != 0, "remote_wire: control version must be non-zero");
     ensure(payload.command_bytes.size() <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: control payload too large");
-    std::vector<uint8_t> out;
     put_u32(out, static_cast<uint32_t>(payload.control_name));
     put_u32(out, payload.control_version);
-    put_u32(out, static_cast<uint32_t>(payload.command_bytes.size()));
+    put_u32(out, static_cast<uint32_t>(payload.command_bytes.size() + trailing_bytes));
     put_bytes(out, payload.command_bytes.data(), payload.command_bytes.size());
+}
+
+std::vector<uint8_t> encode_control(const ControlPayload &payload) {
+    std::vector<uint8_t> out;
+    append_control(out, payload, 0);
+    return out;
+}
+
+std::vector<uint8_t> encode_control_frame(
+    const FrameHeader &header, const ControlPayload &payload, size_t trailing_bytes, const uint8_t *trailing_data,
+    std::vector<uint8_t> storage
+) {
+    ensure(header.frame_type == FrameType::CONTROL, "remote_wire: expected control frame");
+    ensure(
+        payload.command_bytes.size() <= MAX_FRAME_PAYLOAD_BYTES && trailing_bytes <= MAX_FRAME_PAYLOAD_BYTES,
+        "remote_wire: control payload too large"
+    );
+    auto out =
+        frame_prefix(header, 3 * sizeof(uint32_t) + payload.command_bytes.size() + trailing_bytes, std::move(storage));
+    append_control(out, payload, trailing_bytes);
+    if (trailing_data) put_bytes(out, trailing_data, trailing_bytes);
+    else out.resize(out.size() + trailing_bytes);
     return out;
 }
 
@@ -1161,7 +1192,7 @@ std::vector<uint8_t> encode_control_reply(const ControlReplyPayload &payload) {
 
 ControlReplyPayload decode_control_reply(
     const uint8_t *data, size_t size, uint64_t expected_sequence, ControlName expected_control_name,
-    uint32_t expected_control_version
+    uint32_t expected_control_version, uint8_t *destination, size_t expected_bytes
 ) {
     size_t offset = 0;
     ControlReplyPayload payload;
@@ -1178,9 +1209,13 @@ ControlReplyPayload decode_control_reply(
     uint32_t result_len = get_u32(data, size, offset);
     ensure(result_len <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: control reply result too large");
     ensure_available(size, offset, result_len, "control reply result");
-    payload.result_bytes.assign(data + offset, data + offset + result_len);
-    offset += result_len;
-    ensure(offset == size, "remote_wire: trailing bytes after control reply");
+    ensure(offset + result_len == size, "remote_wire: trailing bytes after control reply");
+    if (!destination && !expected_bytes) {
+        payload.result_bytes.assign(data + offset, data + offset + result_len);
+    } else if (!payload.error_code) {
+        ensure(result_len == expected_bytes, "Host stage chunk size mismatch");
+        if (destination) std::memcpy(destination, data + offset, result_len);
+    }
     return payload;
 }
 

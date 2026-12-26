@@ -25,6 +25,7 @@
 
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
+#include "remote_endpoint.h"
 #include "remote_wire.h"
 #include "scheduler.h"
 #include "worker_manager.h"
@@ -1919,6 +1920,14 @@ SubmitResult Orchestrator::submit_impl(
         worker_type, callable, args_list, target_worker_ids, eligible_worker_ids, group_template
     );
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
+    if (worker_type == WorkerType::SUB && manager_ && manager_->mpi_sub_pool()) {
+        const size_t bytes = RemoteL3Endpoint::sub_host_staging_bytes(args_list);
+        if (bytes) {
+            remote_sidecars.resize(args_list.size());
+            remote_sidecars.front().stage_bytes = bytes;
+            remote_sidecars.front().prepare_host = true;
+        }
+    }
     validate_explicit_deps(*run, args_list);
     validate_submit_access(args_list);
     if constexpr (TaskArgs::kFullValidation) validate_write_overlaps(args_list);

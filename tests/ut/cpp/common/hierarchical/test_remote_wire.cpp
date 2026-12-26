@@ -62,6 +62,26 @@ TEST(RemoteWire, BoundScalarsPreserveExplicitTaskDependencies) {
     EXPECT_EQ(args.scalar(0), 0);
 }
 
+TEST(RemoteWire, UploadFrameReservesOnlyTheDeclaredZeroFilledSuffix) {
+    using namespace remote_l3;
+    const FrameHeader header{FrameType::CONTROL, 9, 7, 1};
+    ControlPayload command{ControlName::WRITE_HOST_STAGE, 1, {8, 7, 6}};
+    const uint8_t dense[]{9, 0, 5};
+    auto direct = encode_control_frame(header, command, sizeof(dense), dense);
+    auto expected = command;
+    expected.command_bytes.insert(expected.command_bytes.end(), {9, 0, 5});
+    EXPECT_EQ(direct, encode_frame(header, encode_control(expected)));
+    auto raw = encode_control_frame(header, command, 3);
+    command.command_bytes.insert(command.command_bytes.end(), {0, 0, 0});
+    EXPECT_EQ(raw, encode_frame(header, encode_control(command)));
+    raw.back() = 3;
+    command.command_bytes.back() = 3;
+    EXPECT_EQ(raw, encode_frame(header, encode_control(command)));
+    EXPECT_THROW((void)encode_control_frame(header, command, MAX_FRAME_PAYLOAD_BYTES), std::runtime_error);
+    EXPECT_THROW((void)encode_control_frame(header, command, SIZE_MAX), std::runtime_error);
+    EXPECT_THROW((void)encode_control_frame({FrameType::TASK, 9, 7, 1}, command, 0), std::runtime_error);
+}
+
 TEST(RemoteWire, FrameRoundTripValidatesHeader) {
     std::vector<uint8_t> payload{1, 2, 3};
     remote_l3::FrameHeader header;
@@ -350,6 +370,41 @@ TEST(RemoteWire, CompletionAndControlReplyMatchSequences) {
         ),
         std::runtime_error
     );
+}
+
+TEST(RemoteWire, StageDownloadValidatesBeforeWritingPrivateImage) {
+    using namespace remote_l3;
+    ControlReplyPayload reply;
+    reply.sequence = 8;
+    reply.control_name = ControlName::READ_HOST_STAGE;
+    reply.control_version = 1;
+    reply.result_bytes = {9, 5};
+    auto bytes = encode_control_reply(reply);
+    std::vector<uint8_t> image(4, 7);
+    auto read = [&](size_t n) {
+        return decode_control_reply(bytes.data(), bytes.size(), 8, reply.control_name, 1, image.data() + 1, n);
+    };
+    const auto validate = [&](size_t n) {
+        return decode_control_reply(bytes.data(), bytes.size(), 8, reply.control_name, 1, nullptr, n);
+    };
+    EXPECT_THROW(validate(1), std::runtime_error);
+    EXPECT_THROW(validate(3), std::runtime_error);
+    EXPECT_TRUE(validate(2).result_bytes.empty());
+    EXPECT_EQ(bytes.back(), 5);
+    EXPECT_THROW(read(1), std::runtime_error);
+    EXPECT_THROW(read(3), std::runtime_error);
+    bytes.push_back(0);
+    EXPECT_THROW(read(2), std::runtime_error);
+    bytes.resize(bytes.size() - 2);
+    EXPECT_THROW(read(2), std::runtime_error);
+    reply.error_code = 1;
+    bytes = encode_control_reply(reply);
+    EXPECT_EQ(read(2).error_code, 1);
+    EXPECT_EQ(image, std::vector<uint8_t>(4, 7));
+    reply.error_code = 0;
+    bytes = encode_control_reply(reply);
+    EXPECT_TRUE(read(2).result_bytes.empty());
+    EXPECT_EQ(image, (std::vector<uint8_t>{7, 9, 5, 7}));
 }
 
 TEST(RemoteWire, RemoteBufferExportImportControlsRoundTrip) {

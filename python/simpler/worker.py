@@ -103,6 +103,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _RunBufferUses,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
+    _sub_host_staging_bytes,
     _UnadmittedAllocationError,
     _worker_host_counter_map_supported,
     _worker_host_mapped_region_ack_cleanup_error,
@@ -16039,6 +16040,10 @@ class Worker:
         *,
         pending: dict[CanonicalIdentity, memoryview] | None = None,
     ) -> TaskArgs:
+        args, has_shared = self._resolve_mpi_host_windows(args)
+        return self._pin_mpi_host_buffers(args, fds, pending) if has_shared else args
+
+    def _resolve_mpi_host_windows(self, args: TaskArgs) -> tuple[TaskArgs, bool]:
         shared = (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE)
         origins = {}
         has_shared = False
@@ -16053,8 +16058,10 @@ class Worker:
                 origins[index] = window.origin
         if origins:
             args = args._with_storage_references(origins)
-        if not has_shared:
-            return args
+        return args, has_shared
+
+    def _pin_mpi_host_buffers(self, args, fds, pending):
+        shared = (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE)
         # Caller-owned views keep their DAG identity. Staging loans bind to
         # the private backing only in the downstream submission.
         resources = self._building_run_resources
@@ -16197,10 +16204,14 @@ class Worker:
     def _bind_mpi_subworker_buffers(self, members: list[TaskArgs]) -> list[TaskArgs]:
         if not self._mpi_subworker_specs:
             return members
+        # Reject the entire group before pinning any mapping or admitting a task.
+        # Native submit checks the final, bound views again for all callers.
+        resolved = [self._resolve_mpi_host_windows(args) for args in members]
+        _sub_host_staging_bytes([args for args, _ in resolved])
         bound = []
         with self._prepare_mpi_submission() as pending:
-            for args in members:
-                member = self._bind_mpi_host_buffers(args, pending=pending)
+            for args, shared in resolved:
+                member = self._pin_mpi_host_buffers(args, None, pending) if shared else args
                 member._validate_mpi_subworker()
                 bound.append(member)
         return bound

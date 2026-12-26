@@ -18,6 +18,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <future>
 #include <unordered_set>
 #include <vector>
 
@@ -50,12 +51,15 @@ public:
         return false;
     }
     virtual int32_t poll_staging_reply(uint64_t) { return 0; }
-    virtual bool try_submit_progress_frame(const std::vector<uint8_t> &frame) {
+    virtual std::vector<uint8_t> take_stage_buffer() { return {}; }
+    // A credit miss leaves the encoded frame intact for the next poll.
+    virtual bool try_submit_progress_frame(std::vector<uint8_t> &&frame) {
         submit_progress_frame(frame);
         return true;
     }
     virtual bool
     poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) = 0;
+    virtual void recycle_stage_reply(std::vector<uint8_t>) {}
     virtual bool try_submit_peer_cancel(const std::vector<uint8_t> &) { return true; }
     virtual void request_task_cancel(const remote_l3::FrameHeader &) {}
     virtual void shutdown() {}
@@ -78,6 +82,7 @@ public:
 
 class RemoteL3Endpoint : public WorkerEndpoint {
 public:
+    static size_t sub_host_staging_bytes(const std::vector<TaskArgs> &args_list);
     static void validate_sub_task_args(const TaskArgs &args);
 
     RemoteL3Endpoint(
@@ -137,6 +142,7 @@ public:
     control_remote_domain(remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes) override;
 
 private:
+    friend struct RemoteEndpointTestPeer;
     WorkerEndpointCaps caps_;
     uint64_t session_id_{0};
     std::unique_ptr<RemoteL3Transport> transport_;
@@ -151,12 +157,55 @@ private:
         std::vector<bool> mask{};
     };
 
+    struct SubWriteback {
+        HostWriteback view;
+        size_t offset;
+    };
+
+    // A parent-only mapping keeps its address while truncation returns its physical pages.
+    struct SubMapping {
+        SubMapping() = default;
+        SubMapping(const SubMapping &) = delete;
+        SubMapping &operator=(const SubMapping &) = delete;
+        ~SubMapping();
+
+        bool acquire(size_t size);
+        void copy_chunk(std::vector<uint8_t> frame, size_t offset, size_t bytes);
+        bool poll_io(RemoteL3Transport &transport);
+        bool poll_discard(RemoteL3Transport &transport);
+        void copy_loop();
+        void finish_io();
+        void write_chunk();
+        void populate(size_t begin, size_t size);
+
+        // One helper consumes one slot at a time. It lives only through this task.
+        std::future<void> io;
+        std::mutex io_mu;
+        std::condition_variable wake;
+        size_t offset{0};
+        size_t bytes{0};
+        bool closing{false};
+        std::vector<uint8_t> chunk;
+        std::optional<bool> discarded;
+        bool huge_pages{false};
+
+        int fd{-1};
+        uint8_t *address{nullptr};
+        size_t capacity{0};
+    };
+
     struct StageView {
         uint32_t index;
         remote_l3::HostStagingRange range;
         size_t element_size{1};
         std::vector<bool> mask{};
         std::vector<uint8_t> result{};
+        std::vector<SubWriteback> sub_writebacks{};
+        std::unique_ptr<SubMapping> mapping{};
+        bool stream_input{false};
+
+        uint8_t *data() { return mapping ? mapping->address : result.data(); }
+        const uint8_t *data() const { return mapping ? mapping->address : result.data(); }
     };
 
     struct HostImport {
@@ -176,15 +225,22 @@ private:
         uint64_t token{0};
         std::vector<HostImport> imports;
         std::vector<StageView> views;
+        size_t reserved_bytes{0};  // Includes omitted SUB prefixes until release is confirmed.
         size_t index{0};
         size_t cursor{0};
         std::string error;
         StageOwnership ownership{StageOwnership::NONE};
         bool succeeded{false};
         uint32_t capacity{0};
+        bool single_inout{false};
         unsigned release_attempts{0};
+        std::optional<WorkerCompletion> deferred_completion;
+        SubMapping *mapping() { return views.size() == 1 ? views.front().mapping.get() : nullptr; }
     };
     uint64_t next_stage_{1};
+    // Empty SUB storage, guarded by command_mu_. Only a single backing can borrow it.
+    std::vector<uint8_t> sub_image_;
+    std::unique_ptr<SubMapping> sub_mapping_;
 
     struct PendingTask {
         bool occupied{false};
@@ -238,9 +294,13 @@ private:
     );
     bool advance_stage();
     bool group_prepared();
-    bool stage_command(remote_l3::ControlName name, std::vector<uint8_t> bytes, std::vector<uint8_t> &result);
-    static remote_l3::TaskPayloadWire build_sub_task_payload(
-        const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
+    bool stage_command(
+        remote_l3::ControlName name, std::vector<uint8_t> bytes, std::vector<uint8_t> &result, size_t chunk_bytes = 0
+    );
+    void begin_host_stage(HostStage &stage);
+    remote_l3::TaskPayloadWire build_sub_task_payload(
+        const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks,
+        HostStage &stage
     );
     // The caller holds command_mu_; this mutates pending_task_ and wakes waiters.
     void finish_progress_command(uint64_t sequence);

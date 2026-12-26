@@ -140,6 +140,9 @@ enum class ControlName : uint32_t {
     IMPORT_HOST_FD = 48,
     RELEASE_HOST_FD = 49,
     ALLOC_SHARED_L2_DEVICE_BUFFER = 50,
+    OPEN_SUB_INOUT = 51,
+    CLOSE_SUB_INOUT = 52,
+    TAKE_SUB_CHUNK = 53,
 };
 
 constexpr int32_t DEVICE_LEASE_RETRY = 3;
@@ -282,6 +285,10 @@ CompletionPayload decode_completion(
 );
 
 std::vector<uint8_t> encode_control(const ControlPayload &payload);
+std::vector<uint8_t> encode_control_frame(
+    const FrameHeader &header, const ControlPayload &payload, size_t trailing_bytes,
+    const uint8_t *trailing_data = nullptr, std::vector<uint8_t> storage = {}
+);
 ControlPayload decode_control(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_register_callable_command(
@@ -306,9 +313,12 @@ std::vector<uint8_t> encode_release_import_request(const ReleaseImportRequest &r
 ReleaseImportRequest decode_release_import_request(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_control_reply(const ControlReplyPayload &payload);
+// With a private destination, validate the entire reply and copy exactly once on success.
+// With a positive expected size, validate the exact result at the end of the
+// supplied frame. A null destination leaves that result in the caller's frame.
 ControlReplyPayload decode_control_reply(
     const uint8_t *data, size_t size, uint64_t expected_sequence, ControlName expected_control_name,
-    uint32_t expected_control_version
+    uint32_t expected_control_version, uint8_t *destination = nullptr, size_t expected_bytes = 0
 );
 
 class OrderedCommandLane {

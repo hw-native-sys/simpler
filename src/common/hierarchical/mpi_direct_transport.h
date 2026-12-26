@@ -59,7 +59,9 @@ public:
     );
     std::optional<MpiDirectOutboundFrame> poll_outbound(double timeout_s);
     void complete_outbound(uint64_t ticket);
+    void complete_native_outbound(uint64_t ticket, std::vector<uint8_t> frame);
     void deliver(int32_t source_rank, MpiDirectTag tag, const std::vector<uint8_t> &frame);
+    void deliver_native(int32_t source_rank, MpiDirectTag tag, std::vector<uint8_t> &frame);
     void check_health(double timeout_s);
     void fail(const std::string &message);
     void close();
@@ -87,6 +89,7 @@ private:
         uint64_t session_id{0};
         std::string comm_profile;
         uint32_t staging_limit{0};
+        std::vector<uint8_t> send_spare;
         std::deque<std::vector<uint8_t>> replies;
         std::unordered_map<uint64_t, StagingReceipt> staging_replies;
         // Staging receipts and promotions share the MPI reply tag but have separate consumers.
@@ -100,10 +103,15 @@ private:
         bool accepts_cancel{false};
     };
 
+    void route_frame(
+        int32_t source_rank, MpiDirectTag tag, const std::vector<uint8_t> &frame, std::vector<uint8_t> *receive_slot
+    );
+    std::vector<uint8_t> receive_spare_;
     void cancel_route(int32_t worker_id, const std::string &message);
+    template <typename Frame>
     bool enqueue(
-        int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s,
-        double staging_timeout_s = 0.0, const std::function<void()> &send_fd = {}
+        int32_t worker_id, MpiDirectTag tag, Frame &&frame, double timeout_s, double staging_timeout_s = 0.0,
+        const std::function<void()> &send_fd = {}
     );
     std::optional<std::vector<uint8_t>> receive(
         int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s,
@@ -126,7 +134,12 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<MpiDirectOutboundFrame> outbound_;
-    std::unordered_map<uint64_t, size_t> in_flight_bytes_;
+    struct InFlight {
+        size_t bytes;
+        int32_t target_rank;
+    };
+    std::unordered_map<uint64_t, InFlight> in_flight_;
+    size_t spare_bytes_{0};
     std::unordered_map<int32_t, Route> routes_by_worker_;
     std::unordered_map<int32_t, int32_t> worker_by_rank_;
 };
@@ -153,7 +166,9 @@ public:
     bool try_submit_staging_frame(const std::vector<uint8_t> &frame) override;
     bool try_submit_staging_import(const std::vector<uint8_t> &frame, const std::function<void()> &send_fd) override;
     int32_t poll_staging_reply(uint64_t token) override;
-    bool try_submit_progress_frame(const std::vector<uint8_t> &frame) override;
+    std::vector<uint8_t> take_stage_buffer() override;
+    bool try_submit_progress_frame(std::vector<uint8_t> &&frame) override;
+    void recycle_stage_reply(std::vector<uint8_t> frame) override;
     bool try_submit_peer_cancel(const std::vector<uint8_t> &frame) override;
     void request_task_cancel(const remote_l3::FrameHeader &header) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;

@@ -592,7 +592,8 @@ def _l2_command_stream(monkeypatch, fault, handoff, cancelled):
             if cancelled:
                 enqueue(FrameType.PEER_CANCEL, 2)
 
-    def receive(_mpi, _world, _parent, tag=None):
+    def receive(_mpi, _world, _parent, tag=None, frames=None):
+        assert frames is None  # Only SUB commands may borrow reusable frame storage.
         if incoming:
             return Mock(Get_tag=lambda: mpi_direct_runtime.COMMAND_REQUEST_TAG), incoming.pop(0)
         if tag is None:

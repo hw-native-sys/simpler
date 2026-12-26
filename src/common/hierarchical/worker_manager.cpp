@@ -2155,8 +2155,19 @@ void WorkerManager::add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endp
     next_level_endpoint_entries_.push_back(std::move(endpoint));
 }
 
+void WorkerManager::validate_sub_transport(WorkerEndpointKind kind) const {
+    // Untargeted SUB work can run on any lane in the pool.
+    const bool mpi = kind == WorkerEndpointKind::MPI_SUB;
+    if ((mpi && !sub_entries_.empty()) ||
+        (!sub_endpoint_entries_.empty() &&
+         (sub_endpoint_entries_.front()->caps().kind == WorkerEndpointKind::MPI_SUB) != mpi)) {
+        throw std::invalid_argument("WorkerManager: cannot mix MPI and local SubWorkers");
+    }
+}
+
 void WorkerManager::add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint) {
     if (!endpoint) throw std::invalid_argument("WorkerManager::add_sub_endpoint: null endpoint");
+    validate_sub_transport(endpoint->caps().kind);
     sub_endpoint_entries_.push_back(std::move(endpoint));
 }
 
@@ -2164,6 +2175,7 @@ void WorkerManager::add_sub(void *mailbox, size_t mailbox_bytes, int child_pid) 
     // A SUB endpoint takes the default grant, and its region carries the same
     // entry table at the same offsets, so it is held to the same extent.
     validate_mailbox_region("WorkerManager::add_sub", mailbox, mailbox_bytes, /*granted_sets=*/1);
+    validate_sub_transport(WorkerEndpointKind::LOCAL_MAILBOX);
     sub_entries_.push_back(LocalSubEntry{mailbox, mailbox_bytes, child_pid});
 }
 

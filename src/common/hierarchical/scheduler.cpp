@@ -829,6 +829,11 @@ void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
             throw std::runtime_error("Scheduler::dispatch_sub_ready: misrouted task slot");
         }
 
+        const auto bytes = s.remote_sidecar_for(0).stage_bytes;
+        if (stage_budget_busy(bytes)) {
+            cfg_.enqueue_ready_cb(slot);
+            return;
+        }
         const int32_t group_size = s.group_size();
         std::vector<WorkerThread *> workers;
         workers.reserve(static_cast<size_t>(group_size));
@@ -860,10 +865,13 @@ void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
                 if (!claim_for_dispatch(s)) continue;
                 commit_group_vectors_locked(s, prepared);
                 reset_group_state_locked(s, GroupMemberState::NOT_DISPATCHED);
+                if (bytes) s.pending_host_prepares = group_size;
+                if (bytes) staged_bytes_.fetch_add(bytes);
             }
         } else {
             if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
             if (!claim_for_dispatch(s)) continue;
+            if (bytes) staged_bytes_.fetch_add(bytes);
         }
         for (int32_t i = 0; i < group_size; ++i) {
             if (s.is_group()) {
@@ -891,8 +899,14 @@ void Scheduler::dispatch_targeted_sub_ready(const std::optional<RunId> &run_snap
                 cfg_.enqueue_ready_cb(slot);
                 break;
             }
+            const auto bytes = s.remote_sidecar_for(0).stage_bytes;
+            if (stage_budget_busy(bytes)) {
+                cfg_.enqueue_ready_cb(slot);
+                break;
+            }
             if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
             if (!claim_for_dispatch(s)) continue;
+            if (bytes) staged_bytes_.fetch_add(bytes);
             dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/false);
         }
     }
