@@ -556,9 +556,9 @@ struct alignas(64) ChipTaskSlotState {
     std::atomic<int16_t> completed_subtasks{0};  // Each core completion increments by 1
     int16_t total_required_subtasks{0};          // = logical_block_num * popcount(active_mask)
     int16_t logical_block_num{1};                // Total logical blocks (set by orchestrator)
-    // Next block to dispatch. Normal dispatch and late early-dispatch stagers
-    // can run concurrently after a partial staged release. All paths claim
-    // ranges through claim_block_range().
+    // Next block to dispatch. The slot lock orders speculative range claims
+    // against producer release. Concurrent owners claim disjoint ranges with
+    // claim_block_range() once the remaining work belongs to ready dispatch.
     std::atomic<int16_t> next_block_idx{0};
 
     int32_t claim_block_range(int32_t block_limit, int32_t max_count, int32_t &start) {

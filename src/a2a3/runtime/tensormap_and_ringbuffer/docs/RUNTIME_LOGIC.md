@@ -664,9 +664,43 @@ synchronized capacity check in a drain.
 | NORMAL (ready) | `ready_queues[MIX\|AIC\|AIV]` | `ready_sync_queues[MIX\|AIC\|AIV]` (per-shape) |
 | EARLY (speculative) | `early_dispatch_queues[MIX\|AIC\|AIV]` | `early_sync_start_queue` (single) |
 
-A task routes to the sync lane iff `task_attrs.requires_sync_start()`. In each source the
-sync lane is serviced as a strict **Tier-0** before the regular lane (`sync_start > MIX > C/V`),
-and early dispatch runs only once *both* normal lanes are empty (normal ▸ early).
+A task routes to the sync lane iff `task_attrs.requires_sync_start()`. Each queue scan
+visits the sync lane before the regular lane (`sync_start > MIX > C/V`). A drain can
+hand off one ordinary MIX wave between full-width groups as described below.
+Early dispatch requires *both* normal lanes to be empty. An empty MIX queue skips
+its dispatch call. If all early queues are empty, the scheduler skips the early
+pass. A concurrent enqueue remains visible to the next scan.
+
+#### Full-width ready MIX priority and handoff
+
+A ready sync MIX using all three lanes of every configured cluster holds one
+registration from its first queue publication through dispatch publication.
+Popping or requeuing that task does not release or duplicate the registration.
+An ordinary ready MIX consumer checks the count after acquiring the batch's
+cell sequences and before each attempt to advance the dequeue position. While
+the count is nonzero, the regular dispatch pass leaves that batch shared
+with its lane demand intact. Both the local and global early sync-start paths
+therefore see the ordinary task in the normal queue. A batch that has already
+been claimed remains outside this guarantee.
+
+If one producer registers a full-width group and then publishes an ordinary
+sibling, the release and acquire on the sibling's queue cell order the
+registration before the count check. The local owner or global coordinator
+releases the registration once all blocks have been published. It does not
+wait for kernel completion. Other shapes and speculative staging do not register.
+
+When the full-width group finishes publishing and another full-width ready
+registration remains, the exclusive publisher can take one published ordinary
+MIX head before reopening dispatch. This is the sole local owner or the global
+coordinator with every owner at the stage barrier. It advances the drain attempt
+with a fixed exclusive block limit, at most one cluster wave past the head's
+current cursor. Owners continue polling for capacity. Once the entire range
+fits, they dispatch their own slices. Idle lanes use running slots and busy
+lanes with a free next slot can take pending work, except under PMU where
+all used lanes must be idle. No early doorbell gates this ready task. The
+coordinator queues any remainder once at the tail, then reopens dispatch.
+Other ordinary heads wait for their own turn. The handoff does not apply
+to an unpublished queue head or to early sync groups.
 
 **Asymmetry (deliberate):** the normal sync lane is per-shape (3 queues) because a ready sync
 cohort can dispatch *inline* when it fits, reusing the per-shape `dispatch_shape`; the early
@@ -729,6 +763,23 @@ cache line. An edge already in the snapshot is counted by scheduler propagation;
 an edge added after the claim and enqueues the consumer if that seed completes
 `dispatch_fanin`. This gives each eligible producer-consumer edge exactly one early-candidate
 contribution regardless of which side acquires the lock first.
+
+An early queue entry may outlive its slot generation. Capacity checks use the
+captured lane mask. Under the slot's fanout lock the scheduler checks the
+captured ring ID and local task number against the ring's reclaim watermark
+before reading the descriptor or payload. The allocator observes this watermark
+before taking the same lock to reset a reused slot. An old candidate therefore
+cannot read a new task while the orchestrator rebinds the slot.
+
+For ordinary AIC, AIV and MIX tasks, the early owner checks the captured task
+ID and STAGING state under the lock when claiming blocks. Release changes
+STAGING to DISPATCHED under the same lock. For sync groups, the owner latch
+protects the whole cohort once the generation has been validated.
+If the early owner wins, release sees the advanced cursor. If release wins, the
+early owner cannot claim the remaining range. The ready entry always owns at
+least one unclaimed block, so the slot cannot complete and be reused while the
+entry waits for a regular pop or a MIX handoff. Both paths release the lock
+before preparing payloads, publishing work or walking fanout.
 
 #### MIX per-core placement
 

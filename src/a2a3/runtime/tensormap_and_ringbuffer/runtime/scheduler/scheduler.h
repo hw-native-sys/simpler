@@ -85,6 +85,7 @@ struct ChipReadyQueueSlot {
  */
 struct alignas(64) ChipReadyQueue {
 private:
+    friend struct SchedulerState;
     enum class PayloadKind : uint8_t { Plain, Mix, AnyShape };
 
 public:
@@ -221,7 +222,7 @@ private:
     }
 
     template <PayloadKind Kind>
-    bool push_value(CapturedReadySlot value, TaskId task_id_snapshot) {
+    bool push_value(CapturedReadySlot value, TaskId task_id_snapshot, std::atomic<uint32_t> *registration = nullptr) {
         uint64_t pos;
         ChipReadyQueueSlot *slot;
         while (true) {
@@ -243,6 +244,7 @@ private:
         slot->slot_value = value;
         slot->task_id_snapshot = task_id_snapshot;
         add_lane_demand<Kind>(value);
+        if (registration != nullptr) registration->fetch_add(1, std::memory_order_relaxed);
         slot->sequence.store(static_cast<int64_t>(pos + 1), std::memory_order_release);
         return true;
     }
@@ -299,7 +301,10 @@ private:
 
 #if SIMPLER_ORCH_PROFILING || SIMPLER_SCHED_PROFILING
     template <PayloadKind Kind>
-    bool push_value(CapturedReadySlot value, TaskId task_id_snapshot, uint64_t &atomic_count, uint64_t &wait_cycle) {
+    bool push_value(
+        CapturedReadySlot value, TaskId task_id_snapshot, uint64_t &atomic_count, uint64_t &wait_cycle,
+        std::atomic<uint32_t> *registration = nullptr
+    ) {
         uint64_t pos;
         ChipReadyQueueSlot *slot;
         uint64_t t0 = get_sys_cnt_aicpu();
@@ -335,6 +340,10 @@ private:
         slot->slot_value = value;
         slot->task_id_snapshot = task_id_snapshot;
         atomic_count += add_lane_demand<Kind>(value);
+        if (registration != nullptr) {
+            registration->fetch_add(1, std::memory_order_relaxed);
+            atomic_count++;
+        }
         slot->sequence.store(static_cast<int64_t>(pos + 1), std::memory_order_release);
         return true;
     }
@@ -426,7 +435,9 @@ private:
 #endif
 
     template <PayloadKind Kind, typename Output>
-    int pop_values(Output *out, TaskId *task_id_snapshots, int max_count) {
+    int pop_values(
+        Output *out, TaskId *task_id_snapshots, int max_count, const std::atomic<uint32_t> *full_sync = nullptr
+    ) {
         uint64_t pos;
         int count;
         while (true) {
@@ -448,6 +459,8 @@ private:
             }
             if (count == 0) return 0;
             if (count < 0) continue;
+            // The last acquired cell can carry a sibling published after the full MIX registration.
+            if (full_sync != nullptr && full_sync->load(std::memory_order_relaxed) != 0) return 0;
             if (dequeue_pos.compare_exchange_weak(
                     pos, pos + count, std::memory_order_relaxed, std::memory_order_relaxed
                 )) {
@@ -487,8 +500,10 @@ private:
 
 #if SIMPLER_SCHED_PROFILING
     template <PayloadKind Kind, typename Output>
-    int
-    pop_values(Output *out, TaskId *task_id_snapshots, int max_count, uint64_t &atomic_count, uint64_t &wait_cycle) {
+    int pop_values(
+        Output *out, TaskId *task_id_snapshots, int max_count, uint64_t &atomic_count, uint64_t &wait_cycle,
+        const std::atomic<uint32_t> *full_sync = nullptr
+    ) {
         uint64_t pos;
         int count;
         uint64_t t0 = get_sys_cnt_aicpu();
@@ -520,6 +535,13 @@ private:
             }
             if (count < 0) {
                 continue;
+            }
+            if (full_sync != nullptr) {
+                atomic_ops++;
+                if (full_sync->load(std::memory_order_relaxed) != 0) {
+                    atomic_count += atomic_ops;
+                    return 0;
+                }
             }
             if (dequeue_pos.compare_exchange_weak(
                     pos, pos + count, std::memory_order_relaxed, std::memory_order_relaxed
@@ -627,6 +649,9 @@ struct SchedulerLayout {
 struct SchedulerState {
     // Shared memory access
     SharedMemoryHeader *sm_header;
+    int32_t cluster_count{0};
+    // Each full-width ready MIX owns one count from first enqueue through publication, including requeues.
+    std::atomic<uint32_t> ready_full_mix_count{0};
 
     // Per-ring state
     struct alignas(64) RingSchedState {
@@ -683,11 +708,9 @@ struct SchedulerState {
     // Ready queues remain global (scheduling is ring-agnostic)
     ChipReadyQueue ready_queues[NUM_RESOURCE_SHAPES];
 
-    // Ready sync_start queues, one per shape. A ready sync_start cohort parks here
-    // instead of ready_queues[] so the dispatch loop can drain it as a strict Tier-0
-    // (sync_start > MIX > C/V) before any regular ready task takes a core, while
-    // reusing the same per-shape dispatch_shape machinery (fits-local inline vs
-    // stop-the-world drain, per-core MIX placement, head-start spacing).
+    // Each scan visits these sync_start queues before the regular queues.
+    // Between full-width sync groups, the exclusive publisher can hand off
+    // one wave directly from the ordinary MIX queue.
     ChipReadyQueue ready_sync_queues[NUM_RESOURCE_SHAPES];
 
     // Dependency-only tasks (active_mask is empty, shape == DUMMY). Drained by
@@ -705,6 +728,29 @@ struct SchedulerState {
     // Inline hot-path methods
     // =========================================================================
 
+    bool full_width_mix(const ChipTaskSlotState &slot) const {
+        return slot.active_mask.is_full() && slot.logical_block_num == cluster_count;
+    }
+
+    template <typename... Stats>
+    void enqueue_ready_sync(ChipTaskSlotState &slot, ResourceShape shape, Stats &...stats) {
+        auto &queue = ready_sync_queues[static_cast<int32_t>(shape)];
+        if (full_width_mix(slot)) {
+            queue.push_value<ChipReadyQueue::PayloadKind::Mix>(
+                ChipReadyQueue::capture_mix(&slot), TaskId::invalid(), stats..., &ready_full_mix_count
+            );
+        } else {
+            queue.push_shaped(&slot, shape, stats...);
+        }
+    }
+    // The exclusive publisher may offer a turn to ordinary MIX only if another full group remains.
+    bool finish_ready_sync(const ChipTaskSlotState &slot) {
+        if (!full_width_mix(slot)) return false;
+        const auto previous = ready_full_mix_count.fetch_sub(1, std::memory_order_relaxed);
+        always_assert(previous != 0);
+        return previous > 1;
+    }
+
     // Route a ready slot to the right global queue. Dep-only tasks — DUMMY-shaped
     // (empty active_mask) or a task whose dispatch predicate fails — live in
     // dummy_ready_queue and are retired inline; a ready sync_start cohort goes to
@@ -716,7 +762,7 @@ struct SchedulerState {
             (slot_state->task_attrs.has_predicate() && !slot_state->payload->predicate.pass())) {
             dummy_ready_queue.push(slot_state);
         } else if (slot_state->task_attrs.requires_sync_start()) {
-            ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(slot_state, shape);
+            enqueue_ready_sync(*slot_state, shape);
         } else {
             ready_queues[static_cast<int32_t>(shape)].push_shaped(slot_state, shape);
         }
@@ -879,9 +925,9 @@ struct SchedulerState {
     // normally: either it was never pre-staged, OR it is a SPMD consumer only
     // PARTIALLY pre-staged — the gated blocks are released by the doorbells rung
     // here, and the remaining (next_block_idx .. logical_block_num) blocks
-    // dispatch normally off the ready queue. Lock-free claim shared with Hook 1
-    // (the stager): CAS NONE->DISPATCHED wins => not pre-staged; otherwise flip
-    // STAGING->DISPATCHED and destructively claim the published doorbell bits.
+    // dispatch normally off the ready queue. NONE -> DISPATCHED uses a CAS.
+    // For ordinary staged tasks the slot lock orders STAGING -> DISPATCHED
+    // against block claims. Doorbell bits are claimed separately after unlock.
 
     // Per-core early-dispatch doorbell table. Hook 1 records each gated core's
     // (reg_addr, dispatch token) here at stage time; the completion-path release
@@ -944,6 +990,36 @@ struct SchedulerState {
             uint64_t tk = static_cast<uint64_t>(token);
             *dmb = (tk << 32) | tk;  // 64-bit STR: high=low=token releases the gated AICore
         });
+    }
+
+    // The caller holds fanout_lock, also held by the allocator on wrap. The
+    // allocator acquires the new reclaim watermark before resetting the slot.
+    // An old snapshot must fail that check before touching re-bound pointers.
+    bool is_current_early_candidate(const ChipTaskSlotState &slot, TaskId snapshot) const {
+        const auto &ring = sm_header->rings[snapshot.ring()];
+        return ring.fc.last_task_alive.load(std::memory_order_acquire) <= snapshot.local_id() &&
+               slot.task->task_id == snapshot &&
+               slot.payload->early_dispatch_state.load(std::memory_order_acquire) == EARLY_DISPATCH_STAGING;
+    }
+
+    // A successful claim pins the generation through the blocks awaiting
+    // publication. A valid candidate with no local capacity may be requeued.
+    bool try_claim_early_range(
+        ChipTaskSlotState &slot, TaskId snapshot, int32_t capacity, int32_t &start, int32_t &claimed
+    ) {
+        slot.lock_fanout();
+        const bool current = is_current_early_candidate(slot, snapshot);
+        claimed = current ? slot.claim_block_range(slot.logical_block_num, capacity, start) : 0;
+        slot.unlock_fanout();
+        return current;
+    }
+
+    bool try_claim_queued_early_sync(ChipTaskSlotState &slot, TaskId snapshot) {
+        slot.lock_fanout();
+        const bool owned = is_current_early_candidate(slot, snapshot) && slot.task_attrs.requires_sync_start() &&
+                           try_claim_early_sync_drain(*slot.payload);
+        slot.unlock_fanout();
+        return owned;
     }
 
     inline bool ring_staged_doorbell_bits(int word, uint64_t bits) {
@@ -1207,10 +1283,14 @@ struct SchedulerState {
         if (expect != EARLY_DISPATCH_STAGING) return true;
         bool sync_start = slot_state.task_attrs.requires_sync_start();
         if (!sync_start && !try_claim_early_dispatch_launch(*slot_state.payload)) return true;
+        // A partial range transfers to the ready queue only after all
+        // speculative claims have stopped. Sync cohorts use their owner latch.
+        if (!sync_start) slot_state.lock_fanout();
         expect = EARLY_DISPATCH_STAGING;
         slot_state.payload->early_dispatch_state.compare_exchange_strong(
             expect, EARLY_DISPATCH_DISPATCHED, std::memory_order_seq_cst, std::memory_order_seq_cst
         );
+        if (!sync_start) slot_state.unlock_fanout();
         // Producer released: ring the gated cores. A non-sync_start consumer launches
         // each block the instant its doorbell fires. A sync_start consumer instead holds
         // for the rendezvous — every gated core must occupy a running slot first — so the
@@ -1271,7 +1351,7 @@ struct SchedulerState {
             (slot_state.task_attrs.has_predicate() && !slot_state.payload->predicate.pass())) {
             dummy_ready_queue.push(&slot_state);
         } else if (slot_state.task_attrs.requires_sync_start()) {
-            ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape);
+            enqueue_ready_sync(slot_state, shape);
         } else {
             ready_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape);
         }
@@ -1312,7 +1392,7 @@ struct SchedulerState {
             (slot_state.task_attrs.has_predicate() && !slot_state.payload->predicate.pass())) {
             dummy_ready_queue.push(&slot_state, atomic_count, push_wait);
         } else if (slot_state.task_attrs.requires_sync_start()) {
-            ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape, atomic_count, push_wait);
+            enqueue_ready_sync(slot_state, shape, atomic_count, push_wait);
         } else {
             ready_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape, atomic_count, push_wait);
         }
@@ -1349,6 +1429,11 @@ struct SchedulerState {
 
     template <typename Output>
     int get_ready_tasks_batch(ChipReadyQueue *queues, ResourceShape shape, Output *out, int max_count) {
+        if (shape == ResourceShape::MIX && queues == ready_queues) {
+            return queues[static_cast<int32_t>(shape)].pop_values<ChipReadyQueue::PayloadKind::Mix>(
+                out, nullptr, max_count, &ready_full_mix_count
+            );
+        }
         return queues[static_cast<int32_t>(shape)].pop_shaped_batch(out, nullptr, max_count, shape);
     }
 
@@ -1358,6 +1443,11 @@ struct SchedulerState {
         ChipReadyQueue *queues, ResourceShape shape, Output *out, int max_count, uint64_t &atomic_count,
         uint64_t &wait_cycle
     ) {
+        if (shape == ResourceShape::MIX && queues == ready_queues) {
+            return queues[static_cast<int32_t>(shape)].pop_values<ChipReadyQueue::PayloadKind::Mix>(
+                out, nullptr, max_count, atomic_count, wait_cycle, &ready_full_mix_count
+            );
+        }
         return queues[static_cast<int32_t>(shape)].pop_shaped_batch(
             out, nullptr, max_count, shape, atomic_count, wait_cycle
         );

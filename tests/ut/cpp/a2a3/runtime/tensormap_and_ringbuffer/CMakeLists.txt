@@ -137,6 +137,30 @@ a2a3_tmr_case(test_scalar_access_deps.cpp NO_OBJS
     LINK_OPTIONS ${_scalar_gc_link_option}
     TIMEOUT 20)
 
+a2a3_tmr_case(test_ready_mix_handoff.cpp NO_OBJS
+    SOURCES
+        ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
+        ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp
+    DEFINES SIMPLER_DFX=0
+    LINK a2a3_ut_support
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_scalar_gc_link_option}
+    TIMEOUT 30)
+
+a2a3_tmr_case(test_handoff_pop_counters.cpp NO_OBJS
+    SOURCES
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+    DEFINES SIMPLER_DFX=1 SIMPLER_SCHED_PROFILING=1
+    LINK a2a3_ut_support
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_scalar_gc_link_option}
+    TIMEOUT 30)
+
 # Everything not named above is a plain case: one file, this runtime's whole
 # object library, nothing else to say. Dropping a new test_*.cpp into this
 # directory is all it takes — declaring one by hand above is what removes it
