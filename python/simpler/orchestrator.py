@@ -46,7 +46,16 @@ from _task_interface import _CompletionCallbackThread, _group_host_sources, _Gro
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from ._callable_args import bind_arguments
-from .buffer import AddressSpace, Buffer, BufferDescriptor
+from .buffer import (
+    AccessMode,
+    AddressSpace,
+    Buffer,
+    BufferDescriptor,
+    CanonicalIdentity,
+    HostTensorView,
+    Tensor,
+    _host_tensor_view,
+)
 from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
 from .task_interface import (
@@ -231,7 +240,14 @@ _CALLBACK_RUN = threading.local()
 
 
 class _CallbackFrame:
-    __slots__ = ("has_submitted_task", "run_id", "worker", "initializing_domain", "domain_initialization_error")
+    __slots__ = (
+        "has_submitted_task",
+        "run_id",
+        "worker",
+        "initializing_domain",
+        "domain_initialization_error",
+        "mailbox_inputs",
+    )
 
     def __init__(self, worker: Any, run_id: int) -> None:
         self.worker = worker
@@ -239,6 +255,7 @@ class _CallbackFrame:
         self.has_submitted_task = False
         self.initializing_domain = False
         self.domain_initialization_error: BaseException | None = None
+        self.mailbox_inputs: dict[CanonicalIdentity, Buffer] | None = None
 
 
 def _callback_frames() -> list[_CallbackFrame]:
@@ -376,9 +393,9 @@ class Orchestrator:
         # in isolation for tests.
         self._worker = worker
         self._group_expander = _GroupArgsExpander()
-        # An exec chip's heap fd stays open across scopes. Only the allocating
-        # scope can vouch for a slice, even after the same offset is reused.
-        self._heap_scopes: list[dict[int, tuple[Buffer, BufferDescriptor]]] = []
+        # The allocating scope owns the original descriptor and local mapping,
+        # even if a later allocation reuses the same storage.
+        self._heap_scopes: list[dict[int, tuple[Buffer, BufferDescriptor, int]]] = []
 
     @property
     def topology(self) -> WorkerTopology:
@@ -386,6 +403,25 @@ class Orchestrator:
         if self._worker is None:
             raise RuntimeError("topology requires an owning Worker")
         return self._worker.topology
+
+    def host_view(self, tensor: Tensor) -> memoryview | HostTensorView:
+        """Read ready Host input metadata as a zero-copy, read-only strided view.
+
+        Use the view and any slices only within this callback. Keep the input
+        alive and stable for the read. Local heap views must also stay within
+        the allocating scope. A child may read a ready forwarded input.
+        This read neither schedules a task nor waits for a producer. Integer
+        and FLOAT32 elements support native indexing.
+        """
+        if self._worker is None or _callback_frame_for(self._worker) is None:
+            raise RuntimeError("host_view requires an active orchestration callback")
+        if not isinstance(tensor, Tensor):
+            raise TypeError("host_view requires a Tensor")
+        desc = tensor.buffer
+        if desc.address_space != AddressSpace.HOST or desc.access not in (AccessMode.READ, AccessMode.READWRITE):
+            raise ValueError("host_view requires a readable Host tensor")
+        with self._worker._host_view_storage(desc) as storage:
+            return _host_tensor_view(tensor, storage)
 
     def _next_level_slot(self, value: int | WorkerTopology, *, argument: str = "worker_id") -> int:
         if isinstance(value, WorkerTopology):
@@ -1391,13 +1427,14 @@ class Orchestrator:
         self._o._scope_end()
         self._heap_scopes.pop()
 
-    def _owns_heap_slice(self, descriptor: BufferDescriptor) -> bool:
+    def _local_heap_address(self, descriptor: BufferDescriptor) -> int | None:
         buffer_id = int(descriptor.identity.buffer_id)
         for scope in reversed(self._heap_scopes):
             if buffer_id in scope:
-                handle, original = scope[buffer_id]
-                return not handle.closed and original == descriptor
-        return False
+                handle, original, address = scope[buffer_id]
+                if not handle.closed and original == descriptor:
+                    return address
+        return None
 
     def _begin_run(
         self,

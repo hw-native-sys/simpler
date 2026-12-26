@@ -67,6 +67,7 @@ from simpler.comm_endpoints import (
     RegionAccessReasonCode,
     buffer_adapter_candidates,
 )
+from simpler.host_ddr_l3 import ChildHostMappings
 from simpler.task_interface import ChipStorageTaskArgs, ChipTensor, TaskArgs, Tensor
 
 _OID = bytes(range(0xA0, 0xA0 + OWNER_INSTANCE_ID_BYTES))
@@ -1655,6 +1656,97 @@ def test_shm_slices_share_one_mapping_and_bound_sub_views():
         assert ctypes.string_at(second.base, 16) == b"!!!!" + b"x" * 12
         registry.unregister(second.identity)
         assert not registry._shared_backings
+    finally:
+        registry.close()
+        backing.close()
+
+
+def test_mailbox_heap_keeps_one_file_and_no_slice_identities():
+    backing = create_host_shared_buffer(4096, mint_owner_instance_id(), 1)
+    assert backing.shm is not None
+    owner = bytes(backing.identity.owner_instance_id)
+    registry = ImportRegistry(
+        ImportContext(deployment=HOST_CPU, shared_heap_files=((owner, os.getpid(), (backing.shm._fd,)),), mailbox=True),
+    )
+    try:
+        first = registry.materialize(_slice_descriptor(backing, 64, 16, 2))
+        for identity in range(3, 67):
+            other = registry.materialize(_slice_descriptor(backing, 128, 16, identity))
+            assert other.shm is first.shm
+            assert other.base == first.base + 64
+        assert not registry._by_identity
+        assert not registry._mapping_uses
+        assert len(registry._heap_files) == 1
+        with first._host_view() as view:
+            assert len(view) == 16
+            with pytest.raises(BufferError):
+                registry.close()
+            assert len(registry._heap_files) == 1
+        registry.close()
+        assert not registry._heap_files
+    finally:
+        registry.close()
+        backing.close()
+
+
+def test_chip_mailbox_heap_h2d_uses_inherited_file_with_child_mappings():
+    backing = create_host_shared_buffer(4096, mint_owner_instance_id(), 1)
+    assert backing.shm is not None
+    owner = bytes(backing.identity.owner_instance_id)
+    registry = ImportRegistry(
+        ImportContext(
+            deployment=DEVICE_AICPU, shared_heap_files=((owner, os.getpid(), (backing.shm._fd,)),), mailbox=True
+        ),
+    )
+    registry.host_mappings = ChildHostMappings(
+        None, registry, owner_instance_id=owner, rank=0, rank_count=1, alive=lambda: True
+    )
+    try:
+        desc = _slice_descriptor(backing, 64, 16, 2)
+        args = TaskArgs()
+        args.add_tensor(re_export(desc).tensor((4,), DataType.INT32), transfer=TensorTransfer.H2D)
+        image = registry._materialize_chip_args(args)
+        assert image.tensor(0).data == registry.materialize(desc).base
+        assert image.transfer(0) == TensorTransfer.H2D
+        assert not registry._by_identity
+    finally:
+        registry.close()
+        backing.close()
+
+
+@pytest.mark.parametrize("leaf", ["sub", "chip"])
+def test_mailbox_rejects_conflicting_slices_in_one_invocation(leaf):
+    from tests.ut.py.test_worker._wire_blob import encode_blob  # noqa: PLC0415
+
+    backing = create_host_shared_buffer(4096, mint_owner_instance_id(), 1)
+    assert backing.shm is not None
+    owner = bytes(backing.identity.owner_instance_id)
+    registry = ImportRegistry(
+        ImportContext(
+            deployment=HOST_CPU if leaf == "sub" else DEVICE_AICPU,
+            shared_heap_files=((owner, os.getpid(), (backing.shm._fd,)),),
+            mailbox=True,
+        ),
+    )
+    try:
+        views = [
+            re_export(_slice_descriptor(backing, offset, 16, 2)).tensor((4,), DataType.INT32) for offset in (64, 128)
+        ]
+        if leaf == "sub":
+            blob = ctypes.create_string_buffer(encode_blob(views))
+            with pytest.raises(ValueError, match="different descriptor"):
+                registry.mapped_args_from_blob(ctypes.addressof(blob), len(blob))
+        else:
+            args = TaskArgs()
+            for view in views:
+                args.add_tensor(view, transfer=TensorTransfer.H2D)
+            with pytest.raises(ValueError, match="different descriptor"):
+                registry._materialize_chip_args(args)
+        assert not registry._loans
+        assert not registry._by_identity
+        # An aborted batch must not constrain a later task using the same file.
+        registry.materialize(views[1].buffer)
+        assert not registry._loans
     finally:
         registry.close()
         backing.close()

@@ -1448,6 +1448,8 @@ def _update_subworker_host_views(args):
 
 
 def _forward_subworker_args(orch, args, _config):
+    with orch.host_view(args.tensor(0)) as values:
+        assert values.tolist() == [11]
     child = TaskArgs()
     child.add_tensor(args.tensor(0), TensorArgType.INOUT)
     orch.submit_sub(args.handle(0), child, worker=15)
@@ -2247,7 +2249,7 @@ def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, d
         worker.remote_free(owner)
 
 
-def _check_read_only_window(_orch, args, _config):
+def _check_read_only_window(orch, args, _config):
     from simpler.buffer import AccessMode, ImportContext, ImportRegistry, MappedArg  # noqa: PLC0415
     from simpler.comm_endpoints import HOST_CPU  # noqa: PLC0415
     from simpler.task_interface import ArgDirection, TensorTransfer, _validate_host_control_access  # noqa: PLC0415
@@ -2255,6 +2257,9 @@ def _check_read_only_window(_orch, args, _config):
     tensor = args.tensor(0)
     assert tensor.buffer.access == AccessMode.READ
     assert tensor.buffer.nbytes == 4 and tensor.byte_offset == 1
+    with orch.host_view(tensor) as values:
+        assert values.readonly
+        assert values.tolist() == [args.scalar(0), 44]
     for tag in (TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.OUTPUT, TensorArgType.NO_DEP):
         with pytest.raises(ValueError, match="access"):
             TaskArgs().add_tensor(tensor, tag)

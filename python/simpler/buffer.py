@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import math
 import operator
 import os
 import struct
+import sys
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Sequence
@@ -35,7 +37,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     OWNER_INSTANCE_ID_BYTES,
@@ -76,6 +78,7 @@ __all__ = [
     "BackendKind",
     "Buffer",
     "BufferLocation",
+    "HostTensorView",
     "FixedMemoryAddress",
     "BufferCapability",
     "BufferDescriptor",
@@ -1289,6 +1292,76 @@ _RESOLVERS: dict[
 }
 
 
+_HOST_FORMATS: dict[int, Literal["b", "B", "h", "H", "i", "I", "q", "Q", "f"]] = {
+    DataType.INT8.value: "b",
+    DataType.UINT8.value: "B",
+    DataType.INT16.value: "h",
+    DataType.UINT16.value: "H",
+    DataType.INT32.value: "i",
+    DataType.UINT32.value: "I",
+    DataType.INT64.value: "q",
+    DataType.UINT64.value: "Q",
+    DataType.FLOAT32.value: "f",
+}
+
+
+def _host_tensor_view(tensor: Tensor, storage: memoryview) -> memoryview | HostTensorView:
+    """Apply a validated Tensor layout to the bytes of its local Buffer grant."""
+    fmt = _HOST_FORMATS.get(tensor.dtype)
+    if fmt is None:
+        raise ValueError("host_view requires an integer or FLOAT32 tensor")
+    if storage.nbytes < tensor.buffer.nbytes:
+        raise ValueError("host_view backing is smaller than the buffer descriptor")
+    if tensor.ndims == 1:
+        # Slice the byte span before casting. The backing can contain trailing
+        # bytes that do not form a whole element of this tensor's dtype.
+        stride = tensor.strides[0]
+        span = 1 + (tensor.shapes[0] - 1) * stride
+        start = tensor.byte_offset
+        end = start + span * struct.calcsize(fmt)
+        # Fork-inherited ctypes exports use '<c'. Normalize to bytes first.
+        return storage.cast("B")[start:end].cast(fmt)[::stride].toreadonly()
+    return HostTensorView(tensor, storage, fmt)
+
+
+class HostTensorView(contextlib.AbstractContextManager):
+    """Read-only multidimensional Host input. Tensor indexing preserves arbitrary strides."""
+
+    def __init__(self, tensor: Tensor, storage: memoryview, fmt: str):
+        self._tensor = tensor
+        self.format = fmt
+        self.itemsize = struct.calcsize(fmt)
+        self.shape = tensor.shapes
+        self.strides = tuple(step * self.itemsize for step in tensor.strides)
+        if math.prod(self.shape) * self.itemsize > sys.maxsize:
+            raise ValueError("host_view logical size exceeds Python buffer limits")
+        self._storage = storage.toreadonly()
+
+    @property
+    def readonly(self) -> bool:
+        return self._storage.readonly
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, key):
+        # Tensor slicing validates the indices and computes the new byte
+        # offset. A scalar access leaves the last axis for memoryview.
+        if isinstance(key, tuple) and len(key) == self._tensor.ndims and all(isinstance(i, int) for i in key):
+            with self[key[:-1]] as row:
+                return row[key[-1]]
+        return _host_tensor_view(self._tensor[key], self._storage)
+
+    def tolist(self) -> list:
+        return [self[i].tolist() for i in range(len(self))]
+
+    def release(self) -> None:
+        self._storage.release()
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+
 @dataclass
 class ImportedBuffer:
     """A buffer materialized into the consumer's address space: identity -> local base.
@@ -1316,6 +1389,26 @@ class ImportedBuffer:
     mapping_key: tuple[bytes, int, int] | None = None
     staged_view: memoryview | None = None
 
+    def _host_view(self, byte_offset: int = 0) -> memoryview:
+        """Export the granted bytes of a materialized Host mapping at a view offset."""
+        if self.staged_view is not None:
+            base = self.staged_view
+        elif self.shm is not None:
+            base = self.shm.buf
+            assert base is not None
+            if self.mapping_key is not None or (
+                self.descriptor is not None and self.descriptor.backend_kind == BackendKind.POSIX_SHM_WINDOW
+            ):
+                base = base[self.mapping_offset : self.mapping_offset + self.nbytes]
+        else:
+            # FORK_SHM / FORK_COW: no shm object — the base is a host VA inherited across the
+            # fork, so wrap that range directly.
+            base = memoryview((ctypes.c_char * self.nbytes).from_address(self.base))
+        view = base[byte_offset:]
+        if self.descriptor is not None and self.descriptor.access == AccessMode.READ:
+            return view.toreadonly()
+        return view
+
 
 @dataclass
 class MappedArg:
@@ -1339,24 +1432,7 @@ class MappedArg:
     def buffer(self) -> memoryview:
         """A memoryview over the mapped backing at this view's origin (``byte_offset``); read-only
         when the descriptor's ``access`` is ``AccessMode.READ``."""
-        ib = self.imported
-        if ib.staged_view is not None:
-            base = ib.staged_view
-        elif ib.shm is not None:
-            base = ib.shm.buf
-            assert base is not None
-            if ib.mapping_key is not None or (
-                ib.descriptor is not None and ib.descriptor.backend_kind == BackendKind.POSIX_SHM_WINDOW
-            ):
-                base = base[ib.mapping_offset : ib.mapping_offset + ib.nbytes]
-        else:
-            # FORK_SHM / FORK_COW: no shm object — the base is a host VA inherited across the
-            # fork, so wrap that range directly.
-            base = memoryview((ctypes.c_char * ib.nbytes).from_address(ib.base))
-        view = base[self.byte_offset :]
-        if ib.descriptor is not None and ib.descriptor.access == AccessMode.READ:
-            return view.toreadonly()
-        return view
+        return self.imported._host_view(self.byte_offset)
 
 
 class MappedArgs(Sequence):
@@ -1433,6 +1509,34 @@ class ImportContext:
     device_owner_instance_id: bytes | None = None
     fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
+    mailbox: bool = False
+
+    def borrows_mailbox_storage(self, desc: BufferDescriptor) -> bool:
+        """Inherited addresses and registered heap files outlive each individual task."""
+        return self.mailbox and (
+            desc.backend_kind == BackendKind.FORK_SHM
+            or (
+                desc.backend_kind == BackendKind.SHARED_FD_SLICE
+                and _has_inherited_host_fd(self, *_shared_mapping_key(desc))
+            )
+        )
+
+
+class _MailboxImportScope:
+    """Serialize one argument batch and discard its borrowed identities on every exit."""
+
+    def __init__(self):
+        self._mutex = threading.Lock()
+        self.loans: dict[CanonicalIdentity, ImportedBuffer] = {}
+
+    def __enter__(self):
+        self._mutex.acquire()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            self.loans.clear()
+        finally:
+            self._mutex.release()
 
 
 class ImportRegistry:
@@ -1445,14 +1549,20 @@ class ImportRegistry:
     itself so lookups are exact — never a numeric-range guess, and never split by the wire padding
     the identity's equality and hashing deliberately ignore.
 
+    Mailbox consumers borrow inherited shared addresses for the invocation. They cache
+    registered heap files by file, so a new slice needs no persistent identity entry.
+
     Map-once is a cache, not a trust boundary: a cache hit re-checks that the incoming descriptor
     still describes the backing that was mapped, so one identity can never come to mean two things.
     """
 
     def __init__(self, context: ImportContext) -> None:
         self._by_identity = _RegisteredImports()
-        self._lock = threading.Lock()
+        scope = _MailboxImportScope() if context.mailbox else None
+        self._lock = scope if scope is not None else threading.Lock()
+        self._loans = scope.loans if scope is not None else None
         self._context = context
+        self._heap_files: dict[tuple[bytes, int, int], SharedMemoryAttachment] = {}
         self.host_mappings: HostMappingRegistry | None = None
         self._shared_backings: dict[tuple[bytes, int, int], SharedMemoryAttachment] = {}
         self._mapping_uses: dict[tuple[bytes, int, int], int] = {}
@@ -1480,6 +1590,8 @@ class ImportRegistry:
     def _materialize_locked(self, desc: BufferDescriptor) -> ImportedBuffer:
         key = desc.identity
         cached = self._by_identity.get(key)
+        if cached is None and self._loans:
+            cached = self._loans.get(key)
         if cached is not None:
             # Field-wise, so wire padding and the unused tail of `body` do not make one backing look
             # like two. The mapping that exists wins: it is the one already handed out, and callers
@@ -1518,11 +1630,15 @@ class ImportRegistry:
             )
         mapping_key = None
         mapping_offset = desc.window_origin
+        borrowed = self._context.borrows_mailbox_storage(desc)
         if desc.backend_kind is BackendKind.SHARED_FD_SLICE:
             mapping_offset = int.from_bytes(bytes(desc.body)[8:16], "little")
             mapping_key = _shared_mapping_key(desc)
             fd = mapping_key[2]
-            shm = self._shared_backings.get(mapping_key)
+            # A ring has a fixed file for the endpoint lifetime. Overlapping
+            # dispatches can still use other slices when this task finishes.
+            files = self._heap_files if borrowed else self._shared_backings
+            shm = files.get(mapping_key)
             created = shm is None
             if shm is None:
                 owner, pid, fd = mapping_key
@@ -1542,8 +1658,9 @@ class ImportRegistry:
                     f"offset={mapping_offset}, nbytes={desc.nbytes}"
                 )
             base = shm.address + mapping_offset
-            self._shared_backings[mapping_key] = shm
-            self._mapping_uses[mapping_key] = self._mapping_uses.get(mapping_key, 0) + 1
+            files[mapping_key] = shm
+            if not borrowed:
+                self._mapping_uses[mapping_key] = self._mapping_uses.get(mapping_key, 0) + 1
         else:
             base, shm = resolver(desc)
         imported = ImportedBuffer(
@@ -1558,10 +1675,11 @@ class ImportRegistry:
             mapping_offset,
             mapping_key,
         )
-        # A borrowed address belongs to a single MPI import. A later import of
-        # the same owner allocation may use a different process-local mapping.
-        if desc.backend_kind != BackendKind.FORK_SHM_WINDOW:
-            self._by_identity[key] = imported
+        # Check repeated mailbox identities within this task only. MPI
+        # window imports can have different process-local addresses.
+        cache = self._loans if borrowed else self._by_identity
+        if cache is not None and desc.backend_kind != BackendKind.FORK_SHM_WINDOW:
+            cache[key] = imported
         return imported
 
     def _resolve_argument_locked(self, tensor, transfer) -> tuple[int, int, int]:
@@ -1570,7 +1688,10 @@ class ImportRegistry:
                 raise ValueError("MAP requires a prepared device endpoint")
             base, space = self.host_mappings.resolve(tensor)
             return base, space, int(TensorTransfer.NONE)
-        if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
+        if (
+            isinstance(self.host_mappings, HostMappingRegistry)
+            and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE
+        ):
             host_base = self.host_mappings.resolve_host_fd(tensor)
             if host_base is not None:
                 return host_base, int(AddressSpace.HOST), int(transfer)
@@ -1598,18 +1719,20 @@ class ImportRegistry:
         if args._callable_refs():
             raise ValueError("SubWorker tasks cannot receive handle arguments")
         tensors = []
-        for i in range(args.tensor_count()):
-            t = args.tensor(i)
-            if args.transfer(i) == TensorTransfer.MAP:
-                raise ValueError("MAP cannot be forwarded to Host compute leaves")
-            if t.buffer.address_space == AddressSpace.DEVICE:
-                # Depth behind the submit-time endpoint check: this process is a host compute leaf, so
-                # a device address here would be handed to torch as a host pointer.
-                raise ValueError(
-                    f"sub-worker argument {i} is a DEVICE-space tensor "
-                    f"({t.buffer.backend_kind.name}); it cannot be mapped into a host process"
-                )
-            tensors.append(MappedArg(self.materialize(t.buffer), t.byte_offset, t.shapes, t.strides, t.dtype))
+        with self._lock:
+            for i in range(args.tensor_count()):
+                t = args.tensor(i)
+                if args.transfer(i) == TensorTransfer.MAP:
+                    raise ValueError("MAP cannot be forwarded to Host compute leaves")
+                if t.buffer.address_space == AddressSpace.DEVICE:
+                    # Depth behind the submit-time endpoint check: this process is a host compute leaf, so
+                    # a device address here would be handed to torch as a host pointer.
+                    raise ValueError(
+                        f"sub-worker argument {i} is a DEVICE-space tensor "
+                        f"({t.buffer.backend_kind.name}); it cannot be mapped into a host process"
+                    )
+                imported = self._materialize_locked(t.buffer)
+                tensors.append(MappedArg(imported, t.byte_offset, t.shapes, t.strides, t.dtype))
         return MappedArgs(tensors, tuple(args.scalar(i) for i in range(args.scalar_count())))
 
     def require(
@@ -1695,5 +1818,12 @@ class ImportRegistry:
                     self._unregister_locked(identity)
                 except BaseException as exc:  # noqa: BLE001
                     errors.append(exc)
+            for key, mapping in list(self._heap_files.items()):
+                try:
+                    mapping.close()
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                else:
+                    del self._heap_files[key]
         if errors:
             raise errors[0]

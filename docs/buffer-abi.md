@@ -457,17 +457,56 @@ tasks rendezvous with each other, a spurious edge holds back the dispatch that
 would release the other, and the run deadlocks. That is why the disjointness
 above is answered precisely rather than conservatively.
 
+## Reading Host input metadata in orchestration
+
+An L3 or higher callback can read a ready Host input to choose task arguments.
+For example, read the first `nranks` entries of a counts tensor that may have
+extra capacity.
+
+```python
+def graph(orch, args, cfg):
+    nranks = args.scalar(0)
+    with orch.host_view(args.tensor(0)) as counts:
+        if len(counts) < nranks:
+            raise ValueError("missing rank counts")
+        sizes = counts[:nranks].tolist()
+    # Use sizes[rank] as a Python scalar when building each task.
+```
+
+`orch.host_view(tensor)` applies the tensor's offset, shape and strides to
+the local backing without copying the data. A vector returns a read-only
+Python `memoryview`. Higher dimensions return a `HostTensorView` that uses
+Tensor slicing to select rows. Both expose `shape`, byte `strides`,
+`tolist()` and `release()`.
+Indexing supports signed and unsigned 8-, 16-, 32- and 64-bit integers
+and `FLOAT32`. For multidimensional tensors use `view[row, column]`.
+Device tensors, write-only grants and unsupported dtypes raise `ValueError`.
+Keep the input alive and stable through the read. Release the view and any
+slices within the callback. A local view of an `orch.alloc()` or
+`worker.alloc_shared_tensor()` buffer must also end before its allocating
+scope exits. Reading a view adds no dependency and does not wait for a
+producer. To read an intermediate in a nested callback, submit the producer
+first and pass the tensor as an `INPUT` to the child task. The task dependency
+orders the callback after the producer.
+
+HeapRing reclaims storage when the scope and its consumers release it.
+A mailbox receiver borrows an inherited shared address or a registered
+HeapRing file slice for the invocation. It keeps at most one mapping per
+registered heap file until the endpoint closes. It does not retain an
+identity or forwarding handle for each allocation. Finishing a run needs
+no heap eviction request to a child that may already be executing another run.
+
 ## Reading and writing data — torch only at the boundaries
 
-The orch fn is a pure DAG builder: computing on data there would be invisible to
-dependency inference. So **torch is used only outside `run()`** (fill inputs,
+Computing on data in the callback would be invisible to dependency inference.
+Use **torch only outside `run()`** (fill inputs,
 read outputs) or **inside a Python sub-worker** (a compute leaf):
 
 ```python
 h = worker.create_buffer(n * 4)
 torch.frombuffer(h.host_view(), dtype=torch.float32, count=n).fill_(5.0)  # before run()
 entry = worker.register(my_orch, kind="orch")
-worker.run(entry, args)                                                 # orch names tensors only
+worker.run(entry, args)
 result = torch.frombuffer(out_h.host_view(), dtype=torch.float32, count=n)  # after run()
 ```
 
@@ -499,8 +538,10 @@ A `Tensor` on the wire is materialized differently by each consumer:
 | **Nested L4→L3 orch** (forwarding) | Re-export local backings or forward a Direct MPI import within its granted window. |
 
 **Local re-export.** On the mailbox path, L3 creates one forwarding handle
-per backing and preserves the source descriptor's canonical identity. Only
-the compute leaf needs to map the backing.
+per backing and preserves the source descriptor's canonical identity.
+Forwarding alone needs no mapping. Reading a Host view materializes its
+backing locally. Borrowed descriptors only authorize reads during the
+receiving callback. Explicit buffers remain cached until release.
 
 **Direct MPI Host windows.** Each [import](direct-mpi/buffers.md#share-a-window-between-two-l3-ranks-on-one-host)
 has its own lifetime, bounds and permissions. An L3 that stages these windows
