@@ -7,9 +7,9 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Exercise C2 publication and K admission with explicit Worker completion callbacks."""
+"""Exercise C2 publication and K admission with direct WSE Run completion."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from threading import Condition
 from types import SimpleNamespace
 from typing import cast
@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 from simpler.callable_identity import CallableHandle
 from simpler.device_memory import FixedDeviceMemory
-from simpler.task_interface import TaskArgs
+from simpler.task_interface import RunPreparationRefused, TaskArgs
 from simpler.worker import RunHandle, RunReclamationUnconfirmed, Worker
 from simpler.wse import SramBinding
 
@@ -31,45 +31,32 @@ from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program 
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
 from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.latent_binding import validate_latent_k64
 
-DEVICES = (3, 1, 0, 2)
+DEVICES = (3,)
 LABELS = (1, 0, 34, 3, 4, 5, 6, 7)
 
 
 class Boundary:
     def __init__(self):
-        self.level = 3
+        self.level = 2
         self._hierarchical_start_cv = Condition()
         self._ordered_cleanup_error = None
         self._accepted_run_handles = set()
-        self._config = dict(platform="wsesim", runtime="host_build_graph", device_ids=DEVICES)
-        self._next_level_id = range(len(DEVICES)).__getitem__
+        self._config = dict(platform="wsesim", runtime="host_build_graph", device_id=DEVICES[0])
         self.device_memory = Mock(return_value=Mock(spec=FixedDeviceMemory))
         self.programs = {}
         self.submits = 0
         self.rejection = None
-        self.unconfirmed = False
+        self._source_context_failed = False
+        self.entry = CallableHandle("sha256:" + "0" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
+        self._submission_lease = nullcontext
         self.copy_to = Mock(side_effect=AssertionError("invalid K64 input reached H2D"))
 
-    def register(self, graph, *, kind):
-        assert kind == "orch"
-        entry = object()
-        self.programs[entry] = graph
-        return entry
-
-    def unregister(self, entry):
-        del self.programs[entry]
-
-    def submit(self, entry, *, completion_callback):
-        graph = self.programs[entry]
+    def _submit_locked(self, handle, args, config, *, before_l2_launch):
+        before_l2_launch(set(args.identities()), {})
         self.submits += 1
-        orch = Mock()
-        orch.submit_next_level_group.side_effect = self.rejection
-        try:
-            graph(orch, None, None)
-        except BaseException as error:
-            completion_callback(RunReclamationUnconfirmed(error) if self.unconfirmed else error)
-            raise
-        run = Mock(spec=RunHandle)
+        if self.rejection is not None:
+            raise self.rejection
+        run = Mock(spec=RunHandle, _cleanup_published=False, _finalization_abandoned=False)
         run.finalized = False
         run._error = None
         run.interrupted = False
@@ -80,8 +67,8 @@ class Boundary:
                 run.interrupted = False
                 raise TimeoutError("interrupted wait")
             if not run.finalized:
+                run._cleanup_published = run._error is None
                 run.finalized = True
-                completion_callback(RunReclamationUnconfirmed(run._error) if self.unconfirmed else run._error)
             if run._error is not None:
                 raise run._error
 
@@ -99,23 +86,25 @@ def _producer(worker):
     fields = {}
     writes = []
     for rank in range(8):
-        child = rank % 4
+        child = 0
         for field, at, width in (("latent", 0, 1024), ("state", 2048, 512)):
             address = SimpleNamespace(base=8192 * (rank + 1) + at, nbytes=width)
-            fields[rank, field] = Endpoint(address, width, child, rank // 4, DEVICES[child])
+            fields[rank, field] = Endpoint(address, width, child, 36 * (rank % 4) + rank // 4, DEVICES[0])
         writes.append(storage.region("latent", fields[rank, "latent"].address, 512))
         writes.append(storage.Region("kg", (fields[rank, "state"].address.base - 512,), 2048))
+    root = TaskArgs()
+    for index in range(c2.deploy.SCALARS):
+        root.add_scalar(int(index == 2))
     with _binding(worker) as batch:
         producer = c2.Deployment(
             batch=batch,
             device_ids=DEVICES,
             placement=(),
-            ranks=(),
             roles=(),
             frames=(),
             fields=fields,
             options=dict(owners=tuple(range(8)), main=False),
-            arguments=(),
+            arguments=root,
             writer_masks=(),
             indirect=(),
             source_bindings=(),
@@ -124,6 +113,7 @@ def _producer(worker):
             writes=tuple(writes),
             metadata=dict(permit=None, generation=None, revision=0),
         )
+
         producer.image = storage.Image(worker, (storage.Region("C2 weight", (512,), 128),), batch=batch)
         storage.activate_batch(batch, (producer.image,))
         producer.original = producer._signature()
@@ -131,7 +121,7 @@ def _producer(worker):
 
 
 def _issued(producer):
-    run = producer.launch(object())
+    run = producer.launch(producer.worker.entry)
     run.wait()
     return run, producer.resident_outputs(run)["latent_k64"]
 
@@ -206,7 +196,7 @@ def test_remap_preserves_each_real_endpoint_and_its_completion():
 def test_no_lazy_publication_after_a_write_before_first_observation():
     worker = Boundary()
     producer = _producer(worker)
-    run = producer.launch(object())
+    run = producer.launch(worker.entry)
     producer.wait(run)
     storage.begin_writes(worker, [storage.region("changed state", producer.fields[7, "state"].address, 1)])
     with pytest.raises(ValueError, match="generation"):
@@ -246,18 +236,24 @@ def _reader(worker, generation):
         prefix=(),
         latent_image=generation,
     )
+
     plan.root = SimpleNamespace(
-        batch=batch, tasks=(plan.arguments,), children=(0,), images=(), reader_cleanup=ExitStack(), validate=Mock()
+        batch=batch,
+        tasks=(plan.arguments,),
+        children=(0,),
+        images=(),
+        reader_cleanup=ExitStack(),
+        validate=Mock(),
+        abi=Mock(),
     )
-    handle = CallableHandle("sha256:" + "0" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
-    return plan, Registration(plan, object(), handle)
+    return plan, Registration(plan, object(), worker.entry)
 
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
     worker = Boundary()
     producer = _producer(worker)
-    run = producer.launch(object())
+    run = producer.launch(worker.entry)
     base = producer.fields[0, "latent"].address.base
     live = [storage.Region("first", (base,), 1)]
     with pytest.raises(ValueError, match="in-flight"):
@@ -269,7 +265,7 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
     consumer = plan.launch(entry)
     assert generation.readers == 1
     with pytest.raises(ValueError, match="reader"):
-        producer.launch(object())
+        producer.launch(worker.entry)
     assert worker.submits == 2
     with pytest.raises(ValueError, match="reader"):
         storage.begin_writes(worker, live)
@@ -280,14 +276,19 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
             plan.finish(consumer)
     else:
         plan.finish(consumer)
-    # Replay owns this read until the completed SRAM binding retires.
+    # A failed L2 Run keeps the borrowed storage until teardown.
     assert generation.readers == 1
+    if fail:
+        with pytest.raises(RuntimeError, match="teardown"):
+            plan.batch.close()
+        assert generation.readers == 1
+        return
     plan.batch.close()
     assert generation.readers == 0
     delayed = Uploads(worker, (), DEVICES)
     delayed.protect(generation)
     with pytest.raises(ValueError, match="generation"):
-        producer.launch(object())
+        producer.launch(worker.entry)
     _, current = _issued(_producer(worker))
     with pytest.raises(ValueError, match="generation"):
         delayed.initialize()
@@ -301,7 +302,7 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
 def test_failed_production_never_issues_a_result(confirmed):
     worker = Boundary()
     producer = _producer(worker)
-    run = producer.launch(object())
+    run = producer.launch(worker.entry)
     error = ValueError("injected producer failure")
     run._error = error if confirmed else RunReclamationUnconfirmed(error)
     with pytest.raises(type(run._error)) as failure:
@@ -309,15 +310,13 @@ def test_failed_production_never_issues_a_result(confirmed):
     assert failure.value is run._error
     with pytest.raises(type(run._error)):
         producer.resident_outputs(run)
-    assert storage.quarantined(worker) is not confirmed
-    if confirmed:
-        storage.preflight(worker, producer.writes)
+    assert storage.quarantined(worker)
 
 
 def test_interrupted_producer_wait_preserves_pending_ranges():
     worker = Boundary()
     producer = _producer(worker)
-    run = producer.launch(object())
+    run = producer.launch(worker.entry)
     run.interrupted = True
     with pytest.raises(TimeoutError):
         producer.resident_outputs(run)
@@ -333,9 +332,9 @@ def test_confirmed_submission_failure_invalidates_old_run_and_releases_updates()
     worker = Boundary()
     producer = _producer(worker)
     first, old = _issued(producer)
-    worker.rejection = RuntimeError("rejected after write admission")
+    worker.rejection = RunPreparationRefused("rejected after write admission")
     with pytest.raises(RuntimeError) as outcome:
-        producer.launch(object())
+        producer.launch(worker.entry)
     assert outcome.value is worker.rejection
     _reject_before_k(worker, old)
     with pytest.raises(ValueError, match="completion"):
@@ -344,7 +343,7 @@ def test_confirmed_submission_failure_invalidates_old_run_and_releases_updates()
     assert not storage.quarantined(worker)
     worker.rejection = None
     with pytest.raises(ValueError, match="generation"):
-        producer.launch(object())
+        producer.launch(worker.entry)
     _, current = _issued(_producer(worker))
     validate_latent_k64(worker, current, 120, DEVICES)
 
@@ -357,7 +356,7 @@ def test_c2_static_image_excludes_writers_until_retirement():
     for offset in (0, 127):
         with pytest.raises(ValueError, match="reader"):
             storage.begin_writes(worker, [storage.Region("weight", (512 + offset,), 1)])
-    run = producer.launch(object())
+    run = producer.launch(worker.entry)
     producer.wait(run)
     producer.output_bindings()
     producer.resident_outputs(run)
@@ -368,11 +367,14 @@ def test_c2_static_image_excludes_writers_until_retirement():
         producer.validate()
 
 
-def test_raw_wait_and_replacement_retire_only_the_confirmed_update():
+def test_replacement_requires_binding_wait_after_raw_wait():
     worker = Boundary()
     first = _producer(worker)
-    run = first.launch(object())
+    run = first.launch(worker.entry)
     run.wait()
+    with pytest.raises(RuntimeError, match="busy"):
+        _producer(worker)
+    first.wait(run)
     replacement = _producer(worker)
     storage.preflight(worker, first.writes)
     with pytest.raises(ValueError, match="generation"):
@@ -387,13 +389,12 @@ def test_c2_preserves_original_error_on_unconfirmed_reclamation(on_submit):
     worker = Boundary()
     producer = _producer(worker)
     failure = RuntimeError("failed graph")
-    worker.unconfirmed = True
     if on_submit:
         worker.rejection = failure
         with pytest.raises(RuntimeError, match="failed graph") as observed:
-            producer.launch(object())
+            producer.launch(worker.entry)
     else:
-        run = producer.launch(object())
+        run = producer.launch(worker.entry)
         run._error = failure
         with pytest.raises(RuntimeError, match="failed graph") as observed:
             producer.wait(run)

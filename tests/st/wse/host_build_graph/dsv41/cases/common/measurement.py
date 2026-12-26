@@ -75,10 +75,10 @@ class Observations(list):
         self.handles = []
 
 
-def _observe(method, events, edge):
+def _observe(method, events, edge, *, op=None):
     @wraps(method)
     def call(*args, **kwargs):
-        item = dict(op=method.__name__)
+        item = dict(op=op or method.__name__)
         if (
             edge
             and item["op"] == "submit_next_level_group"
@@ -275,7 +275,7 @@ def collect(work, *, edge=False):
             (Worker, observe_allocation),
             (Worker, observe_upload),
             (FixedMemoryAddress, observe_tensor),
-            (Worker, _observe(Worker.submit, events, edge)),
+            (Worker, _observe(Worker._submit_locked, events, edge, op="submit")),
             (RunHandle, _observe(RunHandle.wait, events, edge)),
             (Orchestrator, _observe(Orchestrator.submit_next_level_group, events, edge)),
             (Orchestrator, _observe(Orchestrator.submit_next_level, events, edge)),

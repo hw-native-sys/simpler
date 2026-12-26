@@ -9,55 +9,46 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
 #include <array>
 #include <vector>
 
 namespace dsv41::engram {
-inline constexpr unsigned Tensors = 80, Scalars = 26 + 4 * CoreListWords;
+inline constexpr unsigned Owners = 80;
 
 inline void deploy(const ChipTaskArgs &args) {
-    if (args.scalar_count() != Scalars || args.tensor_count() != Tensors) __builtin_trap();
-    const unsigned group_id = args.scalar<unsigned>(0), observe = args.scalar<unsigned>(1);
-    if (group_id >= 8 || observe > 1) __builtin_trap();
     const auto device = rt_wse_device_id();
-    unsigned child = 4;
+    if (args.tensor_count() != 4 * Owners || args.scalar_count() != 2 + Owners / 8)
+        throw std::invalid_argument("invalid Engram arguments");
+    const auto group = args.scalar<unsigned>(0), observe = args.scalar<unsigned>(1);
+    if (group >= WSE_GROUP_COUNT || observe > 1) throw std::invalid_argument("invalid Engram Group or observe flag");
     std::vector<wse::GroupEndpoint> members;
-    for (unsigned c = 0; c < 4; ++c) {
-        const auto id = args.scalar<unsigned>(22 + c);
-        if (id == device) child = c;
-        const CoreList row(args, 26 + CoreListWords * c);
-        for (unsigned i = 0; i < 20; ++i)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({id, row.core_at(i), pe});
-    }
-    if (child == 4) __builtin_trap();
-    orchestration::define_group(group_id, members, true);
-    const CoreList cores(args, 26 + CoreListWords * child);
-    std::array<std::array<Tensor, 4>, 20> views;
-    std::array<CoreTaskArgs, 20> blocks;
+    std::vector<CoreTaskArgs> blocks(Owners);
+    std::vector<std::array<Tensor, 4>> views(Owners);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group_id};
-    for (unsigned i = 0; i < 20; ++i) {
-        const unsigned rank = args.scalar<unsigned>(2 + i);
-        if (rank >= 80) __builtin_trap();
-        auto &v = views[i];
+    launch.group_ids = {group};
+    for (unsigned rank = 0; rank < Owners; ++rank) {
+        const auto core = physical_core_id(args, 2, rank, interleaved_owner(rank));
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        auto &v = views[rank];
         for (unsigned j = 0; j < 4; ++j) {
-            v[j] = args.tensor(i * 4 + j).ref();
+            v[j] = args.tensor(rank * 4 + j).ref();
             v[j].manual_dep = true;
         }
-        blocks[i].add_inout(v[0]);
-        blocks[i].add_input(v[1]);
-        blocks[i].add_input(v[2]);
-        blocks[i].add_inout(v[3]);
-        blocks[i].add_scalar(group_id, rank, device, observe);
-        launch.placement.emplace_back(cores.core_at(i));
-        launch.block_args.push_back(&blocks[i]);
+        auto &block = blocks[rank];
+        block.add_inout(v[0]);
+        block.add_input(v[1], v[2]);
+        block.add_inout(v[3]);
+        block.add_scalar(group, rank, device, observe);
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
     }
+    orchestration::define_group(group, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
+    invocation.launch_spec.set_block_num(blocks.size());
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(104, invocation, launch);
 }

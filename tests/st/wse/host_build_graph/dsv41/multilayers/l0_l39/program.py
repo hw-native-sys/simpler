@@ -16,8 +16,8 @@ from typing import NamedTuple
 from simpler.wse import SramBinding
 
 from ...common import indexer_qw
-from ...common.deployment import require_die
 from ...common.fixed_global_regions import reclamation_pending
+from ...common.topology import CORES, device_id, physical_core_id, region_owner
 from ...layers.l0_swa import program as swa
 from ...layers.l2_c2_full import program as c2_full
 from ...layers.l2_c2_full.kernels.orchestration import deploy as edge
@@ -44,11 +44,12 @@ def schedule():
 
 
 def _placements(i):
-    # A cross-device group has immutable membership throughout a submission.
+    # A cross-region group has immutable membership throughout a submission.
     # Keep WO projection on 10..29 and pack on its first 16 members. Rotate
     # six of those weight shards over 10..19, which also hold Query weights.
     row = (*range(20, 30), *(10 + (j + 3 * i) % 10 for j in range(10)), *range(10))
-    return dict(wo_input=(row,) * 4, wo_projection=(row[:20],) * 4)
+    full = tuple(physical_core_id(region_owner(panel, core)) for panel in range(4) for core in row)
+    return dict(wo_input=full, wo_projection=full)
 
 
 def _swa(layer, inputs):
@@ -74,7 +75,7 @@ class Backbone:
 
     def __init__(self, worker, device_ids, build_dir):
         self.worker = worker
-        self.devices = tuple(device_ids)
+        self.devices = (device_id(worker, device_ids),)
         self.root = Path(build_dir)
         self.programs = dict(
             swa=swa, c2_full=c2_full, c2_reuse=c2_reuse, c1_full=c1_full, c1_reindex=c1_reindex, c1_reuse=c1_reuse
@@ -86,9 +87,10 @@ class Backbone:
         self.caches = {}
         self.owners = ExitStack()
         self.run = None
-        self.windows = tuple(
-            worker.device_memory(worker_id=c).get_base_addr(coreid=k) for c in range(4) for k in range(30)
-        )
+        memory = worker.device_memory()
+        self.cores = tuple(physical_core_id(owner) for owner in range(CORES))
+        self.core_index = {core: index for index, core in enumerate(self.cores)}
+        self.windows = tuple(memory.get_base_addr(coreid=core) for core in self.cores)
         self.application_bytes = min(window.nbytes for window in self.windows)
         self.peak_bytes = {}
 
@@ -97,12 +99,11 @@ class Backbone:
         high = {}
         for _, origin, start, size in self.worker._fixed_allocations.values():
             high[origin] = max(high.get(origin, 0), start + size)
-        for i, window in enumerate(self.windows):
-            device, core = divmod(i, 30)
+        for core, window in zip(self.cores, self.windows, strict=True):
             end = high.get(window.identity, 0)
             if end > self.application_bytes:
-                raise MemoryError(f"Device {device} Core {core} exceeds application SRAM")
-            self.peak_bytes[device, core] = end + (160 << 20) - self.application_bytes
+                raise MemoryError(f"Core {core} exceeds application SRAM")
+            self.peak_bytes[core] = end + (160 << 20) - self.application_bytes
 
     def plan(self, batch, step, sample, remote):
         if (
@@ -142,7 +143,7 @@ class Backbone:
         elif step.family == "c2_full":
             layer.layer_contract.update(index_cache_basis=indexer_qw.index_cache_basis(sample.options))
             placement = edge.plan_layout(sample.options, {})
-            sources = edge.reserve_sources(layer, inputs, require_die(self.worker, self.devices))
+            sources = edge.reserve_sources(layer, inputs, (self.worker.device_memory(),))
             prepared = c2_full._prepare(layer, inputs, sources, placement)
             self.caches[step.layer] = prepared.producer.cache
             self.scans[step.layer] = prepared.scan

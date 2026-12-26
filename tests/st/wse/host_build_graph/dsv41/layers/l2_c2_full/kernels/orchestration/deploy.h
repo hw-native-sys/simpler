@@ -14,10 +14,7 @@
 #if DSV41_ENGRAM
 #include "../../../../operators/engram/kernels/orchestration/deploy.h"
 #endif
-#include "../../../../operators/mla_prolog/kernels/orchestration/deploy.h"
-#include "../../../l0_swa/kernels/orchestration/output_chain.h"
-#include "bindings.h"
-#include "mla_bindings.h"
+#include "../../../l0_swa/kernels/orchestration/deploy.h"
 #include "cache_producers.h"
 #include "../../../../common/indexer_qw.h"
 #include "scan_attention.h"
@@ -28,14 +25,14 @@ inline orchestration::Tasks deploy(
     [[maybe_unused]] bool use_engram = true
 ) {
     using orchestration::joined;
-    auto front = l2_bindings::front(root);
-    auto hc = mla_prolog::bindings::hc(front->value);
-    auto qa = mla_prolog::bindings::qa(front->value);
-    auto qkv = mla_prolog::bindings::qkv(front->value);
-    auto cache = mla_prolog::bindings::cache(front->value);
-    auto hidden = mla_prolog::bindings::hidden(front->value);
-    auto qr = mla_prolog::bindings::qr(front->value);
-    auto query = mla_prolog::bindings::query(front->value);
+    const auto front_args = l2_bindings::front(root);
+    const auto hc_args = mla_prolog::bindings::hc(front_args->value);
+    const auto hidden_args = mla_prolog::bindings::hidden(front_args->value);
+    const auto qkv_args = mla_prolog::bindings::qkv(front_args->value);
+    const auto cache_args = mla_prolog::bindings::cache(front_args->value);
+    const auto qa_args = mla_prolog::bindings::qa(front_args->value);
+    const auto qr_args = mla_prolog::bindings::qr(front_args->value);
+    const auto query_args = mla_prolog::bindings::query(front_args->value);
 
     auto ready = dependencies;
 #if DSV41_ENGRAM
@@ -44,44 +41,29 @@ inline orchestration::Tasks deploy(
         ready = graph.call(engram_args->value, engram::deploy, dependencies);
     }
 #endif
-    const auto norm = graph.call(hc->value, hc_qa::deploy_norm, ready);
-    const auto delivered = graph.call(hidden->value, mla_prolog::deploy_hidden, norm);
-    const auto kv = graph.call(qkv->value, window_qkv::deploy_kv, delivered);
-    const auto updated = graph.call(cache->value, window_cache::deploy_prepare, kv);
+    const auto norm = graph.call(hc_args->value, hc_qa::deploy_norm, ready);
+    const auto delivered = graph.call(hidden_args->value, mla_prolog::deploy_hidden, norm);
+    const auto kv = graph.call(qkv_args->value, window_qkv::deploy_kv, delivered);
+    const auto updated = graph.call(cache_args->value, window_cache::deploy_compute, kv);
 
-    auto c2 = l2_bindings::c2_compress(root);
-    const auto compressed = l2_c2_full::deploy_compress(graph, c2->value, norm);
+    const auto compressed = deploy_compress(graph, root, norm);
     auto idx_weights = l2_bindings::idx_weights(root);
     const auto weights = index_qw::deploy_weights(graph, idx_weights->value, norm);
-    const auto projected = graph.call(hc->value, hc_qa::deploy_projection, norm);
-    const auto normalized = graph.call(qa->value, qa_norm::deploy, projected);
-    const auto replicas = graph.call(qr->value, mla_prolog::deploy_qr, normalized);
-    const auto q = graph.call(qkv->value, window_qkv::deploy_query, replicas);
-    auto idx_qb = l2_bindings::idx_qb(root);
+    const auto projected = graph.call(hc_args->value, hc_qa::deploy_projection, norm);
+    const auto normalized = graph.call(qa_args->value, qa_norm::deploy, projected);
+    const auto replicas = graph.call(qr_args->value, mla_prolog::deploy_qr, normalized);
+    const auto q = graph.call(qkv_args->value, window_qkv::deploy_query, replicas);
+    auto idx_qb = l2_bindings::idx_qblock(root);
     const auto qb = index_qw::deploy_qb(graph, idx_qb->value, replicas);
 
     // The full-die Query gather also publishes the completed W and QB writes.
-    const auto visible = graph.call(query->value, mla_prolog::deploy_query, joined(q, joined(qb, weights)));
-    const auto window = graph.call(cache->value, window_cache::deploy_replicas, updated);
-    auto idx_post = l2_bindings::idx_post(root);
+    const auto visible = graph.call(query_args->value, mla_prolog::deploy_query, joined(q, joined(qb, weights)));
+    const auto window = graph.call(cache_args->value, window_cache::deploy_replicas, updated);
+    auto idx_post = l2_bindings::idx_postblock(root);
     const auto post = index_qw::deploy_post(graph, idx_post->value, qb, weights, visible);
     // Only Scan consumes the key. Its eight Cores are shared with the dense Query path.
-    const auto key = l2_c2_full::deploy_key(graph, root, c2->value.scalar<unsigned>(0), compressed);
-    const auto attention =
-        l2_c2_full::deploy_scan_attention(graph, root, query->value, joined(key, post), joined(visible, window));
-
-    auto input = l2_bindings::wo_input(root);
-    auto wo = l2_bindings::wo(root);
-    auto mixed = l2_bindings::hc_ffn(root);
-    auto gate = l2_bindings::gate(root);
-    auto ffn = l2_bindings::ffn(root);
-    const auto done =
-        l0_swa::deploy_output_ffn(graph, {input->value, wo->value, mixed->value, gate->value, ffn->value}, attention);
-#if DSV41_COMBINE
-    auto combine = l2_bindings::combine(root);
-    return graph.call(combine->value, ffn::deploy_combine, done);
-#else
-    return done;
-#endif
+    const auto key = deploy_key(graph, root, compressed);
+    const auto attention = deploy_scan_attention(graph, root, key, post, visible, window);
+    return l0_swa::deploy_output_ffn(graph, root, attention);
 }
 }  // namespace dsv41::l2_c2_full

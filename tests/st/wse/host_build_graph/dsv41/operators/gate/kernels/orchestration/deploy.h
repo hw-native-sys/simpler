@@ -18,48 +18,52 @@
 #include <initializer_list>
 #include <stdexcept>
 namespace dsv41::gate {
-constexpr unsigned Tensors = 30, Scalars = 128;
-inline void deploy(const ChipTaskArgs &args) {
-    if (args.tensor_count() != Tensors || args.scalar_count() != Scalars) throw std::invalid_argument("gate ABI");
-    const unsigned child = args.scalar<unsigned>(0), groups = args.scalar<unsigned>(5),
-                   capacity = args.scalar<unsigned>(6), extra = args.scalar<unsigned>(7);
-    unsigned devices[4];
-    for (unsigned i = 0; i < 4; ++i)
-        devices[i] = args.scalar<unsigned>(i + 1);
-    if (child >= 4 || devices[child] != rt_wse_device_id() || !capacity || capacity % 8)
-        throw std::invalid_argument("gate placement/capacity");
-    std::array<bool, 120> seen{};
-    std::array<CoreTaskArgs, 30> blocks;
-    std::array<simpler::hbg::Tensor, 30> frames;
-    std::vector<wse::GroupEndpoint> members;
-    std::vector<wse::GroupEndpoint> scoring;
+
+inline void deploy(const ChipTaskArgs &root) {
+    constexpr unsigned Blocks = 120, Header = 3;
+    if (unsigned(root.tensor_count()) < Blocks || unsigned(root.scalar_count()) != Header + Blocks)
+        throw std::invalid_argument("invalid gate root arguments");
+    const auto device = rt_wse_device_id(), groups = root.scalar<unsigned>(0);
+    const unsigned capacity = root.scalar<unsigned>(1), extra = root.scalar<unsigned>(2);
+    const unsigned score_group = groups & 7, dispatch_group = groups >> 3;
+    if (!capacity || capacity % 8 || score_group >= WSE_GROUP_COUNT || dispatch_group >= WSE_GROUP_COUNT ||
+        score_group == dispatch_group)
+        throw std::invalid_argument("invalid gate Group or capacity");
+
+    std::vector<CoreTaskArgs> blocks(Blocks);
+    std::vector<Tensor> views(Blocks);
+    std::vector<wse::GroupEndpoint> members, scoring;
+    std::array<bool, 144> seen{};
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    for (unsigned rank = 0; rank < 120; ++rank) {
-        const auto word = args.scalar<uint64_t>(8 + rank);
-        const unsigned owner = word & 255, core = owner % 30;
-        if (owner >= 120 || seen[owner]) throw std::invalid_argument("gate duplicate owner");
-        seen[owner] = true;
+    launch.group_ids = {score_group, dispatch_group};
+    for (unsigned rank = 0; rank < Blocks; ++rank) {
+        const uint64_t word = root.scalar<uint64_t>(Header + rank);
+        const unsigned slot = static_cast<unsigned>((word >> 16) & 7u);
+        if (slot > 4) throw std::invalid_argument("invalid gate role slot");
+        if (word >> 42) throw std::invalid_argument("invalid gate role word");
+        const unsigned core = static_cast<unsigned>(word & 255u);
+        if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid gate owner");
+        seen[core] = true;
         for (unsigned pe = 0; pe < 4; ++pe) {
-            members.push_back({devices[owner / 30], core, pe});
+            members.push_back({device, core, pe});
             if (((word >> 8) & 127) < 80) scoring.push_back(members.back());
         }
-        if (owner / 30 != child) continue;
-        auto &frame = frames[core];
-        frame = args.tensor(core).ref();
-        if (!frame.is_contiguous || frame.dtype != DataType::UINT8 || frame.nbytes() < sizeof(Layout))
-            throw std::invalid_argument("gate frame");
-        frame.manual_dep = true;
-        blocks[core].add_inout(frame);
-        blocks[core].add_scalar(capacity, extra, devices[child], word, groups);
+        auto &v = views[rank];
+        v = root.tensor(rank).ref();
+        v.manual_dep = true;
+        if (!v.is_contiguous || v.dtype != DataType::UINT8 || v.nbytes() < sizeof(Layout))
+            throw std::invalid_argument("invalid gate frame");
+        auto &block = blocks[rank];
+        block.add_inout(v);
+        block.add_scalar(capacity, extra, device, word, groups);
         launch.placement.emplace_back(core);
-        launch.block_args.push_back(&blocks[core]);
+        launch.block_args.push_back(&block);
     }
-    orchestration::define_group(groups & 7, scoring, true);
-    orchestration::define_group(groups >> 3, members, true);
-    launch.group_ids = {groups & 7, groups >> 3};
+    orchestration::define_group(score_group, scoring, true);
+    orchestration::define_group(dispatch_group, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(30);
+    invocation.launch_spec.set_block_num(blocks.size());
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(238, invocation, launch);
 }

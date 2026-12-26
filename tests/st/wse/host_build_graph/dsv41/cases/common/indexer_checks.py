@@ -22,6 +22,7 @@ from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_re
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
 from ...common.exchange.native import upload
+from ...common.topology import DEVICE_CORES
 from .dispatch_counts import capture_counts
 from .native_validation import read
 
@@ -39,49 +40,47 @@ class Stage:
 
 
 def decode(record, role, child, devices):
+    assert child == 0 and len(devices) == 1, f"{role} requires single-Device L2 capture"
     scalars, tensors = record["scalars"], record["tensors"]
     if not scalars:
         assert not tensors, f"{role} has no native placement"
         return None
 
     def row(count, first):
-        result = tuple((scalars[first + i // 12] >> (5 * (i % 12))) & 31 for i in range(count))
-        assert len(set(result)) == count and all(site < 30 for site in result), f"{role} invalid Core placement"
+        result = tuple((scalars[first + i // 8] >> (8 * (i % 8))) & 0xFF for i in range(count))
+        assert len(set(result)) == count and all(site < 144 for site in result), f"{role} invalid Core placement"
         return result
 
     if role in ("idx_qb", "idx_post", "qb", "post"):
         count, phase, kernel = scalars[:3]
         assert phase == (2 if role.endswith("post") else 1)
-        assert len(scalars) in (6, 11)
-        if len(scalars) == 11:
-            assert count == 30 and phase == 2 and tuple(scalars[7:]) == tuple(devices)
-        stage = Stage(
-            role, kernel, row(count, 3), scalars[6] if len(scalars) == 11 else None, 2 if len(scalars) == 11 else 0
-        )
+        stage = Stage(role, kernel, row(count, 3))
         expected = [(core, tag) for core in stage.sites for tag in (2, 0, 0)]
     elif role in ("idx_weights", "weights"):
-        assert len(scalars) == 20 and scalars[:2] == [20, 0] and tuple(scalars[4:8]) == tuple(devices)
-        stage = Stage(role, scalars[2], row(20, 8 + 3 * child), scalars[3], 3)
+        count, kernel, group = scalars[0], scalars[2], scalars[3]
+        stage = Stage(role, kernel, row(count, 4), group, 3)
         expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "key":
-        assert child == 0
-        if len(scalars) == 4:
-            stage = Stage(role, 0, row(1, 1))
+        if len(scalars) in (1, 2):
+            sites = (0,) if len(scalars) == 1 else row(1, 1)
+            stage = Stage(role, 0, sites)
             expected = [(stage.sites[0], tag) for tag in (0,) * 5 + (2,) * 5]
         else:
-            assert len(scalars) == 12 and scalars[0] == 8 and scalars[6] == scalars[8] == 0
-            stage = Stage(role, scalars[5], row(8, 9), scalars[4], 3)
+            assert len(scalars) in (9, 10) and scalars[0] == 8 and scalars[6] == scalars[8] == 0
+            sites = tuple(range(8)) if len(scalars) == 9 else row(8, 9)
+            stage = Stage(role, scalars[5], sites, scalars[4], 3)
             expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "qa":
-        assert len(scalars) == 6 and scalars[0] == child
-        n = (10 * scalars[2] + 3 - child) // 4
+        n = 10 * scalars[2]
         stage = Stage(role, 14, row(n, 3))
-        expected = [(stage.sites[i % n], tag) for tag in (2, 0) for i in range(20)]
+        expected = [(stage.sites[i % n], tag) for tag in (2, 0) for i in range(80)]
     else:
-        assert len(scalars) == 24 and tuple(scalars[4:8]) == tuple(devices)
-        count = scalars[8 + child]
-        stage = Stage(role, scalars[0], row(count, 12 + 3 * child), scalars[1], 2)
-        mask = scalars[3]
+        mask_words = (DEVICE_CORES + 63) // 64
+        header_words = 4 + mask_words
+        count = scalars[3]
+        assert len(scalars) == header_words + (count + 7) // 8, f"{role} wrong scalar count"
+        stage = Stage(role, scalars[0], row(count, header_words), scalars[1], 2)
+        mask = sum(scalars[4 + word] << (64 * word) for word in range(mask_words))
         assert mask >> count == 0
         expected = [(core, 0) for i, core in enumerate(stage.sites) if mask & (1 << i)]
         assert all(t["shapes"][0] % (ENDPOINT.size * scalars[2]) == 0 for t in tensors)
@@ -107,7 +106,7 @@ def plan(root, child, devices):
     for role in order:
         if role not in manifest:
             continue
-        stage = decode(manifest[role][child], role, child, devices)
+        stage = decode(manifest[role], role, child, devices)
         if stage is not None:
             stages.append(stage)
     return tuple(stages)
@@ -224,7 +223,7 @@ def check_replaced_input(binding, registration, ep):
     value = int(read(worker, last, "u1", (1,))[0])
     upload(worker, last.address, bytes([value ^ 1]))
     with pytest.MonkeyPatch.context() as guard:
-        guard.setattr(worker, "submit", lambda *_, **kw: pytest.fail("stale Indexer input reached submit"))
+        guard.setattr(worker, "_submit_locked", lambda *_, **kw: pytest.fail("stale Indexer input reached submit"))
         with pytest.raises(ValueError, match="generation"):
             binding.validate()
         with pytest.raises(ValueError, match="generation"):
@@ -238,6 +237,10 @@ def check_directory(raw, items):
 
 def check_qw_tables(worker, binding, counts):
     producer = binding.projection
+    half_widths = {frame.half_bytes for frame in producer.frames.values()}
+    assert len(half_widths) == 1
+    (width,) = half_widths
+    assert width in (128, 256)
     stages = {}
     for site, frame in producer.frames.items():
         if frame.rank is None:
@@ -256,12 +259,12 @@ def check_qw_tables(worker, binding, counts):
         expected = []
         for rank in range(64):
             owner, arena, offsets = stages[rank]
-            src = arena.slice(int(offsets[token]), 128)
+            src = arena.slice(int(offsets[token]), width)
             if site == owner:
-                assert src == f.endpoint("rope").slice(rank * 128, 128)
+                assert src == f.endpoint("rope").slice(rank * width, width)
             else:
                 expected.append(src)
-                counts["post_half"] += 128
+                counts["post_half"] += width
         if site != (weight.child, weight.core):
             expected.append(weight.slice(64 * token, 64))
             counts["post_weight"] += 64
@@ -274,8 +277,9 @@ def check_qw_tables(worker, binding, counts):
         counts["directory"] += target.nbytes
     consumers = {(ep.child, ep.core) for ep in binding.scan_inputs["scan_q"].values()}
     assert len(consumers) == len(producer.tables)
-    assert counts["post_half"] == 128 * (64 * len(consumers) - len(consumers & {row[0] for row in stages.values()}))
+    assert counts["post_half"] == width * (64 * len(consumers) - len(consumers & {row[0] for row in stages.values()}))
     assert counts["post_weight"] == 64 * (len(consumers) - int((weight.child, weight.core) in consumers))
+    return width
 
 
 def _audit_tables(binding):
@@ -298,8 +302,8 @@ def _audit_tables(binding):
             counts["directory"] += table.nbytes
         assert not wanted
     if hasattr(binding, "projection"):
-        check_qw_tables(worker, binding, counts)
-        assert counts["post_half"] == 974848 and counts["post_weight"] == 7616
+        width = check_qw_tables(worker, binding, counts)
+        assert counts["post_half"] == 7616 * width and counts["post_weight"] == 7616
     return dict(counts)
 
 

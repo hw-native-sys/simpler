@@ -8,18 +8,29 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
 #pragma once
-#include "deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
 #include "../../../../operators/c1_compressor/kernels/orchestration/deploy.h"
 #include "../../../../operators/k/kernels/orchestration/deploy.h"
+#include "deploy.h"
 
 namespace dsv41::c1_layer {
 inline orchestration::Tasks
-publish(orchestration::Composition &g, const ChipTaskArgs &args, const orchestration::Tasks &norm) {
-    auto c1 = paged_bindings::c1_compress(args);
-    const auto compressed = c1_compressor::deploy(g, c1->value, norm);
-    if (c1->value.scalar<unsigned>(0) != 0) return compressed;
-    auto key = paged_bindings::k_project(args);
-    return k::deploy(g, key->value, compressed);
+publish(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &norm) {
+    namespace b = paged_bindings;
+    const auto compression = b::c1_compress(root);
+    const auto main_pool = b::main_pool(root);
+    const auto &pool = main_pool->value.tensor(0).ref();
+    const uint64_t home = pool.buffer.addr + pool.start_offset;
+    const auto compressed = graph.call(
+        compression->value,
+        [&](const ChipTaskArgs &args) {
+            c1_compressor::deploy(args, home);
+        },
+        norm
+    );
+    const auto key = b::k_project(root);
+    return k::deploy(graph, key->value, compressed, true);
 }
 }  // namespace dsv41::c1_layer

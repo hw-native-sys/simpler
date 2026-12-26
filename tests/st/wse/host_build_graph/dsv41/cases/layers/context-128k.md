@@ -1,8 +1,7 @@
 # DSv4.1 whole-layer precision at 128K
 
-Run from the repository root with the WSE simulation profile and four
-aligned Devices. The tests create separate native archives for each
-context and input mode. Use a fresh output directory for each sweep.
+Run from the repository root with the 144-Core WSE simulation profile and one
+Device. The tests create separate native archives for each context and input mode. Use a fresh output directory for each sweep.
 
 ```bash
 source .venv/bin/activate
@@ -11,7 +10,7 @@ mkdir -p build
 export DSV41_LAYER_WORK="$(mktemp -d "$PWD/build/dsv41-context.XXXXXXXX")"
 suite=tests/st/wse/host_build_graph/dsv41/cases/layers/test_context_128k.py
 for test in test_standalone test_strict_chain; do
-    python -m pytest "$suite::$test" -v --platform wsesim --device 0-3 \
+    python -m pytest "$suite::$test" -v --platform wsesim --device 0 \
         --manual include --enable-chip-swimlane 1 --max-parallel 1 --pto-session-timeout 14400 --require-pto-isa || break
 done
 ```
@@ -99,9 +98,9 @@ placement. L2, L20 and L24 check the indexer. L2 and L20 also check full
 retrieval, and L20 checks its candidate pool. Each C1 layer verifies all
 80 FA fetch endpoints.
 
-With `--enable-chip-swimlane 1`, every stage must have records on all
-four Devices. The test matches the beginning and end of every scheduled
-block on all four PEs. `execution.json` records the span from the first
+With `--enable-chip-swimlane 1`, every stage must have records for its single
+Device dispatch. The test matches the beginning and end of every scheduled block
+on all four PEs. `execution.json` records the span from the first
 kernel begin to the last kernel end on the WSE host monotonic clock,
 including inter-stage gaps, with dispatch and PE kernel counts.
 The span depends on host load and is null when capture is disabled.

@@ -40,7 +40,7 @@ def deploy(  # noqa: PLR0913
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * MIB,
     config=None,
     stage_placements=None,

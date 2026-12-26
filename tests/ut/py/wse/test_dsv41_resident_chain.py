@@ -20,6 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import 
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import runner
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import deploy as chain
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import graph
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.layout import FIELDS
@@ -57,16 +58,23 @@ def test_resident_graph_checks_wo_variant_and_direct_cache_edges():
         resident_layer_graphs(doc)
 
 
+def _shifted_placement(shift):
+    cores = tuple(physical_core_id(owner) for owner in range(CORES))
+    return tuple(cores[(owner + shift) % CORES] for owner in range(CORES))
+
+
 def test_remapped_collectives_have_one_membership_per_cross_device_slot():
+    cores = tuple(physical_core_id(owner) for owner in range(CORES))
     layouts = {
-        n: {"wo_projection": tuple(tuple((n + device + 7 * i) % 30 for i in range(20)) for device in range(4))}
-        for n in (20, 24, 25)
+        n: {"wo_projection": tuple(cores[(7 * owner + n) % CORES] for owner in range(CORES))} for n in (20, 24, 25)
     }
     groups = chain._tail_groups(layouts)
     assert len({wo for wo, _ in groups.values()}) == 3
     assert {hc for _, hc in groups.values()} == {3}
     assert all(wo not in (2, 3, 4, 7) for wo, _ in groups.values())
-    layouts[25]["wo_projection"] = tuple(row[::-1] for row in layouts[20]["wo_projection"])
+    same = list(layouts[20]["wo_projection"])
+    same[0], same[1] = same[1], same[0]
+    layouts[25]["wo_projection"] = tuple(same)
     groups = chain._tail_groups(layouts)
     assert groups[25] == groups[20] != groups[24]
 
@@ -74,8 +82,10 @@ def test_remapped_collectives_have_one_membership_per_cross_device_slot():
 def test_same_layer_wo_and_hc_share_a_single_use_group():
     placements = {}
     for start, layer in enumerate((20, 24, 25), 1):
-        cores = tuple(range(start, start + 20))
-        placements[layer] = {"wo_projection": (cores,) * 4, "hc_ffn": (cores[::-1],) * 4}
+        shifted = _shifted_placement(start)
+        reordered = list(shifted)
+        reordered[0], reordered[1] = reordered[1], reordered[0]
+        placements[layer] = {"wo_projection": shifted, "hc_ffn": tuple(reordered)}
     groups = chain._tail_groups(chain._layer_placements(placements))
     assert all(wo == hc for wo, hc in groups.values())
     assert {wo for wo, _ in groups.values()} == {6, 5, 1}
@@ -83,7 +93,7 @@ def test_same_layer_wo_and_hc_share_a_single_use_group():
 
 def test_reject_excess_group_memberships_before_preparing_layers():
     placements = {
-        n: {stage: (tuple(range(i, i + 20)),) * 4 for stage, i in (("wo_projection", j), ("hc_ffn", j + 3))}
+        n: {"wo_projection": _shifted_placement(j), "hc_ffn": _shifted_placement(j + 3)}
         for j, n in enumerate((20, 24, 25), start=1)
     }
     worker = Mock()
@@ -146,7 +156,10 @@ def test_activation_handoff_requires_original_combine():
     batch = object()
     combine = Mock(batch=batch)
     combine.outputs = {
-        name: tuple(Endpoint(Mock(nbytes=FIELDS[name][1]), FIELDS[name][1], r % 4, r // 4, r % 4) for r in range(80))
+        name: tuple(
+            Endpoint(Mock(nbytes=FIELDS[name][1]), FIELDS[name][1], 0, physical_core_id(interleaved_owner(r)), 0)
+            for r in range(80)
+        )
         for name in ("x", "pre_mix")
     }
     previous = SimpleNamespace(batch=batch, stages={"combine": combine}, outputs=dict(combine.outputs))
@@ -165,9 +178,7 @@ def test_activation_handoff_requires_original_combine():
 
 def test_pending_candidates_are_batch_local():
     batch = SimpleNamespace(worker=object())
-    scan = Mock(
-        spec=retrieval.Deployment, batch=batch, device_ids=tuple(range(4)), outputs={"cand_pool": {0: object()}}
-    )
+    scan = Mock(spec=retrieval.Deployment, batch=batch, device_ids=(0,), outputs={"cand_pool": {0: object()}})
     scan.candidate_cache = {}
     scan.frames = {(t, 0): SimpleNamespace(visible=1017 + t) for t in range(8)}
     scan.signature = scan._signature()
@@ -187,14 +198,14 @@ def test_pending_candidates_are_batch_local():
 
 @pytest.mark.parametrize("failure", [None, "submit", "wait", "unconfirmed"])
 def test_shared_fence(monkeypatch, failure):
-    worker, batch, orch, run = Mock(), Mock(), Mock(), Mock()
-    tasks, handle = tuple(object() for _ in range(4)), object()
+    worker, batch, run = Mock(), Mock(), Mock()
+    tasks, handle = (object(),), object()
     producer = Mock()
     layers = {20: producer, 24: Mock(), 25: Mock()}
     producer.config_for.return_value = producer.config
     for layer in layers.values():
         layer.stages = {"attention": Mock(), "combine": Mock()}
-    binding = chain.Binding(worker, tuple(range(4)), layers)
+    binding = chain.Binding(worker, (0,), layers)
     binding.batch = batch
     binding.calls.keep(handle)
     events = []
@@ -209,9 +220,11 @@ def test_shared_fence(monkeypatch, failure):
         held = storage.Reservation(worker, (span,), publications=1)
         publications.append(Mock(held=held))
 
-    def launch(root):
+    def launch(h, args, config, *, before_submit=None):
         events.append("launch")
-        root(orch, None, None)
+        assert (h, args, config) == (handle, tasks[0], producer.config)
+        if before_submit is not None:
+            before_submit()
         if failure == "submit":
             raise RuntimeError("submit")
         return run
@@ -246,4 +259,4 @@ def test_shared_fence(monkeypatch, failure):
             publication.seal.assert_called_once_with()
         chain.cache_producers.finish_updates.assert_called_once_with(cache, run)
     assert events == (["launch"] if failure == "submit" else ["launch", "wait"])
-    orch.submit_next_level_group.assert_called_once_with(handle, tasks, producer.config, workers=list(range(4)))
+    batch.launch.assert_called_once()

@@ -21,6 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common import fixed_global_regions as storage
 from ...common import indexer_exchange, indexer_runtime
 from ...common.host_binding import resident_dependencies
+from ...common.topology import CORES, device_id, physical_core_id, placement_override
 from .kernels.orchestration import deploy
 from .kernels.orchestration.deploy import index_key_arguments
 from .kernels.orchestration.latent_binding import validate_latent_k64, validate_latent_source
@@ -76,14 +77,16 @@ def prepare(
     inputs,
     *,
     memories=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     workspace_offset=0x10000,
     live_endpoints=(),
     placement=None,
     producer=(),
 ):
     """Prepare a standalone program. External completions precede the exclusive SRAM batch."""
-    devices = tuple(device_ids)
+    devices = (device_id(worker, device_ids),)
+    placement = placement_override(placement)
+    physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
     if "prefix_rows" in inputs:
         raise ValueError("pending K prefixes require a producer in the same native graph")
     if inputs.get("latent_k64") is not None:
@@ -139,6 +142,8 @@ def prepare(
             operands=(indexer_exchange.operand(batch, e) for e in (*binding.frames, *binding.fields.values())),
             dependencies=binding.input_dependencies,
             children=tuple(sorted(workers)),
+            core_ids=(*physical, *binding.cores),
+            exchanges=(fixture, binding.delivery, binding.writeback),
         )
     return binding
 

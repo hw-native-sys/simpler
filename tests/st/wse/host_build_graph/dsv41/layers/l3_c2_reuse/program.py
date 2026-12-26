@@ -11,11 +11,11 @@
 
 from pathlib import Path
 
-from simpler.task_interface import ChipCallable
 from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.topology import device_id
 from ...operators.mla_prolog import program as mla
 from ...operators.sparse_attn import program as attention
 from ..l0_swa.kernels.orchestration.deploy import output_bindings
@@ -54,14 +54,7 @@ def compile_layer(binding, source, *, children=None):
         build_dir=str(header.parent),
         extra_include_dirs=[str(header.parent), str(front.parent)],
     )
-    return ChipCallable.build(
-        platform=descriptor.platform,
-        signature=abi.signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=children,
-    )
+    return abi.build_callable(binary, children, platform=descriptor.platform)
 
 
 def register_layer(binding, tasks, source, *, children=None):
@@ -89,12 +82,10 @@ def submit_reuse(binding, tasks, handle, *, observe_dispatch=False):
     else:
         fa.validate()
     binding.bindings.require_live(batch, tasks)
+    binding.bindings.require_callable(handle)
     config = binding.config_for("layer")
 
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, tasks, config, workers=list(range(4)))
-
-    run = batch.launch(root)
+    run = batch.launch(handle, tasks[0], config)
     binding.complete(run, registrations=(handle,), retry_timeout=True)
     output_bindings(binding, observe_dispatch=observe_dispatch)
 
@@ -105,13 +96,14 @@ def deploy(
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * 1024 * 1024,
     config=None,
     stage_placements=None,
     pto_isa_root=None,
 ):
     values = vars(inputs) if not isinstance(inputs, dict) else inputs
+    device_ids = (device_id(worker, device_ids),)
     native = planner.predecessor(worker, values, device_ids)
     binding = create_binding(
         worker,

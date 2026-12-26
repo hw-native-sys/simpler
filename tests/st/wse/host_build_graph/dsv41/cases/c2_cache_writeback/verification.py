@@ -93,7 +93,7 @@ def _check_probe(plan, stage, probe, batch):
     records = stage.outputs["records"]
     by_site = {site: rank for rank, site in plan.cache.index["split_k"]["owner_placement"].items()}
     prefix = "next_" if batch else ""
-    key = plan.bindings.records[prefix + "key"][0]
+    key = plan.bindings.records[prefix + "key"]
     assert key["scalars"][6] == int(bool(stage.targets))
     assert len(key["tensors"]) == (40 if stage.targets else 16)
     if plan.scan is not None:
@@ -128,7 +128,7 @@ def _check_probe(plan, stage, probe, batch):
         assert task.scalar(10) == sum(1 << k for child, k in probe.writers if child == c and (child, k) not in remote)
         assert task.scalar(11) == (probe.result.core if probe.result.child == c else 30)
         assert task.tensor_count() == 4 * int(task.scalar(9)).bit_count() + 2 * int(task.scalar(11) != 30)
-        tensors = plan.bindings.records[prefix + "probe"][c]["tensors"]
+        tensors = plan.bindings.records[prefix + "probe"]["tensors"]
         slot = 0
         for core in range(30):
             if task.scalar(9) & (1 << core):
@@ -142,7 +142,7 @@ def _check_probe(plan, stage, probe, batch):
 
 def _handoff(plan, stage, batch, ledger):
     worker, devices = plan.batch.worker, plan.cache.devices
-    key_args = plan.bindings.records["next_key" if batch else "key"][0]
+    key_args = plan.bindings.records["next_key" if batch else "key"]
     fields = stage.outputs["input_k64"]
     observations = []
     for rank, ep in enumerate(fields):
@@ -282,9 +282,8 @@ def _sync(path, plan, lookup):
     assert actual.keys() == lookup.keys()
     for (device, tid), (kernel, count) in lookup.items():
         assert len(actual[device, tid]) == count * 4
-        child = plan.cache.devices.index(device)
         if kernel in (60, 61):
-            cores = [plan.compressor.placement[r][1] for r in plan.compressor.ranks[child]]
+            cores = [core for _, core in plan.compressor.placement]
         elif kernel == 132:
             cores = plan.keys[0].cores
         elif kernel == 62:

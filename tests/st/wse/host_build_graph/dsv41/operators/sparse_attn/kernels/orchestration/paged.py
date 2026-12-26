@@ -18,6 +18,7 @@ from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots
 from .....common.deployment import FA_GROUPS, allocate_frames
 from .....common.peer_binding import prepare_sram_peers
+from .....common.topology import REGION_CORES, physical_core_id
 from .deploy import compact_rows
 from .layout import GATHERED_O, MASK_BYTES, PAIR_BYTES, PARTIAL_O, SINK_BYTES, WORKSPACE_BYTES
 
@@ -34,9 +35,9 @@ class PagedFields:
     source: object = None
 
 
-def _assign(token, selection, count, page_sites, row, *, fixed):
+def _assign(token, selection, count, page_sites, row, *, fixed, child=None):
     """Give distinct nonempty cache segments to available selection sources, keeping each half's output fixed."""
-    child = token // 2
+    child = token // 2 if child is None else child
     if any(site[0] != child for site in selection):
         raise ValueError("a paged reader requires local Device Scan completion")
     cores = list(row)
@@ -70,23 +71,24 @@ def _sources(batch, front, devices, name, shape, dtype):
     sources = {}
     for group in FA_GROUPS:
         for owner in group:
-            child, core = divmod(owner, 30)
-            source = descriptor["operands"][child][core]
+            core = physical_core_id(owner, front.get("physical_cores"))
+            panel = owner // 30
+            source = descriptor["operands"][panel][core]
             endpoint = front.outputs[name][owner]
             if (
-                (source.child, source.core, source.device) != (child, core, devices[child])
-                or (endpoint.child, endpoint.core, endpoint.device_id) != (child, core, devices[child])
+                (source.child, source.core, source.device) != (0, core, devices[0])
+                or (endpoint.child, endpoint.core, endpoint.device_id) != (0, core, devices[0])
                 or source.base != endpoint.address.base
                 or source.nbytes != endpoint.nbytes
                 or not source.contiguous
                 or tuple(source.tensor.shapes) != shape
                 or source.tensor.dtype != dtype.value
-                or source.tensor != descriptor["windows"][child][core]
+                or source.tensor != descriptor["windows"][panel][core]
             ):
                 raise ValueError(f"invalid completed {name} replica")
             # This is the actual in-graph writer, not a second borrowed input.
             batch.indirect_input(source)
-            sources[child, core] = source
+            sources[0, core] = source
     return sources
 
 
@@ -112,11 +114,12 @@ def _plan(batch, inputs, devices, cores):
     visible = np.asarray(inputs["visible"])
     if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
         raise ValueError("Window slots must be -1 or row indices in the producer's 256 records")
-    rows, sizes = [[] for _ in devices], [[] for _ in devices]
-    roles = [0] * len(devices)
+    rows, sizes = [[] for _ in cores], [[] for _ in cores]
+    roles = [0] * len(cores)
     plans = {}
     for t in range(8):
-        child = t // 2
+        panel = t // 2
+        child = 0
         selection = scan.selection[t]
         f = scan.frames[t, 0]
         if set(selection) != {f.merge, f.root} or any(
@@ -126,26 +129,25 @@ def _plan(batch, inputs, devices, cores):
         cache_slots(table, slots, 0, f.visible)
         first = 10 * (t % 2)
         assigned, roots, primary = _assign(
-            t, selection, f.count, sites, cores[child][first : first + 10], fixed=inputs["fixed_receivers"]
+            t, selection, f.count, sites, cores[panel][first : first + 10], fixed=inputs["fixed_receivers"], child=child
         )
-        rows[child].extend(assigned)
+        rows[panel].extend(assigned)
         for h in (0, 1):
             root = roots[h]
-            roles[child] |= root << (20 + 3 * (2 * (t % 2) + h))
-            group = FA_GROUPS[2 * t + h]
+            roles[panel] |= root << (20 + 3 * (2 * (t % 2) + h))
+            group = tuple((0, physical_core_id(o, front.get("physical_cores"))) for o in FA_GROUPS[2 * t + h])
             for lane in range(5):
                 key = t, h, lane
                 core = assigned[5 * h + lane]
                 site = child, core
-                owner = 30 * child + core
-                query = q[site] if owner in group else q[divmod(group[0], 30)]
+                query = q[site] if site in group else q[group[0]]
                 start = 128 * (lane - 1) if lane else 0
                 count = max(0, min(128, f.count - start)) if lane else 128
                 reader = primary.get(lane) == h
                 if lane and count:
-                    roles[child] |= 1 << (first + 5 * h + lane)
+                    roles[panel] |= 1 << (first + 5 * h + lane)
                     if reader:
-                        roles[child] |= h << (32 + 4 * (t % 2) + lane - 1)
+                        roles[panel] |= h << (32 + 4 * (t % 2) + lane - 1)
                 remote = lane == 0 and site not in window
                 slots_in_lane, unique = _window(visible[t].astype("<i4"), remote) if lane == 0 else (None, ())
                 local_id = reader and site in selection
@@ -162,14 +164,14 @@ def _plan(batch, inputs, devices, cores):
                 words = (f.visible + 127) // 128 if reader else 0
                 extra = (WORKSPACE_BYTES if lane == root else GATHERED_O) + SINK_BYTES + MASK_BYTES
                 size = extra + (512 + 4 * len(unique) if not lane else PAIR_BYTES if reader else 0)
-                sizes[child].append(size)
+                sizes[panel].append(size)
                 plans[key] = dict(
                     size=size,
                     root=root,
                     extra=extra,
                     query=query.tensor,
                     metadata=(1, 1, 2, words, slots, count, role, len(unique)),
-                    window=window.get(site, window[divmod(group[0], 30)]).tensor if not lane else None,
+                    window=window.get(site, window[group[0]]).tensor if not lane else None,
                     visible=slots_in_lane,
                     unique=unique,
                     source=selection[site if local_id else f.root] if reader else None,
@@ -194,21 +196,58 @@ def _pages(batch, memory, cleanup, plan, child, core, table, pages, initialized)
     return page_view.tensor
 
 
-def fields(batch, inputs, devices, cores, memories, workspace, initialized):
+def allocate_fields(batch, memories, rows, sizes, roles, *, publish=False):
+    if len(memories) != 1:
+        raise ValueError("paged attention requires one Device memory view")
+    check_groups(rows, roles, publish=publish)
+    flat, cleanup = allocate_frames(
+        batch, tuple(k for row in rows for k in row), tuple(n for row in sizes for n in row)
+    )
+    return tuple(flat[i : i + 20] for i in range(0, 80, 20)), cleanup
+
+
+def check_groups(rows, roles, *, publish=False):
+    """Count the K134 Groups that share the cross-region pool in this Task."""
+    capacity = 8
+    all_regions = {core // REGION_CORES for row in rows for core in row}
+    crossing_pairs = {}
+    crossing_heads = {}
+    for panel, (row, mask) in enumerate(zip(rows, roles, strict=True)):
+        for head in range(4):
+            start = 5 * head
+            regions = {row[i] // REGION_CORES for i in range(start, start + 5)}
+            if len(regions) > 1:
+                crossing_heads[4 * panel + head] = sorted(regions)
+        for token in range(2):
+            start = 10 * token
+            regions = {row[i] // REGION_CORES for i in range(start, start + 10) if mask & (1 << i)}
+            if len(regions) > 1:
+                crossing_pairs[2 * panel + token] = sorted(regions)
+    required = len(crossing_pairs) + len(crossing_heads) + int(publish and len(all_regions) > 1)
+    if required > capacity:
+        raise ValueError(
+            f"K134 needs {required} cross-region Group slots, capacity {capacity}. "
+            f"Head regions: {crossing_heads}. Token pair regions: {crossing_pairs}. "
+            f"Attention Group regions: {sorted(all_regions)}"
+        )
+
+
+def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, publish=False):
     sink = np.asarray(inputs["sink"], "<f4")
     if sink.shape != (64,):
         raise ValueError("paged attention requires a sink per head")
     plans, rows, sizes, roles = _plan(batch, inputs, devices, cores)
-    frames, cleanup = allocate_frames(batch, memories, rows, sizes)
+    frames, cleanup = allocate_fields(batch, memories, rows, sizes, roles, publish=publish)
     workspaces = {}
     for t, h, lane in plans:
-        child, local = t // 2, 10 * (t % 2) + 5 * h + lane
-        workspaces[t, h, lane] = frames[child][local]
+        panel, local = t // 2, 10 * (t % 2) + 5 * h + lane
+        workspaces[t, h, lane] = frames[panel][local]
     main = inputs["main_cache"]
     for (t, h, lane), plan in plans.items():
-        child, local = t // 2, 10 * (t % 2) + 5 * h + lane
+        panel, local = t // 2, 10 * (t % 2) + 5 * h + lane
+        child = 0
         address = workspaces[t, h, lane]
-        core = rows[child][local]
+        core = rows[panel][local]
 
         def field(offset, shape, dtype=DataType.UINT8):
             start = address + offset
@@ -245,7 +284,7 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized):
             other.tensor((320 * count,), DataType.UINT8),
             address=other,
             child=child,
-            core=rows[child][10 * (t % 2) + 5 * (1 - h) + lane],
+            core=rows[panel][10 * (t % 2) + 5 * (1 - h) + lane],
         )
         # The partial-output interval is already a runtime write, including this earlier receive phase.
         directory = field(extra, (PAIR_BYTES,))

@@ -15,13 +15,13 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import fixed_global_regions as storage
-from ...common.deployment import CORE_LIST_WORDS
 from ...common.host_binding import encode_bf16, preparation
+from ...common.topology import CORES, device_id, placement_override
 from .kernels.orchestration import deploy
 
 
@@ -35,28 +35,29 @@ class Compiler(KernelCompiler):
 
 @dataclass
 class Program:
-    cores: tuple
-    orchestration: bytes
+    platform: str
+    source: Path
+    build_dir: Path
+    children: tuple
 
-    def register(self, worker, counts):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=SIGNATURE(count),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=CHILDREN(self.cores),
-                )
-            )
-            for count in sorted(set(counts))
-        }
+    def register_device(self, binding, build_dir=None):
+        chip = ChipCallable.build(
+            platform=self.platform,
+            signature=[D.IN, D.INOUT, D.IN, D.IN] * CORES + [D.SCALAR] * 15,
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=KernelCompiler(self.platform).compile_orchestration(
+                "host_build_graph", str(self.source), build_dir=str(build_dir or self.build_dir)
+            ),
+            children=self.children,
+        )
+        return binding.batch.worker.register(chip)
 
 
 @dataclass(frozen=True)
 class Binding:
     batch: object
-    arguments: tuple
+    root_args: TaskArgs
     fields: dict
     placement: tuple
     images: tuple
@@ -67,16 +68,14 @@ class Binding:
         worker = self.batch.worker
         for image in self.images:
             image.require(worker, 0)
-        if tuple(storage.arguments(args) for args in self.arguments) != self.original:
+        if storage.arguments(self.root_args) != self.original:
             raise ValueError("LM operands changed after preparation")
-
-        def root(orch, _args, _config):
-            orch.submit_next_level_group(handles[30], list(self.arguments), config, workers=list(range(4)))
-
-        return self.batch.launch(root)
+        return self.batch.launch(handles, self.root_args, config)
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None):
+def prepare(worker, inputs, *, device_ids=None, placement=None):
+    device_ids = (device_id(worker, device_ids),)
+    placement = placement_override(placement)
     memories, sites = deploy.positions(worker, device_ids, placement)
     source = deploy.weight_source(worker, inputs, sites)
     if np.asarray(inputs["x"]).shape != (8, deploy.HIDDEN):
@@ -104,8 +103,7 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None):
         with preparation(worker, None, source) as batch:
             pending.pop_all()
             fields, arguments, images = deploy.prepare(batch, memories, sites, x, payloads, source)
-            original = tuple(storage.arguments(args) for args in arguments)
-    return Binding(batch, arguments, fields, sites, images, original)
+    return Binding(batch, arguments, fields, sites, images, storage.arguments(arguments))
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -125,16 +123,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
             ),
         )
     )
-    return Program(
-        tuple(binaries),
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=str(build_dir)
-        ),
-    )
-
-
-def SIGNATURE(count):
-    return [d for _ in range(count) for d in (D.IN, D.INOUT, D.IN, D.IN)] + [D.SCALAR] * (2 + CORE_LIST_WORDS)
+    return Program(platform, root / "orchestration/orchestration.cpp", Path(build_dir), tuple(CHILDREN(binaries)))
 
 
 def CHILDREN(cores):

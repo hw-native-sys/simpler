@@ -52,12 +52,12 @@ def region(name, address, size):
 
 def global_region(name, memories, devices, offset, size):
     """Normalize a domain-relative offset against the participating home mappings."""
-    if len(memories) not in (1, 4) or len(set(devices)) != len(memories) or len({d // 4 for d in devices}) != 1:
-        raise ValueError("expected one Device or four distinct Devices sharing one GM domain")
+    if len(memories) != 1 or len(devices) != 1:
+        raise ValueError("DSv4.1 fixed GM regions require one Device")
     starts = []
     for memory, device in zip(memories, devices, strict=True):
         if memory.get_base_addr(coreid=0).identity != memory.get_base_addr(coreid=0, deviceid=device).identity:
-            raise ValueError("pool physical Device differs from its Worker child")
+            raise ValueError("pool physical Device differs from the selected Device")
         home = memory.get_base_addr(memory="global")
         if type(offset) is not int or offset < 0 or offset > home.nbytes - size:
             raise ValueError(f"{name} exceeds a selected home GM window")

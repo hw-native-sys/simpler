@@ -18,13 +18,12 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from .....common import compressor_binding, host_binding
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots, main_updates
-from .....common.deployment import pack_core_list, require_die
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
-BLOCKS = 20
-SCALARS = 23
+BLOCKS = 80
+SCALARS = 5 + host_binding.core_words(BLOCKS)
 
 
 def inputs_for_batches(inputs):
@@ -39,46 +38,11 @@ def inputs_for_batches(inputs):
     return L.CACHE if "main_cache" in inputs else L.PROJECT, (source,)
 
 
-def _arguments(plan, operands, targets, group):
-    rows = [pack_core_list(plan.placement[r][1] for r in row) for row in plan.ranks]
-    result = []
-    for child, ranks in enumerate(plan.ranks):
-        task = TaskArgs()
-        packed = [0, 0, 0]
-        for i, rank in enumerate(ranks):
-            packed[i // 9] |= rank << (7 * (i % 9))
-            task.add_tensor(plan.frames[rank].slice(0, plan.layouts[rank].workspace).tensor(), TensorArgType.INOUT)
-            task.add_tensor(operands[0, rank], TensorArgType.INPUT)
-        if plan.batches == 2:
-            for rank in ranks:
-                task.add_tensor(operands[1, rank], TensorArgType.INPUT)
-        if targets and child == 0:
-            for i, rank in enumerate(ranks):
-                row = plan.layouts[rank].row
-                if row != L.MISSING:
-                    packed[2] |= 1 << (16 + i)
-                    task.add_tensor(targets[row].tensor, TensorArgType.INOUT)
-            task.add_tensor(plan.cache["pool"]["home_tensors"][child], TensorArgType.INOUT)
-        for value in (
-            child,
-            group,
-            plan.mode,
-            plan.batches,
-            *plan.device_ids,
-            *(v for row in rows for v in row),
-            *packed,
-        ):
-            task.add_scalar(value)
-        result.append(task)
-    return tuple(result)
-
-
 @dataclass
 class Binding:
     batch: object
     device_ids: tuple
     placement: tuple
-    ranks: tuple
     mode: int
     batches: int
     layouts: tuple
@@ -90,7 +54,7 @@ class Binding:
     pool_updates: tuple
     publications: tuple
     fields: dict = field(default_factory=dict)
-    arguments: tuple = ()
+    arguments: object = None
     writes: tuple = ()
     image: object = None
     metadata: dict = field(default_factory=dict)
@@ -106,7 +70,6 @@ class Binding:
             self.batch,
             self.device_ids,
             self.placement,
-            self.ranks,
             self.mode,
             self.batches,
             self.frames,
@@ -118,7 +81,7 @@ class Binding:
             homes,
             self.pool_updates,
             tuple(self.fields.items()),
-            tuple(storage.arguments(a) for a in self.arguments),
+            storage.arguments(self.arguments),
             self.writes,
             self.image,
         )
@@ -223,26 +186,59 @@ def _bind(plan, sources, weight, gamma, rotation, slots, targets):
     return operands, fixed
 
 
+def arguments(binding, workspaces, operands, targets, group, *, standalone):
+    args = TaskArgs()
+    for rank, workspace in enumerate(workspaces):
+        args.add_tensor(workspace, TensorArgType.INOUT)
+        args.add_tensor(operands[0, rank], TensorArgType.INPUT)
+    if binding.batches == 2:
+        for rank in range(BLOCKS):
+            args.add_tensor(operands[1, rank], TensorArgType.INPUT)
+    prefixes = {rank: row for row, rank in enumerate(binding.roots)} if targets else {}
+    for rank in sorted(prefixes):
+        args.add_tensor(targets[prefixes[rank]].tensor, TensorArgType.INOUT)
+    if standalone and binding.cache is not None:
+        (home,) = binding.cache["pool"]["home_tensors"]
+        args.add_tensor(home, TensorArgType.INOUT)
+
+    writers = sum(1 << rank for rank in prefixes)
+    cores = tuple(core for _, core in binding.placement)
+    if standalone:
+        compressor_binding.retain_standalone_inputs(binding, args, operands)
+    for scalar in (
+        group,
+        binding.mode,
+        binding.batches,
+        writers & ((1 << 64) - 1),
+        writers >> 64,
+        *host_binding.physical_core_words(cores),
+    ):
+        args.add_scalar(scalar)
+    if standalone:
+        host_binding.validate_root_budget(args, physical_windows=cores)
+    return args
+
+
 def prepare(
     batch,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     placement=None,
     targets=(),
     group_id=3,
     arena_offset=None,
     binding_type=Binding,
+    standalone=False,
 ):
     """Plan every operand in the caller's batch before its first upload."""
-    worker, devices = batch.worker, tuple(device_ids)
-    memories = require_die(worker, devices)
+    worker = batch.worker
     mode, sources = inputs_for_batches(inputs)
     count = len(sources)
     if type(group_id) is not int or not 0 <= group_id < 8 or (mode == L.CACHE) != bool(targets):
         raise ValueError("C1 cache writes require the actual local K prefixes and a valid Group")
     members = tuple(inputs.get("members", range(80)))
-    sites, ranks = compressor_binding.positions(members, placement)
+    devices, memories, sites = compressor_binding.deployment_sites(worker, device_ids, placement, members)
     bindings = tuple(compressor_binding.activation(src, worker, batch) for src in sources)
     publications = tuple(src["publication"] for src in sources if isinstance(src, dict))
     if publications:
@@ -279,7 +275,6 @@ def prepare(
         memories,
         devices,
         sites,
-        ranks,
         [f.size for f in layouts],
         batch if arena_offset is None else None,
         arena_offset,
@@ -289,7 +284,6 @@ def prepare(
         batch,
         devices,
         sites,
-        ranks,
         mode,
         count,
         tuple(layouts),
@@ -302,7 +296,8 @@ def prepare(
         publications,
     )
     operands, static = _bind(result, sources, weight, gamma, rotation, slots, targets)
-    result.arguments = _arguments(result, operands, targets, group_id)
+    frames = tuple(frame.slice(0, layout.workspace).tensor() for frame, layout in zip(frames, layouts, strict=True))
+    result.arguments = arguments(result, frames, operands, targets, group_id, standalone=standalone)
     result.image = storage.Image(worker, static, batch=batch)
     storage.activate_batch(batch, (result.image,))
     result.original = result._signature()

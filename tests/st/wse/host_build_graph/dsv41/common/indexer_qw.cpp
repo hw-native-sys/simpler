@@ -9,17 +9,18 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "indexer_qw.h"
-#include "indexer_runtime.h"
+#include "orchestration/native_arguments.h"
+#include "bindings.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::indexer::RootWindows};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
+
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
-    indexer::validate(root);
     orchestration::Composition graph;
-    auto w = index_bindings::idx_weights(root);
-    auto qb = index_bindings::idx_qb(root);
-    auto post = index_bindings::idx_post(root);
+    auto w = native_bindings::idx_weights(root);
+    auto qb = native_bindings::idx_qblock(root);
+    auto post = native_bindings::idx_postblock(root);
     index_qw::deploy(graph, w->value, qb->value, post->value);
 }

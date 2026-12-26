@@ -6,121 +6,47 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-
-"""Whole original cases; all operator math runs through native public entries."""
+"""Check Window Cache on one Device."""
 
 import json
 
-import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.cases.mla_prolog.audit import submitted
+from tests.st.wse.host_build_graph.dsv41.cases.window_cache import application, golden
 from tests.st.wse.host_build_graph.dsv41.operators.window_cache import program
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
-
-from . import application
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
-SHAPES = {"window": ((256, 544), "u1")}
 
 
 @pytest.mark.parametrize("case", application.cases)
-def test_window_cache(request, case, tmp_path, native_profile, st_platform, st_device_ids):
-    built = program.build(st_platform, build_dir=tmp_path / "cache")
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
-    try:
-        handle = worker.register(built)
+def test_window_cache(case, tmp_path, st_platform, st_device_ids, monkeypatch):
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    inputs = golden.make_inputs(case)
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
+        binding = program.prepare(worker, inputs)
+        handle = worker.register(program.build(st_platform, build_dir=tmp_path / "build"))
         config = CallConfig()
-        config.enable_chip_swimlane = requested_chip_level(request)
-        config.output_prefix = str(tmp_path / "trace")
-        all_values = {}
-        checks = set()
-
-        def observe(mode, binding):
-            for child in range(4):
-                args = program.arguments(binding, child)
-                assert args.tensor_count() == 92
-                assert args.tensor_count() + args.scalar_count() == built.sig_count
-                if mode == "resident":
-                    for operand, start in (("kv_sum", 28), ("rotation", 36)):
-                        for rank, source in enumerate(binding["inputs"][child][operand]):
-                            tensor = args.tensor(start + rank)
-                            assert tensor.buffer.body == source.buffer.body
-                            assert tensor.byte_offset == source.byte_offset
-            for iteration in range(2):
-                config.output_prefix = str(tmp_path / "trace" / mode / str(iteration))
-                with submitted("cache", binding):
-                    program.launch(worker, handle, binding, config).wait(timeout=1800)
-
-                values = {
-                    name: {
-                        rank: read(worker, endpoint, dtype, shape)
-                        for rank, endpoint in binding.output_endpoints[name].items()
-                    }
-                    for name, (shape, dtype) in SHAPES.items()
-                }
-                if all_values:
-                    for name, owners in values.items():
-                        for rank, value in owners.items():
-                            assert np.array_equal(value, all_values[name][rank])
-                all_values.update(values)
-            return values
-
-        def run(inputs):
-            with pytest.raises(ValueError, match=r"cache kv_sum shape must be \(8, 512\)"):
-                program.prepare(worker, dict(inputs, kv=None), device_ids=st_device_ids)
-            host = program.prepare(worker, inputs, device_ids=st_device_ids)
-            observe("host", host)
-            sources = host.input_endpoints
-            resident = program.prepare(
-                worker,
-                inputs,
-                device_ids=st_device_ids,
-                upstream=host,
-                resident={name: dict(endpoints=sources[name]) for name in ("kv_sum", "rotation")},
-            )
-            for name in ("kv_sum", "rotation"):
-                assert resident.input_endpoints[name] == sources[name]
-            return observe("resident", resident)
-
-        def compare(actual, expected=None, *, final_check=None, atol=0, rtol=0, max_nrms=None):
-            if final_check is not None:
-                checks.add(final_check)
-                return
-            values = np.stack([actual[rank] for rank in sorted(actual)])
-            assert values.shape == expected.shape
-            assert values.dtype == expected.dtype
-            if max_nrms is None and atol == 0 and rtol == 0:
-                assert np.array_equal(values, expected)
-                return
-            for value, reference in zip(values, expected, strict=True):
-                delta = value.astype("f8") - reference
-                assert np.isfinite(delta).all()
-                assert np.all(np.abs(delta) <= atol + rtol * np.abs(reference))
-                if max_nrms is not None:
-                    distance = np.linalg.norm(delta)
-                    reference_norm = np.linalg.norm(reference.astype("f8"))
-                    assert distance <= max_nrms * reference_norm
-
-        application.example(case, run, compare)
-        for check in checks:
-            errors, count = application.final_checks[check](case, all_values)
-            assert count > 0 and not errors, "\n".join(errors)
-        (tmp_path / "validation.json").write_text(
-            json.dumps(dict(case=case, repetitions=2, modes=["host", "resident"], checks=sorted(checks)), indent=2)
-        )
-    finally:
-        worker.close()
+        config.enable_dep_gen = True
+        config.output_prefix = str(tmp_path / "capture")
+        binding["batch"].wait(program.launch(worker, handle, binding, config), timeout=180)
+        views = {
+            "window": {
+                rank: read(worker, endpoint, "u1", (256, 544))
+                for rank, endpoint in binding.output_endpoints["window"].items()
+            }
+        }
+        errors, checked = golden.check_precision(case, views)
+        assert checked > 0 and not errors, "\n".join(errors)
+        calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
+        assert {job["task"] for row in calendar["cores"] for job in row} == {0, 1}
+        assert sum(bool(row) for row in calendar["cores"]) == 120
+        binding["batch"].close()

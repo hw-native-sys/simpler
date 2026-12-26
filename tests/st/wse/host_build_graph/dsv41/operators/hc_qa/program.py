@@ -17,15 +17,14 @@ from simpler.task_interface import ChipCallable, CoreCallable, Tensor
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
-from ...common.host_binding import encode_bf16, preparation
+from ...common.host_binding import encode_bf16, invocation_args, preparation
+from ...common.topology import device_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments, bind_resident_inputs, resident_endpoints
 from .kernels.orchestration.norm import launch as launch_norm
 from .kernels.orchestration.norm import resident_norm
 
-GROUP_ID_SCALAR = 7 + 4 * CORE_LIST_WORDS
-SCALARS = GROUP_ID_SCALAR + 1
+_ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
 
 
 def encode_inputs(inputs, *, pending_x=False):
@@ -71,19 +70,19 @@ def encode_inputs(inputs, *, pending_x=False):
     return encoded
 
 
-def prepare(worker, inputs, *, batch=None, device_ids=(0, 1, 2, 3), cores=None, rms_epsilon=1e-6, group_id=0):
+def prepare(worker, inputs, *, batch=None, device_ids=None, cores=None, rms_epsilon=1e-6, group_id=0):
+    device = device_id(worker, device_ids)
+    cores = placement_override(cores)
     encoded = encode_inputs(inputs)
     _, deps = bind_resident_inputs(encoded)
     with preparation(worker, batch) as active:
         binding = deployment.prepare(
-            active, encoded, device_ids=device_ids, cores=cores, rms_epsilon=rms_epsilon, group_id=group_id
+            active, encoded, device_ids=device, cores=cores, rms_epsilon=rms_epsilon, group_id=group_id
         )
         binding["dependencies"] = deps
+        if batch is None:
+            binding["root_args"] = (invocation_args(arguments(binding), deps),)
         return binding
-
-
-def signature():
-    return [D.INOUT] * 20 + [D.IN] * 60 + [D.SCALAR] * SCALARS
 
 
 def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -116,48 +115,40 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     return children
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
-    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+def _signature(mask):
+    if type(mask) is not int or mask not in range(4):
+        raise ValueError("invalid HC QA resident mask")
+    return [D.INOUT] * 80 + [D.IN] * (80 + 80 * mask.bit_count()) + [D.SCALAR] * 13
+
+
+def build(binding=None, *, platform="wsesim", build_dir, pto_isa_root=None):
+    Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
-        signature=signature(),
+        platform=platform,
+        signature=_signature(binding["mask"] if binding is not None else 0),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=compiled_children,
+        binary=KernelCompiler(platform).compile_orchestration(
+            "host_build_graph", str(_ORCHESTRATION), build_dir=build_dir
+        ),
+        children=children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
     )
 
 
-def invoke(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch prepared native operands inside the caller's Host graph."""
-    calls = []
-    for child in range(4):
-        args = arguments(binding, child)
-        for dependency in dependencies:
-            args.add_dep(dependency)
-        calls.append(args)
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
-
-
 def launch(worker, handle, binding, config):
-    return launch_norm(worker, binding, lambda orch, _args, _config: invoke(orch, handle, binding, config))
-
-
-def register(worker, platform="wsesim", **kwargs):
-    return worker.register(build(platform, **kwargs))
+    args = binding["root_args"][0]
+    expected = _signature(binding["mask"])
+    if args.scalar_count() != 13 or args.scalar(2) != binding["mask"] or args.tensor_count() + 13 != len(expected):
+        raise ValueError("HC QA signature does not match resident inputs")
+    return launch_norm(worker, binding, handle, args=args, config=config)
 
 
 __all__ = [
-    "invoke",
     "encode_inputs",
     "prepare",
     "arguments",
-    "signature",
     "children",
-    "build",
     "launch",
-    "register",
     "bind_resident_inputs",
     "resident_endpoints",
     "resident_norm",

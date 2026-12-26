@@ -9,23 +9,25 @@
 
 """Checks for the DSV4.1 Scan and attention ABI, placement constraints and consumer lifetimes."""
 
-import json
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pytest
-from simpler.task_interface import DataType
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import DataType, TaskArgs
+from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.edge_placement import validate
 from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import (
     assert_layer_graph,
     assert_scan_attention_graph,
 )
-from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, invocation, unpack
+from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, unpack
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import ReplicaImage
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, pack_core_list
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, physical_core_words
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
     Image,
     Region,
@@ -38,7 +40,9 @@ from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
     written,
 )
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Uploads, initialize_all
+from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.deploy import plan_layout
+from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration import deploy as c2
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.cache import PoolUpload
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import _assign, _window
@@ -95,16 +99,18 @@ def test_explicit_edge(graph, case):
 @pytest.mark.parametrize("n", [20, 30])
 def test_physical_rows(n):
     row = tuple((7 * i + 13) % 30 for i in range(n))
-    words = pack_core_list(row)
+    words = physical_core_words(row)
     assert unpack(words, n) == row
-    for i, bit in ((0, 63), (2, 5 * max(0, n - 24))):
-        bad = words.copy()
+    last = (n - 1) // 8
+    unused_bit = 8 * (n % 8) if n % 8 else 64
+    for i, bit in ((0, 64), (last, unused_bit)):
+        bad = list(words)
         bad[i] |= 1 << bit
         with pytest.raises(AssertionError):
             unpack(bad, n)
-    for bad_core in (row[0], 30, 31):
-        bad = words.copy()
-        bad[0] = (bad[0] & ~(31 << 5)) | (bad_core << 5)
+    for bad_core in (row[0], 144, 255):
+        bad = list(words)
+        bad[0] = (bad[0] & ~(0xFF << 8)) | (bad_core << 8)
         with pytest.raises(AssertionError):
             unpack(bad, n)
 
@@ -881,89 +887,6 @@ def test_layer_reuse_follows_core_intersections():
         assert_layer_graph(layer, 0, 2, orders=orders)
 
 
-@pytest.mark.parametrize("replay", [False, True])
-def test_layer_invocation_checks_every_dispatch_without_barrier_capture(tmp_path, replay):
-    devices = (3, 1, 0, 2)
-    path = tmp_path / ("capture-replay" if replay else "capture-layer")
-    previous, current = object(), object()
-    worker = object()
-    run = 2 if replay else 1
-    graphs = [_layer_capture(child) for child in range(4)]
-    for child, (layer, _, _) in enumerate(graphs):
-        folder = path / f"rank{child}" / f"d{run - 1}"
-        folder.mkdir(parents=True)
-        identity = dict(
-            owner_instance_id="owner",
-            run_id=run,
-            callable_digest="layer",
-            chip_rank=child,
-            group_index=child,
-            group_size=4,
-            endpoint_dispatch_id=run,
-            local_capture_index=run - 1,
-            task_slot=3,
-            pipeline_slot=1,
-            pipeline_generation=run,
-        )
-        (folder / "dispatch_identity.json").write_text(json.dumps(identity))
-        (folder / "wse_sram.json").write_text(json.dumps(dict(device_id=devices[child])))
-        (folder / "deps.json").write_text(json.dumps(layer))
-
-    def rows(role):
-        return [orders[role] for _, _, orders in graphs]
-
-    sites = {
-        (2 * child + block, 14): SimpleNamespace(child=child, core=core)
-        for child, row in enumerate(rows("post"))
-        for block, core in enumerate(row)
-    }
-    arguments = [f"operands-{child}" for child in range(4)]
-    binding = SimpleNamespace(
-        worker=worker,
-        device_ids=devices,
-        calls=SimpleNamespace(completed=(previous, current) if replay else (current,)),
-        scan_audit=dict(argument_hashes=arguments, scan_rows=rows(138), attention_rows=rows(134)),
-        bindings=SimpleNamespace(records={}),
-        scan_producer=SimpleNamespace(index=SimpleNamespace(scan_inputs=dict(scan_q=sites))),
-        stages=dict(
-            front=dict(hc=dict(cores=rows(201)), qkv=dict(kv_cores=rows(18), query_cores=rows(17)), qr_cores=rows(226)),
-            key=SimpleNamespace(cores=graphs[0][2][132]),
-            wo_input=dict(cores=[tuple(row) + tuple(k for k in range(30) if k not in row) for row in rows(26)]),
-            wo_projection=dict(cores=rows(101)),
-            hc_ffn=dict(cores=rows(234)),
-            gate=dict(owners=range(120)),
-            ffn=dict(owners=range(120)),
-        ),
-    )
-    events = [
-        dict(
-            op="submit",
-            owner_instance_id="owner",
-            run_id=run,
-            start_ns=2,
-            end_ns=5,
-            worker=id(worker),
-            handle=id(current),
-        ),
-        dict(
-            op="submit_next_level_group",
-            workers=list(range(4)),
-            arguments=arguments,
-            callable_digest="layer",
-            start_ns=3,
-            end_ns=4,
-        ),
-        dict(op="wait", handle=id(current), finalized=True, start_ns=6),
-    ]
-    actual = invocation(binding, path, events)
-    assert [(row["device"], row["tasks"]) for row in actual] == [(devices[i], g[1]) for i, g in enumerate(graphs)]
-    layer, ids, _ = graphs[3]
-    layer["edges"].append(dict(pred=ids[20], succ=ids[1], source="tensormap"))
-    (path / "rank3" / f"d{run - 1}" / "deps.json").write_text(json.dumps(layer))
-    with pytest.raises(AssertionError, match="unexpected ancestor path"):
-        invocation(binding, path, events)
-
-
 @pytest.mark.parametrize("mutation", ["reader", "old", "already", "targets"])
 def test_replay_update_authority(mutation):
     from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as regions  # noqa: PLC0415
@@ -1004,14 +927,45 @@ def test_replay_update_authority(mutation):
         image.close()
 
 
-@pytest.mark.parametrize("bit", [13, 14, 15, 16, 35, 36, 63])
-def test_c2_rank_mask(bit):
-    from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.observations import _rank_words  # noqa: PLC0415
+def test_c2_rank_mask():
+    with Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph") as worker:
+        worker.init()
+        placement = tuple((0, rank) for rank in range(c2.BLOCKS))
+        memory = worker.device_memory()
+        frames = tuple(Endpoint(memory.get_base_addr(coreid=rank), 64, 0, rank, 0) for _, rank in placement)
+        targets = tuple(
+            SimpleNamespace(child=0, core=rank, tensor=frames[rank].tensor()) for rank in (7, 6, 63, 64, 79, 0, 3, 2)
+        )
+        roles = c2.L.roles(placement, targets, odd=True, batches=1)
+        binding = c2.Binding(
+            batch=cast(SramBinding, SimpleNamespace(worker=worker)),
+            device_ids=(0,),
+            placement=placement,
+            roles=roles,
+            frames=frames,
+            fields={},
+            options=dict(batches=1, start=1, main=True),
+            arguments=None,
+            writer_masks=(),
+            indirect=(),
+            source_bindings=(),
+            cache=None,
+            pool_updates=(),
+            writes=(),
+        )
+        operands = {(0, rank): frame.tensor() for rank, frame in enumerate(frames)}
+        root = c2.arguments(binding, operands, targets, 0, standalone=False)
+        assert {rank for rank, role in enumerate(roles) if role.pool != c2.L.MISSING} == {0, 63, 64, 79}
+        assert root.scalar(5) == (1 << 63) | 1
+        assert root.scalar(6) == (1 << 15) | 1
 
-    ranks = tuple(range(0, 80, 4))
-    words = [sum(r << (7 * i) for i, r in enumerate(ranks[start : start + 9])) for start in (0, 9, 18)]
-    words[2] |= 60 << 16
-    _rank_words(words, ranks, 60)
-    words[2] ^= 1 << bit
-    with pytest.raises(AssertionError, match="writer mask"):
-        _rank_words(words, ranks, 60)
+        # Reject bits beyond rank 79 and masks that disagree with the configured roles.
+        for slot, bits in ((6, 1 << 16), (5, 1 << 63), (6, 1), (6, 1 << 15), (5, 1 << 62)):
+            changed = TaskArgs()
+            for i in range(root.tensor_count()):
+                changed.add_tensor(root.tensor(i), root.tag(i))
+            for i in range(root.scalar_count()):
+                changed.add_scalar(root.scalar(i) ^ (bits if i == slot else 0))
+            binding.arguments = changed
+            with pytest.raises(ValueError, match="invalid C2 writer mask"):
+                binding.validate()

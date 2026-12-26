@@ -106,21 +106,22 @@ def _replicas(worker, stages):
     return selection, selected, by_site, mix
 
 
-def _receiver(layer, ledger, root, child, core, *, scratch, host):
-    rank = core * 4 + child
-    call = layer.stages["combine"].arguments[child]
-    record = layer.bindings.records["combine"][child]
+def _receiver(layer, ledger, root, rank, *, scratch, host):
+    output = layer.outputs["x"][rank]
+    child, core, device = output.child, output.core, output.device_id
+    call = layer.stages["combine"].arguments
+    record = layer.bindings.records["combine"]
     group = layer.stages["front"]["hc"]["group_id"]
-    assert record["scalars"] == [child, *layer.device_ids, group]
-    assert len(record["tensors"]) == call.tensor_count() == 40
+    assert record["scalars"] == [group]
+    assert len(record["tensors"]) == call.tensor_count() == 160
     assert [call.scalar(i) for i in range(call.scalar_count())] == record["scalars"]
     views = []
-    for index, tag in enumerate((TensorArgType.INOUT, TensorArgType.INPUT), start=2 * core):
+    for index, tag in enumerate((TensorArgType.INOUT, TensorArgType.INPUT), start=2 * rank):
         desc = record["tensors"][index]
         assert desc["tag"] == tag.value and call.tag(index) == tag
         view = ledger.resolve_native(root, desc)
         assert view == ledger.resolve(call.tensor(index)), f"Combine rank {rank} actual argument differs"
-        assert view.owner == (layer.device_ids[child], core), f"Combine rank {rank} executes on another Core"
+        assert view.owner == (device, core), f"Combine rank {rank} executes on another Core"
         assert view.dtype == DataType.UINT8.value and view.strides == (1,) and view.shape == (view.nbytes,)
         views.append(view)
     frame, table = views
@@ -129,7 +130,7 @@ def _receiver(layer, ledger, root, child, core, *, scratch, host):
     check_reservation(actual, frame.nbytes, (table.offset, table.nbytes), scratch=scratch, host=host)
     for name, offset, length in (("x", 0, 4096), ("pre_mix", 4096, 128)):
         ep = layer.outputs[name][rank]
-        assert (ep.child, ep.core, ep.device_id) == (child, core, layer.device_ids[child])
+        assert (ep.child, ep.core, ep.device_id) == (child, core, device)
         assert ledger.resolve(ep.tensor()) == replace(frame, offset=offset, nbytes=length, shape=(length,))
         assert ep == layer.stages["combine"].outputs[name][rank]
     return frame, table, actual.reserved
@@ -154,12 +155,12 @@ def _audit_sources(ledger, frame, rank, raw, sources, traffic, accesses):
 
 
 def verify_combine(layer, remote, roots=None):
-    """Use the saved grouped call for retired predecessors of a resident chain."""
+    """Use the saved single-Device call for predecessors of a resident chain."""
     worker, stages = layer.worker, layer.stages
     ledger = SramLedger(worker)
     if roots is None:
         roots = layer.bindings.arguments()
-    assert len(roots) == len(layer.device_ids) == len(layer.bindings.records["combine"]) == 4
+    assert len(roots) == len(layer.device_ids) == 1
     assert all(len(layer.outputs[name]) == 80 for name in ("x", "pre_mix"))
     packed = _packed(worker, stages)
     selection, selected, coefficients, mix = _replicas(worker, stages)
@@ -170,13 +171,11 @@ def verify_combine(layer, remote, roots=None):
             ledger.include_borrowed(worker, ep.tensor(), ep.nbytes)
     accesses, traffic, reserved = [], Counter(), 0
     for rank in range(80):
-        core, child = divmod(rank, 4)
-        site = layer.device_ids[child], core
-        frame, table, size = _receiver(
-            layer, ledger, roots[child], child, core, scratch=site not in coefficients, host=host
-        )
-        reserved += size
         x = layer.outputs["x"][rank]
+        child, core = x.child, x.core
+        site = x.device_id, core
+        frame, table, size = _receiver(layer, ledger, roots[0], rank, scratch=site not in coefficients, host=host)
+        reserved += size
         directory = Endpoint(x.address + table.offset, 600, child, core, site[0])
         assert ledger.resolve(directory.tensor()) == table
         assert _bytes(worker, layer.outputs["pre_mix"][rank]) == mix, f"Combine pre_mix rank {rank}"

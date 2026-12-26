@@ -39,7 +39,7 @@ class Table:
         self.fields = []
         self.scalars = []
 
-    def record(self, args, home):
+    def record(self, args, home, *, sram_windows=120):
         tensors, scalars = args["tensors"], args["scalars"]
         first, scalar = len(self.fields), len(self.scalars)
         words = [len(tensors), len(scalars)]
@@ -48,7 +48,7 @@ class Table:
             shape, stride = t["shapes"], t["strides"]
             passthrough = t.get("passthrough", False)
             window = home if passthrough else t["window"]
-            if passthrough and (window is None or t["window"] != 120):
+            if passthrough and (window is None or t["window"] != sram_windows):
                 raise ValueError("unexpected external backbone tensor")
             layout = (dtype, tag, tuple(shape), tuple(stride), passthrough)
             slot = self.layouts.setdefault(layout, len(self.layouts))
@@ -60,41 +60,44 @@ class Table:
             signature = ((signature ^ word) * 0x100000001B3) & ((1 << 64) - 1)
         return _values((first, len(tensors), scalar, len(scalars), f"0x{signature:x}ull"))
 
-    def write(self, path, steps, devices, layers):
+    def write(self, path, steps, devices, layers, *, sram_windows=120):
         headers = ["#pragma once"]
         rows = []
-        homes = {s.layer: 120 + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
+        homes = {s.layer: sram_windows + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
         for group, namespace in enumerate(
             ("backbone_bindings", "dsv41::mla_prolog::bindings", "dsv41::sparse_attn::bindings")
         ):
             headers.append(f"namespace {namespace} {{")
             names = sorted({key for data in layers for key in data[group] or {}})
             for name in names:
-                index = len(rows) // (4 * len(steps))
+                index = len(rows) // len(steps)
                 headers.append(
                     f"inline auto {name}(const ChipTaskArgs &root) {{ return dsv41::backbone::bind(root,{index}); }}"
                 )
                 for step, data in zip(steps, layers, strict=True):
                     records = (data[group] or {}).get(name)
                     if records is None:
-                        rows.extend(["{}"] * 4)
+                        rows.append("{}")
                     else:
-                        if len(records) != 4:
-                            raise ValueError("each layer must bind four devices")
-                        rows.extend(self.record(r, homes.get(step.cache)) for r in records)
+                        rows.append(self.record(records, homes.get(step.cache), sram_windows=sram_windows))
             if group == 1:
-                headers.append("inline constexpr unsigned SignatureSize = 120;")
+                headers.append(f"inline constexpr unsigned SignatureSize = {sram_windows};")
             headers.append("}")
         for alias in ("l0_bindings", "l2_bindings", "paged_bindings"):
             headers.append(f"namespace {alias} = backbone_bindings;")
         (path / "bindings.h").write_text("\n".join(headers) + "\n")
+        (path / "layer_features.h").write_text(
+            "#pragma once\n"
+            f"#define DSV41_ENGRAM {int(any('engram' in data[0] for data in layers))}\n"
+            f"#define DSV41_COMBINE {int(any('combine' in data[0] for data in layers))}\n"
+        )
         for name in ("mla_bindings.h", "sparse_bindings.h"):
             (path / name).write_text('#pragma once\n#include "bindings.h"\n')
         with (path / "table.h").open("w") as out:
             print("#pragma once\nnamespace dsv41::backbone {", file=out)
             print(
-                f"constexpr unsigned Layers = {len(steps)}, Stages = {len(rows) // (len(steps) * 4)}, "
-                f"RootTensors = {120 + len(homes)};",
+                f"constexpr unsigned Layers = {len(steps)}, Stages = {len(rows) // len(steps)}, "
+                f"RootTensors = {sram_windows + len(homes)}, Device = {devices[0]};",
                 file=out,
             )
             print("enum class Family {swa,c2_full,c2_reuse,c1_full,c1_reindex,c1_reuse};", file=out)
@@ -105,7 +108,6 @@ class Table:
                     print(f"{{Family::{family}, {kernel}, {child}}},", file=out)
             print("};", file=out)
             print("constexpr bool Engram[] =", _values(int("engram" in data[0]) for data in layers), ";", file=out)
-            print("constexpr unsigned Devices[] =", _values(devices), ";", file=out)
             print("inline const Layout Layouts[] = {", file=out)
             for dtype, tag, shape, stride, ref in self.layouts:
                 print(
@@ -125,9 +127,9 @@ class Table:
             print("}", file=out)
 
 
-def compile_root(path):
+def compile_root(path, *, platform):
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    return KernelCompiler("wsesim").compile_orchestration(
+    return KernelCompiler(platform).compile_orchestration(
         "host_build_graph", str(source), build_dir=str(path), extra_include_dirs=[str(path)]
     )
 

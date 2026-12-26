@@ -12,13 +12,14 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 from simpler.task_interface import CallConfig
 
 from ....common.deployment import LI_GROUPS
 from ....layers.l24_c1_reindex import program
-from ...common.layer_outputs import check_c1, collect, deploy_checked, tail_fields, verify_c1_fetch, verify_indexer
-from ...common.native_predecessor import export_layer, target_fingerprint
+from ...common.layer_outputs import check_c1, collect, tail_fields, verify_c1_fetch, verify_indexer
+from ...common.native_predecessor import direct_profile, export_layer, target_fingerprint
 from ...common.task_barrier import check_layer
 from .. import context
 from . import application
@@ -34,12 +35,9 @@ def fields(binding, expected):
     return specs
 
 
-def run_with_worker(
-    worker, case, work, *, chip_level=0, built=None, config=None, pto_isa_root=None, device_ids=(0, 1, 2, 3)
-):
+def run_with_worker(worker, case, work, *, chip_level=0, built=None, config=None, pto_isa_root=None, device_ids=None):
     """Run exactly one original case on the caller's exclusively owned Worker."""
     work = Path(work)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
     run_root = Path(os.environ["DSV41_RUN_ROOT"]).resolve()
     export_root = Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", run_root / "layers" / case / "run")).resolve()
     if export_root.exists():
@@ -55,20 +53,28 @@ def run_with_worker(
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
     config.enable_dep_gen = True
-    binding = deploy_checked(
-        program.deploy,
-        worker,
-        inputs,
-        built=built,
-        build_dir=work / "build",
-        config=config,
-        pto_isa_root=pto_isa_root,
-        device_ids=device_ids,
-    )
+    with patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit:
+        binding = program.deploy(
+            worker,
+            inputs,
+            built=built,
+            build_dir=work / "build",
+            config=config,
+            pto_isa_root=pto_isa_root,
+            device_ids=device_ids,
+        )
+    submit.assert_called_once()
     sync_checked = check_layer(binding, 24)
     specs = fields(binding, expected)
     actual = collect(worker, binding, expected, specs=specs)
-    checks = check_c1(application, case, actual, expected, {name: spec["owners"] for name, spec in specs.items()})
+    checks = check_c1(
+        application,
+        case,
+        actual,
+        expected,
+        {name: spec["owners"] for name, spec in specs.items()},
+        provenance=inputs.incoming.get("provenance"),
+    )
     functional = dict(
         indexer=verify_indexer(binding),
     )
@@ -92,20 +98,8 @@ def run_with_worker(
     if failed:
         raise AssertionError(json.dumps(failed, indent=2))
     assert binding.completion.finalized and binding.calls.completed == (binding.completion,)
-    topology = []
-    for child, device in enumerate(binding.device_ids):
-        memory = worker.device_memory(worker_id=child)
-        if memory.get_base_addr(coreid=29).nbytes <= 0:
-            raise ValueError("Core29 has no application SRAM")
-        try:
-            memory.get_base_addr(coreid=30)
-        except (ValueError, RuntimeError, IndexError):
-            pass
-        else:
-            raise ValueError("native predecessor output requires the 30-Core runtime")
-        topology.append(
-            dict(device_id=device, core_count=30, pe_per_core=4, core29_accessible=True, core30_rejected=True)
-        )
+    (device,) = binding.device_ids
+    profile, topology = direct_profile(worker, device)
     checkout = next(parent for parent in Path(__file__).resolve().parents if (parent / "CLAUDE.md").is_file())
     manifest = export_layer(
         binding,

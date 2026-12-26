@@ -17,6 +17,7 @@ from simpler.task_interface import CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import host_binding, indexer_exchange, indexer_runtime
+from ...common.topology import CORES, device_id, physical_core_id, placement_override
 from .kernels.orchestration import deploy
 from .kernels.orchestration.upstream_input import validate_source
 
@@ -59,7 +60,10 @@ class Deployment(deploy.Prepared):
         return entry.launch(self, config)
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_offset=16 * 1024 * 1024, upstream=None):
+def prepare(worker, inputs, *, device_ids=None, placement=None, arena_offset=16 * 1024 * 1024, upstream=None):
+    device_ids = (device_id(worker, device_ids),)
+    placement = placement_override(placement)
+    physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
     source = validate_source(worker, inputs["input_source"]) if "input_source" in inputs else None
     if source is not None and "producer_stage" in source:
         raise ValueError("a pending norm requires the producing graph and its real dependency")
@@ -90,6 +94,9 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_of
             binding.device_ids,
             stages,
             kernels,
+            children=tuple(range(len(device_ids))),
+            core_ids=physical,
+            exchanges=(binding.transfers,),
             images=(binding.image,),
             dependencies=binding.input_dependencies,
             operands=(indexer_exchange.operand(batch, e) for e in (*binding.allocations, *binding.inputs)),

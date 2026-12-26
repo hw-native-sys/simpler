@@ -9,6 +9,8 @@
 
 """Record actual SRAM endpoints retained across the C1 layers."""
 
+from .....common.topology import CORES, physical_core_id
+
 CODE_OFFSET = 0x6000000
 STACK_OFFSET = 0x6200000
 STACK_BYTES = 0x10000
@@ -18,7 +20,8 @@ PAGES = CONTEXT // 128
 
 def resident_ledger(binding):
     """Use physical owner positions, including different offsets on different Cores."""
-    memories = [binding.worker.device_memory(worker_id=i) for i in range(len(binding.device_ids))]
+    memory = binding.worker.device_memory()
+    core_to_owner = {physical_core_id(owner): owner for owner in range(CORES)}
     outputs = binding.layers[20].outputs
     fields = [(20, "main_pages", outputs["main_cache"]["pages"]["endpoints"])]
     for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages"):
@@ -28,11 +31,16 @@ def resident_ledger(binding):
         fields.append((layer, "retrieve", binding.layers[layer].outputs["selection_fa"]))
     for layer, name, endpoints in fields:
         for ep in endpoints.values():
-            window = memories[ep.child].get_base_addr(coreid=ep.core)
+            window = memory.get_base_addr(coreid=ep.core)
             start = ep.address.base - window.base
             end = start + ep.nbytes
             if start < 0 or end > min(window.nbytes, CODE_OFFSET):
                 raise ValueError("resident multi-layer data exceeds the application boundary")
             yield dict(
-                layer=layer, stage=name, offset=start, nbytes=ep.nbytes, end=end, owners=(ep.child * 30 + ep.core,)
+                layer=layer,
+                stage=name,
+                offset=start,
+                nbytes=ep.nbytes,
+                end=end,
+                owners=(core_to_owner.get(ep.core, ep.core),),
             )

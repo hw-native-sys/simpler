@@ -8,28 +8,33 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_placement.h"
 #include <vector>
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 4 * a.scalar<unsigned>(0) + 2 + dsv41::CoreListWords};
+
+#include "../../../../common/core_map.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    const dsv41::CoreList cores(a, 2);
-    const unsigned count = a.scalar<unsigned>(0), child = a.scalar<unsigned>(1);
-    if (count != 30) __builtin_trap();
-    std::vector<CoreTaskArgs> blocks(count);
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    constexpr unsigned Blocks = 120;
+    if (root.tensor_count() != 4 * Blocks || root.scalar_count() != 15)
+        throw std::invalid_argument("invalid LM root arguments");
+    const auto device = rt_wse_device_id();
+    std::vector<CoreTaskArgs> blocks(Blocks);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    for (unsigned i = 0; i < count; ++i) {
-        for (unsigned f = 0; f < 4; ++f) {
-            if (f == 1) blocks[i].add_inout(a.tensor(4 * i + f).ref());
-            else blocks[i].add_input(a.tensor(4 * i + f).ref());
-        }
-        blocks[i].add_scalar(child + 4 * i, rt_wse_device_id());
-        launch.placement.emplace_back(cores.core_at(i));
-        launch.block_args.push_back(&blocks[i]);
+    for (unsigned rank = 0; rank < Blocks; ++rank) {
+        auto &block = blocks[rank];
+        block.add_input(root.tensor(4 * rank).ref());
+        block.add_inout(root.tensor(4 * rank + 1).ref());
+        block.add_input(root.tensor(4 * rank + 2).ref(), root.tensor(4 * rank + 3).ref());
+        block.add_scalar(rank, device);
+        const auto core = dsv41::physical_core_id(root, 0, rank, dsv41::interleaved_owner(rank));
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
     }
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
+    invocation.launch_spec.set_block_num(Blocks);
     rt_submit_wse_task(2, invocation, launch);
 }

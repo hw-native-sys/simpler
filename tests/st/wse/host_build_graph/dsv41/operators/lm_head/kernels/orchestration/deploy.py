@@ -14,9 +14,11 @@ from dataclasses import dataclass, field
 from simpler.task_interface import TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
-from .....common.deployment import allocate_frames, pack_core_list, place_blocks, require_die
+from .....common.deployment import allocate_frames
+from .....common.host_binding import physical_core_words
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import interleaved_owner, physical_core_id
 
 VOCAB = 129280
 HIDDEN = 5120
@@ -35,8 +37,8 @@ class Weight(Endpoint):
 
 def positions(worker, device_ids, placement):
     devices = tuple(device_ids)
-    memories = require_die(worker, devices)
-    sites = place_blocks(((r % 4, r // 4) for r in range(CORES)), placement)
+    memories = (worker.device_memory(),)
+    sites = tuple((0, physical_core_id(interleaved_owner(r), placement)) for r in range(CORES))
     return memories, tuple((child, core, devices[child]) for child, core in sites)
 
 
@@ -61,9 +63,7 @@ def weight_source(worker, inputs, sites):
 
 
 def _frames(batch, memories, sites, sizes):
-    rows = tuple(tuple(core for _, core, _ in sites[c::4]) for c in range(4))
-    frames, cleanup = allocate_frames(batch, memories, rows, tuple(sizes[c::4] for c in range(4)))
-    return tuple(frames[r % 4][r // 4] for r in range(CORES)), cleanup
+    return allocate_frames(batch, tuple(core for _, core, _ in sites), sizes)
 
 
 def _region(name, endpoint):
@@ -93,8 +93,7 @@ def _weights(batch, memories, sites, data, owner):
 def prepare(batch, memories, sites, x, data, source):
     """Register writes and runtime outputs in the caller's single SRAM transaction."""
     weights = _weights(batch, memories, sites, data, source)
-    # Keep the original four-Tensor device ABI. Only the local panel source
-    # appears in each 40-byte table, including on a remapped owner.
+    # Each directory names the local source on the assigned physical Core.
     sizes = tuple(X_BYTES + 16 * width + 40 for width in WIDTHS)
     frames, _ = _frames(batch, memories, sites, sizes)
     fields, stable = {}, []
@@ -113,17 +112,15 @@ def prepare(batch, memories, sites, x, data, source):
     image = storage.Image(batch.worker, stable)
     batch.callback(image.close)
     image.retain(batch.worker, batch)
-    calls = []
-    for child in range(4):
-        args = TaskArgs()
-        ranks = range(child, CORES, 4)
-        for rank in ranks:
-            for name in ("source", "partial", "w", "directory"):
-                tag = TensorArgType.INOUT if name == "partial" else TensorArgType.INPUT
-                args.add_tensor(fields[rank, name].tensor(), tag)
-        args.add_scalar(30)
-        args.add_scalar(child)
-        for word in pack_core_list(sites[rank][1] for rank in ranks):
-            args.add_scalar(word)
-        calls.append(args)
-    return fields, tuple(calls), (weights["generation"], image)
+    return fields, arguments(fields, sites), (weights["generation"], image)
+
+
+def arguments(fields, sites):
+    args = TaskArgs()
+    for rank in range(CORES):
+        for name in ("source", "partial", "w", "directory"):
+            tag = TensorArgType.INOUT if name == "partial" else TensorArgType.INPUT
+            args.add_tensor(fields[rank, name].tensor(), tag)
+    for word in physical_core_words((core for _, core, _ in sites), capacity=CORES):
+        args.add_scalar(word)
+    return args

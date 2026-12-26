@@ -17,6 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 from simpler.callable_identity import CallableHandle
+from simpler.task_interface import TaskArgs
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import (
@@ -34,7 +35,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.q import program as query
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration import qa_norm_input
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import deploy as weights
 
-DEVICES = (3, 1, 0, 2)
+DEVICES = (3,)
 
 
 class _Graph(TypedDict):
@@ -110,12 +111,26 @@ def test_q_same_offset_wrong_core(wrong):
         decode(record, "idx_qb", 0, DEVICES)
 
 
+def test_indexer_exchange_decode_matches_three_word_mask_layout():
+    from tests.st.wse.host_build_graph.dsv41.common.host_binding import physical_core_words  # noqa: PLC0415
+
+    cores = (5, 36, 143)
+    mask = (1 << 0) | (1 << 2)
+    mask_words = ((mask >> 0) & ((1 << 64) - 1), (mask >> 64) & ((1 << 64) - 1), (mask >> 128) & ((1 << 64) - 1))
+    scalars = [1, 3, 2, len(cores), *mask_words, *physical_core_words(cores)]
+    tensors = [
+        dict(window=5, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
+        dict(window=143, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
+    ]
+    assert decode(dict(scalars=scalars, tensors=tensors), "qr", 0, DEVICES) == Stage("qr", 1, cores, 3, 2)
+
+
 def _endpoint(child, core, base):
     return Endpoint(SimpleNamespace(base=base, nbytes=128), 128, child, core, DEVICES[child])
 
 
 def test_indexer_directory_rejects_swapped_local_shards():
-    items = (_endpoint(1, 17, 1024), _endpoint(1, 17, 2048))
+    items = (_endpoint(0, 17, 1024), _endpoint(0, 17, 2048))
     records = [ENDPOINT.pack(e.address.base, 0, e.nbytes, e.device_id, e.core, 1, 0) for e in items]
     check_directory(b"".join(records), items)
     with pytest.raises(AssertionError, match="shard order"):
@@ -123,19 +138,22 @@ def test_indexer_directory_rejects_swapped_local_shards():
 
 
 def test_indexer_transfer_requires_exact_receivers_and_members():
-    src = _endpoint(0, 29, 4096)
-    dst = _endpoint(2, 6, 8192)
-    twin = _endpoint(2, 6, 8704)
-    members = ((0, 29), (2, 6), (3, 20))
-    rows, receivers, targets = indexer_exchange._layout(((src, dst, twin),), DEVICES, members)
-    assert rows == ((29,), (), (6,), (20,)) and tuple(receivers) == ((2, 6),)
+    device = 0
+    src = Endpoint(SimpleNamespace(base=4096, nbytes=128), 128, 0, 29, 0)
+    dst = Endpoint(SimpleNamespace(base=8192, nbytes=128), 128, 0, 36, 0)
+    twin = Endpoint(SimpleNamespace(base=8704, nbytes=128), 128, 0, 36, 0)
+    members = ((0, 29), (0, 36), (0, 40))
+    cores, receivers, targets = indexer_exchange._layout(((src, dst, twin),), device, members)
+    assert cores == (29, 36, 40) and tuple(receivers) == ((0, 36),)
     assert targets == (dst, twin)
     with pytest.raises(ValueError, match="share the receiving Core"):
-        indexer_exchange._layout(((src, dst, _endpoint(2, 7, 8704)),), DEVICES, members)
+        indexer_exchange._layout(
+            ((src, dst, Endpoint(SimpleNamespace(base=8704, nbytes=128), 128, 0, 37, 0)),), device, members
+        )
     with pytest.raises(ValueError, match="missing a source"):
-        indexer_exchange._layout(((src, dst, twin),), DEVICES, members[1:])
+        indexer_exchange._layout(((src, dst, twin),), device, members[1:])
     with pytest.raises(ValueError, match="ranges overlap"):
-        indexer_exchange._layout(((src, src),), DEVICES, members)
+        indexer_exchange._layout(((src, src),), device, members)
 
 
 @dataclass(frozen=True)
@@ -164,7 +182,7 @@ def test_external_k_tile_consumption(rows):
     assert all(ep.nbytes == 16384 for ep in live)
     sources[17] = _external(width=rows * 128, core=29)
     sources[9] = _external(width=16383, core=1)
-    sources[22] = _external(child=3, core=7)
+    sources[22] = _external(core=36)
     sources[8] = _external(core=16)
     sources[1] = _external(width=16448, core=24)
     direct, live = key._external_x(sources, members, cores, rows)
@@ -188,6 +206,7 @@ def test_hc_strided_prefixes_exclude_each_gap():
 def test_indexer_guards_lifetime_and_replay(changed, error):
     worker = Mock()
     batch = Mock(worker=worker)
+    batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:
         batch.callback = cleanup.callback
         source, table = _external(1024), _external(80, start=65536)
@@ -195,7 +214,10 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
         image = indexer_runtime.read_image(batch, operands=(source,), exchanges=(plan,))
         readers = ExitStack()
         cleanup.callback(readers.close)
-        root = SimpleNamespace(batch=batch, reader_cleanup=readers, images=(image,), validate=Mock())
+        root = SimpleNamespace(
+            batch=batch, reader_cleanup=readers, images=(image,), validate=Mock(), tasks=(TaskArgs(),)
+        )
+        root.abi = Mock()
         binding = SimpleNamespace(root=root, validate=lambda: image.require(worker, 0))
         token = CallableHandle("sha256:" + "1" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
         entry = indexer_runtime.Registration(binding, object(), token)
@@ -211,6 +233,12 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
         with pytest.raises(ValueError, match="reader"):
             storage.begin_writes(worker, [hit])
         if error == "retry":
+            run.finalized = True  # RunHandle.wait() completed without confirming the batch.
+            with pytest.raises(RuntimeError, match="previous Indexer invocation"):
+                entry.launch(binding)
+            with pytest.raises(ValueError, match="reader"):
+                storage.begin_writes(worker, [hit])
+            run.finalized = False
             run.wait.side_effect = TimeoutError("transient")
             with pytest.raises(TimeoutError):
                 entry.wait(run)
@@ -231,15 +259,20 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
         batch.launch.assert_called_once()
 
 
-def test_unconfirmed_indexer_reclamation_keeps_input():
+@pytest.mark.parametrize("failure", ("wait", "submit"))
+def test_unconfirmed_indexer_reclamation_keeps_input(failure):
     worker = Mock()
     batch = Mock(worker=worker)
+    batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:
         batch.callback = cleanup.callback
         image = indexer_runtime.read_image(batch, operands=(_external(),))
         readers = ExitStack()
         cleanup.callback(readers.close)
-        root = SimpleNamespace(batch=batch, reader_cleanup=readers, images=(image,), validate=Mock())
+        root = SimpleNamespace(
+            batch=batch, reader_cleanup=readers, images=(image,), validate=Mock(), tasks=(TaskArgs(),)
+        )
+        root.abi = Mock()
         binding = SimpleNamespace(root=root, validate=lambda: image.require(worker, 0))
         token = CallableHandle("sha256:" + "2" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
         entry = indexer_runtime.Registration(binding, object(), token)
@@ -247,7 +280,19 @@ def test_unconfirmed_indexer_reclamation_keeps_input():
         run.finalized = True
         run.wait.side_effect = RunReclamationUnconfirmed(RuntimeError("driver"))
         batch.launch.return_value = run
-        entry.launch(binding)
-        with pytest.raises(RunReclamationUnconfirmed):
-            entry.wait(run)
+        if failure == "submit":
+
+            def lose_ack(*args, **kwargs):
+                batch._state = "quarantined"
+                raise OSError("missing submission acknowledgement")
+
+            batch.launch.side_effect = lose_ack
+            with pytest.raises(OSError, match="missing submission acknowledgement"):
+                entry.launch(binding)
+        else:
+            entry.launch(binding)
+            with pytest.raises(RunReclamationUnconfirmed):
+                entry.wait(run)
         assert image.readers == 1 and storage.quarantined(worker)
+        with pytest.raises(RuntimeError, match="Worker teardown"):
+            storage.begin_writes(worker, [storage.region("source", _external().address, 1)])

@@ -10,21 +10,22 @@
  */
 #include "deploy.h"
 
-#include "../../../../common/indexer_runtime.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+#include "../../../../common/indexer_exchange.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::indexer::RootWindows};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
-    indexer::validate(root);
     orchestration::Composition graph;
-    auto source = index_bindings::producer(root);
+    auto source = native_bindings::producer(root);
     auto ready = indexer_exchange::deploy(graph, source->value);
-    auto deliver = index_bindings::deliver(root);
+    auto deliver = native_bindings::deliver(root);
     ready = indexer_exchange::deploy(graph, deliver->value, ready);
-    auto key = index_bindings::key(root);
-    if (key->value.tensor_count()) ready = k::deploy(graph, key->value, ready);
-    auto publish = index_bindings::publish(root);
+    auto key = native_bindings::key(root);
+    if (key->value.tensor_count()) ready = k::deploy(graph, key->value, ready, true);
+    auto publish = native_bindings::publish(root);
     indexer_exchange::deploy(graph, publish->value, ready);
 }

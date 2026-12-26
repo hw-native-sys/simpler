@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""One generated native root and one owned registration per Indexer invocation."""
+"""Precompiled Indexer orchestration with checked runtime SRAM operands."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -15,14 +15,13 @@ from pathlib import Path
 from threading import Lock
 
 from simpler.callable_identity import CallableHandle
-from simpler.task_interface import CallConfig, ChipCallable, TaskArgs, TaskHandle
+from simpler.task_interface import TaskArgs, TaskHandle
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
-
-from simpler_setup.kernel_compiler import KernelCompiler
 
 from . import fixed_global_regions as storage
 from . import host_binding
 from .orchestration.native_arguments import NativeBindings
+from .topology import device_id
 
 
 def read_image(batch, regions=(), *, exchanges=(), operands=(), borrowed=()):
@@ -47,7 +46,7 @@ def read_image(batch, regions=(), *, exchanges=(), operands=(), borrowed=()):
 
 
 def empty():
-    return tuple(TaskArgs() for _ in range(4))
+    return (TaskArgs(),)
 
 
 def arguments(exchange):
@@ -55,7 +54,7 @@ def arguments(exchange):
 
 
 def local(args):
-    return (args, TaskArgs(), TaskArgs(), TaskArgs())
+    return (args,)
 
 
 @dataclass(frozen=True)
@@ -75,21 +74,7 @@ class Program:
                 raise ValueError(f"invalid or duplicate Indexer child {role}")
             seen.add(kernel)
             children.append((kernel, self.cores[role]))
-        header = root.abi.generate(self.build_dir, namespace="index_bindings")
-        binary = KernelCompiler(self.platform).compile_orchestration(
-            "host_build_graph",
-            str(self.source),
-            build_dir=str(header.parent),
-            extra_include_dirs=[str(header.parent)],
-        )
-        return ChipCallable.build(
-            platform=self.platform,
-            signature=root.abi.signature(),
-            func_name="aicpu_orchestration_entry",
-            config_name="aicpu_orchestration_config",
-            binary=binary,
-            children=children,
-        )
+        return root.abi.compile_callable(self.platform, self.source, self.build_dir, children)
 
     def register(self, binding):
         binary = self.compile(binding)
@@ -100,9 +85,26 @@ class Program:
 
 
 class Root:
-    def __init__(self, batch, devices, stages, kernels, *, images, operands=(), dependencies=(), children=(0, 1, 2, 3)):
+    def __init__(
+        self,
+        batch,
+        devices,
+        stages,
+        kernels,
+        *,
+        images,
+        operands=(),
+        dependencies=(),
+        children=(0,),
+        core_ids=None,
+        exchanges=(),
+    ):
         self.batch = batch
-        self.abi = NativeBindings(batch.worker, devices)
+        device = device_id(batch.worker, devices)
+        if core_ids is not None:
+            peers = (core for plan in exchanges if plan is not None for core in plan.rows[0])
+            core_ids = tuple(dict.fromkeys((*core_ids, *peers)))
+        self.abi = NativeBindings(batch.worker, device, core_ids=core_ids)
         self.abi.bind_operands(batch, operands)
         for name, stage in stages.items():
             self.abi.add(name, stage)
@@ -112,12 +114,8 @@ class Root:
         self.tasks = self.abi.seal(batch, dependencies=dependencies)
         self.kernels = tuple(kernels.items())
         self.children = tuple(children)
-        if (
-            not self.children
-            or sorted(set(self.children)) != list(self.children)
-            or not set(self.children) <= set(range(4))
-        ):
-            raise ValueError("one Indexer dispatch per participating Device required")
+        if self.children != (0,):
+            raise ValueError("DSv4.1 Indexer roots require one logical dispatch child")
         self.images = tuple(images)
         self.reader_cleanup = ExitStack()
         batch.callback(self.reader_cleanup.close)
@@ -177,22 +175,11 @@ class Registration:
     def launch(self, binding, config=None, *, before_submit=None):
         with self._lock:
             self.check(binding)
-            if self._busy or (self._last is not None and not self._last.finalized):
+            if self._busy or self._completed is not self._last:
                 raise RuntimeError("previous Indexer invocation has not retired")
             self._busy = True
             previous = self._last
-            self._last = self._completed = None
         root = self._root
-
-        def graph(orch, _args, _config):
-            if before_submit is not None:
-                before_submit()
-            orch.submit_next_level_group(
-                self.handle,
-                [root.tasks[c] for c in root.children],
-                config if config is not None else CallConfig(),
-                workers=list(root.children),
-            )
 
         try:
             # Retain before entering Worker.submit. The same reservation also covers graph construction.
@@ -201,30 +188,32 @@ class Registration:
                 for image in root.images:
                     image.retain(root.batch.worker, self._readers)
                     image.require(root.batch.worker, 0)
-                run = root.batch.launch(graph)
-            except RunReclamationUnconfirmed:
-                storage.quarantine(root.batch.worker)
-                raise
-            except BaseException:
-                self._readers.close()
+                root.abi.require_callable(self.handle)
+                run = root.batch.launch(self.handle, root.tasks[0], config, before_submit=before_submit)
+            except BaseException as error:
+                if isinstance(error, RunReclamationUnconfirmed) or root.batch._state == "quarantined":
+                    storage.quarantine(root.batch.worker)
+                else:
+                    self._readers.close()
                 raise
             if not isinstance(run, RunHandle) or run is previous:
                 raise ValueError("Indexer launch requires its own new RunHandle")
             with self._lock:
                 self._last = run
+                self._completed = None
             return run
         finally:
             with self._lock:
                 self._busy = False
 
     def _wait(self, completion, timeout):
+        batch = self._root.batch
         try:
-            completion.wait(timeout=timeout)
-        except RunReclamationUnconfirmed:
-            storage.quarantine(self._root.batch.worker)
-            raise
-        except BaseException:
-            if completion.finalized:
+            batch.wait(completion, timeout=timeout)
+        except BaseException as error:
+            if isinstance(error, RunReclamationUnconfirmed) or batch._state == "quarantined":
+                storage.quarantine(batch.worker)
+            elif completion.finalized:
                 self._readers.close()
             raise
         self._readers.close()
@@ -246,6 +235,8 @@ class Registration:
         with self._lock:
             if self.retired:
                 raise RuntimeError("Indexer registration is already retired")
+            if storage.reclamation_pending(self._root.batch.worker):
+                raise RuntimeError("Indexer cleanup is unconfirmed, Worker teardown required")
             if self._busy or not isinstance(completion, RunHandle) or self._last is not completion:
                 raise ValueError("Indexer retirement requires the latest issued RunHandle")
             if self.handle is not self._identity[2] or self._token() != self._issued:

@@ -17,11 +17,13 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
-from ...common.host_binding import encode_bf16, preparation, resident_dependencies
+from ...common.host_binding import encode_bf16, invocation_args, preparation, resident_dependencies
 from ...common.rotation import bf16_rotation
+from ...common.topology import device_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
+
+_ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
 
 CACHE_TENSORS = [D.IN, D.IN, D.IN, D.INOUT]
 
@@ -42,25 +44,36 @@ def prepare(
     inputs,
     *,
     batch=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     cores=None,
     group_id=4,
     rms_epsilon=1e-6,
     resident=None,
     upstream=None,
 ):
+    device = device_id(worker, device_ids)
+    cores = placement_override(cores)
     inputs = dict(inputs)
     if "paths" in inputs:
         paths = inputs["paths"]
         inputs.update(cache_inputs(paths), gamma=cache_gamma(paths), kv_sum=inputs.get("kv_sum", inputs.get("kv")))
     inputs.update(resident or {})
     deps = resident_dependencies(
-        {name: value for name, value in (resident or {}).items() if value.get("completion") is not None}
+        {
+            name: value
+            for name, value in inputs.items()
+            if isinstance(value, dict) and value.get("completion") is not None
+        }
     )
     encoded = {}
     for name, (shape, dtype) in deployment.SPECS.items():
         value = inputs[name]
         if isinstance(value, dict):
+            if batch is None and "operands" in value:
+                value = dict(value)
+                value["windows"] = tuple(
+                    {core: operand.tensor for core, operand in row.items()} for row in value.pop("operands")
+                )
             encoded[name] = value
             continue
         data = np.asarray(getattr(value, "data", value))
@@ -77,14 +90,12 @@ def prepare(
         encoded[name] = data
     with preparation(worker, batch, upstream) as active:
         result = deployment.prepare(
-            active, encoded, device_ids=device_ids, cores=cores, group_id=group_id, rms_epsilon=rms_epsilon
+            active, encoded, device_ids=device, cores=cores, group_id=group_id, rms_epsilon=rms_epsilon
         )
         result["dependencies"] = deps
+        if batch is None:
+            result["root_args"] = (invocation_args(arguments(result), deps),)
         return result
-
-
-def signature():
-    return [D.INOUT] * 28 + [D.IN] * 64 + [D.SCALAR] * (7 + 4 * CORE_LIST_WORDS)
 
 
 def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -117,48 +128,31 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
-    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+    if build_dir is not None:
+        Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
-        signature=signature(),
+        platform=platform,
+        signature=[D.INOUT] * 112 + [D.IN] * 256 + [D.SCALAR] * 21,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=compiled_children,
+        binary=KernelCompiler(platform).compile_orchestration(
+            "host_build_graph", str(_ORCHESTRATION), build_dir=build_dir
+        ),
+        children=children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
     )
-
-
-def invoke(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch prepared native operands inside the caller's Host graph."""
-    calls = []
-    for child in range(4):
-        args = arguments(binding, child)
-        for dependency in dependencies:
-            args.add_dep(dependency)
-        calls.append(args)
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
 
 
 def launch(worker, handle, binding, config):
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
-    return binding["batch"].launch(lambda orch, _args, _config: invoke(orch, handle, binding, config))
-
-
-def register(worker, platform="wsesim", **kwargs):
-    return worker.register(build(platform, **kwargs))
+    return binding["batch"].launch(handle, binding["root_args"][0], config)
 
 
 __all__ = [
-    "invoke",
     "prepare",
     "arguments",
-    "signature",
     "children",
-    "build",
     "launch",
-    "register",
     "cache_gamma",
     "cache_inputs",
 ]

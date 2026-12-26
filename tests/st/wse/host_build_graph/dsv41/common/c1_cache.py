@@ -16,9 +16,9 @@ import numpy as np
 from simpler.task_interface import DataType
 
 from . import fixed_global_regions as storage
-from .deployment import require_die
 from .exchange.native import upload
 from .tensor_transfer import Endpoint
+from .topology import physical_core_id
 
 PAGE_ROWS = 128
 INDEX_LAYOUTS = {
@@ -153,19 +153,19 @@ def _initialize(worker, copies, *, batch, permit, pool=None):
 
 
 def _cache_memories(worker, device_ids):
-    if len(device_ids) == 1:
-        return (worker.device_memory(),)
-    return require_die(worker, device_ids)
+    if len(device_ids) != 1:
+        raise ValueError("C1 cache requires one Device")
+    return (worker.device_memory(),)
 
 
 def _cache_placement(memories, device_ids, owners, placement):
     if placement is None:
-        placement = {owner: (owner % len(memories), owner // len(memories)) for owner in owners}
+        placement = {owner: (0, physical_core_id(owner)) for owner in owners}
     if set(placement) != set(owners) or len(set(placement.values())) != len(owners):
         raise ValueError("cache owner placement must name each logical owner's actual child and Core")
     for child, core in placement.values():
-        if not 0 <= child < len(memories):
-            raise ValueError("cache owner placement must name an available child")
+        if child != 0:
+            raise ValueError("cache owner placement must use the single Device")
         memories[child].get_base_addr(coreid=core, deviceid=device_ids[child])
     return placement
 
@@ -240,7 +240,7 @@ def bind_main_cache(
     owners,
     offset,
     page_offset,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     owner_placement=None,
     batch=None,
     permit=None,
@@ -271,7 +271,7 @@ def plan_main_cache(
     owners,
     offset,
     page_offset,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     owner_placement=None,
     batch=None,
 ):
@@ -287,8 +287,6 @@ def plan_main_cache(
     if not addresses:
         raise ValueError("main cache requires at least one consumer owner")
     home_windows = tuple(memory.get_base_addr(memory="global") for memory in memories)
-    if len({int(device) // 4 for device in device_ids}) != 1:
-        raise ValueError("main cache home views require one shared GM domain")
     if any(offset < 0 or offset > window.nbytes or pool.nbytes > window.nbytes - offset for window in home_windows):
         raise ValueError("main cache payload exceeds a selected home GM window")
     home_tensors = tuple((window + offset).tensor(shapes=pool.shape, dtype=DataType.UINT8) for window in home_windows)
@@ -397,7 +395,7 @@ def bind_index_cache(
     history=None,
     initial=None,
     batch=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     owner_placement=None,
 ):
     """Bind independent fixed cache replicas in one initialization."""
@@ -425,7 +423,7 @@ def plan_index_cache(
     history=None,
     initial=None,
     batch=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     owner_placement=None,
 ):
     """Validate all index layouts before the layer uploads the companion pool."""

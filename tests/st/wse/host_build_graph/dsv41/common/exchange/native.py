@@ -24,7 +24,7 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from .. import fixed_global_regions as storage
-from ..host_binding import CORE_CAPACITY, core_words, pack_cores, registering
+from ..host_binding import PHYSICAL_CORES, core_words, physical_core_words, registering
 from ..peer_binding import Uploads
 from ..peer_binding import prepare_peers as bind_peers
 from ..tensor_transfer import reject_source_destination_overlaps
@@ -47,6 +47,7 @@ def upload(worker, address, payload, *, permit=None):
 class Program:
     core: object
     orchestration: bytes
+    platform: str = "wsesim"
 
     def register(self, worker, counts, *, kernel_id=120):
         if type(kernel_id) is not int or not 0 <= kernel_id <= 0xFFFFFFFF:
@@ -56,8 +57,9 @@ class Program:
                 count: keep(
                     worker.register(
                         ChipCallable.build(
+                            platform=self.platform,
                             signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT, D.IN, D.IN)]
-                            + [D.SCALAR] * (5 + core_words(CORE_CAPACITY)),
+                            + [D.SCALAR] * (5 + core_words(PHYSICAL_CORES)),
                             func_name="aicpu_orchestration_entry",
                             config_name="aicpu_orchestration_config",
                             binary=self.orchestration,
@@ -87,6 +89,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     return Program(
         core,
         compiler.compile_orchestration("host_build_graph", str(root / "native_orchestration.cpp"), build_dir=build_dir),
+        platform,
     )
 
 
@@ -151,7 +154,7 @@ class Plan:
                     ):
                         args.add_tensor(tensor, tag)
                     chosen.append(core)
-                cores = pack_cores(chosen)
+                cores = physical_core_words(chosen, capacity=PHYSICAL_CORES)
                 for scalar in (
                     len(batch),
                     phase,
@@ -212,9 +215,9 @@ def _group(operations):
         cores = set()
         for operation in values:
             core = operation[-1]
-            if type(core) is not int or not 0 <= core < CORE_CAPACITY:
+            if type(core) is not int or not 0 <= core < PHYSICAL_CORES:
                 raise ValueError("exchange core must fit the wire format")
-            if len(pending) == CORE_CAPACITY or core in cores:
+            if len(pending) == PHYSICAL_CORES or core in cores:
                 batches[child].append(tuple(pending))
                 pending = []
                 cores = set()

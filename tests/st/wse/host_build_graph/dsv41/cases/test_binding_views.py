@@ -21,16 +21,12 @@ pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
-def test_allocated_tensor_endpoint(st_platform, st_device_ids, dsv41_profile):
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
+def test_allocated_tensor_endpoint(st_platform, st_device_ids):
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         memory = worker.device_memory(worker_id=0)
@@ -42,7 +38,7 @@ def test_allocated_tensor_endpoint(st_platform, st_device_ids, dsv41_profile):
         with pytest.raises(ValueError):
             tensor_endpoint(tensor, memory, child=0, core=2, device_id=st_device_ids[0])
         with pytest.raises(ValueError):
-            tensor_endpoint(tensor, memory, child=0, core=3, device_id=st_device_ids[1])
+            tensor_endpoint(tensor, memory, child=0, core=3, device_id=st_device_ids[0] + 1)
         _check_published_input(worker, memory, st_device_ids[0])
         global_tensor = memory.get_base_addr(memory="global").tensor((8,), DataType.UINT8)
         with pytest.raises(ValueError):
@@ -72,12 +68,8 @@ def _check_published_input(worker, memory, device):
     memory.free_local(allocation)
 
 
-def test_nested_bindings_keep_unused_sram_allocatable(st_platform, st_device_ids, dsv41_profile):
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
+def test_nested_bindings_keep_unused_sram_allocatable(st_platform, st_device_ids):
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
         memory = worker.device_memory(worker_id=0)
@@ -111,22 +103,17 @@ def test_nested_bindings_keep_unused_sram_allocatable(st_platform, st_device_ids
         worker.close()
 
 
-def test_stage_frame_lifetime(st_platform, st_device_ids, dsv41_profile):
+def test_stage_frame_lifetime(st_platform, st_device_ids):
     from ..common.deployment import allocate_frames  # noqa: PLC0415
     from ..common.host_binding import preparation  # noqa: PLC0415
 
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     try:
         worker.init()
-        memories = [worker.device_memory(worker_id=i) for i in range(4)]
-        rows = ((1, 2, 4),) * 4
+        cores = (1, 2, 4)
         with preparation(worker) as batch:
-            frames, cleanup = allocate_frames(batch, memories, rows, ((64, 128, 64),) * 4)
-            assert all([addr.nbytes for addr in row] == [64, 128, 64] for row in frames)
+            frames, cleanup = allocate_frames(batch, cores, (64, 128, 64))
+            assert [addr.nbytes for addr in frames] == [64, 128, 64]
             with preparation(worker, batch) as nested:
                 assert nested is batch
 
@@ -134,16 +121,16 @@ def test_stage_frame_lifetime(st_platform, st_device_ids, dsv41_profile):
         with pytest.raises(RuntimeError, match="busy"):
             with preparation(worker, None, {"batch": batch, "cleanup": cleanup}):
                 pytest.fail("an unlaunched batch was replaced")
-        offsets = [[addr.base for addr in row] for row in frames]
+        offsets = [addr.base for addr in frames]
         batch.close()
         with pytest.raises(ValueError, match="closed"):
-            frames[0][0].tensor((1,), DataType.UINT8)
+            frames[0].tensor((1,), DataType.UINT8)
         with pytest.raises(ValueError, match="positive"):
             with preparation(worker) as failed:
-                allocate_frames(failed, memories, rows, ((64, 128, 64), (64, 0, 64)) * 2)
+                allocate_frames(failed, cores, (64, 0, 64))
         with preparation(worker) as fresh:
-            again, _ = allocate_frames(fresh, memories, rows, 64)
-            assert [[addr.base for addr in row] for row in again] == offsets
+            again, _ = allocate_frames(fresh, cores, 64)
+            assert [addr.base for addr in again] == offsets
         fresh.close()
     finally:
         worker.close()

@@ -10,11 +10,13 @@
  */
 #include "deploy.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+extern "C" void dsv41_compressor_61(const ChipTaskArgs &root) {
     dsv41::orchestration::Composition graph;
-    dsv41::c2_compressor::deploy(graph, args);
+    graph.call(root, [](const ChipTaskArgs &args) {
+        dsv41::c2_compressor::deploy(args);
+    });
 }

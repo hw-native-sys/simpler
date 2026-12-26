@@ -20,9 +20,9 @@ from simpler.wse import SramBinding
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.deployment import core_lists, require_die
 from .....common.index_traffic import trace_handoff
 from .....common.indexer_qw import require_index_cache_basis
+from .....common.topology import FA_GROUPS, device_id, interleaved_owner, physical_core_id
 from .....layers.l0_swa.kernels.orchestration.deploy import output_bindings, validate_stage_placements
 from .....layers.l0_swa.program import create_binding
 from .....layers.l2_c2_full.kernels.orchestration import cache_producers
@@ -81,7 +81,8 @@ def _trace_attention(binding, layer, fa, selection, producer):
     selected, records = {}, {}
     for key, source in selection.items():
         fields = fa["endpoints"][key]
-        owner = source.child * 30 + source.core
+        token, half, lane = key
+        owner = FA_GROUPS[2 * token + half][lane]
         if not host_binding.same_span(fields["selection"], source):
             raise ValueError(f"L{layer} attention selection differs from its producer")
         selected[owner] = source
@@ -138,14 +139,14 @@ def _layer_placements(stage_placements):
 
 
 def _tail_groups(placements):
-    """A cross-Device slot has one ordered membership for the entire Run."""
+    """A cross-region slot has one ordered membership for the entire Run."""
 
-    def members(rows):
-        return tuple(tuple(sorted(row)) for row in core_lists(rows, 20))
+    def members(placement):
+        return tuple(sorted(physical_core_id(interleaved_owner(rank), placement) for rank in range(80)))
 
     # Group 3 is the dense HC/Combine set. Groups 5 and 6 can remain live
     # across layers. IDs 0 and 1 also name local Scan/FA groups, so each
-    # can carry only one additional cross-Device declaration.
+    # can carry only one additional cross-region declaration.
     dense = members(None)
     layouts = {
         n: tuple(members(placements.get(n, {}).get(stage)) for stage in ("wo_projection", "hc_ffn"))
@@ -168,7 +169,7 @@ def deploy(
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * 1024 * 1024,
     config=None,
     pto_isa_root=None,
@@ -178,6 +179,7 @@ def deploy(
         raise ValueError("the resident case requires original layers 20, 24 and 25")
     placements = _layer_placements(stage_placements)
     groups = _tail_groups(placements)
+    devices = (device_id(worker, device_ids),)
     values = {layer: dict(sample if isinstance(sample, dict) else vars(sample)) for layer, sample in inputs.items()}
     for layer, sample in values.items():
         if (
@@ -190,8 +192,9 @@ def deploy(
             raise ValueError("original EP3..5 return fixtures must be generated independently before launch")
     if values[20]["attention"]["pool"].shape != (CONTEXT, 320) or values[20]["attention"]["table"].shape != (PAGES,):
         raise ValueError("the resident cache requires 1024 rows and eight main pages")
-    binding = Binding(worker, tuple(device_ids))
+    binding = Binding(worker, devices)
     config = config or CallConfig()
+    all_placements = tuple(row for layer_p in placements.values() for row in layer_p.values())
     with deployment(binding):
         with SramBinding(worker) as batch:
             binding.batch = batch
@@ -201,11 +204,12 @@ def deploy(
                     worker,
                     built=built[number],
                     build_dir=Path(build_dir) / f"l{number}",
-                    device_ids=device_ids,
+                    device_ids=devices,
                     global_offset=global_offset,
                     config=config,
                     pto_isa_root=pto_isa_root,
                     stage_placements=placements.get(number),
+                    extra_placements=all_placements,
                 )
                 binding.layers[number] = layer
                 layer.calls = binding.calls
@@ -305,18 +309,19 @@ def _submit(binding, handle, tasks, publications):
             indexed.scan.validate(permit=permit)
             pending.append((writes, permit))
 
-        def root(orch, _args, _config):
-            spans = [(permit, storage.begin_writes(worker, writes, permit=permit)) for writes, permit in pending]
-            orch.submit_next_level_group(handle, tasks, config, workers=list(range(4)))
-            for permit, sent in spans:
-                storage.written(permit, sent)
+        spans = []
+
+        def before_submit():
+            spans.extend((permit, storage.begin_writes(worker, writes, permit=permit)) for writes, permit in pending)
 
         cache_producers.begin_updates(cache)
         run = None
         try:
-            run = binding.batch.launch(root)
+            run = binding.batch.launch(handle, tasks[0], config, before_submit=before_submit)
+            for permit, sent in spans:
+                storage.written(permit, sent)
             cache_producers.submitted(cache, run)
-            binding.calls.complete(run, retry_timeout=True)
+            binding.calls.complete(run, retry_timeout=True, batch=binding.batch)
         except BaseException as error:
             _abort_updates(binding, cache, run, error)
             raise
@@ -350,7 +355,7 @@ def _execute(binding, values, handle, tasks):
 
 
 def _check_gm(binding):
-    memories = require_die(binding.worker, binding.device_ids)
+    memories = (binding.worker.device_memory(),)
     for entry in binding.gm_ledger:
         if (
             entry["end"] < entry["start"]

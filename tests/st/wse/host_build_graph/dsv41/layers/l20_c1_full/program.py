@@ -42,7 +42,7 @@ def indexed_children(built, root):
     return [
         *compile_children(descriptor, include_front=True),
         *qw_children(build_dir=root / "index", **options),
-        *retrieval.children(build_dir=root / "scan", pto_isa_root=descriptor.pto_isa_root),
+        *retrieval.children(descriptor.platform, build_dir=root / "scan", pto_isa_root=descriptor.pto_isa_root),
     ]
 
 
@@ -94,22 +94,25 @@ def _submit(binding, prepared, handle, permit):
     worker, batch = binding.worker, binding.batch
     scan, cache, tasks = prepared.scan, prepared.cache, prepared.tasks
     binding.bindings.require_live(batch, tasks)
+    binding.bindings.require_callable(handle)
     prepared.index.validate()
     prepared.attention.validate()
     scan.validate(permit=permit)
     config = binding.config_for("layer")
 
-    def root(orch, _args, _config):
-        spans = storage.begin_writes(worker, scan.fixed_writes, permit=permit)
-        orch.submit_next_level_group(handle, tasks, config, workers=list(range(4)))
-        if permit is not None:
-            storage.written(permit, spans)
-
     if cache is not None:
         cache_producers.begin_updates(cache)
     run = None
     try:
-        run = batch.launch(root)
+        spans = ()
+
+        def before_submit():
+            nonlocal spans
+            spans = storage.begin_writes(worker, scan.fixed_writes, permit=permit)
+
+        run = batch.launch(handle, tasks[0], config, before_submit=before_submit)
+        if permit is not None:
+            storage.written(permit, spans)
         if cache is not None:
             cache_producers.submitted(cache, run)
         binding.complete(run, retry_timeout=True)
@@ -153,7 +156,7 @@ def deploy(  # noqa: PLR0913
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * MIB,
     config=None,
     stage_placements=None,

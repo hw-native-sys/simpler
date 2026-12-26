@@ -11,44 +11,47 @@
 
 import json
 import os
+import uuid
 from collections import Counter
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
-from hashlib import sha256
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler import WorkerSpec
-from simpler.task_interface import CallConfig
-from simpler.worker import Worker
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import CallConfig, DataType
 
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, digest
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import (
+    audit_layer_arguments,
     collect,
     tail_fields,
+    verify_indexer,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect as measure_host
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_predecessor import (
+    direct_profile,
     export_layer,
     target_fingerprint,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_layer
 from tests.st.wse.host_build_graph.dsv41.common.deployment import (
     LI_GROUPS,
 )
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, FA_GROUPS, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program
+from tests.st.wse.host_build_graph.dsv41.layers.l3_c2_reuse import program as successor
 
-from ...common import measurement, scan_attention
-from ...common.golden.numerics import bf16
-from ...common.layer_outputs import deploy_checked
 from ...common.native_validation import read, verify_full_scan
-from ...common.task_barrier import check_layer
-from ...engram.runner import verify_handoff
 from .. import context
-from . import application, golden, observations, ownership
+from ..l3_c2_reuse import golden as successor_golden
+from . import golden
 
 
 def fields(binding, expected):
@@ -82,447 +85,159 @@ def fields(binding, expected):
     return specs
 
 
-def _setup(work):
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    assert profile["config_sha256"] == digest(L25_CONFIG)
-    assert profile["hardware"]["core_count"] == 30 and profile["hardware"]["pe_per_core"] == 4
-    assert all(digest(path) == sha for path, sha in profile["binaries"].items())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    return profile, previous
-
-
-def _worker(device_ids):
-    return Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in device_ids]),
-        platform="wsesim",
-        runtime="host_build_graph",
-        transport="mailbox",
-    )
-
-
-def _topology(worker, device_ids):
-    topology = []
-    for child, device in enumerate(device_ids):
-        memory = worker.device_memory(worker_id=child)
-        accessible = memory.get_base_addr(coreid=29).nbytes > 0
-        try:
-            memory.get_base_addr(coreid=30)
-        except (ValueError, RuntimeError, IndexError):
-            rejected = True
-        else:
-            raise ValueError("loaded model exposes Core30")
-        topology.append(
-            dict(
-                device_id=device,
-                core_count=30,
-                pe_per_core=4,
-                core29_accessible=accessible,
-                core30_rejected=rejected,
-            )
-        )
-    return topology
-
-
-def _payloads(worker, prepared):
-    result = []
-    for endpoint in (
-        *prepared.scan.output_addresses["selected_positions"].values(),
-        *prepared.attention.output_endpoints,
-    ):
-        result.append(scan_attention.read(worker, endpoint, "u1", (endpoint.nbytes,)).tobytes())
-    assert len(result) == 24
-    return tuple(result)
-
-
-def _reject_invalid(program, worker, inputs, built, devices, events):
-    """Reject the last page change at the public layer entry and retry a real interrupted upload."""
-    original = set(worker._fixed_allocations)
-    prepare = program.edge.prepare_attention
-    visited = []
-
-    def invalid(binding, data, cache, *args):
-        pages = cache.index_cache
-        visited.append(True)
-        changed = pages["split_table"] + np.uint32(len(pages["split_table"]))
-        with patch.dict(pages, split_table=changed):
-            return prepare(binding, data, cache, *args)
-
-    def deploy():
-        return program.deploy(worker, inputs, built=built, build_dir=built["_layer"].build_dir, device_ids=devices)
-
-    old = len(events)
-    with patch.object(program.edge, "prepare_attention", invalid), pytest.raises(ValueError, match="page table"):
-        deploy()
-    assert visited == [True] and len(events) == old and set(worker._fixed_allocations) == original
-    count = len(events.failed)
-    events.fail_after = 2
-    try:
-        with pytest.raises(OSError, match="injected SRAM"):
-            deploy()
-    finally:
-        events.fail_after = None
-    assert len(events) == old + 2 and len(events.failed) == count + 1
-    assert set(worker._fixed_allocations) == original
-    assert all(e["op"] == "h2d" for e in events[old:])
-    return events[old:]
-
-
-def _terminal_payloads(worker, binding, expected):
-    """Read each owner once at this fence, before a replay can replace its output."""
-    raw = {}
-    actual = {}
-    for name, spec in fields(binding, expected).items():
-        rows = []
-        for owner, ep in zip(spec["owners"], spec["endpoints"], strict=True):
-            key = name, owner
-            assert key not in raw
-            captured = []
-            rows.append(read(worker, ep, spec["storage_dtype"], expected[name].shape[1:], capture=captured))
-            (raw[key],) = captured
-        actual[name] = np.stack(rows)
-    assert len(raw) == 350 and sum(map(len, raw.values())) == 12_040_204
-    assert actual.keys() == expected.keys()
-    return raw, actual
-
-
-@dataclass(frozen=True)
-class _Trial:
-    exercise: bool = False
-    placement: dict | None = None
-    x_inputs: observations.XInputs | None = None
-
-
-def _exercise_writers(binding, prepared, scope):
-    if scope is None:
-        ownership.reject_replay_writes(binding, prepared)
-        return
-    bind = ownership.bind_index_cache
-
-    def observe(*args, **kwargs):
-        start = len(scope.events)
-        cache = bind(*args, **kwargs)
-        scope.writer_control(cache, kwargs["initial"], scope.events[start:])
-        return cache
-
-    with patch.object(ownership, "bind_index_cache", observe):
-        ownership.reject_replay_writes(binding, prepared)
-
-
 @contextmanager
-def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
-    exercise, x_inputs = trial.exercise, trial.x_inputs
-    observed = {}
-    prepare = program._prepare
-    download = worker.copy_from
-    with measurement.collect(work, edge=True) as events:
-        if exercise:
-            observed["failed_prefix"] = _reject_invalid(program, worker, inputs, built, devices, events)
+def _measure_stage_uploads(work):
+    phases = (
+        (program, "prepare_front", "front"),
+        (program.cache_producers, "prepare", "cache_producers"),
+        (program.index_qw, "prepare", "index_projection"),
+        (program.edge, "prepare_attention", "scan_attention"),
+        (program, "prepare_tail", "output_ffn"),
+    )
+    staged = {}
+    with measure_host(work, edge=True) as events, ExitStack() as trace:
 
-        # This scope measures the default L2 graph. L14 and publishing L2 have separate budgets.
-        single_layer = inputs.options["layer"] == 2 and not getattr(inputs, "publish_layer_output", False)
-        scope = observations.LayerScope(worker, events) if single_layer else None
-        targets = set() if x_inputs is not None else None
-        prepare_edge = program.edge.prepare_attention
+        def record(method, stage):
+            def call(*args, **kwargs):
+                first = len(events.initializers)
+                result = method(*args, **kwargs)
+                staged[stage] = events.initializers[first:]
+                return result
 
-        def record_edge(*args, **kwargs):
-            with patch.object(events, "capture_edge", True):
-                return prepare_edge(*args, **kwargs)
+            return call
 
-        def preparation(binding, *args):
-            observed["begin"] = len(events)
-            observed["runtime_begin"] = len(events.runtime_writes)
-            observed["planned_begin"] = len(events.initializers)
-            prepared = prepare(binding, *args)
-            if targets is not None:
-                targets.update((a.identity, a.base) for a in binding.stages["front"]["hc"].arenas)
-            return prepared
+        for module, name, stage in phases:
+            trace.enter_context(patch.object(module, name, record(getattr(module, name), stage)))
+        yield
 
-        def deploy(*args, **kwargs):
-            with program.prepare(*args, **kwargs) as replay:
-                replay.launch()
-                inspect_run(replay)
-                return replay.binding
+        def signature(row):
+            return tuple(row[key] for key in ("core", "offset", "nbytes", "owner", "sha256"))
 
-        def inspect_run(session):
-            binding, prepared = session.binding, session.prepared
-            begin = observed["begin"]
-            if inputs.options["layer"] == 14:
-                assert len(binding.runs) == 1
-                assert "engram" in binding.bindings.records
-            observed["events"] = events[begin:]
-            (submitted,) = [e for e in observed["events"] if e["op"] == "submit"]
-            writes = events.runtime_writes[observed["runtime_begin"] :]
-            submitted["runtime_writes"] = writes
-            observed["initialization"] = observations.check_initialization(
-                binding,
-                inputs,
-                observed["events"],
-                events.initializers[observed["planned_begin"] :],
-                writes,
-                scope=scope,
-                edge_owners=events.edge_owners,
+        actual = Counter(signature(row) for row in events if row["op"] == "h2d" and row["memory"] == "sram")
+        planned = Counter(signature(row) for rows in staged.values() for row in rows)
+        assert set(staged) == {stage for _, _, stage in phases}
+        assert all(staged.values())
+        assert planned == actual == Counter(map(signature, events.initializers))
+        (work / "stage-uploads.json").write_text(
+            json.dumps(
+                {
+                    stage: dict(calls=len(rows), bytes=sum(row["nbytes"] for row in rows))
+                    for stage, rows in staged.items()
+                },
+                indent=2,
             )
-            if x_inputs is not None:
-                x_inputs.observe(work.name, binding, prepared, inputs, events, observed["begin"])
-            if not exercise:
-                return
-            with patch.object(worker, "copy_from", download):
-                first = _payloads(worker, prepared)
-                terminals, actual = _terminal_payloads(worker, binding, expected)
-                observed["initial_checks"] = golden.check(actual, expected)
-                assert len(observed["initial_checks"]) == 118
-                _strict({"initial": {"checks": observed["initial_checks"]}})
-                _exercise_writers(binding, prepared, scope)
-            main = binding.stages["main_cache"]
-            start = len(events)
-            with (
-                patch.dict(main, table=main["table"] + np.uint32(1)),
-                pytest.raises(ValueError, match="page table"),
-            ):
-                session.launch()
-            with (
-                patch.object(prepared, "tasks", prepared.tasks[::-1]),
-                pytest.raises(ValueError, match="operand generation"),
-            ):
-                session.launch()
-            foreign = object()
-            with (
-                patch.object(session, "handle", foreign),
-                patch.object(prepared, "handle", foreign),
-                pytest.raises(ValueError, match="registration"),
-            ):
-                session.launch()
-            assert len(events) == start
-            config = CallConfig()
-            config.output_prefix = str(work / "capture-replay")
-            config.enable_dep_gen = True
-            previous = prepared.submitted
-            current = session.launch(config=config)
-            observed["replay"] = events[start:]
-            counters = Counter(row["op"] for row in observed["replay"])
-            assert counters == dict(submit=1, submit_next_level_group=1, wait=1)
-            assert current is not previous and binding.calls.completed == (previous, current)
-            (submitted_args,) = [e["arguments"] for e in observed["events"] if e["op"] == "submit_next_level_group"]
-            (replay_args,) = [e["arguments"] for e in observed["replay"] if e["op"] == "submit_next_level_group"]
-            assert len(submitted_args) == 4 and submitted_args == replay_args
-            assert [event["handle"] for event in observed["replay"] if event["op"] == "wait"] == [
-                id(current),
-            ]
-            assert [event["handle"] for event in observed["replay"] if event["op"] == "submit"] == [id(current)]
-            if x_inputs is not None:
-                x_inputs.observe("replay", binding, prepared, inputs, events, start)
-            with patch.object(worker, "copy_from", download):
-                assert first == _payloads(worker, prepared)
-                replayed, _ = _terminal_payloads(worker, binding, expected)
-                assert terminals == replayed
-            observed["replay_storage"] = dict(owners=len(terminals), nbytes=sum(map(len, terminals.values())))
-            with pytest.raises(ValueError, match="last completed"):
-                prepared.producer.ownership.authorize_replay(previous)
-            assert all(v == 2 == image.revision for _, image, v in prepared.producer.versions)
-            replay = scan_attention.capture_counts(work / "capture-replay")
-            assert (
-                replay["runs"],
-                replay["next_level"],
-                replay["dispatches"],
-                replay["tasks"],
-                replay["blocks"],
-            ) == (1, 1, 4, 85, 1640)
-            observed["replay_counts"] = dict(replay, completion_waits=1, previous_handle_waits=0, h2d_bytes=0)
-
-        with (
-            patch.object(program.edge, "prepare_attention", record_edge),
-            patch.object(program, "_prepare", preparation),
-            observations.capture_x(worker, events, targets),
-            scope.observe(deploy) if scope is not None else nullcontext(deploy) as measured,
-        ):
-            yield observed, measured
-        if scope is not None:
-            scope.finish(work, observed)
+            + "\n"
+        )
 
 
-def _observe(case, work, worker, built, inputs, expected, device_ids, chip_level, *, trial):
-    placement = trial.placement
+def run_case(case, work, *, platform, device_id, chip_level=0, remap=False, publish_delay_iters=0):
+    """Run one layer and export its verified outputs when a run root is set."""
     work.mkdir(parents=True, exist_ok=True)
-    program = application.program
-    topology = _topology(worker, device_ids)
-    input_contract = observations.input_contract(inputs)
+    inputs = context.make_inputs(2, case)
+    if publish_delay_iters:
+        inputs.options["publish_delay_iters"] = publish_delay_iters
+    expected = context.reference(inputs)
     config = CallConfig()
-    config.enable_chip_swimlane = chip_level
     config.enable_dep_gen = True
-    config.output_prefix = str(work / "capture")
-    with _measure(
-        program, worker, work, trial=trial, inputs=inputs, built=built, devices=device_ids, expected=expected
-    ) as (observation, measured):
-        binding = deploy_checked(
-            measured,
-            worker,
-            inputs,
-            built=built,
-            build_dir=work / "build",
-            config=config,
-            pto_isa_root=None,
-            device_ids=device_ids,
-            stage_placements=placement,
-            edge_placement=placement,
-        )
-    edge_evidence = scan_attention.check_capture(binding, observation["events"])
-    initialization = observation["initialization"]
-    assert initialization["edge_owners"] == edge_evidence["allocation_ids"]
-    assert initialization["edge_h2d"] == sum(edge_evidence["h2d"]["calls"].values())
-    edge_evidence["host"] = observation
-    replay = None
-    if trial.exercise:
-        replay = work / "capture-replay"
-        edge_evidence["replay_dispatches"] = scan_attention.invocation(binding, replay, observation["replay"])
-        original = {r["device"]: r["identity"] for r in edge_evidence["dispatches"]}
-        for row in edge_evidence["replay_dispatches"]:
-            previous, current = original[row["device"]], row["identity"]
-            assert previous["run_id"] != current["run_id"]
-            assert previous["owner_instance_id"] == current["owner_instance_id"]
-            for field in ("endpoint_dispatch_id", "local_capture_index"):
-                assert previous[field] < current[field]
-    sync_checked = check_layer(binding, inputs.options["layer"], replay=replay)
-    specs = fields(binding, expected)
-    raw = {}
-    actual = collect(worker, binding, expected, specs=specs, raw_owners=raw)
-    checks = golden.check(actual, expected)
-    functional = dict(
-        indexer=observations.verify_indexer(binding),
-        retrieval=verify_full_scan(worker, binding.stages["retrieval"]),
-    )
-    if "engram_y" in expected:
-        functional["engram"] = verify_handoff(worker, binding, inputs)
-    evidence = dict(
-        layer=inputs.options["layer"],
-        case=case,
-        checks=checks,
-        functional=functional,
-        topology=topology,
-        output_names=sorted(actual),
-        owner_storage=observations.owner_storage(work, specs, expected, raw),
-        input_contract=input_contract,
-        runs=len(binding.runs),
-        source_schedule="One native C2 layer per Run, with external producers counted separately",
-        scan_attention=edge_evidence,
-        input_sha256={
-            name: sha256(np.asarray(value).tobytes()).hexdigest()
-            for name, value in (
-                ("x", inputs.front[0][0]),
-                ("sink", inputs.attention["sink"]),
-                ("visible", inputs.attention["visible"]),
-            )
-        },
-        actual_sha256={name: sha256(a.tobytes()).hexdigest() for name, a in actual.items()},
-        sync_checked=sync_checked,
-        sync_check="checked" if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1" else "UNVERIFIED",
-        capture_requested=bool(config.enable_chip_swimlane),
-        chip_swimlane_level=int(config.enable_chip_swimlane),
-    )
-    (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
-    return evidence, binding, topology, specs, actual
-
-
-def _strict(reports):
-    failures = {}
-    for name, report in reports.items():
-        bad = {field: value for field, value in report["checks"].items() if not value["passed"]}
-        if bad:
-            failures[name] = bad
-    if failures:
-        raise AssertionError(json.dumps(failures, indent=2))
-
-
-def _run(case, work, worker, built, inputs, expected, device_ids, chip_level, *, trial=_Trial()):
-    evidence, binding, topology, specs, _ = _observe(
-        case, work, worker, built, inputs, expected, device_ids, chip_level, trial=trial
-    )
-    _strict({case: evidence})
-    return evidence, binding, topology, specs
-
-
-def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), cross_batch=False, publish_delay_iters=0):
-    work = Path(work)
-    profile, previous = _setup(work)
-    worker = _worker(device_ids)
-    try:
-        inputs = context.make_inputs(2, case)
-        if publish_delay_iters:
-            inputs.options["publish_delay_iters"] = publish_delay_iters
-        expected = context.reference(inputs)
-        built = application.program.build(build_dir=work / "build", pto_isa_root=None)
+    config.enable_chip_swimlane = 2 if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1" else chip_level
+    capture_root = os.environ.get("DSV41_REVIEW_CAPTURE")
+    name = f"{case}-remapped" if remap else case
+    prefix = Path(capture_root) / name if capture_root else work / "capture"
+    config.output_prefix = str(prefix)
+    built = program.build(build_dir=work / "build")
+    cores = tuple(physical_core_id(o) for o in range(CORES))
+    remapped = (143, *cores[1:])
+    stage_placements = dict(q=remapped, attention=remapped, gate=remapped) if remap else None
+    with Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph") as worker:
         worker.init()
-        evidence, binding, topology, specs = _run(case, work, worker, built, inputs, expected, device_ids, chip_level)
-        assert binding.stages["key"].arguments.scalar(8) == publish_delay_iters
-        if case == "l2_c2_full":
-            edge = evidence["scan_attention"]
-            assert edge["allocations"] == 212
-            assert sum(edge["reserved"].values()) == 17_256_960
-            assert max(edge["reserved"].values()) == 306_688
-            assert len(edge["stable"]) == 756
-            assert sum(edge["h2d"]["nbytes"].values()) == 2_775_616
-            assert len(edge["expected_writes"]) == 528
-            assert sum(row["nbytes"] for row in edge["expected_writes"]) == 14_225_416
-            assert len(evidence["checks"]) == 118 and len(evidence["owner_storage"]) == 350
-            assert sum(row["bytes"] for row in evidence["owner_storage"]) == 12_040_204
-            roles = evidence["functional"]["retrieval"]
-            assert roles["launched_scan_cores_per_device"] == [30] * 4
-            assert roles["scan_roles_per_device"]["scoring"] == [2] * 4
-        checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
-        export_root = (
-            work / "producer"
-            if cross_batch or case not in ("l2_c2_full", "l2_c2_full_128k")
-            else Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
-        )
-        export = dict(
-            layer=inputs.options["layer"],
-            case=case,
-            fields=specs,
-            expected=expected,
-            profile=profile,
-            topology=topology,
-            target=target_fingerprint(checkout),
-            provenance=inputs.incoming.get("provenance", ()),
-        )
-        if cross_batch:
-            ownership.reject_bad_sources(binding, export_root, export)
-        manifest = export_layer(binding, export_root, **export)
-        evidence["native_run_id"] = manifest["run_id"]
-        (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
-        assert manifest["status"] == "PASS"
-        if case == "cross_page_top512":
-            with pytest.raises(ValueError, match="unused acceptance"):
-                application.program.resident_outputs(binding, acceptance=manifest)
-        if cross_batch:
-            # Failed GM admission must leave the accepted, unconsumed L2 result exportable.
-            bad = replace(inputs, attention=dict(inputs.attention, pool_offset=-1))
-            allocated = set(worker._fixed_allocations)
-            with pytest.raises(ValueError, match="exceeds a selected home GM window"):
-                application.program.deploy(worker, bad, built=built, build_dir=work / "build", device_ids=device_ids)
-            assert set(worker._fixed_allocations) == allocated
-            layer = observations.submitted_run(worker, binding.completion, evidence["scan_attention"]["host"]["events"])
-            _cross_batch(worker, binding, expected, manifest, work / "resident", device_ids, layer)
-        return evidence
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous
-
-
-def _changed():
-    inputs = golden.make_inputs("l2_c2_full")
-    inputs.attention["sink"] = np.asarray(inputs.attention["sink"], "<f4") + np.float32(0.125)
-    slots = inputs.attention["visible"].copy()
-    slots[:, 0] = -1
-    slots[:, 2] = slots[:, 1]
-    inputs.attention["visible"] = slots
-    return inputs
+        with (
+            _measure_stage_uploads(work) if remap else nullcontext(),
+            patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit,
+        ):
+            binding = program.deploy(
+                worker,
+                inputs,
+                built=built,
+                build_dir=work / "build",
+                config=config,
+                stage_placements=stage_placements,
+            )
+        try:
+            submit.assert_called_once()
+            assert binding.stages["key"].arguments.scalar(8) == publish_delay_iters
+            audit_layer_arguments(binding, submit.call_args.args[1])
+            assert len(binding.runs) == 1 and binding.completion.finalized
+            specs = fields(binding, expected)
+            actual = collect(worker, binding, expected, specs=specs)
+            checks = golden.check(actual, expected)
+            if remap:
+                original_checks = golden.check(actual, golden.reference(inputs))
+                (work / "original-golden.json").write_text(json.dumps(original_checks, indent=2) + "\n")
+                assert all(check["passed"] for check in original_checks.values()), {
+                    name: check for name, check in original_checks.items() if not check["passed"]
+                }
+            assert all(check["passed"] for check in checks.values()), {
+                name: check for name, check in checks.items() if not check["passed"]
+            }
+            capture = prefix.with_name(prefix.name + "-layer")
+            calendar = json.loads((capture / "calendar.json").read_text())
+            used = {core for core, row in enumerate(calendar["cores"]) if row}
+            assert used == (set(cores) | {143} if remap else set(cores))
+            graph = json.loads((capture / "deps.json").read_text())
+            layout = remapped if remap else cores
+            stages = {}
+            for kernel, expected_cores in (
+                (138, set(layout)),
+                (134, {layout[owner] for group in FA_GROUPS for owner in group}),
+            ):
+                (stage,) = (task for task in graph["tasks"] if task["kernel_ids"][0] == kernel)
+                assert stage["block_num"] == len(expected_cores)
+                stages[kernel] = stage["task_id"]
+                assert {
+                    core
+                    for core, row in enumerate(calendar["cores"])
+                    if any(str(job["task"]) == stage["task_id"] for job in row)
+                } == expected_cores
+            assert (stages[138], stages[134]) in {(edge["pred"], edge["succ"]) for edge in graph["edges"]}
+            sync_checked = check_layer(binding, inputs.options["layer"])
+            evidence = dict(
+                layer=inputs.options["layer"],
+                case=case,
+                checks=checks,
+                functional=dict(
+                    indexer=verify_indexer(binding),
+                    retrieval=verify_full_scan(worker, binding.stages["retrieval"]),
+                ),
+                output_names=sorted(actual),
+                runs=len(binding.runs),
+                sync_checked=sync_checked,
+                chip_swimlane_level=int(config.enable_chip_swimlane),
+            )
+            if (base := os.environ.get("DSV41_RUN_ROOT")) and not remap:
+                profile, topology = direct_profile(worker, device_id)
+                checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
+                manifest = export_layer(
+                    binding,
+                    Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", Path(base) / "layers" / case / "run")),
+                    layer=inputs.options["layer"],
+                    case=case,
+                    fields=specs,
+                    expected=expected,
+                    profile=profile,
+                    topology=topology,
+                    target=target_fingerprint(checkout),
+                    provenance=inputs.incoming.get("provenance", ()),
+                )
+                evidence.update(native_run_id=manifest["run_id"], topology=topology)
+            (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+            return evidence
+        finally:
+            binding.batch.close()
 
 
 def _successor(expected):
     from ...common.golden.generated_inputs import generated  # noqa: PLC0415
-    from ..l3_c2_reuse import application as successor  # noqa: PLC0415
+    from ..l3_c2_reuse import golden as successor_golden  # noqa: PLC0415
 
     # Only the independent L2 reference enters the L3 reference.
     inputs = golden.make_inputs("l2_c2_full")
@@ -533,29 +248,30 @@ def _successor(expected):
         pool=expected["compressed_pool"][0],
         ids=[row[1 : 1 + row[0]] for row in headers],
     )
-    target = successor.golden.reference(inputs)
+    target = successor_golden.reference(inputs)
     return inputs, target
 
 
-def run_pair(work, device_ids, chip_level):
+def run_pair(work, *, platform, device_id, chip_level=0):
+    from ....layers.l3_c2_reuse import program as successor  # noqa: PLC0415
     from ....multilayers.l2_l3 import program as pair  # noqa: PLC0415
-    from ..l3_c2_reuse import application as successor  # noqa: PLC0415
-    from ..l3_c2_reuse import runner as reuse  # noqa: PLC0415
+    from ..l3_c2_reuse import golden as successor_golden  # noqa: PLC0415
 
-    profile, previous = _setup(work)
-    worker = _worker(device_ids)
-    try:
-        inputs = context.make_inputs(2, "l2_c2_full")
-        expected = context.reference(inputs)
-        reader, target = _successor(expected)
-        root = work / "build"
-        built = {2: application.program.build(build_dir=root / "l2"), 3: successor.program.build(build_dir=root / "l3")}
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    inputs = context.make_inputs(2, "l2_c2_full")
+    expected = context.reference(inputs)
+    reader, target = _successor(expected)
+    root = work / "build"
+    built = {2: program.build(build_dir=root / "l2"), 3: successor.build(build_dir=root / "l3")}
+    config = CallConfig()
+    config.output_prefix = str(work / "capture")
+    config.enable_chip_swimlane = chip_level
+    config.enable_dep_gen = True
+    checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
+    with Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph") as worker:
         worker.init()
-        config = CallConfig()
-        config.output_prefix = str(work / "capture")
-        config.enable_chip_swimlane = chip_level
-        config.enable_dep_gen = True
-        checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
+        profile, topology = direct_profile(worker, device_id)
 
         def accept(producer):
             return export_layer(
@@ -566,18 +282,17 @@ def run_pair(work, device_ids, chip_level):
                 fields=fields(producer, expected),
                 expected=expected,
                 profile=profile,
-                topology=_topology(worker, device_ids),
+                topology=topology,
                 target=target_fingerprint(checkout),
                 provenance=inputs.incoming.get("provenance", ()),
             )
 
-        chain = deploy_checked(
-            pair.deploy,
+        chain = pair.deploy(
             worker,
             {2: inputs, 3: reader},
             built=built,
             build_dir=root,
-            device_ids=device_ids,
+            device_ids=(device_id,),
             config=config,
             accept=accept,
         )
@@ -585,200 +300,241 @@ def run_pair(work, device_ids, chip_level):
             producer, result = chain.layers.values()
             assert producer.batch is result.batch is chain.batch
             assert len(producer.runs) == len(result.runs) == 1
-            actual = collect(worker, result, target, specs=reuse.fields(result, target))
-            checks = successor.golden.check(actual, target)
+            actual = collect(worker, result, target, specs=tail_fields(result, target))
+            checks = successor_golden.check(actual, target)
             assert checks and all(test["passed"] for test in checks.values())
         finally:
             chain.close()
         assert not worker._fixed_allocations
-        ownership.reuse_released_pool(producer)
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous
+        program.edge.check_pool(worker, vars(inputs))
 
 
-def _cross_batch(worker, binding, expected, manifest, work, devices, layer):
-    from ..l3_c2_reuse import application as successor  # noqa: PLC0415
-    from ..l3_c2_reuse import runner as reuse  # noqa: PLC0415
+def _read_layer(worker, binding, expected):
+    raw = {}
+    actual = collect(worker, binding, expected, specs=fields(binding, expected), raw_owners=raw)
+    return actual, raw
 
-    inputs, target = _successor(expected)
-    # Obtain a genuine unrelated successful handle without launching another model or Chip task.
-    foreign = worker.submit(worker.register(lambda *_: None, kind="orch"))
-    foreign_id = foreign._run_id
-    foreign.wait(timeout=1200)
-    assert foreign.finalized and foreign is not binding.completion and foreign._worker is worker
-    for invalid in (None, layer["run_id"]):
-        with pytest.raises(AssertionError, match="invalid control run ID"):
-            observations.distinct_run(layer, invalid)
-    observations.distinct_run(layer, foreign_id)
-    ownership.reject_bad_receipts(binding, manifest, foreign)
-    native = application.program.resident_outputs(binding, acceptance=manifest)
-    ownership.retained(binding, manifest, native, foreign)
-    inputs.incoming["resident"] = native
-    with pytest.raises(ValueError, match="overlaps retained"):
-        application.program.edge.check_pool(worker, vars(inputs))
-    with pytest.raises(ValueError, match="lease"):
-        native["lease"].verify(worker, dict(native, pool_run_id="wrong-run"))
-    built = successor.program.build(build_dir=work / "build")
-    config = CallConfig()
-    config.output_prefix = str(work / "capture")
-    config.enable_dep_gen = True
-    ownership.reject_bad_successor(binding, successor.program.deploy, inputs, built, work, devices, config)
-    result = deploy_checked(
-        successor.program.deploy,
-        worker,
-        inputs,
-        built=built,
-        build_dir=work / "build",
-        device_ids=devices,
-        config=config,
-        global_offset=binding.next_global_offset,
-    )
-    actual = collect(worker, result, target, specs=reuse.fields(result, target))
-    checks = successor.golden.check(actual, target)
-    assert checks and all(test["passed"] for test in checks.values())
-    assert all(e.address.identity not in worker._fixed_allocations for e in native["selection_sources"])
-    application.program.edge.check_pool(worker, vars(inputs))
-    ownership.reuse_released_pool(binding)
-    with pytest.raises(ValueError, match="lease"):
-        native["lease"].verify(worker, native)
-    with pytest.raises(ValueError, match="released"):
-        native["lease"].release()
-    (work / "resident.json").write_text(
-        json.dumps(dict(source_run_id=manifest["run_id"], checks=checks, negative_control_run=foreign_id), indent=2)
-        + "\n"
+
+def _read_first_run(worker, binding, expected):
+    # The replay hook runs before deploy() seals its completed terminal views.
+    actual, raw = {}, {}
+    for name, spec in fields(binding, expected).items():
+        observed = []
+        for owner, endpoint in zip(spec["owners"], spec["endpoints"], strict=True):
+            captured = []
+            observed.append(read(worker, endpoint, spec["storage_dtype"], expected[name].shape[1:], capture=captured))
+            (raw[name, owner],) = captured
+        actual[name] = np.stack(observed)
+    return actual, raw
+
+
+def _byte_comparison(left, right):
+    keys = left.keys() | right.keys()
+    return dict(
+        compared=len(keys),
+        mismatches=[
+            (name, owner) for name, owner in sorted(keys) if left.get((name, owner)) != right.get((name, owner))
+        ],
     )
 
 
-def _layout():
-    q = tuple(tuple((11 * i + 2 + c) % 30 for i in range(30)) for c in range(4))
-    scan = tuple(tuple(q[c][owner % 30] for group in LI_GROUPS[2 * c : 2 * c + 2] for owner in group) for c in range(4))
-    attention = tuple(
-        tuple((7 * (owner % 30) + 13 + 3 * c) % 30 for group in LI_GROUPS[2 * c : 2 * c + 2] for owner in group[:10])
-        for c in range(4)
-    )
-    wo = tuple(tuple((17 * i + 21 + 5 * c) % 30 for i in range(30)) for c in range(4))
-    return dict(q=q, scan=scan, attention=attention, wo_input=wo)
-
-
-def _changed_x():
-    inputs = golden.make_inputs("l2_c2_full")
-    operands, gamma = inputs.front
-    changed = bf16(operands[0] * np.float32(0.875) + np.float32(0.0625))
-    assert not np.array_equal(changed, operands[0])
-    return replace(inputs, front=((changed, *operands[1:]), gamma))
-
-
-def _public_failures(work, worker, built, inputs, devices):
-    """A public exception returns no front to an internal retry owner."""
-    program = application.program
-    original = set(worker._fixed_allocations)
-    for attempt in range(2):
-        folder = work / f"third-upload-{attempt}"
-        with measurement.collect(folder, edge=True) as events:
-            events.fail_after = 2
-            with pytest.raises(OSError, match="injected SRAM"):
-                program.deploy(worker, inputs, built=built, build_dir=work / "build", device_ids=devices)
-        assert len(events.failed) == 1
-        assert [r["op"] for r in events] == ["h2d", "h2d"]
-        assert set(worker._fixed_allocations) == original
-
-
-def _observe_change(folder, worker, built, inputs, devices, chip_level, placement, x_inputs):
-    expected = golden.reference(inputs)
-    evidence, binding, _, specs, actual = _observe(
-        "l2_c2_full",
-        folder,
-        worker,
-        built,
-        inputs,
-        expected,
-        devices,
-        chip_level,
-        trial=_Trial(placement=placement, x_inputs=x_inputs),
-    )
-    payloads = _payloads(worker, binding.stages["scan_attention"])
-    assert len(expected) == len(evidence["checks"]) == len(actual) == 118
-    assert sum(len(x["owners"]) for x in specs.values()) == 350
-    np.savez(folder / "actual.npz", **actual)
-    np.savez(folder / "golden.npz", **expected)
-    np.savez(
-        folder / "edge.npz",
-        headers=np.stack([np.frombuffer(raw, "u1") for raw in payloads[:8]]),
-        attention=np.stack([np.frombuffer(raw, "u1") for raw in payloads[8:]]),
-    )
-    return evidence, actual, payloads, binding
-
-
-def _compare_pair(work, first, same_worker, fresh):
-    changed, arrays, payloads, _ = same_worker
-    repeated, other, outputs, _ = fresh
-    assert first["scan_attention"]["attention_sha256"] != changed["scan_attention"]["attention_sha256"]
-    assert changed["input_sha256"] == repeated["input_sha256"]
-    assert changed["input_contract"] == repeated["input_contract"]
-    observations.compare_storage(work, changed, repeated)
-    assert changed["actual_sha256"] == repeated["actual_sha256"]
-    assert changed["checks"] == repeated["checks"]
-    assert arrays.keys() == other.keys() and payloads == outputs
-    for name, value in arrays.items():
-        assert value.dtype == other[name].dtype and value.shape == other[name].shape
-        assert value.tobytes() == other[name].tobytes(), name
-    for name in ("selection_sha256", "attention_sha256"):
-        assert changed["scan_attention"][name] == repeated["scan_attention"][name]
-    reports = dict(changed=changed, fresh=repeated)
-    (work / "comparison.json").write_text(json.dumps({k: v["checks"] for k, v in reports.items()}, indent=2) + "\n")
-    return reports
-
-
-def run_rebind(work, device_ids, chip_level, *, change_x=False):
-    """Evaluate both real invocations before applying the original numerical assertions."""
-    work = Path(work)
-    _, previous = _setup(work)
+def run_rebind(work, *, platform, device_id, change, monkeypatch):
+    sync = os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
+    if sync:
+        monkeypatch.setenv("SIMPLER_WSE_CAPTURE_MEMORY", "0")
+        monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
     case = "l2_c2_full"
-    create = _changed_x if change_x else _changed
-    device_ids = tuple(device_ids) if change_x else tuple(device_ids[i] for i in (2, 0, 3, 1))
-    remap = None if change_x else _layout()
-    worker = _worker(device_ids)
-    try:
-        built = application.program.build(build_dir=work / "build")
-        worker.init()
-        inputs = golden.make_inputs(case)
-        x_inputs = observations.XInputs(inputs) if change_x else None
-        if change_x:
-            _public_failures(work, worker, built, inputs, device_ids)
-        first, old, _, _ = _run(
-            case,
-            work / "first",
+    inputs = golden.make_inputs(case)
+    expected = golden.reference(inputs)
+    built = program.build(build_dir=work / "build")
+    execute = program._execute
+    checks = {}
+    initial_raw = {}
+
+    def capture(path):
+        config = CallConfig()
+        config.enable_dep_gen = True
+        config.output_prefix = str(path)
+        if sync:
+            config.enable_chip_swimlane = 2
+        return config
+
+    def deploy(worker, sample, config=None, stage_placements=None):
+        return program.deploy(
             worker,
-            built,
+            sample,
+            built=built,
+            build_dir=work / "build",
+            config=config,
+            stage_placements=stage_placements,
+        )
+
+    replay_path = work / "capture-replay"
+
+    def run_twice(binding, prepared, handle, *, config=None):
+        first = execute(binding, prepared, handle, config=config)
+        initial, raw = _read_first_run(binding.worker, binding, expected)
+        checks["original"] = golden.check(initial, expected)
+        initial_raw.update(raw)
+        with patch.object(binding.worker, "copy_to", side_effect=AssertionError("replay attempted H2D")):
+            replay = execute(binding, prepared, handle, config=capture(replay_path))
+        assert replay is not first and binding.calls.completed == (first, replay)
+        assert all(version == generation.revision == 2 for _, generation, version in prepared.producer.versions)
+        return replay
+
+    if change == "x":
+        operands, gamma = inputs.front
+        changed = bf16(operands[0] * np.float32(0.875) + np.float32(0.0625))
+        sample = replace(inputs, front=((changed, *operands[1:]), gamma))
+    else:
+        visible = inputs.attention["visible"].copy()
+        visible[:, 0] = -1
+        visible[:, 2] = visible[:, 1]
+        sample = replace(
             inputs,
-            golden.reference(inputs),
-            device_ids,
-            chip_level,
-            trial=_Trial(exercise=True, x_inputs=x_inputs),
+            attention=dict(inputs.attention, sink=inputs.attention["sink"] + np.float32(0.125), visible=visible),
         )
-        changed = _observe_change(work / "changed", worker, built, create(), device_ids, chip_level, remap, x_inputs)
-        before = first["input_sha256"]
-        after = changed[0]["input_sha256"]
-        assert {name for name in before if before[name] != after[name]} == ({"x"} if change_x else {"sink", "visible"})
-        with pytest.raises(ValueError, match="no longer live"):
-            old.stages["scan_attention"].producer.require_live()
-        assert (
-            old.outputs["main_cache"]["pool"]["global_offset"]
-            == changed[3].outputs["main_cache"]["pool"]["global_offset"]
-        )
-        assert old.stages["scan_attention"].submitted is not changed[3].stages["scan_attention"].submitted
-        worker.close()
-        worker = _worker(device_ids)
+    changed_expected = golden.reference(sample)
+    worker_options = dict(spec=WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph")
+    with Worker(**worker_options) as worker:
         worker.init()
-        fresh = _observe_change(work / "fresh", worker, built, create(), device_ids, chip_level, None, x_inputs)
-        if x_inputs is not None:
-            (work / "x-shards.json").write_text(json.dumps(x_inputs.runs, indent=2) + "\n")
-            x_inputs.check(old, changed[3], fresh[3])
-        reports = _compare_pair(work, first, changed, fresh)
-        if change_x:
-            _strict(reports)
-        return reports["changed"]["checks"]
-    finally:
-        worker.close()
-        RuntimeBuilder._LIB_DIR = previous
+        if change == "x":
+            allocations = set(worker._fixed_allocations)
+            copy_to = worker.copy_to
+            for _ in range(2):
+                transfers = []
+
+                def fail_third(*args, **kwargs):
+                    if len(transfers) == 2:
+                        raise OSError("injected SRAM upload failure")
+                    transfers.append(args[0])
+                    return copy_to(*args, **kwargs)
+
+                with (
+                    patch.object(worker, "copy_to", side_effect=fail_third),
+                    patch.object(worker, "_submit_locked") as submit,
+                    pytest.raises(OSError, match="injected SRAM upload failure"),
+                ):
+                    deploy(worker, inputs)
+                submit.assert_not_called()
+                assert len(transfers) == 2 and set(worker._fixed_allocations) == allocations
+        with patch.object(program, "_execute", side_effect=run_twice):
+            prior = deploy(worker, inputs, capture(work / "capture"))
+        try:
+            check_layer(prior, inputs.options["layer"], replay=replay_path)
+            replay_actual, replay_raw = _read_layer(worker, prior, expected)
+            checks["replay"] = golden.check(replay_actual, expected)
+            replay_bytes = _byte_comparison(initial_raw, replay_raw)
+            initial_raw.clear()
+            del replay_actual, replay_raw
+            placement = None
+            if change == "sink-and-visible":
+                cores = tuple(physical_core_id(owner) for owner in range(CORES))
+                remapped = (143, *cores[1:])
+                placement = dict(q=remapped, attention=remapped, gate=remapped)
+            rebound = deploy(worker, sample, stage_placements=placement)
+            try:
+                with pytest.raises(ValueError, match="no longer live"):
+                    prior.stages["scan_attention"].producer.require_live()
+                changed_actual, changed_raw = _read_layer(worker, rebound, changed_expected)
+            finally:
+                rebound.batch.close()
+        finally:
+            prior.batch.close()
+    with Worker(**worker_options) as worker:
+        worker.init()
+        fresh = deploy(worker, sample)
+        try:
+            fresh_actual, fresh_raw = _read_layer(worker, fresh, changed_expected)
+        finally:
+            fresh.batch.close()
+    checks.update(
+        rebound=golden.check(changed_actual, changed_expected),
+        fresh=golden.check(fresh_actual, changed_expected),
+    )
+    byte_checks = dict(original_vs_replay=replay_bytes, rebound_vs_fresh=_byte_comparison(changed_raw, fresh_raw))
+    evidence = dict(change=change, rebound_placement=placement, golden=checks, byte_comparisons=byte_checks)
+    (work / "rebind-checks.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    failed = {
+        run: {name: item for name, item in results.items() if not item["passed"]} for run, results in checks.items()
+    }
+    assert not any(failed.values()) and not any(row["mismatches"] for row in byte_checks.values()), (
+        failed,
+        byte_checks,
+    )
+
+
+def run_cross_batch(work, *, platform, device_id):
+    case = "l2_c2_full"
+    inputs = golden.make_inputs(case)
+    expected = golden.reference(inputs)
+    downstream, expected_l3 = _successor(expected)
+    built = program.build(build_dir=work / "layer2")
+    with Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph") as worker:
+        worker.init()
+        producer = program.deploy(worker, inputs, built=built, build_dir=work / "layer2")
+        try:
+            profile, topology = direct_profile(worker, device_id)
+            checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
+            acceptance = export_layer(
+                producer,
+                work / "layers" / case / "run",
+                layer=2,
+                case=case,
+                fields=fields(producer, expected),
+                expected=expected,
+                profile=profile,
+                topology=topology,
+                target=target_fingerprint(checkout),
+                provenance=inputs.incoming.get("provenance", ()),
+            )
+            native = program.resident_outputs(producer, acceptance=acceptance)
+            lease = native["lease"]
+            roots = native["selection_sources"]
+            retained_tensor = roots[0].tensor()
+            downstream.incoming["resident"] = native
+            execute = successor.execute_reuse
+
+            def check_read(binding, sample, sources):
+                assert lease.state == "reading"
+                assert all(a is b for a, b in zip(sources["selection_sources"], roots, strict=True))
+                assert sources["pool"] is producer.outputs["main_cache"]["pool"]
+                assert sources["pool_binding"] is native["home_tensors"]
+                with pytest.raises(ValueError, match="busy"):
+                    lease.release()
+                with pytest.raises(ValueError, match="overlaps retained"):
+                    upload(worker, roots[0].address, bytes(roots[0].nbytes))
+                with pytest.raises(ValueError, match="overlaps retained"):
+                    program.edge.check_pool(worker, vars(inputs))
+                return execute(binding, sample, sources)
+
+            with patch.object(successor, "execute_reuse", side_effect=check_read):
+                result = successor.deploy(
+                    worker,
+                    downstream,
+                    built=successor.build(build_dir=work / "layer3"),
+                    build_dir=work / "layer3",
+                    global_offset=producer.next_global_offset,
+                )
+            try:
+                actual = collect(worker, result, expected_l3, specs=tail_fields(result, expected_l3))
+                assert all(item["passed"] for item in successor_golden.check(actual, expected_l3).values())
+                assert lease.state == "released" and result.completion.finalized
+                assert all(root.address.identity not in worker._fixed_allocations for root in roots)
+                program.edge.check_pool(worker, vars(inputs))
+                with pytest.raises(ValueError, match="lease"):
+                    lease.verify(worker, native)
+                with (
+                    patch.object(worker, "copy_to", side_effect=AssertionError("expired selection reached H2D")),
+                    patch.object(
+                        worker, "_submit_locked", side_effect=AssertionError("expired selection reached submit")
+                    ),
+                    pytest.raises(ValueError, match="stale|revoked"),
+                ):
+                    worker.device_memory().bind_input(
+                        retained_tensor, shape=retained_tensor.shapes, dtype=DataType.UINT8
+                    )
+            finally:
+                result.batch.close()
+        finally:
+            producer.batch.close()

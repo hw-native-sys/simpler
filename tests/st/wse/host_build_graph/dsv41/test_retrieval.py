@@ -124,7 +124,7 @@ def test_retrieval(request, tmp_path, monkeypatch, st_platform, st_device_ids, m
     inputs = golden.make_inputs(case)
     inputs["observe_scores"] = True
     inputs["query_codes"].flags.writeable = False
-    program = build_device_program(tmp_path / "build")
+    program = build_device_program(tmp_path / "build", platform=st_platform)
     check_registration(
         program,
         chip_args=[D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15,

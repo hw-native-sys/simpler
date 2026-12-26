@@ -7,8 +7,34 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Use the common explicit 30-Core/four-Device execution fixture."""
+"""Run the resident chain on the standard single-Device simulator."""
 
-from tests.st.wse.host_build_graph.dsv41.cases.layers.conftest import wse_layer_worker
+import os
+from pathlib import Path
 
-__all__ = ["wse_layer_worker"]
+import pytest
+from simpler import Worker, WorkerSpec
+
+from tests.st.wse.host_build_graph.dsv41.cases.conftest import dsv41_compilation_cache
+
+__all__ = ["dsv41_compilation_cache", "wse_chain_worker"]
+
+
+@pytest.fixture(autouse=True)
+def chain_fixtures(tmp_path, monkeypatch, dsv41_compilation_cache):
+    """Keep the chain inputs under the test workspace."""
+    if "DSV41_FIXTURES" not in os.environ:
+        monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+
+
+@pytest.fixture
+def wse_chain_work(tmp_path):
+    return Path(os.environ.get("DSV41_MULTI_WORK", tmp_path))
+
+
+@pytest.fixture
+def wse_chain_worker(st_platform, st_device_ids):
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        assert worker.device_memory().get_base_addr(coreid=143).nbytes > 0
+        yield worker

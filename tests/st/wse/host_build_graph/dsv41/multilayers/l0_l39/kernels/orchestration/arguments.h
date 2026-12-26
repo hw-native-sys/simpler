@@ -49,12 +49,9 @@ inline int32_t resolve_kernel(int32_t kernel) {
 }
 
 inline std::unique_ptr<NativeArguments> bind(const ChipTaskArgs &root, unsigned stage) {
-    const unsigned device = rt_wse_device_id();
-    unsigned child = 0;
-    while (child < 4 && Devices[child] != device)
-        ++child;
-    if (child == 4 || layer >= Layers || stage >= Stages) throw std::invalid_argument("invalid layer binding");
-    const auto &row = Records[(stage * Layers + layer) * 4 + child];
+    if (rt_wse_device_id() != Device || layer >= Layers || stage >= Stages)
+        throw std::invalid_argument("invalid layer binding");
+    const auto &row = Records[stage * Layers + layer];
     if (!row.signature) throw std::invalid_argument("unbound layer stage");
     auto args = std::make_unique<NativeArguments>(row.tensors);
     for (unsigned i = 0; i < row.tensors; ++i) {

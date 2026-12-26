@@ -16,6 +16,7 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache
 from tests.st.wse.host_build_graph.dsv41.common.compressor_writeback import program
 
+from ...common.topology import interleaved_owner
 from . import golden
 
 INTERFACE_VERSION = 2
@@ -24,10 +25,10 @@ CACHE_OWNERS = (2, 5, 18, 26, 44, 65, 89, 110)
 PROBE_OWNER = 114
 
 
-def deploy_cache_chain(worker, inputs, *, work, pto_isa_root=None, chip_level=0, device_ids=(0, 1, 2, 3)):
+def deploy_cache_chain(worker, inputs, *, work, pto_isa_root=None, chip_level=0, device_ids=(0,)):
     work = Path(work)
     built = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root)
-    scope = tuple(30 * (i % 4) + i // 4 for i in range(120))
+    scope = tuple(interleaved_owner(i) for i in range(120))
     plan = program.prepare(
         worker,
         inputs,

@@ -9,83 +9,82 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
 #include <array>
 #include <vector>
 
 namespace dsv41::window_cache {
-inline constexpr unsigned Tensors = 92, Scalars = 7 + 4 * CoreListWords;
-inline constexpr unsigned Kernel = 20, ReplicaKernel = 221;
-inline void validate(const ChipTaskArgs &args) {
-    const unsigned child = args.scalar<unsigned>(0);
-    if (args.scalar_count() != Scalars || args.tensor_count() != Tensors || child >= 4 ||
-        args.scalar<unsigned>(2) >= 8 || args.scalar<unsigned>(3 + child) != rt_wse_device_id())
-        __builtin_trap();
-}
+inline constexpr unsigned Tensors = 368, Kernel = 20, ReplicaKernel = 221;
 inline bool receiver(unsigned core) { return core % 3 != 2; }
 inline Tensor view(const ChipTaskArgs &args, unsigned index) {
     auto tensor = args.tensor(index).ref();
     tensor.manual_dep = true;
     return tensor;
 }
-inline void deploy_prepare(const ChipTaskArgs &args) {
+
+inline void validate(const ChipTaskArgs &args) {
+    if (args.tensor_count() != Tensors || args.scalar_count() != 21 || args.scalar<unsigned>(1) >= WSE_GROUP_COUNT)
+        throw std::invalid_argument("invalid Window Cache arguments");
+}
+
+inline void deploy_compute(const ChipTaskArgs &args) {
     validate(args);
-    const unsigned child = args.scalar<unsigned>(0);
-    const CoreList placement(args, 7 + child * CoreListWords);
-    std::array<std::array<Tensor, 4>, 8> views;
-    std::array<CoreTaskArgs, 8> computation;
+    std::vector<CoreTaskArgs> computation(32);
+    std::vector<std::array<Tensor, 4>> compute_views(32);
     WseLaunchSpec prepare;
     prepare.thread_num = 4;
-    for (unsigned local = 0; local < 8; ++local) {
-        const unsigned rank = 4 * local + child, core = placement.core_at(local);
-        auto &v = views[local];
+    for (unsigned index = 0; index < 32; ++index) {
+        const unsigned reticle = index / 8, local = index % 8, rank = 4 * local + reticle;
+        auto &v = compute_views[rank];
         for (unsigned i = 0; i < 3; ++i)
-            v[i] = view(args, 28 + i * 8 + local);
-        v[3] = view(args, local);
-        computation[local].add_input(v[0], v[1], v[2]);
-        computation[local].add_inout(v[3]);
-        computation[local].add_scalar(rank, args.scalar<uint32_t>(1));
+            v[i] = window_cache::view(args, 112 + i * 32 + index);
+        v[3] = window_cache::view(args, index);
+        auto &op = computation[rank];
+        op.add_input(v[0], v[1], v[2]);
+        op.add_inout(v[3]);
+        op.add_scalar(rank, args.scalar<uint32_t>(0));
+        const auto core = physical_core_id(args, 17, index, region_owner(reticle, 20 + local));
         prepare.placement.emplace_back(core);
-        prepare.block_args.push_back(&computation[local]);
+        prepare.block_args.push_back(&op);
     }
     CoreTaskArgs compute;
-    compute.launch_spec.set_block_num(8);
+    compute.launch_spec.set_block_num(computation.size());
     orchestration::submit(Kernel, compute, prepare);
 }
+
 inline void deploy_replicas(const ChipTaskArgs &args) {
     validate(args);
-    const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(2);
-    std::array<std::array<Tensor, 3>, 30> frames;
+    const auto device = rt_wse_device_id();
+    const unsigned group = args.scalar<unsigned>(1);
+    std::vector<CoreTaskArgs> replicas(120);
+    std::vector<std::array<Tensor, 3>> replica_views(120);
     std::vector<wse::GroupEndpoint> members;
-    for (unsigned owner = 0; owner < 120; ++owner)
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({args.scalar<unsigned>(3 + owner / 30), owner % 30, pe});
-    orchestration::define_group(group, members, true);
-    std::array<CoreTaskArgs, 30> replicas;
     WseLaunchSpec gather;
     gather.thread_num = 4;
     gather.group_ids = {group};
-    for (unsigned core = 0; core < 30; ++core) {
-        auto &task = replicas[core];
-        const unsigned index = 2 * (core / 3) + (core % 3 == 1);
-        auto &v = frames[core];
-        v[0] = view(args, 8 + index);
-        v[1] = view(args, 52 + index);
-        v[2] = view(args, 72 + index);
-        task.add_inout(v[0]);
-        task.add_input(v[1], v[2]);
-        task.add_scalar(group, receiver(core));
+    for (unsigned slot = 0; slot < 120; ++slot) {
+        const unsigned reticle = slot / LogicalCoresPerRegion, local = slot % LogicalCoresPerRegion;
+        const auto core = physical_core_id(args, 2, slot, slot);
+        const unsigned receiver_idx = reticle * 20 + 2 * (local / 3) + (local % 3 == 1);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        auto &v = replica_views[slot];
+        v[0] = window_cache::view(args, 32 + receiver_idx);
+        v[1] = window_cache::view(args, 208 + receiver_idx);
+        v[2] = window_cache::view(args, 288 + receiver_idx);
+        auto &op = replicas[slot];
+        op.add_inout(v[0]);
+        op.add_input(v[1], v[2]);
+        op.add_scalar(group, window_cache::receiver(local));
         gather.placement.emplace_back(core);
-        gather.block_args.push_back(&task);
+        gather.block_args.push_back(&op);
     }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(30);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(ReplicaKernel, invocation, gather);
+    CoreTaskArgs replicate;
+    replicate.launch_spec.set_block_num(replicas.size());
+    replicate.launch_spec.set_require_sync_start(true);
+    orchestration::define_group(group, members, true);
+    orchestration::submit(ReplicaKernel, replicate, gather);
 }
-inline void deploy(const ChipTaskArgs &args) {
-    deploy_prepare(args);
-    deploy_replicas(args);
-}
+
 }  // namespace dsv41::window_cache

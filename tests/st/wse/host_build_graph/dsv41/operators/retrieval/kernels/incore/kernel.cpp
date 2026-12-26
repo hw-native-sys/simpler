@@ -32,10 +32,10 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
     const unsigned pe = get_pe_id();
     auto block = wse::init_block_group(args);
     const unsigned groups = args[Fields];
-    auto group = wse::init_group(args, groups & 1);
-    const auto layer = groups >> 1;
+    auto group = wse::init_group(args, groups & 255);
+    const auto layer = groups >> 8;
     if (layer) {
-        if (layer != LayerGroup) __builtin_trap();
+        if (layer != LayerGroup && layer != DirectLayerGroup) __builtin_trap();
         // Publish the K update on child 0 and drain every query/weight receiver.
         pipe_sync();
         wse::init_group(args, layer).sync();

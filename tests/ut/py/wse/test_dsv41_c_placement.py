@@ -14,6 +14,7 @@ from itertools import combinations
 import numpy as np
 import pytest
 
+from tests.st.wse.host_build_graph.dsv41.common.topology import region_owner
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import compact_rows
 
@@ -93,7 +94,7 @@ def test_host_rescan_replicas_follow_live_order_including_partial_block(start):
         tail = (visible - 1) // 8
         ids = list(range(tail, tail - n, -1))
         order = ids[token:] + ids[:token]
-        root = 30 * (token // 2) + 3 * (token % 2)
+        root = region_owner(token // 2, 3 * (token % 2))
         headers[root] = np.asarray([[n, *order]], "<i4")
         for s in range(15):
             stripe = order[n * s // 15 : n * (s + 1) // 15]

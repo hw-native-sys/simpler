@@ -9,27 +9,25 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
-#include "../../../../common/orchestration/composition.h"
-#include "../../../../common/orchestration/native_arguments.h"
 #include "../../../../operators/wo_input/kernels/orchestration/deploy.h"
 #include "../../../../operators/wo_projection/kernels/orchestration/deploy.h"
 #include "../../../../operators/hc_ffn/kernels/orchestration/deploy.h"
 #include "../../../../operators/gate/kernels/orchestration/deploy.h"
 #include "../../../../operators/ffn/kernels/orchestration/deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
 
 namespace dsv41::l0_swa {
-struct OutputArguments {
-    const ChipTaskArgs &input, &projection, &hc, &gate, &ffn;
-};
 
-inline orchestration::Tasks deploy_output_ffn(
-    orchestration::Composition &graph, const OutputArguments &args, const orchestration::Tasks &attention
+inline orchestration::Tasks deploy_output_chain(
+    orchestration::Composition &graph, const ChipTaskArgs &wo_input_args, const ChipTaskArgs &wo,
+    const ChipTaskArgs &hc, const ChipTaskArgs &gate_args, const ChipTaskArgs &ffn_args,
+    const orchestration::Tasks &attended
 ) {
-    const auto packed = graph.call(args.input, wo_input::deploy, attention);
-    const auto projected = graph.call(args.projection, wo_projection::deploy, packed);
-    const auto mixed = graph.call(args.hc, hc_ffn::deploy, projected);
-    const auto routed = graph.call(args.gate, gate::deploy, mixed);
-    return graph.call(args.ffn, ffn::deploy, routed);
+    const auto packed = graph.call(wo_input_args, wo_input::deploy, attended);
+    const auto projected = graph.call(wo, wo_projection::deploy, packed);
+    const auto mixed = graph.call(hc, hc_ffn::deploy, projected);
+    const auto routed = graph.call(gate_args, gate::deploy, mixed);
+    return graph.call(ffn_args, ffn::deploy, routed);
 }
+
 }  // namespace dsv41::l0_swa

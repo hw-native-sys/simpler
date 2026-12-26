@@ -24,37 +24,37 @@ inline Outputs deploy_indexed(
     const orchestration::Tasks &dependencies = {}
 ) {
     using orchestration::joined;
-    auto front = paged_bindings::front(root);
-    auto hc = mla_prolog::bindings::hc(front->value);
-    auto qa = mla_prolog::bindings::qa(front->value);
-    auto qkv = mla_prolog::bindings::qkv(front->value);
-    auto cache = mla_prolog::bindings::cache(front->value);
-    auto hidden = mla_prolog::bindings::hidden(front->value);
-    auto qr = mla_prolog::bindings::qr(front->value);
-    auto query = mla_prolog::bindings::query(front->value);
+    const auto front_args = paged_bindings::front(root);
+    const auto hc_args = mla_prolog::bindings::hc(front_args->value);
+    const auto hidden_args = mla_prolog::bindings::hidden(front_args->value);
+    const auto qkv_args = mla_prolog::bindings::qkv(front_args->value);
+    const auto cache_args = mla_prolog::bindings::cache(front_args->value);
+    const auto qa_args = mla_prolog::bindings::qa(front_args->value);
+    const auto qr_args = mla_prolog::bindings::qr(front_args->value);
+    const auto query_args = mla_prolog::bindings::query(front_args->value);
 
-    const auto norm = graph.call(hc->value, hc_qa::deploy_norm, dependencies);
-    const auto delivered = graph.call(hidden->value, mla_prolog::deploy_hidden, norm);
-    const auto kv = graph.call(qkv->value, window_qkv::deploy_kv, delivered);
-    const auto updated = graph.call(cache->value, window_cache::deploy_prepare, kv);
+    const auto norm = graph.call(hc_args->value, hc_qa::deploy_norm, dependencies);
+    const auto delivered = graph.call(hidden_args->value, mla_prolog::deploy_hidden, norm);
+    const auto kv = graph.call(qkv_args->value, window_qkv::deploy_kv, delivered);
+    const auto updated = graph.call(cache_args->value, window_cache::deploy_compute, kv);
 
     const auto stored = publish(graph, root, norm);
     auto idx_weights = paged_bindings::idx_weights(root);
     const auto weights = index_qw::deploy_weights(graph, idx_weights->value, norm);
-    const auto projected = graph.call(hc->value, hc_qa::deploy_projection, norm);
-    const auto normalized = graph.call(qa->value, qa_norm::deploy, projected);
-    const auto replicas = graph.call(qr->value, mla_prolog::deploy_qr, normalized);
-    const auto q = graph.call(qkv->value, window_qkv::deploy_query, replicas);
-    auto idx_qb = paged_bindings::idx_qb(root);
+    const auto projected = graph.call(hc_args->value, hc_qa::deploy_projection, norm);
+    const auto normalized = graph.call(qa_args->value, qa_norm::deploy, projected);
+    const auto replicas = graph.call(qr_args->value, mla_prolog::deploy_qr, normalized);
+    const auto q = graph.call(qkv_args->value, window_qkv::deploy_query, replicas);
+    auto idx_qb = paged_bindings::idx_qblock(root);
     const auto qb = index_qw::deploy_qb(graph, idx_qb->value, replicas);
 
     // The full-die Query gather also publishes the completed W and QB writes.
-    const auto visible = graph.call(query->value, mla_prolog::deploy_query, joined(q, joined(qb, weights)));
-    const auto window = graph.call(cache->value, window_cache::deploy_replicas, updated);
-    auto idx_post = paged_bindings::idx_post(root);
+    const auto visible = graph.call(query_args->value, mla_prolog::deploy_query, joined(q, joined(qb, weights)));
+    const auto window = graph.call(cache_args->value, window_cache::deploy_replicas, updated);
+    auto idx_post = paged_bindings::idx_postblock(root);
     const auto post = index_qw::deploy_post(graph, idx_post->value, qb, weights, visible);
     auto scan = paged_bindings::scan(root);
-    const auto selected = retrieval::deploy_layer(graph, scan->value, joined(stored, post));
+    const auto selected = graph.call(scan->value, retrieval::deploy<true>, joined(stored, post));
     return {stored, selected, paged_layer::tail(graph, root, joined(selected, joined(visible, window)))};
 }
 

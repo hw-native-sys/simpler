@@ -19,10 +19,20 @@ def validate_source(worker, source):
         raise ValueError("normalized-X source belongs to another Worker")
     if source.get("shape") != [8, 5120] or source.get("dtype") != "bf16":
         raise ValueError("weights source requires BF16 [8,5120]")
+    publication = source.get("publication")
+    shards = source.get("shards", [])
+    if publication is not None:
+        if not isinstance(publication, NormPublication):
+            raise ValueError("weights requires the original HC norm publication")
+        publication.inputs(worker, source)
+        shards = [dict(shard, owner=rank, shape=[8, 64]) for rank, shard in enumerate(shards)]
     stage = source.get("producer_stage")
     if stage is not None:
         if type(stage) is not int or stage < 0 or "completion" in source:
             raise ValueError("weights producer_stage is exclusive with a completion handle")
+        dependencies = ()
+    elif publication is not None:
+        publication.producer["batch"].wait(publication.completion)
         dependencies = ()
     else:
         # Reuse the common real Run/Task completion contract before querying any child.
@@ -34,13 +44,6 @@ def validate_source(worker, source):
                 }
             }
         )
-    shards = source.get("shards", [])
-    publication = source.get("publication")
-    if publication is not None:
-        if not isinstance(publication, NormPublication):
-            raise ValueError("weights requires the original HC norm publication")
-        publication.inputs(worker, source)
-        shards = [dict(shard, owner=rank, shape=[8, 64]) for rank, shard in enumerate(shards)]
     if len(shards) != 80:
         raise ValueError("weights source requires eighty K64 shards")
     by_column = {}

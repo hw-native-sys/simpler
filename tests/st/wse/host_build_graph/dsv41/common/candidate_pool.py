@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager
 from . import fixed_global_regions as storage
 from .index_scan_inputs import CAND_POOL, SELECTION, query_groups
 from .tensor_transfer import Endpoint
-from .topology import FA_GROUPS
+from .topology import FA_GROUPS, physical_core_id
 
 _BYTES = 4 * CAND_POOL
 
@@ -255,11 +255,11 @@ def _lanes():
 
 def _check_lane(ep, key, devices, size):
     token, half, lane = key
-    child, core = divmod(FA_GROUPS[2 * token + half][lane], 30)
+    core = physical_core_id(FA_GROUPS[2 * token + half][lane])
     if not isinstance(ep, Endpoint) or (ep.child, ep.core, ep.device_id, ep.nbytes) != (
-        child,
+        0,
         core,
-        devices[child],
+        devices[0],
         size,
     ):
         raise ValueError("C1 fixed output differs from the actual attention receiver")
