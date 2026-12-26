@@ -451,8 +451,9 @@ Applied to sim compilation paths and onboard host runtimes:
 - 6 sim CMakeLists (host/aicpu/aicore for a2a3 and a5), `wse` sim host/aicore CMakeLists, and the a2a3/a5/a6 onboard host CMakeLists: `$<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>`
 - `toolchain.py` (GxxToolchain, Aarch64GxxToolchain): appended to compile flags
 
-Additionally, `data_type.h::get_element_size()` uses `constexpr static`
-instead of `static` to avoid generating UNIQUE symbols at the source level.
+Additionally, `data_type.h::get_element_size()` uses a `switch` statement
+instead of a function-local array so GCC avoids both copying a constant table
+onto the stack and emitting UNIQUE symbols at the source level.
 
 ## AicpuExecutor::deinit() and SchedulerContext::deinit()
 
