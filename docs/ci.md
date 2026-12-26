@@ -7,7 +7,7 @@ The CI pipeline maps test categories (st, ut-py, ut-cpp) × hardware tiers to Gi
 Design principles:
 
 1. **Share setup by runner** — Python and C++ UT share the appropriate CPU or SDK-enabled host. SDK-only checks run outside the device allocation.
-2. **Runner matches hardware tier** — no-hardware PR jobs run on `[self-hosted, cpu]`, with Ubuntu/macOS coverage in Daily; platform-specific tests run on self-hosted runners with the matching label (`a2a3`, `a5`).
+2. **Runner matches hardware tier** — no-hardware PR jobs and Daily Linux simulations run on `[self-hosted, cpu]`. Daily also covers GitHub-hosted macOS. Hardware tests use self-hosted runners with the matching label (`a2a3`, `a5`).
 3. **Select architecture and execution requirements independently** — CPU and SDK UT use `--ut-arches`. Device UT use `requires_hardware` with the matching `--platform`. CTest targets carry both architecture and execution labels.
 4. **sim = no hardware** — `a2a3sim`/`a5sim`/`wsesim` PR jobs run on the self-hosted CPU pool alongside unit tests.
 5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. The packaged offline tools under `simpler_setup/tools/wse/` belong to WSE. The shared swimlane converter still selects all platforms. The CPU `ut` job covers shared contracts on every platform. WSE-only changes skip both hardware UT jobs. Changes confined to `tests/st/` or `examples/` skip UT unless A5 hardware UT builds fixtures from those paths. Changes confined to `tests/ut/` or `tools/` skip scene tests, except that the shared MPI setup inputs
@@ -421,8 +421,9 @@ A new run cancels any active Daily run on the same ref.
 
 Daily runs the regular and manual scene-test corpus within each job's
 scope with `--manual include`. It also runs packaging and no-hardware
-unit tests on macOS. A2/A3, A5 and WSE simulation runs on Ubuntu and macOS;
-onboard runs on the A2/A3 and A5 self-hosted pools. Daily runs both simulation
+unit tests on macOS. Each A2/A3, A5 and WSE simulation job runs on both the
+self-hosted Linux CPU pool and GitHub-hosted macOS. Onboard jobs run on the
+A2/A3 and A5 self-hosted pools. Daily runs both simulation
 and onboard DFX smokes. The A2/A3 `network1` corpus uses the same two-machine
 workflow as `/run a3-network1`. The main Per-PR scene-test steps keep the
 default `--manual exclude`. The dedicated step for native capture-only
@@ -636,19 +637,16 @@ itself.
 
 ### Sim jobs on CPU-constrained runners
 
-PR simulation jobs (`st-sim-a2a3`, `st-sim-a5`, `st-sim-wse`) share the self-hosted CPU pool.
-WSE passes `--max-parallel` explicitly because its width is variant-dependent:
-one worker on the 4-vCPU hosted runner Daily uses, sixteen on the self-hosted
-pool. The virtual-device pool and automatic parallelism below apply to A2/A3 and A5.
-Daily also runs Ubuntu and macOS cells; a standard GitHub-hosted Ubuntu runner has **4 vCPUs**. `--device 0-15` is still the
-right choice for the **pool size** (some L3 cases need several virtual ids), but
-the default `--max-parallel auto` caps the in-flight subprocess count to
-`min(nproc, len(--device))` — on a 4-core runner that becomes `4`. Note
-`os.cpu_count()` reports the host's logical CPUs and ignores any cgroup CPU
-quota, so this is the true core count, not a container limit.
+PR and Daily Linux simulation jobs share the self-hosted CPU pool.
+WSE sets `--max-parallel` to 16 on this pool and 1 on the Daily macOS runner.
+
+A2/A3 and A5 use `--device 0-15` because some L3 cases need several virtual
+device IDs. The default `--max-parallel auto` limits concurrent subprocesses
+to `min(nproc, len(--device))`. The CPU count comes from `os.cpu_count()`,
+which ignores cgroup CPU quotas.
 
 ```bash
-# Sim: --max-parallel auto resolves to 4 on a standard ubuntu-latest runner
+# On a host with four logical CPUs, auto allows four concurrent cases.
 pytest examples tests/st --platform a2a3sim --device 0-15
 
 # Throttle further on a CPU-starved runner: 4 concurrent cases (each forking
@@ -665,7 +663,7 @@ not need `--max-parallel` manually.
 
 ### Scheduling constraints
 
-- PR simulation and no-hardware unit tests run on the self-hosted CPU pool; Daily retains GitHub-hosted coverage.
+- PR simulation and no-hardware unit tests share the CPU pool with Daily Linux simulations. Daily also runs simulation and no-hardware unit tests on GitHub-hosted macOS.
 - PR jobs build and test the merge SHA from the original event. Change detection compares the original PR base and head. Daily jobs use their event SHA, and comment-triggered hardware jobs use their authorized merge SHA. Rerunning a job uses the same revision even after the PR or base branch moves.
 - Change detection and pre-commit start with 100 commits of checkout history. They use the admitted PR base SHA when available, fetching only a missing base commit. If the merge-base is outside the shallow history, they deepen the head and base histories in two bounded rounds of 100 and 400 commits, without fetching every branch or tag. Unresolved history makes the detector run the full matrix; pre-commit fails with an explicit error rather than emitting an empty base SHA.
 - `detect-changes` is implemented once in [`.github/workflows/_detect-changes.yml`](../.github/workflows/_detect-changes.yml) and computes four axes from the PR diff — non-code (`non_code_only`), architecture (`a2a3_changed` / `a5_changed` / `wse_changed`), test category (`st_affected` / `ut_affected`), and corpus (`examples_only` / `tests_only`) — **all of them derived from one `NON_CODE` set**: `docs/`, `.docs/`, `.claude/` except `.claude/skills/onboard-arch-precheck/check.sh`, `mkdocs.yml`, `.github/workflows/docs.yml`, `.gitignore`, `.pre-commit-config.yaml`, and any `*.md` file anywhere. Membership follows a file's *effect*, not its path — `mkdocs.yml` and `docs.yml` are docs tooling that happens to live outside `docs/`. Each architecture ignores files in the other platforms' trees (`src/{arch}/`, `examples/{arch}/`, `tests/{st,ut/cpp}/{arch}/`) and in `NON_CODE`. WSE also ignores the onboard architecture precheck. Changing only that script leaves `wse_changed=false` and selects A2/A3 and A5 scene tests plus A5 hardware UT. The shared native capture suite under `tests/st/common/kernel_capture/` affects A2/A3 and A5. The private adapters under `tests/st/{a2a3,a5}/kernel_capture/native/` affect their own platform. Each platform also owns its `tests/ut/py/{arch}/` directory. Anything else — shared C++ (`src/common/`), Python (`python/`, `simpler_setup/`), build files (`CMakeLists.txt`, `pyproject.toml`), shared test infra (top-level `tests/ut/py/` modules, `tests/lint/`), tooling (`tools/`), or any CI implementation workflow (`.github/workflows/ci.yml`, `.github/workflows/_*.yml`) — flips all three architecture flags to `true`. CI implementation workflows are deliberately excluded from `NON_CODE`: a change to the gates or reusable job bodies must run the complete automatic matrix.
@@ -1000,7 +998,7 @@ with the requested version, defaulting to 3.10. Only hosted jobs fetch and
 run the local `setup-python` wrapper from the workflow's fixed SHA in
 `.ci-support`, so CPU jobs do not prepare its remote setup action and old
 tested PR heads need not contain the wrapper. CI static analysis also targets
-Python 3.10. Daily retains separate GitHub-hosted Ubuntu/macOS coverage. The
+Python 3.10. Daily retains separate GitHub-hosted macOS coverage. The
 docs jobs also use GitHub-hosted runners.
 
 Provision Python 3.10 or newer, GCC 15, CMake, Ninja, GoogleTest, Graphviz, clang-tidy 18 and a matching CPU Torch wheel on each CPU runner. The distribution package names depend on the host OS. `setup-venv` installs a PyPI `ninja` into the venv on every lane, which shadows the dnf-provided `ninja-build` on `PATH` whenever the venv is active — deliberately, so CMake's generator selection is identical on CPU and GitHub-hosted runners. Same tool, different provenance; the dnf package stays in the contract for builds that run outside the venv. When the pre-commit selector requests clang-tidy preparation — for eligible C/C++, `.pre-commit-config.yaml`, or an unknown path — the job creates `g++-15` as a stand-in for the Ubuntu Toolchain PPA compiler. On the agents `g++` resolves to a conda GCC 15 prefix rather than `/usr/bin/g++`, so that diff's sim artifacts are built with GCC 15 and `compile_commands.json` names that prefix's `<triple>-g++`; `tests/lint/clang_tidy.py` drops the triple before replaying a command, without which clang-tidy adopts it as a target and resolves no C++ standard library at all. `ci.yml` lints with clang-tidy 18 and HCE 2.0 packages only LLVM 12, so an agent additionally provides 18 on `PATH` as `clang-tidy-18`, installed together with its clang builtin headers — a clang-tidy whose prefix carries no `lib/clang/<major>/include` resolves no resource dir and fails every `#include <stddef.h>`. The pre-commit job shadows the distro `clang-tidy` only on that build path; Python-only and other lint-only diffs do not build sim artifacts or create either compiler shim. On APT-based self-hosted CPU runners, the same bounded APT action used by the other CPU jobs installs missing build/lint tools before verification; an existing `clang-tidy-18` satisfies the lint-tool requirement. Non-APT runners must provide the tools in advance, and verification still fails if any required tool is unavailable.
@@ -1044,7 +1042,7 @@ Three hardware tiers, applied to all test categories. See [hardware classificati
 
 | Tier | CI Runner | Job examples |
 | ---- | --------- | ------------ |
-| No hardware | `[self-hosted, cpu]` (PR); `ubuntu-latest` / `macos-latest` for `st-sim-*`, `macos-latest` for `ut` (Daily) | `ut`, `st-sim-*` |
+| No hardware | `[self-hosted, cpu]` (PR and Daily Linux simulations), `macos-latest` (Daily simulations and UT) | `ut`, `st-sim-*` |
 | Platform-specific (a2a3) | `[self-hosted, a2a3]` | `ut-a2a3`, `st-onboard-a2a3` |
 | Platform-specific (a5) | `[self-hosted, a5]` | `ut-a5`, `st-onboard-a5` |
 
@@ -1097,8 +1095,8 @@ Both onboard jobs pass `--compile-workers 32`, which caps the entire warm-up at
 32 compiler processes. Class-level concurrency and the parallel artifacts
 inside a large callable share that budget instead of multiplying it. Without an
 override the automatic budget reserves two logical CPUs and caps at eight. The
-simulation jobs have no separate warm-up step. PR simulation jobs can reuse
-the CPU runner's on-disk caches; Daily GitHub-hosted jobs start with a cold
+simulation jobs have no separate warm-up step. PR and Daily Linux simulations
+can reuse the CPU runner's on-disk caches. Daily macOS jobs start with a cold
 local kernel cache.
 
 Daily onboard DFX requests a separate device allocation after the main scene-test
