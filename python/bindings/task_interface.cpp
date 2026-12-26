@@ -49,6 +49,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -2426,6 +2427,16 @@ void validate_chip_bindings(const TaskArgs &args, size_t binding_count) {
     if (!args.callable_refs().empty()) throw std::invalid_argument("chip arguments cannot carry callable references");
     if (binding_count != static_cast<size_t>(args.tensor_count()))
         throw std::invalid_argument("materialize: argument binding count mismatch");
+}
+
+// Build directly in Python-owned storage. Returning this fixed-size POD by value
+// would make nanobind move the entire array, including all unoccupied slots.
+nb::typed<nb::object, ChipStorageTaskArgs> allocate_chip_args() {
+    auto result = nb::inst_alloc(nb::type<ChipStorageTaskArgs>());
+    if (!result.is_valid()) throw nb::python_error();
+    ::new (nb::inst_ptr<void>(result)) ChipStorageTaskArgs;
+    nb::inst_mark_ready(result);
+    return nb::steal<nb::typed<nb::object, ChipStorageTaskArgs>>(result.release());
 }
 
 // Each binding belongs to one argument, including aliases with different access requests.
@@ -5623,7 +5634,8 @@ NB_MODULE(_task_interface, m) {
             "materialize",
             [](const RegisteredImports &live, const TaskArgs &args, bool host_mappings, nb::callable resolve) {
                 const nb::str descriptor_key("descriptor"), base_key("base"), space_key("address_space");
-                ChipStorageTaskArgs out;
+                auto result = allocate_chip_args();
+                auto &out = *nb::inst_ptr<ChipStorageTaskArgs>(result);
                 std::exception_ptr conversion_error;
                 const int32_t count = args.tensor_count();
                 for (int32_t i = 0; i < count; ++i) {
@@ -5667,22 +5679,23 @@ NB_MODULE(_task_interface, m) {
                 if (conversion_error) std::rethrow_exception(conversion_error);
                 for (int32_t i = 0; i < args.scalar_count(); ++i)
                     out.add_scalar(args.scalar(i));
-                return out;
+                return result;
             }
         );
 
     m.def(
         "materialize_task_args",
-        [](const TaskArgs &args, nb::list resolved) -> ChipStorageTaskArgs {
+        [](const TaskArgs &args, nb::list resolved) {
             validate_chip_bindings(args, resolved.size());
-            ChipStorageTaskArgs out;
+            auto result = allocate_chip_args();
+            auto &out = *nb::inst_ptr<ChipStorageTaskArgs>(result);
             for (int32_t i = 0; i < args.tensor_count(); i++) {
                 out.add_tensor(materialize_one(args.tensor(i), args.transfer(i), nb::cast<nb::tuple>(resolved[i])));
             }
             for (int32_t i = 0; i < args.scalar_count(); i++) {
                 out.add_scalar(args.scalar(i));
             }
-            return out;
+            return result;
         },
         nb::arg("args"), nb::arg("resolved"),
         "Materialize a TaskArgs held in this process into the runtime.so-ABI ChipStorageTaskArgs "

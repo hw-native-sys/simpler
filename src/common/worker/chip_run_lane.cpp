@@ -11,6 +11,7 @@
 
 #include "chip_run_lane.h"
 
+#include "call_argument_snapshot.h"
 #include "chip_worker.h"
 #include "credit_call_gate.h"
 
@@ -46,7 +47,7 @@ struct ChipRunState {
     enum class Phase : uint8_t { QUEUED, PREPARED, LAUNCHED, ENDED, CALLER_SUBMITTED, TERMINAL };
 
     explicit ChipRunState(const ChipStorageTaskArgs &submitted) :
-        args(std::make_shared<const ChipStorageTaskArgs>(submitted)) {}
+        args(snapshot_chip_args(submitted)) {}
 
     int32_t callable_id{0};
     const std::shared_ptr<const ChipStorageTaskArgs> args;

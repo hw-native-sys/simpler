@@ -427,8 +427,7 @@ static_assert(
 );
 static_assert(
     offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) % 64 == 0,
-    "orch_args_storage_ must start on a cache line: the steady-state length is its offset plus a whole "
-    "number of 64-byte-aligned Tensor slots, and both halves have to stay line-aligned"
+    "the launch control prefix must end on a cache line"
 );
 
 static_assert(
@@ -436,8 +435,6 @@ static_assert(
         sizeof(DeviceRuntimeLaunchDesc),
     "entry storage must end the descriptor"
 );
-// Host snapshot length; TMR bounds entry storage by the current tensor count.
-size_t runtime_device_copy_size(const Runtime &rt);
 
 // Fully initialized descriptor bytes. Shared worker state has a separate publication.
 size_t runtime_device_initialized_prefix_size(const Runtime &rt);
@@ -446,8 +443,7 @@ size_t runtime_device_extent_size(const Runtime &rt);
 // Bytes of the common RTS launch control prefix.
 size_t runtime_device_launch_size(const Runtime &rt);
 
-// Runtime-specific entry storage offsets and actual counts, captured at prepare.
-// HBG has no TMR entry storage and uses its own graph/image tail.
+// Entry counts and offsets within the compact Host snapshot captured at prepare.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt);
 
 // Always 0: a Graph is a host_build_graph concept, so no run of this runtime

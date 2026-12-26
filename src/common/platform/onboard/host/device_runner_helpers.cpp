@@ -163,8 +163,7 @@ int KernelArgsHelper::prepare_runtime_args(
         host_runtime, allocator, slot, slot.staged_launch_metadata.non_pinned_size(), allocate_host
     );
     if (reserve_rc != 0) return reserve_rc;
-    const size_t publish_bytes = runtime_device_copy_size(host_runtime);
-    runtime_image_.prepare(host_runtime, publish_bytes);
+    runtime_image_.prepare(host_runtime, plan);
     const uint64_t shared_address = reinterpret_cast<uint64_t>(slot.shared_state);
     if (!runtime_image_.patch(
             offsetof(DeviceRuntimeLaunchDesc, shared_state_addr), &shared_address, sizeof(shared_address)
@@ -202,14 +201,14 @@ int KernelArgsHelper::prepare_entry_args(const simpler::tmr::EntryCallableIdenti
     for (uint32_t i = 0; i < plan_.tensor_count; ++i) {
         RuntimeTensor tensor{};
         ChipTensor normalized{};
-        if (!runtime_image_.read(plan_.tensor_offset + i * sizeof(tensor), &tensor, sizeof(tensor)) ||
+        if (!runtime_image_.read(plan_.tensor_offset() + i * sizeof(tensor), &tensor, sizeof(tensor)) ||
             !simpler::tmr::normalize_entry_tensor(tensor.to_boundary(), &normalized))
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         std::memcpy(payload + i * sizeof(normalized), &normalized, sizeof(normalized));
     }
-    const size_t scalar_bytes = size_t(plan_.scalar_count) * sizeof(uint64_t);
+    const size_t scalar_bytes = plan_.scalar_bytes();
     if ((scalar_bytes != 0 &&
-         !runtime_image_.read(plan_.scalar_offset, payload + bytes - scalar_bytes, scalar_bytes)) ||
+         !runtime_image_.read(plan_.scalar_offset(), payload + bytes - scalar_bytes, scalar_bytes)) ||
         !runtime_image_.patch(plan_.generation_offset, &identity.generation, sizeof(identity.generation)))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     entry_args_prepared_ = true;

@@ -9,11 +9,16 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <gtest/gtest.h>
+#include "host/runtime_launch_image.h"
 #include "runtime.h"
 
 TEST(RuntimeWorkersBoundary, HbgLaunchCarriesTheCompleteDescriptor) {
     const Runtime runtime;
+    const auto plan = runtime_launch_entry_args_plan(runtime);
+    RuntimeLaunchImage image;
+    image.prepare(runtime, plan);
     EXPECT_EQ(runtime_device_launch_size(runtime), sizeof(DeviceRuntimeLaunchDesc));
-    EXPECT_EQ(runtime_device_copy_size(runtime), sizeof(DeviceRuntimeLaunchDesc));
+    EXPECT_EQ(image.size(), sizeof(DeviceRuntimeLaunchDesc));
+    EXPECT_EQ(plan.snapshot_bytes(), image.size());
     EXPECT_EQ(runtime_device_initialized_prefix_size(runtime), sizeof(DeviceRuntimeLaunchDesc));
 }

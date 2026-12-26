@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "runtime.h"
-#include "runtime_c_api.h"
+#include "runtime_status/error_codes.h"
 
 // A per-invocation descriptor snapshot. Publication reads only captured bytes;
 // its callback may enqueue DMA or construct an RTS launch package. Consuming
@@ -31,9 +31,25 @@ public:
     RuntimeLaunchImage(RuntimeLaunchImage &&) noexcept = default;
     RuntimeLaunchImage &operator=(RuntimeLaunchImage &&) noexcept = default;
 
-    void prepare(const Runtime &runtime, size_t bytes) {
-        bytes_.resize(bytes);
-        std::memcpy(bytes_.data(), &runtime, bytes_.size());
+    void prepare(const Runtime &runtime, const LaunchEntryArgsPlan &plan) {
+        const size_t bytes = plan.snapshot_bytes();
+        if (!plan.supported) {
+            bytes_.resize(bytes);
+            std::memcpy(bytes_.data(), &runtime, bytes);
+            return;
+        }
+        // Append each occupied range directly. Resizing a cleared vector would
+        // zero-fill the entire snapshot just before overwriting it.
+        const auto &entry = runtime.get_orch_args();
+        bytes_.clear();
+        bytes_.reserve(bytes);
+        auto append = [this](const void *src, size_t length) {
+            const auto *first = static_cast<const std::byte *>(src);
+            bytes_.insert(bytes_.end(), first, first + length);
+        };
+        append(&runtime, plan.descriptor_bytes);
+        if (plan.tensor_count) append(entry.tensors_, plan.tensor_bytes);
+        if (plan.scalar_count) append(entry.scalars_, plan.scalar_bytes());
     }
 
     size_t size() const { return bytes_.size(); }

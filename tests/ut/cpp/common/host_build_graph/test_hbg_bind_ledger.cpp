@@ -48,6 +48,7 @@
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "host_build_graph/host/host_tensor_access.h"
 #include "host/raii_scope_guard.h"
+#include "host/runtime_launch_image.h"
 #include "host_build_graph/runtime_status.h"
 #include "runtime.h"
 #include "runtime_core.h"
@@ -1466,26 +1467,18 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     ASSERT_EQ(bind(runtime, args, sig, 1), 0);
     ASSERT_TRUE(runtime.has_pending_outputs());
 
-    // Three boundaries, each with its own reason to exist. A steady-state run
-    // stops before the handshake region, whose words the device writes; the
-    // first publication onto an allocation adds that region and stops before
-    // the gate tail, whose host storage is never initialized; the allocation
-    // covers everything, because the device addresses the tail inside it.
-    const size_t steady_bytes = runtime_device_copy_size(runtime);
-    const size_t image_bytes = runtime_device_initialized_prefix_size(runtime);
-    const size_t extent_bytes = runtime_device_extent_size(runtime);
-    ASSERT_EQ(extent_bytes, sizeof(DeviceRuntimeLaunchDesc));
-    ASSERT_EQ(steady_bytes, sizeof(DeviceRuntimeLaunchDesc));
+    // HBG snapshots the complete descriptor. Shared worker state is separate.
+    RuntimeLaunchImage captured;
+    captured.prepare(runtime, runtime_launch_entry_args_plan(runtime));
+    const size_t image_bytes = captured.size();
     ASSERT_EQ(image_bytes, sizeof(DeviceRuntimeLaunchDesc));
-    ASSERT_EQ(steady_bytes, image_bytes);
-    ASSERT_EQ(image_bytes, extent_bytes);
+    ASSERT_EQ(runtime_device_launch_size(runtime), image_bytes);
+    ASSERT_EQ(runtime_device_initialized_prefix_size(runtime), image_bytes);
+    ASSERT_EQ(runtime_device_extent_size(runtime), image_bytes);
     ASSERT_LT(image_bytes, sizeof(Runtime)) << "the whole object is still crossing to the device";
 
-    // Search the longest thing the host ever publishes — the initializing
-    // prefix — so the exclusions below cover every byte that can cross, not
-    // just the ones a steady-state run re-sends.
     std::vector<uint8_t> image(image_bytes);
-    std::memcpy(image.data(), &runtime, image_bytes);
+    ASSERT_TRUE(captured.read(0, image.data(), image_bytes));
 
     auto contains = [&image](const void *needle, size_t bytes) {
         const auto *first = static_cast<const uint8_t *>(needle);
@@ -1497,11 +1490,7 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     EXPECT_FALSE(contains(&snapshot, sizeof(snapshot))) << "the host argument pointer reached the device image";
 
     // The device-read fields are in it, so the exclusions above are not vacuous.
-    // Read through an aligned object rather than a cast over the byte buffer:
-    // std::vector<uint8_t> carries no 64-byte guarantee and the descriptor is
-    // alignas(64), so the cast would be a misaligned access. The image holds only
-    // the uploaded prefix, so reconstruct into a zeroed descriptor and copy just
-    // that many bytes — reading `sizeof(uploaded)` from it would run off the end.
+    // The descriptor requires 64-byte alignment, which the byte buffer does not guarantee.
     DeviceRuntimeLaunchDesc uploaded{};
     std::memcpy(&uploaded, image.data(), image_bytes);
     EXPECT_EQ(uploaded.worker_count, runtime.get_worker_count());

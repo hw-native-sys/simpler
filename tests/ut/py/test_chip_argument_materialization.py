@@ -33,6 +33,39 @@ from simpler.task_interface import (
 from tests.ut.py.test_worker._wire_blob import encode_blob
 
 
+@pytest.mark.parametrize("registered", [False, True], ids=["resolved", "registered"])
+def test_materialized_chip_args_own_independent_storage_after_failed_conversion(registered):
+    from _task_interface import _RegisteredImports, materialize_task_args  # noqa: PLC0415
+
+    imports = _RegisteredImports()
+    args = TaskArgs()
+
+    def materialize(bases):
+        bindings = [(base, int(AddressSpace.DEVICE), int(TensorTransfer.NONE)) for base in bases]
+        if registered:
+            resolved = iter(bindings)
+            return imports.materialize(args, False, lambda *_: next(resolved))
+        return materialize_task_args(args, bindings)
+
+    empty = materialize([])
+    device = wrap_device_malloc(0x1000, 64, mint_owner_instance_id(), 1)
+    for offset in (0, 4):
+        args.add_tensor(device.tensor((1,), DataType.FLOAT32, byte_offset=offset))
+    args.add_scalar(0xFFFFFFFFFFFFFFFF)
+    first = materialize([0x1000, 0x2000])
+    with pytest.raises(ValueError, match="invalid address range"):
+        materialize([0x3000, 0])
+    second = materialize([0x4000, 0x5000])
+    args.clear()
+    assert isinstance(first, ChipStorageTaskArgs)
+    assert len(empty) == 0
+    assert first.tensor(1).data == 0x2004
+    assert first.scalar(0) == 0xFFFFFFFFFFFFFFFF
+    assert second.tensor(1).data == 0x5004
+    first.clear()
+    assert second.tensor_count() == 2 and second.scalar_count() == 1
+
+
 @pytest.mark.parametrize("mailbox", [False, True], ids=["local", "mailbox"])
 def test_materialization_preserves_views_transfers_and_scalar_bits(mailbox):
     owner = mint_owner_instance_id()

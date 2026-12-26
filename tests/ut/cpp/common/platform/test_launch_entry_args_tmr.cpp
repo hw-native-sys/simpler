@@ -44,6 +44,22 @@ PlatformEntryArgs entry_view(const KernelArgs &header) {
 }
 }  // namespace
 
+TEST_F(LaunchEntryArgs, HostSnapshotSizeTracksScalarCountAcrossReuse) {
+    RuntimeLaunchImage image;
+    for (int32_t count : {CHIP_MAX_SCALAR_ARGS, 1, 0}) {
+        runtime.set_orch_args(entry_args(0, count, 42));
+        const auto plan = runtime_launch_entry_args_plan(runtime);
+        image.prepare(runtime, plan);
+        EXPECT_EQ(image.size(), runtime_device_launch_size(runtime) + static_cast<size_t>(count) * sizeof(uint64_t));
+        uint64_t scalar = 0;
+        EXPECT_FALSE(image.read(image.size(), &scalar, sizeof(scalar)));
+        if (count > 0) {
+            ASSERT_TRUE(image.read(image.size() - sizeof(scalar), &scalar, sizeof(scalar)));
+            EXPECT_EQ(scalar, 42u + count - 1);
+        }
+    }
+}
+
 TEST_F(LaunchEntryArgs, KernelPacketPreservesFirstInitializationAndUsesRunOwnedArguments) {
     auto args = entry_args(0, 1, 0x1111);
     runtime.set_active_callable_id(3);
@@ -139,6 +155,8 @@ TEST_F(LaunchEntryArgs, KernelPacketBorrowsCallerTensorDataWithoutHostInputReloc
     runtime.set_orch_args(incoming);
     const simpler::tmr::EntryCallableIdentity identity{3, 7, 1, 1};
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
+    // Packet construction must use both captured ranges after the source is reused.
+    runtime.set_orch_args(entry_args(1, 1, 99));
     ASSERT_EQ(helper.prepare_entry_args(identity), 0);
     ASSERT_EQ(helper.publish_runtime_args(this, rts.sink), 0);
     auto copied = copy_launch();
@@ -260,6 +278,12 @@ TEST_F(LaunchEntryArgs, CountsPastCapacityFailPrepareWithoutAllocatingOrCopying)
     EXPECT_EQ(helper.launch_payload(), nullptr);
 
     runtime.dev.orch_args_storage_.tensor_count_ = 0;
+    for (int32_t invalid : {-1, CHIP_MAX_SCALAR_ARGS + 1}) {
+        runtime.dev.orch_args_storage_.scalar_count_ = invalid;
+        EXPECT_EQ(prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(slot.shared_state, nullptr);
+    }
+    runtime.dev.orch_args_storage_.scalar_count_ = 0;
     EXPECT_EQ(prepare(), 0) << "a valid descriptor still prepares on the same slot";
 }
 

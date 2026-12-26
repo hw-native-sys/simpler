@@ -119,15 +119,6 @@ uint64_t Runtime::callable_entry_table_addr() const { return callable_entry_tabl
 
 uint32_t Runtime::callable_table_len() const { return dev.callable_table_len_; }
 
-// The host freezes the control prefix and used entry storage for packet
-// construction; the onboard consumer sees only the prefix and compact tail.
-// Simulation retains the full resident descriptor. Shared worker state is
-// independent of either argument carrier.
-size_t runtime_device_copy_size(const Runtime &rt) {
-    return offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) + rt.get_orch_args().used_prefix_bytes();
-}
-
-// Snapshot counts and member offsets before a successor can reuse the host draft.
 uint32_t runtime_graph_section_bytes(const Runtime &) { return 0; }
 
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt) {
@@ -147,10 +138,8 @@ LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt) {
     plan.scalar_count = static_cast<uint32_t>(scalars);
     plan.control_offset = offsetof(DeviceRuntimeLaunchDesc, entry_tensor_count_);
     plan.generation_offset = offsetof(DeviceRuntimeLaunchDesc, callable_generation_);
-    plan.tensor_offset =
-        offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) + offsetof(simpler::tmr::EntryArgsStorage, tensors_);
-    plan.scalar_offset =
-        offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) + offsetof(simpler::tmr::EntryArgsStorage, scalars_);
+    plan.descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    plan.tensor_bytes = size_t{plan.tensor_count} * sizeof(simpler::tmr::Tensor);
     return plan;
 }
 
