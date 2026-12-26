@@ -1864,6 +1864,7 @@ class NativeRunDescriptor(ctypes.Structure):
         ("provenance", NativeRunProvenance),
         ("ccu_workspace_addr", ctypes.c_uint64),
         ("wait_owner", ctypes.c_void_p),
+        ("program_inputs", ctypes.c_void_p),
     ]
 
 

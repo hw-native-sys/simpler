@@ -10,6 +10,10 @@
 
 import copy
 import json
+import os
+import select
+import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -114,6 +118,124 @@ class TestRunCompletionHbg(_RunCompletion):
 @scene_test(level=2, runtime="tensormap_and_ringbuffer")
 class TestRunCompletionTmr(_RunCompletion):
     CALLABLE = copy.deepcopy(_RunCompletion.CALLABLE)
+
+
+class _GroupHostInput(SceneTestCase):
+    CALLABLE = {"callables": [{"name": "add", **_callable_spec("x")}]}
+    CASES = [
+        {
+            "name": form,
+            "platforms": ["a2a3sim", "a5sim", "a2a3", "a5"],
+            "manual": ["a2a3"],
+            "config": {"device_count": 2, "num_sub_workers": 1},
+            "params": {"form": form},
+        }
+        for form in ("broadcast", "sliced", "group", "single")
+    ]
+
+    def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
+        form = case["params"]["form"]
+        count = 1 if form == "single" else 2
+        sliced = form == "sliced"
+
+        def wait(fd):
+            if not select.select([fd], [], [], 30)[0]:
+                raise TimeoutError("Program input gate did not open")
+            assert os.read(fd, 1) == b"1"
+
+        def produce(args):
+            with entered.open("wb", buffering=0) as ready, release.open("rb", buffering=0) as gate:
+                ready.write(b"1")
+                wait(gate.fileno())
+            torch.frombuffer(args[0].buffer, dtype=torch.float32, count=_SIZE).zero_()
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+            # The SUB worker can run in another process. Each byte releases one round.
+            entered, release = Path(directory) / "entered", Path(directory) / "release"
+            os.mkfifo(entered)
+            os.mkfifo(release)
+            ready = os.open(entered, os.O_RDWR | os.O_NONBLOCK)
+            cleanup.callback(os.close, ready)
+            gate = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+            cleanup.callback(os.close, gate)
+            producer = worker.register(produce, kind="sub")
+            cleanup.callback(worker.unregister, producer)
+
+            def buffer(rows=1):
+                handle = worker.create_buffer(rows * _SIZE * 4)
+                cleanup.callback(handle.close)
+                return handle
+
+            def view(handle, row=0):
+                return torch.frombuffer(handle.shm.buf, dtype=torch.float32, count=_SIZE, offset=row * _SIZE * 4)
+
+            source, bias = buffer(), buffer(2 if sliced else 1)
+            outputs = [buffer() for _ in range(count)]
+            x, y = (h.tensor((_SIZE,), DataType.FLOAT32) for h in (source, bias))
+            destinations = [h.tensor((_SIZE,), DataType.FLOAT32) for h in outputs]
+            add = compiled_callables["add"]
+
+            def graph(orch, _args, cfg):
+                pending = TaskArgs()
+                pending.add_tensor(y, TensorArgType.OUTPUT_EXISTING)
+                orch.submit_sub(producer, pending)
+                if form in ("broadcast", "sliced"):
+                    plan = GroupTaskArgs()
+                    plan.add_tensor(x)
+                    # Only the first slice depends on the blocked producer.
+                    plan.add_tensor(y, rank_stride_bytes=_SIZE * 4 if sliced else 0)
+                    plan.add_tensor(destinations, TensorArgType.OUTPUT_EXISTING)
+                    orch.submit_next_level_group(add, plan, cfg, workers=[1, 0])
+                    return
+                members = []
+                for out in destinations:
+                    args = TaskArgs()
+                    args.add_tensor(x)
+                    args.add_tensor(y)
+                    args.add_tensor(out, TensorArgType.OUTPUT_EXISTING)
+                    members.append(args)
+                if count == 1:
+                    orch.submit_next_level(add, members[0], cfg, worker=0)
+                else:
+                    orch.submit_next_level_group(add, members, cfg, workers=[1, 0])
+
+            entry = worker.register(graph, kind="orch")
+            cleanup.callback(worker.unregister, entry)
+            view(source).fill_(7)
+            for submitted, replacement in ((7, 9), (9, 11)):
+                view(bias).fill_(-100)
+                if sliced:
+                    view(bias, 1).fill_(3)
+                try:
+                    run = worker.submit(entry)
+                    wait(ready)
+                    view(source).fill_(replacement)
+                    if sliced:
+                        view(bias, 1).fill_(11)
+                finally:
+                    os.write(gate, b"1")
+                run.result()
+                for rank, out in enumerate(outputs):
+                    expected = float(submitted) + (3 if sliced and rank == 1 else 0)
+                    torch.testing.assert_close(view(out).clone(), torch.full((_SIZE,), expected))
+
+
+@scene_test(level=3, runtime="host_build_graph")
+class TestGroupHostInputHbg(_GroupHostInput):
+    CALLABLE = copy.deepcopy(_GroupHostInput.CALLABLE)
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestGroupHostInputTmr(_GroupHostInput):
+    CALLABLE = copy.deepcopy(_GroupHostInput.CALLABLE)
+
+
+if sys.platform == "linux":
+
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
+    class TestGroupHostInputMpi(_GroupHostInput):
+        CALLABLE = copy.deepcopy(_GroupHostInput.CALLABLE)
+        CASES = [dict(_GroupHostInput.CASES[0], platforms=["a2a3sim", "a2a3"])]
 
 
 @scene_test(level=3, runtime="host_build_graph", automatic_admission=True)

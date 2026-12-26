@@ -17,16 +17,17 @@
 
 #include "../task_interface/callable.h"
 
-struct CcuCallableArtifacts {
+struct RegisteredCallableArtifacts {
     std::vector<std::vector<uint8_t>> ccu_modules;
+    std::vector<ArgDirection> signature;
 
-    static CcuCallableArtifacts capture(const void *raw, size_t size) {
+    static RegisteredCallableArtifacts capture(const void *raw, size_t size) {
         validate_chip_callable_buffer(raw, size);
         const auto *callable = static_cast<const ChipCallable *>(raw);
-        return {callable->ccu_modules()};
+        return {callable->ccu_modules(), {callable->signature_, callable->signature_ + callable->sig_count()}};
     }
 
-    static CcuCallableArtifacts capture(const ChipCallable &callable) {
+    static RegisteredCallableArtifacts capture(const ChipCallable &callable) {
         size_t storage_size = callable.binary_size();
         for (int32_t i = 0; i < callable.child_count(); ++i) {
             const size_t child_size =

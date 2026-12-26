@@ -30,17 +30,18 @@
 #include <vector>
 
 #include "common/host_api.h"
+#include "task_interface/program_input.h"
 #include "utils/host_tensor_transfers.h"
 #include "utils/retained_temp_bump.h"
 
 namespace simpler::host_transfer {
 
-// Group retained slices by direction so eligible inputs share a synchronous
-// H2D transfer. Without pinned staging, inputs use direct per-tensor copies.
+// Group retained slices by direction. An admitted pack is already laid out
+// for H2D. Other callers can use per-slot staging or direct copies.
 // The onboard runner queues asynchronous D2H for contiguous ranges of output
 // slices. The simulator copies outputs during finalization.
-inline constexpr size_t kCoalesceMaxTensorBytes = 4u * 1024u * 1024u;
-inline constexpr size_t kCoalesceMaxSpanBytes = 16u * 1024u * 1024u;
+inline constexpr size_t kCoalesceMaxTensorBytes = kProgramInputMaxTensorBytes;
+inline constexpr size_t kCoalesceMaxSpanBytes = kProgramInputMaxSpanBytes;
 inline constexpr size_t kParallelCopyMinBytes = 512u * 1024u;
 inline constexpr size_t kMaxCopyWorkers = 4u;
 
@@ -498,6 +499,11 @@ inline int slice_and_copy_in_retained_temp_args(
     if (args.empty()) return 0;
     if (api == nullptr) return -1;
 
+    auto copy_input = [api](const StagedTempArg &arg) {
+        const void *input = api->program_input(arg.arg_index);
+        return api->copy_to_device(arg.dev_ptr, input ? input : arg.host_ptr, arg.size);
+    };
+
     // Single-argument fast path avoids band vector heap allocations and staging.
     if (args.size() == 1) {
         StagedTempArg &arg = args[0];
@@ -517,7 +523,7 @@ inline int slice_and_copy_in_retained_temp_args(
             if (failed_arg_index != nullptr) *failed_arg_index = arg.arg_index;
             return -1;
         }
-        const int rc = api->copy_to_device(arg.dev_ptr, arg.host_ptr, arg.size);
+        const int rc = copy_input(arg);
         if (rc != 0 && failed_arg_index != nullptr) *failed_arg_index = arg.arg_index;
         return rc;
     }
@@ -527,6 +533,7 @@ inline int slice_and_copy_in_retained_temp_args(
     std::vector<size_t> out_band;
     std::vector<size_t> direct_band;
 
+    bool has_snapshot = false;
     size_t h2d_planned = 0;
     size_t h2d_payload_bytes = 0;
     size_t d2h_planned = 0;
@@ -540,6 +547,7 @@ inline int slice_and_copy_in_retained_temp_args(
             direct_band.push_back(idx);
             continue;
         }
+        has_snapshot |= api->program_input(arg.arg_index) != nullptr;
         const size_t aligned = RetainedTempBump::align_up(arg.size);
         if (arg.needs_copy_in && !arg.needs_copy_back) {
             if (aligned <= kCoalesceMaxSpanBytes - h2d_planned) {
@@ -602,7 +610,27 @@ inline int slice_and_copy_in_retained_temp_args(
         if (last_addr >= base_addr && args[last_idx].size <= kCoalesceMaxSpanBytes &&
             static_cast<size_t>(last_addr - base_addr) <= kCoalesceMaxSpanBytes - args[last_idx].size) {
             const size_t span = static_cast<size_t>(last_addr - base_addr) + args[last_idx].size;
-            if (span > 0) {
+            // A large or direct slice can interrupt either band. Only submit
+            // one DMA when every source belongs to the same pack at the
+            // corresponding device offset. Otherwise upload individual slices.
+            const void *first = api->program_input(args[first_idx].arg_index);
+            if (first) {
+                auto matches = [&](size_t idx) {
+                    const auto &arg = args[idx];
+                    const uintptr_t offset = reinterpret_cast<uintptr_t>(arg.dev_ptr) - base_addr;
+                    return reinterpret_cast<uintptr_t>(api->program_input(arg.arg_index)) ==
+                           reinterpret_cast<uintptr_t>(first) + offset;
+                };
+                if (std::all_of(in_band.begin(), in_band.end(), matches) &&
+                    std::all_of(inout_band.begin(), inout_band.end(), matches)) {
+                    const int rc = api->copy_to_device(reinterpret_cast<void *>(base_addr), first, span);
+                    if (rc != 0) {
+                        if (failed_arg_index != nullptr) *failed_arg_index = args[first_idx].arg_index;
+                        return rc;
+                    }
+                    copied_h2d_coalesced = true;
+                }
+            } else if (!has_snapshot && span > 0) {
                 ScopedHostTransferStaging staging(api, span, alignof(std::max_align_t));
                 if (staging) {
                     uint8_t *dst = staging.data();
@@ -671,7 +699,7 @@ inline int slice_and_copy_in_retained_temp_args(
         for (size_t idx : band) {
             const StagedTempArg &arg = args[idx];
             if (!arg.needs_copy_in || arg.size == 0) continue;
-            const int rc = api->copy_to_device(arg.dev_ptr, arg.host_ptr, arg.size);
+            const int rc = copy_input(arg);
             if (rc != 0) {
                 if (failed_arg_index != nullptr) *failed_arg_index = arg.arg_index;
                 return rc;

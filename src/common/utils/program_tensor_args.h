@@ -17,22 +17,8 @@
 
 #include "common/unified_log.h"
 #include "task_args.h"
+#include "task_interface/program_input.h"
 #include "worker/runtime_c_api.h"
-
-// Contiguous H2D views copy exactly these bytes. Range arithmetic remains
-// checked even on the transitional native POD entry path.
-inline bool program_h2d_range_valid(const ChipTensor &tensor) {
-    if (tensor.ndims == 0 || tensor.ndims > MAX_TENSOR_DIMS || tensor.dtype >= DataType::DATA_TYPE_NUM) return false;
-    uint64_t bytes = get_element_size(tensor.dtype);
-    for (uint32_t d = 0; d < tensor.ndims; ++d) {
-        if (tensor.shapes[d] == 0) return true;
-    }
-    for (uint32_t d = 0; d < tensor.ndims; ++d) {
-        if (bytes > UINT64_MAX / tensor.shapes[d]) return false;
-        bytes *= tensor.shapes[d];
-    }
-    return bytes <= tensor.buffer.size && bytes <= UINT64_MAX - tensor.buffer.addr;
-}
 
 // Whole-call preflight precedes binder allocation and copying. HBG can consume
 // HOST/NONE locally; device orchestration cannot. HOST/H2D requires the layout
@@ -151,7 +137,50 @@ inline int validate_program_tensor_transfers(
     return 0;
 }
 
-// TMR stages the current input bytes after a successful bind. An invalid
+// Merge only adjacent slices of the same admission pack and device allocation.
+// A gap, a change of arena or a borrowed source ends the synchronous transfer.
+// Flush before Host orchestration can modify an alias or prepare can return.
+template <class Api>
+class ProgramInputCopies {
+public:
+    explicit ProgramInputCopies(const Api &api) :
+        api_(api) {}
+
+    int add(int index, void *dst, const void *host, size_t bytes, const void *arena = nullptr) {
+        if (!bytes) return 0;
+        const void *snapshot = api_.program_input(index);
+        if (bytes_ && arena == arena_ && snapshot && bytes <= kProgramInputMaxSpanBytes - bytes_ &&
+            reinterpret_cast<uintptr_t>(snapshot) == reinterpret_cast<uintptr_t>(src_) + bytes_ &&
+            reinterpret_cast<uintptr_t>(dst) == reinterpret_cast<uintptr_t>(dst_) + bytes_) {
+            bytes_ += bytes;
+            return 0;
+        }
+        if (const int rc = flush(); rc != 0) return rc;
+        if (!snapshot || bytes > kProgramInputMaxSpanBytes)
+            return api_.copy_to_device(dst, snapshot ? snapshot : host, bytes);
+        src_ = snapshot;
+        dst_ = dst;
+        bytes_ = bytes;
+        arena_ = arena;
+        return 0;
+    }
+
+    int flush() {
+        if (!bytes_) return 0;
+        const auto size = bytes_;
+        bytes_ = 0;
+        return api_.copy_to_device(dst_, src_, size);
+    }
+
+private:
+    const Api &api_;
+    const void *src_{};
+    void *dst_{};
+    size_t bytes_{};
+    const void *arena_{};
+};
+
+// TMR stages the accepted input bytes after a successful bind. An invalid
 // endpoint or a failed copy stops preparation before any work launches.
 template <class RuntimeT, class Api>
 int copy_in_host_inputs(const RuntimeT &runtime, const Api &api) {
@@ -159,15 +188,16 @@ int copy_in_host_inputs(const RuntimeT &runtime, const Api &api) {
     if (transfers.inputs.none()) return 0;
     const auto &args = *transfers.args;
     const auto &bound = runtime.get_orch_args();
+    ProgramInputCopies copies(api);
     for (int i = 0; i < args.tensor_count(); ++i) {
         if (!transfers.inputs[i]) continue;
         const auto &host = args.tensor(i);
         void *dst = bound.tensor(i).template data_as<void>();
         if (!dst || !host.buffer.addr) return PTO_RUNTIME_ERR_INTERNAL;
-        const int rc = api.copy_to_device(dst, host.template data_as<void>(), host.nbytes());
+        const int rc = copies.add(i, dst, host.template data_as<void>(), host.nbytes());
         if (rc != 0) return rc;
     }
-    return 0;
+    return copies.flush();
 }
 
 // The slot may already be serving a successor. Read each output from the

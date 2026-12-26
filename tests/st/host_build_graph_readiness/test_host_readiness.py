@@ -29,24 +29,72 @@ _SIZE = 128 * 128
 _RUNTIME = "host_build_graph"
 
 
-def _build_callable(platform):
+def _build_callable(platform, *, alias_direction=None):
     arch = "a5" if platform.startswith("a5") else "a2a3"
     kernel = _HERE.parent / arch / _RUNTIME / "vector_example/kernels/aiv/kernel_add_scalar.cpp"
+    signature = [D.IN, D.INOUT, D.OUT, D.INOUT] if alias_direction is None else [D.IN, D.IN, D.OUT, alias_direction]
     spec = {
         "orchestration": {
             "source": str(_HERE / "kernels/orchestration/host_readiness.cpp"),
             "function_name": "aicpu_orchestration_entry",
-            "signature": [D.IN, D.INOUT, D.OUT, D.INOUT],
+            "signature": signature,
         },
         "incores": [{"func_id": 0, "source": str(kernel), "core_type": "aiv", "signature": [D.IN, D.OUT]}],
     }
+    name = "scalar" if alias_direction is None else f"alias_{alias_direction.name}"
     return compile_chip_callable_spec(
-        spec, platform, _RUNTIME, l3_compile_cache_key(__name__, "host_readiness", "scalar", platform, _RUNTIME)
+        spec, platform, _RUNTIME, l3_compile_cache_key(__name__, "host_readiness", name, platform, _RUNTIME)
     )
 
 
 def _host_tensor(worker, tensor):
     return worker.make_tensor_arg(tensor, shapes=(_SIZE,), dtype=DataType.FLOAT32)
+
+
+def _prepare_aliases(platform):
+    for direction in (D.IN, D.INOUT):
+        _build_callable(platform, alias_direction=direction)
+
+
+@pytest.mark.platforms(["a2a3", "a5", "a2a3sim", "a5sim"])
+@pytest.mark.device_count(1)
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.precompile(prepare=_prepare_aliases)
+@pytest.mark.parametrize("write_control", [False, True], ids=["read-only", "host-writer"])
+def test_host_and_device_read_same_input(st_platform, st_device_ids, write_control):
+    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=_RUNTIME)
+    try:
+        direction = D.INOUT if write_control else D.IN
+        handle = worker.register(_build_callable(st_platform, alias_direction=direction))
+        worker.init()
+        source = torch.full((_SIZE,), 7.0)
+        value = _host_tensor(worker, source)
+        outputs = [torch.full_like(source, -1) for _ in range(2)]
+        runs = []
+        for output, current, next_value in zip(outputs, (7, 9), (9, 13)):
+            args = TaskArgs()
+            # Read uses tensor 0 and ReadWrite uses tensor 1 as its single device input.
+            for index in (0, 1):
+                transfer = TensorTransfer.H2D if index == int(write_control) else TensorTransfer.NONE
+                args.add_tensor(value, TensorArgType.INPUT, transfer=transfer)
+            args.add_tensor(_host_tensor(worker, output), TensorArgType.OUTPUT_EXISTING)
+            tag = TensorArgType.INOUT if write_control else TensorArgType.INPUT
+            args.add_tensor(value, tag, transfer=TensorTransfer.NONE)
+            args.add_scalar(2 if write_control else 1)
+            args.add_scalar(0)
+            run = worker.submit(handle, args)
+            runs.append(run)
+            if write_control:
+                run.result(30)
+                assert source[0].item() == current + 3
+            source.fill_(next_value)
+        for run in reversed(runs):
+            run.result(30)
+        for output, expected in zip(outputs, (14, 18)):
+            torch.testing.assert_close(output, torch.full_like(output, expected + (3 if write_control else 0)))
+        torch.testing.assert_close(source, torch.full_like(source, 13))
+    finally:
+        worker.close()
 
 
 def _args(worker, source, control, output, host_control, mode, offset=0.0):

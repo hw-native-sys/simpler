@@ -41,9 +41,11 @@ from simpler.task_interface import (
     ChipWorker,
     DataType,
     ExecutionContextRefused,
+    RunPreparationRefused,
     TaskArgs,
     Tensor,
     TensorArgType,
+    TensorTransfer,
 )
 from simpler.worker import Worker, _Lifecycle
 
@@ -531,13 +533,20 @@ def kernel_symbol_runtime(tmp_path_factory):
             with source.open("a", encoding="utf-8") as output:
                 output.write(
                     textwrap.dedent(r"""
+                    #include "task_args.h"
                     #include <sys/mman.h>
                     #include <unistd.h>
                     #include <new>
                     #include <thread>
                     // Shared lock-free words survive the real Worker's fork on both
                     // supported host OSes, without a process-shared pthread extension.
-                    struct SharedProgress { int values[46]; };
+                    struct SharedProgress {
+                        int values[46];
+                        bool echo_inputs = false;
+                        bool refuse_allocation = false;
+                        bool declined_overlap = false;
+                        std::atomic<int> live_inputs{0};
+                    };
                     static_assert(__atomic_always_lock_free(sizeof(int), nullptr));
                     static SharedProgress *progress;
                     extern "C" int test_progress_init() {
@@ -577,8 +586,45 @@ def kernel_symbol_runtime(tmp_path_factory):
                         bool observation_started = false;
                     };
                     static_assert(sizeof(ProgressRun) <= sizeof(NativeRunDescriptor) + 24);
-                    int simpler_prepare_run(DeviceContextHandle, RuntimeHandle storage, int32_t,
-                                            const void *, const CallConfig *, const NativeRunDescriptor *descriptor) {
+                    extern "C" void test_echo_inputs(int refuse_allocation) {
+                        progress->echo_inputs = true;
+                        progress->refuse_allocation = refuse_allocation;
+                    }
+                    extern "C" int test_declined_overlap() { return progress->declined_overlap; }
+                    extern "C" int test_live_inputs() { return progress->live_inputs; }
+                    int simpler_allocate_program_input(DeviceContextHandle, size_t bytes, size_t alignment,
+                                                       std::shared_ptr<void> *out) {
+                        if (progress->refuse_allocation) return -94;
+                        void *memory = nullptr;
+                        if (posix_memalign(&memory, alignment, bytes)) return -95;
+                        ++progress->live_inputs;
+                        *out = {memory, [](void *p) { --progress->live_inputs; std::free(p); }};
+                        return 0;
+                    }
+                    int simpler_prepare_run(DeviceContextHandle ctx, RuntimeHandle storage, int32_t, const void *raw,
+                                            const CallConfig *, const NativeRunDescriptor *descriptor) {
+                        if (progress->echo_inputs) {
+                            // Decline one overlapping prepare before reading any tensor.
+                            if (live_progress_runs != 0 && !progress->declined_overlap) {
+                                progress->declined_overlap = true;
+                                publish_released_preparation(storage, ctx);
+                                return PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE;
+                            }
+                            const auto &args = *static_cast<const ChipStorageTaskArgs *>(raw);
+                            const auto last = args.tensor_count() - 1;
+                            const auto *inputs = descriptor->program_inputs;
+                            if (inputs && inputs[last]) {
+                                publish_released_preparation(storage, ctx);
+                                return -93;
+                            }
+                            auto *out = reinterpret_cast<int32_t *>(args.tensor(last).buffer.addr);
+                            for (int i = 0; i < last; ++i) {
+                                const auto &tensor = args.tensor(i);
+                                const void *src = inputs && inputs[i] ? inputs[i]
+                                    : reinterpret_cast<const void *>(tensor.buffer.addr);
+                                std::memcpy(out + i, src, sizeof(int32_t));
+                            }
+                        }
                         auto *run = new (storage) ProgressRun{UINT64_C(0x534d504c52554e31), *descriptor, increment(0)};
                         test_progress_set(5, static_cast<int>(getpid()));
                         ++live_progress_runs;
@@ -842,6 +888,8 @@ def kernel_symbol_runtime(tmp_path_factory):
                 str(worker_headers),
                 "-I",
                 str(worker_headers.parent / "platform/include"),
+                "-I",
+                str(worker_headers.parent / "task_interface"),
                 str(source),
                 str(sentinels),
                 "-o",
@@ -1002,14 +1050,20 @@ def test_direct_l2_native_prepare_and_ordered_launch(monkeypatch, kernel_symbol_
     binaries = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
     monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: binaries)
     worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-    handle = worker.register(ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[]))
+    handle = worker.register(
+        ChipCallable.build(signature=[ArgDirection.IN], func_name="physical_delivery", binary=b"\0", children=[])
+    )
     worker.init()
 
     try:
-        first, _ = worker._submit_cancellable_l2(handle, TaskArgs(), CallConfig(), cancel_requested=False)
+        source = (ctypes.c_int32 * 1)(7)
+        args = TaskArgs()
+        args.add_tensor(worker.make_tensor_arg(source, shapes=(1,), dtype=DataType.INT32), TensorArgType.INPUT)
+        first, _ = worker._submit_cancellable_l2(handle, args, CallConfig(), cancel_requested=False)
         second, cancel_second = worker._submit_cancellable_l2(
-            handle, TaskArgs(), CallConfig(), cancel_requested=False, defer_launch=True
+            handle, args, CallConfig(), cancel_requested=False, defer_launch=True
         )
+        assert control.test_live_inputs() == 2
         assert second._run_id is not None
         native = worker._chip_run_for(second._run_id)
         assert native is not None
@@ -1026,6 +1080,7 @@ def test_direct_l2_native_prepare_and_ordered_launch(monkeypatch, kernel_symbol_
             assert not native._owner_recovery_required
             assert not native.launched and control.test_progress_get(1) == 1
             assert not worker._accepted_run_handles
+            assert control.test_live_inputs() == 0
             return
         native.activate()
         assert native.launched
@@ -1035,6 +1090,66 @@ def test_direct_l2_native_prepare_and_ordered_launch(monkeypatch, kernel_symbol_
         control.test_progress_set(3, 1)
         first.wait(timeout=5)
         second.wait(timeout=5)
+        assert control.test_live_inputs() == 0
+    finally:
+        control.test_progress_set(3, 1)
+        worker.close()
+
+
+@pytest.mark.parametrize("host_alias", [False, True], ids=["h2d", "h2d-and-host"])
+@pytest.mark.parametrize("multiple", [False, True], ids=["one", "many"])
+def test_program_retried_after_host_input_reuse(monkeypatch, kernel_symbol_runtime, host_alias, multiple):
+    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
+    control = ctypes.CDLL(str(runtime))
+    assert control.test_progress_init() == 0
+    binaries = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
+    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: binaries)
+    name = "host_build_graph" if host_alias else "tensormap_and_ringbuffer"
+    worker = Worker(WorkerSpec(2, device_id=0), platform="a2a3sim", runtime=name)
+    count = 1 + host_alias + multiple
+    signature = [ArgDirection.IN] * count + [ArgDirection.OUT]
+    handle = worker.register(ChipCallable.build(signature=signature, func_name="echo", binary=b"\0", children=[]))
+    worker.init()
+    try:
+        source = (ctypes.c_int32 * 1)(7)
+        extra = (ctypes.c_int32 * 1)(17)
+        value = worker.make_tensor_arg(source, shapes=(1,), dtype=DataType.INT32)
+        outputs = [(ctypes.c_int32 * count)() for _ in range(3)]
+
+        def submit(output):
+            args = TaskArgs()
+            args.add_tensor(value, TensorArgType.INPUT)
+            if multiple:
+                args.add_tensor(worker.make_tensor_arg(extra, shapes=(1,), dtype=DataType.INT32), TensorArgType.INPUT)
+            if host_alias:
+                args.add_tensor(value, TensorArgType.INPUT, transfer=TensorTransfer.NONE)
+            dest = worker.make_tensor_arg(output, shapes=(count,), dtype=DataType.INT32)
+            args.add_tensor(dest, TensorArgType.OUTPUT_EXISTING)
+            return worker.submit(handle, args)
+
+        control.test_echo_inputs(1)
+        with pytest.raises(RunPreparationRefused, match="-94"):
+            submit(outputs[0])
+        assert control.test_progress_get(0) == 0
+        assert control.test_live_inputs() == 0
+        control.test_echo_inputs(0)
+        blocker = submit(outputs[0])
+        first = submit(outputs[1])
+        assert control.test_declined_overlap()
+        assert control.test_progress_get(0) == 1
+        source[0], extra[0] = 9, 19
+        with pytest.raises(TimeoutError):
+            first.wait(0)
+        assert control.test_live_inputs() == 2
+        control.test_progress_set(3, 1)
+        blocker.result(5)
+        first.result(5)
+        submit(outputs[2]).result(5)
+        assert control.test_live_inputs() == 0
+        assert list(outputs[1]) == [7] + [17] * multiple + [7] * host_alias
+        assert list(outputs[2]) == [9] + [19] * multiple + [9] * host_alias
     finally:
         control.test_progress_set(3, 1)
         worker.close()

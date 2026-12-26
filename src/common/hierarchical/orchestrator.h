@@ -56,6 +56,14 @@
 class WorkerManager;
 class Scheduler;
 
+// Borrowed only for synchronous graph construction. A task owns its packed
+// bytes in the same shared heap as other scheduler-managed Host allocations.
+struct ProgramHostInputs {
+    const ChipCallable *chip{nullptr};
+    std::function<CanonicalIdentity(int32_t)> heap_identity;
+    std::function<void(const Tensor &, void *, size_t)> copy;
+};
+
 // Standalone snapshots collect both kinds of evidence because their Run is not known.
 struct GroupRequirements {
     bool reads{true};
@@ -69,7 +77,7 @@ struct GroupAccess {
     bool complete{true};
     bool reads_collected{true};
 
-    void add(const Tensor &view, TensorArgType tag, int32_t target);
+    void add(const Tensor &view, TensorArgType tag, int32_t target, bool host_write = false);
 };
 
 class LocalGroupTemplate {
@@ -204,7 +212,7 @@ public:
     SubmitResult submit_next_level(
         const CallableIdentity &callable, const TaskArgs &args, const CallConfig &config, int32_t worker_id,
         const std::vector<int32_t> &eligible_worker_ids = {}, const RemoteTaskArgsSidecar &remote_sidecar = {},
-        std::shared_ptr<TaskCompletion> completion = {}
+        std::shared_ptr<TaskCompletion> completion = {}, const ProgramHostInputs &host = {}
     );
 
     GroupRequirements group_requirements() const;
@@ -214,12 +222,14 @@ public:
     SubmitResult submit_next_level_group(
         const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
-        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
+        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {},
+        const ProgramHostInputs &host = {}
     );
 
     SubmitResult submit_next_level_group(
         const CallableIdentity &callable, const LocalGroupTemplate &group, const CallConfig &config,
-        const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion = {}
+        const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion = {},
+        const ProgramHostInputs &host = {}
     );
 
     // Submit a SUB task by registered callable identity.
@@ -550,33 +560,27 @@ private:
     // hold a recently-allocated slot id should always get a valid pointer.
     TaskSlotState &slot_state(TaskSlot s);
 
-    // Shared submit machinery. Takes `args_list` by value so the Orchestrator
-    // can patch `tensor.data` on OUTPUT tensors flagged for auto-allocation.
+    // The dispatch descriptors are private copies of the submitted views.
     SubmitResult submit_impl(
         WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config,
         std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids = {},
         std::vector<std::vector<int32_t>> eligible_worker_ids = {},
         std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {},
-        const LocalGroupTemplate *group_template = nullptr
+        const LocalGroupTemplate *group_template = nullptr, const ProgramHostInputs &host = {}
     );
     SubmitResult build_task_slot(
         const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
         const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
         std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
-        const LocalGroupTemplate *group_template
+        const LocalGroupTemplate *group_template, const ProgramHostInputs &host,
+        const std::vector<std::vector<int32_t>> &eligible_worker_ids
     );
 
     // Size, in aligned bytes, an OUTPUT tensor should occupy in the HeapRing.
     static uint64_t output_alloc_bytes(const ChipTensor &t);
 
-    // Rewrite any OUTPUT tensors with a null data pointer to point into a
-    // freshly-allocated HeapRing slab. Returns the total aligned byte span
-    // consumed, and populates `slot` / `heap_ptr` / `heap_end_offset` via the
-    // output params (reused for book-keeping on the slot state). Throws on
-    // back-pressure timeout.
-    AllocResult reserve_outputs_and_slot(
-        std::vector<TaskArgs> &args_list, const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
-    );
+    struct HostSnapshot;
+    HostSnapshot plan_host_snapshot(const Inputs &inputs) const;
 
     bool assign_group_lease(RunState &run, TaskSlotState &next, const TaskSlotState &prev, bool device_edge);
 

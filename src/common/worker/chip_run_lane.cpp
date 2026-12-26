@@ -11,8 +11,8 @@
 
 #include "chip_run_lane.h"
 
-#include "call_argument_snapshot.h"
 #include "chip_worker.h"
+#include "native_call_arguments.h"
 #include "credit_call_gate.h"
 
 #include <unistd.h>
@@ -47,10 +47,10 @@ struct ChipRunState {
     enum class Phase : uint8_t { QUEUED, PREPARED, LAUNCHED, ENDED, CALLER_SUBMITTED, TERMINAL };
 
     explicit ChipRunState(const ChipStorageTaskArgs &submitted) :
-        args(snapshot_chip_args(submitted)) {}
+        call(std::make_shared<NativeCallArguments>(submitted)) {}
 
     int32_t callable_id{0};
-    const std::shared_ptr<const ChipStorageTaskArgs> args;
+    const std::shared_ptr<NativeCallArguments> call;
     CallConfig config{};
     PipelineSlotLease lease{};
     uint64_t run_id{0};
@@ -404,7 +404,7 @@ struct ChipRunLaneState {
 
     void prepare(const std::shared_ptr<ChipRunState> &run) {
         run->native_run = worker->prepare_native_run_on_slot(
-            run->callable_id, run->args, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
+            run->callable_id, run->call, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,
             run->owner == ChipRunOwner::Caller ? worker->prepare_caller_run_fn_ : worker->prepare_run_fn_,
             &run->waiting_attempt
@@ -434,8 +434,8 @@ struct ChipRunLaneState {
      */
     void borrow_device_spans(const std::shared_ptr<ChipRunState> &run, bool kernel_eager = false) {
         std::vector<ChipWorker::CallerDeviceSpan> spans;
-        for (int32_t i = 0; i < run->args->tensor_count(); ++i) {
-            const auto tensor = run->args->tensor(i);
+        for (int32_t i = 0; i < run->call->args.tensor_count(); ++i) {
+            const auto tensor = run->call->args.tensor(i);
             if (!tensor.is_device_memory()) continue;
             const uint64_t bytes = kernel_eager ? tensor.buffer.size : tensor.nbytes();
             if (bytes == 0) continue;
@@ -504,7 +504,11 @@ struct ChipRunLaneState {
      * readers are still live or revoke an existing last-use proof.
      */
     void release_device_spans(const std::shared_ptr<ChipRunState> &run, bool proven_done) noexcept {
-        if (proven_done) run->caller_last_use_proven = true;
+        if (proven_done) {
+            run->caller_last_use_proven = true;
+            // A completed handle or exception can outlive the input snapshot.
+            run->call->storage.reset();
+        }
         if (run->caller_references_live) release_caller_references(run, proven_done);
         if (run->owner == ChipRunOwner::FrameworkObserver && run->native_context_destroyed &&
             run->caller_last_use_proven) {
@@ -836,8 +840,8 @@ struct ChipRunLaneState {
 
     static bool joinable_shape(const ChipRunState &run) {
         if (run.join_storage_ready) return true;
-        for (int32_t i = 0; i < run.args->tensor_count(); ++i) {
-            if (run.args->tensor(i).is_device_memory()) return false;
+        for (int32_t i = 0; i < run.call->args.tensor_count(); ++i) {
+            if (run.call->args.tensor(i).is_device_memory()) return false;
         }
         return true;
     }
@@ -1892,6 +1896,9 @@ ChipRun ChipRunLane::submit(
     std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch
 ) {
     state_->validate_process();
+    // Only the submitted descriptors are needed to construct the run. Take
+    // the lane lock before consulting the Worker or leasing input storage.
+    auto run = std::make_shared<ChipRunState>(args);
     std::unique_lock<std::mutex> lk(state_->mu);
     state_->require_usable();
     if (caller_stream != nullptr) state_->worker->validate_caller_stream(caller_stream);
@@ -1996,7 +2003,7 @@ ChipRun ChipRunLane::submit(
     }
     ++state_->direct_generation;
 
-    auto run = std::make_shared<ChipRunState>(args);
+    state_->worker->capture_program_inputs(callable_id, *run->call);
     run->callable_id = callable_id;
     run->config = config;
     run->lease = PipelineSlotLease{slot_id, 0, state_->direct_generation};

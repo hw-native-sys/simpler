@@ -944,6 +944,17 @@ void device_release_caller_buffers_ctx(DeviceContextHandle ctx, uint64_t borrow_
     } catch (...) {}
 }
 
+int simpler_allocate_program_input(
+    DeviceContextHandle ctx, size_t bytes, size_t alignment, std::shared_ptr<void> *out
+) {
+    if (!ctx || !out || *out) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->allocate_program_input(bytes, alignment, *out);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 int copy_to_device_ctx(DeviceContextHandle ctx, void *dev_ptr, const void *host_ptr, size_t size) {
     if (ctx == NULL || dev_ptr == NULL || host_ptr == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     try {

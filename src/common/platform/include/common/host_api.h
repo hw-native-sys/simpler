@@ -409,6 +409,9 @@ public:
     int copy_to_device(void *dev_ptr, const void *host_ptr, size_t size) const {
         return ops_->copy_to_device(runner_ctx_, dev_ptr, host_ptr, size);
     }
+    // Indexed by tensor position. Writable destinations stay in the original arguments.
+    void set_program_inputs(const void *const *inputs) { program_inputs_ = inputs; }
+    const void *program_input(size_t index) const { return program_inputs_ ? program_inputs_[index] : nullptr; }
     int copy_from_device(void *host_ptr, const void *dev_ptr, size_t size) const {
         return ops_->copy_from_device(runner_ctx_, host_ptr, dev_ptr, size);
     }
@@ -679,6 +682,7 @@ private:
     uint32_t pipeline_slot_{0};
     RegionBanks banks_{};
     const HostApiOps *ops_{nullptr};
+    const void *const *program_inputs_{nullptr};
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;
     CalendarFeedbackMode calendar_feedback_mode_;

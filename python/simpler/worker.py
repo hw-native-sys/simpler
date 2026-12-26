@@ -7016,6 +7016,7 @@ class Worker:
         self._mpi_window_owner_id = mint_owner_instance_id()
         self._mpi_host_windows: dict[CanonicalIdentity, _MpiHostWindow] = {}
         self._shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
+        self._input_heap_ids: dict[int, CanonicalIdentity] = {}
         self._exec_chip = False
         # Local chip endpoint incarnation facts, frozen once per (chip index, deployment).
         # AICPU/AICORE each have a nonce; only AICPU has a Buffer identity allocator.
@@ -14096,6 +14097,27 @@ class Worker:
             self._record_submission_uses((), context_domains, pending=pending, provenance_locked=True)
         return group
 
+    def _input_heap_identity(self, ring: int) -> CanonicalIdentity:
+        # Each heap is one mapping in every child, including exec-mode chips.
+        if ring not in self._input_heap_ids:
+            self._input_heap_ids[ring] = self._burn_buffer_identity()
+        return self._input_heap_ids[ring]
+
+    def _copy_program_input(self, descriptor: BufferDescriptor, offset: int, destination: int, size: int) -> None:
+        """Copy one validated external input while its Host backing is pinned."""
+        with self._registry_lock:
+            owner = self._buffers.get(descriptor.identity)
+            if owner is not None and descriptor.backend_kind in (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE):
+                if owner.closed or owner.to_descriptor() != descriptor:
+                    raise ValueError("Program input differs from its registered Host buffer")
+                with owner._pin_host_mapping() as source:
+                    ctypes.memmove(destination, ctypes.addressof(ctypes.c_char.from_buffer(source, offset)), size)
+                return
+        context = ImportContext(deployment=HOST_CPU, shared_heap_files=self._shared_heap_files)
+        with contextlib.closing(ImportRegistry(context)) as imports:
+            source = imports.materialize(descriptor)
+            ctypes.memmove(destination, source.base + offset, size)
+
     def _check_group_allocations_locked(self, members: list[TaskArgs], workers: list[int]) -> _RunBufferUses | None:
         resources = self._building_run_resources
         if resources is None:
@@ -16306,8 +16328,12 @@ class Worker:
 
         **Caller obligations across asynchronous runs**
 
-        1. Keep inputs stable and output storage exclusive through release,
-           including aliases and Host destinations. Program Host outputs
+        1. Keep backing storage alive and outputs exclusive through release.
+           Keep inputs stable too, except that after successful submission
+           you can refill a Program's ready Host input bytes if every use
+           is a snapshotted read (H2D IN up to 4 MiB per tensor or HBG
+           HOST/NONE IN). This includes local chip groups. Aliases of an
+           OUT or INOUT destination must wait. Program Host outputs
            can change during execution. Read them only on success. Failure
            leaves their contents unspecified. A wait timeout does not release
            storage. Wait for the previous handle's ``result()`` and any

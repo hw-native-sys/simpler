@@ -176,6 +176,29 @@ struct OrchestratorFixture : public ::testing::Test {
         return a;
     }
 
+    static Tensor host_byte(uint8_t &value, uint64_t id = 42) {
+        auto view = single_tensor_args(id, TensorArgType::INPUT).tensor(0);
+        view.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+        view.buffer.identity.generation = 1;
+        view.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
+        const auto address = reinterpret_cast<uintptr_t>(&value);
+        view.buffer.body_len = sizeof(address);
+        std::memcpy(view.buffer.body, &address, sizeof(address));
+        return view;
+    }
+
+    static ProgramHostInputs host_inputs(const ChipCallable &chip) {
+        return {
+            &chip,
+            [](int32_t ring) {
+                auto id = identity_for(1000 + ring);
+                id.generation = 1;
+                return id;
+            },
+            {}
+        };
+    }
+
     // Helper: a TaskArgs holding row `row` of a `rows`-row backing keyed by `buffer_id` — one
     // UINT8 element per row, so row r is exactly byte r. The rank-major slice `x[r]` that
     // distributed codegen hands each worker.
@@ -342,6 +365,111 @@ TEST_F(OrchestratorFixture, DependentTaskIsPending) {
 
     TaskSlot extra;
     EXPECT_FALSE(rq.try_pop(extra));  // B should NOT be in ready queue
+}
+
+TEST_F(OrchestratorFixture, BroadcastGroupSharesHostAndUploadValueUntilDispatch) {
+    uint8_t value = 7;
+    const auto source = host_byte(value);
+    TaskArgs args;
+    args.add_tensor(source, TensorArgType::INPUT, TensorTransfer::NONE);
+    args.add_tensor(source, TensorArgType::INPUT, TensorTransfer::H2D);
+    ChipCallable chip{};
+    chip.sig_count_ = 2;
+    chip.signature_[0] = chip.signature_[1] = ArgDirection::IN;
+    auto submit = [&] {
+        return orch.submit_next_level_group(C(1), {args, args}, cfg, {1, 0}, {}, {}, {}, host_inputs(chip)).task_slot;
+    };
+    // No scheduler is running. Overwrite the original twice before either rank can read it.
+    const auto first = submit();
+    value = 9;
+    const auto second = submit();
+    value = 11;
+    auto check = [&](TaskSlot slot, uint8_t expected) {
+        const auto &state = S(slot);
+        const auto *base = static_cast<const uint8_t *>(allocator.heap_base(state.ring_idx));
+        ASSERT_EQ(state.task_args_list.size(), 2u);
+        const auto &control = state.task_args_list.front().tensor(0);
+        EXPECT_FALSE(control.buffer == source.buffer);
+        for (const auto &member : state.task_args_list) {
+            for (int i = 0; i < 2; ++i) {
+                const auto &view = member.tensor(i);
+                EXPECT_EQ(view.buffer, control.buffer);
+                ASSERT_EQ(view.byte_offset, control.byte_offset);
+                ASSERT_LT(view.byte_offset, allocator.heap_size(state.ring_idx));
+                EXPECT_EQ(base[view.byte_offset], expected);
+            }
+        }
+    };
+    check(first, 7);
+    check(second, 9);
+}
+
+TEST_F(OrchestratorFixture, MixedHostAndUploadAliasOnlyRebindsTheReader) {
+    ChipCallable chip{};
+    chip.sig_count_ = 2;
+    uint8_t values[] = {7, 7, 7, 7};
+    for (int variant = 0; variant < 4; ++variant) {
+        const int reader = variant % 2;
+        chip.signature_[reader] = ArgDirection::IN;
+        chip.signature_[1 - reader] = ArgDirection::INOUT;
+        const auto source = host_byte(values[variant], 42 + variant);
+        TaskArgs args;
+        args.add_tensor(source, TensorArgType::INPUT, variant < 2 ? TensorTransfer::NONE : TensorTransfer::H2D);
+        args.add_tensor(source, TensorArgType::INPUT, variant < 2 ? TensorTransfer::H2D : TensorTransfer::NONE);
+        for (int i = 0; i < 2; ++i)
+            args.set_storage_reference(i, source.buffer.identity, 0, 0, 1);
+        const auto task = orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs(chip));
+        const auto &bound = S(task.task_slot).task_args;
+        EXPECT_EQ(bound.tensor(1 - reader).buffer, source.buffer);
+        EXPECT_FALSE(bound.tensor(reader).buffer == source.buffer);
+        EXPECT_NE(bound.storage_reference(1 - reader), nullptr);
+        EXPECT_EQ(bound.storage_reference(reader), nullptr);
+    }
+}
+
+TEST_F(OrchestratorFixture, SnapshotCannotHideAWritableUploadAlias) {
+    uint8_t value = 7;
+    TaskArgs args;
+    args.add_tensor(host_byte(value));
+    args.add_tensor(host_byte(value));
+    ChipCallable chip{};
+    chip.sig_count_ = 2;
+    chip.signature_[0] = ArgDirection::IN;
+    chip.signature_[1] = ArgDirection::INOUT;
+    EXPECT_THROW(orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs(chip)), std::invalid_argument);
+    EXPECT_EQ(allocator.active_count(), 0);
+}
+
+TEST_F(OrchestratorFixture, HostInputOverHeapCapacityRejectsBeforePublication) {
+    std::vector<uint8_t> input((1U << 20) + 1, 7);
+    auto view = host_byte(input.front());
+    view.shapes[0] = static_cast<uint32_t>(input.size());
+    view.buffer.nbytes = input.size();
+    TaskArgs args;
+    args.add_tensor(view);
+    ChipCallable chip{};
+    chip.sig_count_ = 1;
+    chip.signature_[0] = ArgDirection::IN;
+    EXPECT_THROW(orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs(chip)), std::runtime_error);
+    EXPECT_EQ(allocator.active_count(), 0);
+    TaskSlot slot;
+    EXPECT_FALSE(rq.try_pop(slot));
+}
+
+TEST_F(OrchestratorFixture, ExplicitDependencyOnInputTaggedInoutKeepsLateRead) {
+    uint8_t value = 7;
+    const auto view = host_byte(value);
+    TaskArgs args;
+    args.add_tensor(view, TensorArgType::INPUT);
+    ChipCallable chip{};
+    chip.sig_count_ = 1;
+    chip.signature_[0] = ArgDirection::INOUT;
+    const auto producer = orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs(chip));
+    args.add_dep(producer);
+    chip.signature_[0] = ArgDirection::IN;
+    const auto task = orch.submit_next_level(C(2), args, cfg, 0, {}, {}, {}, host_inputs(chip));
+    EXPECT_EQ(S(task.task_slot).state.load(), TaskState::PENDING);
+    EXPECT_EQ(S(task.task_slot).task_args.tensor(0).buffer, view.buffer);
 }
 
 TEST_F(OrchestratorFixture, SharedTemplateRejectsReadOnlyInoutBeforeDispatch) {
@@ -530,6 +658,24 @@ TEST_F(GroupTemplatePoolTest, FailedPayloadReservationLeavesTheMailboxUntouched)
     EXPECT_EQ(mailbox, before);
     EXPECT_NO_THROW(manager.check_control_payloads_retired());
     manager.stop();
+}
+
+TEST_F(OrchestratorFixture, FailedTemplateReservationReleasesHostSnapshotSlot) {
+    uint8_t value = 7;
+    GroupTaskArgs plan;
+    plan.tensors.push_back({{host_byte(value)}, false, TensorArgType::INPUT, std::nullopt, 0, 0, "source"});
+    const auto prepared = LocalGroupTemplate::prepare(plan, {0, 1}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    ChipCallable chip{};
+    chip.sig_count_ = 1;
+    chip.signature_[0] = ArgDirection::IN;
+    ReservationProbe probe(1);
+    EXPECT_THROW(orch.submit_next_level_group(C(1), *prepared, cfg, {}, {}, host_inputs(chip)), std::runtime_error);
+    EXPECT_EQ(probe.attempts, 1);
+    ASSERT_NE(probe.path.find("sp-9a805ff1-g-"), std::string::npos);
+    EXPECT_EQ(::access(probe.path.c_str(), F_OK), -1);
+    EXPECT_EQ(errno, ENOENT);
+    EXPECT_EQ(allocator.active_count(), 0);
 }
 #endif
 

@@ -482,6 +482,7 @@ public:
 
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
+    int allocate_program_input(size_t bytes, size_t alignment, std::shared_ptr<void> &out);
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
         std::vector<HbgImageReference> *owner = nullptr
@@ -3223,6 +3224,8 @@ protected:
         uint32_t slot, size_t bytes, size_t alignment, void **out, bool *out_of_memory = nullptr
     );
     RunResourceSlots<HostTransferStagingSlot> host_transfer_staging_;
+    // Admission precedes slot selection. Each pending call leases one distinct block.
+    std::vector<std::shared_ptr<AlignedImageStorage>> program_input_storage_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
     std::mutex calendar_feedback_mutex_;
     std::future<void> calendar_feedback_;

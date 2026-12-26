@@ -17,7 +17,7 @@ TEST(CallableArtifacts, RetainsExactCcuModuleBytes) {
     const std::vector<std::vector<uint8_t>> modules{{0x7f, 'E', 'L', 'F', 0}, {0, 1, 0, 2, 0}};
     const auto bytes = make_chip_callable(nullptr, 0, "orch", "x", 1, nullptr, nullptr, 0, "", modules);
 
-    const auto artifacts = CcuCallableArtifacts::capture(bytes.data(), bytes.size());
+    const auto artifacts = RegisteredCallableArtifacts::capture(bytes.data(), bytes.size());
 
     EXPECT_EQ(artifacts.ccu_modules, modules);
 }
@@ -26,5 +26,5 @@ TEST(CallableArtifacts, RejectsTruncatedCallableBeforeRetainingModules) {
     const std::vector<std::vector<uint8_t>> modules{{1, 2, 3}};
     const auto bytes = make_chip_callable(nullptr, 0, "orch", "x", 1, nullptr, nullptr, 0, "", modules);
 
-    EXPECT_THROW(CcuCallableArtifacts::capture(bytes.data(), bytes.size() - 1), std::invalid_argument);
+    EXPECT_THROW(RegisteredCallableArtifacts::capture(bytes.data(), bytes.size() - 1), std::invalid_argument);
 }

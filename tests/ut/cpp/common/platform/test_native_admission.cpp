@@ -2276,6 +2276,53 @@ TEST_F(NativeAdmissionTest, SuccessfulObservationDoesNotRequireAPrivateTerminalP
     EXPECT_TRUE(active.empty());
 }
 
+TEST_F(NativeAdmissionTest, ProgramInputUsesSnapshotDuringSynchronousPreparation) {
+    FencedCompletionRunner runner;
+    Attempt active(runner, 0, 1);
+    std::shared_ptr<void> snapshot;
+    ASSERT_EQ(simpler_allocate_program_input(&runner, active.bytes.size(), 64, &snapshot), 0);
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(snapshot.get()) % 64, 0u);
+    std::memset(snapshot.get(), 7, active.bytes.size());
+    const void *inputs[] = {snapshot.get()};
+    active.descriptor.program_inputs = inputs;
+    std::fill(active.bytes.begin(), active.bytes.end(), 9);
+    ASSERT_EQ(active.prepare(), 0);
+    auto *dst = bound_runtime(active).get_orch_args().tensor(0).data_as<uint8_t>();
+    ASSERT_NE(dst, nullptr);
+    const auto copies = [&] {
+        return std::count_if(control().uploads.begin(), control().uploads.end(), [&](const auto &upload) {
+            return upload.first == dst && upload.second == snapshot.get();
+        });
+    };
+    EXPECT_EQ(copies(), 1);
+    EXPECT_EQ(std::vector<uint8_t>(dst, dst + active.bytes.size()), std::vector<uint8_t>(active.bytes.size(), 7));
+    EXPECT_EQ(active.bytes.front(), 9);
+    ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+    EXPECT_EQ(copies(), 1);
+    ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ProgramInputReservationCannotEvictAnOutstandingLease) {
+    FencedCompletionRunner runner;
+    std::shared_ptr<void> first, second;
+    control().pinned_available = 64 + 63;
+    ASSERT_EQ(simpler_allocate_program_input(&runner, 64, 64, &first), 0);
+    std::memset(first.get(), 7, 64);
+    EXPECT_EQ(simpler_allocate_program_input(&runner, 64, 64, &second), ACL_ERROR_RT_MEMORY_ALLOCATION);
+    EXPECT_EQ(second, nullptr);
+    EXPECT_EQ(*static_cast<uint8_t *>(first.get()), 7);
+    first.reset();
+    ASSERT_EQ(simpler_allocate_program_input(&runner, 64, 64, &second), 0);
+    second.reset();
+    control().host_free_rc = -725;
+    EXPECT_EQ(runner.finalize(), -725);
+    EXPECT_EQ(control().live_host_allocations, 1u);
+    control().host_free_rc = 0;
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(control().live_host_allocations, 0u);
+}
+
 TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
     FencedCompletionRunner runner;
     void *first_destination = nullptr;

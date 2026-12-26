@@ -119,6 +119,7 @@ public:
     // skips the heap bump entirely (slot-only allocation).
     AllocResult alloc(uint64_t bytes = 0, int32_t scope_depth = 0);
 
+    bool owns_heap(const BufferDescriptor &descriptor) const;
     uint8_t *resolve_local_heap(const BufferDescriptor &descriptor) const;
     BufferDescriptor shared_descriptor(uint64_t address, uint64_t nbytes, const CanonicalIdentity &identity) const;
 
@@ -208,12 +209,14 @@ private:
     // without holding that ring's mu_).
     std::atomic<bool> shutdown_{false};
 
-    // Helpers — `try_bump_ring_heap_locked` runs under `ring.mu`;
+    // Helpers — `find_ring_space_locked` runs under `ring.mu`;
     // `advance_last_alive_locked` runs under `ring.mu`.
-    bool try_bump_ring_heap_locked(HeapRing &ring, uint64_t aligned_bytes, void *&out_ptr, uint64_t &out_end);
+    bool find_ring_space_locked(const HeapRing &ring, uint64_t aligned_bytes, void *&out_ptr, uint64_t &out_end);
     void advance_last_alive_locked(HeapRing &ring);
 
     // Ring-index validation for the public introspection accessors.
     const HeapRing &ring_at(int32_t ring_idx) const;
+    uint8_t *find_local_heap(const BufferDescriptor &descriptor) const;
+    void release_position(HeapRing &ring, int32_t ring_slot_idx);
     void release_heaps();
 };

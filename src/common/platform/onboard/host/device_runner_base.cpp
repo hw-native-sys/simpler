@@ -1721,6 +1721,44 @@ void DeviceRunnerBase::drain_calendar_feedback() {
     if (calendar_feedback_.valid()) calendar_feedback_.wait();
 }
 
+int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std::shared_ptr<void> &out) {
+    if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (execution_mode_latch().is_kernel() || !accepts_new_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    const size_t needed = bytes + alignment - 1;
+    auto available = program_input_storage_.end();
+    for (auto it = program_input_storage_.begin(); it != program_input_storage_.end(); ++it) {
+        if (it->use_count() > 1) continue;
+        if (*it && (*it)->pinned_capacity >= needed) {
+            void *ptr = nullptr;
+            const int rc = (*it)->view_pinned(bytes, alignment, &ptr);
+            if (rc == 0) out = std::shared_ptr<void>(*it, ptr);
+            return rc;
+        }
+        available = it;
+    }
+    // Only a cold allocation needs an attached device thread.
+    if (const int rc = enter_run_thread(); rc != 0) return rc;
+    auto &storage = available == program_input_storage_.end() ? program_input_storage_.emplace_back() : *available;
+    void *ptr = nullptr;
+    bool cleanup_failed = false;
+    auto acquire = [&] {
+        return PreparedRunResources::acquire_pinned_image(
+            storage, retired_pinned_host_storage_, bytes, alignment, allocate_rt_pinned_host, rtFreeHost, &ptr,
+            &cleanup_failed
+        );
+    };
+    int rc = acquire();
+    if (rc == ACL_ERROR_RT_MEMORY_ALLOCATION && !cleanup_failed) {
+        bool reclaimed = false;
+        if (const int free_rc = reclaim_idle_transfers_locked(reclaimed); free_rc != 0) return free_rc;
+        if (reclaimed) rc = acquire();
+    }
+    if (rc == 0) out = std::shared_ptr<void>(storage, ptr);
+    return rc;
+}
+
 int DeviceRunnerBase::acquire_host_transfer_staging(
     uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **host_out
 ) {
@@ -1753,11 +1791,8 @@ int DeviceRunnerBase::acquire_host_transfer_staging(
 
 int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
     reclaimed = false;
-    // H2D holds a raw pointer under checked_out. In-flight D2H retains a shared owner.
-    for (auto &slot : host_transfer_staging_) {
-        if (!slot.checked_out || slot.checked_out->load(std::memory_order_acquire)) continue;
-        auto &cache = slot.storage;
-        if (!cache || !cache->is_pinned() || cache.use_count() != 1) continue;
+    auto reclaim = [&](std::shared_ptr<AlignedImageStorage> &cache) -> int {
+        if (!cache || !cache->is_pinned() || cache.use_count() != 1) return 0;
         // Keep a failed free reachable for teardown, but never reuse that block.
         if (!reclaimed) {
             try {
@@ -1775,6 +1810,15 @@ int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
         }
         cache.reset();
         reclaimed = true;
+        return 0;
+    };
+    for (auto &storage : program_input_storage_) {
+        if (int rc = reclaim(storage); rc != 0) return rc;
+    }
+    // Synchronous copies borrow under checked_out. In-flight DMA retains a shared owner.
+    for (auto &slot : host_transfer_staging_) {
+        if (!slot.checked_out || slot.checked_out->load(std::memory_order_acquire)) continue;
+        if (int rc = reclaim(slot.storage); rc != 0) return rc;
     }
     return 0;
 }
@@ -3971,6 +4015,13 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // on the healthy path so teardown never grows retired_pinned_host_storage_.
     {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        // Late destruction of a host lease must never call RTS on a closed context.
+        for (auto &storage : program_input_storage_) {
+            if (!storage) continue;
+            if (abandon_device_resources) storage->abandon_pinned();
+            else if (const int rc = storage->release_pinned(rtFreeHost); rc != 0) return rc;
+        }
+        program_input_storage_.clear();
         for (auto &bind : scheduler_state_storage_) {
             bind.execution.device.reset();
             bind.profiling.device.reset();

@@ -57,6 +57,7 @@ enum class TensorAddressKind : int32_t {
     LOCAL_CHILD = 1,
     REMOTE_BUFFER = 2,
     HOST_INLINE = 3,
+    HOST_SIDE_EFFECT = 4,  // A signature write without a publishing dependency tag.
 };
 
 struct TensorKey {
