@@ -912,9 +912,9 @@ class Orchestrator:
         No implicit padding is inserted.
         ``workers`` is the legacy L3 spelling; it cannot be combined with ``members``.
         Temporary domains retire after the creating Run drains. Retained domains
-        survive successful runs until explicit release or Worker.close(). On an
-        L3 with Direct MPI, use domain.request() around Runs that use a retained
-        Fabric domain. A3 Host windows and domains requesting SDMA or RDMA use
+        survive successful runs until explicit release or Worker.close(). Order
+        conflicting accesses across Runs, including reads by peers. A3 Host
+        windows and domains requesting SDMA or RDMA use
         the native communicator and require all members to reside on the L3 host.
         A5 Direct MPI uses the L3 host's communicator for Host windows and Device
         SDMA or URMA workspaces on TMR and HBG. A5 RDMA requires TMR.

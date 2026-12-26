@@ -316,8 +316,8 @@ class TestTouchedIdentityTracking:
         )
         w._live_domains["domain"] = domain
         orch.submit_next_level_group(object(), [_buffer_args(first), _buffer_args(window)], workers=[0, 1])
-        domain._request_required = True
-        with pytest.raises(RuntimeError, match="requires domain.request"):
+        domain._initializing = True
+        with pytest.raises(RuntimeError, match="initializing"):
             orch.submit_next_level_group(object(), [_buffer_args(second), _buffer_args(window)], workers=[0, 1])
         assert w._building_run_resources.touched_identities == {first.identity, window.identity}
         assert orch._o.submit_next_level_group.call_count == 1

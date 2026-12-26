@@ -63,10 +63,7 @@ class _CoexistingDomains:
             self.owned = None
         if action in (3, 4):
             assert self.owned is not None
-            with self.owned.request():
-                yield
-        else:
-            yield
+        yield
 
     def close(self):
         if self.owned is not None:

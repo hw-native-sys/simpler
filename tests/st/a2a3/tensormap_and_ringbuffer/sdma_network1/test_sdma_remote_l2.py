@@ -132,9 +132,8 @@ def _run_peer_fetch(worker, platform):
     worker.run(worker.register(allocate, kind="orch"))
     domain = domains[0]
     try:
-        with domain.request():
-            worker.run(worker.register(exchange, kind="orch"), config=config)
-            worker.run(worker.register(verify, kind="orch"))
+        worker.run(worker.register(exchange, kind="orch"), config=config)
+        worker.run(worker.register(verify, kind="orch"))
     finally:
         domain.release()
     assert domain.freed

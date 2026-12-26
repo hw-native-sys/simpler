@@ -99,8 +99,9 @@ On A3 or A5 hardware with Direct MPI, an L3 Device domain without workspaces
 uses Fabric across local and remote L2 ranks. A5 requires one superpod.
 Pass `args.add_domain_context(handle, rank)` so the target L2 resolves
 its own context. A temporary domain retires when its
-Run drains. For a retained Fabric domain, enter `with handle.request():`
-outside the Runs that use it. Each member must acknowledge unmap before
+Run drains. A retained Fabric domain can be used in its creating Run and
+reused by later Runs. Order conflicting accesses across all peers.
+Each member must acknowledge unmap before
 any member releases its window.
 
 On A3 TMR, Host-source windows (including peer SDMA) and Device-source
@@ -130,24 +131,19 @@ and end ownership through `release()`. Buffer contents remain writable.
 
 ```python
 # Retained L3 Fabric domain on an initialized Worker.
-def allocate(orch, args, cfg):
-    orch.allocate_domain(
+def stage(orch, args, cfg):
+    domain = orch.get_or_allocate_domain(
         name="tp", members=members, window_size=4096,
         buffers=[CommBufferSpec("payload", "float32", 1024, 4096)],
         retain_after_run=True,
     )
-
-def stage(orch, args, cfg):
-    domain = orch.get_domain("tp")
     orch.copy_to_domain(domain, 0, bytes(4096), buffer="payload")
 
-allocate_entry = worker.register(allocate, kind="orch")
 stage_entry = worker.register(stage, kind="orch")
-worker.run(allocate_entry)
+worker.run(stage_entry)
 domain = worker.live_domains["tp"]
 try:
-    with domain.request():
-        worker.run(stage_entry)
+    worker.run(stage_entry)
 finally:
     domain.release()
 ```
@@ -173,7 +169,8 @@ Initial allocation, nonretained domains and explicit release retain their
 ordered cleanup, and Host staging/reset follows the existing direct-control
 ordering. Failed uses revoke new submissions before deferred physical release.
 Later runs can submit cached Buffers/Tensors directly. Submission and ordinary copies enroll
-the current run; release waits for it and its descendants, while a failed run closes its used domains.
+the current run. The backing stays alive through that run and its descendants. A failed run
+closes its used domains.
 Use `with` only when the scope should release the shared handle: context exit
 releases a reused handle too. After release, callers must not submit new uses
 of previously obtained Buffers; lookup, submission and local resolution reject revoked references.
@@ -182,9 +179,8 @@ global domain is identified by owner instance, domain ID and generation.
 Each accepted consumer keeps the old allocation alive until its fence completes,
 even if the caller waits for a later consumer first or reuses the name.
 Retained handles can be inspected and copied through a matching Orchestrator after run completion.
-Releasing outside a callback reclaims the backend resources synchronously once all consumers
-have reached their fences. Repeated `release()` is a no-op after successful reclamation or an
-accepted in-callback release mark. If all ranks defer collective teardown
+Even outside a callback, `release()` can return before the last consumer reaches its fence.
+If all ranks defer collective teardown
 (`CommTeardownDeferred`), views stay revoked and a later `release()` or `Worker.close()`
 retries teardown; after a terminal cleanup failure, subsequent `release()` returns without
 re-running backend teardown. Check `handle.freed` for physical reclamation, while any
@@ -207,17 +203,16 @@ No declaration is needed, even when both runs read the same Device or
 local Host window.
 
 **Ordered activation on A3 and A5 Direct MPI.** With `host_build_graph`,
-a standalone L3 can enqueue two adjacent runs that reuse one retained
-Fabric Device domain within the same `with domain.request():` scope.
-Every participating L2 must negotiate staging capacity for a successor.
-A5 requires a common valid superpod ID even when all L2s run on one host.
+a standalone or parent-dispatched L3 can enqueue two adjacent runs using
+one retained Fabric Device domain. Create and initialize the domain on
+the L3 that owns it. Every participating L2 must negotiate staging capacity
+for a successor. A5 requires a common valid superpod ID even on one host.
 Use separate payloads and outputs for the two slots or explicitly wait
 for every reader before reusing storage.
-For two L4 submissions to the same L3, create and initialize the retained
-domain in that L3 first. Each dispatched callback can use
+For two L4 submissions to the same L3, each dispatched callback can use
 `orch.get_domain(name)`. The L3 pins its own window for each Run through
-retirement. This scope excludes domains borrowed from a parent or sibling.
-The standalone L3 request rule still applies outside parent dispatch.
+retirement. Domains borrowed from a parent or sibling do not qualify
+for ordered activation.
 
 Submit one task per participating chip in either form.
 
@@ -574,8 +569,8 @@ rounds on one retained domain. Only real A5 devices exercise A5 Fabric.
 
 The handle is a context manager. Its lifecycle has **two distinct states**:
 
-- **`released`** — set the moment `release()` is called (or the `with` block
-  exits). Further indexing (`handle[i]`) raises. This is the *user-visible*
+- **`released`** — set when the Worker accepts release, including on `with`
+  exit. Further indexing (`handle[i]`) raises. This is the *user-visible*
   state: "do not hand this domain to any new `submit_*`."
 - **`freed`** — the backend `comm_release_domain_windows` has actually run and
   the device memory is gone.
@@ -588,10 +583,14 @@ captured the domain's `device_ctx` / `buffers` would read freed memory. So
 queues the backend free; the real free runs after the run fence, when every
 task that could reference the window has completed.
 
-When a retained domain is released serially after its run has completed,
-the backend free is synchronous: successful `release()` returns with `freed=True`,
-including release at context-manager exit. Repeated `release()` is a no-op after
-successful reclamation or an accepted in-callback mark. An all-rank
+Outside the callback, another thread holding the owning handle can call
+`release()` after submission. Coordinate which thread releases the domain.
+While a run still uses the window, `released` can be true and `freed` false.
+Wait for each consuming run with `RunHandle.result()` and check `handle.freed`.
+Repeating `release()` does not drain those runs.
+
+With all uses retired, a first successful release reclaims the window
+synchronously, including at context-manager exit. An all-rank
 `CommTeardownDeferred` remains retryable via a later `release()` or `Worker.close()`.
 After a terminal cleanup failure, subsequent `release()` returns without re-running
 backend teardown, while any unconfirmed cleanup obligation remains tracked for
@@ -947,9 +946,7 @@ The existing scheduler timeout bounds this work. A Run with no URMA bindings ski
 
 When all participating chips defer collective release, Worker raises
 `simpler.task_interface.CommTeardownDeferred` (subclass of `RuntimeError`) and allows a later
-`release()` or `close()` after active uses retire. Inside `with domain.request():`, an
-exception already raised by the request body takes precedence over an exit-time
-`CommTeardownDeferred`, while normal exit propagates `CommTeardownDeferred`. The domain's views
+`release()` or `close()` after active uses retire. The domain's views
 and CPU exports remain revoked while the underlying resources are retained. A partial or
 terminal failure keeps the existing unconfirmed-cleanup handling.
 
@@ -1532,9 +1529,8 @@ The query `comm_query_domain_allocation` takes a communication session and an al
 
 An L3 Direct MPI request or an L4 callback can reuse a retained global domain
 while an earlier run still uses it. A later `submit()` can return before that
-run completes. Within one `domain.request()`, the caller can submit multiple
-runs. Leaving the scope drains its consumers before the next request can enter.
-A cached domain Tensor registers the use on submission. When forwarding only
+run completes. Wait for all readers before overwriting shared data or resetting
+signals, including when submitting from different threads. A cached domain Tensor registers the use on submission. When forwarding only
 scalar identifiers, the owner must first call `orch.get_domain(ref)` in each
 consuming callback.
 
@@ -1559,7 +1555,7 @@ the owner through physical release. An unconfirmed teardown prevents reuse.
 An MPI L2 cannot unmap a window while it has a prepared or running task.
 Even a task with only Host tensors keeps the windows on that L2 alive.
 This internal hold gives the task no access to their contents and does not
-join a request. Work on other L2s does not extend this hold. A predecessor
+qualify it for ordered activation. Work on other L2s does not extend this hold. A predecessor
 can report success while a dependent task still keeps a window alive.
 
 The final confirmed user triggers teardown after release. All participating

@@ -189,11 +189,7 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd,
         # Require both device diagnostics below even when the Host sees 507018.
         status = "-200302" if platform.endswith("sim") else "(?:-200302|507018)"
         with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code {status}\b"):
-            if retained:
-                with domains[0].request():
-                    worker.run(exchange_entry, config=config)
-            else:
-                worker.run(exchange_entry, config=config)
+            worker.run(exchange_entry, config=config)
         domain = domains[0]
         elapsed = time.monotonic() - started
         assert domain.released, "failed run did not retire its communication domain"
@@ -246,9 +242,8 @@ def _run_deferred_notify(worker, targets, platform):
     request.prepare()
     worker.run(worker.register(request.allocate, kind="orch"))
     try:
-        with request.domain.request():
-            worker.run(worker.register(lambda orch, _, cfg: request.exchange(orch, cfg, handle), kind="orch"))
-            worker.run(worker.register(request.verify, kind="orch"))
+        worker.run(worker.register(lambda orch, _, cfg: request.exchange(orch, cfg, handle), kind="orch"))
+        worker.run(worker.register(request.verify, kind="orch"))
     finally:
         request.release()
 
@@ -348,16 +343,14 @@ class _NestedDeferredNotify:
             self.phase = _EXCHANGE
             return
 
-        # The L3 owns the window exclusively until the matching verification retires.
-        # Hold the process-local lease only while the command loop executes each Run.
+        # The phase order keeps the next exchange from overwriting unverified results.
         assert self.request is not None
         if phase == _EXCHANGE:
             self.request_id = request_id
             self.request.prepare(request_id)
         else:
             assert request_id == self.request_id
-        with self.request.domain.request():
-            yield
+        yield
         if phase == _VERIFY:
             if args.scalar(2):
                 self.request.release()

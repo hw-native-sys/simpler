@@ -125,9 +125,8 @@ def _run_peer_fetch(worker, nodes, forward, chip):
     domain = domains[0]
     try:
         assert domain.memory_source == AddressSpace.DEVICE
-        with domain.request():
-            worker.run(worker.register(exchange, kind="orch"))
-            worker.run(worker.register(verify, kind="orch"))
+        worker.run(worker.register(exchange, kind="orch"))
+        worker.run(worker.register(verify, kind="orch"))
     finally:
         domain.release()
     assert domain.freed and worker.live_domains == {}

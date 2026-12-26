@@ -37,7 +37,6 @@ def worker(ids=(0, 1, 2)):
             target=SimpleNamespace(ccu_module_count=1), eligible_worker_ids=(0, 2)
         ),
         _use_domain=lambda domain: None,
-        _check_domain_request=Worker._check_domain_request,
         _control_admission=lambda api: nullcontext(),
         _operation_lease=lambda *a, **k: nullcontext(),
     )
@@ -113,7 +112,7 @@ def test_ccu_buffers_and_binding_only_domain_published_after_validation(group, f
     bindings = {rank: [registration(owner, dom, worker_id=rank)] for rank in (0, 1)}
     if failure == "ccu_domain":
         other = domain(8, (0, 1))
-        other._request_required = True
+        other._initializing = True
         bindings[1].append(registration(owner, other, worker_id=1))
     first = wrap_device_malloc(0x1000, 64, owner._owner_instance_id, 1, owner_worker_id=0)
     second = wrap_device_malloc(0x2000, 64, owner._owner_instance_id, 2, owner_worker_id=1)
@@ -121,7 +120,7 @@ def test_ccu_buffers_and_binding_only_domain_published_after_validation(group, f
         owner._record_device_alloc(first)
         if failure == "operand_domain":
             operand = domain(8, (0, 1))
-            operand._request_required = True
+            operand._initializing = True
             owner._live_domains["operand"] = operand
             owner._record_device_alloc(second, domain_allocation_id=8)
         else:
@@ -141,7 +140,7 @@ def test_ccu_buffers_and_binding_only_domain_published_after_validation(group, f
     with _callback_run(1, owner):
         if failure:
             error = ValueError if failure == "wrong_target" else RuntimeError
-            message = "target worker 1" if failure == "wrong_target" else "requires domain.request"
+            message = "target worker 1" if failure == "wrong_target" else "initializing"
             with pytest.raises(error, match=message):
                 submit()
             dispatch.assert_not_called()
@@ -249,15 +248,15 @@ def test_run_set_does_not_discard_when_stop_is_unconfirmed():
     assert run.started
 
 
-def test_uncached_registration_requires_the_request_before_native_control():
+def test_uncached_registration_rejects_initializing_domain_before_native_control():
     owner = worker()
     dom = domain()
-    dom._request_required = True
+    dom._initializing = True
     attempts = []
     owner._register_domain_ccu = lambda *args: attempts.append(args) or 10
     target = cast(CallableHandle, SimpleNamespace(digest=b"a" * 32))
 
-    with pytest.raises(RuntimeError, match="requires domain.request"):
+    with pytest.raises(RuntimeError, match="initializing"):
         Worker._get_or_register_domain_ccu(cast(Worker, owner), dom, target, ccu_id=0, worker=0)
 
     assert not attempts

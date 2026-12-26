@@ -271,7 +271,7 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
     worker.run(worker.register(allocate, kind="orch"))
     domain = domains[0]
     try:
-        with domain.request(), PeerGates(network_host or "127.0.0.1", submissions) as signals:
+        with PeerGates(network_host or "127.0.0.1", submissions) as signals:
             for slot in range(2):
                 for rank in _RANKS:
                     outputs[slot, rank] = (
@@ -306,9 +306,10 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
             assert domain.freed
     finally:
         domain.release()
-        if not network_host:
-            for output in outputs.values():
-                worker.release_buffer(output)
+    # On a gate failure the enclosing Worker must drain outstanding Runs first.
+    if not network_host:
+        for output in outputs.values():
+            worker.release_buffer(output)
     assert domain.freed
 
 

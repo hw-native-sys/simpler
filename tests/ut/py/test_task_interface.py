@@ -1199,13 +1199,12 @@ class TestGroupTaskArgs:
             _release_fn=lambda _: None,
         )
         domain._config = DomainConfig.capture(domain.workers, 64, (), True, ())
-        domain._request_scope = worker._domain_request_scope
         worker._live_global_domains[domain.name] = domain
         return domain
 
     @pytest.mark.parametrize("submission", ["single", "explicit", "template"])
     def test_direct_mpi_domain_rejection_releases_only_new_host_views(self, monkeypatch, submission):
-        from unittest.mock import Mock
+        from unittest.mock import Mock, patch
 
         worker, _, _ = self._mpi_group(monkeypatch, nested=False)
         domain = self._mpi_domain(worker)
@@ -1213,17 +1212,24 @@ class TestGroupTaskArgs:
         native._begin_run.return_value = 1
         monkeypatch.setattr(worker, "_worker", native)
         monkeypatch.setattr(worker, "_orch", Orchestrator(native, worker))
-        with domain.request():
-            pass
         active = worker.create_buffer(8)
         unused = worker.create_buffer(8)
+
+        def reject_after_pin(domains):
+            assert domain in domains
+            with pytest.raises(BufferError, match="live CPU exports"):
+                unused.close()
+            raise RuntimeError("domain rejected after Host pin")
 
         def graph(orch, _args, cfg):
             accepted = TaskArgs()
             accepted.add_tensor(active.tensor((8,), DataType.UINT8))
             orch.submit_next_level(self.handle, accepted, cfg, worker=0)
 
-            with pytest.raises(RuntimeError, match="requires domain.request"):
+            with (
+                patch.object(worker, "_use_domains", reject_after_pin),
+                pytest.raises(RuntimeError, match="domain rejected after Host pin"),
+            ):
                 if submission == "template":
                     template = GroupTaskArgs()
                     template.add_tensor(unused.tensor((8,), DataType.UINT8))
@@ -1271,9 +1277,8 @@ class TestGroupTaskArgs:
             orch.submit_next_level_group(self.handle, template, workers=[0, 1])
         with pytest.raises(ValueError, match="unknown NEXT_LEVEL Worker ID 3"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 3])
-        with domain.request():
-            pass
-        with pytest.raises(RuntimeError, match="requires domain.request"):
+        domain._initializing = True
+        with pytest.raises(RuntimeError, match="initializing"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 2])
         assert len(sink.groups) == 2
 
