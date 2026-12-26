@@ -27,6 +27,14 @@ const char *record_kind(WseEventKind kind) {
         return "KERNEL_BEGIN";
     case WseEventKind::THREAD_END:
         return "KERNEL_END";
+    case WseEventKind::CORE_KERNEL_BEGIN:
+        return "CORE_KERNEL_BEGIN";
+    case WseEventKind::CORE_KERNEL_END:
+        return "CORE_KERNEL_END";
+    case WseEventKind::DISPATCH:
+        return "DISPATCH";
+    case WseEventKind::WORKER_RETURN:
+        return "WORKER_RETURN";
     case WseEventKind::BLOCK_SKIPPED:
         return "BLOCK_SKIPPED";
     case WseEventKind::TASK_DONE:
@@ -69,7 +77,8 @@ void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
     for (uint64_t i = 0; i < descriptor.graph.task_count; ++i) {
         const auto &node = nodes[i];
-        out << (i ? ",\n" : "") << "{\"task_id\":" << i << ",\"block_num\":" << node.blocks
+        out << (i ? ",\n" : "") << "{\"task_id\":" << i << ",\"block_num\":" << node.blocks << ",\"mode\":\""
+            << wse_kernel_mode_name(node.mode) << "\""
             << ",\"sync_start\":" << (node.sync_start ? "true" : "false") << ",\"waits\":[";
         const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
         for (uint32_t j = 0; j < node.wait_count; ++j)
@@ -139,9 +148,50 @@ bool DmaTrace::write(std::ostream &out) const {
     return static_cast<bool>(out);
 }
 
+// Events are merged by sequence after all threads join. For a multi-thread dispatch the
+// last return and the end of the executor's wait bracket the wake-up delay.
+static void write_core_timing(std::ostream &out, uint32_t cores, const std::vector<const WseEvent *> &events) {
+    struct Timing {
+        uint64_t startup{}, wall{}, wait{}, wake{}, rounds{}, last_return{};
+    };
+    std::vector<Timing> timing(cores);
+    for (const auto *event : events) {
+        if (event->core >= cores) continue;
+        auto &t = timing[event->core];
+        switch (event->kind) {
+        case WseEventKind::CORE_STARTUP:
+            t.startup = event->value;
+            break;
+        case WseEventKind::CORE_WALL:
+            t.wall = event->value;
+            break;
+        case WseEventKind::WORKER_RETURN:
+            t.last_return = event->monotonic_ns;
+            break;
+        case WseEventKind::CORE_WAIT:
+            ++t.rounds;
+            t.wait += event->value;
+            if (t.last_return >= event->monotonic_ns && t.last_return <= event->monotonic_ns + event->value)
+                t.wake += event->monotonic_ns + event->value - t.last_return;
+            t.last_return = 0;
+            break;
+        default:
+            break;
+        }
+    }
+    out << ",\n\"core_timing\":[";
+    for (uint32_t core = 0; core < cores; ++core) {
+        const auto &t = timing[core];
+        out << (core ? "," : "") << "{\"core_id\":" << core << ",\"startup_ns\":" << t.startup
+            << ",\"wall_ns\":" << t.wall << ",\"worker_wait_ns\":" << t.wait << ",\"wake_ns\":" << t.wake
+            << ",\"worker_rounds\":" << t.rounds << '}';
+    }
+    out << ']';
+}
+
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns, int32_t level,
-    const WseRun *run, decltype(&wse_run_events) run_events, decltype(&wse_sync_records) sync_records,
+    const WseRun *run, const std::vector<const WseEvent *> &events, decltype(&wse_sync_records) sync_records,
     const DmaTrace *dma, const char *barrier_file
 ) {
     const auto target = output_dir / "chip_swimlane_records.json";
@@ -157,7 +207,7 @@ bool write_swimlane_records(
     const uint32_t cores = descriptor.calendar_core_count;
     out << "{\"chip_swimlane_level\":" << level << ",\"metadata\":{\"platform\":\"" << SIMPLER_PLATFORM_NAME
         << "\",\"runtime\":\"" << SIMPLER_RUNTIME_NAME
-        << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":2,"
+        << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":3,"
            "\"device_clock_domain\":\"host_monotonic_ns\",\"pe_start_ns\":"
         << pe_start_ns << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE;
     if (barrier_file && *barrier_file) out << ",\"barrier_files\":[\"" << barrier_file << "\"]";
@@ -170,44 +220,44 @@ bool write_swimlane_records(
     write_tasks(out, descriptor);
     out << "],\n\"pe_records\":[";
     bool first = true;
-    const uint32_t lanes = cores * WSE_PE_PER_CORE;
     const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
-    for (uint32_t lane = 0; lane <= lanes + 1; ++lane) {
-        uint64_t count = 0;
-        const bool receiver = lane > lanes;
-        const auto source = receiver ? WSE_RECEIVER_STREAM : (lane == lanes ? UINT32_MAX : lane);
-        const auto *events = run_events(run, source, &count);
-        if (count && !events) return false;
-        for (uint64_t i = 0; i < count; ++i) {
-            const auto &e = events[i];
-            // The arrival itself is the publication for a managed transfer.
-            if (receiver && e.kind == WseEventKind::TASK_DONE) continue;
-            const char *kind = record_kind(e.kind);
-            if (!kind || !e.monotonic_ns) continue;
-            out << (first ? "" : ",\n") << "{\"kind\":\"" << kind << "\",\"seq\":" << e.sequence
-                << ",\"monotonic_ns\":" << e.monotonic_ns << ",\"task_id\":" << e.task;
-            first = false;
-            if (lane == lanes) out << ",\"core_id\":null,\"pe_id\":null";
-            else if (receiver) out << ",\"core_id\":" << e.core << ",\"pe_id\":null";
-            else out << ",\"core_id\":" << e.core << ",\"pe_id\":" << e.pe;
-            if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
-                e.kind == WseEventKind::COMM_ARRIVED) {
-                const auto &comm = descriptor.communication(nodes[e.task]);
-                out << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
-                    << ",\"target\":" << comm.target;
-                if (receiver) out << ",\"bytes\":" << e.value;
-                else out << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
-            } else if (e.kind != WseEventKind::TASK_DONE) out << ",\"block_idx\":" << e.block;
+    for (const auto *event : events) {
+        const auto &e = *event;
+        if (e.receiver && e.kind == WseEventKind::TASK_DONE) continue;
+        const char *kind = record_kind(e.kind);
+        if (!kind || !e.monotonic_ns) continue;
+        if (level < 2 && e.kind != WseEventKind::THREAD_BEGIN && e.kind != WseEventKind::THREAD_END &&
+            e.kind != WseEventKind::CORE_KERNEL_BEGIN && e.kind != WseEventKind::CORE_KERNEL_END)
+            continue;
+        out << (first ? "" : ",\n") << "{\"kind\":\"" << kind << "\",\"seq\":" << e.sequence
+            << ",\"monotonic_ns\":" << e.monotonic_ns << ",\"task_id\":" << e.task;
+        first = false;
+        out << ",\"core_id\":" << (e.core == UINT32_MAX ? "null" : std::to_string(e.core))
+            << ",\"pe_id\":" << (e.pe == UINT32_MAX ? "null" : std::to_string(e.pe));
+        if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
+            e.kind == WseEventKind::COMM_ARRIVED) {
+            const auto &comm = descriptor.communication(nodes[e.task]);
+            out << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
+                << ",\"target\":" << comm.target;
+            if (e.receiver) out << ",\"bytes\":" << e.value;
+            else out << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
+        } else {
+            out << ",\"mode\":\"" << wse_kernel_mode_name(e.mode) << "\",\"tick\":" << e.tick
+                << ",\"participants\":" << e.participants << ",\"generation\":" << e.generation;
+            if (e.rank != UINT32_MAX) out << ",\"rank\":" << e.rank;
             if (e.kind >= WseEventKind::READ_ROW && e.kind <= WseEventKind::RETIRE_ROW)
                 out << ",\"duration_ns\":" << e.value;
-            out << '}';
+            if (e.kind != WseEventKind::TASK_DONE) out << ",\"block_idx\":" << e.block;
         }
+        out << '}';
     }
     out << ']';
     if (level >= 2) {
+        write_core_timing(out, cores, events);
         out << ",\"calendar_sync\":[";
         bool first_record = true;
-        for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const uint32_t workers = cores * WSE_PE_PER_CORE;
+        for (uint32_t lane = 0; lane < workers + cores; ++lane) {
             uint64_t count = 0;
             const auto *records = sync_records(run, lane, &count);
             for (uint64_t i = 0; i < count; ++i) {
@@ -216,8 +266,10 @@ bool write_swimlane_records(
                                  r.operation == WseSyncOperation::STORE ? "store" :
                                                                           "add";
                 out << (first_record ? "" : ",\n") << "{\"seq\":" << r.sequence
-                    << ",\"monotonic_ns\":" << r.monotonic_ns << ",\"core_id\":" << lane / WSE_PE_PER_CORE
-                    << ",\"pe_id\":" << lane % WSE_PE_PER_CORE << ",\"task_id\":" << r.task;
+                    << ",\"monotonic_ns\":" << r.monotonic_ns
+                    << ",\"core_id\":" << (lane < workers ? lane / WSE_PE_PER_CORE : lane - workers)
+                    << ",\"pe_id\":" << (lane < workers ? std::to_string(lane % WSE_PE_PER_CORE) : "null")
+                    << ",\"task_id\":" << r.task;
                 if (r.block != UINT32_MAX) out << ",\"block_idx\":" << r.block;
                 out << ",\"role\":\"" << sync_role_name(r.role) << "\",\"operation\":\"" << op
                     << "\",\"offset\":" << r.offset << ",\"bytes\":" << sizeof(uint32_t) << ",\"value\":" << r.value

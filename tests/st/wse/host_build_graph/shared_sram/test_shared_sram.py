@@ -92,9 +92,9 @@ def _assert_exchange_calendars(capture):
         assert {core for core, tasks in enumerate(calendar["cores"]) if tasks} == {0, 29}
         assert [row["task"] for row in calendar["cores"][0]] == [0, 2, 4, 5, 7, 9]
         assert [row["task"] for row in calendar["cores"][29]] == [1, 3, 6, 8]
-        for pe in range(4):
-            assert [row["task"] for row in calendar["pes"][0][pe]] == ([0, 2, 4, 5, 7, 9] if pe == 0 else [0, 5])
-            assert [row["task"] for row in calendar["pes"][29][pe]] == [1, 3, 6, 8]
+        for row in calendar["cores"][0]:
+            assert row["thread_pes"] == ([0, 1, 2, 3] if row["task"] in (0, 5) else [0])
+        assert all(row["thread_pes"] == [0, 1, 2, 3] for row in calendar["cores"][29])
     return len(calendars)
 
 

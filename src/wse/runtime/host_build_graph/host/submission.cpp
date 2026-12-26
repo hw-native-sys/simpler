@@ -12,11 +12,11 @@
 #include "submission.h"
 #include <algorithm>
 #include <set>
-#include <cstring>
 #include <cstdio>
 #include <tuple>
 #include "wse/group.h"
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include "host_build_graph/host/dep_compute.h"
@@ -147,10 +147,23 @@ TaskOutputTensors submit_impl(
         const int32_t count = args.launch_spec.block_num();
         const bool per_block = !launch.block_args.empty();
         const bool managed = state.sram.active();
-        if (orch.total_cluster_count <= 0 || (!comm && kernel < 0) || args.has_error() || count <= 0 ||
-            launch.thread_num < 1 || launch.thread_num > WSE_PE_PER_CORE ||
+        const bool sync_start = args.launch_spec.require_sync_start();
+        if (!comm && (kernel < 0 || static_cast<size_t>(kernel) >= state.kernel_count || !state.registered_modes))
+            throw std::invalid_argument("WSE kernel ID is outside the bound callable");
+        const auto registered =
+            comm ? static_cast<uint64_t>(WseKernelMode::MULTI_THREAD) : state.registered_modes[kernel];
+        if (const auto *error = wse::launch_mode_error(launch.mode, registered, sync_start, !launch.group_ids.empty()))
+            throw std::invalid_argument(std::string(error) + ": " + wse_kernel_mode_name(launch.mode));
+        const bool single_thread = launch.mode == WseKernelMode::SINGLE_THREAD;
+        if (orch.total_cluster_count <= 0 || args.has_error() || count <= 0 ||
             (per_block && launch.block_args.size() != static_cast<size_t>(count)))
             throw std::invalid_argument("invalid WSE Block count, Thread count or launch table length");
+        if (single_thread) {
+            if (launch.thread_num != 1)
+                throw std::invalid_argument("WSE SINGLE_THREAD launches require thread_num == 1");
+        } else if (launch.thread_num < 1 || launch.thread_num > WSE_PE_PER_CORE) {
+            throw std::invalid_argument("invalid WSE Block count, Thread count or launch table length");
+        }
         if (launch.placement.size() != static_cast<size_t>(count))
             throw std::invalid_argument("WSE SS/SPMD requires exactly one explicit Core ID per Block");
         if (count != 1 && args.predicate().op != PredicateOp::NONE)
@@ -158,7 +171,6 @@ TaskOutputTensors submit_impl(
         if (per_block && (args.tensor_count() || args.scalar_count()))
             throw std::invalid_argument("per-Block arguments require an empty common argument list");
         auto *recording = active_graph_recording(&orch);
-        const bool sync_start = args.launch_spec.require_sync_start();
         if (sync_start && count < 2) throw std::invalid_argument("WSE sync_start requires at least two Blocks");
         if (sync_start && recording)
             throw std::invalid_argument("WSE sync_start is supported only for directly submitted SPMD tasks");
@@ -182,6 +194,8 @@ TaskOutputTensors submit_impl(
             }
             captured.collective_peers = launch.collective_peers;
         }
+        captured.mode = launch.mode;
+        captured.shared_arguments = !per_block;
         if (!launch.group_ids.empty()) {
             std::lock_guard lock(state.launches_mutex);
             std::set<uint32_t> ids;
@@ -218,7 +232,9 @@ TaskOutputTensors submit_impl(
             const auto &where = launch.placement[b];
             if (where.core_id >= static_cast<uint32_t>(orch.total_cluster_count) ||
                 where.thread_pes.size() > WSE_PE_PER_CORE)
-                throw std::invalid_argument("WSE Block targets an inactive Core or invalid Thread count");
+                throw std::invalid_argument(
+                    "WSE Block " + std::to_string(b) + " targets an inactive Core or invalid Thread count"
+                );
             if (sync_start) {
                 auto &first_block = first_block_on_core[where.core_id];
                 if (first_block >= 0)
@@ -229,15 +245,23 @@ TaskOutputTensors submit_impl(
                 first_block = b;
             }
             block.plan.core_id = where.core_id;
-            block.plan.thread_num = where.thread_pes.empty() ? launch.thread_num : where.thread_pes.size();
-            uint32_t mask = 0;
-            for (uint32_t t = 0; t < block.plan.thread_num; ++t) {
-                const uint32_t pe = where.thread_pes.empty() ? t : where.thread_pes[t];
-                if (pe >= WSE_PE_PER_CORE || (mask & (1u << pe)))
-                    throw std::invalid_argument("WSE Threads require distinct PEs on their Block's Core");
-                mask |= 1u << pe;
-                block.plan.thread_pes[t] = pe;
+            if (single_thread) {
+                if (!where.thread_pes.empty())
+                    throw std::invalid_argument(
+                        "WSE SINGLE_THREAD Block " + std::to_string(b) + " on Core " + std::to_string(where.core_id) +
+                        " cannot name PE participants"
+                    );
+                block.plan.thread_num = 0;
+            } else {
+                block.plan.thread_num = where.thread_pes.empty() ? launch.thread_num : where.thread_pes.size();
+                for (uint32_t t = 0; t < block.plan.thread_num; ++t)
+                    block.plan.thread_pes[t] = where.thread_pes.empty() ? t : where.thread_pes[t];
             }
+            if (!wse::valid_block_placement(block.plan, launch.mode))
+                throw std::invalid_argument(
+                    "WSE Threads require distinct PEs on their Block's Core: Block " + std::to_string(b) + " Core " +
+                    std::to_string(where.core_id)
+                );
             block.plan.tensor_count = input->tensor_count();
             block.plan.scalar_count = input->scalar_count();
             block.tensors.resize(input->tensor_count());

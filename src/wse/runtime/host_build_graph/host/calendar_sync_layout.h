@@ -15,7 +15,7 @@
 
 namespace wse {
 // This object lives only for Host preparation. Records are retained by the Host
-// for DFX. PEs receive fixed addresses and targets in their local calendars.
+// for DFX. Core executors receive fixed addresses and targets for completion words.
 struct HostCalendarSyncLayout {
     SramRegion memory;
     std::vector<WseSyncWord> &words;

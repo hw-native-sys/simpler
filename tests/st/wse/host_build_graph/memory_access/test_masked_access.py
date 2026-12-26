@@ -86,9 +86,10 @@ def _verify_runtime(directory, capture):
 
     (kernel,) = capture["kernel_scopes"]
     lane = [r for r in runtime if r["actor"] == "pe" and (r["issuer_core_id"], r["pe_id"]) == (2, 3)]
-    assert any(r["section"] == "pe_calendar" and r["monotonic_ns"] < kernel["begin_ns"] for r in lane)
+    executor = [r for r in runtime if r.get("issuer_core_id") == 2 and r["pe_id"] is None]
+    assert any(r["section"] == "block_queue" and r["monotonic_ns"] < kernel["begin_ns"] for r in executor)
     assert any(r["section"] == "tensors" and kernel["begin_ns"] <= r["monotonic_ns"] <= kernel["end_ns"] for r in lane)
-    assert any(r["op"] == "write" and r["monotonic_ns"] > kernel["end_ns"] for r in lane)
+    assert any(r["op"] == "write" and r["monotonic_ns"] > kernel["end_ns"] for r in executor)
 
 
 def verify_capture(directory, *, require_sync=False):

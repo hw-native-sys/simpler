@@ -20,6 +20,7 @@ def test_single_executor_launch_ownership(tmp_path):
     source.write_text(r"""
 #include "launch_transaction.h"
 #include <cassert>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 // This isolated contract test supplies the permit owner's minting operation.

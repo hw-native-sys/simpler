@@ -14,7 +14,7 @@ from collections import defaultdict
 from itertools import accumulate
 
 from . import PTO_MEMORY_INSTRUCTIONS, event_tasks, traffic_bytes
-from .memory_capture import RUN, SUMMARY, _check_dispatches, _tile_counts
+from .memory_capture import RUN, SUMMARY, _check_dispatches, _tile_counts, issuer_pe
 from .sync_events import append_kernel_sync, kernel_sync_evidence, sync_write_words
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
@@ -69,7 +69,7 @@ def _swimlane_slices(swimlane, kernel_scopes=()):
                     "core": core,
                     "pe": pe,
                     "pid": 1,
-                    "tid": tids[f"Core {core} / PE {pe}"],
+                    "tid": tids[f"Core {core} / Executor" if pe is None else f"Core {core} / PE {pe}"],
                     "start": scope["begin_ns"] - origin,
                     "end": scope["end_ns"] - origin,
                 }
@@ -106,7 +106,7 @@ def _scope_coverage(capture, origin, indexed, slices, issues):
         end = _integer(row, "end_ns") - origin
         if end < start:
             raise ValueError("kernel capture scope ends before it begins")
-        key = tuple(_integer(row, k) for k in ("task_id", "block_idx", "core_id", "pe_id"))
+        key = (*(_integer(row, k) for k in ("task_id", "block_idx", "core_id")), issuer_pe(row))
         if tasks and key[0] not in tasks:
             raise ValueError(f"unexpected kernel capture for unselected task {key[0]}")
         hits = [i for i in indexed[key] if slices[i]["start"] <= start and end <= slices[i]["end"]]
@@ -462,7 +462,7 @@ def _empty_calls(capture, origin, indexed, scopes, issues):
     complete = True
     empty_calls = []
     for call in capture.get("empty_pto_calls", []):
-        key = tuple(_integer(call, k) for k in ("task_id", "block_idx", "issuer_core_id", "pe_id"))
+        key = (*(_integer(call, k) for k in ("task_id", "block_idx", "issuer_core_id")), issuer_pe(call))
         begin, end = _integer(call, "monotonic_ns") - origin, _integer(call, "end_ns") - origin
         matched = [i for i in indexed[key] if i in scopes and scopes[i][0] <= begin <= end <= scopes[i][1]]
         if len(matched) != 1 or call["instruction"] not in PTO_MEMORY_INSTRUCTIONS:
@@ -531,7 +531,7 @@ def _runtime_activity(capture, windows):
             raise ValueError(f"Runtime access outside the reserve of {key} at [{start}, {end})")
         if row["actor"] == "pe":
             _integer(row, "issuer_core_id")
-            _integer(row, "pe_id")
+            issuer_pe(row)
             if row["op"] not in ("read", "write"):
                 raise ValueError("invalid Runtime PE operation")
         elif row["actor"] != "host" or row["op"] != "write":
@@ -662,7 +662,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
             if path == "remote":
                 totals[op] += size
         if actor == "pe":
-            core, pe = _integer(row, "issuer_core_id"), _integer(row, "pe_id")
+            core, pe = _integer(row, "issuer_core_id"), issuer_pe(row)
             if "pc" in row:
                 access["pc"] = hex(_integer(row, "pc"))
             access.update(core=core, pe=pe, task=_integer(row, "task_id"), block=_integer(row, "block_idx"))
@@ -941,9 +941,11 @@ def append_runtime_tracks(trace, activity, selection):
     pid = max(max(e["pid"], e.get("tid", 0)) for e in events) + 1
     events.append({"ph": "M", "name": "process_name", "pid": pid, "args": {"name": RUNTIME_PROCESS}})
     tracks = {}
-    for i, (core, pe) in enumerate(sorted(lanes, key=lambda lane: (-1, -1) if lane[0] is None else lane)):
+    ordered = sorted(lanes, key=lambda lane: tuple(-1 if v is None else v for v in lane))
+    for i, (core, pe) in enumerate(ordered):
         tracks[core, pe] = tid = pid + 1 + i
-        name = "Host deployment" if core is None else f"Runtime · Core {core} / PE {pe}"
+        issuer = "Executor" if pe is None else f"PE {pe}"
+        name = "Host deployment" if core is None else f"Runtime · Core {core} / {issuer}"
         events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": name}})
         events.append({"ph": "M", "name": "thread_sort_index", "pid": pid, "tid": tid, "args": {"sort_index": i}})
     for row, group in _runtime_groups(activity, selection):

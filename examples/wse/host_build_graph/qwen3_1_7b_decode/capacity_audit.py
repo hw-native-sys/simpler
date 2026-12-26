@@ -513,9 +513,9 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
         require(0 <= cid < hw["core_count"], "Decode section owner")
         by_core[cid].append((section["address"], section["address"] + section["bytes"], section["name"]))
         counts[section["name"]] += 1
-    require(len(sram["cores"]) == len(cal["pes"]) == hw["core_count"], "Decode physical cores")
-    require(all(not rows for core in cal["pes"][len(cores) :] for rows in core), "Decode scheduled an unused core")
-    pe_rows = 0
+    require(len(sram["cores"]) == len(cal["cores"]) == hw["core_count"], "Decode physical cores")
+    require(not any(cal["cores"][len(cores) :]), "Decode scheduled an unused core")
+    pe_calls = 0
     for cid, c in enumerate(sram["cores"]):
         top = c["base"] + hw["sram_bytes_per_core"]
         require(
@@ -533,25 +533,28 @@ def calendars(run, cores, layout, sram, hw, reserve, resident=False, tail=False)
         if cid < len(cores):
             require(c["base"] == layout["cores"][cid]["base"], f"Decode core {cid} base")
             cores[cid]["peak_runtime_used"] = used
-        require(len(cal["pes"][cid]) == hw["pe_per_core"], "Calendar PE count")
-        for pid, rows in enumerate(cal["pes"][cid]):
-            if resident and cid < len(cores):
-                require(sum(row["task"] == decode[0] for row in rows) == 1, "Resident decoder PE placement")
-            for row in rows:
-                require((row["core_id"], row["pe_id"]) == (cid, pid), "Calendar issuer")
-                require(all(by_offset.get(w["offset"]) == w for w in row["sync_waits"]), "Undeclared calendar wait")
-                layer_rows[task_layers[row["task"]]] += 1
-            pe_rows += len(rows)
+        rows = cal["cores"][cid]
+        if resident and cid < len(cores):
+            selected = [pe for row in rows if row["task"] == decode[0] for pe in row["thread_pes"]]
+            require(sorted(selected) == list(range(hw["pe_per_core"])), "Resident decoder PE placement")
+        for row in rows:
+            pes = row["thread_pes"]
+            require(row["mode"] == "MULTI_THREAD" and pes and len(set(pes)) == len(pes), "Decode Block placement")
+            require(all(0 <= pe < hw["pe_per_core"] for pe in pes), "Calendar issuer")
+            require(all(by_offset.get(w["offset"]) == w for w in row["sync_waits"]), "Undeclared calendar wait")
+            layer_rows[task_layers[row["task"]]] += 1
+            pe_calls += len(pes)
     expected_layers = {0} if tail else {0, 27} if resident else set(range(28))
     require(set(layer_rows) == expected_layers, "Unexpected calendar layer anchors")
     return {
-        "layers": [{"layer": layer, "pe_calendar_rows": rows} for layer, rows in sorted(layer_rows.items())],
+        "layers": [{"layer": layer, "core_calendar_rows": rows} for layer, rows in sorted(layer_rows.items())],
         "submissions": 1,
         "calendar_word_count": len(words),
         "calendar_end_offset": high,
         "calendar_limit_offset": end,
         "dma_completion_bytes": dma_bytes,
-        "pe_calendar_rows": pe_rows,
+        "core_calendar_rows": sum(layer_rows.values()),
+        "pe_calls": pe_calls,
         "reserve_section_count": len(sram["sections"]),
         "reserve_sections_by_kind": dict(counts),
         "distinct_calendar_word_offsets": len(words_used),
@@ -619,7 +622,9 @@ def main():
     args = parser.parse_args()
     result = audit(args.run, args.model, args.reference, args.spec)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
-    print(f"Verified {result['local_sram']['core_count']} cores and {result['calendar']['pe_calendar_rows']} PE rows")
+    print(
+        f"Verified {result['local_sram']['core_count']} cores and {result['calendar']['core_calendar_rows']} Core rows"
+    )
 
 
 if __name__ == "__main__":

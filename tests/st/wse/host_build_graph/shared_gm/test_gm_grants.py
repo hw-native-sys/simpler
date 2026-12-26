@@ -36,7 +36,7 @@ def read(worker, address, nbytes):
     host = worker.create_buffer(nbytes)
     try:
         worker.copy_from(host, address)
-        return bytes(host.shm.buf)
+        return bytes(host.shm.buf[:nbytes])
     finally:
         worker.release_buffer(host)
 
@@ -54,7 +54,7 @@ def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mo
     entry = program.register(worker, st_platform)
     try:
         worker.init()
-        expected = np.arange(1024, dtype=np.int32) + 42
+        expected = np.arange(program.PAGE_WORDS, dtype=np.int32) + 42
         binding = program.prepare(worker, expected, devices)
         config = CallConfig()
         config.enable_chip_swimlane = 2
@@ -76,7 +76,7 @@ def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mo
                 directory = Path(worker._device_group_directory.name)
                 with (directory / "gm").open("rb") as file:
                     file.seek(binding.offset)
-                    assert file.read(4096) == original
+                    assert file.read(expected.nbytes) == original
                 if mode != 3:
                     for path in tmp_path.rglob("chip_swimlane_records.json"):
                         assert not any(
@@ -85,14 +85,16 @@ def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mo
                 return
             program.submit(worker, entry, binding, config).wait(timeout=90)
             alias = binding.domain.member(1).buffers["kv"]
-            assert alias.access == AccessMode.READ and alias.nbytes == 4096
-            np.testing.assert_array_equal(np.frombuffer(read(worker, binding.output, 4096), dtype=np.int32), expected)
+            assert alias.access == AccessMode.READ and alias.nbytes == expected.nbytes
+            np.testing.assert_array_equal(
+                np.frombuffer(read(worker, binding.output, expected.nbytes), dtype=np.int32), expected
+            )
             observation = np.frombuffer(read(worker, binding.observation, 32), dtype=np.uint64)
             assert tuple(observation) == (alias.base, devices[2], 6, 3)
             if previous is not None:
                 assert binding.domain is previous
             previous = binding.domain
-        old = alias.tensor(shapes=(1024,), dtype=DataType.INT32)
+        old = alias.tensor(shapes=expected.shape, dtype=DataType.INT32)
         args = program.arguments(binding, alias, 0)
         binding.domain.release()
         assert binding.domain.freed
@@ -104,7 +106,7 @@ def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mo
             worker.submit(worker.register(stale, kind="orch")).wait(timeout=90)
         with pytest.raises(ValueError):
             TaskArgs().add_tensor(old, TensorArgType.INOUT)
-        assert read(worker, binding.source, 4096) == original
+        assert read(worker, binding.source, expected.nbytes) == original
     finally:
         worker.close()
 
@@ -135,12 +137,12 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
     saved = []
     try:
         worker.init()
-        source = worker.device_memory(worker_id=1).get_base_addr(memory="global") + 8192
+        source = worker.device_memory(worker_id=1).get_base_addr(memory="global") + 2 * program.PAGE_BYTES
         output = worker.device_memory(worker_id=2).alloc_local((29,), shape=(128,), dtype=DataType.FLOAT32)[0]
-        values = np.arange(1024, dtype=np.float32) + 871
+        values = np.arange(program.PAGE_WORDS, dtype=np.float32) + 871
         host = worker.create_buffer(values.nbytes)
         try:
-            host.shm.buf[:] = values.tobytes()
+            host.host_view()[:] = values.tobytes()
             worker.copy_to(source, host)
         finally:
             worker.release_buffer(host)
@@ -150,7 +152,9 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
                 name="held-kv",
                 members=[1, 2],
                 retain_after_run=True,
-                bindings={"kv": {"source": source.tensor(shapes=(1024,), dtype=DataType.FLOAT32), "reader_ranks": [1]}},
+                bindings={
+                    "kv": {"source": source.tensor(shapes=values.shape, dtype=DataType.FLOAT32), "reader_ranks": [1]}
+                },
             )
             alias = domain.member(1).buffers["kv"]
             args = TaskArgs()
@@ -197,24 +201,25 @@ def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, s
         runtime="host_build_graph",
     ) as worker:
         worker.init()
-        source = worker.device_memory(worker_id=1).get_base_addr(memory="global") + 8192
+        page, words = program.PAGE_BYTES, program.PAGE_WORDS
+        source = worker.device_memory(worker_id=1).get_base_addr(memory="global") + 2 * page
         local = worker.device_memory(worker_id=1).get_base_addr(coreid=6)
-        tensor = source.tensor(shapes=(1024,), dtype=DataType.INT32)
-        original = bytes([0x37]) * 4096
-        host = worker.create_buffer(4096)
+        tensor = source.tensor(shapes=(words,), dtype=DataType.INT32)
+        original = bytes([0x37]) * page
+        host = worker.create_buffer(page)
         try:
-            host.shm.buf[:] = original
+            host.host_view()[:] = original
             worker.copy_to(source, host)
         finally:
             worker.release_buffer(host)
         invalid = [
-            (dict(source=(source + 4).tensor(shapes=(1024,), dtype=DataType.INT32), reader_ranks=[1]), "page-aligned"),
-            (dict(source=source.tensor(shapes=(1023,), dtype=DataType.INT32), reader_ranks=[1]), "page-aligned"),
+            (dict(source=(source + 4).tensor(shapes=(words,), dtype=DataType.INT32), reader_ranks=[1]), "page-aligned"),
+            (dict(source=source.tensor(shapes=(words - 1,), dtype=DataType.INT32), reader_ranks=[1]), "page-aligned"),
             (
-                dict(source=source.tensor(shapes=(512,), strides=(2,), dtype=DataType.INT32), reader_ranks=[1]),
+                dict(source=source.tensor(shapes=(words // 2,), strides=(2,), dtype=DataType.INT32), reader_ranks=[1]),
                 "contiguous",
             ),
-            (dict(source=local.tensor(shapes=(1024,), dtype=DataType.INT32), reader_ranks=[1]), "home-GM"),
+            (dict(source=local.tensor(shapes=(words,), dtype=DataType.INT32), reader_ranks=[1]), "home-GM"),
             (dict(source=tensor, reader_ranks=[1], access=AccessMode.WRITE), "read-only"),
             (dict(source=tensor, reader_ranks=[0, 0]), "unique"),
             (dict(source=tensor, reader_ranks=[2]), "indices"),
@@ -254,21 +259,21 @@ def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, s
 
         mismatch_entry = worker.register(mismatch, kind="orch")
         for record in (
-            dict(source=(source + 4096).tensor(shapes=(1024,), dtype=DataType.INT32), reader_ranks=[1]),
+            dict(source=(source + page).tensor(shapes=(words,), dtype=DataType.INT32), reader_ranks=[1]),
             dict(source=tensor, reader_ranks=[0]),
         ):
             with pytest.raises(ValueError, match="configuration differs"):
                 worker.submit(mismatch_entry).wait(timeout=60)
             assert not domain.released
-        assert read(worker, domain.member(1).buffers["kv"], 4096) == original
-        assert read(worker, source, 4096) == original
+        assert read(worker, domain.member(1).buffers["kv"], page) == original
+        assert read(worker, source, page) == original
         original_ref = domain.ref
         domain.release()
         assert domain.freed
         worker.submit(bind_entry).wait(timeout=60)
         replacement = saved[-1]
         assert replacement is not domain and replacement.ref != original_ref
-        assert read(worker, replacement.member(1).buffers["kv"], 4096) == original
+        assert read(worker, replacement.member(1).buffers["kv"], page) == original
         replacement.release()
         assert replacement.freed
 
@@ -283,14 +288,14 @@ def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_pat
     entry = program.register(worker, st_platform)
     try:
         worker.init()
-        initial = np.arange(1024, dtype=np.int32) + 100
+        initial = np.arange(program.PAGE_WORDS, dtype=np.int32) + 100
         first = program.prepare(worker, initial, devices)
         memory = worker.device_memory(worker_id=2)
         second = replace(
             first,
-            source=first.source + 4096,
-            offset=first.offset + 4096,
-            output=memory.alloc_local((6,), shape=(1024,), dtype=DataType.INT32)[0],
+            source=first.source + initial.nbytes,
+            offset=first.offset + initial.nbytes,
+            output=memory.alloc_local((6,), shape=initial.shape, dtype=DataType.INT32)[0],
             observation=memory.alloc_local((6,), shape=(4,), dtype=DataType.UINT64)[0],
         )
         bindings = (first, second)
@@ -304,7 +309,7 @@ def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_pat
                 members=[1, 2],
                 bindings={
                     f"page{i}": dict(
-                        source=binding.source.tensor(shapes=(1024,), dtype=DataType.INT32),
+                        source=binding.source.tensor(shapes=initial.shape, dtype=DataType.INT32),
                         reader_ranks=[1],
                     )
                     for i, binding in enumerate(bindings)
@@ -322,19 +327,19 @@ def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_pat
 
         root_entry = worker.register(root, kind="orch")
         for batch in range(2):
-            expected = [initial + batch * 2000 + page * 700 for page in range(2)]
-            host = worker.create_buffer(4096)
+            expected = [initial + batch * 2000 + page * 700 for page in range(len(bindings))]
+            host = worker.create_buffer(initial.nbytes)
             try:
-                for binding, values in zip(bindings, expected, strict=True):
-                    host.shm.buf[:] = values.tobytes()
+                for binding, values in zip(bindings, expected):
+                    host.host_view()[:] = values.tobytes()
                     worker.copy_to(binding.source, host)
             finally:
                 worker.release_buffer(host)
             worker.submit(root_entry).wait(timeout=90)
             assert domains[-1].released and domains[-1].freed
-            for binding, values in zip(bindings, expected, strict=True):
-                assert read(worker, binding.output, 4096) == values.tobytes()
-                assert read(worker, binding.source, 4096) == values.tobytes()
+            for binding, values in zip(bindings, expected):
+                assert read(worker, binding.output, values.nbytes) == values.tobytes()
+                assert read(worker, binding.source, values.nbytes) == values.tobytes()
         assert domains[0] is not domains[1]
         assert [worker.committed_device_memory(worker_id=child) for child in range(3)] == capacity
 

@@ -99,8 +99,9 @@ def check_probe(worker, path, buffers, tensors, mode, native, token, owner):
             ]
     memory = json.loads((path / "wse_sram.json").read_text())
     queues = [section for section in memory["sections"] if section["kind"] == 9]
-    # Each 88-byte Work row carries Block join and system-group binding fields.
-    assert sum(section["bytes"] for section in queues) == 2 * blocks * 88
+    # A Core row carries the logical tick and rank table. Worker joins live outside SRAM.
+    assert sum(section["bytes"] for section in queues) == 2 * blocks * 72
+    assert not any(section["kind"] == 12 for section in memory["sections"])
     for section in memory["sections"]:
         core = memory["cores"][section["owner"]]
         assert core["runtime_base"] <= section["address"]
@@ -314,7 +315,7 @@ def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
         events = [json.loads(line) for line in (tmp_path / "close/wse_events.jsonl").read_text().splitlines()][1:]
         assert sum(event["kind"] == 9 for event in events) == 1
         assert sum(event["kind"] == 8 for event in events) == DEFAULT_CORES
-        assert sum(event["kind"] == 7 for event in events) == DEFAULT_TOTAL_PES
+        assert sum(event["kind"] == 7 for event in events) == DEFAULT_TOTAL_PES + DEFAULT_CORES
     finally:
         gate.release_probe()
         worker.close()
@@ -347,9 +348,10 @@ def test_deployment_cached_binding_and_predicate(tmp_path, st_platform, native):
                 skipped = sorted(
                     (event["task"], event["core"], event["pe"]) for event in events[1:] if event["kind"] == 11
                 )
-                assert skipped == [
-                    (int(native) + stage, *expected_target(0, DEFAULT_CORES, 3, stage)) for stage in range(2)
-                ]
+                assert skipped == [(int(native) + stage, DEFAULT_CORES - 1, None) for stage in range(2)]
+                assert not any(event["kind"] in (16, 17, 33, 34, 35) for event in events[1:])
+                planned = json.loads((path / "calendar.json").read_text())["cores"][DEFAULT_CORES - 1]
+                assert [row["thread_pes"] for row in planned] == [[3], [2]]
                 expected = 4 if native else 2
                 assert sorted(event["value"] for event in events[1:] if event["kind"] == 6) == list(
                     range(1, expected + 1)

@@ -57,9 +57,10 @@ def _check_trace(path, mode):
     driven = mode != 0
     mixed = mode == 8
     cal = json.loads((path / "calendar.json").read_text())
-    rows = [pe[0] for pe in cal["pes"][2]]
+    rows = sorted(cal["cores"][2], key=lambda row: row["task"])
     b, c, _, d = rows
     assert [r["task"] for r in rows] == [1, 2, 3, 4]
+    assert [r["thread_pes"] for r in rows] == [[0], [1], [2], [3]]
     assert cal["waits"][1:3] == ([[], []] if driven else [[0], [0]])
     # Both the explicit control and an ordinary output of the same writer must wait for completion.
     assert cal["waits"][4] == [0]
@@ -125,7 +126,7 @@ def test_tensor_notify(tmp_path, st_platform, st_device_ids):
             else:
                 worker.submit(handle, args, capture_config(path)).wait(timeout=30)
                 _check_trace(path, mode)
-            for output, expected in zip(buffers[1:], (data, data[512:], data), strict=True):
+            for output, expected in zip(buffers[1:], (data, data[512:], data)):
                 actual = bytearray(len(expected))
                 worker.copy_from(actual, output)
                 assert actual == expected
@@ -177,9 +178,10 @@ def test_notify_counter_ownership(tmp_path, st_platform, st_device_ids, limited,
 
     calendar = json.loads((tmp_path / "calendar.json").read_text())
     pools = {p["core"]: p for p in json.loads((tmp_path / "wse_sram.json").read_text())["hbg_pools"]}
-    (x,) = calendar["pes"][2][0][0]["tensor_waits"]
-    (y,) = calendar["pes"][3][0][0]["tensor_waits"]
-    (z,) = calendar["pes"][2][1][0]["arrival_waits"]
+    readers = {(core, tuple(row["thread_pes"])): row for core in (2, 3) for row in calendar["cores"][core]}
+    (x,) = readers[2, (0,)]["tensor_waits"]
+    (y,) = readers[3, (0,)]["tensor_waits"]
+    (z,) = readers[2, (1,)]["arrival_waits"]
     assert [(w["core"], w["counter_id"]) for w in (x, y, z)] == [(2, 0), (3, 0), (2, 1)]
     assert len({w["counter"] for w in (x, y, z)}) == 3
     for core, count in ((2, 2), (3, 1)):
@@ -198,7 +200,7 @@ def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
         st_platform,
         Path(__file__).parent / "kernels",
         "split_notify.cpp",
-        [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR, D.SCALAR, D.SCALAR],
+        [D.IN, D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR, D.SCALAR, D.SCALAR],
         [
             ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
             ("copy.cpp", [D.IN, D.OUT, D.IN]),
@@ -216,21 +218,29 @@ def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
         worker.init()
         handle = worker.register(program)
         memory = worker.device_memory()
-        buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2)]
+        sources = memory.alloc_local([6, 7], shape=(512,), dtype=DataType.UINT8)
+        outputs = [memory.alloc_local([2], shape=(1024,), dtype=DataType.UINT8)[0] for _ in range(2)]
         data = bytearray((i * 13) % 251 for i in range(1024))
-        worker.copy_to(buffers[0], data)
-        args = _args(buffers, *start, *finish)
+        args = TaskArgs()
+        for source, values in zip(sources, (data[512:], data[:512])):
+            worker.copy_to(source, values)
+            args.add_tensor(source.tensor((512,), DataType.UINT8), TensorArgType.INPUT)
+        for output in outputs:
+            args.add_tensor(output.tensor((1024,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
+        for fd in (*start, *finish):
+            args.add_scalar(fd)
         worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=30)
-        for output, expected in zip(buffers[1:], (data[512:], data), strict=True):
+        for output, expected in zip(outputs, (data[512:], data)):
             actual = bytearray(len(expected))
             worker.copy_from(actual, output)
             assert actual == expected
-        memory.free_local(buffers)
+        memory.free_local([*sources, *outputs])
         worker.unregister(handle)
 
     cal = json.loads((tmp_path / "calendar.json").read_text())
     assert cal["waits"][:4] == [[], [], [], []]
-    part, whole = (pe[0] for pe in cal["pes"][2][:2])
+    part, whole = cal["cores"][2]
+    assert [part["thread_pes"], whole["thread_pes"]] == [[0], [1]]
     assert not part["sync_waits"] and not whole["sync_waits"]
     (right,) = part["tensor_waits"]
     both = whole["tensor_waits"]

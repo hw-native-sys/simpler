@@ -44,12 +44,14 @@ def check_calendar(path, cores):
     for token, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group):
             expected[cores[owner]].append((0, 15 * token + stripe))
-    assert len(calendar["pes"]) == 144
-    assert sum(not any(lanes) for lanes in calendar["pes"]) == 24
-    assert sum(len(queue) for lanes in calendar["pes"] for queue in lanes) == 480
-    for core, lanes in enumerate(calendar["pes"]):
-        assert all(row["sync_start"] for queue in lanes for row in queue)
-        assert [[(row["task"], row["block"]) for row in queue] for queue in lanes] == [expected[core]] * 4
+    assert "pes" not in calendar
+    assert len(calendar["cores"]) == 144
+    assert sum(not queue for queue in calendar["cores"]) == 24
+    assert sum(len(queue) for queue in calendar["cores"]) == 120
+    for core, queue in enumerate(calendar["cores"]):
+        assert [(row["task"], row["block"]) for row in queue] == expected[core]
+        ticks = [row["tick"] for row in queue]
+        assert all(before < after for before, after in zip(ticks, ticks[1:]))
 
 
 def check_cache_bindings(deployment, device, cores):

@@ -13,9 +13,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #ifdef __linux__
 #include <cerrno>
@@ -34,11 +34,13 @@ inline void wait_counter(
         const auto value = __atomic_load_n(counter, __ATOMIC_ACQUIRE);
         if (value >= threshold) return;
         if (failed.load(std::memory_order_acquire)) throw std::runtime_error("WSE DMA counter wait cancelled");
-        if (deadline != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= deadline)
-            throw std::runtime_error(
-                "WSE DMA counter wait timed out: arrived=" + std::to_string(value) +
-                " expected=" + std::to_string(threshold)
+        if (deadline != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= deadline) {
+            char message[96];
+            std::snprintf(
+                message, sizeof(message), "WSE DMA counter wait timed out: arrived=%u expected=%u", value, threshold
             );
+            throw std::runtime_error(message);
+        }
 #ifdef __linux__
         // Shared SRAM counters can be updated by another Device process. Recheck cancellation on timeout.
         const timespec timeout{0, 10000000};

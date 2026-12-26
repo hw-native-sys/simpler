@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "host_build_graph/host/calendar_sync_layout.h"
+#include "../../calendar/native_run.h"
 #include "dma_engine.h"
 #include "pe_executor.cpp"  // NOLINT(bugprone-suspicious-include): observe a live scheduler check under its lock.
 #include <cassert>
@@ -30,8 +30,6 @@ struct Wire {
     Tensor tensors[2]{};
     uint32_t indices[3]{0, 1, 2};
     wse::CalendarRow calendar[2]{{0, 0, 0}, {1, 0, 1}};
-    uint32_t pe_indices[9]{0, 1, 1, 1, 1, 2, 3, 3, 3};
-    uint32_t pe_rows[3]{0, 1, 1};
 };
 
 std::atomic<uint32_t> reads{0};
@@ -66,13 +64,11 @@ void wait_until_readers_block(WseRun *run) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < deadline) {
         std::lock_guard lock(run->mutex);
-        auto waiting = [&](uint32_t pe) {
-            const auto &events = run->events[WSE_PE_PER_CORE + pe];
-            return std::any_of(events.begin(), events.end(), [](const auto &event) {
+        const auto &events = run->events[run->executor_stream(1)];
+        if (std::any_of(events.begin(), events.end(), [](const auto &event) {
                 return event.kind == WseEventKind::CHECK_PREDECESSORS && event.task == 1;
-            });
-        };
-        if (waiting(0) && waiting(1)) return;
+            }))
+            return;
     }
     throw std::runtime_error("dependent readers did not reach the blocked communication");
 }
@@ -147,12 +143,8 @@ void trial(
             open.wait();
         }
     });
-    std::array<int, 2 * WSE_PE_PER_CORE> statuses{};
-    std::vector<std::thread> pes;
-    for (unsigned i = 0; i < statuses.size(); ++i)
-        pes.emplace_back([&, i] {
-            statuses[i] = wse_execute_pe(run, i);
-        });
+    native::Threads threads;
+    threads.start(run, 2);
 
     begun.get_future().wait();
     if (mode == Trial::REJECT_SECOND) rejection.second.get_future().wait();
@@ -170,12 +162,10 @@ void trial(
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         bool first_done = false;
         while (std::chrono::steady_clock::now() < deadline) {
-            std::lock_guard lock(run->mutex);
-            auto &control = run->local(1);
-            auto &plan = *control.blocks[control.calendars[0].rows[0]].task;
-            assert(plan.completion.increments == 2);
-            if (__atomic_load_n(plan.completion.address, __ATOMIC_ACQUIRE) == plan.completion.target - 1) {
-                assert(control.calendars[0].head == 0 && control.calendars[1].head == 0);
+            auto &slot = run->core_dispatch(1);
+            std::scoped_lock lock(run->mutex, slot.mutex);
+            if (slot.reported_mask == 1u) {
+                assert(slot.remaining == 1 && run->local(1).head == 0);
                 assert(run->completed_tasks() == 1);
                 first_done = true;
                 break;
@@ -185,10 +175,8 @@ void trial(
         allow_exit.set_value();
     }
 
-    for (auto &pe : pes)
-        pe.join();
-    for (auto status : statuses)
-        assert(status == (success ? 0 : -1));
+    threads.join();
+    assert(threads.all(success ? 0 : -1));
     if (!success) {
         // PE cancellation does not retire the accepted DMA prefix.
         assert(!reads && !completed && !wse_completed_tasks(run));
@@ -237,9 +225,6 @@ int main() {
     d.expected_tasks = d.calendar_row_count = d.calendar_core_count = 2;
     d.calendar_indices_offset = offsetof(Wire, indices);
     d.calendar_rows_offset = offsetof(Wire, calendar);
-    d.pe_calendar_indices_offset = offsetof(Wire, pe_indices);
-    d.pe_calendar_rows_offset = offsetof(Wire, pe_rows);
-    d.pe_calendar_row_count = 3;
     d.pool_offset = offsetof(Wire, pool);
     d.pool_count = 1;
     wire.pool = {1, windows[1].base + 1024, 1024, 1, 1};

@@ -47,7 +47,7 @@ def prepare(worker, inputs, devices):
     )
     host = worker.create_buffer(inputs.nbytes)
     try:
-        host.shm.buf[:] = inputs.tobytes()
+        host.host_view()[:] = inputs.tobytes()
         worker.copy_to(source, host)
     finally:
         worker.release_buffer(host)

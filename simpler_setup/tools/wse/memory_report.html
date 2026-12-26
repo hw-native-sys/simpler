@@ -494,7 +494,7 @@
         <p class="muted" id="coverage"></p>
       </section>
       <details id="traffic-breakdown" hidden>
-        <summary>PE traffic by instruction and memory path</summary>
+        <summary>Kernel traffic by instruction and memory path</summary>
         <div class="scroll">
           <table><thead><tr><th>Instruction</th><th>Path</th><th>Source</th><th>Read / B</th><th>Write / B</th></tr></thead>
             <tbody id="traffic-rows"></tbody></table>
@@ -621,8 +621,13 @@
         return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
       }
       const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : k.startsWith("GM ") ? k : "Core " + k.slice(5));
-      const issuer = (a) =>
-        a.actor === "host" ? "Host" : (a.device_id === undefined ? "" : "Device " + a.device_id + " / ") + "Core " + a.core + (a.actor === "dma" ? " · DMA (PE " + a.pe + ")" : " · PE " + a.pe);
+      const laneName = (pe) => pe === null ? "Executor" : "PE " + pe;
+      const issuer = (a) => {
+        if (a.actor === "host") return "Host";
+        const device = a.device_id === undefined ? "" : "Device " + a.device_id + " / ";
+        const lane = laneName(a.pe);
+        return device + "Core " + a.core + " · " + (a.actor === "dma" ? "DMA (" + lane + ")" : lane);
+      };
       const names = (a) => {
         const parts = a.regions.slice(0, 4).map((i) => regions[i].name);
         if (a.regions.length > 4) parts.push((a.regions.length - 4) + " more regions");
@@ -645,14 +650,14 @@
         + (data.sync_capture ? "enabled" : "disabled");
       if (data.selected_tasks) {
         $("capture-scope").hidden = false;
-        $("capture-scope").textContent = "Recorded PE task IDs: " + data.selected_tasks.join(", ")
-          + ". Host transfers cover this run. PE traffic totals cover the recorded tasks.";
+        $("capture-scope").textContent = "Recorded task IDs: " + data.selected_tasks.join(", ")
+          + ". Host transfers cover this run. Kernel traffic totals cover the recorded tasks.";
       }
       if (data.projected_tasks) {
         $("capture-scope").hidden = false;
         const recorded = data.selected_tasks?.join(", ") ?? "all tasks";
-        $("capture-scope").textContent = "Recorded PE scope: " + recorded + ". Exported PE task IDs: "
-          + data.projected_tasks.join(", ") + ". PE traffic and synchronization cover the export. Host transfers cover the run.";
+        $("capture-scope").textContent = "Recorded scope: " + recorded + ". Exported task IDs: "
+          + data.projected_tasks.join(", ") + ". Kernel traffic and synchronization cover the export. Host transfers cover the run.";
       }
       if (data.replay_selection) {
         const labels = { task_id: "Task", core_id: "Core", pe_id: "PE" };
@@ -661,7 +666,7 @@
         $("replay-scope").textContent = "Replay: " + scope
           + ". Placement shows writes from this selection and all recorded Host transfers. "
           + (data.replay_selection.task_id === undefined ? "" : "DMA completions carry no task ID and are excluded. ")
-          + "The synchronization table uses the same PE selection. Application totals and checks cover the decoded event file.";
+          + "The synchronization table uses the same selection. Application totals and checks cover the decoded event file.";
       }
       for (const [k, label] of [
         ["read", "Application · Remote reads"],
@@ -672,7 +677,7 @@
           node("small", "", label),
           node("strong", "", data.actual ? data.actual[k] + " B" : "Unknown"),
         );
-        if (data.tile_detail === "tile_only") col.append(node("small", "", "Tile-only capture omits PE traffic totals."));
+        if (data.tile_detail === "tile_only") col.append(node("small", "", "Tile-only capture omits kernel traffic totals."));
         else if (!data.complete) col.append(node("small", "", "Captured " + data.observed[k] + " B. Total unknown."));
         if (k in data.expected) col.append(node("small", "", "Source expectation: " + data.expected[k] + " B"));
         $("metrics").append(col);
@@ -708,13 +713,13 @@
           }
         }
         groups.sort((a, b) => a.first - b.first);
-        $("runtime-totals").textContent = `Host deployment ${totals.host} B · PE reads ${totals.read} B · PE writes ${totals.write} B`;
+        $("runtime-totals").textContent = `Host deployment ${totals.host} B · Device reads ${totals.read} B · Device writes ${totals.write} B`;
         $("runtime-count").textContent = `Inspect ${count} Runtime accesses in ${groups.length} groups`;
         const reserves = Object.entries(data.runtime_windows).map(([key, bytes]) =>
           span(data.windows[key], data.windows[key] + bytes));
         $("runtime-scope").textContent =
           "Runtime records carry no task IDs. Core and PE filters apply across the run. Each Host deployment has its own row. "
-          + `PE rows group accesses by issuer, target, section and direction in ${data.runtime_bucket_ns / 1e6} ms windows. `
+          + `Executor and PE rows group accesses by issuer, target, section and direction in ${data.runtime_bucket_ns / 1e6} ms windows. `
           + "Times mark the first and last observations relative to the trace origin. Offset bounds can include gaps. "
           + (new Set(reserves).size === 1 ? "Runtime reserve per Core " + reserves[0] + "." : "");
         for (const [id, key] of [["runtime-issuer", "issuer"], ["runtime-object", "operation"]]) {
@@ -757,7 +762,7 @@
         const showSync = () => {
           for (const a of sync.slice(rendered, rendered + 64)) {
             textRow($("sync-rows"), [
-              "Core " + a.issuer_core_id + " / PE " + a.pe_id, hex(a.offset), a.bytes + " B",
+              "Core " + a.issuer_core_id + " / " + laneName(a.pe_id), hex(a.offset), a.bytes + " B",
               a.op, a.order, a.observed ?? "—", a.written ?? "—",
               a.success === undefined ? "—" : a.success ? "Succeeded" : "Failed",
             ]);
@@ -1047,7 +1052,7 @@
         if (!a || a.actor === "host") {
           box.textContent = a
             ? "The host issued this transfer."
-            : "Select a PE access to inspect its execution interval.";
+            : "Select a kernel access to inspect its execution interval.";
           return;
         }
         if (a.actor === "dma") {
@@ -1055,11 +1060,11 @@
           return;
         }
         if (a.slice === null) {
-          box.textContent = "No unique PE execution interval matched this access.";
+          box.textContent = "No unique kernel execution interval matched this access.";
           return;
         }
         const s = slices[a.slice],
-          label = "Core " + s.core + " · PE " + s.pe + " · " + s.label + " · Block " + a.block;
+          label = "Core " + s.core + " · " + laneName(s.pe) + " · " + s.label + " · Block " + a.block;
         box.append(node("strong", "", label));
         const lane = node("div", "lane"),
           mark = node("i");
@@ -1077,7 +1082,7 @@
               s.end +
               "] ns · Access " +
               time +
-              " ns · " + (s.event_index === undefined ? "Measured PE invocation" : "merged_swimlane.json · traceEvents[" + s.event_index + "]"),
+              " ns · " + (s.event_index === undefined ? "Measured kernel invocation" : "merged_swimlane.json · traceEvents[" + s.event_index + "]"),
           ),
         );
       }
@@ -1172,15 +1177,15 @@
       }
       const peAccesses = accesses.filter((a) => a.actor === "pe");
       const attributed = peAccesses.filter((a) => a.slice !== null).length;
-      const shown = data.replay_selection ? `Showing ${peAccesses.length} of ${data.captured_pe_accesses} captured PE accesses. ` : "";
+      const shown = data.replay_selection ? `Showing ${peAccesses.length} of ${data.captured_pe_accesses} captured kernel accesses. ` : "";
       const backend = data.backend ? "Capture backend: " + data.backend + ". " : "";
       $("coverage").textContent =
         `${backend}${shown}${coreKeys.length} participating windows out of ${Object.keys(data.windows).length}. ` +
-        `Captured ${data.scope_count} / ${slices.length} PE intervals. Matched ${attributed} / ${peAccesses.length} PE accesses to the swimlane. ` +
+        `Captured ${data.scope_count} / ${slices.length} kernel intervals. Matched ${attributed} / ${peAccesses.length} kernel accesses to the swimlane. ` +
         ({
           semantic: "Logical Tile bytes count each active lane, including repeated addresses. Other traffic uses measured transfers. Ranges show unique bytes.",
           operands: "Tile placement uses measured operands. Select a Tile to inspect its individual accesses.",
-          tile_only: "Tile steps show address ranges. Ordinary CPU accesses and PE traffic totals were not collected.",
+          tile_only: "Tile steps show address ranges. Ordinary CPU accesses and kernel traffic totals were not collected.",
         }[data.tile_detail] || "Written bytes count unique addresses. Traffic counts every observed access.");
       function stop() {
         clearInterval(timer);

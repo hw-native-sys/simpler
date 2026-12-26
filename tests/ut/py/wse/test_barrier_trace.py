@@ -20,6 +20,7 @@ from simpler_setup.tools.wse.group_trace import (
     append_domain_barriers,
     generate_group_trace,
 )
+from simpler_setup.tools.wse.swimlane import generate_wse_trace
 
 
 def recording(run=1, filename=None):
@@ -136,6 +137,52 @@ def test_reused_direct_identity_keeps_barriers_in_their_own_file(tmp_path):
     assert trace["metadata"]["status"] == "complete"
     assert trace["metadata"]["dispatches"] == 2
     assert trace["metadata"]["barrier_rounds"] == 2
+
+
+@pytest.mark.parametrize(
+    ("mixed", "missing_pe", "expected_intervals"),
+    [(False, False, 0), (True, False, 12), (True, True, 11)],
+    ids=["executor-only", "mixed", "missing-pe-zero"],
+)
+def test_only_physical_pe_calls_require_barrier_evidence(tmp_path, mixed, missing_pe, expected_intervals):
+    header, template = recording()
+    metadata = dict(
+        wse_swimlane_version=3,
+        device_clock_domain="host_monotonic_ns",
+        core_count=7,
+        pes_per_core=4,
+        barrier_files=[header["barrier_file"]],
+    )
+    cores = (2,) if mixed else (2, 6, 2)
+    placements = [(0, 1, 2, 3), (None,), (3, 1), (None,)] * 2 if mixed else [(None,)]
+    records, tasks, rows = [], [], []
+    for task, pes in enumerate(placements):
+        mode = "SINGLE_THREAD" if pes == (None,) else "MULTI_THREAD"
+        tasks.append(dict(task_id=task, block_num=len(cores), mode=mode, sync_start=False, waits=[]))
+        for block, core in enumerate(cores):
+            for rank, pe in enumerate(pes):
+                call = dict(task_id=task, block_idx=block, core_id=core, pe_id=pe)
+                prefix = "CORE_KERNEL" if pe is None else "KERNEL"
+                for phase, delta in (("begin", 1), ("end", -1)):
+                    stamp = 100 * (len(records) + 1)
+                    kind = f"{prefix}_{phase.upper()}"
+                    records.append(dict(kind=kind, seq=len(records), monotonic_ns=stamp, mode=mode, **call))
+                    if pe is not None and not (missing_pe and task == 0 and pe == 0):
+                        row = dict(template[0], kind="kernel", phase=phase, rank=rank, member_count=len(pes))
+                        rows.append(dict(row, monotonic_ns=stamp + delta, **call))
+    write(tmp_path, header, rows)
+    trace = generate_wse_trace(dict(metadata=metadata, chip_swimlane_level=2, tasks=tasks, pe_records=records))
+    append_barrier_events(trace, tmp_path, {"capture_id": header["capture_id"]})
+    slices = [e for e in trace["traceEvents"] if e.get("cat") == "wse.kernel"]
+    assert len(slices) == (16 if mixed else 3)
+    assert sum(e["args"]["pe_id"] is None for e in slices) == (4 if mixed else 3)
+    evidence = trace["metadata"]["barrier_evidence"]
+    assert evidence["kernel_intervals"] == expected_intervals
+    assert evidence["status"] == ("incomplete" if missing_pe else "complete"), evidence["diagnostics"]
+    if missing_pe:
+        assert evidence["diagnostics"] == [
+            {"status": "incomplete", "message": "missing barrier evidence for 1 observed kernels"}
+        ]
 
 
 @pytest.mark.parametrize("selection", [{}, {"selected_tasks": [0]}, {"projected_tasks": [0]}])

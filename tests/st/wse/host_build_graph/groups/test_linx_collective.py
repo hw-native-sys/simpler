@@ -34,7 +34,7 @@ OBSERVED = 69632
 def upload(worker, address, payload):
     buffer = worker.create_buffer(len(payload))
     try:
-        buffer.shm.buf[:] = payload
+        buffer.shm.buf[: buffer.nbytes] = payload
         worker.copy_to(address, buffer)
     finally:
         worker.release_buffer(buffer)
@@ -44,7 +44,7 @@ def download(worker, address):
     buffer = worker.create_buffer(ARENA_BYTES)
     try:
         worker.copy_from(buffer, address)
-        return np.frombuffer(bytes(buffer.shm.buf), np.uint8)
+        return np.frombuffer(bytes(buffer.shm.buf[: buffer.nbytes]), np.uint8)
     finally:
         worker.release_buffer(buffer)
 

@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// WSE HBG prepares a Host graph, publishes its image, then launches homogeneous PEs.
+// WSE HBG prepares a Host graph, publishes its Core calendar image, then launches execution.
 // Registration owns code. Each bind owns the bound arguments and graph state.
 // Result delivery and resource release are separate lifecycle operations.
 
@@ -431,7 +431,7 @@ struct GraphHostStateBinding {
 };
 
 // A slot is reusable only after every task using its current declaration
-// has completed. Calendar ticks alone do not order independent PEs.
+// has completed. Calendar ticks alone do not order independent Cores.
 bool groups_ordered(
     const std::vector<wse::CalendarTask> &tasks, const std::vector<uint32_t> &before, const std::vector<uint32_t> &after
 ) {
@@ -621,6 +621,12 @@ bool create_scheduler_state(
         block_offsets[ref] = reserve(blocks.size() * sizeof(WseBlockPlan), alignof(WseBlockPlan));
         for (const auto &block : blocks) {
             auto plan = block.plan;
+            if (found->second.shared_arguments && !block_plans[ref].empty()) {
+                plan.tensors_offset = block_plans[ref].front().tensors_offset;
+                plan.scalars_offset = block_plans[ref].front().scalars_offset;
+                block_plans[ref].push_back(plan);
+                continue;
+            }
             plan.tensors_offset =
                 reserve(block.tensors.size() * sizeof(simpler::hbg::Tensor), alignof(simpler::hbg::Tensor));
             // Scalar values and boundary indices are adjacent within this WSE-only image.
@@ -691,7 +697,8 @@ bool create_scheduler_state(
             if (kernel < 0 || static_cast<uint64_t>(kernel) >= runtime->callable_table_len() ||
                 runtime->callable_entry_table_addr() == 0)
                 return false;
-            plan.entry = reinterpret_cast<const uint64_t *>(runtime->callable_entry_table_addr())[kernel];
+            const auto *entries = reinterpret_cast<const uint64_t *>(runtime->callable_entry_table_addr());
+            plan.entry = entries[kernel];
             plan.blocks = child ? child->logical_block_num :
                                   host_sm_handle.header->tasks.get_slot_state_by_task_id(original).logical_block_num;
             plan.sync_start =
@@ -710,9 +717,21 @@ bool create_scheduler_state(
                 LOG_ERROR("WSE sync_start requires a directly submitted SPMD task with at least two Blocks");
                 return false;
             }
+            if (!launches[ref]) {
+                LOG_ERROR("WSE kernel task is missing its launch record");
+                return false;
+            }
+            plan.mode = launches[ref]->mode;
+            const auto *modes = wse::kernel_modes(entries, runtime->callable_table_len());
+            if (const auto *error =
+                    wse::launch_mode_error(plan.mode, modes[kernel], plan.sync_start, !launches[ref]->groups.empty())) {
+                LOG_ERROR("%s: kernel=%d mode=%s", error, kernel, wse_kernel_mode_name(plan.mode));
+                return false;
+            }
         }
         if (scheduled) {
             tasks[ref].sync_start = plan.sync_start;
+            tasks[ref].mode = plan.mode;
             const auto &blocks = block_plans[ref];
             if (blocks.size() != plan.blocks) {
                 LOG_ERROR("WSE requires an explicit Core ID for every kernel Block");
@@ -722,8 +741,17 @@ bool create_scheduler_state(
             plan.block_plans_offset = block_offsets[ref];
             auto &cores = tasks[ref].block_cores;
             cores.reserve(plan.blocks);
-            for (const auto &block : blocks)
-                cores.push_back(block.core_id);
+            for (uint32_t block = 0; block < blocks.size(); ++block) {
+                if (!wse::valid_block_placement(blocks[block], plan.mode)) {
+                    LOG_ERROR(
+                        "WSE invalid Block placement: task=%llu block=%u core=%u mode=%s thread_num=%u",
+                        (unsigned long long)ref, block, blocks[block].core_id, wse_kernel_mode_name(plan.mode),
+                        blocks[block].thread_num
+                    );
+                    return false;
+                }
+                cores.push_back(blocks[block].core_id);
+            }
         }
         auto &task = tasks[ref];
         uint32_t fanins = 0;
@@ -755,10 +783,9 @@ bool create_scheduler_state(
     if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records.groups, group_plans))
         return false;
     wse::CoreCalendar calendar;
-    wse::PeCalendar pe_calendar;
     if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits) ||
-        !wse::build_pe_calendar(calendar, block_plans, pe_calendar)) {
-        LOG_ERROR("WSE failed to plan the Core and PE calendars");
+        !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
+        LOG_ERROR("WSE failed to plan the Core calendar");
         return false;
     }
     const auto peers_offset =
@@ -767,9 +794,6 @@ bool create_scheduler_state(
     const uint64_t indices_offset = reserve(calendar.indices.size() * sizeof(uint32_t), alignof(uint32_t));
     const uint64_t rows_offset =
         calendar.rows.empty() ? 0 : reserve(calendar.rows.size() * sizeof(wse::CalendarRow), alignof(wse::CalendarRow));
-    const uint64_t pe_indices_offset = reserve(pe_calendar.indices.size() * sizeof(uint32_t), alignof(uint32_t));
-    const uint64_t pe_rows_offset =
-        pe_calendar.rows.empty() ? 0 : reserve(pe_calendar.rows.size() * sizeof(uint32_t), alignof(uint32_t));
     void *device = nullptr;
     void *host = nullptr;
     if (api->acquire_scheduler_state_storage(bytes, SCHEDULER_STATE_ALIGNMENT, &device, &host) != 0 || !device || !host)
@@ -783,8 +807,6 @@ bool create_scheduler_state(
     };
     copy_table(indices_offset, calendar.indices);
     copy_table(rows_offset, calendar.rows);
-    copy_table(pe_indices_offset, pe_calendar.indices);
-    copy_table(pe_rows_offset, pe_calendar.rows);
     for (uint64_t ref = 0; ref < count; ++ref) {
         const auto &plan = plans[ref];
         copy_table(plan.waits_offset, tasks[ref].waits);
@@ -793,8 +815,20 @@ bool create_scheduler_state(
         copy_table(plan.block_plans_offset, block_plans[ref]);
         const auto &blocks = launches[ref]->blocks;
         for (size_t b = 0; b < blocks.size(); ++b) {
+            if (b && launches[ref]->shared_arguments) break;
             const auto &block = blocks[b];
             const auto &wire = block_plans[ref][b];
+            const uint64_t limit = bytes - descriptor_offset;
+            if (wire.tensors_offset > limit ||
+                block.tensors.size() * sizeof(simpler::hbg::Tensor) > limit - wire.tensors_offset ||
+                wire.scalars_offset > limit || block.scalar_parameters.size() != block.scalars.size() ||
+                block.scalars.size() * (sizeof(uint64_t) + sizeof(int32_t)) > limit - wire.scalars_offset) {
+                LOG_ERROR(
+                    "Invalid WSE Block parameter region: task=%llu block=%zu core=%u",
+                    static_cast<unsigned long long>(ref), b, wire.core_id
+                );
+                return false;
+            }
             copy_table(wire.tensors_offset, block.tensors);
             copy_table(wire.scalars_offset, block.scalars);
             copy_table(wire.scalars_offset + block.scalars.size() * sizeof(uint64_t), block.scalar_parameters);
@@ -829,9 +863,6 @@ bool create_scheduler_state(
     descriptor->calendar_row_count = calendar.rows.size();
     descriptor->calendar_indices_offset = indices_offset;
     descriptor->calendar_rows_offset = rows_offset;
-    descriptor->pe_calendar_indices_offset = pe_indices_offset;
-    descriptor->pe_calendar_rows_offset = pe_rows_offset;
-    descriptor->pe_calendar_row_count = pe_calendar.rows.size();
     descriptor->group_count = group_plans.size();
     descriptor->groups_offset = groups_offset;
     copy_table(groups_offset, group_plans);
@@ -1070,6 +1101,11 @@ int32_t run_host_orchestration(
     WseOrchOps orch_ops{};
     wse::bind_ops(&orch_ctx, orch_ops, launch_state);
     orch_ops.sram = &sram;
+    if (runtime->callable_table_len() && runtime->callable_entry_table_addr()) {
+        const auto *entries = reinterpret_cast<const uint64_t *>(runtime->callable_entry_table_addr());
+        launch_state.registered_modes = wse::kernel_modes(entries, runtime->callable_table_len());
+        launch_state.kernel_count = runtime->callable_table_len();
+    }
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded

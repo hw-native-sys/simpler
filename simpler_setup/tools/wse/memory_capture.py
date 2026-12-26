@@ -28,6 +28,7 @@ RESOLVED = "memory_accesses.json"
 SUMMARY = "memory_summary.json"
 PENDING = ".wse_capture_pending"
 RUN = "wse_capture_run.json"
+PE_PER_CORE = 4
 
 
 def capture_files(directory, pattern):
@@ -54,6 +55,18 @@ def local_chip_records(directory, capture_id):
 def _uint(row, key):
     value = row[key]
     if type(value) is not int or value < 0:
+        raise ValueError(f"invalid {key}: {value!r}")
+    return value
+
+
+def issuer_pe(row, key="pe_id", *, physical=False):
+    """Physical PE index, or None when a Core executor issued the record."""
+    value = row[key]
+    if value is None:
+        if physical:
+            raise ValueError(f"{key} must identify a physical PE")
+        return None
+    if type(value) is not int or not 0 <= value < PE_PER_CORE:
         raise ValueError(f"invalid {key}: {value!r}")
     return value
 
@@ -259,7 +272,7 @@ class _Windows:
                 "instruction": "LOCAL_COPY" if local else "DMA",
                 "op": op,
                 "issuer_core_id": core,
-                "pe_id": _uint(row, "pe_id"),
+                "pe_id": issuer_pe(row, physical=True),
                 **(
                     {key: _uint(row, key) for key in ("task_id", "block_idx", "end_ns")}
                     if local
@@ -380,8 +393,9 @@ class _RuntimeRecords:
                 self.sections[core] = []
             insort(self.sections.setdefault(core, []), (-offset, end, section))
         elif actor == "pe":
-            event.update({key: _uint(row, key) for key in ("issuer_core_id", "pe_id", "pc")})
-            if event["issuer_core_id"] not in windows.cores or event["pe_id"] >= 4:
+            event.update({key: _uint(row, key) for key in ("issuer_core_id", "pc")})
+            event["pe_id"] = issuer_pe(row)
+            if event["issuer_core_id"] not in windows.cores:
                 raise ValueError("invalid Runtime PE issuer")
             sections = self.sections.get(core, ())
             index = bisect_left(sections, (-offset,))
@@ -504,7 +518,7 @@ class _KernelRecords:
     def accept(self, row):
         self.windows.check_live(row)
         kind = row["kind"]
-        lane = _uint(row, "issuer_core_id"), _uint(row, "pe_id")
+        lane = _uint(row, "issuer_core_id"), issuer_pe(row)
         stamp = _uint(row, "monotonic_ns")
         if kind == "pe_begin":
             self.begin_scope(lane, row, stamp)

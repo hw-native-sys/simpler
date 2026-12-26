@@ -92,7 +92,7 @@ def audit(path, worker, buffers, *, sync, second_core):
     busy_end = busy_end_event["seq"]
     pe_starts = {(e["block"], e["pe"]): e["seq"] for e in matching(1, 16)}
     if second_core != 2:
-        assert busy_end < pe_starts[0, 3]
+        assert busy_end < min(pe_starts[0, pe] for pe in (2, 3))
     ready, release = matching(1, INPUTS_READY), matching(1, GROUP_START_READY)
     if sync:
         assert sorted((e["block"], e["core"], e["pe"]) for e in ready) == [
@@ -106,13 +106,18 @@ def audit(path, worker, buffers, *, sync, second_core):
             assert start_by_block[1] < busy_end  # Host held T0 until B1 actually entered its kernel.
     ends, done = matching(1, BLOCK_END), matching(1, TASK_DONE)
     assert len(ends) == 2 and len(done) == 1
+    for key in ("core", "block", "tick", "generation", "participants"):
+        assert done[0][key] == ends[-1][key]
     if second_core == 2:
         for pe in (2, 3):
             lane = sorted(
                 (e for e in events if (e["core"], e["pe"]) == (2, pe) and e["kind"] in (16, 17)), key=lambda e: e["seq"]
             )
             assert [(e["task"], e["block"], e["kind"]) for e in lane] == [
-                (row["task"], row["block"], kind) for row in calendar["pes"][2][pe] for kind in (16, 17)
+                (row["task"], row["block"], kind)
+                for row in calendar["cores"][2]
+                if pe in row["thread_pes"]
+                for kind in (16, 17)
             ]
     (join_begin,) = matching(2, BLOCK_BEGIN)
     assert join_begin["core"] == 3 and ends[-1]["seq"] < done[0]["seq"] < join_begin["seq"]

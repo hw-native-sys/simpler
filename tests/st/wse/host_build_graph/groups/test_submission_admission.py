@@ -74,7 +74,7 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
                 sentinel = 0xA5000000 + child
                 buffer = worker.create_buffer(4)
                 try:
-                    buffer.shm.buf[:] = array("I", [sentinel]).tobytes()
+                    buffer.shm.buf[: buffer.nbytes] = array("I", [sentinel]).tobytes()
                     worker.copy_to(address, buffer)
                 finally:
                     worker.release_buffer(buffer)

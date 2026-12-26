@@ -90,7 +90,7 @@ def test_shared_group_tasks(tmp_path, st_platform, st_device_ids, monkeypatch, m
                 address = worker.device_memory(worker_id=child).get_base_addr(memory="global") + 65536 + child * 8192
                 buffer = worker.create_buffer(4096)
                 try:
-                    buffer.shm.buf[:] = np.full((2, 8, 64), POISON, dtype=np.uint32).tobytes()
+                    buffer.shm.buf[: buffer.nbytes] = np.full((2, 8, 64), POISON, dtype=np.uint32).tobytes()
                     worker.copy_to(address, buffer)
                 finally:
                     worker.release_buffer(buffer)
@@ -112,7 +112,7 @@ def test_shared_group_tasks(tmp_path, st_platform, st_device_ids, monkeypatch, m
                 buffer = worker.create_buffer(4096)
                 try:
                     worker.copy_from(buffer, address)
-                    actual = np.frombuffer(buffer.shm.buf, dtype=np.uint32).copy().reshape(2, 8, 64)
+                    actual = np.frombuffer(buffer.shm.buf[: buffer.nbytes], dtype=np.uint32).copy().reshape(2, 8, 64)
                 finally:
                     worker.release_buffer(buffer)
                 expected = np.full(actual.shape, POISON, dtype=np.uint32) if invalid else expected_result(mode)

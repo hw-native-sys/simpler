@@ -42,8 +42,8 @@ def _check_dispatch(output, receiver, src_offsets, level):
     assert sorted(waits[-1]) == list(range(HEADS))
     for head, core in enumerate(src_offsets):
         assert any(row["task"] == head for row in calendar["cores"][core])
-    for lane in calendar["pes"][receiver]:
-        assert lane[-1]["task"] == HEADS
+    consumer = calendar["cores"][receiver][-1]
+    assert consumer["task"] == HEADS and sorted(consumer["thread_pes"]) == [0, 1, 2, 3]
     if level != 2:
         return
 

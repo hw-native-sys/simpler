@@ -16,7 +16,7 @@ the same synchronized start. Each token keeps four independent Groups,
 one per PE lane with 15 ordered members. Logical Group ID
 `4 * token + pe` selects the lane. Each region hosts two tokens and
 uses 8 of its 16 local slots. The 8 cross-region slots remain free.
-The 24 unselected Cores have empty PE calendars.
+The 24 unselected Cores have empty Core calendars.
 
 | Chip argument | Slots | Content |
 | ------------- | ----: | ------- |
@@ -33,7 +33,7 @@ The default test runs C1 with a history of 513 and permutes the selected
 Cores within each region, including Core 143.
 Include the manual tests to cover the C1 128K context and C2 cross-page
 selection. Each case checks the scores and ordered IDs against the NumPy
-reference, plus the physical placement, cache bindings and idle PE calendars.
+reference, plus the physical placement, cache bindings and idle Core calendars.
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
@@ -52,7 +52,7 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
   --platform wsesim --runtime host_build_graph --device 0 --enable-chip-swimlane 2
 ```
 
-Check `calendar.json` for the Core and PE assignments and the `groups` list
+Check `calendar.json` for the Core row assignments and the `groups` list
 for each Group's region and slot. Inspect `merged_swimlane.json` for the
 480 kernel intervals and synchronization events. Full instruction tracing
 with DynamoRIO can exceed the simulator's 15-second barrier deadline at this scale.

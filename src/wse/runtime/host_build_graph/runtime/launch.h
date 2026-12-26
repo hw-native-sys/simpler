@@ -15,13 +15,14 @@
 #include <cstddef>
 #include <type_traits>
 #include "calendar_sync.h"
+#include "../common/kernel_mode.h"
 #include "wse/dma_types.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
 
 inline constexpr uint32_t WSE_PE_PER_CORE = wse::PE_PER_CORE;
 
-// Immutable host-published image. Mutable scheduling state belongs to the PE runtime.
+// Immutable host-published image. Mutable scheduling state belongs to the Core executor.
 struct WseBlockPlan {
     uint32_t core_id, thread_num;
     uint32_t thread_pes[WSE_PE_PER_CORE];
@@ -52,8 +53,8 @@ static_assert(std::is_trivially_copyable_v<WseCommPlan> && std::is_standard_layo
 struct WseNodePlan {
     uint64_t entry;
     uint32_t blocks;
-    uint32_t host_done;
-    uint32_t has_predicate;
+    uint16_t host_done, has_predicate;
+    WseKernelMode mode{WseKernelMode::MULTI_THREAD};
     uint32_t block_plan_count;
     uint64_t block_plans_offset;
     // Descriptor-relative array of producer node IDs. A producer completes after all its Blocks.
@@ -69,6 +70,23 @@ static_assert(sizeof(WseNodePlan) == 64);
 static_assert(std::is_trivially_copyable_v<WseNodePlan> && std::is_standard_layout_v<WseNodePlan>);
 
 namespace wse {
+inline bool valid_block_placement(const WseBlockPlan &block, WseKernelMode mode) {
+    if (mode == WseKernelMode::SINGLE_THREAD) {
+        if (block.thread_num || block.group_count) return false;
+        for (uint32_t pe : block.thread_pes)
+            if (pe != 0) return false;
+        return true;
+    }
+    if (mode != WseKernelMode::MULTI_THREAD || !block.thread_num || block.thread_num > WSE_PE_PER_CORE) return false;
+    uint32_t occupied = 0;
+    for (uint32_t thread = 0; thread < block.thread_num; ++thread) {
+        const uint32_t pe = block.thread_pes[thread];
+        if (pe >= WSE_PE_PER_CORE || (occupied & (1u << pe))) return false;
+        occupied |= 1u << pe;
+    }
+    return true;
+}
+
 // One row schedules one Block on its assigned Core.
 struct CalendarRow {
     uint32_t task, block;
@@ -121,9 +139,6 @@ struct WseGraphDescriptor {
     uint32_t calendar_core_count, calendar_row_count;
     // Descriptor-relative offsets to Core row boundaries and packed rows.
     uint64_t calendar_indices_offset, calendar_rows_offset;
-    // Each (Core, PE) queue holds uint32_t indices into the Core Block rows.
-    uint64_t pe_calendar_indices_offset, pe_calendar_rows_offset;
-    uint32_t pe_calendar_row_count;
     uint32_t group_count;
     uint64_t groups_offset;
 
@@ -165,7 +180,15 @@ enum class WseEventKind : uint32_t {
     ROW_RETIRED,
     COMM_SUBMITTED,
     COMM_ARRIVED,
-    COMM_RELEASED
+    COMM_RELEASED,
+    CORE_READY,
+    CORE_KERNEL_BEGIN,
+    CORE_KERNEL_END,
+    DISPATCH,
+    WORKER_RETURN,
+    CORE_WAIT,
+    CORE_WALL,
+    CORE_STARTUP
 };
 struct WseEvent {
     uint64_t sequence;
@@ -176,6 +199,10 @@ struct WseEvent {
     uint32_t block;
     WseEventKind kind;
     uint64_t monotonic_ns;
+    WseKernelMode mode{WseKernelMode::MULTI_THREAD};
+    uint32_t tick{}, participants{}, rank{UINT32_MAX};
+    uint64_t generation{};
+    bool receiver{};
 };
 
 enum class WseSectionKind : uint32_t {
@@ -187,8 +214,7 @@ enum class WseSectionKind : uint32_t {
     CORE_CONTROL = 8,
     BLOCK_QUEUE = 9,
     ALLOCATIONS = 10,
-    PE_CALENDAR = 12,
-    DMA_DESCRIPTORS,
+    DMA_DESCRIPTORS = 13,
     COMMUNICATION,
 };
 inline const char *wse_section_name(WseSectionKind kind) {
@@ -213,8 +239,6 @@ inline const char *wse_section_name(WseSectionKind kind) {
         return "dma_descriptors";
     case WseSectionKind::COMMUNICATION:
         return "communication";
-    case WseSectionKind::PE_CALENDAR:
-        return "pe_calendar";
     }
     return "unknown";
 }
@@ -243,7 +267,9 @@ void wse_destroy_run(WseRun *);
 void wse_cancel_run(WseRun *);
 void wse_dma_visible(WseRun *, uint32_t destination_core);
 int wse_execute_pe(WseRun *, uint32_t worker);
-// UINT32_MAX selects host preparation. WSE_RECEIVER_STREAM selects destination callbacks.
+int wse_execute_core(WseRun *, uint32_t core);
+// Physical worker streams precede one stream per Core. UINT32_MAX selects Host preparation.
+// WSE_RECEIVER_STREAM selects destination callbacks.
 const WseEvent *wse_run_events(const WseRun *, uint32_t worker, uint64_t *count);
 uint64_t wse_completed_tasks(const WseRun *);
 }

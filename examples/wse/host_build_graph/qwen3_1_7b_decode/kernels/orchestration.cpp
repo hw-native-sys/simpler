@@ -145,7 +145,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
                     const unsigned rank = output_rank(group, lane, layer > 0);
                     if (rank >= QKV_CORES) continue;
                     const unsigned head = rank / PES;
-                    // A colocated producer must precede a consumer that can wait inside its PE calendar row.
+                    // A colocated producer must precede a consumer that can wait inside its Core calendar row.
                     waits_qkv[head] = true;
                     if (rank % PES == 0) waits_attention[head] = true;
                 }

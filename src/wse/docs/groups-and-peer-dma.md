@@ -18,7 +18,7 @@ no explicit Group slot.
 
 The Host chooses a physical slot from the actual membership. A region contains
 36 consecutive Cores. It changes synchronization capacity only. All 144 Cores
-remain in one Device with one GM and one set of PE calendars.
+remain in one Device with one GM and one calendar per Core.
 
 | Members | Slots available |
 | ------- | --------------- |

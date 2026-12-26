@@ -11,7 +11,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <map>
 #include <queue>
@@ -27,16 +26,12 @@ struct CalendarTask {
     std::vector<uint32_t> block_cores;
     std::vector<uint32_t> waits;
     bool sync_start{false};
+    WseKernelMode mode{WseKernelMode::MULTI_THREAD};
 };
 
 struct CoreCalendar {
     std::vector<uint32_t> indices;
     std::vector<CalendarRow> rows;
-};
-
-struct PeCalendar {
-    std::vector<uint32_t> indices;
-    std::vector<uint32_t> rows;
 };
 
 namespace calendar_detail {
@@ -237,37 +232,65 @@ inline bool build_core_calendar(
     return true;
 }
 
-// Append each scheduled Block to the queues of its selected PEs.
-inline bool build_pe_calendar(
-    const CoreCalendar &cores, const std::vector<std::vector<WseBlockPlan>> &placements, PeCalendar &out
+// Checks Core row ownership, Block coverage, tick order, predecessor readiness,
+// sync-start co-scheduling and the PE mapping required by each task mode.
+inline bool validate_core_calendar(
+    const CoreCalendar &cores, const std::vector<CalendarTask> &tasks,
+    const std::vector<std::vector<WseBlockPlan>> &placements, uint32_t core_count
 ) {
-    if (cores.indices.size() < 2 || cores.indices.size() > MAX_CORE_COUNT + 1 || cores.indices.front() ||
+    if (!core_count || core_count > MAX_CORE_COUNT || placements.size() != tasks.size() ||
+        cores.indices.size() != static_cast<size_t>(core_count) + 1 || cores.indices.front() ||
         cores.indices.back() != cores.rows.size() || !std::is_sorted(cores.indices.begin(), cores.indices.end()))
         return false;
-    PeCalendar calendar;
-    calendar.indices.push_back(0);
-    for (size_t core = 0; core + 1 < cores.indices.size(); ++core) {
-        std::array<std::vector<uint32_t>, WSE_PE_PER_CORE> queues;
-        for (uint32_t index = cores.indices[core]; index < cores.indices[core + 1]; ++index) {
+    std::vector<std::vector<uint8_t>> seen(tasks.size());
+    std::vector<uint32_t> first_tick(tasks.size(), UINT32_MAX);
+    std::vector<uint32_t> finish_tick(tasks.size(), 0);
+    for (uint32_t core = 0; core < core_count; ++core) {
+        const uint32_t begin = cores.indices[core], end = cores.indices[core + 1];
+        if (begin > end || end > cores.rows.size()) return false;
+        for (uint32_t index = begin; index < end; ++index) {
             const auto &row = cores.rows[index];
-            if (row.task >= placements.size() || row.block >= placements[row.task].size()) return false;
+            if (row.task >= tasks.size()) return false;
+            if (index > begin && row.tick <= cores.rows[index - 1].tick) return false;
+            const auto &task = tasks[row.task];
+            if (row.block >= task.block_cores.size() || row.block >= placements[row.task].size()) return false;
             const auto &block = placements[row.task][row.block];
-            if (block.core_id != core || !block.thread_num || block.thread_num > WSE_PE_PER_CORE) return false;
-            uint32_t occupied = 0;
-            for (uint32_t thread = 0; thread < block.thread_num; ++thread) {
-                const uint32_t pe = block.thread_pes[thread];
-                if (pe >= WSE_PE_PER_CORE || (occupied & (1u << pe))) return false;
-                occupied |= 1u << pe;
-                queues[pe].push_back(index);
-            }
-        }
-        for (const auto &queue : queues) {
-            if (queue.size() > UINT32_MAX - calendar.rows.size()) return false;
-            calendar.rows.insert(calendar.rows.end(), queue.begin(), queue.end());
-            calendar.indices.push_back(calendar.rows.size());
+            if (block.core_id != core || task.block_cores[row.block] != core) return false;
+            if (!valid_kernel_mode(task.mode) || !valid_block_placement(block, task.mode)) return false;
+            auto &blocks = seen[row.task];
+            if (blocks.empty()) blocks.assign(task.block_cores.size(), 0);
+            if (blocks[row.block]) return false;
+            blocks[row.block] = 1;
+            first_tick[row.task] = std::min(first_tick[row.task], row.tick);
+            if (row.tick == UINT32_MAX) return false;
+            finish_tick[row.task] = std::max(finish_tick[row.task], row.tick + 1);
         }
     }
-    out = std::move(calendar);
+    for (uint32_t id = 0; id < tasks.size(); ++id) {
+        const auto &task = tasks[id];
+        if (placements[id].size() != task.block_cores.size()) return false;
+        uint32_t ready = 0;
+        for (uint32_t producer : task.waits) {
+            if (producer >= id) return false;
+            ready = std::max(ready, finish_tick[producer]);
+        }
+        if (task.block_cores.empty()) {
+            if (task.sync_start || task.mode != WseKernelMode::MULTI_THREAD) return false;
+            // Rowless controls forward readiness without consuming a tick.
+            finish_tick[id] = ready;
+            continue;
+        }
+        if (seen[id].size() != task.block_cores.size()) return false;
+        for (uint8_t flag : seen[id])
+            if (!flag) return false;
+        if (first_tick[id] < ready) return false;
+        if (!task.sync_start) continue;
+        if (task.mode != WseKernelMode::MULTI_THREAD || task.block_cores.size() < 2) return false;
+        if (finish_tick[id] != first_tick[id] + 1) return false;
+        auto cores_used = task.block_cores;
+        std::sort(cores_used.begin(), cores_used.end());
+        if (std::adjacent_find(cores_used.begin(), cores_used.end()) != cores_used.end()) return false;
+    }
     return true;
 }
 

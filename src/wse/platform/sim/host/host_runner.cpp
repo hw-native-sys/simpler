@@ -39,6 +39,7 @@
 #include "chip_callable_layout.h"
 #include "common/host_api.h"
 #include "cpu_sim_context.h"
+#include "host_build_graph/common/kernel_mode.h"
 #include "host/raii_scope_guard.h"
 #include "task_args.h"
 
@@ -769,7 +770,7 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
     // it and the guard that owns it. Filling these below allocates nothing.
     std::vector<uint64_t> object_table(table_len, 0);
     std::vector<uint64_t> entry_table;
-    if (want_entry_table) entry_table.assign(table_len, 0);
+    if (want_entry_table) entry_table.assign(wse::callable_entry_words(table_len), 0);
     std::vector<void *> dlopen_handles;
     dlopen_handles.reserve(callable->child_count());
     bool published = false;
@@ -788,7 +789,6 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
     });
     copy_chip_callable_image(callable, layout.total_size, scratch);
 
-    // Resolve each child's native PE entry before publishing the callable.
     for (int32_t i = 0; i < callable->child_count(); ++i) {
         const uint32_t off = callable->child_offset(i);
         auto *child_in_scratch = reinterpret_cast<CoreCallable *>(scratch + layout.header_size + off);
@@ -843,10 +843,21 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
 
         using Kernel = void (*)(int64_t *);
         auto body = reinterpret_cast<Kernel>(image_symbol("kernel_entry"));
+        const auto mode_query = reinterpret_cast<uint32_t (*)()>(image_symbol("wse_kernel_mode"));
+        const auto mode = mode_query ? static_cast<WseKernelMode>(mode_query()) : WseKernelMode::MULTI_THREAD;
+        if (!wse::valid_kernel_mode(mode)) {
+            LOG_ERROR("Child kernel #%d declares invalid WSE mode %u", i, static_cast<unsigned>(mode));
+            return 0;
+        }
+        if (want_entry_table)
+            wse::kernel_modes(entry_table.data(), table_len)[callable->child_func_id(i)] = static_cast<uint32_t>(mode);
         auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_linx_bind_kernel"));
-        auto func = body && bind ? bind(body) : nullptr;
+        auto func = mode == WseKernelMode::SINGLE_THREAD ? body : (body && bind ? bind(body) : nullptr);
         if (!func) {
-            LOG_ERROR("Child kernel #%d requires wse_linx_bind_kernel and kernel_entry for wsesim", i);
+            LOG_ERROR(
+                "Child kernel #%d lacks its %s entry or kernel body; rebuild it for wsesim", i,
+                wse_kernel_mode_name(mode)
+            );
             return 0;
         }
 

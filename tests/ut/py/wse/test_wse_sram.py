@@ -9,6 +9,7 @@
 """Fixed memory configuration, window ownership and access boundaries."""
 
 import json
+import mmap
 import subprocess
 import sys
 import textwrap
@@ -93,20 +94,21 @@ int main() {
     subprocess.run([str(binary)], check=True, timeout=20)
 
 
-@pytest.mark.parametrize("global_bytes", [0, 4097])
+@pytest.mark.parametrize("global_bytes", [0, mmap.PAGESIZE + 1])
 def test_sram_native_contracts(tmp_path, global_bytes):
     compiler = KernelCompiler("wsesim")
     root = compiler.project_root
     cores = 40
-    capacities = ",".join(str(v) for v in [16384, 32768] + [16384] * 38)
-    reserves = ",".join(str(v) for v in [4096, 8192] + [4096] * 38)
+    # Each shared region must start on a host page, including on 16 KiB systems.
+    capacities = ",".join(str(v * mmap.PAGESIZE) for v in [4, 8] + [4] * 38)
+    reserves = ",".join(str(v * mmap.PAGESIZE) for v in [1, 2] + [1] * 38)
     (tmp_path / "hardware_defaults.h").write_text(
         "#pragma once\n#include <cstdint>\nnamespace wse {\n"
         f"constexpr unsigned DEFAULT_CORES = {cores};\n"
         "constexpr unsigned DEFAULT_PES = 4;\n"
         "constexpr uint32_t DEVICES_PER_GM_DOMAIN = 3;\n"
-        "constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = 4096;\n"
-        "constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = 4096;\n"
+        f"constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = {mmap.PAGESIZE};\n"
+        f"constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = {mmap.PAGESIZE};\n"
         f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL;\n"
         f"constexpr uint64_t DEFAULT_CAPACITIES[] = {{{capacities}}};\n"
         f"constexpr uint64_t DEFAULT_RESERVES[] = {{{reserves}}};\n}}\n"
@@ -208,18 +210,19 @@ int main(int argc, char **argv) {
     assert(storage.global_memory_backing().domain_id==2);
     const auto regions=storage.regions();
     assert(regions.size()==40);
-    assert(regions[1].base==regions[0].base+16384);
-    assert(regions[2].base==regions[1].base+32768);
-    assert(regions[0].runtime_base==regions[0].base+12288);
-    assert(regions[1].runtime_base==regions[1].base+24576);
-    assert(storage.committed_bytes()==41*16384+wse::DEFAULT_GLOBAL_MEMORY_BYTES+wse::DEFAULT_KERNEL_SYNC_BYTES+wse::DEFAULT_CALENDAR_SYNC_BYTES);
+    const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    assert(regions[1].base==regions[0].base+4*page);
+    assert(regions[2].base==regions[1].base+8*page);
+    assert(regions[0].runtime_base==regions[0].base+3*page);
+    assert(regions[1].runtime_base==regions[1].base+6*page);
+    assert(storage.committed_bytes()==41*4*page+wse::DEFAULT_GLOBAL_MEMORY_BYTES+2*page);
     const auto local=storage.window(0);
-    assert(local.base==regions[0].base && local.bytes==12288);
+    assert(local.base==regions[0].base && local.bytes==3*page);
     storage.check_application(local.base+local.bytes-1,1);
     rejected([&]{storage.check_application(local.base+local.bytes-1,2);});
     rejected([&]{storage.check_application(regions[0].runtime_base,1);});
     const auto chip=storage.sync_region();
-    assert(chip.capacity==8192 && chip.runtime_base==chip.base+4096 && chip.reserve==4096);
+    assert(chip.capacity==2*page && chip.runtime_base==chip.base+page && chip.reserve==page);
     rejected([&]{storage.window(-2);});
     rejected([&]{storage.check_application(chip.base,1);});
     rejected([&]{storage.check_application(chip.runtime_base,1);});
@@ -233,15 +236,15 @@ int main(int argc, char **argv) {
         assert(!global.base);
     }
     auto *data=reinterpret_cast<unsigned char *>(local.base);
-    std::memset(data,37,12288);
-    std::memset(reinterpret_cast<void *>(regions[1].base),19,24576);
+    std::memset(data,37,3*page);
+    std::memset(reinterpret_cast<void *>(regions[1].base),19,6*page);
     storage.initialize(6);
     assert(storage.window(0).base==local.base && data[0]==37);
     auto allocations=storage.allocations();
-    assert(allocations.size()==40 && allocations[1].owner==1 && allocations[1].bytes==24576);
+    assert(allocations.size()==40 && allocations[1].owner==1 && allocations[1].bytes==6*page);
     storage.set_runtime_used(std::vector<uint64_t>(40,2048));
     rejected([&]{storage.set_runtime_used({257,0});});
-    auto excess=std::vector<uint64_t>(40,2048);excess[0]=4097;
+    auto excess=std::vector<uint64_t>(40,2048);excess[0]=page+1;
     rejected([&]{storage.set_runtime_used(excess);});
     assert(storage.info(0)[6]==2048);
     storage.reset_runtime_used();assert(storage.info(0)[6]==0);
@@ -253,9 +256,10 @@ int main(int argc, char **argv) {
 }
 """)
     binary = tmp_path / "contract"
+    host_cxx = ["clang++", "-Wno-c++11-narrowing"] if sys.platform == "darwin" else [compiler.gxx15.cxx_path]
     subprocess.run(
         [
-            compiler.gxx15.cxx_path,
+            *host_cxx,
             "-std=c++17",
             "-O2",
             "-pthread",

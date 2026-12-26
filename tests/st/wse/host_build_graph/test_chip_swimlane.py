@@ -41,6 +41,7 @@ def read_swimlane(path, level):
     capture = path / "chip_swimlane_records.json"
     records = json.loads(capture.read_text())
     assert records["chip_swimlane_level"] == level
+    assert records["metadata"]["wse_swimlane_version"] == 3
     assert records["metadata"]["pe_start_ns"] == calendar["pe_start_ns"] == header["pe_start_ns"]
     assert [task["waits"] for task in sorted(records["tasks"], key=lambda task: task["task_id"])] == calendar["waits"]
 
@@ -64,10 +65,14 @@ def read_swimlane(path, level):
             for (name, process, tid), args in metadata.items()
             if name == "thread_name" and process == pid and args["name"] != "WSE Host"
         )
-        assert len(lanes) == cores * pes
-        for index, (order, tid, label) in enumerate(lanes):
-            core, pe = divmod(index, pes)
-            assert order == index and label == f"Core {core} / PE {pe}"
+        # These tasks only execute on PEs. Executors are still needed for scheduling and detail.
+        slots = list(range(pes)) if pid == 1 else [None, *range(pes)]
+        assert len(lanes) == cores * len(slots)
+        assert len({order for order, _, _ in lanes}) == len(lanes)
+        for index, (_, tid, label) in enumerate(lanes):
+            core, slot = divmod(index, len(slots))
+            pe = slots[slot]
+            assert label == (f"Core {core} / Executor" if pe is None else f"Core {core} / PE {pe}")
             physical[pid, tid] = (core, pe)
 
     rows = sorted(records["pe_records"], key=lambda r: r["seq"])
@@ -80,7 +85,6 @@ def read_swimlane(path, level):
             row["task_id"],
             row["monotonic_ns"],
         )
-    assert not any(r["kind"] in {"PE_ARRIVE", "SYNC_RELEASE"} for r in rows)
     sync_by_seq = {r["seq"]: r for r in records.get("calendar_sync", [])}
     kernels, sources, destinations = [], {}, {}
     for event in trace:
@@ -118,9 +122,8 @@ def read_swimlane(path, level):
         else:
             assert event["cat"] == "wse.scheduler" and event["pid"] == 2
     if level >= 2:
-        # Each executed row has one kernel slice on both levels and retires on its own PE.
-        worker_tasks = {e["args"]["task"] for e in trace if e.get("cat") == "wse.kernel"}
-        assert not any(e["name"] == "Dependency published" and e["args"]["task"] in worker_tasks for e in trace)
+        # A PE reports its return; only the executor can retire the row and publish dependencies.
+        assert all(row["pe_id"] is None for row in rows if row["kind"] in {"TASK_DONE", "ROW_RETIRED"})
         running = [e for e in trace if e["name"] == "Kernel running"]
         ended = {e["args"]["end_seq"] for e in trace if e.get("cat") == "wse.kernel"}
         assert sorted(e["args"]["end_seq"] for e in running) == sorted(ended)
@@ -130,7 +133,7 @@ def read_swimlane(path, level):
             start = by_seq[event["args"]["seq"]]
             end = by_seq[event["args"]["end_seq"]]
             kinds = (
-                ("KERNEL_BEGIN", "KERNEL_END") if event["name"] == "Kernel running" else ("KERNEL_END", "ROW_RETIRED")
+                ("KERNEL_BEGIN", "KERNEL_END") if event["name"] == "Kernel running" else ("KERNEL_END", "WORKER_RETURN")
             )
             assert (start["kind"], end["kind"]) == kinds
             assert all(start[k] == end[k] for k in ("task_id", "block_idx", "core_id", "pe_id"))
@@ -140,10 +143,12 @@ def read_swimlane(path, level):
     edges = {(sources[flow], destinations[flow]) for flow in sources}
     assert len(edges) == len(sources)
     assert all(by_seq[start]["monotonic_ns"] <= by_seq[end]["monotonic_ns"] for start, end in edges)
-    for core, queues in enumerate(calendar["pes"]):
-        for pe, queue in enumerate(queues):
+    for core, queue in enumerate(calendar["cores"]):
+        for pe in range(pes):
             starts = [r for r in kernels if r["core_id"] == core and r["pe_id"] == pe]
-            assert [(r["task_id"], r["block_idx"]) for r in starts] == [(r["task"], r["block"]) for r in queue]
+            assert [(r["task_id"], r["block_idx"]) for r in starts] == [
+                (r["task"], r["block"]) for r in queue if pe in r["thread_pes"]
+            ]
     return rows, edges
 
 
@@ -153,7 +158,7 @@ def read_swimlane(path, level):
 def test_group_swimlane(tmp_path, worker, st_platform, sync):
     handle = worker.register(build(st_platform))
     gate = load_gate(
-        tmp_path, "wse_sync_swimlane_probe" if sync else "wse_independent_swimlane_probe", 0 if sync else 0b11010
+        tmp_path, "wse_sync_swimlane_probe" if sync else "wse_independent_swimlane_probe", 0 if sync else 0b11000
     )
     args, buffers = task_args(worker, sync, 2, 6, 3)
     config = CallConfig()
@@ -179,14 +184,15 @@ def test_group_swimlane(tmp_path, worker, st_platform, sync):
     calendar = json.loads((tmp_path / "calendar.json").read_text())
     sync_words = json.loads((tmp_path / "wse_sram.json").read_text())["sync_memory"]["words"]
     assert calendar["sync_words"] == sync_words
-    assert all(w["role"] in {"completion", "block_join"} for w in sync_words)
-    assert all(r["role"] in {"completion", "block_join", "predecessor"} for r in capture["calendar_sync"])
-    start_rows = [row for core in calendar["pes"] for lane in core for row in lane if row["task"] == 1]
-    assert len(start_rows) == 4 and all(row["sync_start"] == sync for row in start_rows)
+    assert all(w["role"] == "completion" for w in sync_words)
+    assert all(r["role"] in {"completion", "predecessor"} and r["pe_id"] is None for r in capture["calendar_sync"])
+    start_rows = [row for core in calendar["cores"] for row in core if row["task"] == 1]
+    assert len(start_rows) == 2 and all(row["sync_start"] == sync and row["thread_pes"] == [2, 3] for row in start_rows)
     inputs = [e for e in members if e["kind"] == "INPUTS_READY"]
     releases = [e for e in members if e["kind"] == "GROUP_START_READY"]
     ready = [e for e in members if e["kind"] == "READY"]
-    assert len(ready) == 4 and len([e for e in members if e["kind"] == "ROW_BEGIN"]) == 4
+    assert len([e for e in members if e["kind"] == "ROW_BEGIN"]) == 2
+    assert len(ready) == (4 if sync else 2)
     if sync:
         assert sorted((e["core_id"], e["block_idx"], e["pe_id"]) for e in inputs) == participants
         (late_input,) = [e for e in inputs if (e["core_id"], e["pe_id"]) == delayed]
@@ -200,7 +206,7 @@ def test_group_swimlane(tmp_path, worker, st_platform, sync):
     else:
         assert not inputs and not releases
         for start in starts:
-            assert (start["seq"] > busy_end["seq"]) == ((start["core_id"], start["pe_id"]) == delayed)
+            assert (start["seq"] > busy_end["seq"]) == (start["core_id"] == delayed[0])
 
 
 @pytest.mark.parametrize(
@@ -220,7 +226,8 @@ def test_group_predecessor_flows(tmp_path, worker, st_platform, sync):
     (producer,) = [e for e in events if e["task_id"] == 0 and e["kind"] == "TASK_DONE"]
     group = [e for e in events if e["task_id"] == 1]
     destinations = [e for e in group if e["kind"] == ("INPUTS_READY" if sync else "READY")]
-    assert sorted((e["core_id"], e["pe_id"]) for e in destinations) == [(2, 2), (2, 3), (6, 2), (6, 3)]
+    expected = [(2, 2), (2, 3), (6, 2), (6, 3)] if sync else [(2, None), (6, None)]
+    assert sorted((e["core_id"], e["pe_id"]) for e in destinations) == expected
     group_seqs = {e["seq"] for e in group}
     assert {dst for src, dst in edges if src == producer["seq"] and dst in group_seqs} == {
         e["seq"] for e in destinations
