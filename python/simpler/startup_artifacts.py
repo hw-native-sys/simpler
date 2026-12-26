@@ -114,6 +114,13 @@ def _check_artifact_count(descriptions):
         raise ValueError("artifact count exceeds limit")
 
 
+def normalize_startup_artifacts(values) -> tuple[StartupArtifactSpec, ...]:
+    result = tuple(values)
+    if any(not isinstance(value, StartupArtifactSpec) for value in result):
+        raise TypeError("startup_artifacts entries must be StartupArtifactSpec instances")
+    return result
+
+
 def read_startup_artifacts(descriptions):
     """Read parent-local manifests into path-free byte descriptions for the startup gate."""
     _check_artifact_count(descriptions)
@@ -430,3 +437,14 @@ def activate_startup_artifacts(installed):
             _FINDER.bindings[prefix] = (artifact.digest, root, artifact.entries)
         if _FINDER.bindings and _FINDER not in sys.meta_path:
             sys.meta_path.insert(0, _FINDER)
+
+
+def _install_node_artifacts(descriptions) -> None:
+    _check_artifact_count(descriptions)
+    cache = Path(os.environ.get("SIMPLER_STARTUP_ARTIFACT_CACHE", "~/.cache/simpler/startup_artifacts")).expanduser()
+    for description in descriptions:
+        try:
+            activate_startup_artifacts(install_startup_artifacts([description], cache))
+        except Exception as exc:
+            digest = description.get("sha256", "unknown") if isinstance(description, dict) else "unknown"
+            raise RuntimeError(f"artifact {digest}: {type(exc).__name__}: {exc}") from exc

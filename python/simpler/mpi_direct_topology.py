@@ -101,13 +101,8 @@ def mpi_deployment(plan: WorkerPlan) -> dict[str, Any]:
             {**record, "rank": ranks[node], "parent_rank": ranks[parent]} for parent, node, record in ordered
         ],
     }
-    hook = settings.get("startup_hook")
-    artifacts = settings.get("startup_artifacts", ())
-    if hook or artifacts:
-        deployment["scheduler_startup"] = {
-            "startup_hook": hook.to_manifest() if hook else None,
-            "startup_artifacts": [artifact.to_manifest() for artifact in artifacts],
-        }
+    if artifacts := settings.get("startup_artifacts"):
+        deployment["startup_artifacts"] = [artifact.to_manifest() for artifact in artifacts]
     return deployment
 
 

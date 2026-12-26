@@ -163,7 +163,7 @@ Entering the block leaves startup explicit. `init()` waits for the whole tree an
 | Standalone L2 | Runs in process. Only `transport="auto"` applies. |
 | Single host, L3 to L6 | `"mailbox"` uses local child processes. `"mpi"` uses [Direct MPI](direct-mpi.md) on supported platforms. |
 | Single host, `"auto"` | On Linux, an A2/A3 L3 with devices defaults to MPI for either supported runtime. A CPU-only L3 uses that default when the A2/A3 platform is explicit. Other local trees use Mailbox. |
-| Multiple hosts, MPI preparation or `mpi_python_executable` | Requires Direct MPI for the entire tree. `"auto"` selects it. |
+| Multiple hosts, nonempty `startup_artifacts` or `mpi_python_executable` | Requires Direct MPI for the entire tree. `"auto"` selects it. |
 
 Set options once on the root. The defaults are `platform="a2a3"`, `runtime="tensormap_and_ringbuffer"`, `transport="auto"`, `startup_timeout_s=120` and `session_timeout_s=30`. The session timeout applies to MPI. The platform supplies the default `comm_profile`, which Direct MPI requires. Schedulers inherit `heap_ring_size` and `py_control_timeout_s` from the root. Chip startup inherits `collect_across_runs`, `disable_pgo` for A5 host-built graphs, and the `runtime_env` passed to `init()`. Each owned onboard A2/A3 or A5 chip prepares its [SDMA workspace](comm-domain.md#sdma-workspace-and-peer-access).
 
@@ -187,7 +187,7 @@ time. Once a scheduler sends a registration to an MPI SubWorker, it waits up
 to `py_control_timeout_s` for the reply. A reply timeout would close the shared
 MPI channel needed for rollback.
 
-For Direct MPI, pass a sequence of `StartupArtifactSpec` objects from `simpler.startup_artifacts` as `startup_artifacts` and an optional `NodeStartupHook` from `simpler.startup_preparation` as `startup_hook`. Each non-root scheduler installs the archives before calling its hook once. The root, chips and SubWorkers skip preparation. A hook may return an object with a `close()` method to release its resources.
+For Direct MPI, `startup_artifacts` takes a sequence of `StartupArtifactSpec` objects from `simpler.startup_artifacts`. Only non-root schedulers install these [source archives](direct-mpi.md). The tree must contain at least one such scheduler.
 
 With Direct MPI, `worker.init()` starts an internal supervisor that launches all non-root ranks. The application keeps the root Worker and joins the merged communicator as rank 0. The supervisor coordinates startup and cleanup. The root resolves IDs, hosts, global device ranks, settings and routes once. Each rank receives its assigned subtree and prepares local resources within that session. Every non-root scheduler, chip and SubWorker occupies one rank.
 
@@ -209,10 +209,11 @@ cpu = worker.register(postprocess, kind="sub", level=2)
 In the L4 orchestration, add `chip` and `cpu` to a `TaskArgs` with
 `add_handle()` and submit `entry_l3` to the selected L3. Its importable
 `l3_orch` reads the handles with `args.handle(0)` and `args.handle(1)`
-and dispatches tasks to its own L2 and SubWorker. The startup hook prepares
-local resources. Its `task_scope` can expose them to the dispatched graph,
-and `close()` releases them. The orchestration keeps ownership of
-`orch.allocate_domain()` and can reuse a domain across runs.
+and dispatches tasks to its own L2 and SubWorker. The L3 can create a
+domain with `orch.allocate_domain(..., retain_after_run=True)`, reuse it
+across runs with `orch.get_domain(name)` and release it with
+`orch.release_domain(domain)`. The root orders conflicting accesses to
+shared buffers.
 
 ## Queue two requests on one L3
 

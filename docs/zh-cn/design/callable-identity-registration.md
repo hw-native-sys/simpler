@@ -12,6 +12,8 @@ scope.unregister(handle)
 
 `child()` 接受直属子节点的名称或拓扑节点。返回的引用可以查询 `topology`、注册、注销，也可以继续调用 `child()` 访问下级。重复访问同一路径对应同一注册位置。根 Worker 统一管理整棵树的启动、运行和关闭。
 
+只有应用进程能通过根 Worker 及其引用管理程序。例如，独立启动的 L3 可以注册并运行自己的编排。嵌入 L4 后，应用通过 `l4.child("l3_a").register(...)` 为该 L3 注册编排，由 L4 发起运行。在 L3 执行进程中，对该节点调用 `register()`、`unregister()`、`run()` 或 `submit()` 会抛出 `RuntimeError`。通过 `fork` 继承的根 Worker 和注册引用也受此限制。L3 执行父节点下发的编排时，仍可通过 `orch` 向直属子节点派发任务。
+
 ```python
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import TaskArgs

@@ -9,7 +9,6 @@
 # ruff: noqa: PLC0415 -- bootstrap tests import optional native dependencies at point of use
 import socket
 import struct
-import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -23,7 +22,6 @@ from simpler import mpi_direct_runtime as runtime
 from simpler import mpi_direct_supervisor as supervisor
 from simpler._worker_tree import resolve_launch_plan
 from simpler.mpi_direct_topology import MpiDirectTopology, mpi_deployment
-from simpler.startup_preparation import NodeStartupHook
 
 
 def topology(*, single=False):
@@ -108,27 +106,10 @@ def test_registration_obeys_startup_deadline(monkeypatch, kind, expiry, prepared
     assert not worker._uncertain_hashids
 
 
-def test_startup_hook_snapshots_nested_parameters():
-    devices = [1, 2]
-    hook = NodeStartupHook("app:Factory.prepare", {"devices": devices})
-    devices.append(3)
-    hook.to_manifest()["parameters"]["devices"].clear()
-    assert hook.to_manifest() == {"import_path": "app:Factory.prepare", "parameters": {"devices": [1, 2]}}
-
-
-@pytest.mark.parametrize(
-    "target, parameters",
-    [("app", {}), ("app:<locals>.f", {}), ("app:prepare", []), ("app:prepare", {"values": [float("inf")]})],
-)
-def test_startup_hook_rejects_invalid_import_or_json(target, parameters):
-    with pytest.raises(ValueError, match="import_path|JSON"):
-        NodeStartupHook(target, parameters)
-
-
 def test_bootstrap_stream_transfers_bytes_larger_than_gate():
     from simpler.mpi_direct_bootstrap import encode_startup, receive_startup, send_startup
 
-    record = {"startup_artifacts": [{"payload": bytes(range(256)) * 2048}], "parameters": {"x": 1}}
+    record = {"startup_artifacts": [{"payload": bytes(range(256)) * 2048}]}
     payload = encode_startup(record)
     left, right = socket.socketpair()
     with left, right:
@@ -148,17 +129,17 @@ def test_bootstrap_stream_transfers_bytes_larger_than_gate():
 
 
 def test_direct_startup_checks_artifact_count_before_encoding_and_installing(monkeypatch):
-    from simpler import startup_preparation
+    from simpler import startup_artifacts
     from simpler.mpi_direct_bootstrap import encode_startup
     from simpler.startup_artifacts import MAX_ARTIFACTS
 
     descriptions = [{}] * (MAX_ARTIFACTS + 1)
     install = Mock()
-    monkeypatch.setattr(startup_preparation, "install_startup_artifacts", install)
+    monkeypatch.setattr(startup_artifacts, "install_startup_artifacts", install)
     with pytest.raises(ValueError, match="artifact count exceeds limit"):
         encode_startup({"startup_artifacts": descriptions})
     with pytest.raises(ValueError, match="artifact count exceeds limit"):
-        startup_preparation._install_node_artifacts(descriptions)
+        startup_artifacts._install_node_artifacts(descriptions)
     install.assert_not_called()
 
 
@@ -182,44 +163,6 @@ def test_bootstrap_rejects_hash_mismatch():
             receive_startup(right, time.monotonic() + 1)
 
 
-def test_executor_bootstrap_stages_before_init(monkeypatch):
-    from simpler import startup_preparation
-
-    events = []
-    worker = SimpleNamespace(init=Mock())
-    monkeypatch.setattr(
-        startup_preparation, "_install_node_artifacts", lambda x: events.append("artifacts") or {"abc": "root"}
-    )
-
-    def hook(desc, context):
-        events.append("hook")
-        assert context.rank == 0
-        assert context.artifact_roots == {"abc": "root"}
-        assert context.inner_worker is worker
-        return "state"
-
-    monkeypatch.setattr(startup_preparation, "_invoke_node_hook", hook)
-    state = [None]
-    runtime._prepare_executor(worker, topology().executors[0], {}, state)
-    assert state[0] == "state"
-    assert events == ["artifacts", "hook"]
-    worker.init.assert_not_called()
-
-
-@pytest.mark.parametrize("drained", [False, True])
-def test_hook_close_requires_proven_worker_drain(monkeypatch, drained):
-    events = []
-    worker = SimpleNamespace(close=lambda: events.append("worker"), _has_live_resources=lambda: not drained)
-    hook = SimpleNamespace(close=lambda: events.append("hook"))
-    if drained:
-        runtime._close_executor_resources(worker, hook)
-        assert events == ["worker", "hook"]
-    else:
-        with pytest.raises(RuntimeError, match="unconfirmed"):
-            runtime._close_executor_resources(worker, hook)
-        assert events == ["worker"]
-
-
 def test_authenticated_gate_serves_record_then_waits_for_ready():
     from concurrent.futures import ThreadPoolExecutor
 
@@ -239,7 +182,7 @@ def test_authenticated_gate_serves_record_then_waits_for_ready():
             "secret",
             listener,
             Mock(poll=lambda: None),
-            {1: encode_startup({"parameters": {"hello": "world"}})},
+            {1: encode_startup({"startup_artifacts": [{"payload": b"archive"}]})},
             control=control,
             identity={},
         )
@@ -247,7 +190,7 @@ def test_authenticated_gate_serves_record_then_waits_for_ready():
         with socket.create_connection(address) as peer:
             _gate_send(peer, {"token": "secret", "rank": 1, "state": "bootstrap"})
             assert _gate_recv(peer, deadline)["state"] == "bootstrap"
-            assert receive_startup(peer, deadline) == {"parameters": {"hello": "world"}}
+            assert receive_startup(peer, deadline) == {"startup_artifacts": [{"payload": b"archive"}]}
         peers = [sockets.enter_context(socket.create_connection(address)) for _ in topo.executors]
         for rank, peer in enumerate(peers, start=1):
             _gate_send(peer, {"token": "secret", "rank": rank, "state": "ready"})
@@ -259,47 +202,6 @@ def test_authenticated_gate_serves_record_then_waits_for_ready():
         for peer in peers:
             assert _gate_recv(peer, deadline)["state"] == "initialize_l2"
         gate.result(timeout=5)
-
-
-def test_executor_forwards_hook_completion(monkeypatch):
-    captured = {}
-    callback = Mock()
-    hook = SimpleNamespace(task_completed=callback, close=Mock())
-    worker = SimpleNamespace(close=Mock(), _has_live_resources=lambda: False)
-
-    def loop(*args, **kwargs):
-        captured["kwargs"] = kwargs
-
-    monkeypatch.setitem(sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=loop))
-    monkeypatch.setattr(runtime, "_ExecutorChannel", Mock(return_value=SimpleNamespace(close=Mock())))
-    assert runtime._run_executor(None, None, topology(), 1, topology().executors[0], worker, hook_state=hook) == 0
-    assert captured["kwargs"]["task_completed"] == callback
-    hook.close.assert_called_once()
-
-
-@pytest.mark.parametrize("raises_on_read", [False, True])
-def test_invalid_completion_retains_hook_for_ordered_cleanup(monkeypatch, raises_on_read):
-    events = []
-
-    class HookState:
-        @property
-        def task_completed(self):
-            if raises_on_read:
-                raise RuntimeError("task_completed property failure")
-            return 42
-
-        def close(self):
-            events.append("hook")
-
-    monkeypatch.setitem(sys.modules, "test_hook", SimpleNamespace(hook=lambda _: HookState()))
-    worker = SimpleNamespace(init=Mock(), close=lambda: events.append("worker"), _has_live_resources=lambda: False)
-    state = [None]
-    record = {"startup_hook": {"import_path": "test_hook:hook", "parameters": {}}}
-    with pytest.raises((TypeError, RuntimeError), match="task_completed"):
-        runtime._prepare_executor(worker, topology().executors[0], record, state)
-    worker.init.assert_not_called()
-    runtime._close_executor_resources(worker, state[0])
-    assert events == ["worker", "hook"]
 
 
 @pytest.mark.parametrize("mode", ["ready", "late", "no_ack"])
@@ -332,10 +234,10 @@ def test_rank_failure_waits_for_peer_cleanup(mode):
             return peer
 
         ready = connect(2, "ready") if mode != "late" else None
-        failed = connect(1, "failed", "hook failure")
+        failed = connect(1, "failed", "artifact failure")
         response = _gate_recv(failed, deadline)
         assert response["state"] == "failed"
-        assert "rank 1" in response["error"] and "hook failure" in response["error"]
+        assert "rank 1" in response["error"] and "artifact failure" in response["error"]
         _gate_send(failed, {"token": "secret", "state": "cleaned"})
         assert thread.is_alive()
         if ready is None:
@@ -346,27 +248,7 @@ def test_rank_failure_waits_for_peer_cleanup(mode):
             _gate_send(ready, {"token": "secret", "state": "cleaned"})
         thread.join(2)
     assert not thread.is_alive()
-    assert len(errors) == 1 and "hook failure" in str(errors[0])
-
-
-def test_executor_failstops_when_hook_storage_is_still_live(monkeypatch):
-    import sys
-
-    worker = SimpleNamespace(close=Mock(), _has_live_resources=lambda: True)
-    hook = SimpleNamespace(close=Mock())
-    monkeypatch.setitem(
-        sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=lambda *a, **k: None)
-    )
-    monkeypatch.setattr(runtime, "_ExecutorChannel", Mock(return_value=SimpleNamespace(close=Mock())))
-
-    def exit_rank(code):
-        raise SystemExit(code)
-
-    monkeypatch.setattr(runtime.os, "_exit", exit_rank)
-    with pytest.raises(SystemExit) as error:
-        runtime._run_executor(None, None, topology(), 1, topology().executors[0], worker, hook_state=hook)
-    assert error.value.code == 124
-    hook.close.assert_not_called()
+    assert len(errors) == 1 and "artifact failure" in str(errors[0])
 
 
 @pytest.mark.parametrize("after_port", [False, True])

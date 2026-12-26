@@ -23,8 +23,7 @@ from simpler.comm_domain import CommDomainRef
 from simpler.global_comm_domain import GlobalDomainPhase, decode_domain_command
 from simpler.mpi_direct_cleanup import _decode_cleanup_report
 from simpler.remote_l3_protocol import ControlName
-from simpler.startup_preparation import NodeStartupHook
-from simpler.task_interface import CallConfig, CommBufferSpec, CommDomainHandle, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 
 from examples.workers.l4.global_tload_mixed_l3.main import (
     COUNT,
@@ -50,35 +49,6 @@ from .prepare import RUNTIME, host_cases, prepare, prepared_cases
 _SCENE_MODULE = "examples.workers.l4.vector_add_mpi_direct_l3.test_vector_add_mpi_direct_l3"
 
 
-class _CoexistingDomains:
-    owned: CommDomainHandle | None = None
-
-    @contextmanager
-    def task_scope(self, args):
-        action = args.scalar(4)
-        if action == 2:
-            assert self.owned is not None
-            self.owned.release()
-            assert self.owned.freed
-            self.owned = None
-        if action in (3, 4):
-            assert self.owned is not None
-        yield
-
-    def close(self):
-        if self.owned is not None:
-            self.owned.release()
-            self.owned = None
-
-
-# Each MPI executor imports its own module. Only the first L3 owns a second domain.
-_domains = _CoexistingDomains()
-
-
-def _coexisting_domain_hook(context):
-    return _domains if context.rank == 0 else None
-
-
 def _tload_buffers():
     return tuple(CommBufferSpec(name, "float32", COUNT, COUNT * 4) for name in ("input", "result"))
 
@@ -87,16 +57,19 @@ def _cross_l3_bound_tload(orch, args, cfg):
     ref = CommDomainRef(args.scalar(2).to_bytes(8, "little"), args.scalar(0), args.scalar(3))
     action = args.scalar(4)
     if action == 1:
-        _domains.owned = orch.allocate_domain(
+        owned = orch.allocate_domain(
             name="owned-l3",
             members=(0,),
             window_size=1024 * 1024,
             buffers=_tload_buffers(),
             retain_after_run=True,
         )
-        assert _domains.owned is not None and _domains.owned.domain_id == ref.domain_id
+        assert owned.domain_id == ref.domain_id
         return
     if action == 2:
+        owned = orch.get_domain("owned-l3")
+        orch.release_domain(owned)
+        assert owned.released
         return
     domain = orch.get_domain("owned-l3" if action in (3, 4) else ref)
     if args.scalar_count() > 5:
@@ -374,7 +347,6 @@ def test_direct_mpi_cross_l3_global_domain(st_platform, st_device_ids, require_m
         transport="mpi",
         startup_timeout_s=50,
         session_timeout_s=20,
-        startup_hook=NodeStartupHook(f"{_SCENE_MODULE}:_coexisting_domain_hook"),
     ) as worker:
         launch = worker._owned_mpi_launch
         _exercise_cross_l3_domain(worker, st_platform)

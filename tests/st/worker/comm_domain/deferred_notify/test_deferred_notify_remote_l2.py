@@ -10,13 +10,11 @@
 
 import json
 import time
-from contextlib import contextmanager
 
 import pytest
 import torch
 from simpler import Worker, WorkerSpec
 from simpler.remote_l3_protocol import ControlName
-from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, GroupTaskArgs, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestLevel, scene_level
@@ -49,7 +47,7 @@ def test_deferred_notify_local_and_remote_l2(
     require_mpi(native=True, default_mpich=True)
     worker = _network_worker(st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, network1_mpi)
     try:
-        _run_deferred_notify(worker, list(range(local_scene.NRANKS)), st_platform)
+        _run_deferred_notify(worker, st_platform)
     finally:
         worker.close()
 
@@ -233,155 +231,100 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd,
     print(f"Peer cancellation retired the run in {elapsed:.3f}s; domain release confirmed={not reclamation_unknown}")
 
 
-def _run_deferred_notify(worker, targets, platform):
-    scene = local_scene.TestDeferredNotifyDemo()
-    chip = scene._compile_l3_callables(platform)["deferred_notify"]  # noqa: SLF001
-    handle = worker.register(chip)
-    worker.init()
-    request = _DeferredNotify(worker, targets)
-    request.prepare()
-    worker.run(worker.register(request.allocate, kind="orch"))
-    try:
-        worker.run(worker.register(lambda orch, _, cfg: request.exchange(orch, cfg, handle), kind="orch"))
-        worker.run(worker.register(request.verify, kind="orch"))
-    finally:
-        request.release()
-
-
-class _DeferredNotify:
-    def __init__(self, worker, targets):
-        self.worker = worker
-        self.targets = targets
-
-    def prepare(self, request_id=0):
-        scene = local_scene.TestDeferredNotifyDemo()
-        self.expected = scene.generate_args({})
-        # Vary each request so a stale result from the retained window fails verification.
+def _prepare_exchange(worker, scene, chip, *, use_template=False):
+    expected = scene.generate_args({})
+    # The second exchange must not pass with stale results from the retained window.
+    if use_template:
         for rank in range(local_scene.NRANKS):
-            getattr(self.expected, f"partial_{rank}").add_(request_id * local_scene.NRANKS)
-        scene.compute_golden(self.expected, {})
-        self.host_partial = self.expected.partial_0.share_memory_()
-        self.host_result = torch.full_like(self.expected.result_1, -77).share_memory_()
-
-    def allocate(self, orch, _args, _cfg):
-        elements = local_scene.N
-        nbytes = elements * local_scene.DTYPE_NBYTES
-        buffers = [CommBufferSpec(name, "float32", elements, nbytes) for name in ("partial", "mailbox", "result")]
-        buffers.append(CommBufferSpec("notify_counter", "int32", 1, 64))
-        self.domain = orch.allocate_domain(
-            name="deferred-notify",
-            members=self.targets,
-            window_size=3 * nbytes + 64,
-            buffers=buffers,
-            retain_after_run=True,
-        )
-
-    def exchange(self, orch, cfg, handle, *, use_template=False):
-        elements = local_scene.N
-        domain = self.domain
-        tasks = []
-        for rank in range(local_scene.NRANKS):
-            orch.copy_to_domain(domain, rank, bytes(64), buffer="notify_counter")
-            member = domain.member(rank)
-            args = TaskArgs()
-            if rank == 0:
-                args.add_tensor(make_tensor_arg(self.worker, self.host_partial))
-            else:
-                partial = getattr(self.expected, f"partial_{rank}").numpy().tobytes()
-                orch.copy_to_domain(domain, rank, partial, buffer="partial")
-                args.add_tensor(member.buffers["partial"].tensor((elements,), DataType.FLOAT32))
-            args.add_tensor(member.buffers["mailbox"].tensor((elements,), DataType.FLOAT32), TensorArgType.INOUT)
-            result = (
-                member.buffers["result"].tensor((elements,), DataType.FLOAT32)
-                if rank == 0
-                else make_tensor_arg(self.worker, self.host_result)
-            )
-            args.add_tensor(result, TensorArgType.OUTPUT_EXISTING)
-            args.add_tensor(member.buffers["notify_counter"].tensor((1,), DataType.INT32))
-            if not use_template:
-                args.add_domain_context(domain, rank)
-            tasks.append(args)
-        if use_template:
-            template = GroupTaskArgs()
-            for index in range(tasks[0].tensor_count()):
-                template.add_tensor([task.tensor(index) for task in reversed(tasks)], tasks[0].tag(index))
-            template.add_domain_context(domain)
-            orch.submit_next_level_group(handle, template, cfg, workers=self.targets[::-1])
-        else:
-            orch.submit_next_level_group(handle, tasks, cfg, workers=self.targets)
-
-    def verify(self, orch, _args, _cfg):
-        data = orch.copy_from_domain(self.domain, 0, local_scene.N * local_scene.DTYPE_NBYTES, buffer="result")
-        device_result = torch.frombuffer(bytearray(data), dtype=torch.float32)
-        scene = local_scene.TestDeferredNotifyDemo
-        torch.testing.assert_close(device_result, self.expected.result_0, rtol=scene.RTOL, atol=scene.ATOL)
-        torch.testing.assert_close(self.host_result, self.expected.result_1, rtol=scene.RTOL, atol=scene.ATOL)
-
-    def release(self):
-        self.domain.release()
-        assert self.domain.freed
+            getattr(expected, f"partial_{rank}").add_(local_scene.NRANKS)
+    scene.compute_golden(expected, {})
+    result = torch.full_like(expected.result_1, -77).share_memory_()
+    task = TaskArgs()
+    task.add_tensor(make_tensor_arg(worker, expected.partial_0.share_memory_()))
+    task.add_tensor(make_tensor_arg(worker, expected.partial_1.share_memory_()))
+    task.add_tensor(make_tensor_arg(worker, result), TensorArgType.OUTPUT_EXISTING)
+    task.add_handle(chip)
+    task.add_scalar(int(use_template))
+    return task, result, expected
 
 
-_ALLOCATE, _EXCHANGE, _VERIFY = range(3)
+def _allocate_domain(orch):
+    elements = local_scene.N
+    nbytes = elements * local_scene.DTYPE_NBYTES
+    buffers = [CommBufferSpec(name, "float32", elements, nbytes) for name in ("partial", "mailbox", "result")]
+    buffers.append(CommBufferSpec("notify_counter", "int32", 1, 64))
+    return orch.allocate_domain(
+        name="deferred-notify",
+        members=[0, 1],
+        window_size=3 * nbytes + 64,
+        buffers=buffers,
+        retain_after_run=True,
+    )
 
 
-class _NestedDeferredNotify:
-    def __init__(self):
-        self.worker = None
-        self.request = None
-        self.phase = _ALLOCATE
-
-    @contextmanager
-    def task_scope(self, args):
-        phase, request_id = args.scalar(0), args.scalar(1)
-        assert phase == self.phase
-        if phase == _ALLOCATE:
-            assert self.request is None
-            self.request = _DeferredNotify(self.worker, [0, 1])
-            yield
-            self.phase = _EXCHANGE
-            return
-
-        # The phase order keeps the next exchange from overwriting unverified results.
-        assert self.request is not None
-        if phase == _EXCHANGE:
-            self.request_id = request_id
-            self.request.prepare(request_id)
-        else:
-            assert request_id == self.request_id
-        yield
-        if phase == _VERIFY:
-            if args.scalar(2):
-                self.request.release()
-                self.request = None
-            self.phase = _EXCHANGE
-        else:
-            self.phase = _VERIFY
-
-    def close(self):
-        self.request = None
-        self.worker = None
-
-
-# One hook and one task loop share the L3 executor's process-local state.
-_nested = _NestedDeferredNotify()
-
-
-def _nested_hook(context):
-    _nested.worker = context.inner_worker
-    return _nested
-
-
-def _nested_orchestration(orch, args, config):
-    request = _nested.request
-    assert request is not None
-    phase = args.scalar(0)
-    if phase == _ALLOCATE:
-        request.allocate(orch, args, config)
-    elif phase == _EXCHANGE:
-        request.exchange(orch, config, args.handle(0), use_template=bool(args.scalar(2)))
+def _submit_exchange(orch, task, cfg, domain):
+    use_template = task.scalar(0)
+    with orch.host_view(task.tensor(1)) as partial:
+        orch.copy_to_domain(domain, 1, bytes(partial), buffer="partial")
+    tasks = []
+    for rank in range(local_scene.NRANKS):
+        orch.copy_to_domain(domain, rank, bytes(64), buffer="notify_counter")
+        buffers = domain.member(rank).buffers
+        args = TaskArgs()
+        args.add_tensor(task.tensor(0) if rank == 0 else buffers["partial"].tensor((local_scene.N,), DataType.FLOAT32))
+        args.add_tensor(buffers["mailbox"].tensor((local_scene.N,), DataType.FLOAT32), TensorArgType.INOUT)
+        result = buffers["result"].tensor((local_scene.N,), DataType.FLOAT32) if rank == 0 else task.tensor(2)
+        args.add_tensor(result, TensorArgType.OUTPUT_EXISTING)
+        args.add_tensor(buffers["notify_counter"].tensor((1,), DataType.INT32))
+        if not use_template:
+            args.add_domain_context(domain, rank)
+        tasks.append(args)
+    if use_template:
+        template = GroupTaskArgs()
+        for index in range(tasks[0].tensor_count()):
+            template.add_tensor([args.tensor(index) for args in reversed(tasks)], tasks[0].tag(index))
+        template.add_domain_context(domain)
+        orch.submit_next_level_group(task.handle(0), template, cfg, workers=[1, 0])
     else:
-        request.verify(orch, args, config)
+        orch.submit_next_level_group(task.handle(0), tasks, cfg, workers=[0, 1])
+
+
+def _verify_domain(orch, domain, expected):
+    data = orch.copy_from_domain(domain, 0, local_scene.N * local_scene.DTYPE_NBYTES, buffer="result")
+    device_result = torch.frombuffer(bytearray(data), dtype=torch.float32)
+    scene = local_scene.TestDeferredNotifyDemo
+    torch.testing.assert_close(device_result, expected, rtol=scene.RTOL, atol=scene.ATOL)
+
+
+def _run_deferred_notify(worker, platform):
+    scene = local_scene.TestDeferredNotifyDemo()
+    chip = worker.register(scene._compile_l3_callables(platform)["deferred_notify"])  # noqa: SLF001
+    worker.init()
+    task, result, expected = _prepare_exchange(worker, scene, chip)
+    worker.run(worker.register(lambda orch, *_: _allocate_domain(orch), kind="orch"))
+    domain = worker.live_domains["deferred-notify"]
+    try:
+        exchange = worker.register(lambda orch, args, cfg: _submit_exchange(orch, args, cfg, domain), kind="orch")
+        worker.run(exchange, task)
+        worker.run(worker.register(lambda orch, *_: _verify_domain(orch, domain, expected.result_0), kind="orch"))
+        torch.testing.assert_close(result, expected.result_1, rtol=scene.RTOL, atol=scene.ATOL)
+    finally:
+        domain.release()
+        assert domain.freed
+
+
+def _nested_exchange(orch, args, cfg):
+    domain = orch.get_domain("deferred-notify") if args.scalar(0) else _allocate_domain(orch)
+    _submit_exchange(orch, args, cfg, domain)
+
+
+def _nested_verify(orch, args, _cfg):
+    domain = orch.get_domain("deferred-notify")
+    with orch.host_view(args.tensor(0)) as golden:
+        _verify_domain(orch, domain, torch.frombuffer(bytearray(golden), dtype=torch.float32))
+    if args.scalar(0):
+        orch.release_domain(domain)
+        assert domain.released
 
 
 def _run_nested_deferred_notify(platform, host, chips, capfd, python_executable=None):
@@ -395,32 +338,29 @@ def _run_nested_deferred_notify(platform, host, chips, capfd, python_executable=
         runtime=_RUNTIME,
         transport="mpi",
         mpi_python_executable=python_executable,
-        startup_hook=NodeStartupHook(f"{__name__}:_nested_hook"),
     ) as worker:
         chip = worker.register(kernel)
-        dispatcher = worker.child("stage").register(_nested_orchestration, kind="orch")
 
-        def submit(orch, task, config):
-            orch.submit_next_level(dispatcher, task, config, worker=orch.topology["stage"])
+        def register_stage(fn):
+            target = worker.child("stage").register(fn, kind="orch")
 
-        submit_entry = worker.register(submit, kind="orch")
+            def submit(orch, task, config):
+                orch.submit_next_level(target, task, config, worker=orch.topology["stage"])
+
+            return worker.register(submit, kind="orch")
+
+        exchange = register_stage(_nested_exchange)
+        verify = register_stage(_nested_verify)
         worker.init()
+        for use_template in (False, True):
+            task, result, expected = _prepare_exchange(worker, scene, chip, use_template=use_template)
+            worker.run(exchange, task)
+            torch.testing.assert_close(result, expected.result_1, rtol=scene.RTOL, atol=scene.ATOL)
 
-        def run_phase(phase, request_id, *, use_template=False, last=False):
-            args = TaskArgs()
-            args.add_scalar(phase)
-            args.add_scalar(request_id)
-            if phase == _EXCHANGE:
-                args.add_scalar(int(use_template))
-                args.add_handle(chip)
-            elif phase == _VERIFY:
-                args.add_scalar(int(last))
-            worker.run(submit_entry, args)
-
-        run_phase(_ALLOCATE, 0)
-        for request_id, use_template in enumerate((False, True)):
-            run_phase(_EXCHANGE, request_id, use_template=use_template)
-            run_phase(_VERIFY, request_id, last=request_id == 1)
+            check = TaskArgs()
+            check.add_tensor(make_tensor_arg(worker, expected.result_0.share_memory_()))
+            check.add_scalar(int(use_template))
+            worker.run(verify, check)
 
     reports = [
         json.loads(line)["mpi_direct_cleanup"]
