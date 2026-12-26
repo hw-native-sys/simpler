@@ -17,8 +17,7 @@
 #include <cstdint>
 
 #include "aicpu/platform_regs.h"
-#include "comm/async/backends/rdma/detail/aicpu_device.h"
-#include "comm/async/backends/rdma/detail/cursor.h"
+#include "backend/rdma/rdma_completion_scheduler.h"
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
@@ -53,22 +52,12 @@ struct CompletionCondition {
     mutable simpler::rdma::InDieCompletionCursor rdma_cursor{};
     simpler::rdma::InDieCompletionCache *rdma_progress{nullptr};
 
+    simpler::rdma::InDiePollEnv poll_env(const CompletionToken &token) const {
+        return rdma_progress != nullptr ? simpler::rdma::InDiePollEnv(token, *rdma_progress) :
+                                          simpler::rdma::InDiePollEnv(token, rdma_cursor, owner_epoch);
+    }
     CompletionPollResult test() const;
     void retire();
-};
-
-struct TmrPollEnv {
-    const CompletionCondition &cond;
-    simpler::rdma::InDieAicpuDevice device{};
-
-    simpler::rdma::InDieCompletionCursor &in_die_cursor() const {
-        return cond.rdma_progress != nullptr ?
-                   cond.rdma_progress->cursor_for(cond.backend_cookie, static_cast<uint32_t>(cond.addr >> 32), 1) :
-                   cond.rdma_cursor;
-    }
-    uint64_t in_die_epoch() const { return cond.rdma_progress != nullptr ? 1 : cond.owner_epoch; }
-    simpler::rdma::InDieAicpuDevice &in_die_device() { return device; }
-    void in_die_retire() const { cond.rdma_cursor = {}; }
 };
 
 inline CompletionPollResult CompletionCondition::test() const {
@@ -91,7 +80,7 @@ inline CompletionPollResult CompletionCondition::test() const {
     token.engine = static_cast<uint32_t>(engine);
     token.completion_type = completion_type;
     token.backend_cookie = backend_cookie;
-    return simpler::comm::async::poll_completion(token, io, TmrPollEnv{*this});
+    return simpler::comm::async::poll_completion(token, io, poll_env(token));
 }
 
 inline void CompletionCondition::retire() {
@@ -102,7 +91,7 @@ inline void CompletionCondition::retire() {
     token.engine = static_cast<uint32_t>(engine);
     token.completion_type = completion_type;
     token.backend_cookie = backend_cookie;
-    simpler::comm::async::retire_completion(token, TmrPollEnv{*this});
+    simpler::comm::async::retire_completion(token, poll_env(token));
     retired = true;
 }
 

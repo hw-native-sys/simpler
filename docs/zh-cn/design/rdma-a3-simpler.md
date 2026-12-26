@@ -1,6 +1,6 @@
 # A3 通用 RDMA 后端：设计与接口
 
-本文约定 simpler 的 A3 RDMA 资源、SDK 调用、AIV 提交和 AICPU 完成路径。仅支持 `platform="a2a3"`、`tensormap_and_ringbuffer`、同 Host 双 rank L3、DEVICE 窗口和连续字节 PUT/GET。lib/PyPTO、跨 Host L4、HBG、Host-backed RDMA、通知及任意 Tensor 自动注册不在本后端范围。
+本文约定 simpler 的 A3 RDMA 资源、SDK 调用、AIV 提交和 AICPU 完成路径。在 `platform="a2a3"` 上，`tensormap_and_ringbuffer`（TMR）和 `host_build_graph`（HBG）支持同机双 rank L3 的 Device 窗口和连续字节 PUT/GET。lib/PyPTO、跨机、L4 建域、Host DDR 窗口、通知及任意 Tensor 自动注册不在本后端范围。
 
 实现依赖 PTO 的 `IN_DIE` 自动建链及公开 Host-safe 队列布局，来源为 [PTO-ISA PR 2155](https://gitcode.com/cann/pto-isa/pull/2155/diffs)。A5 [PR 2157](https://github.com/hw-native-sys/simpler/pull/2157) 仅供接入模式参考；A3 不解析 A5 HNS1825 CQE。PTO 升级必须独立验证现有 A3/A5 和 Grid 调用，合入 main 后再更新本特性基线。构建只使用 `pto_isa.pin` 指定的完整提交，不能将不同分支的头文件混装。
 
@@ -22,8 +22,9 @@ worker.run(entry, ...)
         CreateWorkspace(RDMA) → HCCP MR / AI QP 建链
         检查 RdmaInfo → 上传 simpler CommContext（本地窗口 + workspace）
         成员 ready 交换成功后发布域
-  domain.device_context → 既有 run lease
-  orch.submit_next_level(芯片任务，四个命名窗口张量、域 context、peer)
+  worker_id = domain.member(rank).local_worker_id
+  args.add_domain_context(domain, rank) → 目标 L2 解析本地 context
+  orch.submit_next_level(芯片任务，四个命名窗口张量、域 context、peer，worker=worker_id)
     AicpuExecutor → aicpu_orchestration_entry
       rt_submit_aiv_task → AIV kernel_entry
         RdmaTput / RdmaTget → send_request_entry
@@ -35,7 +36,7 @@ worker.run(entry, ...)
 所有业务阶段结束 → domain.release → provider 销毁 → 外部 GM 释放
 ```
 
-示例的 Host 编排 `rdma_host_orchestration()` 创建或复用双卡域，给每个 rank 下发一个芯片任务。芯片上的 `aicpu_orchestration_entry(const ChipTaskArgs&)` 建立 PUT、GET 和结果读取之间的依赖。实际传输请求由 AIV 内核构造并提交。
+TMR 示例的 Host 编排 `rdma_host_orchestration()` 创建或复用双卡域，给每个 rank 下发一个芯片任务。TMR 在 AICPU 上编排芯片任务，HBG 在 Host 上构图。两者都由 AIV 内核构造并提交实际传输请求。
 
 业务数据走 `本 rank NPU HBM ↔ A3 板载 RoCE ↔ 对端 NPU HBM`。Host 文件交换仅传连接记录，不代理 payload。远端 VA 是 RDMA MR 寻址信息，不是本地映射，不能对它直接执行普通 load/store。
 
@@ -50,7 +51,8 @@ worker.run(entry, ...)
 | `Worker.register / init / run / close` | 注册、启动、提交与收尾，沿用现有执行与错误协议 |
 | `HostOrchestrator.allocate_domain` | 每次创建独立的域及资源，公开签名不变 |
 | `HostOrchestrator.get_or_allocate_domain` | 按名字和完整不可变配置复用域；配置不匹配报错，不静默重建 |
-| `domain.device_context(rank, workspace_engines=("rdma",))` | 取得该 rank 的 GM context，并让本次 run 持有域引用 |
+| `args.add_domain_context(domain, rank)` | Direct MPI 按域内 rank 绑定 context，提交时由目标 L2 解析。mailbox 也支持此方式 |
+| `domain.device_context(worker_id, workspace_engines=("rdma",))` | 本地 mailbox 可按 Worker ID 显式检查 RDMA 引擎并取得 GM context |
 | `orch.submit_next_level` | 以普通任务参数及依赖提交已注册的 callable |
 | `domain.release` | 在本地任务及远端业务阶段均静默后集体释放 |
 
@@ -135,7 +137,7 @@ struct RdmaTransferArgsV1 {
 
 #### 两种张量入口
 
-单次提交用上文的 `send_request_entry(ctx, request)`。连续提交时，调用方可以直接用 PTO-ISA 构造一个不绑定 peer 的原生 session，检查返回值后通过[三参数入口](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_kernel.h)复用。以下示例没有重试机制，任何一次未提交都会显式报告失败。
+单次提交用上文的 `send_request_entry(ctx, request)`。连续提交时，调用方可以直接用 PTO-ISA 构造一个不绑定 peer 的原生 session，检查返回值后通过[三参数入口](../../../src/a2a3/runtime/backend/rdma/rdma_completion_kernel.h)复用。以下示例没有重试机制，任何一次未提交都会显式报告失败。
 
 ```cpp
 pto::Tile<pto::TileType::Vec, uint8_t, 1, pto::comm::rdma::kRdmaScratchBytes> scratch;
@@ -157,7 +159,7 @@ if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace
 
 两个张量入口和 builtin 的 `submit_checked<Put>()` 共用 `post_transfer` 和完成登记协议。
 
-1. 检查 TMR deferred AsyncCtx、已有错误和完成 slab 指针。每个 wrapper 最多登记一个 event；槽位由 writer 的 reserve 在真正提交前占用。
+1. 检查 TMR 或 HBG 的 deferred AsyncCtx、已有错误和完成 slab 指针。每个 wrapper 最多登记一个 event；槽位由 writer 的 reserve 在真正提交前占用。
 2. 检查 context、rank/peer/QP、workspace 范围、magic/version/IN_DIE、Queue/MR 布局、已注册窗口地址及长度。远端基址来自 workspace 中 peer 对应的 MR。张量请求按 PUT/GET 的方向分别以本地和对端基址计算偏移，两个端点都必须落在相应的注册窗口内。peer 不得为自身。
 3. 要求 `0<nbytes<=0x7fffffff`，偏移及长度为 64 B 倍数；以 `offset<=size && nbytes<=size-offset` 防止溢出。这是 simpler 的保守合同，不代表硬件最小对齐。
 4. 自动路径用 `BuildAsyncSession<DmaEngine::RDMA>()` 构造 session。复用路径校验已有 session 的有效位、引擎、workspace 和 QP。两条路径均检查 IN_DIE 后端、rank、非空 UB 地址、至少 64 B 的 WQE 暂存空间及 0～7 范围内的 `sync_id`。实际分配使用 PTO 公共预算 `kRdmaScratchBytes`。
@@ -177,6 +179,14 @@ if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace
 
 条件保存完整 handle、workspace cookie 和任务身份。域的真实所有权由既有 run lease 保护；TaskId 派生值不是跨 run 的 domain generation。源文件为 [cursor.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/detail/cursor.h)、[aicpu_device.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/detail/aicpu_device.h)、[completion.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/completion.h) 与 [async_wait.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h)。
 
+### HBG 的任务依赖
+
+[HBG 双卡用例](../../../tests/st/a2a3/host_build_graph/rdma_defer_wait/test_rdma_defer_wait.py) 用 `WorkerSpec` 和 Direct MPI 启动 L3。用例按 `members=[25, 7]` 建域，域内 rank 0 对应 Worker 25。第一个任务用 `args.add_domain_context(domain, 0)` 绑定 context。两个任务按 `workers=[25, 7]` 的顺序分发。Host 编排为传输任务设置 `launch_spec.set_may_defer(true)`，并将 GET 的输出作为后继 AIV 的输入。
+
+两个运行时共用 [AIV 提交入口和 AICPU 轮询环境](../../../src/a2a3/runtime/backend/rdma/)，平台层负责 IN_DIE 队列。HBG 的 [AsyncWaitList](../../../src/a2a3/runtime/host_build_graph/runtime/async_wait.h) 为每个条件保存一个完成令牌和一个满足标志。各任务共享本轮的轮询上下文，[CompletionPoller](../../../src/a2a3/runtime/backend/completion_poller.h) 按令牌类型分发，只有 RDMA 后端查询队列游标。
+
+调度器等待任务正常结束及全部完成条件，二者到达顺序不限。CQE 报错时调度器终止执行，保留未完成的依赖。每次绑定图时清空轮询缓存的索引，复用域时保留真实队列的进度。释放域前仍由 Host 检查各队列是否排空。
+
 ### AICPU 独占 CQ 消费与回收
 
 1. 校验公开布局、队列范围、depth 为合法二次幂、stride=32，要求 `target<=sq.head`、`cq.tail<=sq.head`。
@@ -186,7 +196,7 @@ if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(scratch, workspace
 5. 对本次扫描确认的成功前缀，按 IN_DIE 编码写 64 bit CQ 回收门铃，再发布 CQ tail 和 SQ tail。GM tail 做完成的 cache writeback，控制字段遵守已有 AICore/AICPU 一致性约束；NIC 门铃按 Device MMIO 处理，不做原子操作或 cache flush。工作区和计数器地址来自同一 pin 的 provider，不能跨设备或跨后端混用。
 6. 未 ready 返回 Pending；错误缓存其绝对位置并返回 Failed，允许回收失败位置之前的成功前缀，但不越过失败 CQE。新条件仍能重新读到未回收的失败项，不能把槽位回收当作失败请求成功。只有完整目标前缀成功才返回 Ready。
 
-AIV 只更新 SQ producer 状态，不消费 CQ；AICPU 独占 CQ 门铃及 CQ/SQ tail 更新。正常消费在设备 scheduler 的既有 wait-list 锁内串行执行，取消排空在生产者和调度器停止后接管；同一 QP 不允许另一个 AICPU consumer 或外部 PTO `Progress/Wait/Test` 并行回收。本后端不写与 AIV 锁同区的 `Queue.error`，失败保留在 cursor、运行时错误状态及未回收 CQE 中。
+AIV 只更新 SQ producer 状态，不消费 CQ；AICPU 独占 CQ 门铃及 CQ/SQ tail 更新。正常消费在设备 scheduler 的既有 wait-list 锁内串行执行。TMR 取消排空在生产者和调度器停止后接管。同一 QP 不允许另一个 AICPU consumer 或外部 PTO `Progress/Wait/Test` 并行回收。本后端不写与 AIV 锁同区的 `Queue.error`，失败保留在 cursor、运行时错误状态及未回收 CQE 中。
 
 `AsyncWaitList` 的 64 项 cache 仅保存本次 run 的扫描描述和失败位置；`reset_for_reuse()` 仍清空该 scratch，不增加跨 run 私有完成记录或改变域/QP 寿命。已成功回收的进度体现在真实队列 tail，不能在 run 边界单独重置仍在使用的队列。独立取消排空条件使用私有 cursor。
 
@@ -194,7 +204,7 @@ AIV 只更新 SQ producer 状态，不消费 CQ；AICPU 独占 CQ 门铃及 CQ/S
 
 成功条件是 `normal_done && all_conditions_ready && no_error`。AIV FIN、Host submit 返回或单个 owner bit 都不能代替传输完成。CQ 早于 FIN 时继续等待内核正常结束；FIN 早于 CQ 时继续等待真实 CQ。
 
-`SchedulerContext::drain_cancelled_run()` 先证明生产者停止，再排空 wait-list/mailbox/slab 中已登记的事件。错误或超时保留资源，不将失败任务作为成功释放后继依赖。GET 的本地消费者必须等待完整完成依赖。
+TMR 的 `SchedulerContext::drain_cancelled_run()` 先证明生产者停止，再排空 wait-list/mailbox/slab 中已登记的事件。HBG 遇到完成错误时通过 `fail_scheduler()` 终止本轮调度，不放行后继任务。Host 释放域时若无法确认队列已排空，会返回 `COMM_RECLAMATION_UNCONFIRMED` 并保留资源。
 
 本算法依赖 A3 CQ GM 对 AICPU 可见及 IN_DIE 的有序完成语义。cache maintenance 遵守 [缓存一致性约束](../../hardware/cache-coherency.md)，不把 A5 的缓存策略直接套到 A3。模拟测试不能证明真实 NIC 可见性、硬件绕圈或并发性质。
 
@@ -224,7 +234,9 @@ Host 交换以 rootinfo/run token/allocation id/轮次/rank 唯一命名。外�
 
 每个 rank 有自己一份 context/workspace。对称窗口要求逻辑布局相同，不要求各进程 VA 数值相等。window buffer 的偏移和长度可逐次变化，不重新注册 MR/QP；保留内容须显式满足现有 persistent/reset 策略。
 
-每次 run 都通过 `device_context()` 取得域引用，不能仅缓存上轮裸 GM 指针绕过 run lease。PUT 完成不表示远端业务已经消费；GET 期间源必须稳定，下一轮覆盖许可由应用阶段协议表达。
+每次 run 都需要持有域引用。Direct MPI 提交时用 `args.add_domain_context(domain, rank)` 绑定域。本地 mailbox 若需显式检查引擎，先取 `worker_id = domain.member(rank).local_worker_id`，再调用 `domain.device_context(worker_id, workspace_engines=("rdma",))`。两种方式都能让本轮持有域引用，不能跨轮复用裸 GM 指针。
+
+PUT 完成不表示远端业务已经消费。GET 期间源必须稳定，下一轮覆盖许可由应用阶段协议表达。
 
 ### 正常释放与失败处理边界
 
@@ -239,3 +251,19 @@ Host 交换以 rootinfo/run token/allocation id/轮次/rank 唯一命名。外�
 A3 onboard 默认编译 IN_DIE RDMA provider；域通过 `workspace_engines` 显式请求后才初始化资源。A3 Host 使用普通 C++ 编译器和 `PTO_NPU_ARCH_A2A3` workspace 声明，不需要 domain 头文件或整文件 CCEC 编译特例。PTO 编译宏、Host 声明、AICPU observer 和 AIV session 必须来自同一 pin。
 
 验证分三层：CPU 测请求/队列/FIN/错误与缓存隔离；SDK 测真实 Host 源在替换外部 provider 后的双 rank、资源和故障协议；队列独占的 A3 实机测实际 PUT/GET、保护区及 retained 域复用。CANN/驱动组合、准确提交和硬件验收缺口记录在关联 Issue，编译成功不能替代设备验证。
+
+HBG 双卡用例需要一对已配置 RoCE 的设备，默认 Per-PR 和 Daily 都会排除此用例。申请设备前，在项目虚拟环境中执行以下命令，完成编译并生成两轮输入。
+
+```bash
+python -m simpler_setup.tools.scene_test_compile tests/st/a2a3/host_build_graph/rdma_defer_wait \
+    --platform a2a3 --manual include --require-pto-isa
+```
+
+在已通过架构检查的双卡任务内执行以下命令。用例只加载缓存产物，逐轮核对两个 rank 的 PUT、GET 和 GET 后继结果，检查源数据和各缓冲区前后 64 字节的保护区，并验证域复用与显式释放。Direct MPI 前置条件不满足时，验收必须失败。用例的实际执行结果记录在 JUnit 回执中。
+
+```bash
+SIMPLER_REQUIRE_CACHED_CALLABLES=1 python -m pytest -q \
+    tests/st/a2a3/host_build_graph/rdma_defer_wait/test_rdma_defer_wait.py::test_mpi_rdma_defer_wait \
+    --platform a2a3 --manual include --device "$TASK_DEVICE" --require-direct-mpi \
+    --environment-receipts --junitxml build/rdma_defer_wait/results.xml
+```

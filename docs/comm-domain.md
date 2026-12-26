@@ -104,8 +104,9 @@ reused by later Runs. Order conflicting accesses across all peers.
 Each member must acknowledge unmap before
 any member releases its window.
 
-On A3 TMR, Host-source windows (including peer SDMA) and Device-source
-domains requesting SDMA or RDMA use the native communicator on the L3 host.
+On A3, Device-source RDMA domains use the native communicator on the L3 host
+for both TMR and HBG. TMR also uses it for Host-source windows (including
+peer SDMA) and Device-source SDMA domains.
 On A5 TMR and HBG, the native communicator serves Device domains with SDMA
 or URMA workspaces and Host domains with MTE or URMA. A5 Device RDMA
 requires TMR.
@@ -649,7 +650,7 @@ symmetric window is realized:
 | Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: local mailbox Device domains use VMM shareable-handle IPC for peer mappings. Direct MPI global Device domains use Fabric V2 within one superpod. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 local IPC path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA Device windows use 2 MiB VMM huge pages; A5 URMA and RDMA use peer MRs |
 | Subset barrier | shm-header atomic, `allocation_id`-scoped | file barriers, `allocation_id`-scoped |
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
-| Async-DMA workspace | Inert scratch for address injection, no STARS streams | A2/A3 and A5 Workers own SDMA. Domains own their requested URMA (A5) or RDMA (A3 TMR and A5) resources. |
+| Async-DMA workspace | Inert scratch for address injection, no STARS streams | A2/A3 and A5 Workers own SDMA. Domains own their requested URMA (A5) or RDMA (A3 TMR/HBG and A5 TMR) resources. |
 
 The window is zero-initialized on both backends so scratch/signal protocols see
 a known starting state (matching the historical static-path contract).
@@ -786,7 +787,7 @@ running the optional timing case.
 
 ### A3 IN_DIE RDMA domains
 
-For same-Host, two-rank A3 `a2a3` TMR, request a dedicated DEVICE domain with
+For same-host, two-rank A3 `a2a3` L3 Workers using TMR or HBG, request a dedicated Device domain with
 `workspace_engines={"rdma": RdmaConfig(qp_num=2)}` (or `("rdma",)` for defaults).
 `RdmaConfig` is exported by `simpler.workspace_config`; its immutable fields are
 `qp_num` (1–8), optional `base_port` (1–65535), and optional `roce_ips` in member
@@ -824,6 +825,15 @@ passes this check and the barrier may cleanup destroy PTO resources and release
 external GM and the port. The current `DestroyWorkspace` API
 returns void; checked provider cleanup and failure recovery are tracked separately
 in [#2823](https://github.com/hw-native-sys/simpler/issues/2823).
+
+The [HBG Direct MPI test](../tests/st/a2a3/host_build_graph/rdma_defer_wait/)
+uses a `WorkerSpec` tree and a retained Device domain. Pass the domain rank to
+`args.add_domain_context(domain, rank)` and the logical Worker ID to dispatch.
+Mark the transfer task with `launch_spec.set_may_defer(true)`. The graph releases
+a dependent consumer after the task finishes and all registered RDMA targets
+complete. A failed completion stops the run with the consumer still blocked.
+Each run starts with an empty AICPU cursor cache. A retained domain keeps its
+hardware queues and their monotonic completion counters across runs.
 
 The [two-rank TMR L3 example](../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/)
 stages distinct data in each rank's domain window. The host validates the
@@ -1224,6 +1234,7 @@ The workspace coverage is split by platform and execution layer:
 | A5 HBG | Retained Device and Host URMA domains, Core CQ observation | Device GET/PUT and row reuse in `tests/st/a5/host_build_graph/urma_device` and `urma_row_reuse`, Host table reuse and CPU updates in `urma_host` |
 | A5 completion scheduler | A task waits for every registered backend condition | Controlled SDMA-first / URMA-first completion and failure in `test_urma_completion_scheduler.cpp` |
 | A2/A3 | Worker-owned SDMA and peer mappings for L3 TMR Device and Host domains | SDMA and prefetch examples, and `test_a3_host_source_domain.py` for Host MTE and peer SDMA |
+| A2/A3 TMR and HBG | Same-host L3 Device IN_DIE RDMA PUT and GET | `rdma_async_completion_demo` for TMR and `tests/st/a2a3/host_build_graph/rdma_defer_wait` for HBG Direct MPI, domain reuse and a dependent AIV task |
 | Simulation | Communication windows and zero backend descriptors | Existing domain/window tests; explicit nonempty engine selections are rejected |
 
 A5 URMA requires a dedicated domain. Its Device window exposes only the local

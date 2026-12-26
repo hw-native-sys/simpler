@@ -314,8 +314,11 @@ class RuntimeBuilder:
         cfg = build_config[target]
         include_dirs = [str((config_dir / p).resolve()) for p in cfg["include_dirs"]]
         source_dirs = [str((config_dir / p).resolve()) for p in cfg["source_dirs"]]
-        tmr_uses_pto = self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer"
-        if tmr_uses_pto or (
+        # Both A2/A3 schedulers consume the IN_DIE queue layout from pkg_inc.
+        needs_rdma_headers = (self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer") or (
+            self._arch == "a2a3" and config_dir.name == "host_build_graph" and target in ("host", "aicpu")
+        )
+        if needs_rdma_headers or (
             self._arch == "a5"
             and config_dir.name == "host_build_graph"
             and (target == "aicore" or (target == "aicpu" and self.platform == "a5"))
@@ -324,7 +327,7 @@ class RuntimeBuilder:
 
             pto_root = Path(ensure_pto_isa_root())
             include_dirs.append(str(pto_root / "include"))
-            if tmr_uses_pto:
+            if needs_rdma_headers:
                 include_dirs.append(str(pto_root / "pkg_inc"))
         return include_dirs, source_dirs
 

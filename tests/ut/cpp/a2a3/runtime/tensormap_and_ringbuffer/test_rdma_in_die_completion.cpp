@@ -17,6 +17,7 @@
 #include <memory>
 #include <vector>
 
+#include "a2a3/runtime/in_die_queue.h"
 #include "comm/async/backends/rdma/detail/cursor.h"
 #include "comm/async/backends/rdma/detail/submission.h"
 #include "orchestrator.h"
@@ -50,42 +51,10 @@ struct MemoryReader {
     }
 };
 
-struct InDieFixture : testing::Test {
-    struct Workspace {
-        pto::comm::rdma::RdmaInfo info{};
-        Queue queues[2]{};
-        pto::comm::rdma::RdmaMemInfo memory[3]{};
-    } workspace;
-    std::array<std::array<uint32_t, 8>, 64> cqe{};
-    alignas(128) uint32_t tail = 0;
-    alignas(128) uint32_t head = 1;
-    alignas(128) uint32_t sq_tail = 0;
-    uint64_t doorbell = 0;
+struct InDieFixture : testing::Test,
+                      simpler::ut::InDieQueue {
     MemoryReader reader;
     InDieCompletionCursor cursor;
-
-    InDieFixture() {
-        auto &info = workspace.info;
-        info.magic = pto::comm::rdma::kRdmaWorkspaceMagic;
-        info.version = pto::comm::rdma::kRdmaWorkspaceVersion;
-        info.backend = pto::comm::RdmaBackend::IN_DIE;
-        info.rankCount = 2;
-        info.qpNum = 1;
-        info.sqPtr = reinterpret_cast<uint64_t>(workspace.queues);
-        info.scqPtr = info.sqPtr;
-        info.memPtr = reinterpret_cast<uint64_t>(workspace.memory);
-        for (auto &queue : workspace.queues) {
-            queue.cq.buffer = reinterpret_cast<uint64_t>(cqe.data());
-            queue.cq.tail = reinterpret_cast<uint64_t>(&tail);
-            queue.cq.depth = 64;
-            queue.cq.stride = 32;
-            queue.cq.number = 17;
-            queue.cq.doorbell = reinterpret_cast<uint64_t>(&doorbell);
-            queue.sq.head = reinterpret_cast<uint64_t>(&head);
-            queue.sq.tail = reinterpret_cast<uint64_t>(&sq_tail);
-            queue.sq.depth = 64;
-        }
-    }
 
     auto poll(uint32_t target = 1, uint32_t queue = 1, uint64_t epoch = 7) {
         return poll_in_die_completion(

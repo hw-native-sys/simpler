@@ -558,8 +558,10 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
         assert setup["with"].get("direct-mpi") == "true"
         assert "--require-direct-mpi" in args
         rdma_demo = "rdma_deferred_completion_demo" if platform == "a5" else "rdma_async_completion_demo"
-        rdma_ignore = f"--ignore=examples/{platform}/tensormap_and_ringbuffer/{rdma_demo}"
-        assert rdma_ignore in args
+        rdma_ignores = {f"--ignore=examples/{platform}/tensormap_and_ringbuffer/{rdma_demo}"}
+        if platform == "a2a3":
+            rdma_ignores.add("--ignore=tests/st/a2a3/host_build_graph/rdma_defer_wait")
+        assert rdma_ignores <= set(args)
         compile_step = next(
             s for s in workflow["jobs"]["run"]["steps"] if s["name"] == f"Compile scene-test kernels ({platform})"
         )
@@ -581,7 +583,7 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
         compile_args = json.loads(log.read_text())
         assert compile_args[:4] == ["-m", "simpler_setup.tools.scene_test_compile", "examples", "tests/st"]
-        assert rdma_ignore in compile_args
+        assert rdma_ignores <= set(compile_args)
         assert compile_args[compile_args.index("--manual") + 1] == manual
     if partition:
         assert args[args.index("-m", 2) + 1] == partition

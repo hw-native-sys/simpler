@@ -48,15 +48,15 @@ else()
     simpler_ut_exclude_case(test_thread_scheduling.cpp)
 endif()
 
-# SDMA submit.h includes PTO SDMA request types.
-simpler_ut_includes(a2a3 tensormap_and_ringbuffer host _async_backend_pto)
-get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
+# SDMA and RDMA submission use the pinned PTO request types.
+simpler_ut_pto_root(_pto_root)
 a2a3_platform_case(test_async_backends.cpp
     INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
 
-# In-die submit.h includes the pinned PTO RDMA request types.
-a2a3_platform_case(test_rdma_in_die_submit.cpp
+# The shared RDMA adapter includes each runtime's async_kernel_api.h.
+simpler_ut_platform_case(test_rdma_in_die_submit.cpp PER_RUNTIME
     INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc"
-        "${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime")
+        "${SIMPLER_SRC}/a2a3/runtime/@runtime@/runtime" "${SIMPLER_SRC}/a2a3/runtime/@runtime@/common"
+        "${SIMPLER_SRC}/a2a3/runtime")
 
 simpler_ut_glob_cases(a2a3_platform_case)
