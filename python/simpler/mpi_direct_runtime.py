@@ -60,7 +60,7 @@ COMMAND_REPLY_TAG = int(MpiDirectTag.COMMAND_REPLY)
 HEALTH_TAG = int(MpiDirectTag.HEALTH)
 LIFECYCLE_TAG = int(MpiDirectTag.LIFECYCLE)
 _MPI_GATE_RETRY_INTERVAL_S = 0.01
-_RUNTIME_FAILURE = "MPI job is closing after a remote L2 command failure"
+_RUNTIME_FAILURE = "MPI job is closing after a rank failure"
 _SYS_CLASS = Path("/sys/class")
 
 if TYPE_CHECKING:
@@ -1244,20 +1244,24 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank admission and cleanup share t
         raise
 
     try:
-        if failure is not None:
-            failure.start()
+        try:
+            if failure is not None:
+                failure.start()
+                if failure.requested.is_set():
+                    raise RuntimeError(_RUNTIME_FAILURE)
+            if spec.level != 0:
+                assert worker is not None
+                _init_executor(worker, spec, deadline)
+        except BaseException as exc:
+            try:
+                if failure is not None:
+                    failure.request(exc, operation=f"{spec.role} startup")
+            finally:
+                report_startup_cleanup()
+            raise
         if spec.level == 0:
             return _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, failure)
         assert worker is not None
-        try:
-            if failure is not None and failure.requested.is_set():
-                raise RuntimeError(_RUNTIME_FAILURE)
-            _init_executor(worker, spec, deadline)
-        except BaseException as exc:
-            if failure is not None:
-                failure.request(exc)
-            report_startup_cleanup()
-            raise
         return _run_executor(
             MPI,
             world,

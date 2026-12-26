@@ -11,12 +11,19 @@
 import hashlib
 import io
 import json
+import os
 import socket
+import subprocess
+import sys
 import tarfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
-from simpler import Worker, WorkerSpec
+from simpler import Worker, WorkerSpec, mpi_direct_runtime
+from simpler import worker as worker_module
 from simpler._worker_tree import WorkerPlan
 from simpler.mpi_direct_topology import MpiDirectTopology, load_runtime_manifest_data, mpi_deployment
 from simpler.startup_artifacts import StartupArtifactSpec
@@ -225,6 +232,86 @@ def test_failed_scheduler_bootstrap_releases_hook_before_return(tmp_path, monkey
         with pytest.raises(RuntimeError, match="startup failed"):
             worker.init()
     assert (tmp_path / "node.closed").is_file()
+
+
+def _run_executor_with_fault(role):
+    if sys.argv[1:3] != ["-m", "simpler.mpi_direct_runtime"]:
+        # Pass through the supervisor's interpreter and mpi4py checks.
+        os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+    args = sys.argv[3:]
+    # Hydra numbers the two executors before the application joins as rank zero.
+    if role == "L3" and mpi_direct_runtime._launcher_rank() == 0:
+        start = threading.Thread.start
+
+        def fail_watch(thread):
+            if thread.name == "simpler-mpi-failure":
+                raise RuntimeError("injected L3 watch failure")
+            start(thread)
+
+        with patch.object(threading.Thread, "start", fail_watch):
+            return mpi_direct_runtime.main(args)
+    if role == "L2":
+        initialize = worker_module._initialize_chip_runtime
+
+        def fail_device(*args, **kwargs):
+            assert sys.modules["mpi4py.MPI"].Is_initialized()
+            initialize(*args, **kwargs)
+            raise RuntimeError("injected L2 device failure")
+
+        with patch.object(worker_module, "_initialize_chip_runtime", fail_device):
+            return mpi_direct_runtime.main(args)
+    return mpi_direct_runtime.main(args)
+
+
+def _run_failed_startup(directory, role):
+    directory = Path(directory)
+    launcher = directory / "rank-python"
+    launcher.write_text(
+        f"#!{sys.executable}\n"
+        f"import sys\nsys.path.insert(0, {str(Path.cwd())!r})\n"
+        f"from {__name__} import _run_executor_with_fault\n"
+        f"sys.exit(_run_executor_with_fault({role!r}))\n"
+    )
+    launcher.chmod(0o700)
+    stage = WorkerSpec(3, name="node", worker_id=7, children=[WorkerSpec(2, worker_id=1, device_id=0)])
+    spec = WorkerSpec(4, children=[stage])
+    with Worker(spec, mpi_python_executable=str(launcher), **_hook_settings(directory)) as root:
+        with pytest.raises(RuntimeError, match="MPI job is closing"):
+            root.init()
+        assert root._owned_mpi_launch.supervisor_exited
+
+
+@pytest.mark.direct_mpi
+@requires_sim_binaries
+@pytest.mark.parametrize(("role", "fault"), [("L3", "watch"), ("L2", "device")])
+def test_post_join_startup_rollback(tmp_path, require_mpi, role, fault):
+    require_mpi(native=True, default_mpich=True)
+    # A failed MPI world can leave the application singleton unusable.
+    script = f"from {__name__} import _run_failed_startup; _run_failed_startup({str(tmp_path)!r}, {role!r})"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "SIMPLER_STARTUP_ARTIFACT_CACHE": str(tmp_path / "cache")},
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert (tmp_path / "node.closed").is_file(), output
+    rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"mpi_direct_')]
+    (failure,) = [row for row in rows if "mpi_direct_failure" in row]
+    assert failure["mpi_direct_failure"] == f"{role} startup: RuntimeError: injected {role} {fault} failure"
+    assert failure["pending_cleanup_ranks"] == []
+    reports = [row["mpi_direct_cleanup"] for row in rows if "mpi_direct_cleanup" in row]
+    # The root cannot confirm an orderly shutdown of the failed MPI world.
+    # Both executors can still release their local resources.
+    assert sorted((r["rank"], r["role"], r["worker_id"], r["sequence"], r["cleanup"]) for r in reports) == [
+        (0, "L4", None, 2, "failed"),
+        (1, "L3", 7, 2, "succeeded"),
+        (2, "L2", 1, 2, "succeeded"),
+    ]
+    assert all(r["command"] == "not_observed" for r in reports)
 
 
 @pytest.mark.direct_mpi
