@@ -10,6 +10,7 @@
  */
 #include "launch.h"
 #include "sim_counter_bindings.h"
+#include "wse/collective_group.h"
 #include "calendar_sync.h"
 #include "communication.h"
 #include "wse/host/barrier.h"
@@ -583,6 +584,22 @@ struct WseRun {
                 }))
                 used_allocations.push_back(a);
         };
+        auto publish_peer = [&](uint32_t device, uint32_t core) {
+            bool found = false;
+            for (uint32_t i = 0; i < allocation_count; ++i) {
+                const auto &a = allocations[i];
+                if (a.device_id != device || a.owner % cores != core) continue;
+                publish_window(a);
+                found = true;
+            }
+            return found;
+        };
+        const auto *peers =
+            descriptor_table<wse::CollectiveMember>(*d, d->collective_peers_offset, d->collective_peer_count);
+        for (uint64_t m = 0; m < d->collective_peer_count; ++m) {
+            if (!publish_peer(peers[m].device_id, peers[m].core_id))
+                throw std::invalid_argument("Missing remote collective SRAM window");
+        }
         const auto *definitions = descriptor_table<WseGroupPlan>(*d, d->groups_offset, d->group_count);
         std::vector<bool> published(d->group_count);
         auto validate_storage = [&](uint64_t address, uint64_t bytes) {
@@ -669,10 +686,7 @@ struct WseRun {
                 for (uint32_t m = 0; m < def.member_count; ++m) {
                     const auto &member = members[m];
                     if (!allocation_count || member.device_id == allocations[0].device_id) continue;
-                    for (uint32_t i = 0; i < allocation_count; ++i) {
-                        const auto &a = allocations[i];
-                        if (a.device_id == member.device_id && a.owner % cores == member.core_id) publish_window(a);
-                    }
+                    publish_peer(member.device_id, member.core_id);
                 }
             }
             const auto *placements =
@@ -1033,7 +1047,7 @@ wse::DmaPort wse::ManagedDma::kernel_port() {
     };
 }
 
-extern "C" WseRun *wse_create_run_with_gm_windows_v4(
+extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, size_t region_count,
     uint32_t devices_per_gm_domain, const wse::SramAllocation *allocations, uint32_t allocation_count,
     const WseCalendarBinding *binding, uint32_t swimlane_level, char *error, size_t error_size,

@@ -156,21 +156,22 @@ A5, A6 and WSE, including libraries that submit no resource edges. Use
 matching installation and replace cached orchestration binaries. Roll back
 both sides together.
 
-At registration the Host calls the library's `framework_check_orch_abi` with
+At registration the A2/A3, A5 and A6 hosts call the library's `framework_check_orch_abi` with
 ABI version 3, `sizeof(OrchOps)` and the runtime's capability mask. A missing
 symbol, a version or size mismatch, or an unknown bit fails registration.
 Reordering fields without changing the table size requires a version bump
 because the check cannot detect the change.
 
-WSE also checks its placement and communication callbacks with
-`framework_check_wse_orch_abi` (`WSE_ORCH_ABI_VERSION` and `sizeof(WseOrchOps)`).
-Recompile WSE orchestration libraries built before this check was added.
+Deploy the WSE Runtime, orchestration libraries, PE Executor and kernels
+together from one build. WSE resolves the orchestration entry, context binding
+and cleanup symbols at registration. Replace cached binaries whenever the
+interface changes. WSE performs no runtime ABI version negotiation.
 
 All four backends recognize bit 0 (`ORCH_CALENDAR_RESOURCES`). Only A5
 advertises it and accepts nonempty lists between outer kernels and Graph
 invocations, or between kernels in a single recording. The `graph_begin`
 callback takes a borrowed `ResourcePredecessors` argument by value.
-A2/A3, A6 and WSE pass a zero mask and reject nonempty lists
+A2/A3 and A6 pass a zero mask. A2/A3, A6 and WSE reject nonempty lists
 at submission. A zero count follows the backend's ordinary submission rules.
 Use `rt_submit_wse_task` for WSE placement.
 

@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
 #include <array>
 #include <cstring>
@@ -57,23 +58,21 @@ inline uint32_t workspace_offset(
     return start;
 }
 
-// Parent membership is canonicalized in define_group. WO selects eight of
-// sixteen local Cores. HC selects the same lane across all eighty Cores.
-template <size_t Ranks, size_t Lanes, size_t N, class Buffer>
+// Each contiguous set of Ranks placements defines an independent collective.
+template <size_t Ranks, size_t N, class Buffer>
 inline void prepare_tables(
     const std::array<Placement, N> &members, const std::array<uint8_t *, N> &frames, unsigned table_offset,
     unsigned ready_offset, unsigned required, Buffer buffer
 ) {
     static_assert(N % Ranks == 0);
-    struct Table {
-        std::array<uint32_t, Ranks> indices;
-        std::array<wse::CollectiveBuffer, Ranks> buffers;
-    };
-    static_assert(sizeof(Table) == Ranks * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer)));
-    if (ready_offset >= table_offset || table_offset > required || sizeof(Table) * Lanes > required - table_offset)
+    using Group = wse::CollectiveGroup<Ranks>;
+    using Buffers = std::array<wse::CollectiveBuffer, Ranks>;
+    if (ready_offset >= table_offset || table_offset > required || table_offset % alignof(Group) ||
+        sizeof(Group) + sizeof(Buffers) > required - table_offset)
         throw std::invalid_argument("Invalid collective table extent");
     for (size_t first = 0; first < N; first += Ranks) {
-        std::array<Table, Lanes> tables;
+        Group group{};
+        Buffers buffers{};
         bool built = false;
         for (size_t owner = first; owner < first + Ranks; ++owner) {
             auto *frame = frames[owner];
@@ -82,24 +81,20 @@ inline void prepare_tables(
             if (!built) {
                 for (size_t rank = 0; rank < Ranks; ++rank) {
                     const auto &member = members[first + rank];
-                    uint32_t parent = 0;
-                    for (const auto &other : members) {
+                    for (const auto &other : members)
                         if (&member != &other && member.key() == other.key())
                             throw std::invalid_argument("Duplicate collective Core");
-                        if (other.key() < member.key()) ++parent;
-                    }
-                    for (unsigned pe = 0; pe < Lanes; ++pe) {
-                        auto &table = tables[pe];
-                        table.indices[rank] = 4 * parent + pe;
-                        table.buffers[rank] = buffer(member.offset, pe);
-                        if (!wse::detail::valid_buffers(table.buffers[rank], uint64_t(member.offset) + required, false))
-                            throw std::invalid_argument("Invalid collective buffer layout");
-                    }
+                    group.members[rank] = {member.device, member.core};
+                    buffers[rank] = buffer(member.offset);
+                    if (!wse::detail::valid_buffers(buffers[rank], uint64_t(member.offset) + required, false))
+                        throw std::invalid_argument("Invalid collective buffer layout");
                 }
                 built = true;
             }
+            group.local_rank = owner - first;
             std::memset(frame, 0, required);
-            std::memcpy(frame + table_offset, tables.data(), sizeof(tables));
+            std::memcpy(frame + table_offset, &group, sizeof(group));
+            std::memcpy(frame + table_offset + sizeof(group), buffers.data(), sizeof(buffers));
             frame[ready_offset] = 1;
         }
     }

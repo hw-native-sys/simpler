@@ -72,7 +72,7 @@ private:
     struct ActiveRun;
     std::unique_ptr<ActiveRun> active_run_;
     simpler::common::sim_host::SimRunCompletion completion_;
-    decltype(&wse_create_run_with_gm_windows_v4) create_run_{nullptr};
+    decltype(&wse_create_run_with_gm_windows) create_run_{nullptr};
     decltype(&wse_destroy_run) destroy_run_{nullptr};
     decltype(&wse_cancel_run) cancel_run_{nullptr};
     decltype(&wse_dma_visible) dma_visible_{nullptr};

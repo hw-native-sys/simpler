@@ -9,9 +9,9 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "wse/collective_group.h"
 #include "wse/collective_requirements.h"
 #include "wse/dma.h"
-#include "wse/group.h"
 #include <algorithm>
 #include <array>
 #include <pto/pto-inst.hpp>
@@ -20,26 +20,6 @@
 namespace wse {
 
 enum class ReduceOp { SUM, MAX, MIN };
-// Logical rank order within a registered PE group. The Host supplies the
-// parent rank of each participant. No additional barrier or Group ID is needed.
-template <size_t N>
-struct GroupRanks {
-    Group parent;
-    const std::array<uint32_t, N> &indices;
-    uint32_t first = 0;
-    constexpr uint32_t size() const { return N; }
-    uint32_t rank() const {
-        const auto me = parent.rank();
-        for (uint32_t i = 0; i < N; ++i)
-            if (first + uint64_t(indices[i]) == me) return i;
-        throw std::invalid_argument("Caller missing from collective ranks");
-    }
-    GroupEndpoint member(uint32_t i) const {
-        if (i >= N || first + uint64_t(indices[i]) >= parent.size())
-            throw std::invalid_argument("Invalid collective rank mapping");
-        return parent.member(first + indices[i]);
-    }
-};
 
 namespace detail {
 template <class B>
@@ -47,8 +27,8 @@ inline constexpr uint32_t ranks = std::extent_v<B>;
 template <size_t N>
 inline constexpr uint32_t ranks<std::array<CollectiveBuffer, N>> = N;
 
-template <class G>
-inline const SramAllocation &rank_window(const int64_t *args, const G &group, uint32_t rank) {
+template <size_t N>
+inline const SramAllocation &rank_window(const int64_t *args, const CollectiveGroup<N> &group, uint32_t rank) {
     if (rank >= group.size()) throw std::invalid_argument("Invalid collective rank");
     const auto endpoint = group.member(rank);
     const auto *global = reinterpret_cast<const GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX]);
@@ -63,15 +43,17 @@ inline const SramAllocation &rank_window(const int64_t *args, const G &group, ui
         window = windows + i;
     }
     if (!window) throw std::out_of_range("Missing application SRAM");
+    if (rank == group.rank() && window->owner != static_cast<uint32_t>(get_core_id()))
+        throw std::invalid_argument("Collective rank does not belong to the calling Core");
     return *window;
 }
 
 // Validate every participant before issuing any write, including remote scratch and counters.
-template <class B, class G>
-inline auto validate_windows(const int64_t *args, const G &group, const B &buffers, bool sparse = false) {
-    const auto &port = dma_port(args);
-    if (port.has_tickets(port.engine, get_pe_id()))
-        throw std::invalid_argument("Consume all DMA tickets on this PE before entering a collective");
+template <class B, size_t N>
+inline auto
+validate_windows(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, bool sparse = false) {
+    if (detail::dma_has_tickets(args))
+        throw std::invalid_argument("Consume all DMA tickets before entering a collective");
     constexpr auto count = ranks<B>;
     static_assert(count > 0, "Expected a fixed-size CollectiveBuffer table");
     std::array<uint64_t, count> base{};
@@ -103,7 +85,7 @@ inline DmaSubscription subscribe_next(const int64_t *args, uint64_t address, uin
     const auto next = expect_cnt + static_cast<uint32_t>(bytes);
     auto sub = wse::dma_subscribe(args, address, next);
     expect_cnt = next;
-    return sub;
+    return sub.with_group_timeout();
 }
 
 // Check each Core's reads against its writes, including the local copy.
@@ -182,8 +164,8 @@ inline void tile_reduce(uint64_t dst, uint64_t src, uint64_t bytes, ReduceOp op)
 }
 }  // namespace detail
 
-template <class B>
-inline void broadcast(const int64_t *args, const Group &group, const B &buffers, uint32_t payload_bytes) {
+template <class B, size_t N>
+inline void broadcast(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -213,8 +195,8 @@ inline void broadcast(const int64_t *args, const Group &group, const B &buffers,
     }
 }
 
-template <class B>
-inline void scatter(const int64_t *args, const Group &group, const B &buffers, uint32_t payload_bytes) {
+template <class B, size_t N>
+inline void scatter(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -248,8 +230,8 @@ inline void scatter(const int64_t *args, const Group &group, const B &buffers, u
     }
 }
 
-template <class B>
-inline void gather(const int64_t *args, const Group &group, const B &buffers, uint32_t payload_bytes) {
+template <class B, size_t N>
+inline void gather(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -284,8 +266,9 @@ inline void gather(const int64_t *args, const Group &group, const B &buffers, ui
     }
 }
 
-template <class T = float, class B>
-inline void reduce(const int64_t *args, const Group &group, const B &buffers, uint32_t payload_bytes, ReduceOp op) {
+template <class T = float, class B, size_t N>
+inline void
+reduce(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes, ReduceOp op) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -318,8 +301,8 @@ inline void reduce(const int64_t *args, const Group &group, const B &buffers, ui
     } else detail::tile_copy(base[rank] + local.dst_offset, data, width);
 }
 
-template <class B, class G>
-inline void allgather(const int64_t *args, const G &group, const B &buffers, uint32_t payload_bytes) {
+template <class B, size_t N>
+inline void allgather(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -382,9 +365,10 @@ inline void allgather(const int64_t *args, const G &group, const B &buffers, uin
     }
 }
 
-template <class T = float, class B>
-inline void
-reduce_scatter(const int64_t *args, const Group &group, const B &buffers, uint32_t payload_bytes, ReduceOp op) {
+template <class T = float, class B, size_t N>
+inline void reduce_scatter(
+    const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes, ReduceOp op
+) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -452,8 +436,9 @@ reduce_scatter(const int64_t *args, const Group &group, const B &buffers, uint32
     }
 }
 
-template <class T = float, class B, class G>
-inline void allreduce(const int64_t *args, const G &group, const B &buffers, uint32_t payload_bytes, ReduceOp op) {
+template <class T = float, class B, size_t N>
+inline void
+allreduce(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes, ReduceOp op) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -548,8 +533,8 @@ inline void allreduce(const int64_t *args, const G &group, const B &buffers, uin
     }
 }
 
-template <class B>
-inline void alltoall(const int64_t *args, const Group &group, const B &buffers, uint32_t payload_bytes) {
+template <class B, size_t N>
+inline void alltoall(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, uint32_t payload_bytes) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers);
     const auto rank = group.rank();
@@ -587,9 +572,10 @@ inline void alltoall(const int64_t *args, const Group &group, const B &buffers, 
         );
 }
 
-template <class B>
-inline void
-allgatherv(const int64_t *args, const Group &group, const B &buffers, const DmaLayout<detail::ranks<B>> &blocks) {
+template <class B, size_t N>
+inline void allgatherv(
+    const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, const DmaLayout<detail::ranks<B>> &blocks
+) {
     constexpr auto n = detail::ranks<B>;
     const auto base = detail::validate_windows(args, group, buffers, true);
     const auto rank = group.rank();
@@ -624,12 +610,13 @@ allgatherv(const int64_t *args, const Group &group, const B &buffers, const DmaL
 
 // The planner checks cross-source collisions and computes the incoming threshold.
 // Only this rank's nonempty sends and receive counter are needed at execution.
-template <class G>
-inline void
-alltoallv(const int64_t *args, const G &group, const AllToAllVSend *sends, uint32_t count, AllToAllVReceive receive) {
-    const auto &port = dma_port(args);
-    if (port.has_tickets(port.engine, get_pe_id()) || (count && !sends))
-        throw std::invalid_argument("AllToAllV requires an idle PE and a valid send list");
+template <size_t N>
+inline void alltoallv(
+    const int64_t *args, const CollectiveGroup<N> &group, const AllToAllVSend *sends, uint32_t count,
+    AllToAllVReceive receive
+) {
+    if (detail::dma_has_tickets(args) || (count && !sends))
+        throw std::invalid_argument("AllToAllV requires an idle DMA issuer and a valid send list");
     const auto rank = group.rank();
     const auto &local = detail::rank_window(args, group, rank);
     auto fits = [](uint32_t offset, uint32_t bytes, uint64_t capacity) {

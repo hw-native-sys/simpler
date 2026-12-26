@@ -52,18 +52,18 @@ void check_hc() {
     std::vector<uint8_t> frame(l::REQUIRED);
     frames[0] = frame.data();
     auto prepare = [&] {
-        prepare_tables<80, 4>(members, frames, l::TABLE, l::READY, l::REQUIRED, l::buffer);
+        prepare_tables<80>(members, frames, l::TABLE, l::READY, l::REQUIRED, l::buffer);
     };
     prepare();
-    for (unsigned lane = 0; lane < 4; ++lane) {
-        auto *table = frame.data() + l::TABLE + lane * l::TABLE_STRIDE;
-        for (unsigned i = 0; i < 80; ++i) {
-            uint32_t index;
-            std::memcpy(&index, table + i * 4, 4);
-            assert(index == 4 * (devices[i % 4] * 20 + 19 - i / 4) + lane);
-            auto expected = l::buffer(128 * (i + 1), lane);
-            assert(std::memcmp(table + 80 * 4 + i * sizeof(expected), &expected, sizeof(expected)) == 0);
-        }
+    static_assert(l::PAYLOAD == 2048 && l::COUNTERS == 13);
+    const auto *table = frame.data() + l::TABLE;
+    wse::CollectiveGroup<80> group{};
+    std::memcpy(&group, table, sizeof(group));
+    assert(group.rank() == 0);
+    for (unsigned i = 0; i < group.size(); ++i) {
+        assert(group.member(i).device_id == devices[i % 4] && group.member(i).core_id == 29 - i / 4);
+        auto expected = l::buffer(128 * (i + 1));
+        assert(std::memcmp(table + sizeof(group) + i * sizeof(expected), &expected, sizeof(expected)) == 0);
     }
     frame[l::TABLE] = 123;
     frame[l::NOTIFY] = 42;
@@ -86,16 +86,17 @@ void check_wo() {
         members[i] = {0, 15 - i, 128 * i};
         frames[i] = storage.data() + i * l::REQUIRED;
     }
-    prepare_tables<8, 1>(members, frames, l::TABLE, l::READY, l::REQUIRED, l::buffer);
+    prepare_tables<8>(members, frames, l::TABLE, l::READY, l::REQUIRED, l::buffer);
     for (unsigned i = 0; i < 16; ++i) {
         auto *table = frames[i] + l::TABLE;
-        for (unsigned rank = 0; rank < 8; ++rank) {
+        wse::CollectiveGroup<8> group{};
+        std::memcpy(&group, table, sizeof(group));
+        assert(group.rank() == i % 8);
+        for (unsigned rank = 0; rank < group.size(); ++rank) {
             unsigned peer = i / 8 * 8 + rank;
-            uint32_t index;
-            std::memcpy(&index, table + rank * 4, 4);
-            assert(index == (15 - peer) * 4);
-            auto expected = l::buffer(128 * peer, 0);
-            assert(std::memcmp(table + 8 * 4 + rank * sizeof(expected), &expected, sizeof(expected)) == 0);
+            assert(group.member(rank).device_id == 0 && group.member(rank).core_id == 15 - peer);
+            auto expected = l::buffer(128 * peer);
+            assert(std::memcmp(table + sizeof(group) + rank * sizeof(expected), &expected, sizeof(expected)) == 0);
         }
     }
 }

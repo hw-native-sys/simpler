@@ -8,9 +8,29 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "launch_spec.h"
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
 
-// Compiled into the orchestration DSO alongside the common OrchOps check.
-extern "C" __attribute__((visibility("default"))) bool framework_check_wse_orch_abi(uint32_t version, uint32_t bytes) {
-    return version == WSE_ORCH_ABI_VERSION && bytes == sizeof(WseOrchOps);
-}
+namespace wse {
+struct CollectiveMember {
+    uint32_t device_id, core_id;
+};
+
+// Each Core receives its own rank and the same ordered physical members.
+template <size_t N>
+struct CollectiveGroup {
+    static_assert(N > 0 && N <= UINT32_MAX);
+    uint32_t local_rank;
+    std::array<CollectiveMember, N> members;
+
+    constexpr uint32_t size() const { return N; }
+    constexpr uint32_t rank() const { return local_rank; }
+    constexpr CollectiveMember member(uint32_t i) const {
+        if (i >= N) throw std::invalid_argument("Invalid collective rank");
+        return members[i];
+    }
+};
+}  // namespace wse

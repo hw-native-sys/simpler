@@ -94,6 +94,11 @@ def _run(program, platform, device, path, *, lanes=None, fail=False):
         args.add_tensor(managed.tensor((64,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
         tag = TensorArgType.OUTPUT_EXISTING if collective else TensorArgType.INOUT
         args.add_tensor(private.tensor((size,), DataType.UINT8), tag)
+        tables = []
+        if collective:
+            tables = memory.alloc_local([6, 2], shape=(64,), dtype=DataType.UINT8)
+            for table in tables:
+                args.add_tensor(table.tensor((64,), DataType.UINT8), TensorArgType.INOUT)
         args.add_scalar(gate)
         args.add_scalar(int(fail) if collective else lanes)
         run = worker.submit(worker.register(program), args, scenes.capture_config(path))
@@ -111,7 +116,7 @@ def _run(program, platform, device, path, *, lanes=None, fail=False):
             _check_handoff(path)
         else:
             _check_events(path, lanes)
-        memory.free_local([source, managed, private])
+        memory.free_local([source, managed, private, *tables])
 
 
 @pytest.mark.parametrize("lanes", [3, 4], ids=["idle-receiver", "busy-receiver"])
@@ -142,8 +147,8 @@ if __name__ == "__main__":
             platform,
             kernels,
             "mixed.cpp",
-            [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR],
-            [("collective.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR, D.SCALAR, D.SCALAR])],
+            [D.IN, D.OUT, D.OUT, D.INOUT, D.INOUT, D.SCALAR, D.SCALAR],
+            [("collective.cpp", [D.IN, D.OUT, D.IN, D.IN, D.SCALAR, D.SCALAR])],
             pools=((2, 256),),
         )
         _run(program, platform, device, root / "fail", fail=True)

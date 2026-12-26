@@ -25,6 +25,13 @@ inline const DmaPort &dma_port(const int64_t *args) {
     return global->dma;
 }
 
+namespace detail {
+inline bool dma_has_tickets(const int64_t *args) {
+    const auto &port = dma_port(args);
+    return port.has_tickets(port.engine, get_pe_id());
+}
+}  // namespace detail
+
 inline DmaEvent dma_submit(const int64_t *args, const DmaTransfer &transfer) {
     const auto &port = dma_port(args);
     return port.submit(port.engine, get_pe_id(), transfer);
@@ -74,6 +81,15 @@ class DmaSubscription {
     void *engine_;
     const uint32_t *counter_;
     uint32_t threshold_;
+    bool bounded_ = false;
+
+public:
+    // A collective sender may exit silently even when no barrier Group is bound.
+    DmaSubscription with_group_timeout() const {
+        auto copy = *this;
+        copy.bounded_ = true;
+        return copy;
+    }
 };
 
 // expect_cnt is the absolute cumulative byte count. Subscribing never changes it.
@@ -101,8 +117,9 @@ inline void dma_wait_notify(const int64_t *args, DmaSubscription sub) {
     // A Group peer can exit without publishing its bytes or reporting an error.
     // Bound the wait independently of scheduler cancellation, as for Group barriers.
     using Clock = std::chrono::steady_clock;
-    const auto deadline =
-        local->group_count ? Clock::now() + std::chrono::seconds(GROUP_WAIT_SECONDS) : Clock::time_point::max();
+    const auto deadline = (sub.bounded_ || local->group_count) ?
+                              Clock::now() + std::chrono::seconds(GROUP_WAIT_SECONDS) :
+                              Clock::time_point::max();
     detail::wait_counter(sub.counter_, sub.threshold_, *local->run_failed, deadline);
 }
 }  // namespace wse

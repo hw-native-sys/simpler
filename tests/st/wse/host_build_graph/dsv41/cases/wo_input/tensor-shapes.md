@@ -22,9 +22,9 @@ the result. Each Device launches 16 Blocks.
 
 Each active Core reserves 41,984 bytes for input heads and final outputs.
 A rotation table supplied by the Host takes another 2,048 bytes.
-The workspace uses 40,512 bytes for a 64-byte header, the packed head (4,224 bytes),
+The workspace uses 40,576 bytes for a 64-byte header, the packed head (4,224 bytes),
 a remote rotation copy (2,048 bytes), the AllGather result (33,792 bytes),
-the C++ rank table (288 bytes), notification state, the ready flag and padding.
+the C++ rank table (324 bytes), notification state, the ready flag and padding.
 
 `fixed_batch` aligns with Recipes BF16 angle inputs. The Host reads D96 cos and inverse-rotation sin, restores sin to the forward coefficient, rounds both to BF16 using round-to-nearest-even, then expands them to FP32 and distributes them interleaved as `[token, pair, (cos, sin)]`. L0, L2, L3, L20, L24 and L25 round forward coefficients to BF16 during Q/KV projection deployment; WO directly reuses this FP32-stored table for inverse rotation. The six layers' CPU Golden also computes Q, KV and WO from the same forward logical inputs.
 
