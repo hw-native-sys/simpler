@@ -14,10 +14,10 @@
 
 namespace dsv41::k {
 struct Layout {
-    uint32_t wk, partial, sum_table, record_peer;
+    uint32_t wk, partial, lanes, comm, notify;
     uint32_t gamma, sine, cosine, ht;
     uint32_t rope, output, records;
     uint32_t split[2], combined[2], first_row;
 };
-static_assert(sizeof(Layout) == 64);
+static_assert(sizeof(Layout) == 68);
 }  // namespace dsv41::k

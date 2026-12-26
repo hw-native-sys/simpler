@@ -152,6 +152,16 @@ the expected byte counts on replay. The input Group barriers still order
 input accesses. Replay requires no Host writes to the notification state.
 Retire each run before reusing its buffers and redeploy before 32-bit overflow.
 
+For the remaining operators, deployment binds rank-local send records
+and initializes writable notification storage once. Each independent
+AllToAllV receive uses two adjacent uint32 words. Fixed-size collectives
+store all arrival words followed by all targets in each lane. Use
+`collective_counter_bytes` when sizing those regions. Preserve the
+original FP32 order for reductions that depend on it by delivering
+partials to their owners and distributing the ordered results.
+When sharing a layer with fixed cache tables, workspace planning checks
+the first-fit allocation against the retained ranges before submission.
+
 Pass `stage_placements` to a layer's `deploy` to override any of the following
 stages. Each row has 30 entries for `wo_input`, `gate` and `ffn`, or 20 for
 `wo_projection` and `hc_ffn`. Omitted stages keep their defaults. The resident

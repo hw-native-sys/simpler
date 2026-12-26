@@ -8,13 +8,16 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <algorithm>
+#include <array>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
 #include <wse/group.h>
+#include <wse/pipe_sync.h>
 #include "../orchestration/layout.h"
-#include "../../../../common/allreduce/inplace.h"
-#include "../../../../common/exchange/indexed_rows.h"
+#include <wse/collective.h>
+#include "../../../../common/collective_group.h"
 #include "../../../../common/mx_tile.h"
 #include "../../../../common/linx_core_context.h"
 
@@ -61,7 +64,7 @@ using GateReduction = pto::VecTileM32<float, Tokens, TileCols, Tokens, 1>;
 using GateColumn = pto::VecTileM32<float, Tokens, 1>;
 using MaskTile = pto::VecTileM32<uint16_t, Tokens, TileCols>;
 
-static_assert(layout::Packet == Streams * StatsWidth * sizeof(float));
+static_assert(layout::PacketSrc == Streams * StatsWidth * sizeof(float));
 static_assert(layout::Weight - layout::Packet == Tokens * PacketRowBytes);
 static_assert(layout::WeightScales - layout::Weight == InputWidth * LocalOutput);
 static_assert(layout::GateWeight - layout::WeightScales == ScaleCols * LocalOutput);
@@ -85,20 +88,38 @@ void copy_row(T *output, T *input) {
     pto::TSTORE(target, data);
 }
 
-// The producer writes its final stripe in place. Each other rank reads it exactly once.
+struct Directory {
+    std::array<uint32_t, Owners> ranks;
+    std::array<wse::CollectiveBuffer, Owners> statistics;
+    std::array<uint32_t, LookupOwners> lookup_ranks;
+    std::array<wse::CollectiveBuffer, LookupOwners> pkt_ag_buffers;
+    std::array<uint32_t, 20> pkt_bcast_ranks;
+    std::array<wse::CollectiveBuffer, 20> pkt_bcast_buffers;
+    std::array<wse::CollectiveBuffer, LookupOwners> rows_gather_buffers;
+};
+static_assert(sizeof(Directory) == layout::DirectoryBytes);
+
+// PE 0 gathers 4x12,672 B lookup packets across 4 devices via allgather(4), then broadcasts 50,688 B within each
+// device.
 void gather_lookup(
-    unsigned pe, uint8_t *arena, bool write_lookup, unsigned rank, const peer::Endpoint *peers,
-    const wse::BlockGroup &block
+    int64_t *args, unsigned pe, uint8_t *arena, bool write_lookup, unsigned rank, const Directory &directory,
+    wse::Group group, const wse::BlockGroup &block
 ) {
-    if (pe != rank) {
-        constexpr unsigned line = 64;
-        static_assert(layout::Packet % line == 0 && LookupPacketBytes % line == 0);
-        static_assert(layout::Rows % line == 0 && LookupRowBytes % line == 0);
-        const auto start = layout::Packet + pe * LookupPacketBytes;
-        exchange::read_indexed_row(peers[pe], start / line, line, LookupPacketBytes / line, arena + start);
-        if (write_lookup && rank == 0) {
-            exchange::read_indexed_row(
-                peers[pe], layout::Rows / line, line, LookupRowBytes / line, arena + layout::Rows + pe * LookupRowBytes
+    if (pe == 0) {
+        if (rank < LookupOwners) {
+            wse::allgather(
+                args, dsv41::collective_group(group, directory.lookup_ranks), directory.pkt_ag_buffers,
+                LookupPacketBytes
+            );
+        }
+        wse::broadcast(
+            args, dsv41::collective_group(group, directory.pkt_bcast_ranks), directory.pkt_bcast_buffers,
+            Tokens * PacketRowBytes
+        );
+        if (write_lookup && rank < LookupOwners) {
+            wse::gather(
+                args, dsv41::collective_group(group, directory.lookup_ranks), directory.rows_gather_buffers,
+                LookupRowBytes
             );
         }
     }
@@ -273,8 +294,8 @@ inline void write_residual(
 
 // Preserve both value producers' rounded tiles until the last gate statistic is visible.
 inline void apply_gate(
-    unsigned pe, uint8_t *arena, BF *input_x, BF *output, unsigned rank, unsigned device, const peer::Endpoint *peers,
-    const wse::Group &barrier, ProjectionTile &key_low, ProjectionTile &key_high, ProjectionTile &local_value
+    int64_t *args, unsigned pe, uint8_t *arena, BF *input_x, BF *output, const Directory &directory, wse::Group group,
+    ProjectionTile &key_low, ProjectionTile &key_high, ProjectionTile &local_value
 ) {
     auto *x = input_x + pe * Shard;
     auto *y = output + pe * Shard;
@@ -287,22 +308,22 @@ inline void apply_gate(
         x_low, x_high, key_low, key_high, reinterpret_cast<float *>(arena + layout::GateWeight) + pe * Shard, stats
     );
     pipe_sync();
-    barrier.sync();
-    if (rank == pe) {
-        // Only the four reducing ranks have an 80-member directory.
-        const auto lane = peer::mixed_group(arena, layout::Packet, rank, Owners, peers, device);
-        allreduce::sum_inplace<Streams, StatsWidth, StatsWidth, Owners>(
-            lane, {reinterpret_cast<float *>(arena + layout::Stats)}, allreduce::Phase::Reduce
+    auto *partial = reinterpret_cast<double *>(arena + layout::StatsPartial + pe * 256u);
+    auto *total = reinterpret_cast<double *>(arena + layout::StatsTotal + pe * 256u);
+    for (unsigned i = 0; i < 32; ++i)
+        partial[i] = i < StatsWidth ? static_cast<double>(stats[i]) : 0.0;
+    pipe_sync();
+    wse::init_block_group(args).sync();
+    if (pe == 0) {
+        wse::allreduce<double>(
+            args, dsv41::collective_group(group, directory.ranks), directory.statistics, 1024u, wse::ReduceOp::SUM
         );
     }
     pipe_sync();
-    barrier.sync();
-    if (rank != pe) {
-        // Each stream consumes one final 96-byte row. The owner is already local.
-        exchange::read_indexed_row(peers[pe], pe, StatsWidth * sizeof(float), 1, reinterpret_cast<uint8_t *>(stats));
-    }
+    wse::init_block_group(args).sync();
+    for (unsigned i = 0; i < StatsWidth; ++i)
+        stats[i] = static_cast<float>(total[i]);
     pipe_sync();
-    barrier.sync();
     GateColumn gates;
     compute_gates(stats, gates);
     Matrix<uint8_t, Tokens, 1> mask_mem(arena + layout::ImageMask);
@@ -345,9 +366,9 @@ void lookup_local(unsigned pe, uint8_t *arena, bool write_lookup, unsigned rank)
             for (unsigned bucket = first; bucket < first + heads_per_pe; ++bucket) {
                 const unsigned output = token * HashCols + bucket;
                 const int32_t row = rolling % buckets[bucket] + offsets[bucket];
-                if (write_lookup) reinterpret_cast<int32_t *>(arena + layout::Rows)[output] = row;
+                if (write_lookup) reinterpret_cast<int32_t *>(arena + layout::RowSrc)[output] = row;
                 const unsigned index = table_index(reinterpret_cast<int32_t *>(table + layout::TableIds), count, row);
-                auto *packet = arena + layout::Packet + rank * LookupPacketBytes + token * PacketRowBytes;
+                auto *packet = arena + layout::PacketSrc + token * PacketRowBytes;
                 copy_row<RowWidth>(packet + bucket * RowWidth, codes + index * RowWidth);
                 copy_row<RowWidth / 32>(
                     packet + InputWidth + bucket * (RowWidth / 32), scales + index * (RowWidth / 32)
@@ -365,23 +386,23 @@ extern "C" void engram_compute(int64_t *args) {
     };
     auto *arena = tensor(args[0]);
     auto *x = reinterpret_cast<BF *>(tensor(args[1]));
-    auto *endpoints = reinterpret_cast<const peer::Endpoint *>(tensor(args[2]));
+    const auto &directory = *reinterpret_cast<const Directory *>(tensor(args[2]));
     auto *y = reinterpret_cast<BF *>(tensor(args[3]));
-    const unsigned rank = args[5], device = args[6], pe = get_pe_id();
+    const unsigned rank = args[5], pe = get_pe_id();
     const bool write_lookup = args[7];
     auto block = wse::init_block_group(args);
-    auto barrier = wse::init_group(args, args[4]);
-    const unsigned members = rank < LookupOwners ? Owners : LookupOwners;
-    if (rank >= Owners || reinterpret_cast<Tensor *>(args[2])->nbytes() != members * sizeof(peer::Endpoint))
-        __builtin_trap();
+    auto group = wse::init_group(args, args[4]);
+    if (rank >= Owners || reinterpret_cast<Tensor *>(args[2])->nbytes() != sizeof(Directory)) __builtin_trap();
+    pipe_sync();
+    group.sync();
     if (rank < LookupOwners) lookup_local(pe, arena, write_lookup, rank);
     pipe_sync();
-    barrier.sync();
-    gather_lookup(pe, arena, write_lookup, rank, endpoints, block);
+    block.sync();
+    gather_lookup(args, pe, arena, write_lookup, rank, directory, group, block);
     ProjectionTile key_low, key_high, value;
     project(pe, arena, write_lookup ? reinterpret_cast<BF *>(arena + layout::KV) : nullptr, key_low, key_high, value);
     operator_linx::invoke(args, [&] {
-        apply_gate(pe, arena, x, y, rank, device, endpoints, barrier, key_low, key_high, value);
+        apply_gate(args, pe, arena, x, y, directory, group, key_low, key_high, value);
     });
 }
 extern "C" void kernel_entry(int64_t *args) { engram_compute(args); }

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import struct
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from enum import Enum
@@ -18,10 +20,11 @@ from enum import Enum
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
+from .....common import collective_reqs as reqs
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
 from .....common.candidate_pool import require_candidates
-from .....common.deployment import CORES, LI_GROUPS, pack_core_list, require_die
+from .....common.deployment import CORES, LI_GROUPS, FrameInputs, allocate_frames, pack_core_list, require_die
 from .....common.index_scan_inputs import (
     CAND_POOL,
     SELECTION,
@@ -557,6 +560,13 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
         _plan_headers(plan, frame, receiver)
         if f.rows:
             frame.reserve("cache", 80, 8)
+            if not (flags & L.LOCAL_CACHE):
+                raw_pages = plan.split_table if plan.rescan else plan.split_table[pages]
+                unique_pages = tuple(sorted({int(p) for p in raw_pages}))
+                frame.unique_pages = unique_pages
+                frame.cache_rows = len(unique_pages) * 128
+                frame.reserve("local_k", len(unique_pages) * 8192, 64)
+                frame.reserve("local_s", len(unique_pages) * 512, 64)
         score_rows = score_count if observe else f.rows
         frame.reserve("maxima", 2 * frame.block_capacity, 2)
         frame.reserve("indices", 4 * f.rows * plan.rescan, 4)
@@ -675,7 +685,12 @@ def _inputs(batch, plan, cleanup, frame, local_pages, addresses, immutable):
         )
     if frame.page_count:
         start, n = (0, len(plan.split_table)) if plan.rescan else (frame.page_start, frame.page_count)
-        if frame.site in local_pages:
+        if frame.unique_pages:
+            remapped = np.asarray(
+                [frame.unique_pages.index(int(p)) for p in plan.split_table[start : start + n]], dtype="<u4"
+            )
+            pages = store(remapped.tobytes(), DataType.UINT32, (n,))[1]
+        elif frame.site in local_pages:
             binding, rank = local_pages[frame.site]
             pages = cache_operand(batch, binding, rank, first=start, words=n).tensor
         else:
@@ -760,9 +775,62 @@ def _remote_packets(batch, t, token, merger, arenas):
     return packets
 
 
+def _append_cache_runs(ks, a, local_k, local_s, unique_pages, cache_transfers):
+    run_idx = 0
+    while run_idx < len(unique_pages):
+        p_start = unique_pages[run_idx]
+        run_len = 1
+        while run_idx + run_len < len(unique_pages) and unique_pages[run_idx + run_len] == p_start + run_len:
+            run_len += 1
+        cache_transfers.append(
+            (
+                ks[0].child,
+                ks[0].core,
+                ks[0].address,
+                p_start * 8192,
+                a.child,
+                a.core,
+                local_k.address,
+                run_idx * 8192,
+                run_len * 8192,
+            )
+        )
+        cache_transfers.append(
+            (
+                ks[1].child,
+                ks[1].core,
+                ks[1].address,
+                p_start * 512,
+                a.child,
+                a.core,
+                local_s.address,
+                run_idx * 512,
+                run_len * 512,
+            )
+        )
+        run_idx += run_len
+
+
+def _bind_c1_tables(batch, table, plan, t, group, x, live, selection):
+    receiver = plan.slots[t].index(x.site)
+    if receiver < 10:
+        local = plan.selection_fa[t, receiver // 5, receiver % 5]
+        out = [_operand(batch, local.slice(0, live), write=True)]
+        if receiver:
+            out.append(selection[t][x.root])
+        table("header", out)
+    if "block" in x.slots:
+        size = L.header_bytes(x.visible, blocks=True)
+        out = [_operand(batch, plan.candidates[group[0]].slice(0, size), write=True)]
+        if receiver:
+            out.insert(0, _operand(batch, plan.pool[group[receiver]].slice(0, size), write=True))
+        table("block", out)
+
+
 def _directories(batch, plan, frames, arenas, views, addresses, immutable):
     selection = {}
     actual = {}
+    cache_transfers = []
     replicas = {(v.child, v.core): rank for rank, v in views["split_k"].items()}
     local = {x.site for x in frames.values() if x.fragment.rows}
     # Share nonlocal reads across the replicas which have no scoring reader at their own site.
@@ -799,29 +867,25 @@ def _directories(batch, plan, frames, arenas, views, addresses, immutable):
 
             if x.fragment.rows:
                 rank = replicas.get(x.site)
-                if rank is None:
+                if rank is not None:
+                    ks = tuple(views[name][rank] for name in ("split_k", "split_s"))
+                    table("cache", ks)
+                    actual[t, s] = ks
+                else:
                     rank = next(remote, (30 * x.site[0] + x.site[1]) % 8)
-                ks = tuple(views[name][rank] for name in ("split_k", "split_s"))
-                table("cache", ks)
-                actual[t, s] = ks
+                    ks = tuple(views[name][rank] for name in ("split_k", "split_s"))
+                    actual[t, s] = ks
+                    local_k = a.slice(*x.slots["local_k"])
+                    local_s = a.slice(*x.slots["local_s"])
+                    table("cache", (_operand(batch, local_k, write=True), _operand(batch, local_s, write=True)))
+                    _append_cache_runs(ks, a, local_k, local_s, x.unique_pages, cache_transfers)
             if "summaries" in x.slots:
                 table("summaries", _remote_packets(batch, t, token, merger, arenas))
             if "return" in x.slots:
                 table("return", [selection[t][x.root]])
-            receiver = plan.slots[t].index(x.site)
-            if plan.c1 and receiver < 10:
-                local = plan.selection_fa[t, receiver // 5, receiver % 5]
-                out = [_operand(batch, local.slice(0, live), write=True)]
-                if receiver:
-                    out.append(selection[t][x.root])
-                table("header", out)
-            if plan.c1 and "block" in x.slots:
-                size = L.header_bytes(x.visible, blocks=True)
-                out = [_operand(batch, plan.candidates[group[0]].slice(0, size), write=True)]
-                if receiver:
-                    out.insert(0, _operand(batch, plan.pool[group[receiver]].slice(0, size), write=True))
-                table("block", out)
-    return selection, actual
+            if plan.c1:
+                _bind_c1_tables(batch, table, plan, t, group, x, live, selection)
+    return selection, actual, cache_transfers
 
 
 def _collect_outputs(plan, outputs, addresses, frames, arenas):
@@ -857,7 +921,7 @@ def _collect_outputs(plan, outputs, addresses, frames, arenas):
     return ranges
 
 
-def _arguments(arenas, fields):
+def _arguments(arenas, fields, cache_plans, device_ids):
     tasks = []
     for child in range(4):
         task = TaskArgs()
@@ -869,9 +933,10 @@ def _arguments(arenas, fields):
             task.add_tensor(a.tensor(), TensorArgType.INOUT)
             for value in fields[key]:
                 task.add_tensor(value, TensorArgType.INPUT)
+            task.add_tensor(cache_plans[child][a.core], TensorArgType.INPUT)
         if sorted(cores) != list(range(30)):
             raise ValueError("Scan must cover each physical Core once")
-        for word in pack_core_list(cores):
+        for word in (*pack_core_list(cores), *device_ids):
             task.add_scalar(word)
         tasks.append(task)
     return tuple(tasks)
@@ -903,7 +968,7 @@ def _prepare_frame(batch, plan, frame, owner, cleanup, local_pages, addresses, i
     return arena, inputs
 
 
-def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_receivers=False):
+def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_receivers=False):  # noqa: PLR0912, PLR0915
     """Bind every argument and future output in the caller's initialization transaction."""
     if batch.worker is not plan.worker:
         raise ValueError("Scan plan belongs to another Worker")
@@ -954,7 +1019,134 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
                 addresses["scan_scores"][LI_GROUPS[t][x.stripe]] = a.slice(start, n)
     fixed_regions, fixed_writes = _reserve_outputs(batch, plan)
     tails = storage.stable_parts(fixed_regions, fixed_writes)
-    selection, actual = _directories(batch, plan, frames, arenas, views, addresses, immutable)
+    selection, actual, cache_transfers = _directories(batch, plan, frames, arenas, views, addresses, immutable)
+    slots = tuple((c, k) for c in range(4) for k in range(30))
+    ordered = sorted(slots, key=lambda s: (plan.device_ids[s[0]], s[1]))
+    ranks = {s: i for i, s in enumerate(ordered)}
+    bases = {(c, k): plan.memories[c].get_base_addr(coreid=k).base for c, k in slots}
+    outgoing = Counter((t[0], t[1]) for t in cache_transfers if t[-1])
+    lengths = {s: (16 + 20 * outgoing[s] + 63) & ~63 for s in slots}
+    c1_hdr_len = reqs.align_up(916, 64) if plan.c1 else 0
+    c1_site_info = {}
+    if plan.c1:
+        for t, group in enumerate(LI_GROUPS):
+            token_frames = [frames[t, s] for s in range(L.STRIPES)]
+            fa_bytes = 4 * (token_frames[0].count + 1)
+            has_pool = bool(plan.pool)
+            pool_bytes = L.header_bytes(token_frames[0].visible, blocks=True) if has_pool else 0
+            by_rec = {plan.slots[t].index(x.site): (x.stripe, x.site) for x in token_frames}
+            for rec, (st, site) in by_rec.items():
+                ws = (
+                    (reqs.align_up(fa_bytes, 64) + (reqs.align_up(pool_bytes, 64) if has_pool else 0))
+                    if rec == 0
+                    else 0
+                )
+                c1_site_info[site] = (t, rec, st, fa_bytes, has_pool, pool_bytes, ws, by_rec, group)
+    plan_rows = tuple(tuple(range(30)) for _ in range(4))
+    plan_sizes = tuple(
+        tuple(lengths[c, k] + 64 + (c1_hdr_len + c1_site_info[c, k][6] + 64 if plan.c1 else 0) for k in range(30))
+        for c in range(4)
+    )
+    plan_wins, plan_cleanup = allocate_frames(batch, plan.memories, plan_rows, plan_sizes)
+    addrs = {(c, k): plan_wins[c][k] for c in range(4) for k in range(30)}
+    notify = {s: addrs[s] + lengths[s] for s in slots}
+    sends = {s: [] for s in slots}
+    incoming = dict.fromkeys(slots, 0)
+    for sc, sk, src_a, delta, dc, dk, dst_a, off, sz in cache_transfers:
+        if not sz:
+            continue
+        src, dst = (sc, sk), (dc, dk)
+        cnt = notify[dst].base - bases[dst] if src != dst else 0
+        if src != dst:
+            incoming[dst] += sz
+        sends[src].append((ranks[dst], src_a.base - bases[src] + delta, dst_a.base - bases[dst] + off, sz, cnt))
+    c1_blobs = {}
+    if plan.c1:
+        for t, group in enumerate(LI_GROUPS):
+            token_frames = [frames[t, s] for s in range(L.STRIPES)]
+            fa_bytes = 4 * (token_frames[0].count + 1)
+            has_pool = bool(plan.pool)
+            pool_bytes = L.header_bytes(token_frames[0].visible, blocks=True) if has_pool else 0
+            by_rec = {plan.slots[t].index(x.site): (x.stripe, x.site) for x in token_frames}
+            fa_idx = struct.pack("<10I", *(4 * by_rec[r][0] for r in range(10)))
+            fa_bufs = []
+            for r in range(10):
+                _, m = by_rec[r]
+                wb = bases[m]
+                c1_base = addrs[m].base - wb + lengths[m] + 64
+                if r == 0:
+                    src_off = plan.selection_fa[t, 0, 0].address.base - wb
+                    dst_off = c1_base + c1_hdr_len
+                    fa_bufs.append(reqs.pack_buffer(src_off, fa_bytes, dst_off, fa_bytes, 0, 0, 0, 0))
+                else:
+                    dst_off = plan.selection_fa[t, r // 5, r % 5].address.base - wb
+                    n_off = c1_base + c1_hdr_len
+                    fa_bufs.append(reqs.pack_buffer(0, 0, dst_off, fa_bytes, 0, 0, n_off, 1))
+            if has_pool:
+                pool_idx = struct.pack("<15I", *(4 * by_rec[r][0] for r in range(15)))
+                pool_bufs = []
+                for r in range(15):
+                    _, m = by_rec[r]
+                    wb = bases[m]
+                    c1_base = addrs[m].base - wb + lengths[m] + 64
+                    if r == 0:
+                        src_off = plan.candidates[group[0]].address.base - wb
+                        dst_off = c1_base + c1_hdr_len + reqs.align_up(fa_bytes, 64)
+                        pool_bufs.append(reqs.pack_buffer(src_off, pool_bytes, dst_off, pool_bytes, 0, 0, 0, 0))
+                    else:
+                        dst_off = plan.pool[group[r]].address.base - wb
+                        n_off = c1_base + c1_hdr_len + 16
+                        pool_bufs.append(reqs.pack_buffer(0, 0, dst_off, pool_bytes, 0, 0, n_off, 1))
+                pool_blob = pool_idx + b"".join(pool_bufs)
+            else:
+                pool_blob = bytes(60 + 480)
+            c1_blobs[t] = (fa_bytes, has_pool, pool_bytes, fa_idx + b"".join(fa_bufs), pool_blob)
+
+    plan_init = FrameInputs(batch)
+    cache_plans = []
+    for c in range(4):
+        cache_plans.append([])
+        for k in range(30):
+            s = (c, k)
+            n, a, cnt_a = lengths[s], addrs[s], notify[s]
+            no = cnt_a.base - bases[s] if incoming[s] else 0
+            c1_off = n + 64 if plan.c1 else 0
+            payload = struct.pack("<4I", len(sends[s]), no, incoming[s], c1_off) + b"".join(
+                struct.pack("<5I", *x) for x in sends[s]
+            )
+            plan_init.write(
+                batch.view(a.tensor((n,), DataType.UINT8), address=a, child=c, core=k), payload.ljust(n, b"\0")
+            )
+            batch.workspace(batch.view(cnt_a.tensor((64,), DataType.UINT8), address=cnt_a, child=c, core=k), data=0)
+            total_len = n + 64
+            if plan.c1:
+                t, rec, _, fa_bytes, has_pool, pool_bytes, ws, _, _ = c1_site_info[s]
+                _, _, _, fa_blob, pool_blob = c1_blobs[t]
+                c1_hdr = (
+                    struct.pack(
+                        "<4I",
+                        1 if rec < 10 else 0,
+                        fa_bytes if rec < 10 else 0,
+                        1 if has_pool else 0,
+                        pool_bytes if has_pool else 0,
+                    )
+                    + (fa_blob if rec < 10 else bytes(40 + 320))
+                    + (pool_blob if has_pool else bytes(60 + 480))
+                )
+                c1_a = a + c1_off
+                plan_init.write(
+                    batch.view(c1_a.tensor((c1_hdr_len,), DataType.UINT8), address=c1_a, child=c, core=k),
+                    c1_hdr.ljust(c1_hdr_len, b"\0"),
+                )
+                if ws:
+                    ws_a = c1_a + c1_hdr_len
+                    batch.workspace(batch.view(ws_a.tensor((ws,), DataType.UINT8), address=ws_a, child=c, core=k))
+                c1_na = c1_a + c1_hdr_len + ws
+                batch.workspace(batch.view(c1_na.tensor((64,), DataType.UINT8), address=c1_na, child=c, core=k), data=0)
+                total_len += c1_hdr_len + ws + 64
+            cache_plans[c].append(a.tensor((total_len,), DataType.UINT8))
+    plan_init.retain(plan_cleanup)
+    cleanup.callback(plan_cleanup.pop_all().close)
     # Keep static fields separate from runtime writes, including on in-graph cache paths.
     static = [storage.region("Scan input", v.address, v.nbytes) for v in immutable]
     images = (*images, storage.Image(batch.worker, (*static, *tails), batch=batch))
@@ -963,7 +1155,7 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         batch,
         cleanup,
         terminals,
-        _arguments(arenas, fields),
+        _arguments(arenas, fields, cache_plans, plan.device_ids),
         outputs,
         addresses,
         ranges,

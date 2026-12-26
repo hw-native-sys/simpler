@@ -15,12 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
+from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskArgs, TensorArgType
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common import compressor_binding, host_binding
+from ...common import compressor_binding, host_binding, indexer_exchange
 from ...common import fixed_global_regions as storage
 from ...common.compiler import flash_norm_compiler
 from ...common.peer_binding import retain_operands
@@ -33,15 +33,16 @@ __all__ = ["build", "children", "prepare", "Program"]
 class Program:
     core: object
     orchestration: bytes
+    exchange: object
 
     def register(self, worker):
         return worker.register(
             ChipCallable.build(
-                signature=[D.INOUT, D.IN] * deploy.BLOCKS + [D.SCALAR] * deploy.DIRECT_SCALARS,
+                signature=[D.INOUT, D.IN] * deploy.BLOCKS + [D.IN] * 30 + [D.SCALAR] * (deploy.DIRECT_SCALARS + 1),
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,
-                children=[(61, self.core)],
+                children=[(61, self.core), (120, self.exchange)],
             )
         )
 
@@ -68,7 +69,9 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     core = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)[0][1]
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
     return Program(
-        core, KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+        core,
+        KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir),
+        indexer_exchange.build_core(platform, build_dir=Path(build_dir or ".") / "exchange", pto_isa_root=pto_isa_root),
     )
 
 
@@ -173,7 +176,20 @@ class Deployment(deploy.Binding):
             if image is not None:
                 issued = storage.begin_writes(self.worker, self.pool_updates, permit=permit, update=(image, revision))
                 self._active.append((image, revision))
-            orch.submit_next_level_group(entry, list(self.arguments), config, workers=list(range(4)))
+            tasks = []
+            for child, blueprint in enumerate(self.arguments):
+                task = TaskArgs()
+                for i in range(blueprint.tensor_count()):
+                    task.add_tensor(blueprint.tensor(i), blueprint.tag(i), transfer=blueprint.transfer(i))
+                # The standalone callable has one signature. Reuse local input views for inactive slots.
+                for core in range(30):
+                    table = self.delivery[child][core] if self.delivery else blueprint.tensor(2 * (core % 20) + 1)
+                    task.add_tensor(table, TensorArgType.INPUT)
+                for i in range(blueprint.scalar_count()):
+                    task.add_scalar(blueprint.scalar(i))
+                task.add_scalar(int(bool(self.delivery)))
+                tasks.append(task)
+            orch.submit_next_level_group(entry, tasks, config, workers=list(range(4)))
             if image is not None:
                 storage.written(permit, issued)
 

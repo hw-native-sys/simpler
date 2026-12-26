@@ -38,7 +38,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
-from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
+from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span, retained_intervals
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import same_span
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
@@ -237,6 +237,39 @@ def _joint_preflight(worker, inputs, devices, monkeypatch, reject_write):
     assert set(worker._fixed_allocations) == base
 
 
+def _sram_usage(worker, scan):
+    """Measure live intervals after joint Scan and FA preparation, including fixed outputs."""
+    spans = list(retained_intervals(worker))
+    spans.extend((ep.address.base, ep.address.base + ep.nbytes) for ep in scan.arenas.values())
+    with worker._fixed_memory_lock:
+        windows = dict(worker._fixed_sram_windows)
+        by_id = {window.identity: window.base for window in windows.values()}
+        for _, origin, offset, size in worker._fixed_allocations.values():
+            if origin in by_id:
+                start = by_id[origin] + offset
+                spans.append((start, start + size))
+        for origin, offset, size in worker._fixed_input_ranges:
+            if origin in by_id:
+                start = by_id[origin] + offset
+                spans.append((start, start + size))
+    spans.sort()
+    usage = []
+    for (device, core), window in windows.items():
+        cursor = window.base
+        end = cursor + window.nbytes
+        used = largest = 0
+        for a, b in spans:
+            if b <= cursor or a >= end:
+                continue
+            largest = max(largest, a - cursor)
+            used += min(end, b) - max(cursor, a)
+            cursor = min(end, b)
+        usage.append(
+            dict(device=device, core=core, capacity=window.nbytes, used=used, largest_gap=max(largest, end - cursor))
+        )
+    return usage
+
+
 def _check_rescan_resources(worker, scan, args, start, ratio):
     """Check every admissible header length against the actual sender capacity and directory."""
     active = 0
@@ -260,9 +293,9 @@ def _check_rescan_resources(worker, scan, args, start, ratio):
                 active += 1
             else:
                 assert all(int(words[i]) == absent for i in range(13, 19))
-                child, offset = token // 2, 5 * (15 * (token % 2) + stripe)
+                child, offset = token // 2, 6 * (15 * (token % 2) + stripe)
                 for i, size in enumerate((1, 2, 4), 1):
-                    assert native_span(args[child].tensor(offset + i)) == (arena.address.base, size)
+                    assert native_span(scan.task_args[child].tensor(offset + i)) == (arena.address.base, size)
                 if stripe:
                     assert int(words[24]) == absent
                     assert arena.nbytes == 128 + 80 * (stripe < 10)
@@ -383,7 +416,6 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_reindex(tmp_path / "build")
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
         platform=st_platform,
@@ -430,7 +462,11 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                 inputs = dict(inputs, scope_owners=owners)
             with measure_initialization(tmp_path / "preparation", pool=True) as prepared:
                 deployment, attended = prepare_reindex(worker, inputs, device_ids=devices)
-            check_scan_headers(worker, deployment, inputs, prepared, base=4 << 20)
+            if case == "history_128k":
+                usage = _sram_usage(worker, deployment)
+                (tmp_path / "sram_usage.json").write_text(json.dumps(usage, indent=2))
+                assert len(usage) == CORES and all(0 < row["used"] <= row["capacity"] for row in usage)
+            check_scan_headers(worker, deployment, inputs, prepared, base=12 << 20)
             assert not deployment.output_addresses["candidate_blocks"]
             selected = deployment.outputs["selected_positions"]
             records = deployment.output_addresses["selected_positions"]
@@ -438,7 +474,7 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
             header_bytes = SELECTION * np.dtype("<i4").itemsize
             for owner, endpoint in records.items():
                 assert selected[owner] == endpoint.tensor(shapes=(1, header_bytes), dtype=DataType.UINT8)
-            handle = worker.register(program)
+            handle = worker.register(build_reindex(tmp_path / "build", deployment))
             previous = None
             for generation in range(2):
                 config = CallConfig()

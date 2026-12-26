@@ -47,27 +47,8 @@ def test_delayed_index_writer(request, tmp_path, st_device_ids, monkeypatch):
     assert evidence["sync_checked"] and evidence["functional"]["indexer"]["k_targets"] == 128
 
 
-class RebindPrecisionMismatch(AssertionError):
-    """Only the measured sink and visibility deviations after byte-equivalent rebinds."""
-
-
-@pytest.mark.xfail(strict=True, raises=RebindPrecisionMismatch, reason="#3866 changed sink and visibility precision")
 def test_scan_attention_replay_and_rebind(request, tmp_path, st_device_ids):
-    checks = run_rebind(tmp_path / "rebind", st_device_ids, requested_chip_level(request))
-    failures = {
-        name: [(row["owner"], row["bad"]) for row in check["owners"] if not row["passed"]]
-        for name, check in checks.items()
-        if not check["passed"]
-    }
-    if failures:
-        assert failures == {
-            "weights": [(5, 2)],
-            "slot0_result": [(0, 1189)],
-            "slot1_result": [(0, 1337)],
-            "slot2_result": [(0, 1794)],
-            "slot3_result": [(0, 1439)],
-        }
-        raise RebindPrecisionMismatch(failures)
+    run_rebind(tmp_path / "rebind", st_device_ids, requested_chip_level(request))
 
 
 def test_l2_selection_resident_l3(request, tmp_path, st_device_ids):

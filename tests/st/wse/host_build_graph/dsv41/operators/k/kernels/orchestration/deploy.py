@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 
+from .....common import collective_reqs as reqs
 from .....common import fixed_global_regions as storage
 from .....common import indexer_exchange, indexer_runtime
 from .....common.c1_cache import index_generation
@@ -22,7 +23,6 @@ from .....common.deployment import allocate_frames, core_lists, pack_core_list, 
 from .....common.host_binding import encode_bf16
 from .....common.index_cache_binding import index_target_spans
 from .....common.index_traffic import track_transfers
-from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .latent_binding import validate_latent_k64, validate_latent_source
 
@@ -43,8 +43,9 @@ POST_NAMES = (
 FRAME_FIELDS = (
     "wk",
     "partial",
-    "sum_table",
-    "record_peer",
+    "lanes",
+    "comm",
+    "notify",
     "gamma",
     "sine",
     "cosine",
@@ -228,13 +229,20 @@ def placement_rows(inputs, *, placement=None):
 
 def pipeline_field_sizes(inputs, *, member, owner, rows):
     """A packed X tile followed by a bounded workspace for this particular projection role."""
-    members = tuple(inputs.get("k_members", range(8)))
-    rank = members.index(member)
-    sizes = [("x", X_BYTES), ("header", 64), ("wk", 16384), ("partial", 65536)]
-    if (rank - members.index(owner)) % 8 < rows:
-        sizes.append(("sum_table", 8 * 40))
-    if (inputs.get("index_cache") or {}).get("split_k", {}).get("pending") and member != owner:
-        sizes.append(("record_peer", 40))
+    payload = rows * 512
+    bcast_dst = reqs.align_up(rows * 68, 64)
+    # Owner holds reduce dst (payload) + reduce scratch (4 * payload) + optional broadcast dst.
+    # Non-owners hold at most 3 * payload reduce scratch.
+    comm_data = 5 * payload + bcast_dst if member == owner else 3 * payload
+    sizes = [
+        ("x", X_BYTES),
+        ("header", 68),
+        ("wk", 16384),
+        ("partial", 65536),
+        ("lanes", 544),
+        ("comm", comm_data),
+        ("notify", 64),
+    ]
     if member == owner:
         sizes.extend((("gamma", 256), ("sine", rows * 256), ("cosine", rows * 256)))
         if inputs.get("quant_mode") != 2:
@@ -242,6 +250,8 @@ def pipeline_field_sizes(inputs, *, member, owner, rows):
         sizes.append(("rope", rows * 256))
         if inputs.get("quant_mode") != 2:
             sizes.append(("output", rows * 256))
+        sizes.append(("records", rows * 68))
+    elif (inputs.get("index_cache") or {}).get("split_k", {}).get("pending"):
         sizes.append(("records", rows * 68))
     return tuple(sizes)
 
@@ -256,7 +266,7 @@ def _header(fields, rank, pages, start, rows):
         else:
             table = pages[name]
             words.extend((int(table[start // 128]), int(table[(start + rows - 1) // 128])))
-    return struct.pack("<16I", *offsets, *words, start % 128)
+    return struct.pack("<17I", *offsets, *words, start % 128)
 
 
 def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start):
@@ -434,7 +444,7 @@ def _storage(inputs, memories, devices, members, owner, cores, rows, protected, 
     return fields, tuple(frames), direct, borrowed
 
 
-def _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direct):
+def _initialize_fields(batch, memories, cores, inputs, fields, members, owner, rows, pages, direct):  # noqa: PLR0912
     writes, prefix, immutable = [], [], []
     pending = "prefix_rows" in inputs
     supplied = any(inputs.get(key) is not None for key in ("input_bindings", "latent_source", "latent_k64"))
@@ -478,26 +488,71 @@ def _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direc
             static(e, np.ascontiguousarray(inputs["wk"][:, 64 * rank : 64 * (rank + 1)]).tobytes())
         elif name in POST_NAMES[:5]:
             static(e, np.ascontiguousarray(inputs[name]).tobytes())
-        elif name in ("sum_table", "record_peer"):
-            stable(e)
+        elif name == "lanes":
+            pass
+        elif name == "notify":
+            writes.append(storage.region(name, e.address, e.nbytes))
+            batch.workspace(view(e), data=0)
         else:
             writes.append(storage.region(name, e.address, e.nbytes))
             batch.output(view(e))
     if "wk" in inputs:
-        partials = [fields[i, "partial"].slice(0, rows * 512) for i in range(8)]
-        prepare_sram_peers(
-            batch,
-            name="K partial",
-            sources=[view(e) for e in partials],
-            targets=[view(e) for (_, name), e in fields.items() if name == "sum_table"],
-        )
-        if pages is not None:
-            prepare_sram_peers(
-                batch,
-                name="K records",
-                sources=[view(fields[members.index(owner), "records"])],
-                targets=[view(e) for (_, name), e in fields.items() if name == "record_peer"],
+        owner_rank = members.index(owner)
+        order = [owner_rank] + [r for r in range(8) if r != owner_rank]
+        slots = [(0, core) for core in cores]
+        ordered = sorted(slots, key=lambda s: s[1])
+        pe0 = {s: 4 * i for i, s in enumerate(ordered)}
+        bases = {s: memories[0].get_base_addr(coreid=s[1]).base for s in slots}
+        payload = rows * 512
+        indices_bytes = struct.pack("<8I", *(pe0[slots[r]] for r in order))
+        red_bufs = []
+        bcast_bufs = []
+        for l_rank, r in enumerate(order):
+            s = slots[r]
+            wb = bases[s]
+            src_off = fields[r, "partial"].address.base - wb
+            comm_off = fields[r, "comm"].address.base - wb
+            notify_off = fields[r, "notify"].address.base - wb
+            red_scratch, red_cnt = reqs.reduce_requirements(8, l_rank, payload, 4)
+            dst_off = comm_off if l_rank == 0 else 0
+            dst_bytes = payload if l_rank == 0 else 0
+            scr_off = comm_off + (payload if l_rank == 0 else 0)
+            red_bufs.append(
+                reqs.pack_buffer(
+                    src_off,
+                    payload,
+                    dst_off,
+                    dst_bytes,
+                    scr_off,
+                    red_scratch,
+                    notify_off if red_cnt else 0,
+                    red_cnt,
+                )
             )
+            if pages is not None:
+                rec_off = fields[r, "records"].address.base - wb
+                _, b_cnt = reqs.broadcast_requirements(8, l_rank, rows * 68)
+                b_src = rec_off if l_rank == 0 else 0
+                b_src_bytes = rows * 68 if l_rank == 0 else 0
+                b_dst = comm_off + 5 * payload if l_rank == 0 else rec_off
+                bcast_bufs.append(
+                    reqs.pack_buffer(
+                        b_src,
+                        b_src_bytes,
+                        b_dst,
+                        rows * 68,
+                        0,
+                        0,
+                        notify_off + 32 if b_cnt else 0,
+                        b_cnt,
+                    )
+                )
+            else:
+                bcast_bufs.append(bytes(32))
+        table_payload = indices_bytes + b"".join(red_bufs) + b"".join(bcast_bufs)
+        for r in range(8):
+            table = fields[r, "lanes"]
+            static(table, table_payload.ljust(table.nbytes, b"\x00"))
     return tuple(writes), tuple(prefix), tuple(immutable)
 
 
@@ -653,7 +708,9 @@ def prepare(
     storage.preflight(worker, ranges, disjoint=True)
     if workspace_offset is not None:
         storage.begin_writes(worker, ranges)
-    writes, prefix, immutable = _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direct)
+    writes, prefix, immutable = _initialize_fields(
+        batch, memories, cores, inputs, fields, members, owner, rows, pages, direct
+    )
     delivery = _delivery(batch, devices, fields, members, rows, inputs, records, direct) if pipeline else None
     generation = writeback = None
     traffic = {}

@@ -50,7 +50,7 @@ def _compile(built, plan):
     probe = root / "probe"
     probe.mkdir(parents=True, exist_ok=True)
     exchange = CoreCallable.build(
-        signature=[D.SCALAR] * 12,
+        signature=[D.IN, D.IN] + [D.SCALAR] * 9,
         binary=compiler.compile_incore(
             str(HERE / "incore/kernel.cpp"),
             core_type="",

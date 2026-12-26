@@ -14,12 +14,11 @@ import struct
 import numpy as np
 from simpler.task_interface import DataType, TensorArgType
 
-from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.placement import check_table
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
 
 
-def check_placement(binding, inputs, read, *, placement=None, sources=()):
+def check_placement(binding, inputs, read, *, placement=None, sources=(), runs=1):
     devices, worker = binding.device_ids, binding.worker
     members = tuple(inputs["members"])
     ranks = tuple(tuple(i for i, owner in enumerate(members) if owner % 4 == child) for child in range(4))
@@ -43,52 +42,43 @@ def check_placement(binding, inputs, read, *, placement=None, sources=()):
             assert frame.address == window + 16 * 1024**2
             assert args.tensor(2 * i) == frame.slice(0, binding.layouts[r].workspace).tensor()
             assert args.tag(2 * i) == TensorArgType.INOUT
-            header = struct.unpack("<16I", read(worker, frame.address, 64))
+            header = struct.unpack("<19I52x", read(worker, frame.address, 128))
             assert header[0] == (r if r < 8 else 0xFFFFFFFF)
-            assert not any(header[11:15])
+            assert frame.address + header[12] == binding.fields[r, "lanes"].address
             wk = binding.fields[r, "wk"]
-            assert wk.address == frame.address + 64 and wk.nbytes == 65536
+            assert wk.address == frame.address + 128 and wk.nbytes == 65536
             assert read(worker, wk.address, wk.nbytes) == encode_bf16(inputs["wk"][:, r * 64 : (r + 1) * 64].T)
             if not sources and r < 8:
-                assert frame.address + header[6] == binding.fields[r, "gamma"].address
-                assert read(worker, frame.address + header[6], 2048) == np.asarray(inputs["gamma"], "<f4").tobytes()
+                assert frame.address + header[4] == binding.fields[r, "gamma"].address
+                assert read(worker, frame.address + header[4], 2048) == np.asarray(inputs["gamma"], "<f4").tobytes()
             else:
-                assert not header[6] and (r, "gamma") not in binding.fields
-            assert bool(header[15]) == bool(header[1])
+                assert not header[4] and (r, "gamma") not in binding.fields
+            assert bool(header[11]) == bool(header[1])
             for n in range(count):
                 key = (r, f"partial{n}")
                 partial = binding.fields.get(key, binding.fields[r, "partial0"])
                 assert partial.address == frame.address + header[2 + n]
                 assert (key in binding.fields) == (n == 0 or r < 8)
-                if r < 8:
-                    table = binding.fields[r, f"table{n}"]
-                    assert table.address == frame.address + header[4 + n]
-                    parts = [binding.fields.get((j, f"partial{n}"), binding.fields[j, "partial0"]) for j in range(80)]
-                    check_table(worker, table, parts, read)
-                else:
-                    assert not header[4 + n] and (r, f"table{n}") not in binding.fields
                 slot = 2 * i + 1 if n == 0 else 40 + i
                 assert args.tag(slot) == TensorArgType.INPUT
                 if sources:
-                    assert not header[7 + n] and not header[9 + n]
+                    assert not header[5 + n] and not header[7]
                     src = sources[n]["shards"][r]["endpoint"]
                     assert binding.source_bindings[n][r][0] is src
                     remote = (src.child, src.core) != (child, core)
                     assert bool(header[1] & (1 << n)) == remote
                     if remote:
-                        source = binding.fields[r, f"source{n}"]
-                        assert args.tensor(slot) == source.tensor()
-                        check_table(worker, source, (src,), read)
-                        continue
+                        scratch = binding.fields[r, "scratch"]
+                        assert read(worker, scratch.address + n * 1024, 1024) == read(worker, src.address, 1024)
                 else:
                     src = binding.fields[r, f"x{n}"]
                     assert read(worker, src.address, 1024) == encode_bf16(
                         inputs["batches"][n][:, r * 64 : (r + 1) * 64]
                     )
-                    assert not header[1] and not header[9 + n]
+                    assert not header[1] and not header[7]
                     if r < 8:
                         normalized = binding.fields[r, f"normalized{n}"]
-                        assert normalized.address == frame.address + header[7 + n] and normalized.nbytes == 1024
+                        assert normalized.address == frame.address + header[5 + n] and normalized.nbytes == 1024
                     else:
-                        assert not header[7 + n] and (r, f"normalized{n}") not in binding.fields
+                        assert not header[5 + n] and (r, f"normalized{n}") not in binding.fields
                 assert args.tensor(slot) == src.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16)

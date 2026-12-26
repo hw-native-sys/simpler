@@ -38,15 +38,21 @@ exchange bit followed by the 20-bit projection mask. Its set bits select the
 ordered six-field operand groups and six-bit ranks in scalars 6 and 7. Reduction
 output order is independent of this mask.
 
-The Host writes the 64 ordered FP32 partial addresses into a 2,560-byte table per owner.
-Each frame starts with a 1,024-byte BF16 output. The 16 reduction-only owners store only
-this output and their table. A projection frame also holds a 163,840-byte partial and
-1,216,512 bytes of local weight and scale shards. Host activations add 33,792 bytes.
-A local resident pair needs no activation storage. When placement requires a transfer,
-four PEs fetch the corresponding Codes and Scales rows into 33,792 bytes of scratch via
-`exchange::gather_input`. A Group barrier precedes those reads and a second follows their
-drain. The projection kernel always synchronizes after partial stores and after the
-ordered reduction.
+Each owner has a 1,024-byte BF16 output, 294,976 bytes of communication
+workspace and a 4,608-byte table. The Host prepares four rank lists,
+receive thresholds and up to 40 transfers per PE. A projection frame
+also holds a 163,840-byte partial and 1,216,512 bytes of local weight and
+scale shards. Host activations add 33,792 bytes. A local resident pair
+needs no activation storage. Remapped resident inputs use AllToAllV to
+deliver Codes and Scales into 33,792 bytes of scratch. In this case all
+120 Cores participate in the initial exchange.
+
+The projection PEs pack FP32 [8,32] tiles and send them to the 80 owners
+with AllToAllV. Each half of an owner's receive buffer is indexed by the
+logical projection rank. The owner adds ranks 0–63 in FP32 and converts
+the sum to BF16 once. Each PE has its own eight-byte arrival and target pair.
+Deployment initializes the pairs. Each launch synchronizes the Group
+before the first transfer.
 
 The resident case composes WO-input, WO projection and HC FFN into one grouped
 submission, then changes the input and prepares the chain again on the same Worker.

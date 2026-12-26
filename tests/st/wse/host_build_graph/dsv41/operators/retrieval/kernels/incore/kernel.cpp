@@ -9,9 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <array>
+#include <wse/collective.h>
+#include "../../../../common/collective_group.h"
+#include <wse/pipe_sync.h>
 #include "../../../../common/index_scan_tile.h"
 #include "../../../../common/linx_core_context.h"
-#include "../../../../common/selection_fa.h"
 #include "../orchestration/layout.h"
 #include "tensor.h"
 #include "intrinsic.h"
@@ -22,6 +25,17 @@ T *scan_tensor(int64_t value) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(value);
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset * get_element_size(tensor.dtype));
 }
+
+struct C1BcastPlan {
+    uint32_t in_fa;
+    uint32_t fa_bytes;
+    uint32_t in_pool;
+    uint32_t pool_bytes;
+    std::array<uint32_t, 10> fa_indices;
+    std::array<wse::CollectiveBuffer, 10> fa_buffers;
+    std::array<uint32_t, 15> pool_indices;
+    std::array<wse::CollectiveBuffer, 15> pool_buffers;
+};
 }  // namespace
 
 extern "C" void retrieval_scan_and_select(int64_t *args) {
@@ -34,11 +48,29 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
     const unsigned groups = args[Fields];
     auto group = wse::init_group(args, groups & 1);
     const auto layer = groups >> 1;
-    if (layer) {
-        if (layer != LayerGroup) __builtin_trap();
-        // Publish the K update on child 0 and drain every query/weight receiver.
+    if (layer != LayerGroup) __builtin_trap();
+    const auto &plan_t = *reinterpret_cast<const Tensor *>(args[5]);
+    auto *plan_bytes = reinterpret_cast<uint8_t *>(plan_t.buffer.addr) + plan_t.start_offset;
+    const auto *plan_words = reinterpret_cast<const uint32_t *>(plan_bytes);
+    const uint32_t c1_bcast_off = plan_words[3];
+    {
+        auto layer_group = wse::init_group(args, layer);
         pipe_sync();
-        wse::init_group(args, layer).sync();
+        layer_group.sync();
+        if (pe == 0) {
+            static constexpr auto indices = [] {
+                std::array<uint32_t, 120> ranks{};
+                for (unsigned i = 0; i < 120; ++i)
+                    ranks[i] = 4 * i;
+                return ranks;
+            }();
+            const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan_words + 4);
+            wse::alltoallv(
+                args, dsv41::collective_group(layer_group, indices), sends, plan_words[0],
+                {plan_words[1], plan_words[2]}
+            );
+        }
+        block.sync();
     }
     const Plan *plan = nullptr;
     if (roles & (Role::Active | Role::Root | Role::Merge | Role::C1 | Role::Observe))
@@ -91,16 +123,21 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
         group.sync();
     }
     if (roles & Role::C1) {
-        const peer::Endpoint *headers = nullptr;
-        const peer::Endpoint *candidates = nullptr;
-        if (roles & Role::FaReplica) headers = reinterpret_cast<const peer::Endpoint *>(frame + plan->header);
-        if (roles & Role::PoolReplica)
-            candidates = reinterpret_cast<const peer::Endpoint *>(frame + plan->block_output);
-        dsv41::publish_selection_fa(group, pe, headers, candidates);
+        pipe_sync();
+        block.sync();
+        if (pe == 0 && c1_bcast_off) {
+            const auto &bp = *reinterpret_cast<const C1BcastPlan *>(plan_bytes + c1_bcast_off);
+            if (bp.in_fa) {
+                wse::broadcast(args, dsv41::collective_group(group, bp.fa_indices), bp.fa_buffers, bp.fa_bytes);
+            }
+            if (bp.in_pool) {
+                wse::broadcast(args, dsv41::collective_group(group, bp.pool_indices), bp.pool_buffers, bp.pool_bytes);
+            }
+        }
+        pipe_sync();
+        block.sync();
     }
     pipe_sync();
-    // Empty stripes participate too. Do not release the cross-chip cache readers early.
-    if (layer) wse::init_group(args, layer).sync();
 }
 
 extern "C" void kernel_entry(int64_t *args) {

@@ -26,11 +26,28 @@ class Frame:
         self.tables = {}
         self.initial = {}
         self.outputs = set()
+        self.deferred = set()
+        self.notifications = set()
+
+    def notification(self, name, size=64):
+        """Reserve mutable arrival and target words, initialized only at deployment."""
+        self.notifications.add(name)
+        self.sizes[name] = size
 
     def output(self, name, size):
         """Reserve a published field whose initialized ranges remain static inputs."""
         self.sizes[name] = size
         self.outputs.add(name)
+
+    def deferred_input(self, name, size):
+        """Reserve a static input field populated after frame addresses are allocated."""
+        self.sizes[name] = size
+        self.deferred.add(name)
+
+    def write_input(self, name, data):
+        if len(data) != self.sizes[name]:
+            raise ValueError(f"deferred input size mismatch for {name}: {len(data)} != {self.sizes[name]}")
+        self.inputs.write(self.view(name), data)
 
     def put(self, name, data):
         self.payloads[name] = data
@@ -77,7 +94,9 @@ class Frame:
         for name in self.sizes:
             if name in self.payloads:
                 inputs.write(self.view(name), self.payloads[name])
-            elif name not in self.tables:
+            elif name in self.notifications:
+                batch.workspace(self.view(name, 0, self.sizes[name]), data=0)
+            elif name not in self.tables and name not in self.deferred:
                 register = batch.output if name in self.outputs else batch.workspace
                 cursor = 0
                 for start, data in self.initial.get(name, ()):

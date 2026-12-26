@@ -25,7 +25,7 @@ from ...common.exchange.native import upload
 from .dispatch_counts import capture_counts
 from .native_validation import read
 
-ENDPOINT = struct.Struct("<QQQIIII")
+SEND = struct.Struct("<5I")
 ROUTE = ("qr", "qb", "rope", "post", "latent", "weight")
 
 
@@ -52,16 +52,17 @@ def decode(record, role, child, devices):
     if role in ("idx_qb", "idx_post", "qb", "post"):
         count, phase, kernel = scalars[:3]
         assert phase == (2 if role.endswith("post") else 1)
-        assert len(scalars) in (6, 11)
-        if len(scalars) == 11:
-            assert count == 30 and phase == 2 and tuple(scalars[7:]) == tuple(devices)
+        assert len(scalars) in (6, 12)
+        if len(scalars) == 12:
+            assert count == 30 and phase == 2 and tuple(scalars[7:11]) == tuple(devices)
+            assert scalars[11] >> 30 == 0
         stage = Stage(
-            role, kernel, row(count, 3), scalars[6] if len(scalars) == 11 else None, 2 if len(scalars) == 11 else 0
+            role, kernel, row(count, 3), scalars[6] if len(scalars) == 12 else None, 1 if len(scalars) == 12 else 0
         )
         expected = [(core, tag) for core in stage.sites for tag in (2, 0, 0)]
     elif role in ("idx_weights", "weights"):
         assert len(scalars) == 20 and scalars[:2] == [20, 0] and tuple(scalars[4:8]) == tuple(devices)
-        stage = Stage(role, scalars[2], row(20, 8 + 3 * child), scalars[3], 3)
+        stage = Stage(role, scalars[2], row(20, 8 + 3 * child), scalars[3], 1)
         expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "key":
         assert child == 0
@@ -70,7 +71,7 @@ def decode(record, role, child, devices):
             expected = [(stage.sites[0], tag) for tag in (0,) * 5 + (2,) * 5]
         else:
             assert len(scalars) == 12 and scalars[0] == 8 and scalars[6] == scalars[8] == 0
-            stage = Stage(role, scalars[5], row(8, 9), scalars[4], 3)
+            stage = Stage(role, scalars[5], row(8, 9), scalars[4], 1)
             expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "qa":
         assert len(scalars) == 6 and scalars[0] == child
@@ -78,13 +79,14 @@ def decode(record, role, child, devices):
         stage = Stage(role, 14, row(n, 3))
         expected = [(stage.sites[i % n], tag) for tag in (2, 0) for i in range(20)]
     else:
-        assert len(scalars) == 24 and tuple(scalars[4:8]) == tuple(devices)
-        count = scalars[8 + child]
-        stage = Stage(role, scalars[0], row(count, 12 + 3 * child), scalars[1], 2)
+        assert len(scalars) == 8 and tuple(scalars[4:8]) == tuple(devices)
+        stage = Stage(role, scalars[0], tuple(range(30)), scalars[1], 1)
         mask = scalars[3]
-        assert mask >> count == 0
-        expected = [(core, 0) for i, core in enumerate(stage.sites) if mask & (1 << i)]
-        assert all(t["shapes"][0] % (ENDPOINT.size * scalars[2]) == 0 for t in tensors)
+        assert mask >> 30 == 0
+        expected = [(core, 0) for core in range(30)]
+        expected.extend((core, 0) for core in range(30) if mask & (1 << core))
+        assert all(t["shapes"][0] >= 128 and t["shapes"][0] % 64 == 0 for t in tensors[:30])
+        assert all(t["shapes"][0] % 24 == 0 for t in tensors[30:])
     assert len(tensors) == len(expected), f"{role} wrong argument count"
     for i, (view, (core, tag)) in enumerate(zip(tensors, expected, strict=True)):
         assert view["window"] == core, f"{role}[{i}] nonlocal operand or wrong execution Core"
@@ -231,9 +233,81 @@ def check_replaced_input(binding, registration, ep):
             registration.launch(binding)
 
 
-def check_directory(raw, items):
-    expected = [(e.address.base, 0, e.nbytes, e.device_id, e.core, 1, 0) for e in items]
-    assert list(ENDPOINT.iter_unpack(raw)) == expected, "wrong Indexer physical endpoint or shard order"
+def check_send_list(raw, expected):
+    assert Counter(SEND.iter_unpack(raw)) == Counter(expected), "wrong Indexer physical endpoint or shard order"
+
+
+def check_sends(worker, plans, transfers):
+    """Verify each deployed exchange plan (standard collective or AllToAllV) against logical routes."""
+    assert len(plans) == 120
+    transfers = list(transfers)
+    ordered = sorted(plans, key=lambda ep: (ep.device_id, ep.core))
+    ranks = {(ep.child, ep.core): i for i, ep in enumerate(ordered)}
+    assert len(ranks) == 120
+    first_mode = struct.unpack_from("<I", read(worker, ordered[0], "u1", (ordered[0].nbytes,)).tobytes())[0]
+    if first_mode == 1:
+        if ordered[0].nbytes == 640:
+            active_bcast = 0
+            expected_n = None
+            for ep in ordered:
+                raw = read(worker, ep, "u1", (ep.nbytes,)).tobytes()
+                mode, in_b, size, payload = struct.unpack_from("<4I", raw)
+                assert mode == 1
+                if in_b:
+                    active_bcast += 1
+                    expected_n = size
+                    assert 2 <= size <= 16 and payload == transfers[0][0].nbytes
+            assert expected_n is not None and active_bcast == expected_n
+        else:
+            gathers = reps = scatters = receivers = 0
+            for ep in ordered:
+                raw = read(worker, ep, "u1", (ep.nbytes,)).tobytes()
+                mode, hb, in_g, is_r, in_s, sc_n, _, is_rec = struct.unpack_from("<8I", raw)
+                assert mode == 1 and hb in (128, 256)
+                gathers += in_g
+                reps += is_r
+                scatters += in_s
+                receivers += is_rec
+                if in_s:
+                    assert sc_n in (8, 9)
+            assert gathers == 64 and reps == 8 and scatters in (8, 9) and receivers > 0
+        return sum(ep.nbytes for ep in plans)
+
+    bases = [worker.device_memory(worker_id=ep.child).get_base_addr(coreid=ep.core).base for ep in ordered]
+    notify = [ep.address.base - base + ep.nbytes for ep, base in zip(ordered, bases, strict=True)]
+    sends = [Counter() for _ in ordered]
+    incoming = Counter()
+    for src, dst in transfers:
+        a, b = ranks[src.child, src.core], ranks[dst.child, dst.core]
+        assert src.nbytes == dst.nbytes
+        if a != b:
+            incoming[b] += src.nbytes
+        sends[a][
+            b, src.address.base - bases[a], dst.address.base - bases[b], src.nbytes, notify[b] if a != b else 0
+        ] += 1
+    for rank, ep in enumerate(ordered):
+        raw = read(worker, ep, "u1", (ep.nbytes,)).tobytes()
+        mode, n, offset, total = struct.unpack_from("<4I", raw)
+        assert mode == 0
+        assert (offset, total) == (notify[rank] if incoming[rank] else 0, incoming[rank])
+        assert n == sends[rank].total()
+        check_send_list(raw[16 : 16 + n * SEND.size], sends[rank])
+    return sum(ep.nbytes for ep in plans)
+
+
+def check_post_sends(worker, producer, weight):
+    transfers = []
+    for (token, stripe), (target, sources) in producer.tables.items():
+        frame = producer.frames[target.child, target.core]
+        assert frame.query == (token, stripe)
+        for src in producer.frames.values():
+            if src.rank is not None and src is not frame:
+                half = src.half(token)
+                assert half.nbytes in (128, 256)
+                transfers.append((half, frame.endpoint("rope").slice(half.nbytes * src.rank, half.nbytes)))
+        if (target.child, target.core) != (weight.child, weight.core):
+            transfers.append((weight.slice(token * 64, 64), frame.endpoint("weight_row")))
+    return check_sends(worker, producer.send_plans, transfers)
 
 
 def check_qw_tables(worker, binding, counts):
@@ -269,9 +343,7 @@ def check_qw_tables(worker, binding, counts):
         else:
             assert binding.scan_inputs["scan_weights"][token, stripe] == weight.slice(64 * token, 64)
         assert tuple(expected) == sources, "avoidable Indexer copy or wrong half-head shard"
-        raw = read(worker, target, "u1", (target.nbytes,)).tobytes()
-        check_directory(raw, expected)
-        counts["directory"] += target.nbytes
+    counts["directory"] += check_post_sends(worker, producer, weight)
     consumers = {(ep.child, ep.core) for ep in binding.scan_inputs["scan_q"].values()}
     assert len(consumers) == len(producer.tables)
     assert counts["post_half"] == 128 * (64 * len(consumers) - len(consumers & {row[0] for row in stages.values()}))
@@ -287,14 +359,16 @@ def _audit_tables(binding):
         wanted = defaultdict(list)
         for record in transfer.transfers:
             src, dst = record[:2]
-            wanted[dst.child, dst.core].extend(record)
+            if len(record) == 3:
+                wanted[dst.child, dst.core].append((dst.address.base, record[2].address.base, src.nbytes, 0))
             kind = "peer" if src.child != dst.child else "other_core" if src.core != dst.core else "local"
             counts[kind] += src.nbytes
             counts["stores"] += src.nbytes * (len(record) - 1)
-        assert len(transfer.tables) == len(wanted), "unexpected Indexer table reservation"
-        for table in transfer.tables:
+        counts["directory"] += check_sends(worker, transfer.tables[:120], (rec[:2] for rec in transfer.transfers))
+        assert len(transfer.tables) == 120 + len(wanted)
+        for table in transfer.tables[120:]:
             raw = read(worker, table, "u1", (table.nbytes,)).tobytes()
-            check_directory(raw, wanted.pop((table.child, table.core)))
+            assert list(struct.iter_unpack("<QQII", raw)) == wanted.pop((table.child, table.core))
             counts["directory"] += table.nbytes
         assert not wanted
     if hasattr(binding, "projection"):

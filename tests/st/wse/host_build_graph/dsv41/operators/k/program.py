@@ -123,7 +123,8 @@ def prepare(
         for role, step in (("producer", fixture), ("exchange", binding.delivery), ("exchange", binding.writeback)):
             if step is not None:
                 kernels[role] = step.kernel
-                workers.update(c for c, row in enumerate(step.rows) if row)
+                # All 120 ranks participate even on devices with no payload.
+                workers.update(range(4))
         stages = dict(
             producer=indexer_runtime.arguments(fixture),
             deliver=indexer_runtime.arguments(binding.delivery),

@@ -406,7 +406,9 @@ def verify_indexer(binding):
     counts = Counter()
     check_qw_tables(binding.worker, index, counts)
     assert len(weights.inputs) == len(weights.placement) == len(weights.partials) == 80
-    assert len(weights.reduced) == 8 and len(weights.tables) == 9
+    from ..weights.placement import check_weight_tables  # noqa: PLC0415
+
+    check_weight_tables(binding.worker, weights)
     for rank, (ep, site) in enumerate(zip(weights.inputs, weights.placement, strict=True)):
         assert (ep.child, ep.core) == site and ep.nbytes == 1024
         assert same_span(ep, binding.stages["front"].outputs["norm"][rank])
@@ -510,8 +512,7 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
                 assert not len(chunk) or int(chunk.max()) // 128 < n
                 if positions is None:
                     np.testing.assert_array_equal(read(binding.worker, fields["selection"], "<i4", (cap,)), chunk)
-                paired = fa["endpoints"][token, 1 - half, lane]["records"]
-                _directory(binding.worker, fields["directory"], (fields["selection"], paired))
+                _directory(binding.worker, fields["directory"], (fields["selection"],))
             rows = read(binding.worker, fields["records"], "u1", (cap, 320))
             assert np.all(chunk >= 0)
             slots = table[chunk // 128].astype("i8") * 128 + chunk % 128

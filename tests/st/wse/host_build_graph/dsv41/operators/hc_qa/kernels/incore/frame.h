@@ -9,16 +9,18 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <algorithm>
+#include <array>
 #include "mix_ops.h"
 #include "../../../../common/mx_quant.h"
 
+#include <wse/collective.h>
 #include <wse/group.h>
+#include <wse/pipe_sync.h>
 #include "tensor.h"
 #include "intrinsic.h"
-#include "../../../../common/peer.h"
 #include "../../../../common/linx_core_context.h"
 #include "../orchestration/layout.h"
-#include "../../../../common/allreduce/inplace.h"
 
 #include "../../../../common/mx_tile.h"
 
@@ -40,12 +42,9 @@ static constexpr unsigned FrontMembers = 80;
 static constexpr unsigned HiddenShard = 5120 / FrontMembers;
 static constexpr unsigned PanelK = 128;
 
-template <unsigned Cols, unsigned Stride = Cols>
-inline void reduce(uint8_t *local, unsigned pe, uint64_t offset, const peer::Group &lane) {
-    allreduce::Fp32View<2, Cols, Stride> v{at<float>(local, offset) + pe * 2 * Stride};
+inline void synchronize_inputs(const wse::Group &group) {
     pipe_sync();
-    allreduce::sum_inplace<2, Cols, Stride, FrontMembers>(lane, v, allreduce::Phase::Reduce);
-    allreduce::sum_inplace<2, Cols, Stride, FrontMembers>(lane, v, allreduce::Phase::Gather);
+    group.sync();
 }
 
 inline const Tensor &tensor(int64_t arg) { return *reinterpret_cast<const Tensor *>(arg); }

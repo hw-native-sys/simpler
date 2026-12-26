@@ -38,9 +38,9 @@ def compare(actual, expected, *, exact=False):
 def _check_static(worker, plan):
     """The completed plan must protect the actual fields it will reuse on replay."""
     compressor = plan.compressor
-    stable = ("header", "wk", "gamma", "rotation", "table0", "peers0", "x0")
+    stable = ("header", "wk", "gamma", "rotation", "lanes", "x0")
     if compressor.batches == 2:
-        stable += ("peers1", "x1")
+        stable += ("x1",)
     with patch.object(worker, "copy_to", side_effect=AssertionError("stale C1 upload reached the device")):
         for name in stable:
             endpoint = compressor.fields[compressor.roots[0], name]

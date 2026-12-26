@@ -106,7 +106,6 @@ class Frame:
                 reserve("angles", 2 * 64 * 4)
             if transform:
                 reserve("hadamard", 32768)
-            reserve("inputs", 40 * (64 - int(rank is not None) + int(not local_weight)))
 
     def endpoint(self, name):
         return self.arena.slice(self.offsets[name], self.sizes[name])

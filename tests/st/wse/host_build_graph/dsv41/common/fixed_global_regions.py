@@ -408,6 +408,15 @@ def written(permit, writes):
             permit.cursor += len(writes)
 
 
+def retained_intervals(worker):
+    """Snapshot fixed claims outside the local allocator, including cache page tables."""
+    with _lock:
+        state = _session(worker)
+        state.require_ready()
+        owners = [*state.retained, *(image for image in state.images if image.pending or image.readers)]
+        return tuple(sorted((a, b) for owner in owners for a, b, _ in owner.index[1]))
+
+
 def allocated(worker, addresses):
     """A new allocation replaces any old raw content even if later rolled back."""
     begin_writes(worker, (Region("allocation", (a.base,), (a.nbytes + 127) // 128 * 128) for a in addresses))

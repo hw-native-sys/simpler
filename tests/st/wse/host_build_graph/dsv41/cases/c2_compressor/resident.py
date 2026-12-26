@@ -218,8 +218,8 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
                 )
         assert deployment.options["batches"] == count
         _check_preserved(worker, sources, readbacks)
-        check_placement(deployment, members, _read, placement=placement, sources=sources)
-        check_launches(config, entry, deployment, runs=2, expected_rounds=3 * count + 1)
+        check_placement(deployment, members, _read, placement=placement, sources=sources, runs=2)
+        check_launches(config, entry, deployment, runs=2, expected_rounds=1, has_delivery=bool(deployment.delivery))
         sync = {"status": "not requested"}
         if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
             trace = generate_group_trace(work / "capture")

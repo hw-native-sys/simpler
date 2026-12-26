@@ -21,12 +21,13 @@ The deployment's explicit dependencies provide the ordering guarantee.
 use the same [Retrieval operator](../../operators/retrieval/kernels/orchestration/deploy.py).
 Three packed words per Device map the 30 logical blocks to physical Cores.
 Both the launch placement and the 15-Core synchronization groups use this map.
-One K138 invocation uses 30 groups of five Tensors followed by three
-scalars. Each Block binds its byte arena for in-place updates and reads
-Q bytes, BF16 weights, U32 split pages and an I32 candidate view.
+One K138 invocation uses 30 groups of six Tensors followed by three
+placement words and four Device IDs. Each Block binds its byte arena for in-place updates and reads
+Q bytes, BF16 weights, U32 split pages, an I32 candidate view and a local
+send plan with a private notification counter.
 The low bit of the Block scalar selects the token's 60-PE Group.
-In the L2 graph the remaining bits encode Group 4 for cache publication
-and final consumption. Independent calls leave these bits clear.
+The remaining bits select Group 4 for the initial rendezvous and the
+AllToAllV delivery of remote cache pages. Local pages use their bound views.
 Only a scoring stripe reads Q and weights in this graph. Other stripes
 use the local control word for the unused input slots. Dense C2 participants
 with no work use only a 16-byte control record. Other roles have 128
@@ -133,11 +134,8 @@ Without this option, L24 uses the verified native L20 run under
 `DSV41_RUN_ROOT`. The WSE cases require no vendor replay packages.
 
 For a segment table supplied by the Host, PE `p` copies the half-open byte
-range `[n*p//4, n*(p+1)//4)` of each segment of length `n`. For regular
-compressor layouts, `gather_segments` generates whole segments in PE order.
-PE `p` handles segment indices `p, p+4, ...` so it can consume its own column
-stripe. Empty slices and ranks without output participate in the same group
-barriers. Native copies use 1×128 M16 byte tiles with a dynamic valid column count and RowMajor memory views.
+range `[n*p//4, n*(p+1)//4)` of each segment of length `n`. Compressor exchanges use Host-generated AllToAllV plans.
+Native copies use 1×128 M16 byte tiles with a dynamic valid column count and RowMajor memory views.
 Visible sources use the original SRAM, including other Devices in the same
 domain. A reader outside that domain needs an explicit read grant on the
 published GM interval. Wait for all readers before reusing their input.

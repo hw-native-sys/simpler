@@ -52,7 +52,7 @@ def test_window_cache(request, case, tmp_path, native_profile, st_platform, st_d
         def observe(mode, binding):
             for child in range(4):
                 args = program.arguments(binding, child)
-                assert args.tensor_count() == 92
+                assert args.tensor_count() == 82
                 assert args.tensor_count() + args.scalar_count() == built.sig_count
                 if mode == "resident":
                     for operand, start in (("kv_sum", 28), ("rotation", 36)):

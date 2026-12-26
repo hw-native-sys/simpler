@@ -16,7 +16,6 @@ import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.combine import check_directory, check_reservation
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import _check_packed_down
 
 
 def _directory():
@@ -62,35 +61,20 @@ def test_combine_rejects_reordered_selections():
 
 
 @pytest.mark.parametrize(
-    ("host", "scratch", "output", "table", "reserved"),
+    ("host", "landing", "table", "reserved"),
     [
-        (True, False, 5248, 8320, 8960),
-        (True, True, 5632, 8704, 9344),
-        (False, False, 5248, 5248, 5888),
-        (False, True, 5632, 5632, 6272),
+        (True, 0, 7296, 7936),
+        (True, 768, 8064, 8704),
+        (False, 0, 4224, 4864),
+        (False, 768, 4992, 5632),
     ],
 )
-def test_combine_only_reserves_required_fields(host, scratch, output, table, reserved):
+def test_combine_only_reserves_required_fields(host, landing, table, reserved):
     frame = Frame(3, 11, "Combine 44", 256, table + 600, reserved, 16384, 32768)
-    check_reservation(frame, output, (table, 600), host=host, scratch=scratch)
+    output = 4224 + landing
+    check_reservation(frame, output, (table, 600), host=host)
     excess = replace(frame, nbytes=frame.nbytes + 128, reserved=reserved + 128)
     with pytest.raises(ValueError, match="fields end"):
-        check_reservation(excess, output, (table, 600), host=host, scratch=scratch)
-    with pytest.raises(AssertionError, match="coefficient scratch"):
-        check_reservation(frame, output, (table, 600), host=host, scratch=not scratch)
-
-
-def test_combine_rejects_missing_packed_down_sync():
-    devices = (4, 5, 6, 7)
-    members = [(device, core, pe) for device in devices for core in range(30) for pe in range(4)]
-    rounds = []
-    for epoch in range(14, 20):
-        arrivals = {
-            rank: dict(device_id=device, core_id=core, pe_id=pe, epoch=epoch, monotonic_ns=epoch * 1000 + rank)
-            for rank, (device, core, pe) in enumerate(members)
-        }
-        rounds.append(dict(arrivals=arrivals, last=arrivals[len(members) - 1]))
-
-    _check_packed_down(rounds, devices, keep_down_shards=True, first_combine=20_000)
-    with pytest.raises(AssertionError, match="K244 expected 6 complete Group rounds, got 5"):
-        _check_packed_down(rounds[:-1], devices, keep_down_shards=True, first_combine=20_000)
+        check_reservation(excess, output, (table, 600), host=host)
+    with pytest.raises(ValueError, match="gap, overlap or misalignment"):
+        check_reservation(frame, output + 64, (table, 600), host=host)

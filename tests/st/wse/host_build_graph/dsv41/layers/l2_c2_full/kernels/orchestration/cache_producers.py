@@ -215,6 +215,8 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, pool_offse
     compressed = module.prepare(
         batch, params, device_ids=devices, placement=front["hc"]["cores"], targets=k.prefix, group_id=groups[0]
     )
+    if ratio == 2 and compressed.delivery:
+        raise ValueError("Layer C2 requires HC inputs inside the compressor group")
     for i, v in enumerate(k.prefix):
         e = compressed.fields[i, "k_prefix0" if ratio == 1 else "latent"]
         if e.address.identity != v.address.identity or e.address.base != v.base or e.nbytes != v.nbytes:

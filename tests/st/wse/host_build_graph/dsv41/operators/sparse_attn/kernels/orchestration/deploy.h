@@ -30,65 +30,75 @@ inline void submit_attention(
     AttentionFields &fields, const std::array<std::array<unsigned, 20>, 4> &cores,
     const std::array<unsigned, 4> &devices, unsigned child, unsigned group, uint64_t roles, bool publish
 ) {
-    std::array<CoreTaskArgs, 20> tasks;
+    (void)publish;
+    // A remapped MLA input uses rank-local exchange plans in the Q slots.
+    const bool exchange = fields[0][1].dtype == DataType::UINT8;
+    const unsigned blocks = exchange ? 30 : 20;
+    std::vector<wse::GroupEndpoint> members;
+    for (unsigned device = 0; device < 4; ++device)
+        for (unsigned local = 0; local < blocks; ++local)
+            for (unsigned pe = 0; pe < 4; ++pe)
+                members.push_back({devices[device], exchange ? local : cores[device][local], pe});
+    orchestration::define_group(group, members, true);
+    std::array<CoreTaskArgs, 30> tasks;
+    std::array<bool, 30> seen{};
+    // Extract sender-only plans before building typed compute arguments.
+    // A dynamic secondary needs its window slot for the TopK header, so
+    // the Host uses its otherwise empty page slot for the plan instead.
+    std::array<Tensor, 10> helpers;
+    if (exchange) {
+        unsigned helper = 0;
+        for (unsigned local = 0; helper < helpers.size(); ++local) {
+            if (local % 5 == 0) continue;
+            auto &view = fields[local];
+            const unsigned slot = view[10].dtype == DataType::UINT8 ? 10 : 4;
+            helpers[helper] = view[slot];
+            helpers[helper++].manual_dep = true;
+            if (slot == 10) view[10] = fields[0][10];
+        }
+    }
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    std::vector<wse::GroupEndpoint> members;
-    if (publish) {
-        // WO reads roots from all four Devices. Its publication Group spans every attention Block.
-        for (unsigned device = 0; device < 4; ++device)
-            for (const auto core : cores[device])
-                for (unsigned pe = 0; pe < 4; ++pe)
-                    members.push_back({devices[device], core, pe});
-        orchestration::define_group(group, members, true);
-        launch.group_ids.push_back(group);
-    }
-    // Standalone callers supply the first local ID. Composed layers reserve IDs 0-7.
-    constexpr unsigned head_cores = sparse_attn_layout::HEAD_CORES;
-    const unsigned head_base = publish ? sparse_attn_layout::HEAD_GROUP_BASE : group;
-    for (unsigned head = 0; head < 4; ++head) {
-        members.clear();
-        for (unsigned lane = 0; lane < head_cores; ++lane) {
-            const auto core = cores[child][head_cores * head + lane];
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({devices[child], core, pe});
-        }
-        orchestration::define_group(head_base + head, members);
-        launch.group_ids.push_back(head_base + head);
-    }
+    launch.group_ids = {group};
     for (unsigned token = 0; token < 2; ++token) {
-        members.clear();
         for (unsigned local = 10 * token; local < 10 * (token + 1); ++local) {
             if (!(roles & (1ull << local))) continue;
             if (local % 5 == 0 || !(roles & (1ull << (local % 10 < 5 ? local + 5 : local - 5))))
                 throw std::invalid_argument("incomplete cache delivery pair");
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({devices[child], cores[child][local], pe});
-        }
-        if (!members.empty()) {
-            const auto id = sparse_attn_layout::PAIR_GROUP + token;
-            orchestration::define_group(id, members, true);
-            launch.group_ids.push_back(id);
         }
     }
     for (unsigned local = 0; local < 20; ++local) {
         for (auto &view : fields[local])
             view.manual_dep = true;
+        seen[cores[child][local]] = true;
         tasks[local].add_inout(fields[local][0]);
         for (unsigned field = 1; field < sparse_attn_layout::FIELDS; ++field)
             tasks[local].add_input(fields[local][field]);
-        const unsigned head = local / head_cores;
-        const unsigned reduction = head_base + head;
-        tasks[local].add_scalar(reduction, publish ? group : reduction);
-        for (unsigned lane = 0; lane < head_cores; ++lane) {
-            const auto &peer = fields[head_cores * head + lane][0];
-            tasks[local].add_scalar(peer.buffer.addr + peer.start_offset);
-        }
+        tasks[local].add_scalar(local % 5, group);
         launch.placement.emplace_back(cores[child][local]);
         launch.block_args.push_back(&tasks[local]);
     }
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
+    if (exchange) {
+        // Ten unused cache-lane inputs carry plans for non-computing MLA senders.
+        unsigned helper = 0;
+        for (unsigned core = 0; core < 30; ++core) {
+            if (seen[core]) continue;
+            auto &plan = helpers[helper];
+            if (plan.nbytes() < 128) throw std::invalid_argument("missing attention sender plan");
+            auto &task = tasks[20 + helper++];
+            task.add_inout(plan);
+            task.add_input(plan);
+            // Sender-only Blocks return after the exchange. The unused
+            // arguments must still match the dtype of each compute slot.
+            for (unsigned field = 2; field < sparse_attn_layout::FIELDS; ++field)
+                task.add_input(fields[0][field]);
+            task.add_scalar(5u, group);
+            launch.placement.emplace_back(core);
+            launch.block_args.push_back(&task);
+        }
+    }
+    invocation.launch_spec.set_block_num(blocks);
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(Kernel, invocation, launch);
 }

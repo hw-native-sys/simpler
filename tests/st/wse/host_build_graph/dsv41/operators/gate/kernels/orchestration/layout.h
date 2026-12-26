@@ -10,10 +10,16 @@
  */
 #pragma once
 #include <cstdint>
+
 namespace dsv41::gate {
 struct Layout {
-    uint32_t x, source, weight, scores, score_peers, bias, scratch, selection, x_peers, selection_peers, full, selected,
-        requests, external_q, external_s, pair, dispatch, root, shared;
+    uint32_t x, source, weight, scores, score_lanes, score_comm, score_notify;
+    uint32_t bias, scratch, selection;
+    uint32_t input_plan, input_notify;
+    uint32_t x_lanes, x_stage, x_notify;
+    uint32_t selection_peers;
+    uint32_t full, selected, requests, external_q, external_s, pair, dispatch, dispatch_src;
+    uint32_t slot_lanes, slot_notify;
 };
-static_assert(sizeof(Layout) == 19 * 4);
+static_assert(sizeof(Layout) == 26 * 4);
 }  // namespace dsv41::gate

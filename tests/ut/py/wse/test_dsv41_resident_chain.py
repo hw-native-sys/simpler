@@ -34,7 +34,7 @@ def test_resident_graph_checks_wo_variant_and_direct_cache_edges():
 
     for layer in (25, 24, 20):
         variants = graph.KERNEL_VARIANTS[{20: "c1_full", 24: "c1_reindex", 25: "c1_reuse"}[layer]]
-        branches = [(201, 1, 14, 17, 216, 134, 101, 136), (201, 229, 18, 20, 221, 134)]
+        branches = [(201, 229, 1, 14, 17, 216, 134, 101, 136), (201, 229, 18, 20, 221, 134)]
         if layer != 25:
             branches.append((201, 60, 138, 134) if layer == 20 else (201, 138, 134))
         for kernel in {k for branch in branches for k in branch}:

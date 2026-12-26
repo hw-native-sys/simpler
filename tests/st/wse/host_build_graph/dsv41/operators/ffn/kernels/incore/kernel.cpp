@@ -8,11 +8,18 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include "tensor.h"
 #include "intrinsic.h"
+#include <wse/collective.h>
+#include "../../../../common/collective_group.h"
+#include <wse/pipe_sync.h>
 #include "expert_mx.h"
-#include "../../../../common/exchange/rows.h"
+#include "../../../../common/peer.h"
 #include "../../../../common/linx_core_context.h"
+#include "../orchestration/layout.h"
 
 namespace expert120 {
 // All four PEs advance through the same K128 panels. Only the owning PE
@@ -316,22 +323,14 @@ static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
     if (seen != (1u << tokens) - 1) __builtin_trap();
 }
 
-static void publish_rows(const Expert &e, unsigned pe, unsigned capacity, unsigned width, const peer::Endpoint *table) {
-    const unsigned rows = *e.count;
-    exchange::gather_rows(
-        pe, rows, 5120 / width, exchange::UniformColumns{width * 2},
-        [&](unsigned i, uint64_t) {
-            return reinterpret_cast<const uint8_t *>(table[i].sram);
-        },
-        reinterpret_cast<uint8_t *>(e.output)
-    );
+static void zero_output_tail(BF *output, unsigned pe, unsigned rows, unsigned capacity) {
     if (rows + pe < capacity) {
         using ZeroTile = VecTileM16<BF, 16, 16>;
         ZeroTile zero;
         TEXPANDS(zero, static_cast<BF>(0.f));
         for (unsigned r = rows + pe; r < capacity; r += 4) {
             for (unsigned column = 0; column < 5120; column += ZeroTile::Rows * ZeroTile::Cols) {
-                global_tensor<BF, RowMajor<ZeroTile::Rows, ZeroTile::Cols>> dst(e.output + r * 5120 + column);
+                global_tensor<BF, RowMajor<ZeroTile::Rows, ZeroTile::Cols>> dst(output + r * 5120 + column);
                 TSTORE(dst, zero);
             }
         }
@@ -339,7 +338,75 @@ static void publish_rows(const Expert &e, unsigned pe, unsigned capacity, unsign
 }
 }  // namespace down
 
-#include "../orchestration/layout.h"
+namespace {
+template <unsigned N>
+struct LaneTable {
+    std::array<uint32_t, N> indices;
+    std::array<wse::CollectiveBuffer, N> buffers;
+};
+
+template <unsigned N>
+void allgather_up(const int64_t *args, wse::Group group, const uint8_t *data, uint32_t bytes) {
+    const auto &table = *reinterpret_cast<const LaneTable<N> *>(data);
+    wse::allgather(args, dsv41::collective_group(group, table.indices), table.buffers, bytes);
+}
+
+template <unsigned N>
+struct FanoutTable {
+    std::array<uint32_t, N> indices;
+    std::array<wse::CollectiveBuffer, N> q_buffers;
+    std::array<wse::CollectiveBuffer, N> s_buffers;
+};
+
+template <unsigned N>
+void fanout_down(const int64_t *args, wse::Group group, const uint32_t *plan, uint32_t rows) {
+    const auto &table = *reinterpret_cast<const FanoutTable<N> *>(plan);
+    const auto lanes = dsv41::collective_group(group, table.indices);
+    wse::broadcast(args, lanes, table.q_buffers, rows * 2304u);
+    wse::broadcast(args, lanes, table.s_buffers, rows * 72u);
+}
+
+template <unsigned N>
+void gather_publish(const int64_t *args, wse::Group group, const uint8_t *data, uint32_t bytes) {
+    const auto &table = *reinterpret_cast<const LaneTable<N> *>(data);
+    wse::gather(args, dsv41::collective_group(group, table.indices), table.buffers, bytes);
+}
+
+struct FfnMetaPlan {
+    uint32_t mode;
+    uint32_t meta_bytes;
+    uint32_t in_r_gather;
+    uint32_t in_r_bcast;
+    uint32_t in_s_bcast;
+    uint32_t r_copy_mask;
+    uint32_t s_copy;
+    uint32_t r_dst_off;
+    uint32_t slot_in_off[4];
+    std::array<uint32_t, 3> rg_indices;
+    std::array<wse::CollectiveBuffer, 3> rg_buffers;
+    std::array<uint32_t, 80> rb_indices;
+    std::array<wse::CollectiveBuffer, 80> rb_buffers;
+    std::array<uint32_t, 40> sb_indices;
+    std::array<wse::CollectiveBuffer, 40> sb_buffers;
+};
+
+void gather_hidden(
+    const int64_t *args, wse::Group group, const dsv41::ffn::Layout &layout, uint8_t *a, unsigned slot, unsigned pe,
+    unsigned rows
+) {
+    const unsigned width = slot == 4 ? 64 : 96;
+    if (pe == 0 && rows) {
+        if (slot == 4) {
+            allgather_up<36>(args, group, a + layout.up_lanes_q, rows * width);
+            allgather_up<36>(args, group, a + layout.up_lanes_s, rows * (width / 32));
+        } else {
+            allgather_up<24>(args, group, a + layout.up_lanes_q, rows * width);
+            allgather_up<24>(args, group, a + layout.up_lanes_s, rows * (width / 32));
+        }
+    }
+    wse::init_block_group(args).sync();
+}
+}  // namespace
 
 template <bool Compensated>
 void ffn_entry(int64_t *args) {
@@ -352,47 +419,79 @@ void ffn_entry(int64_t *args) {
         return reinterpret_cast<const peer::Endpoint *>(a + offset);
     };
     operator_linx::invoke(args, [&] {
-        auto phase = wse::init_group(args, args[4]);
+        auto group = wse::init_group(args, args[4]);
         pipe_sync();
-        phase.sync();
+        group.sync();
+        if (layout.input_plan) {
+            if (pe == 0) {
+                const auto *plan = reinterpret_cast<const uint32_t *>(a + layout.input_plan);
+                if (plan[0] == 1) {
+                    const auto &mp = *reinterpret_cast<const FfnMetaPlan *>(plan);
+                    if (mp.in_r_gather) {
+                        wse::gather(args, dsv41::collective_group(group, mp.rg_indices), mp.rg_buffers, mp.meta_bytes);
+                    }
+                    if (mp.in_r_bcast) {
+                        wse::broadcast(
+                            args, dsv41::collective_group(group, mp.rb_indices), mp.rb_buffers, 3u * mp.meta_bytes
+                        );
+                        if (mp.r_copy_mask) {
+                            pipe_sync();
+                            const auto *src = a + mp.r_dst_off;
+                            for (unsigned sl = 0; sl < 3; ++sl) {
+                                if (mp.r_copy_mask & (1u << sl)) {
+                                    std::memcpy(a + mp.slot_in_off[sl], src + sl * mp.meta_bytes, mp.meta_bytes);
+                                }
+                            }
+                            pipe_sync();
+                        }
+                    }
+                    if (mp.in_s_bcast) {
+                        wse::broadcast(
+                            args, dsv41::collective_group(group, mp.sb_indices), mp.sb_buffers, mp.meta_bytes
+                        );
+                    }
+                } else {
+                    static constexpr auto indices = [] {
+                        std::array<uint32_t, 120> ranks{};
+                        for (unsigned i = 0; i < 120; ++i)
+                            ranks[i] = 4 * i;
+                        return ranks;
+                    }();
+                    const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + 4);
+                    wse::alltoallv(args, dsv41::collective_group(group, indices), sends, plan[1], {plan[2], plan[3]});
+                }
+            }
+            wse::init_block_group(args).sync();
+        }
         uint8_t *inputs[4]{};
         const uint64_t *counts[4]{};
         for (unsigned i = 0; i < 4; ++i) {
             const auto &d = layout.slots[i];
             if (!d.local && slot != i + 1) continue;
-            auto *input = a + d.input;
-            if (d.source) {
-                const auto &source = *table(d.source);
-                auto *src = reinterpret_cast<uint8_t *>(source.sram);
-                if (!d.input) input = src;
-                else {
-                    const unsigned length = (slot == i + 1 ? capacity * 5280 : 0) + 8 + (d.packed ? capacity * 8 : 0);
-                    exchange::gather_input(pe, source, input, length);
-                }
-            }
+            auto *input = d.input ? a + d.input : reinterpret_cast<uint8_t *>(table(d.source)->sram);
             inputs[i] = input;
             counts[i] = reinterpret_cast<const uint64_t *>(input + (slot == i + 1 ? capacity * 5280 : 0));
         }
-        pipe_sync();
-        wse::init_block_group(args).sync();
         if (slot) {
             auto *q = inputs[slot - 1];
+            if (*counts[slot - 1] > capacity) __builtin_trap();
             up::project_activate_quantize<Compensated>(
                 reinterpret_cast<F8 *>(q), reinterpret_cast<E8 *>(q + capacity * 5120), a + layout.gate_w,
                 reinterpret_cast<E8 *>(a + layout.gate_s), a + layout.up_w, reinterpret_cast<E8 *>(a + layout.up_s),
                 reinterpret_cast<F8 *>(a + layout.hidden),
                 reinterpret_cast<E8 *>(a + layout.hidden + capacity * (slot == 4 ? 64 : 96)), pe, slot, counts[slot - 1]
             );
+            pipe_sync();
+            wse::init_block_group(args).sync();
+            gather_hidden(args, group, layout, a, slot, pe, *counts[slot - 1]);
         }
-        pipe_sync();
-        phase.sync();
         down::Expert experts[4]{};
         for (unsigned i = 0; i < 4; ++i) {
             const auto &d = layout.slots[i];
             if (!d.local) continue;
             auto &e = experts[i];
             e.count = counts[i];
-            const unsigned rows = *e.count, width = i == 3 ? 64 : 96;
+            const unsigned rows = *e.count, width = i == 3 ? 64 : 96, n_up = i == 3 ? 36 : 24;
             if (rows > capacity) __builtin_trap();
             if (d.packed) e.origins = reinterpret_cast<const down::Origin *>(e.count + 1);
             e.q = reinterpret_cast<F8 *>(a + d.q);
@@ -400,45 +499,82 @@ void ffn_entry(int64_t *args) {
             e.w = a + d.w;
             e.ws = reinterpret_cast<E8 *>(a + d.ws);
             e.local = reinterpret_cast<BF *>(a + d.local);
-            const auto *peers = table(d.hidden_peers);
-            auto gather = [&](unsigned offset, unsigned bytes, uint8_t *dst) {
-                exchange::gather_rows(
-                    pe, rows, 2304 / width, exchange::UniformColumns{bytes},
-                    [&](unsigned r, uint64_t) {
-                        return reinterpret_cast<const uint8_t *>(peers[r].sram) + offset;
-                    },
-                    dst
-                );
-            };
-            gather(0, width, a + d.q);
-            gather(capacity * width, width / 32, a + d.s);
-            if (d.source && i != 3) {
+            if (rows > 0) {
+                if (slot == i + 1) {
+                    const auto *stage_q = a + layout.up_stage_q;
+                    const auto *stage_s = a + layout.up_stage_s;
+                    for (unsigned r = pe; r < rows; r += 4) {
+                        for (unsigned u = 0; u < n_up; ++u) {
+                            std::memcpy(
+                                a + d.q + r * 2304u + u * width, stage_q + u * (rows * width) + r * width, width
+                            );
+                            std::memcpy(
+                                a + d.s + r * 72u + u * (width / 32u),
+                                stage_s + u * (rows * (width / 32u)) + r * (width / 32u), width / 32u
+                            );
+                        }
+                    }
+                    pipe_sync();
+                    wse::init_block_group(args).sync();
+                }
+                if (d.fanout_lanes) {
+                    if (pe == 0) {
+                        const auto *raw = reinterpret_cast<const uint32_t *>(a + d.fanout_lanes);
+                        const unsigned fan_n = raw[0];
+                        if (fan_n == 4) fanout_down<4>(args, group, raw + 1, rows);
+                        else if (fan_n == 3) fanout_down<3>(args, group, raw + 1, rows);
+                        else if (fan_n == 2) fanout_down<2>(args, group, raw + 1, rows);
+                        else __builtin_trap();
+                    }
+                    if (slot != i + 1) wse::init_block_group(args).sync();
+                }
+            }
+            if ((d.source || layout.input_plan) && i != 3) {
                 peer::zero_bytes(e.q + rows * 2304, (capacity - rows) * 2304, pe);
                 peer::zero_bytes(e.s + rows * 72, (capacity - rows) * 72, pe);
             }
         }
         pipe_sync();
-        phase.sync();
+        wse::init_block_group(args).sync();
         down::project_entry(experts, pe, capacity);
         pipe_sync();
-        phase.sync();
+        wse::init_block_group(args).sync();
         for (unsigned i = 0; i < 4; ++i) {
             const auto &d = layout.slots[i];
-            if (!d.output) continue;
-            experts[i].output = reinterpret_cast<BF *>(a + d.output);
-            down::publish_rows(
-                experts[i], pe, d.source && i != 3 ? capacity : 0, i == 3 ? 128 : 64, table(d.published)
-            );
+            if (!d.local) continue;
+            const unsigned rows = *experts[i].count;
+            const unsigned width = i == 3 ? 128 : 64;
+            const auto *pub_table = a + d.pub_lanes;
+            if (rows > 0 && pe == 0) {
+                if (i == 3) gather_publish<40>(args, group, pub_table, rows * width * 2u);
+                else gather_publish<80>(args, group, pub_table, rows * width * 2u);
+            }
+            if (d.output) {
+                wse::init_block_group(args).sync();
+                const unsigned n_down = i == 3 ? 40 : 80;
+                const auto *columns = reinterpret_cast<const uint32_t *>(pub_table + n_down * 36);
+                for (unsigned r = pe; r < rows; r += 4) {
+                    for (unsigned k = 0; k < n_down; ++k) {
+                        const unsigned col_idx = columns[k];
+                        std::memcpy(
+                            a + d.output + r * 10240u + col_idx * width * 2u,
+                            a + d.pub_stage + k * (rows * width * 2u) + r * width * 2u, width * 2u
+                        );
+                    }
+                }
+                down::zero_output_tail(
+                    reinterpret_cast<BF *>(a + d.output), pe, rows,
+                    (d.source || layout.input_plan) && i != 3 ? capacity : 0
+                );
+                pipe_sync();
+            }
         }
-        pipe_sync();
-        phase.sync();
         if (args[2]) {
             if (experts[pe].local) {
                 experts[pe].output = reinterpret_cast<BF *>(a + layout.slots[pe].packed);
                 down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity);
             }
             pipe_sync();
-            phase.sync();
         }
     });
 }

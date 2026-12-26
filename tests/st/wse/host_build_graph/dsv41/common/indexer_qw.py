@@ -234,7 +234,7 @@ def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_pla
         qr=qr,
         active=active,
         weights=w,
-        post_group=group_ids[1] if front is None else None,
+        post_group=group_ids[1],
     )
     cleanup = ExitStack()
     batch.callback(cleanup.close)

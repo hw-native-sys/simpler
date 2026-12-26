@@ -29,7 +29,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensa
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 7 + [D.SCALAR] * 4,
+        signature=[D.INOUT] + [D.IN] * 8 + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore" / ("compensated.cpp" if compensated_wo_a else "standard.cpp")),
             core_type="",
@@ -41,7 +41,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensa
 
 
 def signature():
-    return [D.INOUT] * 20 + [D.IN] * (20 + 16 * 6) + [D.SCALAR] * (9 + 4 * CORE_LIST_WORDS)
+    return [D.INOUT] * 20 + [D.IN] * (20 + 16 * 6 + 30) + [D.SCALAR] * (9 + 4 * CORE_LIST_WORDS)
 
 
 def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, pending=None, batch=None):
@@ -103,6 +103,8 @@ def arguments(binding, *, group_id):
             ranks.append(rank)
             for tensor in fields:
                 args.add_tensor(tensor, TensorArgType.INPUT)
+        for plan in binding["plans"][child]:
+            args.add_tensor(plan, TensorArgType.INPUT)
         if len(ranks) != 16 or mask >> 20:
             raise ValueError("WO requires sixteen projection Blocks per Device")
         for value in (child, *binding["device_ids"], group_id):

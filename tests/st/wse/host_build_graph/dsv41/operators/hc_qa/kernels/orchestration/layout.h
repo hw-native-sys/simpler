@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <cstdint>
+
 namespace layout {
 inline constexpr uint64_t FN = 4224;
 inline constexpr uint64_t GAMMA = 28800;
@@ -29,4 +30,23 @@ inline constexpr uint64_t SCRATCH = 247552;
 inline constexpr uint64_t CUBE_A = 248064;
 inline constexpr uint64_t CUBE_AS = 265472;
 inline constexpr uint64_t ARENA_BYTES = 265536;
+inline constexpr uint32_t RANKS = 80;
+inline constexpr uint32_t COMM_SRC = ARENA_BYTES;
+inline constexpr uint32_t COMM_SRC_BYTES = 81920;
+inline constexpr uint32_t COMM_DST = COMM_SRC + COMM_SRC_BYTES;
+inline constexpr uint32_t COMM_DST_BYTES = 81920;
+inline constexpr uint32_t COMM_SCRATCH = COMM_DST + COMM_DST_BYTES;
+inline constexpr uint32_t COMM_SCRATCH_BYTES = 162560;
+inline constexpr uint32_t COMM_NOTIFY = COMM_SCRATCH + COMM_SCRATCH_BYTES;
+inline constexpr uint32_t COMM_NOTIFY_BYTES = 320;
+inline constexpr uint32_t FRAME_BYTES = COMM_NOTIFY + COMM_NOTIFY_BYTES;
+inline constexpr uint32_t STAT_TABLE = RANKS * sizeof(uint32_t);
+inline constexpr uint32_t PACKED_TABLE = STAT_TABLE + RANKS * 32;
+inline constexpr uint32_t INPUT_TABLE = PACKED_TABLE + RANKS * 32;
+inline constexpr uint32_t TABLE_BYTES = INPUT_TABLE + 3264;
+inline constexpr uint32_t STAT_NOTIFY_OFFSET = 0;
+inline constexpr uint32_t PACKED_NOTIFY_OFFSET = 128;
+inline constexpr uint32_t INPUT_NOTIFY_OFFSET = 256;
+inline constexpr uint32_t INPUT_NOTIFY = COMM_NOTIFY + INPUT_NOTIFY_OFFSET;
+inline constexpr uint32_t PACKED_NOTIFY = COMM_NOTIFY + PACKED_NOTIFY_OFFSET;
 }  // namespace layout

@@ -24,6 +24,7 @@ from ....common.fixed_global_regions import native_span
 from ....common.host_binding import same_span, tensor_endpoint
 from ....multilayers.l20_l24_l25 import program
 from ....operators.ffn import program as ffn_program
+from ....operators.retrieval.kernels.orchestration.layout import FIELDS
 from ...common import measurement
 from ...common.combine import verify_combine
 from ...common.dispatch_counts import capture_counts, host_counts, single_dispatch
@@ -168,7 +169,7 @@ def verify_resident(binding, inputs):
             if 0 < stripe < 10:
                 verify_selection(binding, token, stripe)
             args = scan.task_args[child]
-            first = 5 * (15 * (token % 2) + stripe)
+            first = FIELDS * (15 * (token % 2) + stripe)
             location = dict(child=child, core=owner % 30, device_id=binding.device_ids[child])
             local = tensor_endpoint(args.tensor(first + 4), memory, **location)
             assert same_span(local, l20.outputs["cand_pool"][owner])
@@ -231,7 +232,15 @@ def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
     counts = capture_counts(binding.actual_prefix)
     counts.update(host_counts(work / "measurement.json"))
     assert single_dispatch(counts, binding.device_ids) and counts["grouped"] == 1 and not counts["singles"]
-    assert (counts["tasks"], counts["blocks"]) == (241, 4936), counts
+    extra_blocks = sum(
+        40
+        * (
+            int(bool(layer.stages["wo_projection"].get("exchange")))
+            + int(bool(layer.stages["attention"].get("exchange")))
+        )
+        for layer in binding.layers.values()
+    )
+    assert (counts["tasks"], counts["blocks"]) == (241, 5296 + extra_blocks), counts
     assert not counts["unmatched_addresses"]
     submission = dict(
         owner_instance_id=submit["owner_instance_id"], run_id=submit["run_id"], callable_digest=group["callable_digest"]

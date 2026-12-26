@@ -84,7 +84,7 @@ def prepare(
 
 
 def signature():
-    return [D.INOUT] * 28 + [D.IN] * 64 + [D.SCALAR] * (7 + 4 * CORE_LIST_WORDS)
+    return [D.INOUT] * 28 + [D.IN] * 24 + [D.INOUT] * 30 + [D.SCALAR] * (7 + 4 * CORE_LIST_WORDS)
 
 
 def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -96,7 +96,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     result = []
     for kernel_id, source, signature in (
         (20, "incore/kernel.cpp", CACHE_TENSORS + [D.SCALAR] * 2),
-        (221, "incore/replicas.cpp", [D.INOUT, D.IN, D.IN] + [D.SCALAR] * 2),
+        (221, "incore/replicas.cpp", [D.INOUT, D.SCALAR]),
     ):
         result.append(
             (

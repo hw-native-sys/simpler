@@ -9,16 +9,35 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <algorithm>
+#include <array>
 #include <pto/pto-inst.hpp>
 #include <type_traits>
+#include <wse/pipe_sync.h>
+#include <wse/collective.h>
+#include "../collective_group.h"
+#include "../../operators/sparse_attn/kernels/orchestration/layout.h"
 #include "../exchange/rows.h"
 
 namespace sparse_attn_op {
 using namespace pto;
 
+struct StatsTable {
+    std::array<uint32_t, 5> ranks;
+    std::array<wse::CollectiveBuffer, 5> buffers;
+    uint32_t pair_rank, pair_offset, reserved;
+    uint32_t base(unsigned rank) const { return buffers[rank].src_offset - sparse_attn_layout::STAT_SRC; }
+};
+static_assert(sizeof(StatsTable) == sparse_attn_layout::PARTIAL_O - sparse_attn_layout::STATS_TABLE);
+static_assert(wse::allgather_requirements(5, 0, 128).counter_count == 3);
+
 struct ThreadGroups {
+    int64_t *args;
     wse::BlockGroup block;
-    peer::Group lane;
+    wse::Group group;
+    const StatsTable &table;
+    uint8_t *workspace;
+    unsigned rank;
 };
 
 using F8 = __fp8_e4m3;
@@ -297,12 +316,48 @@ void sparse_attn_partial_matmul(
 #endif
 
     // Each PE owns eight real heads. Publish one 32-head vector per rank;
-    // gather_rows copies this PE's eight floats from each peer into all_stats.
-    constexpr uint32_t stat_prefix[] = {0, 128, 256, 384, 512, 640};
+    // PE0 exchanges 128 B/rank via wse::allgather (Max) and Root-first wse::gather (Mass).
     auto gather_stats = [&](int recipient) {
-        exchange::allgather_inplace(
-            groups[pe].lane, pe, stat_prefix, reinterpret_cast<uint8_t *>(all_stats), recipient
-        );
+        const auto &tg = groups[pe];
+        pipe_sync();
+        tg.block.sync();
+        if (pe == 0) {
+            const auto &table = tg.table;
+            if (recipient < 0) {
+                const auto lanes = dsv41::collective_group(tg.group, table.ranks);
+                wse::allgather(tg.args, lanes, table.buffers, 128u);
+            } else {
+                // Remote masses must not overwrite maxima while the root still reads them.
+                const auto dst = static_cast<unsigned>(recipient);
+                std::array<uint32_t, 5> order{};
+                std::array<uint32_t, 5> r_ranks{};
+                std::array<wse::CollectiveBuffer, 5> g_bufs{};
+                order[0] = dst;
+                unsigned pos = 1;
+                for (unsigned lane = 0; lane < 5; ++lane) {
+                    if (lane != dst) order[pos++] = lane;
+                }
+                for (unsigned lr = 0; lr < 5; ++lr) {
+                    const unsigned lane = order[lr];
+                    const uint32_t b = table.base(lane);
+                    r_ranks[lr] = table.ranks[lane];
+                    const auto req = wse::gather_requirements(5, lr, 128u);
+                    g_bufs[lr] = {
+                        b + static_cast<uint32_t>(sparse_attn_layout::STAT_SRC),
+                        128u,
+                        lr == 0 ? b + static_cast<uint32_t>(sparse_attn_layout::STAT_SCRATCH) : 0u,
+                        lr == 0 ? 640u : 0u,
+                        req.scratch_bytes ? b + static_cast<uint32_t>(sparse_attn_layout::STAT_SCRATCH) : 0u,
+                        req.scratch_bytes,
+                        req.counter_count ? b + static_cast<uint32_t>(sparse_attn_layout::MASS_NOTIFY) : 0u,
+                        req.counter_count,
+                    };
+                }
+                wse::gather(tg.args, dsv41::collective_group(tg.group, r_ranks), g_bufs, 128u);
+            }
+        }
+        pipe_sync();
+        tg.block.sync();
     };
     auto load_rank_stats = [&](HeadStats &values, unsigned rank) {
         gmHeadStats source(all_stats + 32 * rank + 8 * pe);
@@ -336,7 +391,7 @@ void sparse_attn_partial_matmul(
             TEXP(corrections[rank], delta);
         }
         maximum = next;
-        if (rank == (split_window ? kRanks - 1 : groups[pe].lane.rank())) {
+        if (rank == (split_window ? kRanks - 1 : groups[pe].rank)) {
             gmHeadStats prefix_mem(peak);
             TSTORE(prefix_mem, maximum);
         }
@@ -349,7 +404,7 @@ void sparse_attn_partial_matmul(
     if (valid_count == extent) dense_masses(local_stat + 8 * pe, scores, valid_count);
     else sparse_masses(local_stat + 8 * pe, scores, reduce_stage, mask, extent);
     gather_stats(static_cast<int>(root));
-    if (groups[pe].lane.rank() == root) {
+    if (groups[pe].rank == root) {
         HeadStats denominator;
         if (split_window) {
             HeadStats delta;
@@ -358,9 +413,12 @@ void sparse_attn_partial_matmul(
         } else {
             TEXPANDS(denominator, 1.0f);
         }
+        auto *gathered = reinterpret_cast<float *>(groups[pe].workspace + sparse_attn_layout::STAT_SCRATCH);
         for (unsigned rank = 0; rank < kRanks; ++rank) {
             HeadStats mass;
-            load_rank_stats(mass, rank);
+            const unsigned lr = rank == root ? 0u : (rank < root ? rank + 1u : rank);
+            gmHeadStats source(gathered + 32 * lr + 8 * pe);
+            TLOAD(mass, source);
             if (!split_window) {
                 TMUL(denominator, denominator, corrections[rank]);
                 // The root reuses each consumed mass slot for the PV merge factor.

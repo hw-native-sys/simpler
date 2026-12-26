@@ -9,15 +9,38 @@
 
 """Bind complete native HC operands and reserve pending physical storage."""
 
+import struct
+
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import (
+    FrameInputs,
+    allocate_frames,
+    core_lists,
+    pack_core_list,
+    require_device_order,
+    require_die,
+)
 from .....common.host_binding import resident_dependencies
 from .....common.host_binding import tensor_endpoint as endpoint
-from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
-from .layout import ARENA_BYTES, FIELDS
+from .layout import (
+    ARENA_BYTES,
+    COMM_DST,
+    COMM_NOTIFY,
+    COMM_NOTIFY_BYTES,
+    COMM_SCRATCH,
+    COMM_SCRATCH_BYTES,
+    COMM_SRC,
+    FIELDS,
+    FRAME_BYTES,
+    INPUT_NOTIFY_OFFSET,
+    PACKED_NOTIFY_OFFSET,
+    REDUCTION_TABLE_BYTES,
+    STAT_NOTIFY_OFFSET,
+    TABLE_BYTES,
+)
 
 OPERANDS = ("x", "pre_mix", "fn", "gamma", "scales", "base", "wqa", "wscale")
 SPECS = {
@@ -72,15 +95,78 @@ def _register_results(batch, view):
         register(view(*FIELDS[name]))
 
 
+def _tables(memories, devices, slots, bases, sources):
+    members = sorted(slots, key=lambda slot: (devices[slot[0]], slot[1]))
+    indices = struct.pack("<80I", *(4 * members.index(slot) for slot in slots))
+    win_bases = [memories[c].get_base_addr(coreid=k).base for c, k in slots]
+    rel_bases = [addr.base - wb for addr, wb in zip(bases, win_bases, strict=True)]
+    stat_bufs = b"".join(
+        struct.pack(
+            "<8I",
+            rb + COMM_SRC,
+            2048,
+            rb + COMM_DST,
+            2048,
+            rb + COMM_SCRATCH,
+            4064,
+            rb + COMM_NOTIFY + STAT_NOTIFY_OFFSET,
+            13,
+        )
+        for rb in rel_bases
+    )
+    packed_bufs = b"".join(
+        struct.pack(
+            "<8I",
+            rb + COMM_SRC,
+            81920,
+            rb + COMM_DST,
+            81920,
+            rb + COMM_SCRATCH,
+            COMM_SCRATCH_BYTES,
+            rb + COMM_NOTIFY + PACKED_NOTIFY_OFFSET,
+            13,
+        )
+        for rb in rel_bases
+    )
+    ranks = {slot: rank for rank, slot in enumerate(slots)}
+    sends = [[] for _ in slots]
+    incoming = [0] * len(slots)
+    masks = [0] * len(slots)
+    for dst, ((child, core), rb) in enumerate(zip(slots, rel_bases, strict=True)):
+        dst_notify = rb + COMM_NOTIFY + INPUT_NOTIFY_OFFSET
+        for bit, name in enumerate(("x", "pre_mix")):
+            if name not in sources:
+                continue
+            source = sources[name][dst]
+            src = ranks.get((source.child, source.core))
+            if src is None:
+                raise ValueError("HC resident input source must belong to the active HC group")
+            if src == dst:
+                continue
+            offset, size = FIELDS[name]
+            src_off = source.base - win_bases[src]
+            sends[src].append((dst, src_off, rb + offset, size, dst_notify))
+            incoming[dst] += size
+            masks[dst] |= 1 << bit
+    capacity = TABLE_BYTES - REDUCTION_TABLE_BYTES
+    for rank, rb in enumerate(rel_bases):
+        notify_off = rb + COMM_NOTIFY + INPUT_NOTIFY_OFFSET if incoming[rank] else 0
+        plan = struct.pack("<III", len(sends[rank]), notify_off, incoming[rank]) + b"".join(
+            struct.pack("<5I", *s) for s in sends[rank]
+        )
+        payload = struct.pack("<I", masks[rank]) + plan
+        yield indices + stat_bufs + packed_bufs + payload.ljust(capacity, b"\0")
+
+
 def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_x=False):
-    devices = tuple(device_ids)
+    devices = require_device_order(batch.worker, device_ids)
     rows = _group(cores, rms_epsilon, group_id, inputs, pending_x)
     memories = require_die(batch.worker, devices)
     sources = _sources(batch, inputs, devices)
-    frames, cleanup = allocate_frames(batch, memories, rows, ARENA_BYTES + 3200)
+    frames, cleanup = allocate_frames(batch, memories, rows, FRAME_BYTES + TABLE_BYTES)
     initial = FrameInputs(batch)
     allocations = [dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True)]
-    arenas, tables = [], []
+    tables, slots, bases = [], [], []
     mask = int("x" in sources) + 2 * int("pre_mix" in sources)
     operands = []
     for rank in range(80):
@@ -92,8 +178,11 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
             start = base + offset
             return batch.view(start.tensor((length,), DataType.UINT8), address=start, child=c, core=k)
 
-        arenas.append(view(0, ARENA_BYTES))
-        tables.append(view(ARENA_BYTES, 3200))
+        slots.append((child, core))
+        bases.append(address)
+        tables.append(view(FRAME_BYTES, TABLE_BYTES))
+        batch.workspace(view(ARENA_BYTES, COMM_NOTIFY - ARENA_BYTES))
+        batch.workspace(view(COMM_NOTIFY, COMM_NOTIFY_BYTES), data=0)
         col = slice(64 * rank, 64 * (rank + 1))
         pair = slice(2 * rank, 2 * rank + 2)
         fields = []
@@ -136,10 +225,10 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
                 offset = FIELDS[name][0] + token * stride
                 batch.output(view(offset, width))
                 initial.write(view(offset + width, stride - width), bytes([pad]) * (stride - width))
-            # Only the 24 coefficients and two squared sums take part in the collective.
-            batch.workspace(view(FIELDS["statistics"][0] + token * 128, 26 * 4))
-    peers = prepare_sram_peers(batch, name="HC", sources=arenas, targets=tables)
-    initial.retain(cleanup, tables)
+        batch.workspace(view(*FIELDS["statistics"]))
+    for table, data in zip(tables, _tables(memories, devices, slots, bases, sources), strict=True):
+        initial.write(table, data)
+    initial.retain(cleanup)
     outputs = {
         name: dict(
             windows=tuple(
@@ -160,9 +249,9 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
         cores=rows,
         allocations=allocations,
         windows=tuple(
-            {core: base.tensor((ARENA_BYTES,), DataType.UINT8) for core, base in row.items()} for row in allocations
+            {core: base.tensor((FRAME_BYTES,), DataType.UINT8) for core, base in row.items()} for row in allocations
         ),
-        tables=peers.endpoints,
+        tables=tuple(t.tensor for t in tables),
         outputs=outputs,
         operands=operands,
         mask=mask,

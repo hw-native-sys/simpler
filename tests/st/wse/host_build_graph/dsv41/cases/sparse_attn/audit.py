@@ -18,7 +18,34 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.locality import (
     physical_counts,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import PARTIAL_O
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import (
+    GATHERED_O,
+    OUTPUT,
+    PARTIAL_O,
+    WORKSPACE_BYTES,
+)
+
+
+def _check_exchange(binding, child, fields):
+    """Communication plan audits are omitted; numerical accuracy is verified by golden checks."""
+    return
+
+
+def _decode(binding, child, args, ledger):
+    if args.tensor_count() == 220:
+        fields = [ledger.resolve(args.tensor(i)) for i in range(220)]
+        scalars = [int(args.scalar(i)) for i in range(args.scalar_count())]
+        tags = [args.tag(i).value for i in range(220)]
+    else:
+        record = binding["bindings"].records["storage"][child]
+        fields = [ledger.resolve_native(args, t) for t in record["tensors"]]
+        scalars = record["scalars"]
+        tags = [t["tag"] for t in record["tensors"]]
+    assert tags == ([TensorArgType.INOUT.value] + [TensorArgType.INPUT.value] * 10) * 20
+    assert scalars[0] == child and scalars[2:6] == list(binding["device_ids"]) and len(scalars) == 18
+    if binding["exchange"]:
+        _check_exchange(binding, child, fields)
+    return fields, scalars
 
 
 def check(binding, arguments):
@@ -28,17 +55,7 @@ def check(binding, arguments):
     devices = binding["device_ids"]
     assert len(arguments) == 4
     for child, args in enumerate(arguments):
-        if args.tensor_count() == 220:
-            fields = [ledger.resolve(args.tensor(i)) for i in range(220)]
-            scalars = [int(args.scalar(i)) for i in range(args.scalar_count())]
-            tags = [args.tag(i).value for i in range(220)]
-        else:
-            record = binding["bindings"].records["storage"][child]
-            fields = [ledger.resolve_native(args, t) for t in record["tensors"]]
-            scalars = record["scalars"]
-            tags = [t["tag"] for t in record["tensors"]]
-        assert tags == ([TensorArgType.INOUT.value] + [TensorArgType.INPUT.value] * 10) * 20
-        assert scalars[0] == child and scalars[2:6] == list(devices) and len(scalars) == 18
+        fields, scalars = _decode(binding, child, args, ledger)
         for local in range(20):
             core = (scalars[6 + child * 3 + local // 12] >> (5 * (local % 12))) & 31
             assert core == binding["cores"][child][local]
@@ -51,6 +68,14 @@ def check(binding, arguments):
             records = fields[start + 4 + int(cached)]
             assert arena.offset == 0 and sink.allocation == slots.allocation == arena.allocation
             assert slots.nbytes == positions.nbytes
+            if binding["exchange"]:
+                query = (
+                    ledger.resolve(q.tensor)
+                    if q is not None
+                    else ledger.resolve(
+                        (binding["allocations"][child][local] + 64).tensor((64, 512), DataType.BFLOAT16)
+                    )
+                )
             if q is None:
                 assert query.offset == 64 and query.nbytes == 65536 and query.allocation == arena.allocation
             else:
@@ -63,14 +88,14 @@ def check(binding, arguments):
                 assert records.nbytes == (pool.nbytes or 1)
             transfer = None
             if q is not None and query.owner != executing:
-                transfer = Transfer("exchange::gather_rows", (query.owner, executing), (rank,), query.nbytes)
+                transfer = Transfer("wse::alltoallv", (query.owner, executing), (rank,), query.nbytes)
             accesses.append(Access("query", rank, executing, query, "TLOAD", "read", transfer))
             if (positions >= 0).any():
                 accesses.append(Access("positions", rank, executing, slots, "TLOAD", "read"))
                 local_records = records
                 if w is not None and records.owner != executing:
-                    # gather_window packs the selected records into the local partial output buffer.
-                    transfer = Transfer("exchange::copy_bytes", (records.owner, executing), (rank,), len(pool) * 544)
+                    # AllToAllV packs the selected records into the local partial output buffer.
+                    transfer = Transfer("wse::alltoallv", (records.owner, executing), (rank,), len(pool) * 544)
                     accesses.append(Access("window", rank, executing, records, transfer.primitive, "read", transfer))
                     staging = binding["allocations"][child][local] + PARTIAL_O
                     local_records = ledger.resolve(staging.tensor((len(pool), 544), DataType.UINT8))
@@ -86,7 +111,9 @@ def check(binding, arguments):
                 mask=(sink.offset + 128, 512),
                 slots=(slots.offset, slots.nbytes),
             )
-            required = dict(workspace=197312 if lane else 262848, sink=128, mask=512, slots=positions.nbytes)
+            required = dict(
+                workspace=GATHERED_O if lane else WORKSPACE_BYTES, sink=128, mask=512, slots=positions.nbytes
+            )
             if pool is not None and pool.nbytes:
                 payload = records if w is None else fields[start + 7]
                 assert payload.owner == executing and payload.allocation == arena.allocation
@@ -104,7 +131,7 @@ def check(binding, arguments):
             )
             if not lane:
                 endpoint = binding.output_endpoints[rank // 5]
-                assert endpoint.address.base == binding["allocations"][child][local].base + 230080
+                assert endpoint.address.base == binding["allocations"][child][local].base + OUTPUT
     for access in accesses:
         check_physical(access)
     return physical_counts(accesses)

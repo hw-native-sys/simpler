@@ -9,14 +9,18 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <pto/pto-inst.hpp>
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include "../../../../common/shared_relay.h"
 #include "tensor.h"
 #include "intrinsic.h"
+#include <wse/collective.h>
+#include "../../../../common/collective_group.h"
+#include <wse/pipe_sync.h>
 #include "../../../../common/linx_core_context.h"
 #include "../../../../common/c1_latent_norm.h"
 #include "../../../../common/index_cache_tile.h"
-#include "../../../../common/allreduce/inplace.h"
-#include "../../../../common/exchange/indexed_rows.h"
 #include "../orchestration/layout.h"
 namespace dsv41::compressor_wkv {
 namespace {
@@ -99,6 +103,13 @@ using c1_compressor::Layout;
 using c1_compressor::Missing;
 using c1_compressor::Mode;
 
+struct C1Collectives {
+    std::array<uint32_t, ComputeCores> ar_indices;
+    std::array<wse::CollectiveBuffer, ComputeCores> ar_buffers[2];
+    std::array<uint32_t, Rows> a2a_indices;
+    std::array<wse::CollectiveBuffer, Rows> a2a_buffers[2];
+};
+
 __attribute__((noinline)) void write_main_row(
     uint8_t *base, const Layout &layout, const wse::BlockGroup &block, unsigned pe, unsigned batch, float *projection,
     uint64_t home
@@ -125,29 +136,27 @@ __attribute__((noinline)) void write_main_row(
     }
 }
 
-__attribute__((noinline)) void
-reduce_row(uint8_t *partial, const peer::Endpoint *table, unsigned row, unsigned rank, unsigned pe) {
-    uint64_t sources[ComputeCores];
-    for (unsigned r = 0; r < ComputeCores; ++r)
-        sources[r] = reinterpret_cast<uint64_t>(exchange::range(table[r], 0, 16384));
-    const peer::Group lane{partial, 16384, rank, ComputeCores, sources};
-    auto *first = reinterpret_cast<float *>(partial) + row * Channels + pe * ColsPerPe;
-    // Each N32 stays on its final row owner. Source rank order is independent of that owner.
-    for (unsigned chunk = 0; chunk < ColsPerPe; chunk += ChunkCols)
-        allreduce::sum_inplace<1, ChunkCols, Channels, ComputeCores>(
-            lane, {first + chunk}, allreduce::Phase::Reduce, rank
-        );
-}
-
 uint8_t *data(const Tensor &tensor) {
     return reinterpret_cast<uint8_t *>(tensor.buffer.addr) +
            tensor.start_offset * (tensor.dtype == DataType::BFLOAT16 ? 2 : 1);
 }
 
+void exchange_plan(const int64_t *args, wse::Group group, const uint32_t *plan) {
+    if (get_pe_id() != 0) return;
+    static constexpr auto indices = [] {
+        std::array<uint32_t, ComputeCores> ranks{};
+        for (unsigned i = 0; i < ComputeCores; ++i)
+            ranks[i] = 4 * i;
+        return ranks;
+    }();
+    const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + 3);
+    wse::alltoallv(args, dsv41::collective_group(group, indices), sends, plan[0], {plan[1], plan[2]});
+}
+
 void compress(int64_t *args) {
     auto *base = data(*reinterpret_cast<const Tensor *>(args[0]));
     const auto &layout = *reinterpret_cast<const Layout *>(base);
-    const unsigned rank = args[2], device = args[3], pe = get_pe_id(), batches = args[6];
+    const unsigned rank = args[2], pe = get_pe_id(), batches = args[6];
     const auto mode = static_cast<Mode>(args[5]);
     const auto row = layout.row;
     if (rank >= ComputeCores || (row != Missing && row >= Rows) ||
@@ -155,52 +164,53 @@ void compress(int64_t *args) {
         __builtin_trap();
     const auto block = wse::init_block_group(args);
     const auto group = wse::init_group(args, args[4]);
+    const auto &coll = *reinterpret_cast<const C1Collectives *>(base + layout.lanes);
+    pipe_sync();
+    group.sync();
     for (unsigned b = 0; b < batches; ++b) {
         auto *partial = base + layout.partial[b];
-        auto *x = b ? reinterpret_cast<uint8_t *>(args[7]) : data(*reinterpret_cast<const Tensor *>(args[1]));
-        if (layout.gathers & (1u << b)) {
-            exchange::gather_input(pe, *reinterpret_cast<const peer::Endpoint *>(x), base + layout.scratch, 1024);
-            pipe_sync();
+        if (layout.input_plan[b]) {
+            exchange_plan(args, group, reinterpret_cast<const uint32_t *>(base + layout.input_plan[b]));
             block.sync();
-            x = base + layout.scratch;
         }
+        auto *x = (layout.gathers & (1u << b)) ?
+                      base + layout.scratch + 1024 * b :
+                      (b ? reinterpret_cast<uint8_t *>(args[7]) : data(*reinterpret_cast<const Tensor *>(args[1])));
         project_shard(
             reinterpret_cast<BF16 *>(x), reinterpret_cast<BF16 *>(base + sizeof(Layout)) + ColsPerPe * pe,
             reinterpret_cast<float *>(partial) + ColsPerPe * pe
         );
         pipe_sync();
-        group.sync();
-        if (row != Missing) {
-            const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.table[b]);
-            if (table[rank].sram != reinterpret_cast<uint64_t>(partial) || table[rank].device_id != device ||
-                table[rank].core_id != unsigned(get_core_id(args)))
-                __builtin_trap();
-            reduce_row(partial, table, row, rank, pe);
+        block.sync();
+        if (pe == 0) {
+            wse::allreduce<float>(
+                args, dsv41::collective_group(group, coll.ar_indices), coll.ar_buffers[b], 16384u, wse::ReduceOp::SUM
+            );
+        }
+        pipe_sync();
+        block.sync();
+        std::memcpy(partial + pe * 4096u, base + layout.comm + pe * 4096u, 4096u);
+        pipe_sync();
+        block.sync();
+        if (mode == Mode::Normalize && row != Missing) {
+            rmsnorm_shard(
+                reinterpret_cast<float *>(partial) + row * Channels + pe * ColsPerPe,
+                reinterpret_cast<float *>(base + layout.gamma) + pe * ColsPerPe,
+                reinterpret_cast<BF16 *>(base + layout.result[b]) + pe * ColsPerPe
+            );
             pipe_sync();
+            block.sync();
+        } else if (mode == Mode::Cache && row != Missing) {
             auto *value = reinterpret_cast<float *>(partial) + row * Channels;
-            if (mode == Mode::Normalize)
-                rmsnorm_shard(
-                    value + pe * ColsPerPe, reinterpret_cast<float *>(base + layout.gamma) + pe * ColsPerPe,
-                    reinterpret_cast<BF16 *>(base + layout.result[b]) + pe * ColsPerPe
-                );
-            else if (mode == Mode::Cache) write_main_row(base, layout, block, pe, b, value, args[9]);
-        }
-        pipe_sync();
-        group.sync();
-        if (mode != Mode::Cache) continue;
-        if (row != Missing) {
-            const auto *peers = reinterpret_cast<const peer::Endpoint *>(base + layout.peers[b]);
-            auto *out = reinterpret_cast<uint8_t *>(args[8]);
-            if (b) {
-                if (peers[8].device_id != device || peers[8].core_id != unsigned(get_core_id(args))) __builtin_trap();
-                out = exchange::range(peers[8], 0, 1024);
+            write_main_row(base, layout, block, pe, b, value, args[9]);
+            pipe_sync();
+            block.sync();
+            if (pe == 0) {
+                wse::alltoall(args, dsv41::collective_group(group, coll.a2a_indices), coll.a2a_buffers[b], 128u);
             }
-            // Each K operand is a packed column of eight N64 subrows, including the local row.
-            for (unsigned t = pe; t < Rows; t += Pes)
-                exchange::read_indexed_row(peers[t], row, 128, 1, out + 128 * t);
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        group.sync();
     }
 }
 }  // namespace

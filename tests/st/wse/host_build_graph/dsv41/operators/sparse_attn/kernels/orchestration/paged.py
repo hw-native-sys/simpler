@@ -168,11 +168,18 @@ def _plan(batch, inputs, devices, cores):
                     root=root,
                     extra=extra,
                     query=query.tensor,
+                    resident_query=query,
+                    remote_window=(window[divmod(group[0], 30)], unique) if remote else None,
                     metadata=(1, 1, 2, words, slots, count, role, len(unique)),
                     window=window.get(site, window[divmod(group[0], 30)]).tensor if not lane else None,
                     visible=slots_in_lane,
                     unique=unique,
                     source=selection[site if local_id else f.root] if reader else None,
+                    remote_selection=(
+                        (selection[f.root], 4 * (start + 1), 4 * count, PARTIAL_O + 128 * 320)
+                        if reader and not local_id and count
+                        else None
+                    ),
                     rank=sites.get(site),
                 )
     return plans, tuple(map(tuple, rows)), sizes, tuple(roles)
@@ -240,20 +247,12 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized):
         plan["pages"] = _pages(
             batch, memories[child], cleanup, plan, child, core, main["table"], main["pages"], initialized
         )
-        other = workspaces[t, 1 - h, lane] + PARTIAL_O
-        records = batch.view(
-            other.tensor((320 * count,), DataType.UINT8),
-            address=other,
-            child=child,
-            core=rows[child][10 * (t % 2) + 5 * (1 - h) + lane],
-        )
-        # The partial-output interval is already a runtime write, including this earlier receive phase.
         directory = field(extra, (PAIR_BYTES,))
         initialized.append(directory)
         prepare_sram_peers(
             batch,
             name=f"attention.pair[{t},{h},{lane}]",
-            sources=(plan["source"], records),
+            sources=(plan["source"],),
             targets=(directory,),
         )
     return PagedFields(rows, frames, cleanup, workspaces, plans, roles, main["pool"]["home_tensors"])

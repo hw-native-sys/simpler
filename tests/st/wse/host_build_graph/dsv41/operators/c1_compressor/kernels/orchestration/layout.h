@@ -16,11 +16,14 @@
 namespace dsv41::c1_compressor {
 enum class Mode : uint32_t { Project, Normalize, Cache };
 inline constexpr uint32_t Missing = UINT32_MAX;
-
+inline constexpr unsigned Ranks = 80;
 struct Layout {
     uint32_t row, gathers;
-    uint32_t partial[2], table[2], gamma, result[2], peers[2];
+    uint32_t partial[2], gamma, result[2];
     uint32_t rotation, rotated, slots[2], scratch;
+    uint32_t lanes, comm, notify;
+    uint32_t input_plan[2], input_notify[2];
+    uint32_t reserved[13];
 };
-static_assert(sizeof(Layout) == 64 && std::is_standard_layout_v<Layout> && std::is_trivially_copyable_v<Layout>);
+static_assert(sizeof(Layout) == 128 && std::is_standard_layout_v<Layout> && std::is_trivially_copyable_v<Layout>);
 }  // namespace dsv41::c1_compressor

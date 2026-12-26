@@ -9,13 +9,16 @@
 
 """Engram table placement, HC shards and native publication dependencies."""
 
+import struct
+
 import numpy as np
 from simpler.task_interface import TaskArgs, TensorArgType
 
+from .....common import collective_reqs as reqs
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
 from .....common.deployment import CORES, allocate_frames, pack_core_list, place_blocks, require_die
-from .....common.peer_binding import SramPeerBinding, prepare_sram_peers
+from .....common.peer_binding import SramPeerBinding
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
@@ -228,18 +231,18 @@ def _outputs(batch, y, arenas, observe):
     return outputs
 
 
-def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized):
+def _initialize(batch, memories, device_ids, sites, frames, arenas, lookups, weights, observe, initialized):
+    codes, scales, weight, mask = weights
     columns = np.arange(STREAMS + 1)[:, None] * HIDDEN + np.arange(SHARD)
-    sources, tables = [], []
+    tables = []
     for r, arena in enumerate(arenas):
-        batch.output(view(batch, arena.slice(0, L.WEIGHT)))
-        extent = L.PACKET
+        batch.output(view(batch, arena.slice(0, L.NOTIFY)))
+        batch.workspace(view(batch, arena.slice(L.NOTIFY, L.NOTIFY_BYTES)), data=0)
+        batch.output(view(batch, arena.slice(L.PACKET, L.WEIGHT - L.PACKET)))
         if r < LOOKUP_OWNERS:
-            extent = L.WEIGHT
-            if observe:
-                extent = L.ROWS + LOOKUP_TOKENS * HASH_COLS * 4
-                if r:
-                    batch.workspace(view(batch, arena.slice(L.ROWS, extent - L.ROWS)))
+            if observe and r:
+                batch.workspace(view(batch, arena.slice(L.ROWS, LOOKUP_TOKENS * HASH_COLS * 4)))
+            batch.workspace(view(batch, arena.slice(arena.nbytes - L.LOOKUP_EXTRA, L.LOOKUP_EXTRA)))
             for start, data in lookups[r][1]:
                 dest = arena.slice(L.lookup_base(r, observe) + start, data.nbytes)
                 field = view(batch, dest)
@@ -255,15 +258,71 @@ def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, obs
             field = view(batch, arena.slice(start, len(payload)))
             batch.input(field, data=payload)
             initialized.append(field)
-        sources.append(view(batch, arena.slice(0, extent)))
         n = L.directory(r)
         tables.append(view(batch, frames[r].slice(frames[r].nbytes - n, n)))
-    roots = prepare_sram_peers(batch, name="Engram reduction", sources=sources, targets=tables[:LOOKUP_OWNERS])
-    readers = prepare_sram_peers(
-        batch, name="Engram readers", sources=sources[:LOOKUP_OWNERS], targets=tables[LOOKUP_OWNERS:]
+    members = sorted((device_ids[c], k) for c, k, _ in sites)
+    indices = [4 * members.index((ep.device_id, ep.core)) for ep in arenas]
+    bases = [ep.address.base - memories[ep.child].get_base_addr(coreid=ep.core).base for ep in arenas]
+    ranks_bytes = struct.pack(f"<{OWNERS}I", *indices)
+    stats_bufs = b"".join(
+        struct.pack(
+            "<8I",
+            base + L.STATS_PARTIAL,
+            1024,
+            base + L.STATS_TOTAL,
+            1024,
+            base + L.STATS_SCRATCH,
+            2048,
+            base + L.NOTIFY + 64,
+            13,
+        )
+        for base in bases
     )
-    initialized.extend(tables)
-    return SramPeerBinding(roots.endpoints + readers.endpoints)
+    lookup_ranks = struct.pack(f"<{LOOKUP_OWNERS}I", *indices[:LOOKUP_OWNERS])
+    pkt_ag_off = [arenas[r].nbytes - L.LOOKUP_EXTRA for r in range(LOOKUP_OWNERS)]
+    pkt_ag_bufs = b"".join(
+        reqs.pack_buffer(
+            bases[r] + L.PACKET_SRC,
+            12672,
+            bases[r] + pkt_ag_off[r],
+            50688,
+            0,
+            0,
+            bases[r] + L.NOTIFY,
+            2,
+        )
+        for r in range(LOOKUP_OWNERS)
+    )
+    bcast_by_dev = {}
+    for c in range(4):
+        root_r = next(r for r in range(LOOKUP_OWNERS) if sites[r][0] == c)
+        dev_ranks = [root_r] + [r for r in range(OWNERS) if sites[r][0] == c and r != root_r]
+        b_idx = struct.pack("<20I", *(indices[r] for r in dev_ranks))
+        b_bufs = []
+        for pos, r in enumerate(dev_ranks):
+            if pos == 0:
+                b_bufs.append(reqs.pack_buffer(bases[r] + pkt_ag_off[r], 50688, bases[r] + L.PACKET, 50688, 0, 0, 0, 0))
+            else:
+                b_bufs.append(reqs.pack_buffer(0, 0, bases[r] + L.PACKET, 50688, 0, 0, bases[r] + L.NOTIFY + 32, 1))
+        bcast_by_dev[c] = b_idx + b"".join(b_bufs)
+    rows_gather_bufs = b"".join(
+        reqs.pack_buffer(
+            bases[r] + L.ROW_SRC,
+            192,
+            bases[r] + L.ROWS if r == 0 else 0,
+            768 if r == 0 else 0,
+            bases[r] + pkt_ag_off[r] + 50688 if reqs.gather_requirements(4, r, 192)[0] else 0,
+            reqs.gather_requirements(4, r, 192)[0],
+            bases[r] + L.NOTIFY + 40 if reqs.gather_requirements(4, r, 192)[1] else 0,
+            reqs.gather_requirements(4, r, 192)[1],
+        )
+        for r in range(LOOKUP_OWNERS)
+    )
+    for r, table in enumerate(tables):
+        payload = ranks_bytes + stats_bufs + lookup_ranks + pkt_ag_bufs + bcast_by_dev[sites[r][0]] + rows_gather_bufs
+        batch.input(table, data=payload)
+        initialized.append(table)
+    return SramPeerBinding(tuple(t.tensor for t in tables))
 
 
 def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targets=None, group_id=0):
@@ -309,7 +368,9 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
             batch.output(view(batch, e))
 
     outputs = _outputs(batch, y, arenas, observe)
-    peers = _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized)
+    peers = _initialize(
+        batch, memories, device_ids, sites, frames, arenas, lookups, (codes, scales, weight, mask), observe, initialized
+    )
     storage.hold_static(batch, "Engram", initialized)
     arguments = _arguments(arenas, x, peers, y, device_ids, group_id, observe)
     return arenas, x, outputs, peers, arguments

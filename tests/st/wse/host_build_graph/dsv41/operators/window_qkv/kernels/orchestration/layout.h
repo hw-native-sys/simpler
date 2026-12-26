@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <cstdint>
+
 namespace layout {
 inline constexpr uint64_t QR_INPUT = 0;
 inline constexpr uint64_t QR_SCALES = 10240;
@@ -25,4 +26,13 @@ inline constexpr uint64_t SKV = 68672;
 inline constexpr uint64_t KV_SUM = 70720;
 inline constexpr uint64_t KV_ROTATION = 87104;
 inline constexpr uint64_t KV_BYTES = 89152;
+inline constexpr uint32_t KV_RANKS = 40;
+inline constexpr uint32_t KV_COMM_SRC_BYTES = 32768;
+inline constexpr uint32_t KV_COMM_DST = KV_COMM_SRC_BYTES;
+inline constexpr uint32_t KV_COMM_DST_BYTES = 32768;
+inline constexpr uint32_t KV_COMM_SCRATCH = KV_COMM_DST + KV_COMM_DST_BYTES;
+inline constexpr uint32_t KV_COMM_SCRATCH_BYTES = 64512;
+inline constexpr uint32_t KV_COMM_NOTIFY = KV_COMM_SCRATCH + KV_COMM_SCRATCH_BYTES;
+inline constexpr uint32_t KV_COMM_BYTES = KV_COMM_NOTIFY + 128;
+inline constexpr uint32_t KV_TABLE_BYTES = KV_RANKS * 4 + KV_RANKS * 32;
 }  // namespace layout

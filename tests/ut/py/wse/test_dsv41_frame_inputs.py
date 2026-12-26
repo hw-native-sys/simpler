@@ -88,7 +88,14 @@ def test_gate_dispatch_splits_dynamic_outputs_from_static_padding(monkeypatch):
         ("dispatch", 0, 8 * 5120),
         ("dispatch", 16 * 5120, 8 * 160),
     ]
-    batch.workspace.assert_called_once_with(("full", 0, 81920))
+    assert [call.args[0] for call in batch.workspace.call_args_list] == [
+        ("slot_notify", 0, 64),
+        ("full", 0, 81920),
+        ("x_stage", 0, 81920 + 21504 + 1024 + 1024),
+        ("x_notify", 0, 128),
+    ]
+    assert [call.kwargs for call in batch.workspace.call_args_list] == [{"data": 0}, {}, {}, {"data": 0}]
+    assert plan.deferred == {"slot_lanes", "x_lanes"}
     assert [call.args[0] for call in batch.input.call_args_list if call.args[0][0] == "dispatch"] == [
         ("dispatch", 8 * 5120, 8 * 5120),
         ("dispatch", 16 * 5120 + 8 * 160, 8 * 160 + 8 + 16 * 8),
@@ -111,3 +118,12 @@ def test_ffn_down_exposes_local_and_packed_shards_only_when_retained(keep):
     assert plan.outputs == {"0_q", "0_s"} | ({"0_local", "0_packed"} if keep else set())
     assert plan.sizes["0_local"] == 16 * 64 * 2
     assert ("0_packed" in plan.sizes) == keep
+
+
+@pytest.mark.parametrize("slot", range(4))
+def test_ffn_fanout_covers_each_missing_down_rank_once(slot):
+    up = set(ffn.EXPERT_UP[slot])
+    down = ffn.DOWN_GROUPS[slot]
+    groups = ffn._fanout_groups(slot, down)
+    assert all(2 <= len(group) <= 4 and group[0] in up.intersection(down) for group in groups)
+    assert sorted(r for group in groups for r in group[1:]) == sorted(set(down) - up)

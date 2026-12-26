@@ -15,7 +15,7 @@ from simpler.worker import RunHandle
 
 from .....common import fixed_global_regions as storage
 from .....common.host_binding import tensor_endpoint
-from .layout import ARENA_BYTES, FIELDS
+from .layout import FIELDS, FRAME_BYTES
 
 
 @dataclass(frozen=True, eq=False)
@@ -68,7 +68,7 @@ def launch(worker, binding, root):
         child = rank % 4
         core = binding["cores"][child][rank // 4]
         window = binding["windows"][child][core]
-        if window.buffer.identity != base.identity or storage.native_span(window) != (base.base, ARENA_BYTES):
+        if window.buffer.identity != base.identity or storage.native_span(window) != (base.base, FRAME_BYTES):
             raise ValueError("HC norm requires the submitted rank allocation")
         target = binding["outputs"]["norm"]["windows"][child][core]
         ep = tensor_endpoint(target, memories[child], child=child, core=core, device_id=binding["device_ids"][child])

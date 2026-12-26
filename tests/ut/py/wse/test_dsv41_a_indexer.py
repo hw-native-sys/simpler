@@ -20,10 +20,10 @@ from simpler.callable_identity import CallableHandle
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import (
-    ENDPOINT,
+    SEND,
     Stage,
-    check_directory,
     check_graph,
+    check_send_list,
     decode,
 )
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
@@ -115,11 +115,11 @@ def _endpoint(child, core, base):
 
 
 def test_indexer_directory_rejects_swapped_local_shards():
-    items = (_endpoint(1, 17, 1024), _endpoint(1, 17, 2048))
-    records = [ENDPOINT.pack(e.address.base, 0, e.nbytes, e.device_id, e.core, 1, 0) for e in items]
-    check_directory(b"".join(records), items)
+    expected = [(0, 1024, 4096, 128, 0), (0, 2048, 4224, 128, 0)]
+    check_send_list(b"".join(SEND.pack(*row) for row in expected), expected)
+    swapped = SEND.pack(0, 2048, 4096, 128, 0) + SEND.pack(0, 1024, 4224, 128, 0)
     with pytest.raises(AssertionError, match="shard order"):
-        check_directory(b"".join(reversed(records)), items)
+        check_send_list(swapped, expected)
 
 
 def test_indexer_transfer_requires_exact_receivers_and_members():

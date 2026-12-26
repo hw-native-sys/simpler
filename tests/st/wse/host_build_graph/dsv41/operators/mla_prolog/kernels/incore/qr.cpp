@@ -9,22 +9,45 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "delivery.h"
+#include "../../../../common/collective_group.h"
+#include <cstring>
+
+namespace {
+struct QrPlan {
+    uint32_t is_root;
+    uint32_t in_bcast;
+    uint32_t gather_dst_rel;
+    uint32_t bcast_src_rel;
+    uint8_t gather_src_map[80];
+    std::array<uint32_t, 80> gather_indices;
+    std::array<wse::CollectiveBuffer, 80> gather_buffers;
+    std::array<uint32_t, 64> bcast_indices;
+    std::array<wse::CollectiveBuffer, 64> bcast_buffers;
+};
+}  // namespace
+
 extern "C" void kernel_entry(int64_t *args) {
-    const unsigned pe = get_pe_id(args), rank = args[2];
-    auto *target = mla_address(args[0]);
-    const auto *table = reinterpret_cast<const peer::Endpoint *>(mla_address(args[1]));
-    auto barrier = wse::init_group(args, args[3]);
+    auto *plan_bytes = mla_address(args[1]);
+    const auto &p = *reinterpret_cast<const QrPlan *>(plan_bytes);
+    const auto group = wse::init_group(args, args[3]);
     pipe_sync();
-    barrier.sync();
-    // Each QA owner stores 128 codes followed by four scales. Only the 64 query owners consume them.
-    auto codes = [&](unsigned source, uint64_t) {
-        return reinterpret_cast<const uint8_t *>(table[source].sram);
-    };
-    auto scales = [&](unsigned source, uint64_t bytes) {
-        return codes(source, bytes) + 128;
-    };
-    exchange::gather_rows(pe, 1, 80, exchange::UniformColumns{128}, codes, target, rank, 64);
-    exchange::gather_rows(pe, 1, 80, exchange::UniformColumns{4}, scales, target + 10240, rank, 64);
+    group.sync();
+    if (get_pe_id() == 0) {
+        wse::gather(args, dsv41::collective_group(group, p.gather_indices), p.gather_buffers, 132u);
+        if (p.is_root) {
+            pipe_sync();
+            const auto *gather_dst = plan_bytes + p.gather_dst_rel;
+            auto *bcast_src = plan_bytes + p.bcast_src_rel;
+            for (unsigned g = 0; g < 80; ++g) {
+                const unsigned s = p.gather_src_map[g];
+                std::memcpy(bcast_src + 128u * s, gather_dst + 132u * g, 128u);
+                std::memcpy(bcast_src + 10240u + 4u * s, gather_dst + 132u * g + 128u, 4u);
+            }
+            pipe_sync();
+        }
+        if (p.in_bcast) {
+            wse::broadcast(args, dsv41::collective_group(group, p.bcast_indices), p.bcast_buffers, 10560u);
+        }
+    }
     pipe_sync();
-    barrier.sync();
 }

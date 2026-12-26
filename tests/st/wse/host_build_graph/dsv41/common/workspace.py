@@ -9,18 +9,13 @@
 
 """Per-Core SRAM workspace allocation for standalone operators and composed layers."""
 
-from .deployment import allocate_frames
+from .deployment import allocate_frames, require_device_order
+from .fixed_global_regions import retained_intervals
+
+__all__ = ["allocate_workspaces", "require_device_order"]
 
 
-def require_device_order(worker, device_ids):
-    """Validate the mapping from child indices to physical Devices before allocation."""
-    devices = tuple(device_ids)
-    if tuple(chip.device_id for chip in worker.topology.workers) != devices:
-        raise ValueError("device_ids must match Worker device order")
-    return devices
-
-
-def _available_bytes(worker, window):
+def _available_bytes(worker, window, claims):
     """Find the largest contiguous range usable by alloc_local in this application window."""
     # Read the same reservations as alloc_local, including borrowed root inputs.
     # The allocator remains responsible for the actual reservation and validation.
@@ -33,9 +28,18 @@ def _available_bytes(worker, window):
         occupied.extend(
             (offset, size) for origin, offset, size in worker._fixed_input_ranges if origin == window.identity
         )
-    cursor = largest = 0
+    cursor = largest = skipped = 0
     for offset, size in sorted(occupied) + [(window.nbytes, 0)]:
-        largest = max(largest, offset - cursor)
+        # alloc_local uses first fit and cannot see fixed cache claims. A later
+        # hole is reachable only if the request exceeds every earlier hole.
+        gap = max(0, offset - cursor) // 128 * 128
+        if gap > skipped:
+            start = window.base + cursor
+            limit = next((a for a, b in claims if b > start), start + gap)
+            usable = min(gap, (limit - start) // 128 * 128)
+            if usable > skipped:
+                largest = usable
+            skipped = gap
         cursor = (max(cursor, offset + size) + 127) // 128 * 128
     return largest // 128 * 128
 
@@ -61,6 +65,11 @@ def allocate_workspaces(batch, *stages, bytes_per_stage=None):
     children = sorted(requests)
     memories = tuple(batch.worker.device_memory(worker_id=child) for child in children)
     rows = tuple(tuple(requests[child]) for child in children)
+    claims = retained_intervals(batch.worker)
+    # Fixed root outputs (e.g. Scan selection headers) are planned before
+    # initialization and do not yet appear in the Worker allocation ledger.
+    roots = ((v.base, v.base + v.span) for v in batch._roles if v.tensor.buffer.identity == v.window.identity)
+    claims = sorted((*claims, *roots))
     sizes = []
     for child, memory, cores in zip(children, memories, rows, strict=True):
         counts = []
@@ -68,7 +77,7 @@ def allocate_workspaces(batch, *stages, bytes_per_stage=None):
             if bytes_per_stage is not None:
                 counts.append(bytes_per_stage * len(requests[child][core]))
                 continue
-            size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core))
+            size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core), claims)
             if size < 128 * len(requests[child][core]):
                 raise MemoryError(f"No aligned workspace on child {child}, Core {core}")
             counts.append(size)

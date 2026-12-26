@@ -24,9 +24,12 @@ from simpler_setup.tools.wse.barrier_records import associate, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
+from tests.st.wse.host_build_graph.dsv41.common import collective_reqs as reqs
 from tests.st.wse.host_build_graph.dsv41.operators.weights import program
+from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as WL
 
 from . import application
+from .placement import check_weight_tables
 
 
 def _read(worker, address, nbytes):
@@ -105,9 +108,9 @@ def _check_launches(config, entry, rows, devices, transfers=None):
         )
         _, groups = associate(events, issues)
         assert not issues
-        phases = {3: (rows, 3)}
+        phases = {3: (rows, 1)}
         if transfers is not None:
-            phases[transfers.group] = transfers.rows, 2
+            phases[transfers.group] = (tuple(range(30)),) * 4, 1
         seen = Counter()
         for barrier in groups:
             sample = barrier["arrivals"][0]
@@ -132,8 +135,8 @@ def _check_launches(config, entry, rows, devices, transfers=None):
         for folder, child in folders.items():
             observed = json.loads((folder / "chip_swimlane_records.json").read_bytes())
             expected = [rows[child]]
-            if transfers is not None and transfers.rows[child]:
-                expected.insert(0, transfers.rows[child])
+            if transfers is not None:
+                expected.insert(0, tuple(range(30)))
             seen = []
             for task in observed["tasks"]:
                 assert task["sync_start"]
@@ -150,43 +153,29 @@ def _check_launches(config, entry, rows, devices, transfers=None):
 
 
 def _check_reduction(worker, deployment):
+    check_weight_tables(worker, deployment)
     owner = deployment.owner
     assert owner == 37
     result = _read(worker, deployment.reduced[0].address, 1024)
     for row in range(8):
-        rank = (owner + row) % 80
         source = deployment.reduced[row]
         assert _read(worker, source.address, 128) == result[128 * row : 128 * (row + 1)]
-        assert (source.child, source.core) == deployment.placement[rank]
-
-    def table(base, entries):
-        data = _read(worker, base, 40 * len(entries))
-        for i, e in enumerate(entries):
-            assert struct.unpack_from("<QQQIIII", data, i * 40) == (
-                e.address.base,
-                0,
-                e.nbytes,
-                e.device_id,
-                e.core,
-                1,
-                0,
-            )
+        assert (source.child, source.core) == deployment.placement[owner]
 
     for rank, address in enumerate(deployment.addresses):
         child, core = deployment.placement[rank]
-        header = struct.unpack("<11I20x", _read(worker, address, 64))
+        header = struct.unpack("<12I16x", _read(worker, address, 64))
         assert header[:3] == (rank, owner, deployment.device_ids[child])
-        assert header[7] == (rank - owner) % 80 and header[10] == deployment.arenas[rank].nbytes
-        if header[7] < 8:
-            assert header[8] > 0
-            table(address + header[8], [e.slice(header[7] * 128, 128) for e in deployment.partials])
-        else:
-            assert header[8] == 0
+        assert header[7] == (rank - owner) % 80 and header[11] == deployment.arenas[rank].nbytes
+        l_rank = WL.reduce_rank(rank, owner)
+        _, cnt = reqs.reduce_requirements(80, l_rank, 1024, 4)
+        if cnt:
+            words = struct.unpack(f"<{2 * cnt}I", _read(worker, address + header[10], 8 * cnt))
+            assert words == (1024,) * (2 * cnt)
         if rank == owner:
             assert address + header[6] == deployment.weight.address
-            table(address + header[9], deployment.reduced[1:])
         else:
-            assert header[6] == header[9] == 0
+            assert not header[6]
         assert (deployment.inputs[rank].child, deployment.inputs[rank].core) == (child, core)
 
 

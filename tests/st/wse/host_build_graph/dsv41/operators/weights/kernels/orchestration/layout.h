@@ -13,10 +13,12 @@
 #include <type_traits>
 
 namespace dsv41::weights {
+constexpr unsigned Ranks = 80;
 struct Control {
     uint32_t rank, owner, device, projection;
     uint32_t wt, partial, result, row;
-    uint32_t reduction, gather, extent, reserved[5];
+    uint32_t lanes, comm, notify, extent;
+    uint32_t reserved[4];
 };
 static_assert(sizeof(Control) == 64);
 static_assert(std::is_trivially_copyable_v<Control> && std::is_standard_layout_v<Control>);

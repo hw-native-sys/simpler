@@ -135,6 +135,7 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
                     devices,
                     (134,),
                     timeout=1800,
+                    exchange=deployment["exchange"],
                 )
                 check_reuse(worker, deployment, submitted, inputs, inputs["ids"])
                 if case == "full_640":

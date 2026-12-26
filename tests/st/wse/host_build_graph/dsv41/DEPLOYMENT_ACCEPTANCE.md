@@ -13,9 +13,9 @@ placement and tolerance policy. Compare the same mode before and after.
 
 | Entry | Tasks | Blocks | Original checks |
 | ----- | ----: | -----: | --------------- |
-| Basic L0 SWA | 64 | 1280 | 110 |
-| MLA Prolog component chain | 40 | 736 | 17 outputs |
-| L2 C2 Full default | 85 | 1640 | 118, covering 350 physical owners |
+| Basic L0 SWA | 64 | 1360 | 110 |
+| MLA Prolog component chain | 40 | 816 | 17 outputs |
+| L2 C2 Full default | 85 | 1832 | 118, covering 350 physical owners |
 | Scan through attention within that layer | 8 | 200 | Included in the same 118 checks |
 
 For each invocation require one root submission, one Run, one grouped
@@ -27,9 +27,15 @@ addresses. Explain and verify every count difference. Preserve necessary
 communication. Audit the real graph with the case runner and
 [capture counters](cases/common/dispatch_counts.py).
 
-Keep QA and Query independent of KV, including K1, K229, K18 and K20.
-K201 feeds both K1 and K229, and K229 feeds K18. Check both directions
-for accidental paths, including any path between K1 and K229. In L0 both
+K229 occupies the QA senders until the hidden delivery completes. This
+removes the K1/K229 overlap introduced by #3861. Before restoring overlap,
+fuse the sender work into the QA path and verify KV visibility, replay and
+the critical path in both default and remapped traces. Dropping the K1
+dependency alone would allow concurrent tasks to claim the same cores.
+
+K201 feeds K229. The 20 QA senders and ten KV receivers per Device
+participate in K229. K1 and K18 both follow K229. Check independence
+between K1 through Query and K18 through K20 in both directions. In L0 both
 branches must reach K134.
 Preserve valid completion edges for shared cores. SWA consumes the projected
 Query and the updated Window, preserving last-write order for duplicate
@@ -76,9 +82,15 @@ every Host copy with its planned bytes and physical destination, including
 the one shared pool upload. Check the allocation, alignment tail and fixed
 ranges of every Core. Replay must reproduce all 350 owner byte strings
 without another initialization. The four Device graphs must each contain
-one K138 with 30 Blocks and one K134 with 20 Blocks. Require an explicit
-edge from that Device's K138 to K134, one grouped call, four Dispatches
-and one completion wait for the layer. The front's K216 and K221 must have independent
+one K138 with 30 Blocks and one K134 with 20 compute Blocks. Remapped
+K134 inputs can add ten sender-only Blocks per Device. K130 Post uses
+30 Blocks per Device so every QB producer participates even when only
+two local stripes consume the result. K229 adds 80 sender Blocks and K130 Post adds 112
+Blocks to the 1640-Block mainline default. The combined replay remap expands both K101 and K134
+from 20 to 30 Blocks per Device, yielding 1912 Blocks across 85 Tasks.
+Require an explicit edge from that Device's K138 to K134, one grouped call,
+four Dispatches and one completion wait for the layer. The front's K216
+and K221 must have independent
 Q and KV producer paths through the recorded graph. Check their actual
 output descriptors against the submitted K134 inputs after completion.
 
@@ -86,26 +98,23 @@ The [edge audit](cases/common/scan_attention.py) checks actual control
 records, SRAM offsets, page prefixes, ordered Endpoint tables, stable
 padding, selection headers and the sixteen WO inputs. Its placement
 calculation counts logical payload bytes. Record the measured H2D calls,
-bytes and time separately. Synchronization capture also checks the two
-Device-local Scan groups, each active cache-pair group and the single
-cross-Device K134 publication. Check the exact members of each of the four
-five-Core Groups per Device. Each has 20 PEs and performs 19 reduction rounds.
-The last round is local for standalone attention or shared across all four
-Devices for WO. See [Group placement and recovery](cases/sparse_attn/tensor-shapes.md#device-storage-and-arithmetic).
-Instruction and link traffic require their own measurements. Match all participating PEs by task, role and physical
-Device. Include the two K138 full-die rounds and ordered reuse of local
-Groups 0 and 1. The two independent branches must meet at their real
+bytes and time separately. Synchronization capture checks the initial K138 cache exchange and
+any local TopK rounds, then K134's input barrier and K26's cross-Device
+input barrier. Each cache pair uses DMA notifications to deliver its KV
+records. Verify the physical participants and the independent counters for
+statistics, mass delivery and output merging. Instruction and link traffic
+require their own measurements. The two independent branches must meet at their real
 consumers. Keep the original explicit K138 to K134 dependency.
 
 For the default layer each Device launches 30 Scan Blocks, of which two
-score nonempty stripes. Check the 212 edge reservations, 306688 B largest
-Core total and 17256960 B sum over Cores. The initial 756 static transfers
-cover 2775616 B. Require each physical byte exactly once, within its actual
+score nonempty stripes. Check the 332 edge reservations, 316416 B largest
+Core total and 17396224 B sum over Cores. The 956 immutable inputs and 200 zero-initialized workspaces
+cover 2816256 B, including 24000 B of directories. Require each physical byte exactly once, within its actual
 allocation generation. Read stable bytes after completion and compare
 every digest. Equivalent split or packed transfers must cover the same
 bytes and use the same physical allocation. Report call counts separately.
-For this placement, independently reconstruct the 528 runtime write
-declarations covering 14225416 B and compare their multiplicities, offsets,
+For this placement, independently reconstruct the 620 runtime write
+declarations covering 14328840 B and compare their multiplicities, offsets,
 lengths, Worker, batch and allocation. Trace the entire physical Scratch
 allocation at each phase, including its unused suffixes. Verify a current
 producer for each read and completion before storage reuse. Declaration
@@ -152,11 +161,11 @@ across the changed and fresh runs, including when numerical checks fail.
 - Check the content, allocation generation and lifetime of rotation copies.
   Exercise changed content, initialization failure and retired ownership.
   Inspect HC QA, Hidden, QR, Query and Window for runtime address stores.
-- WO has 64 projection partials and 80 ordered consumer tables of 2560 B
-  each. Check the actual sources and order of every table. Preserve
-  synchronized start and last-read barriers. Test both Host and resident
-  inputs. The 16 reduction-only frames need 1024 B of output plus the table
-  and no projection weights. Check active fields and absolute alignment.
+- WO has 64 projection partials and 80 ordered transfer tables of 4608 B
+  each. Check the 64 FP32 sources in logical order, the receive thresholds
+  for the two halves and the single entry barrier. Test Host and resident
+  inputs. The 16 reduction-only frames bind output, communication storage
+  and the transfer table without projection weights. Check absolute alignment.
 - Check Window table lifetime against Query writes. For HC FFN, Gate and
   each FFN slot audit active reservations, valid rows, selection, routing,
   static padding and dynamic exchange. Preserve real GM uses in Engram

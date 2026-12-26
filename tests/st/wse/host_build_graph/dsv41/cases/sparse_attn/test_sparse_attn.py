@@ -69,8 +69,8 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
             with pytest.raises((ValueError, RuntimeError, IndexError)):
                 memory.get_base_addr(coreid=30)
             if remap:
-                # Leave only the final 326 KiB for the attention frame and its static inputs.
-                prefix = memory.get_base_addr(coreid=0).nbytes - 326 * 1024
+                # Reserve exactly the largest aligned hybrid frame, including DMA state.
+                prefix = memory.get_base_addr(coreid=0).nbytes - 343_040
                 reserved = memory.alloc_local(range(30), shape=(prefix,), dtype=DataType.UINT8)
                 cleanup.callback(memory.free_local, reserved)
 

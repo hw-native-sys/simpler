@@ -127,7 +127,7 @@ def replay_and_rebind(work, device_ids, chip_level):
         targets = {
             "original": frame.endpoint("weight"),
             "changed": next(iter(op.projection.tables.values()))[0],
-            "fresh": op.delivery.tables[0][2],
+            "fresh": op.delivery.tables[0],
         }
         check_replaced_input(op, registration, targets[label])
         registration.retire(completion)

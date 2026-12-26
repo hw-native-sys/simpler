@@ -138,6 +138,7 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                     devices,
                     (134,),
                     timeout=1800,
+                    exchange=deployment["exchange"],
                 )
                 counts = check(deployment, submitted)
                 # Both head groups decode each nonempty window shard locally, even for remote sources.

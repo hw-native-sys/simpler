@@ -38,7 +38,7 @@ inline Tasks deploy_post(
 }
 inline Tasks deploy(Composition &graph, const ChipTaskArgs &w, const ChipTaskArgs &q, const ChipTaskArgs &post) {
     if (w.scalar<unsigned>(2) != 131 || q.scalar<unsigned>(2) != 130 || post.scalar<unsigned>(2) != 130 ||
-        post.scalar_count() != dsv41::q::Scalars + 5 || post.scalar<unsigned>(1) != 2)
+        post.scalar_count() != dsv41::q::Scalars + 6 || post.scalar<unsigned>(1) != 2)
         throw std::invalid_argument("Indexer requires its projection, reduction and synchronized Post arguments");
     const auto reduced = weights::deploy(graph, w);
     const auto projected = dsv41::q::deploy(graph, q);

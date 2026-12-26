@@ -7,7 +7,7 @@ Four PEs split 384 columns, giving FP32 partial logits [8,384]. After SUM,
 eight query roots select six experts each. Score ownership follows HC
 across all 120 physical positions. The requested expert rows map dispatch
 ranks independently of the score ranks. A missing X shard arrives
-via a peer transfer before the score barrier. Host input shards and weights
+through a rank-local AllToAllV plan before scoring. Host input shards and weights
 are initialized directly in consumer SRAM.
 
 Distribution uses a separate rank map. All four roots gather 80 X shards.
@@ -18,7 +18,7 @@ origins in that order. Unused routed rows are cleared using the actual
 count. The shared slot has a fixed permutation of eight local rows. Its
 members receive the permutation, count and padding through H2D and
 quantize the gathered activations locally. Only routed roots store pairs.
-Inactive distribution ranks participate in the barriers.
+All 120 ranks use one input Group barrier and retain notification targets across replay.
 
 ## Inputs, shards and delivery
 
@@ -35,9 +35,14 @@ PYTHONPATH="$WSE_REPO:$PWD" python -m tests.st.wse.host_build_graph.dsv41.cases.
 
 The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
 The `placement` rows map the logical owners on each Worker child to 30
-distinct physical Core IDs. The 80 score owners synchronize on their own
-Group. The 120 dispatch owners synchronize before and after the roots gather
-through the X and selection tables, then again around the expert input exchange.
+distinct physical Core IDs. Each of the 80 producers sends one 384-element FP32 row
+per token to its selection root through AllToAllV. Each root adds the
+80 rows in logical rank order before Top-6.
+After selection, each PE sends two rows of its X shard to all four roots
+through AllToAllV. The three routed roots read the eight original selection
+records after receiving the shards. Broadcast delivers the routed dispatch
+buffers to the 24-member groups and the shared X buffer to the 36-member
+group. The Host prepares parent PE indices, buffer tables and send lists.
 
 | Final-state tensor | Observed shape per owner | dtype | Logical owner |
 | ------------------ | ------------------------ | ----- | ------------- |

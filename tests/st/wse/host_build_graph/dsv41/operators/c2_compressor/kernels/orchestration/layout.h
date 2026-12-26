@@ -13,11 +13,17 @@
 
 namespace dsv41::c2_compressor {
 inline constexpr uint32_t Missing = UINT32_MAX;
-inline constexpr unsigned Wk = 64, Wg = Wk + 65536, Partial = Wg + 65536;
+inline constexpr unsigned Ranks = 80;
+inline constexpr unsigned GatherBytes = Ranks * 512;
+inline constexpr unsigned ResultBytes = 32768;
+inline constexpr unsigned Wk = 128, Wg = Wk + 65536, Partial = Wg + 65536;
 struct Layout {
     uint32_t reducer, pool, state, latent;
-    uint32_t table, routes, gamma, carry, next_carry, rotation, rotated, normalized, latent_table;
+    uint32_t lanes, comm, notify, inbox;
+    uint32_t gamma, carry, next_carry, rotation, rotated, normalized;
+    uint32_t input_plan[2], input_notify[2];
     uint32_t slots[2], flags;
+    uint32_t reserved[11];
 };
 static_assert(sizeof(Layout) == Wk);
 }  // namespace dsv41::c2_compressor
