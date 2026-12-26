@@ -315,6 +315,13 @@ its own strides and byte offset. For a leading-axis selection on a dense tensor,
 the callback passes the local shape, local strides and physical row pitch in
 bytes to the same method.
 
+For a named communication window, pass the tuple from
+`simpler.group.window_members(domain, workers, slot, shape, dtype)` to
+`add_tensor`. The tuple follows the submitted Worker IDs. For example,
+domain members `[7, 25]` and targets `[25, 7]` select domain ranks `[1, 0]`.
+An L3 owner can select a Direct MPI window without a local device context.
+An L3 borrowing an L4 domain can select only its own granted workers.
+
 Each submission snapshots the current template and domain references.
 L3 checks every tensor view against its target and access grants before
 publishing the group. TensorMap sees the exact view for each logical rank,
