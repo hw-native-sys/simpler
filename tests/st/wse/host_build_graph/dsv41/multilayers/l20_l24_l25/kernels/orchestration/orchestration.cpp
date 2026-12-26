@@ -10,6 +10,7 @@
  */
 #include "../../../l0_l39/kernels/orchestration/arguments.h"
 #include "../../../../layers/l20_c1_full/kernels/orchestration/publish.h"
+#include "wse/chip_arg_limits.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
     return {.expected_arg_count = dsv41::backbone::RootTensors};
@@ -19,7 +20,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
     using namespace dsv41::backbone;
     using orchestration::joined;
-    static_assert(Layers == 3 && RootTensors == 121 && RootTensors <= CHIP_MAX_TENSOR_ARGS && DSV41_COMBINE);
+    static_assert(Layers == 3 && RootTensors == 121 && DSV41_COMBINE);
+    static_assert(RootTensors <= wse::ChipArgLimits::kMaxTensorArgs);
     if (root.tensor_count() != RootTensors || root.scalar_count()) throw std::invalid_argument("invalid C1 chain root");
     orchestration::Composition graph(resolve_kernel);
     layer = 0;

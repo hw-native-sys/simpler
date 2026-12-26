@@ -343,7 +343,7 @@ TEST_F(LaunchEntryArgs, ProgramRegistrationAcceptsActualScalarOnlyArgumentsButKe
     );
 }
 
-TEST_F(LaunchEntryArgs, ProgramPreservesSeparateTensorAndScalarCapacities) {
+TEST_F(LaunchEntryArgs, KernelAndProgramPreserveSeparateTensorAndScalarCapacities) {
     ChipStorageTaskArgs args;
     const uint32_t shape[]{0};
     for (int i = 0; i < CHIP_MAX_TENSOR_ARGS; ++i) {
@@ -358,17 +358,22 @@ TEST_F(LaunchEntryArgs, ProgramPreservesSeparateTensorAndScalarCapacities) {
     const simpler::tmr::EntryCallableIdentity program{
         3, 7, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT
     };
-    ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
-    ASSERT_EQ(helper.prepare_entry_args(program), 0);
-    ASSERT_EQ(publish(), 0);
-    auto copied = copy_launch();
-    const auto &header = *static_cast<const KernelArgs *>(copied.data());
-    RuntimeLaunchView owner;
-    const auto *resident = owner.bind(header);
-    ASSERT_NE(resident, nullptr);
-    simpler::tmr::EntryArgsStorage output{};
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, owner.entry_args(), program, &output));
-    EXPECT_EQ(output.tensor_count(), CHIP_MAX_TENSOR_ARGS);
-    EXPECT_EQ(output.scalar_count(), CHIP_MAX_SCALAR_ARGS);
-    EXPECT_EQ(output.scalar(CHIP_MAX_SCALAR_ARGS - 1), uint64_t(CHIP_MAX_SCALAR_ARGS - 1));
+    const simpler::tmr::EntryCallableIdentity kernel{3, 7, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS};
+    for (const auto &registered : {kernel, program}) {
+        SCOPED_TRACE(registered.tensor_count);
+        ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
+        ASSERT_EQ(helper.prepare_entry_args(registered), 0);
+        ASSERT_EQ(publish(), 0);
+        auto copied = copy_launch();
+        const auto &header = *static_cast<const KernelArgs *>(copied.data());
+        RuntimeLaunchView owner;
+        const auto *resident = owner.bind(header);
+        ASSERT_NE(resident, nullptr);
+        simpler::tmr::EntryArgsStorage output{};
+        ASSERT_TRUE(simpler::tmr::admit_launch_entry(*resident, owner.entry_args(), registered, &output));
+        EXPECT_EQ(output.tensor_count(), CHIP_MAX_TENSOR_ARGS);
+        EXPECT_EQ(output.scalar_count(), CHIP_MAX_SCALAR_ARGS);
+        EXPECT_EQ(output.scalar(CHIP_MAX_SCALAR_ARGS - 1), uint64_t(CHIP_MAX_SCALAR_ARGS - 1));
+        helper.release_run_view();
+    }
 }

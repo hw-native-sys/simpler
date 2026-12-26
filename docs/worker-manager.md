@@ -117,9 +117,9 @@ For a shared CHIP template the list is empty and `group_size()` uses
 ## 3. Dispatch via shm mailbox
 
 Each `LocalMailboxEndpoint` drives a `MAP_SHARED` region of at least
-`mailbox_size(granted_sets)` bytes, and every registration declares the extent
-it mapped so the grant is checked against the region that exists rather than the
-one it implies. The Python facade forks one child per mailbox
+`mailbox_size(granted_sets)` bytes plus any platform-specific argument storage.
+Registration checks the actual mapped extent against the layout for the
+child's grant. The Python facade forks one child per mailbox
 **before** `WorkerManager::start()` (so the parent has only the Python main
 thread when fork runs, avoiding the classical "fork in a multi-threaded process"
 hazard) and the child polls the mailbox for the lifetime of the worker.
@@ -133,11 +133,14 @@ small *run-state entries*:
 | control frame | 1 | 64 KiB | startup and control commands |
 | request frames `F` | `MAILBOX_REQUEST_FRAMES` (2) | 64 KiB | concurrent **hand-off** |
 | run-state entries `E` | `M = granted + K` | 384 B stride | concurrent **in-flight runs** |
+| WSE chip argument slots | one per request frame | [WSE argument limits](../src/wse/platform/include/wse/chip_arg_limits.h) encoded as a [TaskArgs blob](task-flow.md#mailbox-argument-layout) | explicit arguments for one hand-off |
 
 A request frame carries the callable digest, config, lease and either the
-member's arguments or a reference to the group's shared template. After its
-last read, the child echoes the frame generation into the corresponding
-entry. The parent can then reuse the frame while that run executes. A run-state
+member's arguments or a reference to the group's shared template. WSE chip
+mailboxes place explicit arguments in the frame's slot after the run-state
+table. After its last read, the child echoes the frame generation into the
+corresponding entry. The parent can then reuse the frame and its argument
+slot while that run executes. A run-state
 entry carries the run's identity, state, return code, inline error text,
 preparation disposition, and the acceptance word. The native runner can
 publish acceptance after the parent has already reused the request frame.
@@ -356,7 +359,7 @@ control frame.
 | 16 | `CallConfig` | Same | Command arguments |
 | `MAILBOX_OFF_PIPELINE_LEASE` | `PipelineSlotLease` | Same | Command-specific |
 | `MAILBOX_OFF_TASK_CALLABLE_HASH` | 32-byte callable digest | Same | Start of control payload at `MAILBOX_OFF_ARGS` |
-| `MAILBOX_OFF_TASK_ARGS_BLOB` | [Inline argument blob](task-flow.md#mailbox-argument-layout) | NUL-terminated POSIX shm name in a zero-filled 32-byte slot, then `uint64` block index and `uint64` generation | Command-specific |
+| `MAILBOX_OFF_TASK_ARGS_BLOB` | [Inline argument blob](task-flow.md#mailbox-argument-layout), unused for explicit WSE chip requests | NUL-terminated POSIX shm name in a zero-filled 32-byte slot, then `uint64` block index and `uint64` generation | Command-specific |
 | Request trailer | Entry index, entry generation, frame generation | Same | Unused |
 
 The base frame also carries the 40-byte `SimplerTeardownReport` at
@@ -386,9 +389,12 @@ applies the same cap, so the facade cannot size a region for a grant the
 registration will reject.
 (`MAILBOX_SIZE` is still exported as the size a caller gets when it does not size
 the region itself, which in practice is a fixture standing in for the facade.)
-Python derives frame slicing and offsets from those bindings where possible. `MAILBOX_ARGS_CAPACITY` ends before the teardown
-record, shutdown word, request-frame trailer, and error-message
-tail.
+The inline argument area of `MAILBOX_ARGS_CAPACITY` bytes ends before the
+teardown record, shutdown word, request-frame trailer and error message.
+`_chip_mailbox_layout(granted_sets, platform)` returns the entire region
+size, argument capacity and per-request argument offsets. Both peers use
+the child's actual grant for offsets even when startup reserved a larger
+table. The sender writes only the supplied descriptors and scalars.
 
 `MAILBOX_OFF_SHUTDOWN` carries the termination request on the control base
 frame. The state word has three writers — the parent's `CONTROL_REQUEST`, the

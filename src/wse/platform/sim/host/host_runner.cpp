@@ -37,11 +37,11 @@
 #include "callable_protocol.h"
 #include "call_config.h"
 #include "chip_callable_layout.h"
+#include "common/entry_arg_limits.h"
 #include "common/host_api.h"
 #include "cpu_sim_context.h"
 #include "host_build_graph/common/kernel_mode.h"
 #include "host/raii_scope_guard.h"
-#include "task_args.h"
 
 // The HBG runtime transfers this thread's completed graph to the Host exporter.
 extern "C" int dep_gen_host_graph_take(simpler::dfx::host_graph::HostGraphExport *out);
@@ -651,7 +651,7 @@ bool WseHostRunner::has_callable(int32_t callable_id) const { return callables_.
 
 // Runtime binding consumes the registration-owned entry pointer and signature.
 extern "C" int bind_callable_to_runtime_impl(
-    Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
+    Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const ArgDirection *signature, int sig_count, const WorkerLayout *layout,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
     const std::vector<wse::SramAllocation> &sram, uint32_t device_id
@@ -689,7 +689,7 @@ int WseHostRunner::bind_callable_to_runtime(
     // Per-run binding. host_orch_func_ptr + signature come from CallableState and
     // stay inside the runner — no longer returned to the c_api.
     return bind_callable_to_runtime_impl(
-        &runtime, api, reinterpret_cast<const ChipStorageTaskArgs *>(orch_args), state.host_orch_func_ptr,
+        &runtime, api, static_cast<const PlatformChipArgs *>(orch_args), state.host_orch_func_ptr,
         state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
         worker_layout_.get(), global_memory_windows(), kernel_sync_windows(), sram_allocations(), device_id_
     );

@@ -14,10 +14,11 @@
 #include "orchestration/composition.h"
 #include "indexer_exchange.h"
 #include "bindings.h"
+#include "wse/chip_arg_limits.h"
 
 namespace dsv41::indexer {
 inline constexpr int RootWindows = 4 * 30;
-static_assert(RootWindows <= CHIP_MAX_TENSOR_ARGS);
+static_assert(RootWindows <= wse::ChipArgLimits::kMaxTensorArgs);
 inline void validate(const ChipTaskArgs &args) {
     if (args.tensor_count() != RootWindows || args.scalar_count())
         throw std::invalid_argument("Indexer root requires all 120 physical windows");

@@ -112,6 +112,32 @@ def test_materialization_preserves_views_transfers_and_scalar_bits(mailbox):
         host.close()
 
 
+@pytest.mark.parametrize(("wse", "tensors", "scalars"), [(False, 256, 128), (True, 1024, 512)])
+def test_materialized_chip_storage_checks_each_limit(wse, tensors, scalars):
+    owner = mint_owner_instance_id()
+    device = wrap_device_malloc(0x1000, 64, owner, 1)
+    view = device.tensor((1,), DataType.INT32)
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner))
+    try:
+        args = TaskArgs()
+        for _ in range(tensors):
+            args.add_tensor(view, transfer=TensorTransfer.NONE)
+        for value in range(scalars):
+            args.add_scalar(value)
+        assert _materialize_chip_task_args(args, registry, wse=wse) is not None
+
+        args.add_scalar(scalars)
+        with pytest.raises(IndexError, match="scalar capacity"):
+            _materialize_chip_task_args(args, registry, wse=wse)
+        args.clear()
+        for _ in range(tensors + 1):
+            args.add_tensor(view, transfer=TensorTransfer.NONE)
+        with pytest.raises(IndexError, match="tensor capacity"):
+            _materialize_chip_task_args(args, registry, wse=wse)
+    finally:
+        registry.close()
+
+
 def test_repeated_binding_uses_current_view_scalar_and_transfer():
     owner = mint_owner_instance_id()
     host = create_host_shared_buffer(128, owner, 1)

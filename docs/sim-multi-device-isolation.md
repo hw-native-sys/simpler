@@ -21,9 +21,9 @@ Main process (Scheduler)
 ```
 
 Each chip has a [local mailbox](worker-manager.md#34-frame-layout).
-The parent sends inline arguments or a reference to a shared CHIP template.
-The child constructs its own `TaskArgs` and materializes `ChipStorageTaskArgs`
-in its process before calling the simulator.
+The parent sends an argument blob or a reference to a shared CHIP template.
+The child constructs its own `TaskArgs` and materializes `wse::ChipArgs` on
+WSE or `ChipStorageTaskArgs` on other platforms before calling the simulator.
 
 ## Why Not Fix the Globals
 

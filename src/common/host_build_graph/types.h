@@ -1067,7 +1067,7 @@ private:
 // ChipTaskArgs — chip-level entry-arg holding the orchestration entry's
 // already-allocated inputs (capacity matches simpler::hbg::EntryArgsStorage).
 // aicpu_orchestration_entry/config receive a const ChipTaskArgs&.
-struct ChipTaskArgs : Arg<CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS> {
+struct ChipTaskArgs : Arg<EntryArgLimits::kMaxTensorArgs, EntryArgLimits::kMaxScalarArgs> {
     // Each input is a TensorRef into the bound entry storage. The runtime
     // keeps it alive through orchestration and passes it to the plan on wait.
     void create_from_entry_storage(const simpler::hbg::EntryArgsStorage &src) {

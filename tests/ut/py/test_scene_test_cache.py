@@ -634,13 +634,24 @@ def test_incore_artifact_key_normalizes_relative_source_path(monkeypatch, tmp_pa
     assert relative == absolute
 
 
+def test_compile_artifact_key_uses_target_signature_capacity(monkeypatch):
+    token = scene_test_cache._chip_callable_abi_token
+    assert token("a2a3sim") == token("")
+    assert token("wsesim") != token("")
+
+    metadata = {"platform": "wsesim"}
+    wse_key = scene_test_cache.compile_artifact_key(metadata, [])
+    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda platform: token(""))
+    assert scene_test_cache.compile_artifact_key(metadata, []) != wse_key
+
+
 def test_compile_artifact_key_includes_callable_abi(monkeypatch, tmp_path):
     source = tmp_path / "kernel.cpp"
     source.write_text('extern "C" void kernel_entry() {}\n')
 
-    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda: "abi-a")
+    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda platform: "abi-a")
     first = scene_test_cache.compile_artifact_key({}, [(source, [])])
-    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda: "abi-b")
+    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda platform: "abi-b")
     second = scene_test_cache.compile_artifact_key({}, [(source, [])])
 
     assert first != second
@@ -650,9 +661,9 @@ def test_incore_artifact_key_is_independent_of_callable_abi(monkeypatch, tmp_pat
     source = tmp_path / "kernel.cpp"
     source.write_text('extern "C" void kernel_entry() {}\n')
 
-    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda: "abi-a")
+    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda platform: "abi-a")
     first = scene_test_cache.compile_incore_artifact_key({"core_type": "aiv"}, source, [])
-    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda: "abi-b")
+    monkeypatch.setattr(scene_test_cache, "_chip_callable_abi_token", lambda platform: "abi-b")
     second = scene_test_cache.compile_incore_artifact_key({"core_type": "aiv"}, source, [])
 
     assert first == second

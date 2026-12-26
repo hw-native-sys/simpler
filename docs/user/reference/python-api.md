@@ -580,8 +580,15 @@ ChipCallable.build(
     func_name="my_orchestration",     # the exported orchestration symbol
     binary=orch_bytes,
     children=[(func_id, core_callable), ...],
+    platform=platform,               # use "wsesim" for a custom WSE entry
 )
 ```
+
+The scene compiler selects the platform automatically. For custom builds,
+omitting `platform` or selecting A2/A3, A5 or A6 reserves 384 signature slots
+for up to 256 Tensors and 128 Scalars together. Use `platform="wsesim"` for
+1536 slots supporting up to 1024 Tensors and 512 Scalars together. Unused
+Scalar slots cannot hold additional Tensors, and vice versa.
 
 `ArgDirection` is `SCALAR`, `IN`, `OUT`, or `INOUT`. The signature list is
 positional and defines the task-arg order. `func_id` must match the id the
@@ -602,15 +609,16 @@ Simulator shared libraries are passed as plain `bytes`. They do not use the
 hardware upload path, and `CoreCallable.binary_align` reports 0 when there is
 no extracted alignment.
 
-`ChipCallable.child_offset(i)` returns the offset of the child object from
-the start of the parent's storage area. The child's executable code starts
-after its own header. The storage-relative child offset is not the code
-address and need not be a multiple of 64.
+`ChipCallable.child_offset(i)` measures from the start of the parent's
+storage area. It includes the fixed-capacity signature, orchestration
+binary and any padding or earlier children. The child's executable code
+starts after its own header. The child offset need not be a multiple of 64.
 
 Public `Worker` calls use `TaskArgs` containing address-free `Tensor` views at
-every level. The L2 leaf resolves those views into the internal
-`ChipStorageTaskArgs` / `ChipTensor` representation; callers do not pass that
-internal representation to `Worker.run()`.
+every level. The L2 leaf resolves those views into a fixed snapshot of
+`ChipTensor` descriptors and scalars. WSE uses `wse::ChipArgs` and other
+platforms use `ChipStorageTaskArgs`. Callers pass the original `TaskArgs`
+to `Worker.run()`.
 
 Direct L2 `Worker` and forked chip children each own a native chip binding.
 They share runtime initialization; the parent Worker owns public callable handles,
@@ -932,6 +940,10 @@ same token for ordinary submission and graph recording. For a graph it registers
 the model-destruction notice before enqueue, retains the original run through
 all replays, and releases owners only after checked native cleanup. L3 Python
 orchestration is outside this interface.
+
+WSE simulation has no caller streams. On `wsesim`, `prepare_submission()`
+raises `NotImplementedError` for ordinary programs before reserving buffers.
+Use `Worker.submit()` or `Worker.run()` without a caller stream.
 
 The returned `PreparedSubmission` supports the usual `RunHandle.wait()` and
 `done` property. On the Python thread, pass `ticket.native_handle` to your native adapter.

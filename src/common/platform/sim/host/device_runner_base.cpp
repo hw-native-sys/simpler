@@ -806,8 +806,8 @@ int SimDeviceRunnerBase::launch_device_register(int32_t callable_id) {
 }
 
 int SimDeviceRunnerBase::record_device_orch_callable(
-    int32_t callable_id, uint64_t chip_buffer_hash, uint64_t chip_dev, const void *orch_so_data, size_t orch_so_size,
-    const char *func_name, const char *config_name, std::vector<ArgDirection> signature
+    int32_t callable_id, uint64_t chip_buffer_hash, uint64_t chip_dev, const ChipCallable &callable,
+    std::vector<ArgDirection> signature
 ) {
     // The AICPU executor reserves `orch_so_table_[MAX_REGISTERED_CALLABLE_IDS]`
     // (declared in src/common/task_interface/callable_protocol.h) and indexes
@@ -819,7 +819,8 @@ int SimDeviceRunnerBase::record_device_orch_callable(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (orch_so_data == nullptr || orch_so_size == 0) {
+    const size_t orch_so_size = callable.binary_size();
+    if (orch_so_size == 0) {
         LOG_ERROR("record_device_orch_callable: empty orch SO for callable_id=%d", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -832,15 +833,15 @@ int SimDeviceRunnerBase::record_device_orch_callable(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    const uint64_t hash = simpler::common::utils::elf_build_id_64(orch_so_data, orch_so_size);
+    const uint64_t hash = simpler::common::utils::elf_build_id_64(callable.binary_data(), orch_so_size);
 
     CallableState state;
     state.hash = hash;
     state.chip_buffer_hash = chip_buffer_hash;
-    state.dev_orch_so_addr = chip_dev + offsetof(ChipCallable, storage_);
+    state.dev_orch_so_addr = chip_dev + callable.binary_data_offset();
     state.dev_orch_so_size = orch_so_size;
-    state.func_name = (func_name != nullptr) ? func_name : "";
-    state.config_name = (config_name != nullptr) ? config_name : "";
+    state.func_name = callable.func_name();
+    state.config_name = callable.config_name();
     state.signature = std::move(signature);
     const bool inserted = callables_.emplace(callable_id, std::move(state)).second;
     if (!inserted) {

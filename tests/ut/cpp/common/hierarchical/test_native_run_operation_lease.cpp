@@ -348,7 +348,7 @@ void prime_joined(ChipWorker &worker) {
 ChipWorkerNativeRun prepare(ChipWorker &worker, uint32_t slot, uint64_t generation) {
     ChipStorageTaskArgs args{};
     return worker.prepare_native_run(
-        1, &args, CallConfig{}, PipelineSlotLease{slot, 0, generation}, generation, generation
+        1, args, CallConfig{}, PipelineSlotLease{slot, 0, generation}, generation, generation
     );
 }
 
@@ -940,10 +940,10 @@ TEST(NativeRunOperationLeaseTest, FinalizedHandleCannotReachAReplacementOnTheSam
     prime_joined(worker);
     ChipStorageTaskArgs args{};
     const PipelineSlotLease lease{0, 0, 7};
-    const auto first = worker.prepare_native_run(1, &args, CallConfig{}, lease, 19, 23);
+    const auto first = worker.prepare_native_run(1, args, CallConfig{}, lease, 19, 23);
     const auto old = first;
     worker.finalize_native_run(first);
-    const auto current = worker.prepare_native_run(1, &args, CallConfig{}, lease, 19, 23);
+    const auto current = worker.prepare_native_run(1, args, CallConfig{}, lease, 19, 23);
     EXPECT_EQ(old.slot_id(), lease.slot_id);
     EXPECT_EQ(old.generation(), lease.generation);
     EXPECT_EQ(old.run_id(), 19u);

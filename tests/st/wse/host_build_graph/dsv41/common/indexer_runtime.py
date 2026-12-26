@@ -83,6 +83,7 @@ class Program:
             extra_include_dirs=[str(header.parent)],
         )
         return ChipCallable.build(
+            platform=self.platform,
             signature=root.abi.signature(),
             func_name="aicpu_orchestration_entry",
             config_name="aicpu_orchestration_config",

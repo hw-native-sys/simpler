@@ -30,7 +30,7 @@
  * buffer.h from there would also put a second `Tensor` — this one at global scope —
  * in their scope. Include this header only where the L3+ form is actually handled:
  * the host orchestrator under src/common/hierarchical/, the Python bindings, and the
- * platform host code that decodes a blob into ChipStorageTaskArgs.
+ * host code that decodes argument blobs for the target runtime.
  */
 
 #pragma once
@@ -52,11 +52,6 @@
 // TaskArgs — view values plus per-call request metadata
 // ============================================================================
 
-// Unified user-facing builder: vector-backed with TensorArgType tags.
-// Used by Orchestrator.submit_*; tags drive dependency inference at submit
-// time and are stripped before the args cross the dispatch boundary. The element
-// is Tensor (self-describing view; L3+ holds no C++ ChipTensor) — the L3→L2 wire
-// carries views plus requests, materialized to ChipStorageTaskArgs on the L2 child.
 struct CcuTaskBinding {
     uint64_t allocation_id;
     uint64_t registration_id;
@@ -104,6 +99,9 @@ static_assert(
 );
 inline constexpr uint32_t MAX_CALLABLE_REFERENCES = 4096;
 
+// Orchestrator.submit_* uses TensorArgType tags for dependency inference.
+// The tags stay with the scheduler. Each tensor travels as an address-free
+// view with a transfer request.
 class TaskArgs : private TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType> {
     using Base = TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType>;
     std::vector<TensorTransfer> transfers_;
@@ -388,9 +386,9 @@ struct TaskArgsView {
 // Payload: Tensor[T], uint64_t[S], CcuTaskBinding[B], CallableReference[R].
 // Ordinary submissions have B = R = 0. Tags stay at the submitting scheduler.
 //
-// Each slot carries the self-describing `Tensor` view and its invocation transfer, so a
-// consumer resolves it with no prior handshake. A chip child materializes each one to a
-// `ChipTensor` (address-bearing) and assembles a `ChipStorageTaskArgs` for the runtime.so ABI.
+// All platforms share this wire format. The chip child resolves each Tensor
+// view to an address-bearing ChipTensor. It stores tensors and scalars in
+// wse::ChipArgs on WSE and ChipStorageTaskArgs on A2/A3, A5 and A6.
 
 inline constexpr size_t TASK_ARGS_BLOB_HEADER_SIZE = 8;
 

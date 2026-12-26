@@ -64,13 +64,13 @@ inline void copy_chip_callable_image(const ChipCallable *callable, size_t total_
 /**
  * Compute byte-size and content hash for a ChipCallable buffer.
  *
- * `storage_used` is the maximum of the parent binary size, each child offset
+ * `storage_used` is the maximum of the signature and parent binary end, each child offset
  * plus its binary data offset and binary size, and the CCU package end if present.
  * The caller must validate the complete image against its actual buffer size first.
  */
 inline ChipCallableLayout compute_chip_callable_layout(const ChipCallable *callable) {
     constexpr size_t kHeaderSize = offsetof(ChipCallable, storage_);
-    size_t storage_used = static_cast<size_t>(callable->binary_size());
+    size_t storage_used = callable->binary_end_in_storage();
     const int32_t child_count = callable->child_count();
     uint64_t aicore_image_hash = simpler::common::utils::fnv1a_64(&child_count, sizeof(child_count));
     uint32_t max_code_align = CALLABLE_CHILD_ALIGN;

@@ -22,6 +22,7 @@
 
 #include "../task_interface/call_config.h"
 #include "../task_interface/task_args.h"
+#include "chip_run_args.h"
 #include "run_resource_arena.h"
 
 class ChipWorker;
@@ -125,17 +126,17 @@ public:
     ChipRunLane &operator=(const ChipRunLane &) = delete;
 
     ChipRun submit(
-        int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
+        int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease,
         uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0,
         bool activated = true, NativeRunProvenance provenance = {}
     );
     // A non-null caller stream requires actual enqueue before a successful
     // return. Stream work appended after that return is ordered after both kernels.
     ChipRun submit(
-        int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-        volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
-        ChipRun *prepared_out = nullptr, ChipRunOwner owner = ChipRunOwner::Lane,
-        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr, bool defer_launch = false
+        int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state = nullptr,
+        int32_t accepted_value = 0, void *caller_stream = nullptr, ChipRun *prepared_out = nullptr,
+        ChipRunOwner owner = ChipRunOwner::Lane, std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr,
+        bool defer_launch = false
     );
 
     void drain();

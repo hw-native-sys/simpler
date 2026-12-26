@@ -1525,9 +1525,11 @@ class ImportRegistry:
         with self._lock:
             return [self._resolve_argument_locked(args.tensor(i), args.transfer(i)) for i in range(args.tensor_count())]
 
-    def _materialize_chip_args(self, args):
+    def _materialize_chip_args(self, args, *, wse=False):
         with self._lock:
-            return self._by_identity.materialize(args, self.host_mappings is not None, self._resolve_argument_locked)
+            return self._by_identity.materialize(
+                args, self.host_mappings is not None, self._resolve_argument_locked, wse
+            )
 
     def mapped_args_from_blob(self, blob_ptr: int, capacity: int) -> MappedArgs:
         """Materialize a task-args blob into a Python compute callable's args: every tensor becomes a

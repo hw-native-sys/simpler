@@ -50,8 +50,8 @@ _ENTRY_RETENTION_S = 14 * 24 * 3600
 
 
 @cache
-def _chip_callable_abi_token() -> str:
-    """Return a fingerprint of the binding's serialized callable layout."""
+def _chip_callable_abi_token(platform: str) -> str:
+    """Fingerprint the serialized callable layout selected for this platform."""
     from simpler.task_interface import ArgDirection, ChipCallable, CoreCallable  # noqa: PLC0415
 
     child = CoreCallable.build(
@@ -60,6 +60,7 @@ def _chip_callable_abi_token() -> str:
     )
     callable_obj = ChipCallable.build(
         signature=[ArgDirection.INOUT],
+        platform=platform,
         func_name="scene_test_cache_abi",
         binary=b"scene-test-cache-chip-abi",
         children=[(17, child)],
@@ -245,7 +246,8 @@ def compile_artifact_key(
     metadata: Mapping[str, Any], compilation_units: Iterable[tuple[str | Path, Iterable[str | Path]]]
 ) -> str:
     """Return a content key for callable metadata and source include closures."""
-    return _compile_source_key(metadata, compilation_units, abi_token=_chip_callable_abi_token())
+    abi_token = _chip_callable_abi_token(metadata.get("platform", ""))
+    return _compile_source_key(metadata, compilation_units, abi_token=abi_token)
 
 
 def compile_incore_artifact_key(

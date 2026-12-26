@@ -13,12 +13,14 @@
 
 #include <atomic>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <thread>
 
 #include "../task_interface/call_argument_snapshot.h"
 #include "native_submission.h"
 #include "queued_submission.h"
+#include "wse/chip_arg_limits.h"
 
 namespace {
 struct FakeRun {
@@ -308,30 +310,56 @@ TEST(QueuedSubmissionTest, SnapshotRejectsInvalidCountsBeforeCopyingArguments) {
     expect_rejected(1, CHIP_MAX_SCALAR_ARGS + 1);
 }
 
-TEST(QueuedSubmissionTest, SnapshotOwnsLastOccupiedSlotOfEachArray) {
-    ChipStorageTaskArgs args;
+template <typename Storage>
+class ChipSnapshotTest : public ::testing::Test {};
+
+using ChipLayouts = ::testing::Types<ChipStorageTaskArgs, wse::ChipArgs>;
+TYPED_TEST_SUITE(ChipSnapshotTest, ChipLayouts);
+
+TYPED_TEST(ChipSnapshotTest, SnapshotOwnsLastOccupiedSlotOfEachArray) {
+    using Snapshot = BasicCallArgumentSnapshot<TypeParam>;
+    TypeParam args;
+    const int32_t tensors = std::size(args.tensors_);
+    const int32_t scalars = std::size(args.scalars_);
     ChipTensor tensor{};
     tensor.address_space = AddressSpace::DEVICE;
-    for (int i = 0; i < CHIP_MAX_TENSOR_ARGS; ++i) {
+    for (int i = 0; i < tensors; ++i) {
         tensor.buffer.addr = 0x1000 + i;
         args.add_tensor(tensor);
     }
-    for (int i = 0; i < CHIP_MAX_SCALAR_ARGS; ++i)
+    for (int i = 0; i < scalars; ++i)
         args.add_scalar(UINT64_MAX - i);
-    const CallArgumentSnapshot snapshot(args, {});
-    const auto run_args = snapshot_chip_args(snapshot.args());
+    Snapshot snapshot(args, {});
+    const Snapshot retained(snapshot);
+    const auto run_args = snapshot_chip_args<TypeParam>(snapshot.args());
+
     args.clear();
-    args.add_scalar(0);
-    const auto &copy = snapshot.args();
-    ASSERT_EQ(copy.tensor_count(), CHIP_MAX_TENSOR_ARGS);
-    ASSERT_EQ(copy.scalar_count(), CHIP_MAX_SCALAR_ARGS);
-    EXPECT_EQ(copy.tensor(CHIP_MAX_TENSOR_ARGS - 1).buffer.addr, 0x1000u + CHIP_MAX_TENSOR_ARGS - 1);
-    EXPECT_EQ(copy.scalar(CHIP_MAX_SCALAR_ARGS - 1), UINT64_MAX - (CHIP_MAX_SCALAR_ARGS - 1));
-    EXPECT_EQ(copy.scalar(0), UINT64_MAX);
-    ASSERT_EQ(run_args->tensor_count(), copy.tensor_count());
-    ASSERT_EQ(run_args->scalar_count(), copy.scalar_count());
-    EXPECT_EQ(run_args->tensor(CHIP_MAX_TENSOR_ARGS - 1).buffer.addr, 0x1000u + CHIP_MAX_TENSOR_ARGS - 1);
-    EXPECT_EQ(run_args->scalar(CHIP_MAX_SCALAR_ARGS - 1), UINT64_MAX - (CHIP_MAX_SCALAR_ARGS - 1));
+    args.add_scalar(42);
+    const Snapshot short_call(args, {});
+    snapshot = short_call;
+    ASSERT_EQ(snapshot.args().tensor_count(), 0);
+    ASSERT_EQ(snapshot.args().scalar_count(), 1);
+    EXPECT_EQ(snapshot.args().scalar(0), 42u);
+    // Only active slots are assigned. Inactive storage keeps the preceding call's values.
+    EXPECT_EQ(snapshot.args().tensors_[tensors - 1].buffer.addr, 0x1000u + tensors - 1);
+    EXPECT_EQ(snapshot.args().scalars_[scalars - 1], UINT64_MAX - (scalars - 1));
+
+    for (const auto *copy : {&retained.args(), run_args.get()}) {
+        ASSERT_EQ(copy->tensor_count(), tensors);
+        ASSERT_EQ(copy->scalar_count(), scalars);
+        EXPECT_EQ(copy->tensor(tensors - 1).buffer.addr, 0x1000u + tensors - 1);
+        EXPECT_EQ(copy->scalar(scalars - 1), UINT64_MAX - (scalars - 1));
+        EXPECT_EQ(copy->scalar(0), UINT64_MAX);
+    }
+}
+
+TEST(QueuedSubmissionTest, SnapshotRejectsCountsBeyondTheDestinationLayout) {
+    wse::ChipArgs args{};
+    args.tensor_count_ = CHIP_MAX_TENSOR_ARGS + 1;
+    EXPECT_THROW(snapshot_chip_args<ChipStorageTaskArgs>(args), std::invalid_argument);
+    args.tensor_count_ = 0;
+    args.scalar_count_ = CHIP_MAX_SCALAR_ARGS + 1;
+    EXPECT_THROW(snapshot_chip_args<ChipStorageTaskArgs>(args), std::invalid_argument);
 }
 
 TEST(QueuedSubmissionTest, NativeHostSnapshotSurvivesProducerMutationAndOwnerDestruction) {

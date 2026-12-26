@@ -11,7 +11,6 @@
 
 #include "chip_run_lane.h"
 
-#include "call_argument_snapshot.h"
 #include "chip_worker.h"
 #include "credit_call_gate.h"
 
@@ -46,11 +45,11 @@ static_assert(bounded_wait_ms((int64_t{1} << 32) + 5) == std::numeric_limits<int
 struct ChipRunState {
     enum class Phase : uint8_t { QUEUED, PREPARED, LAUNCHED, ENDED, CALLER_SUBMITTED, TERMINAL };
 
-    explicit ChipRunState(const ChipStorageTaskArgs &submitted) :
-        args(snapshot_chip_args(submitted)) {}
+    explicit ChipRunState(ChipRunArgs submitted) :
+        args(std::move(submitted)) {}
 
     int32_t callable_id{0};
-    const std::shared_ptr<const ChipStorageTaskArgs> args;
+    const ChipRunArgs args;
     CallConfig config{};
     PipelineSlotLease lease{};
     uint64_t run_id{0};
@@ -427,15 +426,15 @@ struct ChipRunLaneState {
      * here has to remove the queued entry rather than leave it behind, and `release_device_spans`
      * discharges whatever this identity did establish, which after a throw here is nothing.
      *
-     * No direction is recorded — `ChipStorageTaskArgs` carries no tag — so the borrow says only
-     * that this run may reach those bytes, which is what a release has to respect either way.
+     * `ChipRunArgs` carries no direction tags. The borrow covers every span the run
+     * may access, regardless of whether the run reads or writes it.
      * A direct eager Kernel validates the entire backing range, including offsets
      * and strides. Its external application addresses precede the mandatory domain views.
      */
     void borrow_device_spans(const std::shared_ptr<ChipRunState> &run, bool kernel_eager = false) {
         std::vector<ChipWorker::CallerDeviceSpan> spans;
-        for (int32_t i = 0; i < run->args->tensor_count(); ++i) {
-            const auto tensor = run->args->tensor(i);
+        for (int32_t i = 0; i < run->args.count; ++i) {
+            const auto tensor = run->args.tensors[i];
             if (!tensor.is_device_memory()) continue;
             const uint64_t bytes = kernel_eager ? tensor.buffer.size : tensor.nbytes();
             if (bytes == 0) continue;
@@ -836,8 +835,8 @@ struct ChipRunLaneState {
 
     static bool joinable_shape(const ChipRunState &run) {
         if (run.join_storage_ready) return true;
-        for (int32_t i = 0; i < run.args->tensor_count(); ++i) {
-            if (run.args->tensor(i).is_device_memory()) return false;
+        for (int32_t i = 0; i < run.args.count; ++i) {
+            if (run.args.tensors[i].is_device_memory()) return false;
         }
         return true;
     }
@@ -1787,8 +1786,8 @@ ChipRunLane::~ChipRunLane() {
 }
 
 ChipRun ChipRunLane::submit(
-    int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, const PipelineSlotLease &lease,
-    uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
+    int32_t callable_id, ChipArgsView args, const CallConfig &config, const PipelineSlotLease &lease, uint64_t run_id,
+    uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value, bool activated,
     NativeRunProvenance provenance
 ) {
     state_->validate_process();
@@ -1826,7 +1825,7 @@ ChipRun ChipRunLane::submit(
     }
     std::shared_ptr<ChipRunState> run;
     try {
-        run = std::make_shared<ChipRunState>(args);
+        run = std::make_shared<ChipRunState>(state_->worker->snapshot_args(args));
         run->callable_id = callable_id;
         run->config = config;
         run->lease = lease;
@@ -1887,7 +1886,7 @@ ChipRun ChipRunLane::submit(
 }
 
 ChipRun ChipRunLane::submit(
-    int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
+    int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state,
     int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner,
     std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch
 ) {
@@ -1996,7 +1995,7 @@ ChipRun ChipRunLane::submit(
     }
     ++state_->direct_generation;
 
-    auto run = std::make_shared<ChipRunState>(args);
+    auto run = std::make_shared<ChipRunState>(state_->worker->snapshot_args(args));
     run->callable_id = callable_id;
     run->config = config;
     run->lease = PipelineSlotLease{slot_id, 0, state_->direct_generation};

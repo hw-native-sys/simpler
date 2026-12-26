@@ -19,23 +19,25 @@
 
 #include "arg_direction.h"
 #include "tensor_geometry.h"
-#include "task_args.h"
+#include "chip_args_view.h"
 
 // A user-provided constructor keeps make_shared from zero-filling the unused slots.
-inline std::shared_ptr<const ChipStorageTaskArgs> snapshot_chip_args(const ChipStorageTaskArgs &args) {
-    struct Storage {
-        ChipStorageTaskArgs data;
-        explicit Storage(const ChipStorageTaskArgs &src) { data.copy_from(src); }
+template <typename Storage = ChipStorageTaskArgs>
+std::shared_ptr<const Storage> snapshot_chip_args(ChipArgsView args) {
+    struct Snapshot {
+        Storage data;
+        explicit Snapshot(ChipArgsView src) { src.copy_to(data); }
     };
-    auto owner = std::make_shared<Storage>(args);
+    auto owner = std::make_shared<Snapshot>(args);
     return {owner, &owner->data};
 }
 
 // Owns only call-value bytes. Admission, execution and retirement belong to the caller.
 // Copies retain native storage; no Python object or GIL-dependent destructor is present.
-class CallArgumentSnapshot {
+template <typename Storage>
+class BasicCallArgumentSnapshot {
 public:
-    CallArgumentSnapshot(const ChipStorageTaskArgs &args, const std::vector<ArgDirection> &directions) {
+    BasicCallArgumentSnapshot(const Storage &args, const std::vector<ArgDirection> &directions) {
         args_.copy_from(args);
         for (int32_t i = 0; i < args_.tensor_count(); ++i) {
             auto &tensor = args_.tensor(i);
@@ -70,8 +72,8 @@ public:
         }
     }
 
-    CallArgumentSnapshot(const CallArgumentSnapshot &other) { *this = other; }
-    CallArgumentSnapshot &operator=(const CallArgumentSnapshot &other) {
+    BasicCallArgumentSnapshot(const BasicCallArgumentSnapshot &other) { *this = other; }
+    BasicCallArgumentSnapshot &operator=(const BasicCallArgumentSnapshot &other) {
         if (this == &other) return *this;
         auto storage = other.storage_;
         args_.copy_from(other.args_);
@@ -81,10 +83,15 @@ public:
     }
 
     bool has_writable_host_arguments() const { return has_writable_host_arguments_; }
-    const ChipStorageTaskArgs &args() const { return args_; }
+    const Storage &args() const { return args_; }
 
 private:
     bool has_writable_host_arguments_{false};
-    ChipStorageTaskArgs args_;
+    Storage args_;
     std::vector<std::shared_ptr<std::vector<uint64_t>>> storage_;
+};
+
+class CallArgumentSnapshot : public BasicCallArgumentSnapshot<ChipStorageTaskArgs> {
+public:
+    using BasicCallArgumentSnapshot::BasicCallArgumentSnapshot;
 };

@@ -41,6 +41,7 @@ def _compile(model, batch):
     kernels = children(model)
     binary = compile_root(model.root)
     program = ChipCallable.build(
+        platform="wsesim",
         signature=first.signature() + [D.INOUT] * len(model.caches),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

@@ -66,7 +66,10 @@ TEST_F(CallableDiagnosticsTest, DefaultTimingReportsImagePlacementAndChildLayout
     patch_chip_callable_scratch_for_device(source, layout, kChipDev, image_bytes.data());
     auto &image = *reinterpret_cast<ChipCallable *>(image_bytes.data());
 
-    log_callable_image(4, &image, 0x1234, {kAllocBase, kChipDev, 18507, 18252, 256}, image);
+    const auto alloc = compute_aligned_chip_callable_alloc(image_bytes.size(), layout.max_code_align);
+    log_callable_image(
+        4, &image, 0x1234, {kAllocBase, kChipDev, alloc.alloc_bytes, image_bytes.size(), alloc.block_align}, image
+    );
     const auto output = collect();
     EXPECT_NE(output.find("[TIMING] log_callable_image: Callable image: device=4"), std::string::npos);
     EXPECT_NE(
@@ -74,20 +77,23 @@ TEST_F(CallableDiagnosticsTest, DefaultTimingReportsImagePlacementAndChildLayout
         std::string::npos
     );
     EXPECT_NE(
-        output.find("alloc_bytes=18507 upload_bytes=18252 header_bytes=17568 orchestration_bytes=4 children=2"),
-        std::string::npos
-    );
-    EXPECT_NE(
         output.find(
-            "func_id=17 child_offset=17728 child_padding=156 text_offset=17920 text_align=256 "
-            "code_begin=0x104700 code_end_exclusive=0x104704 code_bytes=4 code_fnv1a64=0xbe7a5e775165785d"
+            "alloc_bytes=19019 upload_bytes=18764 header_bytes=16560 signature_bytes=1536 "
+            "orchestration_bytes=4 children=2"
         ),
         std::string::npos
     );
     EXPECT_NE(
         output.find(
-            "func_id=3 child_offset=17936 child_padding=12 text_offset=18128 text_align=16 "
-            "code_begin=0x1047d0 code_end_exclusive=0x10484c code_bytes=124"
+            "func_id=17 child_offset=18240 child_padding=140 text_offset=18432 text_align=256 "
+            "code_begin=0x104900 code_end_exclusive=0x104904 code_bytes=4 code_fnv1a64=0xbe7a5e775165785d"
+        ),
+        std::string::npos
+    );
+    EXPECT_NE(
+        output.find(
+            "func_id=3 child_offset=18448 child_padding=12 text_offset=18640 text_align=16 "
+            "code_begin=0x1049d0 code_end_exclusive=0x104a4c code_bytes=124"
         ),
         std::string::npos
     );

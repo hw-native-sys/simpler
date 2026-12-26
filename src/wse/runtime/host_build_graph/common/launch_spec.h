@@ -10,8 +10,10 @@
  */
 #pragma once
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
+#include "wse/chip_arg_limits.h"
 #include "wse/collective_group.h"
 #include "wse/group_types.h"
 #include "host_build_graph/host/orch_ops.h"
@@ -53,6 +55,8 @@ struct WseCommSpec {
     // Explicitly continue a transfer into the same slot in this unrolled HBG.
     TaskId previous_round{TaskId::invalid()};
 };
+
+static_assert(std::is_same_v<EntryArgLimits, wse::ChipArgLimits>, "WSE orchestration must use the WSE entry layout");
 
 struct WseOrchOps : OrchOps {
     uint32_t device_id;

@@ -1847,7 +1847,6 @@ class NativeRunProvenance(ctypes.Structure):
         ("task_slot", ctypes.c_uint32),
         ("group_index", ctypes.c_uint32),
         ("group_size", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
     ]
 
 
@@ -1862,6 +1861,7 @@ class NativeRunDescriptor(ctypes.Structure):
         ("accepted_value", ctypes.c_int32),
         ("joinable_boundary", ctypes.c_uint32),
         ("provenance", NativeRunProvenance),
+        ("chip_args_size", ctypes.c_uint32),
         ("ccu_workspace_addr", ctypes.c_uint64),
         ("wait_owner", ctypes.c_void_p),
     ]

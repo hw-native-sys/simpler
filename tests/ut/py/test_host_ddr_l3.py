@@ -578,6 +578,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     namespace = dict(vars(worker_module))
     namespace.update(
         _StagedRun=SimpleNamespace,
+        chip_platform="a2a3",
         import_registry=group.imports[0],
         registry={1: SimpleNamespace(sig_count=1, sig=lambda _index: worker_module.ArgDirection.IN)},
         cw=SimpleNamespace(_submit_chip_run_materialized=native),

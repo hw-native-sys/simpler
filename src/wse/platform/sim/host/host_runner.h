@@ -286,7 +286,7 @@ public:
     // registration-owned function tables and its active_callable_id, then run
     // the per-run bind_callable_to_runtime_impl with the state's
     // host_orch_func_ptr + signature. `api` is bound to this run; `orch_args` is a
-    // const ChipStorageTaskArgs* (void* keeps task_interface headers out of this
+    // const PlatformChipArgs* (void* keeps task_interface headers out of this
     // header). Returns 0 on success, non-zero on failure.
     int bind_callable_to_runtime(Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args);
 

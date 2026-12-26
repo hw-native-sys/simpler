@@ -208,11 +208,20 @@ from the measured graph. TMR accepts a scalar or four entries per field for
 `ring_task_window`, `ring_heap` and `ring_dep_pool`. A new capacity requires
 a new worker.
 
-An HBG orchestration entry takes up to `CHIP_MAX_TENSOR_ARGS=256` tensors and
-`CHIP_MAX_SCALAR_ARGS=128` scalars, both in
-`src/common/task_interface/arg_direction.h` — they size the `EntryArgsStorage`
-the entry reads and the `ChipStorageTaskArgs` that crosses the wire. Per-task
-fanin is capped at `CHIP_MAX_FANIN=128`; there is no `RUNTIME_MAX_FANOUT` knob.
+A chip entry can use both argument arrays at full capacity. Each Tensor or
+Scalar occupies one signature slot. A2/A3, A5 and A6 reserve 384 slots for
+up to 256 Tensors and 128 Scalars (`src/common/task_interface/arg_direction.h`).
+WSE reserves 1536 slots for up to 1024 Tensors and 512 Scalars. Each platform
+checks the two limits independently. For a custom WSE entry use
+`ChipCallable.build(..., platform="wsesim")`. The scene compiler selects
+the platform automatically.
+
+WSE sizes its fixed arrays at compile time from
+`src/wse/platform/include/wse/chip_arg_limits.h`. Python can read the same
+limits from `simpler.wse.chip_arg_limits`. Materialization, transfer and
+mailbox serialization process the supplied arguments. Rebuild the Python
+bindings, WSE runtime and WSE orchestration libraries together after a
+capacity change. Per-task fanin remains capped at `CHIP_MAX_FANIN=128`.
 See [capacity errors](troubleshooting/device-error-codes/capacity.md) for the
 resource-specific limits and diagnostics.
 

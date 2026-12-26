@@ -62,6 +62,7 @@ def _chain(worker, platform, work, bindings, children, batch, config, arguments)
         extra_include_dirs=[str(header.parent)],
     )
     program = ChipCallable.build(
+        platform=platform,
         signature=bindings.signature(),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

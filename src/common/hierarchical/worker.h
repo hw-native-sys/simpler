@@ -80,7 +80,7 @@ public:
 
     // Register a sub-worker before calling init(). `mailbox` is a MAP_SHARED
     // region of `mailbox_bytes` bytes, which must hold the
-    // `mailbox_size(granted_sets)` the grant implies — an undersized
+    // `layout.size_for_grant(granted_sets)` the grant implies — an undersized
     // registration is refused here rather than when the endpoint writes its
     // entry table. The real worker (a `ChipWorker` for NEXT_LEVEL, a Python
     // callable for SUB) lives in the forked child and consumes the mailbox via
@@ -89,7 +89,7 @@ public:
     // caller owns no waitable child.
     void add_worker(
         WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false
+        bool supports_cohort_prepare = false, MailboxLayout layout = {}
     );
     void add_next_level_worker(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,

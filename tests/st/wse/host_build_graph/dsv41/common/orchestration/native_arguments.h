@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "orchestration_api.h"
+#include "wse/chip_arg_limits.h"
 #include <initializer_list>
 #include <memory>
 
@@ -21,7 +22,7 @@ struct NativeArguments {
     explicit NativeArguments(uint32_t count) :
         tensors(count),
         windows(count, UINT32_MAX) {
-        if (count > CHIP_MAX_TENSOR_ARGS) throw std::invalid_argument("native Tensor capacity exceeded");
+        if (count > wse::ChipArgLimits::kMaxTensorArgs) throw std::invalid_argument("native Tensor capacity exceeded");
     }
     [[gnu::noinline]] void tensor(
         uint32_t index, const ChipTaskArgs &root, uint32_t window, uint64_t offset, DataType dtype,

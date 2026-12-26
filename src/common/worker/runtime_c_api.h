@@ -51,6 +51,8 @@
  *   - registration: simpler_register_callable_v2
  *   - calendar:     simpler_a5_calendar_host_contract_version
  *
+ * WSE also exports get_chip_args_size() for its fixed argument snapshot.
+ *
  * Native-run storage: caller allocates at least get_runtime_size() bytes with
  * get_runtime_alignment() alignment, zero-initializes it before first use, and
  * keeps its address stable from prepare through finalize. After finalize the
@@ -183,7 +185,6 @@ typedef struct NativeRunProvenance {
     uint32_t task_slot;
     uint32_t group_index;
     uint32_t group_size;
-    uint32_t reserved;
 } NativeRunProvenance;
 
 /**
@@ -252,6 +253,8 @@ typedef struct NativeRunDescriptor {
     uint32_t joinable_boundary;
     /** Worker/parent identity for collective admission and artifact attribution. */
     NativeRunProvenance provenance;
+    /** Size in bytes of the caller's argument object. Required on WSE, ignored on other platforms. */
+    uint32_t chip_args_size;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;
     /**
@@ -534,6 +537,9 @@ size_t get_runtime_size(void);
 
 /** Return the required byte alignment of the opaque prepared-run storage. */
 size_t get_runtime_alignment(void);
+
+/** WSE only. Compare with sizeof(wse::ChipArgs) before passing a snapshot to this runtime. */
+size_t get_chip_args_size(void);
 
 /**
  * Allocate device memory in the given device context, on a caller's request.
@@ -1064,6 +1070,9 @@ int simpler_register_callable_v2(
  * Ring capacities come from context initialization.
  * Prepare copies the POD into the native-run context before returning.
  *
+ * `args` and `descriptor->chip_args_size` follow the same platform layout
+ * contract as simpler_prepare_run().
+ *
  * `descriptor` carries this run's immutable resource selection, trace identity,
  * and optional launch-acceptance sink. It is copied before prepare returns. The
  * platform release-stores the acceptance value only after the real
@@ -1086,9 +1095,12 @@ int simpler_run(
 /**
  * Build and bind one run into caller-owned opaque storage without launching it.
  * A successful prepare must be paired with simpler_finalize_run(), even when
- * launch is abandoned or fails. For staged Program tensors the runtime borrows
- * the caller's immutable ChipStorageTaskArgs snapshot at `args` through final
- * release, including finalize retries.
+ * launch is abandoned or fails. Pass a wse::ChipArgs snapshot on WSE and a
+ * ChipStorageTaskArgs snapshot on other platforms. Before erasing the type
+ * of a WSE snapshot, set descriptor->chip_args_size to sizeof(snapshot)
+ * even for an empty signature.
+ * For staged Program tensors the runtime borrows this immutable snapshot
+ * through final release, including finalize retries.
  *
  * SIMPLER_RUNTIME_ERR_RESOURCE_WAIT can park an already built graph. Retry
  * with the same callable, directions, ordered tensor descriptors (including

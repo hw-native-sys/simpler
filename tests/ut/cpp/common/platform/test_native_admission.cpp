@@ -9553,7 +9553,7 @@ TEST_F(NativeAdmissionTest, WorkerCloseDeliversToAcceptedHostArgumentAfterNative
     worker.destroy_device_context_fn_ = [](void *) {};
 
     {
-        auto run = worker.prepare_native_run(1, &call.args, call.config, PipelineSlotLease{0, 0, 1}, 101, 201);
+        auto run = worker.prepare_native_run(1, call.args, call.config, PipelineSlotLease{0, 0, 1}, 101, 201);
         call.args.tensor(0).buffer.addr = reinterpret_cast<uint64_t>(replacement.data());
         const auto upload = std::find_if(control().uploads.begin(), control().uploads.end(), [&](const auto &item) {
             return item.second == call.bytes.data();
@@ -9598,7 +9598,7 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
 
         const size_t upload_begin = control().uploads.size();
         const ChipWorkerNativeRun run =
-            worker.prepare_native_run(1, &args, config, PipelineSlotLease{0, 0, 1}, 101, 201);
+            worker.prepare_native_run(1, args, config, PipelineSlotLease{0, 0, 1}, 101, 201);
         const auto upload = std::find_if(
             control().uploads.begin() + static_cast<std::ptrdiff_t>(upload_begin), control().uploads.end(),
             [&](const auto &item) {

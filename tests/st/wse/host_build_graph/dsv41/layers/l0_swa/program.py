@@ -450,6 +450,7 @@ def _compile(built, bindings, *, front_headers=()):
         extra_include_dirs=includes,
     )
     return ChipCallable.build(
+        platform=built.platform,
         signature=bindings.signature(),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

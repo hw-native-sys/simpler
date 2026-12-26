@@ -766,7 +766,7 @@ TEST(ChipRunLaneJoinedLaunchTest, NativeContextMismatchDoesNotConsumeThePhaseTok
         return *static_cast<int *>(ctx);
     };
     const auto args = host_args();
-    const auto run = worker.prepare_native_run(1, &args, CallConfig{}, PipelineSlotLease{0, 0, 1});
+    const auto run = worker.prepare_native_run(1, args, CallConfig{}, PipelineSlotLease{0, 0, 1});
     worker.launch_native_run(run);
     context_rc = PTO_RUNTIME_ERR_INVALID_STATE;
     EXPECT_THROW(worker.poll_native_run(run), ExecutionContextRefused);

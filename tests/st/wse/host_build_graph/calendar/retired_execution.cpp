@@ -18,8 +18,9 @@
 #include <vector>
 
 #include "call_config.h"
+#include "callable.h"
 #include "runtime_c_api.h"
-#include "task_args.h"
+#include "wse/chip_arg_limits.h"
 
 static std::vector<uint8_t> read_binary(const char *path) {
     std::ifstream input(path, std::ios::binary);
@@ -34,9 +35,23 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     assert(ctx);
     assert(simpler_init(ctx, 0, nullptr, 0, executor.data(), executor.size(), nullptr, 0, nullptr, nullptr, 0) == 0);
+    // Native clients can submit a well-formed image that fits the signature
+    // but exceeds one of the two fixed argument arrays.
+    const auto *chip = reinterpret_cast<const ChipCallable *>(callable.data());
+    auto reject_excess = [&](ArgDirection kind, int count) {
+        std::vector<ArgDirection> signature(count, kind);
+        const auto image = make_chip_callable(
+            signature.data(), count, chip->func_name(), chip->binary_data(), chip->binary_size(), nullptr, nullptr, 0,
+            chip->config_name(), {}, wse::ChipArgLimits::kMaxSignatureArgs
+        );
+        assert(simpler_register_callable(ctx, 1, image.data()) == PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    };
+    reject_excess(ArgDirection::IN, wse::ChipArgLimits::kMaxTensorArgs + 1);
+    reject_excess(ArgDirection::SCALAR, wse::ChipArgLimits::kMaxScalarArgs + 1);
     assert(simpler_register_callable(ctx, 1, callable.data()) == 0);
 
-    ChipStorageTaskArgs args{};
+    wse::ChipArgs args{};
+    assert(get_chip_args_size() == sizeof(args));
     CallConfig config{};
     // A regular file cannot be the first call's diagnostics directory.
     assert(std::strlen(argv[1]) < sizeof(config.output_prefix));
@@ -47,6 +62,11 @@ int main(int argc, char **argv) {
         assert(posix_memalign(&call, get_runtime_alignment(), get_runtime_size()) == 0);
         std::memset(call, 0, get_runtime_size());
         NativeRunDescriptor run{};
+        assert(simpler_prepare_run(ctx, call, 1, &args, &config, &run) == PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        ChipStorageTaskArgs default_args{};
+        run.chip_args_size = sizeof(default_args);
+        assert(simpler_run(ctx, call, 1, &default_args, &config, &run) == PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        run.chip_args_size = sizeof(args);
         assert(simpler_prepare_run(ctx, call, 1, &args, &config, &run) == 0);
         assert(simpler_bind_peer_cancel(ctx, call, &cancel) == 0);
         assert(simpler_launch_run(ctx, call) == 0);

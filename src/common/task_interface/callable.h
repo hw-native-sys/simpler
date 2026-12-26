@@ -11,27 +11,22 @@
 /**
  * Callable - Binary artifact with typed argument signature (host→device serialization format)
  *
- * Two concrete types, both using fixed-size arrays + flexible array member (FAM) storage:
- *
- *   CoreCallable = Callable<void, MaxSig, 0>              — leaf kernel binary
- *   ChipCallable = Callable<CoreCallable, MaxSig, MaxChildren> — orchestration + child kernels
+ * CoreCallable stores an inline kernel signature. ChipCallable stores one
+ * platform-sized signature after the fixed header, followed by the orchestration
+ * binary, aligned child kernels and optional CCU modules.
  *
  * CoreCallable includes resolved_addr_ — a platform-resolved dispatch address
  * (binary code addr on onboard, func_ptr on sim) used by AICPU dispatch.
  * Binary data is placed at CALLABLE_ALIGN boundary within storage_ for
  * device-optimal alignment; binary_data() accounts for this automatically.
  *
- * Both types use placement-new via make_callable() factory functions.
+ * Factory functions assemble the complete image in a zero-filled buffer.
  * The returned vector<uint8_t> owns the memory; reinterpret_cast to access.
  *
  * Higher-level callables (L3 HostCallable) are Python-only objects that
  * reference ChipCallable(s) by pointer. At L3+ submit, callables are passed as
  * an opaque uint64 Callable handle (see docs/task-flow.md); they never cross
  * the host-device boundary.
- *
- * Type aliases:
- *   CoreCallable = Callable<void, CORE_MAX_TENSOR_ARGS, 0>       — leaf kernel binary
- *   ChipCallable = Callable<CoreCallable, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_CHILDREN> — orchestration + child kernels
  */
 
 #pragma once
@@ -49,8 +44,7 @@
 #include "ccu_module_package.h"
 #include "core_input_cache_proof.h"
 
-inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION = 3U;
-inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION_MASK = 0xffffU;
+inline constexpr uint32_t CHIP_CALLABLE_WIRE_VERSION = 4U;
 inline constexpr uint32_t CHIP_CALLABLE_DISABLE_CALENDAR_PGO = 1U << 16;
 
 // signature contains sig_count validated entries.
@@ -117,16 +111,17 @@ private:
 };
 
 // ============================================================================
-// Static parent: Callable<Child, MaxSig, MaxChildren> — FAM + children
+// Parent: zero inline signature slots, platform-sized signature in storage_
 // ============================================================================
 
 static constexpr int CALLABLE_FUNC_NAME_MAX = 64;
 
-template <typename Child, int MaxSig, int MaxChildren>
-struct Callable {
+template <typename Child, int MaxChildren>
+struct Callable<Child, 0, MaxChildren> {
     static constexpr int MAX_CHILDREN = MaxChildren;
 
-    ArgDirection signature_[MaxSig];
+    uint32_t wire_version_and_flags_;
+    int32_t signature_capacity_;
     int32_t sig_count_;
     uint32_t binary_size_;
     char func_name_[CALLABLE_FUNC_NAME_MAX];
@@ -136,24 +131,26 @@ struct Callable {
     int32_t child_count_;
     char config_name_[CALLABLE_FUNC_NAME_MAX];
     uint32_t config_name_len_;
-    // The low half is the wire version. The high half carries callable flags.
-    uint32_t wire_version_and_flags_;
     uint32_t ccu_modules_offset_;
     uint32_t ccu_modules_size_;
-    // Children live in storage_ at per-child aligned offsets chosen so each
-    // child binary lands on its ELF-required alignment relative to the start of
-    // ChipCallable. The all-uint32 header above can otherwise leave
-    // offsetof(storage_) at 4-mod-8 or 8-mod-16; aligning storage_ to
-    // CALLABLE_CHILD_ALIGN (>= alignof(Child)) keeps both storage_ and every
-    // child struct aligned on host and device.
+    // Offsets for children and CCU modules are relative to the start of
+    // storage_. The signature always occupies its full capacity here.
     alignas(CALLABLE_CHILD_ALIGN) char storage_[];
 
+    const ArgDirection *signature() const { return reinterpret_cast<const ArgDirection *>(storage_); }
     ArgDirection sig(int32_t i) const {
-        if (i < 0 || i >= sig_count_) throw std::out_of_range("Callable: sig index out of range");
-        return signature_[i];
+        if (i < 0 || i >= sig_count_ || i >= signature_capacity_)
+            throw std::out_of_range("Callable: sig index out of range");
+        return signature()[i];
     }
     int32_t sig_count() const { return sig_count_; }
-    const void *binary_data() const { return storage_; }
+    int32_t signature_capacity() const { return signature_capacity_; }
+    size_t signature_bytes() const { return static_cast<size_t>(signature_capacity_) * sizeof(ArgDirection); }
+    // Device SO addresses use the whole image as their base. Child and CCU
+    // offsets use storage_ as their base.
+    size_t binary_data_offset() const { return offsetof(Callable, storage_) + signature_bytes(); }
+    size_t binary_end_in_storage() const { return signature_bytes() + binary_size_; }
+    const void *binary_data() const { return storage_ + signature_bytes(); }
     uint32_t binary_size() const { return binary_size_; }
     const char *func_name() const { return func_name_; }
     uint32_t func_name_len() const { return func_name_len_; }
@@ -166,13 +163,13 @@ struct Callable {
     }
     uint32_t ccu_module_count() const { return ::ccu_module_count(storage_ + ccu_modules_offset_, ccu_modules_size_); }
     int32_t scalar_count() const {
-        if (sig_count_ < 0 || sig_count_ > MaxSig) {
+        if (sig_count_ < 0 || sig_count_ > signature_capacity()) {
             throw std::invalid_argument(
                 "Callable: signature count " + std::to_string(sig_count_) + " is outside the supported range [0, " +
-                std::to_string(MaxSig) + "]"
+                std::to_string(signature_capacity()) + "]"
             );
         }
-        return count_scalar_args(signature_, sig_count_);
+        return count_scalar_args(signature(), sig_count_);
     }
 
     const Child &child(int32_t i) const {
@@ -192,11 +189,11 @@ struct Callable {
 private:
     Callable() = default;
 
-    template <typename C, int MS, int MC>
+    template <typename C, int MC>
     friend std::vector<uint8_t> make_callable(
         const ArgDirection *sig, int32_t sig_count, const char *func_name, const void *binary, uint32_t binary_size,
         const int32_t *child_func_ids, const std::vector<uint8_t> *child_buffers, int32_t child_count,
-        const char *config_name
+        const char *config_name, int signature_capacity
     );
 };
 
@@ -205,7 +202,7 @@ private:
 // ============================================================================
 
 using CoreCallable = Callable<void, CORE_MAX_TENSOR_ARGS, 0>;
-using ChipCallable = Callable<CoreCallable, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_CHILDREN>;
+using ChipCallable = Callable<CoreCallable, 0, CHIP_MAX_CHILDREN>;
 
 // storage_ holds CoreCallable children at offsets padded so each child kernel
 // binary's offset from ChipCallable's base (offsetof(storage_) + child_offset +
@@ -234,25 +231,31 @@ static_assert(
     std::is_trivially_copyable_v<CoreCallable> && std::is_standard_layout_v<CoreCallable>,
     "CoreCallable wire ABI: must stay memcpy-able POD"
 );
-static_assert(offsetof(ChipCallable, signature_) == 0, "ChipCallable wire ABI: signature offset changed");
-static_assert(offsetof(ChipCallable, sig_count_) == 1024, "ChipCallable wire ABI: sig_count offset changed");
-static_assert(offsetof(ChipCallable, binary_size_) == 1028, "ChipCallable wire ABI: binary_size offset changed");
-static_assert(offsetof(ChipCallable, func_name_) == 1032, "ChipCallable wire ABI: func_name offset changed");
-static_assert(offsetof(ChipCallable, func_name_len_) == 1096, "ChipCallable wire ABI: func_name_len offset changed");
-static_assert(offsetof(ChipCallable, child_func_ids_) == 1100, "ChipCallable wire ABI: child_func_ids offset changed");
-static_assert(offsetof(ChipCallable, child_offsets_) == 9292, "ChipCallable wire ABI: child_offsets offset changed");
-static_assert(offsetof(ChipCallable, child_count_) == 17484, "ChipCallable wire ABI: child_count offset changed");
-static_assert(offsetof(ChipCallable, config_name_) == 17488, "ChipCallable wire ABI: config_name offset changed");
 static_assert(
-    offsetof(ChipCallable, config_name_len_) == 17552, "ChipCallable wire ABI: config_name_len offset changed"
+    offsetof(ChipCallable, wire_version_and_flags_) == 0, "ChipCallable wire ABI: wire_version_and_flags offset changed"
 );
 static_assert(
-    offsetof(ChipCallable, wire_version_and_flags_) == 17556, "ChipCallable wire ABI: version and flags offset changed"
+    offsetof(ChipCallable, signature_capacity_) == 4, "ChipCallable wire ABI: signature_capacity offset changed"
 );
-static_assert(offsetof(ChipCallable, ccu_modules_offset_) == 17560, "ChipCallable wire ABI: CCU module offset changed");
-static_assert(offsetof(ChipCallable, ccu_modules_size_) == 17564, "ChipCallable wire ABI: CCU module size changed");
-static_assert(offsetof(ChipCallable, storage_) == 17568, "ChipCallable wire ABI: storage offset changed");
-static_assert(sizeof(ChipCallable) == 17568, "ChipCallable wire ABI: header size changed");
+static_assert(offsetof(ChipCallable, sig_count_) == 8, "ChipCallable wire ABI: sig_count offset changed");
+static_assert(offsetof(ChipCallable, binary_size_) == 12, "ChipCallable wire ABI: binary_size offset changed");
+static_assert(offsetof(ChipCallable, func_name_) == 16, "ChipCallable wire ABI: func_name offset changed");
+static_assert(offsetof(ChipCallable, func_name_len_) == 80, "ChipCallable wire ABI: func_name_len offset changed");
+static_assert(offsetof(ChipCallable, child_func_ids_) == 84, "ChipCallable wire ABI: child_func_ids offset changed");
+static_assert(offsetof(ChipCallable, child_offsets_) == 8276, "ChipCallable wire ABI: child_offsets offset changed");
+static_assert(offsetof(ChipCallable, child_count_) == 16468, "ChipCallable wire ABI: child_count offset changed");
+static_assert(offsetof(ChipCallable, config_name_) == 16472, "ChipCallable wire ABI: config_name offset changed");
+static_assert(
+    offsetof(ChipCallable, config_name_len_) == 16536, "ChipCallable wire ABI: config_name_len offset changed"
+);
+static_assert(
+    offsetof(ChipCallable, ccu_modules_offset_) == 16540, "ChipCallable wire ABI: ccu_modules_offset offset changed"
+);
+static_assert(
+    offsetof(ChipCallable, ccu_modules_size_) == 16544, "ChipCallable wire ABI: ccu_modules_size offset changed"
+);
+static_assert(offsetof(ChipCallable, storage_) == 16560, "ChipCallable wire ABI: storage offset changed");
+static_assert(sizeof(ChipCallable) == 16560, "ChipCallable wire ABI: header size changed");
 static_assert(offsetof(CoreCallable, signature_) == 0, "CoreCallable wire ABI: signature offset changed");
 static_assert(offsetof(CoreCallable, sig_count_) == 128, "CoreCallable wire ABI: sig_count offset changed");
 static_assert(offsetof(CoreCallable, binary_size_) == 132, "CoreCallable wire ABI: binary_size offset changed");
@@ -352,32 +355,32 @@ make_callable(const ArgDirection *sig, int32_t sig_count, const void *binary, ui
 // Factory: make_callable for static parent
 // ============================================================================
 
-template <typename Child, int MaxSig, int MaxChildren>
+template <typename Child, int MaxChildren>
 std::vector<uint8_t> make_callable(
     const ArgDirection *sig, int32_t sig_count, const char *func_name, const void *binary, uint32_t binary_size,
     const int32_t *child_func_ids, const std::vector<uint8_t> *child_buffers, int32_t child_count,
-    // No default arg here: the friend declaration above has none, so a default
-    // on this definition is a "redeclaration may not have default arguments"
-    // error once ChipCallable is instantiated (the static_assert below does
-    // that). Both call sites pass config_name explicitly (the binding defaults
-    // it to "" at the nb::arg level), so the default was dead anyway.
-    const char *config_name
+    const char *config_name, int signature_capacity
 ) {
-    if (sig_count > MaxSig) {
+    if (signature_capacity <= 0 ||
+        static_cast<size_t>(signature_capacity) > (UINT32_MAX - binary_size) / sizeof(ArgDirection))
+        throw std::invalid_argument("invalid chip signature capacity");
+    if (sig_count < 0 || sig_count > signature_capacity) {
         throw std::invalid_argument(
-            "make_callable: requested tensor count " + std::to_string(sig_count) + " exceeds supported tensor count " +
-            std::to_string(MaxSig)
+            "ChipCallable signature count " + std::to_string(sig_count) + " exceeds signature capacity " +
+            std::to_string(signature_capacity)
         );
     }
+    if (sig_count > 0 && sig == nullptr) throw std::invalid_argument("make_callable: signature is required");
+    const size_t signature_bytes = static_cast<size_t>(signature_capacity) * sizeof(ArgDirection);
     if (child_count < 0 || child_count > MaxChildren)
         throw std::invalid_argument("make_callable: child_count exceeds MaxChildren");
     if (child_count > 0 && (child_func_ids == nullptr || child_buffers == nullptr))
         throw std::invalid_argument("make_callable: child arrays are required when child_count > 0");
 
-    using T = Callable<Child, MaxSig, MaxChildren>;
+    using T = Callable<Child, 0, MaxChildren>;
     size_t header_size = offsetof(T, storage_);
 
-    size_t offset = binary_size;
+    size_t offset = signature_bytes + binary_size;
     std::vector<uint32_t> child_offsets(static_cast<size_t>(child_count), 0);
     for (int32_t i = 0; i < child_count; ++i) {
         const auto &child_buf = child_buffers[i];
@@ -401,11 +404,11 @@ std::vector<uint8_t> make_callable(
     std::vector<uint8_t> buf(total_size, 0);
 
     T *obj = reinterpret_cast<T *>(buf.data());
-    for (int32_t i = 0; i < sig_count; ++i)
-        obj->signature_[i] = sig[i];
+    obj->wire_version_and_flags_ = CHIP_CALLABLE_WIRE_VERSION;
+    obj->signature_capacity_ = signature_capacity;
     obj->sig_count_ = sig_count;
     obj->binary_size_ = binary_size;
-    obj->wire_version_and_flags_ = CHIP_CALLABLE_WIRE_VERSION;
+    if (sig_count > 0) std::memcpy(obj->storage_, sig, sig_count * sizeof(ArgDirection));
 
     // Store func_name (null-terminated, truncated to CALLABLE_FUNC_NAME_MAX-1)
     std::memset(obj->func_name_, 0, CALLABLE_FUNC_NAME_MAX);
@@ -429,7 +432,7 @@ std::vector<uint8_t> make_callable(
         obj->config_name_len_ = 0;
     }
 
-    if (binary_size > 0) std::memcpy(obj->storage_, binary, binary_size);
+    if (binary_size > 0) std::memcpy(obj->storage_ + signature_bytes, binary, binary_size);
 
     for (int32_t i = 0; i < child_count; ++i) {
         obj->child_func_ids_[i] = child_func_ids[i];
@@ -445,15 +448,17 @@ std::vector<uint8_t> make_callable(
     return buf;
 }
 
-inline void validate_chip_callable_buffer(const void *raw, size_t size);
+inline void validate_chip_callable_buffer(const void *raw, size_t size, int max_signature = CHIP_MAX_SIGNATURE_ARGS);
 
 inline std::vector<uint8_t> make_chip_callable(
     const ArgDirection *sig, int32_t sig_count, const char *func_name, const void *binary, uint32_t binary_size,
     const int32_t *child_func_ids, const std::vector<uint8_t> *child_buffers, int32_t child_count,
-    const char *config_name, const std::vector<std::vector<uint8_t>> &ccu_modules = {}
+    const char *config_name, const std::vector<std::vector<uint8_t>> &ccu_modules = {},
+    int signature_capacity = CHIP_MAX_SIGNATURE_ARGS
 ) {
-    auto buffer = make_callable<CoreCallable, CHIP_MAX_TENSOR_ARGS, ChipCallable::MAX_CHILDREN>(
-        sig, sig_count, func_name, binary, binary_size, child_func_ids, child_buffers, child_count, config_name
+    auto buffer = make_callable<CoreCallable, ChipCallable::MAX_CHILDREN>(
+        sig, sig_count, func_name, binary, binary_size, child_func_ids, child_buffers, child_count, config_name,
+        signature_capacity
     );
     const auto package = pack_ccu_modules(ccu_modules);
     if (!package.empty()) {
@@ -466,41 +471,58 @@ inline std::vector<uint8_t> make_chip_callable(
         callable->ccu_modules_offset_ = static_cast<uint32_t>(offset);
         callable->ccu_modules_size_ = static_cast<uint32_t>(package.size());
     }
-    validate_chip_callable_buffer(buffer.data(), buffer.size());
+    validate_chip_callable_buffer(buffer.data(), buffer.size(), signature_capacity);
     return buffer;
 }
 
-inline void validate_chip_callable_buffer(const void *raw, size_t size) {
-    constexpr size_t header_size = offsetof(ChipCallable, storage_);
-    if (raw == nullptr || size < header_size) throw std::invalid_argument("ChipCallable header is truncated");
+// The pointer-only registration entry points must check the fixed header
+// before using any count or offset to walk the image.
+inline const ChipCallable *validate_chip_callable_header(const void *raw, int max_signature) {
+    if (raw == nullptr || reinterpret_cast<uintptr_t>(raw) % alignof(ChipCallable) != 0)
+        throw std::invalid_argument("null or misaligned ChipCallable header");
     const auto *callable = static_cast<const ChipCallable *>(raw);
-    if ((callable->wire_version_and_flags_ & CHIP_CALLABLE_WIRE_VERSION_MASK) != CHIP_CALLABLE_WIRE_VERSION)
+    if ((callable->wire_version_and_flags_ & ~CHIP_CALLABLE_DISABLE_CALENDAR_PGO) != CHIP_CALLABLE_WIRE_VERSION)
         throw std::invalid_argument("unsupported ChipCallable wire version; rebuild the artifact");
-    if ((callable->wire_version_and_flags_ & ~(CHIP_CALLABLE_WIRE_VERSION_MASK | CHIP_CALLABLE_DISABLE_CALENDAR_PGO)) !=
-        0)
-        throw std::invalid_argument("unsupported ChipCallable flags");
-    const size_t storage_size = size - header_size;
-    if (callable->sig_count_ < 0 || callable->sig_count_ > CHIP_MAX_TENSOR_ARGS)
+    const int capacity = callable->signature_capacity();
+    if (capacity <= 0 || capacity > max_signature || (capacity != CHIP_MAX_SIGNATURE_ARGS && capacity != max_signature))
+        throw std::invalid_argument("unsupported ChipCallable signature capacity");
+    if (callable->sig_count_ < 0 || callable->sig_count_ > capacity)
         throw std::invalid_argument(
             "ChipCallable signature count " + std::to_string(callable->sig_count_) +
-            " is outside the supported range [0, " + std::to_string(CHIP_MAX_TENSOR_ARGS) + "]"
+            " is outside the supported range [0, " + std::to_string(capacity) + "]"
         );
     if (callable->child_count_ < 0 || callable->child_count_ > ChipCallable::MAX_CHILDREN ||
-        callable->binary_size_ > storage_size || callable->func_name_len_ >= CALLABLE_FUNC_NAME_MAX ||
-        callable->config_name_len_ >= CALLABLE_FUNC_NAME_MAX ||
+        callable->func_name_len_ >= CALLABLE_FUNC_NAME_MAX || callable->config_name_len_ >= CALLABLE_FUNC_NAME_MAX ||
         callable->func_name_[callable->func_name_len_] != '\0' ||
         callable->config_name_[callable->config_name_len_] != '\0')
         throw std::invalid_argument("invalid ChipCallable header fields");
-    const auto validate_signature = [](const ArgDirection *signature, int32_t count) {
-        for (int32_t i = 0; i < count; ++i) {
-            const auto direction = static_cast<int32_t>(signature[i]);
-            if (direction < static_cast<int32_t>(ArgDirection::SCALAR) ||
-                direction > static_cast<int32_t>(ArgDirection::INOUT))
-                throw std::invalid_argument("invalid callable signature direction");
-        }
-    };
-    validate_signature(callable->signature_, callable->sig_count_);
-    size_t end = callable->binary_size_;
+    return callable;
+}
+
+// Scan only declared directions, after validating the header and the signature range.
+template <typename Entry>
+inline void validate_callable_signature(const Entry &entry) {
+    int32_t scalars = 0;
+    for (int32_t i = 0; i < entry.sig_count(); ++i) {
+        const auto direction = entry.sig(i);
+        if (direction < ArgDirection::SCALAR || direction > ArgDirection::INOUT)
+            throw std::invalid_argument("invalid callable signature direction");
+        if (direction == ArgDirection::SCALAR) ++scalars;
+    }
+    if constexpr (std::is_same_v<Entry, ChipCallable>) {
+        if (entry.signature_capacity() == CHIP_MAX_SIGNATURE_ARGS)
+            validate_chip_signature_counts(entry.sig_count(), scalars, CHIP_MAX_TENSOR_ARGS, CHIP_MAX_SCALAR_ARGS);
+    }
+}
+
+inline void validate_chip_callable_buffer(const void *raw, size_t size, int max_signature) {
+    constexpr size_t header_size = offsetof(ChipCallable, storage_);
+    if (raw == nullptr || size < header_size) throw std::invalid_argument("ChipCallable header is truncated");
+    const auto *callable = validate_chip_callable_header(raw, max_signature);
+    const size_t storage_size = size - header_size;
+    size_t end = callable->binary_end_in_storage();
+    if (end > storage_size) throw std::invalid_argument("invalid ChipCallable header fields");
+    validate_callable_signature(*callable);
     for (int32_t i = 0; i < callable->child_count_; ++i) {
         const size_t offset = callable->child_offsets_[i];
         if (offset % CALLABLE_CHILD_ALIGN != 0 || offset < end || offset > storage_size ||
@@ -516,7 +538,7 @@ inline void validate_chip_callable_buffer(const void *raw, size_t size) {
         if (child.sig_count_ < 0 || child.sig_count_ > CORE_MAX_TENSOR_ARGS ||
             child.binary_size_ > storage_size - offset - CoreCallable::binary_data_offset())
             throw std::invalid_argument("invalid CoreCallable header fields");
-        validate_signature(child.signature_, child.sig_count_);
+        validate_callable_signature(child);
         end = offset + CoreCallable::binary_data_offset() + child.binary_size_;
     }
     if (callable->ccu_modules_size_ != 0) {

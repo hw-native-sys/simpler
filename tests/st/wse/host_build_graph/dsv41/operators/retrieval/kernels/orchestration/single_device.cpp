@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
+#include "wse/chip_arg_limits.h"
 #include <vector>
 
 namespace {
@@ -17,7 +18,7 @@ constexpr unsigned Blocks = Tokens * Stripes;
 constexpr unsigned Tensors = Blocks + 2 * Tokens;
 constexpr unsigned PlacementWords = (Blocks + 7) / 8;
 static_assert(
-    Tensors + PlacementWords <= CHIP_MAX_TENSOR_ARGS && PlacementWords <= CHIP_MAX_SCALAR_ARGS,
+    Tensors <= wse::ChipArgLimits::kMaxTensorArgs && PlacementWords <= wse::ChipArgLimits::kMaxScalarArgs,
     "Retrieval exceeds the Chip argument budget"
 );
 

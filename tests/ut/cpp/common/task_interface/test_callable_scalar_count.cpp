@@ -43,7 +43,7 @@ std::vector<uint8_t> build_chip_callable(int32_t scalar_entries) {
 }  // namespace
 
 TEST(CallableScalarCount, DerivesTensorScalarSplitFromSignature) {
-    for (int32_t count : {0, 1, 7, CHIP_MAX_SCALAR_ARGS, CHIP_MAX_TENSOR_ARGS - 2}) {
+    for (int32_t count : {0, 1, 7, CHIP_MAX_SCALAR_ARGS}) {
         auto buf = build_chip_callable(count);
         const auto *callable = reinterpret_cast<const ChipCallable *>(buf.data());
         EXPECT_EQ(callable->scalar_count(), count);
@@ -78,7 +78,7 @@ TEST(CallableScalarCount, CachedBlobUsesSignatureRegardlessOfPadding) {
 }
 
 TEST(CallableScalarCount, RejectsCorruptSignatureCountBeforeScanning) {
-    for (int32_t count : {-1, CHIP_MAX_TENSOR_ARGS + 1}) {
+    for (int32_t count : {-1, CHIP_MAX_SIGNATURE_ARGS + 1}) {
         auto buf = build_chip_callable(9);
         auto *callable = reinterpret_cast<ChipCallable *>(buf.data());
         callable->sig_count_ = count;

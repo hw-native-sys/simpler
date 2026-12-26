@@ -10,6 +10,24 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+
 // Child function IDs occupy [0, CHIP_MAX_FUNC_ID).
 inline constexpr int CHIP_MAX_FUNC_ID = 2048;
 inline constexpr int CHIP_MAX_CHILDREN = CHIP_MAX_FUNC_ID;
+
+// Fitting the signature block alone does not ensure either argument array fits.
+inline void validate_chip_signature_counts(size_t count, size_t scalars, size_t max_tensors, size_t max_scalars) {
+    if (scalars > max_scalars)
+        throw std::invalid_argument(
+            "ChipCallable scalar count " + std::to_string(scalars) + " exceeds scalar capacity " +
+            std::to_string(max_scalars)
+        );
+    if (count - scalars > max_tensors)
+        throw std::invalid_argument(
+            "ChipCallable tensor count " + std::to_string(count - scalars) + " exceeds tensor capacity " +
+            std::to_string(max_tensors)
+        );
+}
