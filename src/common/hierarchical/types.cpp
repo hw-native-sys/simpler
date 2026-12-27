@@ -17,6 +17,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "common/host_span_names.h"
+#include "common/host_span_scope.h"
 #include "common/module_thread_value.h"
 
 TaskSlot RunState::record_chip_submission(TaskSlot slot, const std::vector<int32_t> &targets) {
@@ -111,6 +113,12 @@ void TaskCompletion::attach(const std::shared_ptr<RunState> &run) {
 bool TaskCompletion::done() const { return done_.load(std::memory_order_acquire); }
 
 bool TaskCompletion::wait(std::optional<double> timeout) const {
+#if SIMPLER_HOST_STRACE
+    std::optional<simpler::host_trace::SpanScope> wait_trace;
+    if (simpler::host_trace::enabled() && (!timeout || *timeout > 0)) {
+        wait_trace.emplace(simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::TaskWait), 0, 0, 1, "");
+    }
+#endif
     return wait_impl(timeout, [](WaitPath) {});
 }
 

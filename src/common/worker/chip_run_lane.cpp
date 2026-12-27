@@ -521,14 +521,15 @@ struct ChipRunLaneState {
             if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
                 char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
                 const int size = std::snprintf(
-                    attrs, sizeof(attrs), "ctx=%p borrow=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d",
-                    worker->device_ctx_, static_cast<unsigned long long>(borrow_identity(*run)),
+                    attrs, sizeof(attrs),
+                    "hk=i ctx=%p borrow=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d", worker->device_ctx_,
+                    static_cast<unsigned long long>(borrow_identity(*run)),
                     static_cast<unsigned long long>(run->lease.generation),
                     static_cast<unsigned long long>(run->dispatch_id), run->lease.slot_id,
                     static_cast<unsigned long long>(run->run_id), proven_done ? 1 : 0, proven_done ? 0 : 1
                 );
                 if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
-                    STRACE_HOST_SPAN_AT_A("chip.run.borrow_release.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
+                    STRACE_HOST_SPAN_AT_A("chip.run.borrow_release.invalid", STRACE_NOW_NS(), 0, 1, "hk=i truncated=1");
                 } else {
                     STRACE_HOST_SPAN_AT_A("chip.run.borrow_release", STRACE_NOW_NS(), 0, 1, attrs);
                 }
@@ -540,6 +541,7 @@ struct ChipRunLaneState {
 
     void retire_execution(const std::shared_ptr<ChipRunState> &run, bool observing = false) {
         // Physical retirement returns execution capacity. The handle still owns its result.
+        STRACE("chip.release_execution_credit");
         completed.push_back(run);
         release_device_spans(run, true);
         run->phase = ChipRunState::Phase::ENDED;

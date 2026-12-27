@@ -100,13 +100,30 @@ uint64_t trace_callable_hash(Ring *ring, TaskSlot task_slot) {
     return hash;
 }
 
-std::string
-trace_dispatch_attrs(RunId run_id, const WorkerDispatch &dispatch, const WorkerEndpointCaps &caps, const char *role) {
+// Both endpoints carry the same dispatch identity. The child can reconstruct
+// its flow keys from the mailbox and its parent PID without changing the wire.
+std::string trace_dispatch_attrs(
+    RunId run_id, const WorkerDispatch &dispatch, const WorkerEndpointCaps &caps, simpler::host_trace::HostSpan phase,
+    WorkerType worker_type = WorkerType::NEXT_LEVEL
+) {
+    using simpler::host_trace::HostSpan;
     std::ostringstream attrs;
+    if (phase != HostSpan::FrameSubmit) {
+        const bool start = phase == HostSpan::Dispatch;
+        const int level = simpler::host_trace::worker_level();
+        attrs << (start ? "hb=" : "he=");
+        if (worker_type == WorkerType::SUB) attrs << "SubWorker_";
+        else attrs << "L" << level - 1 << "_Worker_";
+        attrs << caps.worker_id << "_Dispatch:" << dispatch.dispatch_id << " ";
+        if (level == 3 && worker_type == WorkerType::NEXT_LEVEL && caps.kind == WorkerEndpointKind::LOCAL_MAILBOX) {
+            attrs << (start ? "ho=d" : "hf=c") << std::hex << getpid() << "." << run_id << "." << dispatch.task_slot
+                  << "." << dispatch.group_index << "." << dispatch.dispatch_id << std::dec << " ";
+        }
+    }
     attrs << "run_id=" << run_id << " task_slot=" << dispatch.task_slot << " group_index=" << dispatch.group_index
           << " worker_id=" << caps.worker_id << " dispatch_id=" << dispatch.dispatch_id
-          << " endpoint_kind=" << endpoint_kind_name(caps.kind)
-          << " prepare_only=" << static_cast<int>(dispatch.prepare_only) << " role=" << role;
+          << " prepare_only=" << static_cast<int>(dispatch.prepare_only);
+    if (phase == HostSpan::FrameSubmit) attrs << " endpoint_kind=" << endpoint_kind_name(caps.kind) << " role=worker";
     return attrs.str();
 }
 
@@ -901,10 +918,12 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
 #if SIMPLER_HOST_STRACE
     RunId trace_run = INVALID_RUN_ID;
     uint64_t trace_hash = 0;
+    WorkerType trace_type = WorkerType::NEXT_LEVEL;
     std::string trace_lease;
     if (trace_enabled) {
         trace_run = trace_run_id(ring_, d.task_slot);
         trace_hash = trace_callable_hash(ring_, d.task_slot);
+        if (task) trace_type = task->worker_type;
         trace_lease = trace_lease_attrs(ring_, d.task_slot);
     }
 #endif
@@ -946,7 +965,8 @@ WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expecte
     if (trace_enabled) {
         const int64_t trace_end_ns = simpler::host_trace::now_ns();
         const std::string trace_attrs =
-            trace_dispatch_attrs(trace_run, d, endpoint_->caps(), "scheduler") + trace_lease;
+            trace_dispatch_attrs(trace_run, d, endpoint_->caps(), simpler::host_trace::HostSpan::Dispatch, trace_type) +
+            trace_lease;
         simpler::host_trace::emit(
             simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::Dispatch), trace_run, trace_hash, 0,
             trace_start_ns, trace_end_ns - trace_start_ns, trace_attrs.c_str()
@@ -1384,7 +1404,11 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
     if (trace_enabled) {
         trace_run = trace_run_id(ring_, dispatch.task_slot);
         trace_hash = trace_callable_hash(ring_, dispatch.task_slot);
-        complete_attrs = trace_dispatch_attrs(trace_run, dispatch, endpoint_->caps(), "worker");
+        const auto *state = ring_->slot_state(dispatch.task_slot);
+        complete_attrs = trace_dispatch_attrs(
+            trace_run, dispatch, endpoint_->caps(), simpler::host_trace::HostSpan::Complete,
+            state ? state->worker_type : WorkerType::NEXT_LEVEL
+        );
     }
 #endif
     WorkerCompletion completion = progress.completion;
@@ -1494,7 +1518,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         frame_submit_trace.emplace(
             simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::FrameSubmit), state.run_id,
             trace_callable_hash(ring, dispatch.task_slot), 0,
-            trace_dispatch_attrs(state.run_id, dispatch, caps_, "worker")
+            trace_dispatch_attrs(state.run_id, dispatch, caps_, simpler::host_trace::HostSpan::FrameSubmit)
         );
     }
 #endif
@@ -2268,12 +2292,14 @@ void WorkerManager::stop() {
     sub_threads_.clear();
 }
 
-bool WorkerManager::progress() {
+bool WorkerManager::progress(bool *sub_progress) {
     bool changed = false;
     for (auto &worker : next_level_threads_)
         changed |= worker->progress();
+    bool sub_changed = false;
     for (auto &worker : sub_threads_)
-        worker->progress();
+        sub_changed |= worker->progress();
+    if (sub_progress) *sub_progress = sub_changed;
     return changed;
 }
 

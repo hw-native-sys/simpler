@@ -52,6 +52,12 @@ enum class HostSpan : size_t {
     GroupCheck,
     GroupStage,
     GroupDependencies,
+    TaskWait,
+    RootWait,
+    EndpointProgress,
+    Drain,
+    Commands,
+    DispatchPass,
     kCount,
 };
 
@@ -70,6 +76,12 @@ inline constexpr std::array<const char *, static_cast<size_t>(HostSpan::kCount)>
     ".group_check",
     ".group_stage",
     ".group_dependencies",
+    ".task_wait",
+    ".root_wait",
+    ".endpoint_progress",
+    ".drain",
+    ".commands",
+    ".dispatch_pass",
 };
 
 /// The bound level word. Defaults to `node`: L3 is the only level that has ever
@@ -135,6 +147,15 @@ inline void set_level_prefix(const char *word) {
 
 /// The level word currently bound, for a caller that must agree with it.
 inline const char *level_prefix() { return detail::level_word().c_str(); }
+
+/// The trace producer names both its own process and its next-level endpoints.
+inline int worker_level() {
+    const auto &word = detail::level_word();
+    if (word == "network3") return 6;
+    if (word == "network2") return 5;
+    if (word == "network1") return 4;
+    return 3;
+}
 
 /// Full dotted name for `which`, stable for the process's lifetime.
 inline const char *host_span_name(HostSpan which) {

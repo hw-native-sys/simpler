@@ -1109,6 +1109,15 @@ void Orchestrator::request_run_observation(RunState &run) {
 void Orchestrator::wait_run(RunId run_id) { wait_root(*get_run(run_id)); }
 
 void Orchestrator::wait_root(RunState &run) {
+#if SIMPLER_HOST_STRACE
+    std::optional<simpler::host_trace::SpanScope> wait_trace;
+    if (simpler::host_trace::enabled() && simpler_host_trace_detail_enabled()) {
+        wait_trace.emplace(
+            simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::RootWait), run.id, 0, 1,
+            "run_id=" + std::to_string(run.id)
+        );
+    }
+#endif
     std::exception_ptr error;
     {
         std::unique_lock<std::mutex> lk(run.completion_mu);
@@ -1145,6 +1154,15 @@ bool Orchestrator::wait_root_for(RunState &run, double timeout_seconds) {
 }
 
 bool Orchestrator::wait_root_since(RunState &run, std::chrono::steady_clock::time_point start, double timeout_seconds) {
+#if SIMPLER_HOST_STRACE
+    std::optional<simpler::host_trace::SpanScope> wait_trace;
+    if (timeout_seconds > 0 && simpler::host_trace::enabled() && simpler_host_trace_detail_enabled()) {
+        wait_trace.emplace(
+            simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::RootWait), run.id, 0, 1,
+            "run_id=" + std::to_string(run.id)
+        );
+    }
+#endif
     const auto deadline = start + std::chrono::duration<double>(timeout_seconds);
     std::exception_ptr error;
     {
@@ -1537,10 +1555,10 @@ void Orchestrator::release_run(RunId run_id) {
     }
     if (may_compact) compact_if_quiescent();
 #if SIMPLER_HOST_STRACE
-    if (terminal_ns != 0 && simpler::host_trace::enabled()) {
+    if (terminal_ns != 0 && simpler::host_trace::enabled() && simpler_host_trace_detail_enabled()) {
         std::ostringstream retire_attrs;
         retire_attrs << "run_id=" << run_id << " slot_id=" << lease.slot_id << " generation=" << lease.generation
-                     << " role=facade";
+                     << " role=facade ht=Retirement";
         simpler::host_trace::emit(
             simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::PostFenceRetirement), run_id, 0, 0,
             terminal_ns, simpler::host_trace::now_ns() - terminal_ns, retire_attrs.str().c_str()
