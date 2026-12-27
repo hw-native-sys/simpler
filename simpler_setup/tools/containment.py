@@ -118,11 +118,13 @@ class HostWindow:
     """One invocation's Host-side bracket around its device execution.
 
     ``phases`` holds the ``device_wall`` sub-phase spans as
-    ``name -> (ts_ns, dur_ns)`` on the device-phase timeline, whose zero is the
-    earliest sub-phase start (``DeviceRunnerBase::read_device_wall_ns``).
-    ``device_wall`` itself is emitted at ``ts = 0`` by convention. Containment
-    uses its duration and relative sub-phases, not its optional absolute cycle
-    attributes.
+    ``name -> (ts_ns, dur_ns)`` on the logged device-phase timeline. Current
+    onboard builds use the first Simpler AICPU callback entry as time zero.
+    Without a complete RunWall, the origin falls back to the earliest
+    complete phase. Simulation and older onboard builds use the earliest
+    sub-phase start.
+    ``device_wall`` itself is emitted at ``ts = 0`` in either case. Containment
+    uses its duration and the logged sub-phase offsets.
 
     ``identity`` is the dispatch the root ``chip.run`` span names, or ``None``
     for an invocation that carries none — a run outside the prepared-native
@@ -191,9 +193,8 @@ class Placement:
     def head_phase_ns(self):
         """The device-phase instant the placed block starts at.
 
-        Zero is the earliest logged sub-phase start. The placed block includes
-        that point even if its first captured record comes later; records
-        before that point extend the block to negative phase time.
+        The block includes the log's phase origin even if the first captured
+        record comes later. Earlier records extend it to negative phase time.
         """
         return min(0.0, self.lo_phase_ns)
 

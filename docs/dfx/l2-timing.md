@@ -43,6 +43,13 @@ Onboard `device_wall` includes the entry gate, AICPU initialization and
 completion cleanup. Platform launch and return overhead outside the Simpler
 callbacks is excluded.
 
+**Comparing traces.** Onboard builds before [#4055](https://github.com/hw-native-sys/simpler/pull/4055)
+used the same `device_wall` marker around `aicpu_execute` on admitted threads.
+They measured subphase offsets from the earliest subphase, as simulation
+still does. Current onboard offsets start at the first callback entry.
+Check the producing build and compare durations and inter-run gaps only
+across traces with matching boundaries and clock sources.
+
 For a finer per-stage breakdown of `device_wall` (preamble / SO-load /
 graph-build / post-orch) and of the host side (`bind` / `runner_run` /
 `validate`), see [host-trace.md](host-trace.md) and the device-phase mechanism in
