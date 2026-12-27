@@ -168,11 +168,8 @@ class Invocation:
     spans: list = field(default_factory=list)
 
     def root(self):
-        """The depth-0 span (chip.run), or None if absent."""
-        for s in self.spans:
-            if s.depth == 0:
-                return s
-        return None
+        """Find the logical Host Call regardless of physical scope depth or write order."""
+        return next((s for s in self.spans if s.name == "chip.run"), None)
 
     def by_name(self):
         m = {}
@@ -352,8 +349,8 @@ def external_producer(name):
 def invocation_spans(spans):
     """Return the spans the invocation-keyed views may consume.
 
-    The scheduler, direct submission and external spans have no invocation.
-    Grouping them by ``(pid, inv)`` would forge an invocation zero.
+    Scheduler, direct submission and external spans have no invocation.
+    Worker waits use the handle ID, which can collide with a native invocation.
 
     Everything else is kept, **including a name this parser does not recognize**.
     Dropping an unfamiliar family silently is how ``chip.prewarm.build`` once
@@ -362,7 +359,9 @@ def invocation_spans(spans):
     return [
         span
         for span in spans
-        if span.name != "chip.direct_submit" and span_family(span.name) not in ("node", "external")
+        if span.name != "chip.direct_submit"
+        and not span.name.startswith("worker.")
+        and span_family(span.name) not in ("node", "external")
     ]
 
 
@@ -375,6 +374,8 @@ def group_invocations(spans):
         if inv is None:
             inv = Invocation(pid=s.pid, inv=s.inv, hid=s.hid)
             groups[key] = inv
+        if s.name == "chip.run":
+            inv.hid = s.hid
         inv.spans.append(s)
     # Stable order: by pid then inv.
     return [groups[k] for k in sorted(groups)]
@@ -622,7 +623,7 @@ def print_tpot_table(buckets, label_for_hid=None, stream=sys.stdout):
         stage_durs: dict = defaultdict(list)
         for inv in invs:
             for name, span in inv.by_name().items():
-                if span.depth == 0:
+                if name == "chip.run":
                     continue
                 stage_durs[name].append(span.dur)
         for name in sorted(stage_durs, key=lambda n: (-len(stage_durs[n]), n)):

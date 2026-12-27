@@ -520,6 +520,7 @@ def test_invocation_views_ignore_host_swimlane_markers():
     mixed = old + list(
         parse_spans(
             [
+                _span_record(pid=61, tid=610, inv=3, name="worker.wait_result", ts=1_200, dur=40),
                 _span_record(
                     pid=61,
                     tid=611,
@@ -528,7 +529,7 @@ def test_invocation_views_ignore_host_swimlane_markers():
                     ts=900,
                     dur=20,
                     attrs="run_id=9 task_slot=4 group_index=0 worker_id=0 dispatch_id=1",
-                )
+                ),
             ]
         )
     )
@@ -755,6 +756,19 @@ def test_native_overlap_reads_identity_from_the_invocation_root():
 
     checks = assert_native_overlap(parse_spans(lines))
 
+    assert len(checks) == 1
+    assert (checks[0].predecessor.sequence, checks[0].successor.sequence) == (1, 2)
+
+
+def test_thread_scopes_do_not_shadow_the_host_call():
+    # The direct chip lane writes its physical scopes before the Host Call
+    # closes. Both start at depth zero, even on the same thread.
+    lines = []
+    for generation, start in [(1, 50), (2, 150)]:
+        lines.append(_record(7, generation, "chip.run.native_prepare", ts=start, dur=20))
+        lines.append(_record(7, generation, "chip.run.launch", ts=start + 30, dur=10))
+        lines += _run_records(generation=generation, prepare=(start, 20), device=(start + 50, 100), release=start + 150)
+    checks = assert_native_overlap(parse_spans(lines))
     assert len(checks) == 1
     assert (checks[0].predecessor.sequence, checks[0].successor.sequence) == (1, 2)
 
