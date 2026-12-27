@@ -96,7 +96,14 @@ public:
     uint64_t alloc(const std::vector<uint32_t> &shape, DataType dtype,
                    const CanonicalIdentity &identity);
 
-    // --- Internal lifecycle (invoked by Python Worker.submit/RunHandle) ---
+    // --- Internal lifecycle ---
+    std::shared_ptr<RunState> begin_root_task(
+        bool hold_activation, bool enqueue_before_success,
+        std::shared_ptr<CompletionCallbackThread> predecessor_callback);
+    void wait_root_accepted(RunState &run);
+    void wait_root(RunState &run);
+    bool wait_root_for(RunState &run, double timeout_seconds);
+    bool root_done(RunState &run) const;
     RunId begin_run();
     void close_run_submission(RunId run_id);
     void fail_run_submission(RunId run_id, std::exception_ptr error);
@@ -131,14 +138,19 @@ reclaiming the task slot. This allows the caller to observe the result before
 the orchestration function returns, including after the task's nested scope
 has closed. The run fence still reports failures and covers run-wide cleanup.
 
-Only the thread that submitted the task polls the native completion flag
-when it calls `TaskCompletion.wait()` without a timeout. Budget one logical
-CPU for this thread and allow the Scheduler to run concurrently.
+The submitting thread polls the native completion flag when it calls
+`TaskCompletion.wait()` without a timeout. At L3, this also applies to
+`RunHandle.wait()` and `result()` when the submitter owns the native wait.
+Budget one logical CPU for the polling thread and allow the Scheduler to
+run concurrently. On parent cancellation, the run waiter checks the
+cleanup outcome under the completion lock, even if cleanup failed before
+the Scheduler could publish a terminal run state.
+
 Other threads, including a later thread that reuses the submitter's ID,
-use a condition variable. So do timed waits and tasks for which the
-runtime could not store the submitter's identity. The Python binding
-releases the GIL during either wait. Both paths observe the same success
-or failure. This does not change `RunHandle.wait()`.
+use a condition variable. So do timed waits, run waits above L3, and
+waits when the runtime could not store the submitter's identity. The Python
+binding releases the GIL during either wait. Both paths observe the same
+success or failure.
 
 An unresolved success dependency on this or an earlier FIFO entry can
 require the submitting thread to return from the callback first. While
@@ -170,6 +182,12 @@ submission patterns use the same queue and run fence.
 Protect local storage through copyback and order conflicting accesses across
 ranks. A local device finishing its work cannot establish that a peer has
 finished reading its window.
+
+A `RunHandle` holds the native `ChipRun` at L2 or the root `RunState` at
+L3 and above. Each waiter holds its own reference through the native wait.
+The numeric run ID still identifies the submission for cancellation and
+resource cleanup. A resident callback can observe individual Groups
+through their `TaskCompletion` objects while the root remains open.
 
 `RunHandle.done` polls the matching native run fence. `wait(timeout)` supports
 bounded waits without cancelling or corrupting the run, and repeated waits
@@ -580,6 +598,14 @@ heap end offset and a release flag to that ring's `positions` deque.
 removes the released prefix and advances the ring's heap tail. Inner
 scopes can reclaim space independently of outer scopes on other rings.
 
+**Physical execution.** Each registered task contributes one to
+`RunState.pending_physical_tasks`. Its slot counts outstanding END events
+in `pending_ends`. A multi-member Group also records which members have
+reported END so a duplicate cannot release execution credit twice.
+Consumption settles any members skipped before launch. Only the last
+outstanding member removes the task's contribution. A closed submission
+can return execution credit before its result is ready.
+
 **Run completion and compaction.** Every committed slot increments
 `RunState.active_tasks`. The transition to `CONSUMED` decrements the
 owning run's count exactly once. The run fence requires closed submission
@@ -593,8 +619,9 @@ During an open, unsealed run the Scheduler can reclaim successful CONSUMED
 slots in batches. It schedules reclamation after the current traversal so
 no live callback can be walking their edges. Long-lived allocations and slow
 consumers can leave gaps. The Scheduler keeps intervals of retired IDs
-and compacts the remaining task and physical-end records together. A failed
-or cancelling run keeps the records needed for cleanup.
+and compacts `RunState.task_slots`. Member END records live in each slot
+until its retirement. A failed or cancelling run keeps the records needed
+for cleanup.
 
 A held `TaskCompletion` keeps the result after slot retirement, and an earlier
 successful handle remains a satisfied dependency within this run. A partial

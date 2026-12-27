@@ -151,6 +151,8 @@ private:
     void retire_consumed(TaskSlot slot);
     void retire_consumed(const RunState &run);
     RunId slot_run_id(TaskSlot slot) const;
+    // Only the last outstanding member returns the owning run's credit.
+    RunId end_task_member(TaskSlot slot, int32_t group_index);
 
     // One scope-layer heap ring. `MAX_RING_DEPTH` instances live side by
     // side; the slot table and `next_task_id_` remain global (parent-heap

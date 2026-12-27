@@ -471,6 +471,7 @@ inline void bind_worker(nb::module_ &m) {
         .def("set_active", &CompletionCallbackThread::set_active)
         .def_prop_ro("is_current", &CompletionCallbackThread::is_current);
 
+    nb::class_<RunState>(m, "_RootTask").def_ro("id", &RunState::id);
     nb::class_<TaskCompletion>(m, "TaskCompletion")
         .def(nb::new_([] {
             return std::make_shared<TaskCompletion>();
@@ -636,7 +637,7 @@ inline void bind_worker(nb::module_ &m) {
         .def_prop_ro("_admissible_depth", &Orchestrator::admissible_depth, "Current FIFO admission capacity.")
         .def_prop_ro("_active_run_id", &Orchestrator::active_run_id, "Current active run, or INVALID_RUN_ID.")
         .def(
-            "_begin_run", &Orchestrator::begin_run, nb::arg("hold_activation") = false,
+            "_begin_run", &Orchestrator::begin_root_task, nb::arg("hold_activation") = false,
             nb::arg("enqueue_before_success") = false, nb::arg("predecessor_callback") = nb::none(),
             nb::call_guard<nb::gil_scoped_release>()
         )
@@ -676,20 +677,20 @@ inline void bind_worker(nb::module_ &m) {
             "Close a run whose submission failed. A non-empty message becomes the run's first error."
         )
         .def(
-            "_wait_run", &Orchestrator::wait_run, nb::arg("run_id"), nb::call_guard<nb::gil_scoped_release>(),
+            "_wait_run", &Orchestrator::wait_root, nb::arg("task"), nb::call_guard<nb::gil_scoped_release>(),
             "Block until one run is terminal and raise only that run's error."
         )
         .def(
-            "_wait_run_accepted", &Orchestrator::wait_run_accepted, nb::arg("run_id"),
+            "_wait_run_accepted", &Orchestrator::wait_root_accepted, nb::arg("task"),
             nb::call_guard<nb::gil_scoped_release>(),
             "Block until every dispatch in one closed run has crossed its endpoint acceptance boundary."
         )
         .def("_run_accepted", &Orchestrator::run_accepted, nb::arg("run_id"))
         .def(
-            "_wait_run_for", &Orchestrator::wait_run_for, nb::arg("run_id"), nb::arg("timeout_seconds"),
+            "_wait_run_for", &Orchestrator::wait_root_for, nb::arg("task"), nb::arg("timeout_seconds"),
             nb::call_guard<nb::gil_scoped_release>(), "Wait up to timeout_seconds for one run to become terminal."
         )
-        .def("_run_done", &Orchestrator::run_done, nb::arg("run_id"))
+        .def("_run_done", &Orchestrator::root_done, nb::arg("task"))
         .def("_run_cancel_cleanup_failed", &Orchestrator::run_cancel_cleanup_failed, nb::arg("run_id"))
         .def("_run_l2_draining", &Orchestrator::run_l2_draining, nb::arg("run_id"))
         .def(

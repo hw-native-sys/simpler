@@ -1575,6 +1575,7 @@ class TestWorkerNativeChip:
             ),
             "_format_exc": worker_module._format_exc,
             "staged_runs": staged_runs,
+            "ordered": [a, b],
             "device_id": 0,
             "live_execution": False,
             "pending_activation": True,

@@ -95,7 +95,7 @@ def l3(monkeypatch):
         assert not hold_activation
         assert not enqueue_before_success
         assert predecessor_callback is None
-        return next(run_ids)
+        return SimpleNamespace(id=next(run_ids))
 
     native_orch._begin_run.side_effect = begin_run
     native_orch._wait_run_for.return_value = True
@@ -309,8 +309,8 @@ def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, succ
         else:
             harness.wait_state(1, worker_module._FRAME_STAGED)
 
-    def wait_for_failure(run_id):
-        entries = [i for i in (0, 1) if harness.run_id(i) == run_id]
+    def wait_for_failure(task):
+        entries = [i for i in (0, 1) if harness.run_id(i) == task.id]
         assert len(entries) == (1 if separate_runs else 2)
         for index in entries:
             harness.wait_state(index, worker_module._TASK_FAILED)

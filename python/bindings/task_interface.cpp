@@ -4911,7 +4911,28 @@ NB_MODULE(_task_interface, m) {
 
     nb::class_<ChipRun>(m, "_ChipRun")
         .def("done", &ChipRun::done)
-        .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
+        .def_static(
+            "_progress_mailbox",
+            [](nb::list requests) {
+                std::vector<ChipRun::MailboxItem> batch;
+                batch.reserve(nb::len(requests));
+                for (auto entry : requests) {
+                    const auto request = nb::cast<nb::tuple>(entry);
+                    if (nb::len(request) != 3) throw nb::value_error("expected (chip run, observe, launch published)");
+                    batch.push_back(
+                        {nb::cast<ChipRun>(request[0]), nb::cast<bool>(request[1]), nb::cast<bool>(request[2])}
+                    );
+                }
+                {
+                    nb::gil_scoped_release release;
+                    ChipRun::progress_mailbox(batch);
+                }
+                nb::list results;
+                for (const auto &item : batch)
+                    results.append(nb::make_tuple(item.native_prepared, item.launched, item.ended, item.terminal));
+                return results;
+            }
+        )
         .def("_prepare_front", &ChipRun::prepare_front)
         .def("activate", &ChipRun::activate)
         .def("_enqueue_held", &ChipRun::enqueue_held, nb::call_guard<nb::gil_scoped_release>())
@@ -4923,7 +4944,6 @@ NB_MODULE(_task_interface, m) {
         )
         .def("abandon", &ChipRun::abandon, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("launched", &ChipRun::launched)
-        .def_prop_ro("_execution_ended", &ChipRun::execution_ended)
         .def_prop_ro("_runtime_buffer_addr", &ChipRun::runtime_buffer_addr)
         .def_prop_ro("lane_poisoned", &ChipRun::lane_poisoned)
         .def_prop_ro("_owner_recovery_required", &ChipRun::owner_recovery_required)

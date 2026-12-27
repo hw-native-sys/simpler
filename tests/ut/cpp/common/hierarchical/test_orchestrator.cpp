@@ -17,6 +17,7 @@
 #include <cstring>
 #include <future>
 #include <new>
+#include <thread>
 #include <utility>
 #ifdef __linux__
 #include <sys/stat.h>
@@ -1736,6 +1737,82 @@ TEST_F(OrchestratorFixture, TimedWaitCanRetryAfterTimeout) {
     orch.release_run(run_id);
 }
 
+TEST_F(OrchestratorFixture, SubmitterPollsAndObserverBlocksUntilRunCompletion) {
+    using Point = OrchestratorTestPoint;
+    const auto slot = orch.submit_next_level(C(80), TaskArgs{}, cfg, 0).task_slot;
+    orch.close_run_submission(run_id);
+    EXPECT_FALSE(orch.wait_run_for(run_id, 0.0));
+
+    const auto submitter = std::this_thread::get_id();
+    std::promise<Point> observing, waiting;
+    orch.set_test_hook([&](Point point) {
+        if (point != Point::RUN_WAIT_POLL && point != Point::RUN_WAIT_BLOCK) return;
+        (std::this_thread::get_id() == submitter ? waiting : observing).set_value(point);
+    });
+    auto observer = std::async(std::launch::async, [&] {
+        orch.wait_run(run_id);
+    });
+    auto publisher = std::async(std::launch::async, [&] {
+        EXPECT_EQ(observing.get_future().get(), Point::RUN_WAIT_BLOCK);
+        EXPECT_EQ(waiting.get_future().get(), Point::RUN_WAIT_POLL);
+        EXPECT_TRUE(orch.run_observation_requested(run_id));
+        S(slot).state.store(TaskState::COMPLETED);
+        EXPECT_TRUE(orch.on_consumed(slot));
+    });
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    EXPECT_NO_THROW(observer.get());
+    publisher.get();
+    orch.set_test_hook({});
+    orch.release_run(run_id);
+}
+
+TEST(OrchestratorRunWait, HigherLevelSubmitterBlocks) {
+    using Point = OrchestratorTestPoint;
+    TensorMap tm;
+    Ring allocator;
+    Scope scope;
+    ReadyQueue sub;
+    NextLevelReadyQueues next;
+    Orchestrator orch(4);
+    allocator.init(1ULL << 20);
+    next.reset({0});
+    orch.init(&tm, &allocator, &scope, &sub, &next);
+    const auto run_id = orch.begin_run();
+    std::promise<Point> waiting;
+    orch.set_test_hook([&](Point point) {
+        if (point == Point::RUN_WAIT_POLL || point == Point::RUN_WAIT_BLOCK) waiting.set_value(point);
+    });
+    auto publisher = std::async(std::launch::async, [&] {
+        EXPECT_EQ(waiting.get_future().get(), Point::RUN_WAIT_BLOCK);
+        orch.close_run_submission(run_id);
+    });
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    publisher.get();
+    orch.set_test_hook({});
+    orch.release_run(run_id);
+    allocator.shutdown();
+}
+
+TEST_F(OrchestratorFixture, SubmitterWaitSurfacesAbandonedCancellationWithoutTerminalFence) {
+    using Point = OrchestratorTestPoint;
+    const auto slot = orch.submit_next_level(C(80), TaskArgs{}, cfg, 0).task_slot;
+    S(slot).state.store(TaskState::RUNNING);
+    orch.close_run_submission(run_id);
+    std::promise<Point> waiting;
+    orch.set_test_hook([&](Point point) {
+        if (point == Point::RUN_WAIT_POLL || point == Point::RUN_WAIT_BLOCK) waiting.set_value(point);
+    });
+    auto publisher = std::async(std::launch::async, [&] {
+        EXPECT_EQ(waiting.get_future().get(), Point::RUN_WAIT_POLL);
+        orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost endpoint")));
+    });
+    EXPECT_THROW(orch.wait_run(run_id), ParentCancelCleanupFailed);
+    publisher.get();
+    orch.set_test_hook({});
+    EXPECT_FALSE(orch.run_done(run_id));
+    EXPECT_THROW(orch.wait_run_for(run_id, 0.0), ParentCancelCleanupFailed);
+}
+
 TEST_F(OrchestratorFixture, OneTaskRunCompletesAfterConsumption) {
     auto result = orch.submit_next_level(C(80), single_tensor_args(0x8000, TensorArgType::OUTPUT), cfg, 0);
     EXPECT_EQ(S(result.task_slot).run_id, run_id);
@@ -2900,6 +2977,30 @@ TEST_F(OrchestratorFixture, PhysicalGroupCreditRequiresEachDistinctMember) {
     EXPECT_TRUE(orch.on_consumed(next.task_slot));
     orch.release_run(run_id);
     orch.release_run(successor);
+}
+
+TEST_F(OrchestratorFixture, ConsumingSkippedGroupMembersReturnsOnlyTheirOutstandingPhysicalCredit) {
+    auto failed = orch.submit_next_level_group(C(188), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1});
+    auto live = orch.submit_next_level_group(C(189), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1});
+    orch.close_run_submission(run_id);
+    orch.mark_task_ended(live.task_slot, 1);
+    orch.mark_task_ended(failed.task_slot, 0);
+    // Member 1 never launched. Consumption accounts for its missing END.
+    orch.report_task_error(failed.task_slot, "member failed");
+    S(failed.task_slot).state.store(TaskState::FAILED, std::memory_order_release);
+    ASSERT_TRUE(orch.on_consumed(failed.task_slot));
+    orch.mark_task_ended(failed.task_slot, 0);
+    orch.mark_task_ended(failed.task_slot, 1);
+    orch.mark_task_ended(live.task_slot, 1);
+    EXPECT_EQ(orch.active_run_id(), run_id);
+
+    orch.mark_task_ended(live.task_slot, 0);
+    EXPECT_EQ(orch.active_run_id(), INVALID_RUN_ID);
+    EXPECT_FALSE(orch.run_done(run_id));
+    S(live.task_slot).state.store(TaskState::COMPLETED, std::memory_order_release);
+    ASSERT_TRUE(orch.on_consumed(live.task_slot));
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
 }
 
 TEST_F(OrchestratorFixture, AnAlreadyEndedSuccessorRetiresWhenItsSlowPredecessorEnds) {

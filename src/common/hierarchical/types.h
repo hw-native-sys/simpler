@@ -197,6 +197,16 @@ private:
     std::map<TaskSlot, TaskSlot> ranges_;
 };
 
+// A submission can outlive its thread and the reuse of that thread's OS ID.
+class SubmitterThread {
+public:
+    void record() noexcept;
+    bool is_current() const noexcept;
+
+private:
+    uint64_t token_{0};
+};
+
 struct RunState {
     RunState(RunId run_id, PipelineSlotLease slot_lease) :
         id(run_id),
@@ -264,6 +274,7 @@ struct RunState {
     // Explicit observation is a run-lifetime demand, including tasks not yet
     // dispatched when the waiter arrives. Publication reads it once per entry.
     std::atomic<bool> observation_requested{false};
+    SubmitterThread submitter;  // Fixed before Run publication.
     std::atomic<bool> parent_cancel_requested{false};
     std::mutex cancel_sweep_mu;
     mutable std::mutex completion_mu;
@@ -283,11 +294,7 @@ struct RunState {
     bool lease_released{false};
     // Protected by completion_mu. Physical ends release execution admission;
     // semantic active_tasks and IO references remain until normal delivery.
-    struct PhysicalTask {
-        TaskSlot slot;
-        std::vector<uint8_t> ended_members;
-    };
-    std::vector<PhysicalTask> physical_tasks;
+    size_t pending_physical_tasks{0};
     // When this run reached a terminal phase. `node.post_fence_retirement`
     // measures from here to the end of release_run, the only work this process
     // does outside every other span.
@@ -519,7 +526,7 @@ private:
     mutable std::condition_variable ready_;
     std::weak_ptr<RunState> gated_run_;
     bool attached_{false};
-    uint64_t submitter_token_{0};
+    SubmitterThread submitter_;
     std::atomic<bool> done_{false};
     std::exception_ptr error_;
 };
@@ -564,6 +571,10 @@ struct TaskSubmission {
 struct TaskSlotState : TaskSubmission {
     std::atomic<TaskState> state{TaskState::FREE};
     PipelineSlotLease pipeline_lease{};
+    // After publication Ring::slots_mu_ protects physical END, including
+    // terminal-only endpoints and the fallback for unlaunched members.
+    size_t pending_ends{0};
+    std::vector<uint8_t> ended_members;  // Groups only.
     // The preceding Group on these chips. Only a real Device edge retains it.
     TaskSlot queued_after{INVALID_SLOT};
     // Scheduler only. At most one local FIFO successor can deliver its

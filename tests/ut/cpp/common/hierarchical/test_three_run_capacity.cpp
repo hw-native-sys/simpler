@@ -1429,8 +1429,7 @@ TEST(ThreeRunCapacityEndpointTest, GroupCapacityWaitsForEveryPhysicalMemberAndCl
                     return false;
             }
             std::lock_guard<std::mutex> lock(state->completion_mu);
-            return state->physical_tasks.size() == 1 &&
-                   state->physical_tasks[0].ended_members == std::vector<uint8_t>{1, 1};
+            return state->task_slots.size() == 1 && state->pending_physical_tasks == 0;
         }));
         EXPECT_EQ(orch.admissible_depth(), 1u);
         EXPECT_EQ(orch.active_run_id(), run);

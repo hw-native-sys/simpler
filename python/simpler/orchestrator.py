@@ -41,7 +41,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, cast
 
-from _task_interface import _CompletionCallbackThread, _group_host_sources, _GroupArgsExpander
+from _task_interface import _CompletionCallbackThread, _group_host_sources, _GroupArgsExpander, _RootTask
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from ._callable_args import bind_arguments
@@ -1421,8 +1421,8 @@ class Orchestrator:
         hold_activation: bool = False,
         enqueue_before_success: bool = False,
         predecessor_callback: _CompletionCallbackThread | None = None,
-    ) -> int:
-        return int(self._o._begin_run(hold_activation, enqueue_before_success, predecessor_callback))
+    ) -> _RootTask | None:
+        return self._o._begin_run(hold_activation, enqueue_before_success, predecessor_callback)
 
     def _resolve_held_run(self, run_id: int, success: bool) -> None:
         self._o._resolve_held_run(run_id, success)
@@ -1467,20 +1467,27 @@ class Orchestrator:
     def _fail_run_submission(self, run_id: int, message: str = "") -> None:
         self._o._fail_run_submission(run_id, message)
 
-    def _wait_run(self, run_id: int) -> None:
-        self._o._wait_run(run_id)
+    def _wait_run(self, task: _RootTask) -> None:
+        try:
+            self._o._wait_run(task)
+        finally:
+            # The handle can cache a native error and its traceback.
+            del task
 
-    def _wait_run_accepted(self, run_id: int) -> None:
-        self._o._wait_run_accepted(run_id)
+    def _wait_run_accepted(self, task: _RootTask) -> None:
+        self._o._wait_run_accepted(task)
 
     def _run_accepted(self, run_id: int) -> bool:
         return bool(self._o._run_accepted(run_id))
 
-    def _wait_run_for(self, run_id: int, timeout_seconds: float) -> bool:
-        return bool(self._o._wait_run_for(run_id, timeout_seconds))
+    def _wait_run_for(self, task: _RootTask, timeout_seconds: float) -> bool:
+        try:
+            return bool(self._o._wait_run_for(task, timeout_seconds))
+        finally:
+            del task
 
-    def _run_done(self, run_id: int) -> bool:
-        return bool(self._o._run_done(run_id) or self._run_cancel_cleanup_failed(run_id))
+    def _run_done(self, task: _RootTask) -> bool:
+        return bool(self._o._run_done(task))
 
     def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
         return bool(self._o._run_cancel_cleanup_failed(run_id))

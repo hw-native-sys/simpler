@@ -35,21 +35,28 @@ def observer(monkeypatch):
         buffers={key: SimpleNamespace(identity=key) for key in buffers}, domain_rank=0, device_ctx=7
     )
 
+    class Task:
+        launched = True
+
+        def __init__(self, slot):
+            self.slot = slot
+
+    tasks = {}
+
     class Executor:
         _global_node_domains = {0: SimpleNamespace(contexts=[context])}
         _child_prov_lock = nullcontext()
         _child_alloc = {key: SimpleNamespace(base=ctypes.addressof(value)) for key, value in buffers.items()}
         _chip_worker = SimpleNamespace(copy_to=ctypes.memmove, copy_from=ctypes.memmove)
 
-        def _chip_run_for(self, run_id):
-            return SimpleNamespace(launched=True)
-
         def _submit_cancellable_l2(self, target, args, config):
-            return SimpleNamespace(_run_id=args[1] - 1), None
+            slot = args[1] - 1
+            tasks[slot] = Task(slot)
+            return SimpleNamespace(_run_id=slot, _completion=tasks[slot]), None
 
-        def _wait_run_handle(self, run_id, timeout):
-            waits.append(run_id)
-            return run_id in complete
+        def _wait_run_handle(self, task, timeout):
+            waits.append(task.slot)
+            return task.slot in complete
 
     monkeypatch.setattr(gate, "Worker", Executor)
     gate.install()
@@ -77,7 +84,7 @@ def observer(monkeypatch):
 
         yield SimpleNamespace(
             submit=submit,
-            wait=worker._wait_run_handle,
+            wait=lambda slot, timeout: worker._wait_run_handle(tasks[slot], timeout),
             waits=waits,
             gates=gates,
             order=words,

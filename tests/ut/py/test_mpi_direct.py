@@ -1275,7 +1275,7 @@ def test_rejected_next_level_submission_releases_only_unused_host_buffers(groupe
         owner, _, foreign = _read_only_import(other, peer)
         target = worker.register("app:dispatch", kind="orch", level=3)
         worker._orch = Orchestrator(native, worker=worker)
-        native._begin_run.return_value = 1
+        native._begin_run.return_value = SimpleNamespace(id=1)
         active = worker.create_buffer(8)
         unused = worker.create_buffer(8)
 

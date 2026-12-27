@@ -122,10 +122,10 @@ void check_cancel_cleanup(const RunState &run) {
 }
 }  // namespace
 
-bool Orchestrator::acceptance_ready(const std::shared_ptr<RunState> &run) {
-    check_cancel_cleanup(*run);
-    return run->submission_closed && (run->pending_accepts.load(std::memory_order_acquire) == 0 ||
-                                      is_terminal(run->phase.load(std::memory_order_acquire)));
+bool Orchestrator::acceptance_ready(const RunState &run) {
+    check_cancel_cleanup(run);
+    return run.submission_closed && (run.pending_accepts.load(std::memory_order_acquire) == 0 ||
+                                     is_terminal(run.phase.load(std::memory_order_acquire)));
 }
 
 std::shared_ptr<RunState> Orchestrator::find_run(RunId run_id) const {
@@ -334,9 +334,16 @@ void Orchestrator::set_comm_execution_fence(uint64_t allocation_id, bool enabled
 RunId Orchestrator::begin_run(
     bool hold_activation, bool enqueue_before_success, std::shared_ptr<CompletionCallbackThread> predecessor_callback
 ) {
+    const auto run = begin_root_task(hold_activation, enqueue_before_success, std::move(predecessor_callback));
+    return run ? run->id : INVALID_RUN_ID;
+}
+
+std::shared_ptr<RunState> Orchestrator::begin_root_task(
+    bool hold_activation, bool enqueue_before_success, std::shared_ptr<CompletionCallbackThread> predecessor_callback
+) {
     if (enqueue_before_success && !hold_activation)
         throw std::invalid_argument("held enqueue requires an external complete-success activation fence");
-    RunId run_id = INVALID_RUN_ID;
+    std::shared_ptr<RunState> run;
     {
         std::unique_lock<std::mutex> lk(runs_mu_);
         if (building_run_id_ != INVALID_RUN_ID) {
@@ -362,7 +369,7 @@ RunId Orchestrator::begin_run(
         if (cancel_cleanup_failed_) throw ParentCancelCleanupFailed("parent cancellation cleanup failed; close worker");
         // The caller can run the predecessor's outer callback only outside
         // its submit lock. No run identity or lease exists until admission.
-        if (run_fifo_.size() >= admission_depth_) return INVALID_RUN_ID;
+        if (run_fifo_.size() >= admission_depth_) return nullptr;
         // The pre-wait check was evaluated before the wait released the mutex,
         // so several callers can pass it and wake to find a builder published.
         if (building_run_id_ != INVALID_RUN_ID) {
@@ -371,12 +378,13 @@ RunId Orchestrator::begin_run(
         if (next_run_id_ == INVALID_RUN_ID || next_run_id_ == std::numeric_limits<RunId>::max()) {
             throw std::overflow_error("Orchestrator::begin_run: run id space exhausted");
         }
-        run_id = next_run_id_++;
+        const RunId run_id = next_run_id_++;
         bool map_published = false;
         bool fifo_published = false;
         try {
             // Generation zero is the reserved "no slot held" lease encoding.
-            auto run = std::make_shared<RunState>(run_id, PipelineSlotLease{});
+            run = std::make_shared<RunState>(run_id, PipelineSlotLease{});
+            if (level_ == 3) run->submitter.record();
             run->activation_held = hold_activation;
             run->predecessor_callback = std::move(predecessor_callback);
             run->enqueue_before_success = enqueue_before_success;
@@ -406,7 +414,7 @@ RunId Orchestrator::begin_run(
     // wait for L2 communication before returning. Independent successors
     // require closed graphs before their targets can be compared.
     activate_fifo_head();
-    return run_id;
+    return run;
 }
 
 void Orchestrator::configure_pipeline_depth(uint32_t granted_sets) {
@@ -883,9 +891,12 @@ void Orchestrator::wait_run_accepted(RunId run_id) {
     // A released run is past acceptance by definition, so a waiter that raced
     // the run's completion returns instead of throwing.
     auto run = find_run(run_id);
-    if (run == nullptr) return;
-    std::unique_lock<std::mutex> lk(run->completion_mu);
-    run->completion_cv.wait(lk, [&run] {
+    if (run) wait_root_accepted(*run);
+}
+
+void Orchestrator::wait_root_accepted(RunState &run) {
+    std::unique_lock<std::mutex> lk(run.completion_mu);
+    run.completion_cv.wait(lk, [&run] {
         return acceptance_ready(run);
     });
 }
@@ -893,55 +904,79 @@ void Orchestrator::wait_run_accepted(RunId run_id) {
 bool Orchestrator::run_accepted(RunId run_id) const {
     auto run = get_run(run_id);
     std::lock_guard<std::mutex> lk(run->completion_mu);
-    return acceptance_ready(run);
+    return acceptance_ready(*run);
 }
 
-void Orchestrator::request_run_observation(const std::shared_ptr<RunState> &run) {
-    if (run->observation_requested.exchange(true, std::memory_order_acq_rel)) return;
+void Orchestrator::request_run_observation(RunState &run) {
+    if (run.observation_requested.exchange(true, std::memory_order_acq_rel)) return;
     if (manager_ == nullptr) return;
-    manager_->request_observation(run->id);
+    manager_->request_observation(run.id);
     if (ready_notify_cb_) ready_notify_cb_();
 }
 
-void Orchestrator::wait_run(RunId run_id) {
-    auto run = get_run(run_id);
+void Orchestrator::wait_run(RunId run_id) { wait_root(*get_run(run_id)); }
+
+void Orchestrator::wait_root(RunState &run) {
     std::exception_ptr error;
     {
-        std::unique_lock<std::mutex> lk(run->completion_mu);
-        if (!is_terminal(run->phase.load(std::memory_order_acquire))) {
+        std::unique_lock<std::mutex> lk(run.completion_mu);
+        if (!is_terminal(run.phase.load(std::memory_order_acquire))) {
             lk.unlock();
             request_run_observation(run);
+            if (run.submitter.is_current()) {
+                if (test_hook_) test_hook_(OrchestratorTestPoint::RUN_WAIT_POLL);
+                // Cancellation can leave the run nonterminal. The locked
+                // predicate below checks the outcome of cancellation cleanup.
+                while (!is_terminal(run.phase.load(std::memory_order_acquire)) &&
+                       !run.parent_cancel_requested.load(std::memory_order_acquire)) {}
+            } else if (test_hook_) {
+                test_hook_(OrchestratorTestPoint::RUN_WAIT_BLOCK);
+            }
             lk.lock();
         }
-        run->completion_cv.wait(lk, [&run] {
-            check_cancel_cleanup(*run);
-            return is_terminal(run->phase.load(std::memory_order_acquire));
+        run.completion_cv.wait(lk, [&run] {
+            check_cancel_cleanup(run);
+            return is_terminal(run.phase.load(std::memory_order_acquire));
         });
-        error = run->first_error;
+        error = run.first_error;
     }
     if (error) std::rethrow_exception(error);
 }
 
 bool Orchestrator::wait_run_for(RunId run_id, double timeout_seconds) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout_seconds);
-    auto run = get_run(run_id);
+    const auto start = std::chrono::steady_clock::now();
+    return wait_root_since(*get_run(run_id), start, timeout_seconds);
+}
+
+bool Orchestrator::wait_root_for(RunState &run, double timeout_seconds) {
+    return wait_root_since(run, std::chrono::steady_clock::now(), timeout_seconds);
+}
+
+bool Orchestrator::wait_root_since(RunState &run, std::chrono::steady_clock::time_point start, double timeout_seconds) {
+    const auto deadline = start + std::chrono::duration<double>(timeout_seconds);
     std::exception_ptr error;
     {
-        std::unique_lock<std::mutex> lk(run->completion_mu);
-        if (!is_terminal(run->phase.load(std::memory_order_acquire)) && std::chrono::steady_clock::now() < deadline) {
+        std::unique_lock<std::mutex> lk(run.completion_mu);
+        if (!is_terminal(run.phase.load(std::memory_order_acquire)) && std::chrono::steady_clock::now() < deadline) {
             lk.unlock();
             request_run_observation(run);
             lk.lock();
         }
-        if (!run->completion_cv.wait_until(lk, deadline, [&run] {
-                check_cancel_cleanup(*run);
-                return is_terminal(run->phase.load(std::memory_order_acquire));
+        if (!run.completion_cv.wait_until(lk, deadline, [&run] {
+                check_cancel_cleanup(run);
+                return is_terminal(run.phase.load(std::memory_order_acquire));
             }))
             return false;
-        error = run->first_error;
+        error = run.first_error;
     }
     if (error) std::rethrow_exception(error);
     return true;
+}
+
+bool Orchestrator::root_done(RunState &run) const {
+    if (is_terminal(run.phase.load(std::memory_order_acquire))) return true;
+    std::lock_guard<std::mutex> lk(run.completion_mu);
+    return run.cancel_cleanup_failed;
 }
 
 bool Orchestrator::run_done(RunId run_id) const {
@@ -1347,21 +1382,18 @@ void Orchestrator::reclaim_consumed(RunState &run) {
                 // Keep the node and finish compacting any previous holes.
             }
         }
-        if (keep != i) {
-            run.task_slots[keep] = id;
-            run.physical_tasks[keep] = std::move(run.physical_tasks[i]);
-        }
-        ++keep;
+        run.task_slots[keep++] = id;
     }
     run.task_slots.resize(keep);
-    run.physical_tasks.resize(keep);
     run.consumed_count = 0;
     run.native_resources_complete = false;
     run.tensor_resources.clear();
 }
 
 void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members) {
-    TaskSlotState *state = allocator_->slot_state(slot);
+    auto &state = slot_state(slot);
+    if (members > 1) state.ended_members.assign(members, 0);
+    state.pending_ends = members;
     std::lock_guard<std::mutex> lk(run->completion_mu);
     if (run->parent_cancel_requested.load(std::memory_order_relaxed)) {
         check_cancel_cleanup(*run);
@@ -1370,15 +1402,12 @@ void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskS
     // Registration and the identity stamp are one step, paired with the
     // publication in `acquire_lease_locked`: whichever of the two runs second
     // sees the other's effect.
-    if (state != nullptr) state->pipeline_lease = run->lease;
-    // Allocate both ledgers before publishing ownership. END/terminal progress
-    // only sets existing member bytes, including under allocation pressure.
-    RunState::PhysicalTask physical{slot, std::vector<uint8_t>(members, 0)};
-    run->task_slots.reserve(run->task_slots.size() + 1);
-    run->physical_tasks.reserve(run->physical_tasks.size() + 1);
+    state.pipeline_lease = run->lease;
+    // The task_slots append must not allocate after issued.insert succeeds.
+    if (run->task_slots.size() == run->task_slots.capacity()) run->task_slots.reserve(2 * run->task_slots.size() + 1);
     run->issued.insert(slot);
-    run->physical_tasks.push_back(std::move(physical));
     run->task_slots.push_back(slot);
+    ++run->pending_physical_tasks;
     run->active_tasks.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1550,18 +1579,10 @@ void Orchestrator::report_task_error(TaskSlot slot, const std::string &message) 
     record_run_error(task.run_id, std::make_exception_ptr(std::runtime_error(message)));
 }
 
-bool Orchestrator::execution_ended_locked(const RunState &run) {
-    if (!run.submission_closed) return false;
-    for (const auto &task : run.physical_tasks)
-        for (uint8_t ended : task.ended_members)
-            if (!ended) return false;
-    return true;
-}
-
 void Orchestrator::retire_execution_if_ready(const std::shared_ptr<RunState> &run) {
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
-        if (!execution_ended_locked(*run)) return;
+        if (!run->submission_closed || run->pending_physical_tasks) return;
         const auto phase = run->phase.load(std::memory_order_acquire);
         if (phase != RunPhase::EXECUTING && !run->submission_failed) return;
     }
@@ -1569,24 +1590,13 @@ void Orchestrator::retire_execution_if_ready(const std::shared_ptr<RunState> &ru
 }
 
 void Orchestrator::mark_task_ended(TaskSlot slot, int32_t group_index) {
-    auto run = find_run(allocator_->slot_run_id(slot));
+    const auto run_id = allocator_->end_task_member(slot, group_index);
+    if (run_id == INVALID_RUN_ID) return;
+    auto run = find_run(run_id);
     if (run == nullptr) return;
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
-        auto physical = std::lower_bound(
-            run->physical_tasks.begin(), run->physical_tasks.end(), slot, [](const auto &entry, TaskSlot id) {
-                return entry.slot < id;
-            }
-        );
-        if (physical == run->physical_tasks.end() || physical->slot != slot) return;
-        if (group_index < 0) {
-            // Existing semantic consumption also covers cancelled unsubmitted
-            // tasks and skipped group members; it does not imply early END.
-            std::fill(physical->ended_members.begin(), physical->ended_members.end(), 1);
-        } else {
-            if (static_cast<size_t>(group_index) >= physical->ended_members.size()) return;
-            physical->ended_members[static_cast<size_t>(group_index)] = 1;
-        }
+        if (--run->pending_physical_tasks || !run->submission_closed) return;
     }
     retire_execution_if_ready(run);
 }
@@ -1994,7 +2004,7 @@ SubmitResult Orchestrator::build_task_slot(
     std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
     const LocalGroupTemplate *group_template
 ) {
-    if (completion) request_run_observation(run);
+    if (completion) request_run_observation(*run);
     const Inputs inputs{args_list, group_template};
     const size_t count = inputs.size();
 #if SIMPLER_HOST_STRACE
@@ -2287,7 +2297,7 @@ void Orchestrator::register_dependencies(
     } else {
         // A staged successor can suppress idle result delivery while it waits
         // for this run to advance. Only COMPLETED releases this task's fanin.
-        request_run_observation(run);
+        request_run_observation(*run);
     }
 }
 
@@ -2827,7 +2837,7 @@ RunId Orchestrator::wait_any_run(const std::vector<RunId> &run_ids, double timeo
     // endpoint callout must not invert runs_mu_ with its progress locks.
     lk.unlock();
     for (const auto &run : selected) {
-        if (!is_terminal(run->phase.load(std::memory_order_acquire))) request_run_observation(run);
+        if (!is_terminal(run->phase.load(std::memory_order_acquire))) request_run_observation(*run);
     }
     lk.lock();
     auto ready = [&] {

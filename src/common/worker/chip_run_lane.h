@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <functional>
 #include <utility>
+#include <vector>
 
 #include "../task_interface/call_config.h"
 #include "../task_interface/task_args.h"
@@ -61,6 +62,11 @@ public:
     using Deadline = Clock::time_point;
 
     ChipRun() = default;
+
+    struct MailboxItem;
+    // One child supplies its in-flight submissions in dispatch order. A pass
+    // polls a given executing head at most once and snapshots every member.
+    static void progress_mailbox(std::vector<MailboxItem> &batch);
 
     bool done();
     // Local mailbox owner: poll the executing prefix under a sticky completion
@@ -112,6 +118,16 @@ private:
 
     std::shared_ptr<ChipRunLaneState> lane_;
     std::shared_ptr<ChipRunState> run_;
+};
+
+struct ChipRun::MailboxItem {
+    ChipRun handle;
+    bool observation_requested;
+    bool launch_published;
+    bool native_prepared{false};
+    bool launched{false};
+    bool ended{false};
+    bool terminal{false};
 };
 
 class ChipRunLane {

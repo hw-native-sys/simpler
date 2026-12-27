@@ -279,6 +279,26 @@ RunId Ring::slot_run_id(TaskSlot slot) const {
     return it == slot_states_.end() ? INVALID_RUN_ID : it->second.run_id;
 }
 
+RunId Ring::end_task_member(TaskSlot slot, int32_t group_index) {
+    std::lock_guard<std::mutex> slk(slots_mu_);
+    auto it = slot_states_.find(slot);
+    if (it == slot_states_.end() || !it->second.pending_ends) return INVALID_RUN_ID;
+    auto &task = it->second;
+    if (group_index < 0) {
+        // Consumption covers skipped members that will never report END.
+        task.pending_ends = 0;
+    } else if (task.ended_members.empty()) {
+        if (group_index != 0) return INVALID_RUN_ID;
+        task.pending_ends = 0;
+    } else {
+        const auto index = static_cast<size_t>(group_index);
+        if (index >= task.ended_members.size() || task.ended_members[index]) return INVALID_RUN_ID;
+        task.ended_members[index] = 1;
+        if (--task.pending_ends) return INVALID_RUN_ID;
+    }
+    return task.run_id;
+}
+
 void Ring::retire_consumed(TaskSlot slot) {
     std::lock_guard<std::mutex> slk(slots_mu_);
     slot_states_.erase(slot);

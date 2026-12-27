@@ -175,7 +175,7 @@ def _run(arch, runtime, device, borrowed):
             # real borrowed native runs to its shared Python completion path.
             run_id = invocation + 1
             handle_owner._chip_runs[run_id] = run
-            python_runs.append(RunHandle(handle_owner, run_id, (args,)))
+            python_runs.append(RunHandle(handle_owner, run_id, (args,), completion=run))
             assert (
                 lib.aclrtMemcpyAsync(ctypes.addressof(current_host[2]), nbytes, current_device[2], nbytes, 2, stream)
                 == 0

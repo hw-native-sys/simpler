@@ -101,6 +101,22 @@ def chip(monkeypatch, request):
         pass
 
 
+def test_l2_handle_observes_its_native_task_directly(chip, monkeypatch):
+    handle = chip.worker.submit(chip.callable)
+    monkeypatch.setattr(chip.worker, "_chip_run_for", lambda _: pytest.fail("unexpected chip lookup"))
+    assert handle._completion is chip.runs[0]
+    assert not handle.done
+    chip.state.completes = False
+    with pytest.raises(TimeoutError):
+        handle.wait(0)
+    assert handle._completion is chip.runs[0]
+    chip.state.completes = True
+    handle.wait()
+    assert handle._completion is None
+    assert handle.done
+    assert chip.runs[0].wait_count == 2
+
+
 def test_close_drains_unwaited_l2_run_before_workspace_teardown(chip):
     handle = chip.worker.submit(chip.callable)
     assert chip.live and chip.runs[0].wait_count == 0
