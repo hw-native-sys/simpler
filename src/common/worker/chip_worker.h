@@ -1084,6 +1084,8 @@ private:
         bool result_observed{false};
         bool permits_prepared_successor{false};
 
+        const char *phase_name() const noexcept;
+
         bool idle_for_teardown() const noexcept {
             return phase != NativeRunPhase::PREPARING && !op_in_flight && !finalize_reserved;
         }

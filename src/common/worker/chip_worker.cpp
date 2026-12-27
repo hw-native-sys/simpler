@@ -1419,6 +1419,28 @@ uint64_t ChipWorker::append_joined_comm_spans(std::vector<CallerDeviceSpan> &spa
     return generation;
 }
 
+const char *ChipWorker::NativeRunEntry::phase_name() const noexcept {
+    switch (phase) {
+    case NativeRunPhase::PREPARING:
+        return "PREPARING";
+    case NativeRunPhase::PREPARED:
+        return "PREPARED";
+    case NativeRunPhase::ENQUEUED_HELD:
+        return "ENQUEUED_HELD";
+    case NativeRunPhase::LAUNCHED:
+        return "LAUNCHED";
+    case NativeRunPhase::REAPED:
+        return "REAPED";
+    case NativeRunPhase::CALLER_SUBMITTED:
+        return "CALLER_SUBMITTED";
+    case NativeRunPhase::ISOLATED:
+        return "ISOLATED";
+    case NativeRunPhase::RETIRED:
+        return "RETIRED";
+    }
+    return "UNKNOWN";
+}
+
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     int32_t callable_id, std::shared_ptr<const NativeCallArguments> call, const CallConfig &config,
     PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
@@ -1491,10 +1513,14 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
                 (entry.phase == NativeRunPhase::LAUNCHED || entry.phase == NativeRunPhase::ENQUEUED_HELD ||
                  entry.phase == NativeRunPhase::REAPED);
             if (!eager_peer) {
-                throw RunPreparationRefused(
-                    "prepare_native_run requires an active predecessor before staging a successor " +
-                    format_native_run_identity(run)
-                );
+                // The mailbox can truncate the tail of the error after the child process prefix.
+                std::ostringstream message;
+                message << "prepare run_id=" << run_id << " dispatch_id=" << dispatch_id
+                        << " phase=" << prepared->phase_name() << " blocked by run_id=" << entry.run_id
+                        << " dispatch_id=" << entry.dispatch_id << " phase=" << entry.phase_name()
+                        << " (request slot=" << slot_id << " generation=" << lease.generation
+                        << ", peer slot=" << entry.slot_id << " generation=" << entry.generation << ")";
+                throw RunPreparationRefused(message.str());
             }
         }
         // Every run already here holds a live claim, checked above, so the only remaining

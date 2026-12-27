@@ -305,8 +305,14 @@ required to join. If the check fails the successor keeps its FIFO place.
 Shutdown, stale activation and pre-launch errors require cleanup of
 unlaunched native tokens exactly once.
 
-The local chip child orders the staged entries by dispatch ID once per
-pass. `ChipRun::progress_mailbox` advances the executing head under the
+The local chip child reads both request frame states before returning
+either frame. If only frame 1 appears ready, the child reads frame 0
+again. The parent may have published an earlier dispatch to frame 0
+between the two reads. The child copies only the requests selected by
+this scan and submits them in dispatch ID order. The parent can reuse
+each frame as soon as the child acknowledges the copy.
+
+`ChipRun::progress_mailbox` advances the executing head under the
 lane lock. It proceeds to the next head only when the previous one leaves
 the execution queue. It returns preparation, launch, END and terminal
 status for each entry. The child publishes launch before END even for
