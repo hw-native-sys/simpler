@@ -49,6 +49,8 @@
 // simpler_aicpu_register_callable is NOT declared/forwarded here: it is
 // exported directly by the TMARB runtime (host_build_graph does not export it).
 extern "C" int aicpu_execute(Runtime *arg);
+void aicpu_prepare_calendar_launch(Runtime *runtime);
+void aicpu_finish_rejected_calendar_launch(Runtime *runtime, bool cores_retired);
 
 extern "C" __attribute__((visibility("default"))) int simpler_aicpu_query_topology(void *arg) {
     if (arg == nullptr) return -1;
@@ -80,7 +82,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_query_topolo
  * @param arg Pointer to the front-less KernelArgs payload (runtime_args @ 0)
  * @return 0 on success, non-zero on error
  */
-static void bind_platform_task(KernelArgs *k_args) {
+static void bind_platform_task(const KernelArgs *k_args) {
     // Per-device invariants (log config, orch device id) were latched once by
     // simpler_aicpu_init at worker init. Profiling enable bits live on
     // KernelArgs::enable_profiling_flag now (no longer mirrored into
@@ -138,13 +140,24 @@ static int execute_platform_task(Runtime *runtime, const PlatformEntryArgs &entr
     return rc;
 }
 
+template <class Descriptor>
+static bool has_packet_calendar(const Descriptor &desc) {
+    if constexpr (sizeof(Descriptor) == RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
+        return desc.scheduler_bootstrap.packet_calendar_offset != 0;
+    }
+    return false;
+}
+
 // The entry gate calls this once, before any scheduler can dispatch a task.
 struct PlatformEntry {
     NativeInvocationEntry &invocation;
     const KernelArgs &args;
+    Runtime *runtime;
 
     static int32_t initialize(void *context) {
         const auto &entry = *static_cast<const PlatformEntry *>(context);
+        // All platform bindings are shared across this invocation.
+        bind_platform_task(&entry.args);
         // One writer per invocation, including each replay. A5 is coherent and
         // the affinity gate releases all readers after this initializer.
         const uint64_t base = entry.args.device_wall_data_base;
@@ -154,7 +167,15 @@ struct PlatformEntry {
         set_platform_phase_base(base);
         const int rc = NativeInvocationEntry::initialize(&entry.invocation);
         if (rc != 0) return rc;
-        return bind_core_swimlane_execution(entry.args.core_swimlane_execution_control);
+        const int32_t bind_rc = bind_core_swimlane_execution(entry.args.core_swimlane_execution_control);
+        if (bind_rc != 0) return bind_rc;
+        if constexpr (sizeof(DeviceRuntimeLaunchDesc) == RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
+            const int32_t active = entry.runtime->get_aicpu_allowed_cpu_count();
+            if (entry.invocation.restored_image && has_packet_calendar(entry.runtime->dev) && active > 0 &&
+                active <= entry.invocation.callbacks)
+                aicpu_prepare_calendar_launch(entry.runtime);
+        }
+        return 0;
     }
 };
 
@@ -174,7 +195,6 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         runtime = runtime_view.control_for_rejection();
         if (runtime == nullptr) return -1;
     }
-    bind_platform_task(args);
     NativeInvocationEntry invocation{
         runtime->get_aicpu_launch_count(),
         args->run_result_data_base,
@@ -193,10 +213,12 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         configure_dfx_execution_aicpu,
         aicpu_finish_dfx_execution
     };
-    PlatformEntry platform_entry{invocation, *args};
+    PlatformEntry platform_entry{invocation, *args, runtime};
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
-        AicpuEntryGateInitializer{PlatformEntry::initialize, &platform_entry}
+        AicpuEntryGateInitializer{
+            PlatformEntry::initialize, &platform_entry, has_packet_calendar(runtime->dev), invocation.preflight_status
+        }
     );
     const int status = invocation.complete(
         entry,
@@ -204,7 +226,10 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
             return execute_platform_task(runtime, runtime_view.entry_args(), wall_base);
         },
         [runtime, args] {
-            (void)abort_aicore_startup(runtime, args->regs);
+            const int32_t rc = abort_aicore_startup(runtime, args->regs);
+            if constexpr (sizeof(DeviceRuntimeLaunchDesc) == RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
+                if (has_packet_calendar(runtime->dev)) aicpu_finish_rejected_calendar_launch(runtime, rc == 0);
+            }
         },
         [] {
             return platform_aicpu_affinity_bind_thread(nullptr);

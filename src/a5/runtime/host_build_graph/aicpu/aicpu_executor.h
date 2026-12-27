@@ -125,6 +125,7 @@ struct AicpuExecutor {
     // Configure the discovered cores and publish READY, between the handshake
     // and register release. Leader only.
     int32_t post_handshake_init(Runtime *runtime);
+    void prepare_calendar_launch(Runtime *runtime, bool at_entry);
     void try_initialize_counters(Runtime *runtime);
     bool early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_t nthreads);
     void flush_early_graph_timing(Runtime *runtime, int32_t tidx);

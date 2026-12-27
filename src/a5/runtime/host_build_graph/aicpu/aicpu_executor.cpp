@@ -281,8 +281,9 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     (void)percounter_report_graph_prepare_error(progress, header);
 }
 
-// RTS has already relocated ordinary vectors. Only Graph shells, ArgsDump
-// references and packets beyond the RTS table limit need device binding.
+// RTS has already relocated ordinary vectors. Relocated Graph shells bind on
+// their materialization owner; ArgsDump references and launches beyond the RTS
+// table limit still bind eagerly before START.
 static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::PercounterControl *control) {
     using namespace simpler::percounter;
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
@@ -302,7 +303,7 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
         count > (bytes - sizeof(*header)) / sizeof(*tasks) ||
         control->graph_storage_address != reinterpret_cast<uint64_t>(header + 1))
         return false;
-    if (relocated && !control->graph_invocation_count && !control->args_dump_offset) return true;
+    if (relocated && !control->args_dump_offset) return true;
     auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
     cache_invalidate_range(tasks, bytes - sizeof(*header));
     for (uint64_t i = 0; i < count; ++i) {
@@ -319,6 +320,73 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
     if (!relocated) cache_flush_range(bindings, count * sizeof(*bindings));
     wmb();
     return true;
+}
+
+// The restoring callback owns the packet until all callbacks retire. Before
+// admission only invocation-private workspace can be touched, not notifications
+// or AICore registers. The affinity gate publishes this work to every survivor.
+void aicpu_prepare_calendar_launch(Runtime *runtime) {
+    const int32_t nthreads = runtime->dev.aicpu_thread_num;
+    if (nthreads <= 0 || nthreads > PLATFORM_MAX_AICPU_THREADS || g_aicpu_executor.args_dump_services_ != nullptr)
+        return;
+    g_aicpu_executor.prepare_calendar_launch(runtime, true);
+}
+
+// Callback zero owns rejection before any scheduler can enter init().
+// A failed binding leaves stale workspace, so only drain after a successful bind.
+void aicpu_finish_rejected_calendar_launch(Runtime *runtime, bool cores_retired) {
+    if (g_aicpu_executor.calendar_control_bound_) (void)finish_urma_queues(runtime, cores_retired, true);
+}
+
+void AicpuExecutor::prepare_calendar_launch(Runtime *runtime, bool at_entry) {
+    using namespace simpler::percounter;
+    auto *control = percounter_control(runtime);
+    if (control == nullptr) return;
+    if (!calendar_control_bound_ && !bind_calendar_launch(runtime, control)) {
+        latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
+        init_failed_.store(true, std::memory_order_release);
+        early_graph_state_.store(kEarlyInvalid, std::memory_order_release);
+        return;
+    }
+    // Cancellation may drain only the current invocation, even before START.
+    calendar_control_bound_ = true;
+    cache_invalidate_range(control, sizeof(*control));
+    if (at_entry) {
+        // Eager task and ArgsDump binding belongs to the admitted leader.
+        if (!control->argument_base_field || control->args_dump_offset) return;
+    }
+    if (control->packet_counter_inputs != 0) counter_init_.store(CounterInit::Pending, std::memory_order_release);
+    if (control->calendar_sample_armed) aicpu_arm_success_flag(&control->calendar_sample_complete);
+    if (valid_calendar_graph_prepare_region(control)) {
+        auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+        clear_calendar_graph_prepare_error(*prepare);
+    }
+    int32_t early_state = kEarlyNone;
+    if (!bind_packet_arguments(runtime, control)) {
+        init_failed_.store(true, std::memory_order_release);
+        early_state = kEarlyInvalid;
+    } else if (control->graph_invocation_count != 0 && control->args_dump_offset == 0) {
+        early_state = validate_calendar_graph_header(runtime, control) ? kEarlyGraph : kEarlyInvalid;
+        if (early_state == kEarlyGraph) {
+            graph_prepare_initialized_.store(true, std::memory_order_release);
+            // With a dedicated order partition, the entry owner can validate
+            // it without touching any lane or claiming a Graph execution.
+            const int32_t workers = runtime->dev.aicpu_thread_num - 1;
+            if (at_entry && workers >= 3) {
+                bool ready = false;
+                if (!prepare_calendar_graph_bootstrap_partition(control, workers - 1, workers, &ready))
+                    early_state = kEarlyInvalid;
+                else {
+                    early_graph_threads_[workers].partition_done = true;
+                    early_orders_ready_.store(ready, std::memory_order_release);
+                    early_bootstrap_arrived_.store(1, std::memory_order_release);
+                }
+            }
+        }
+    } else if (control->graph_invocation_count == 0 && validate_calendar_static_header(runtime, control)) {
+        early_state = kEarlyStatic;
+    }
+    early_graph_state_.store(early_state, std::memory_order_release);
 }
 
 int32_t AicpuExecutor::init(Runtime *runtime) {
@@ -381,42 +449,9 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
         hs_arrived_.store(0, std::memory_order_relaxed);
         hs_release_arrived_.store(0, std::memory_order_relaxed);
-        reset_early_graph_state();
-
-        int32_t early_state = kEarlyNone;
-        if (!init_failed_.load(std::memory_order_acquire) && schedules_on_aicore(runtime)) {
-            auto *control = simpler::percounter::percounter_control(runtime);
-            if (control != nullptr && !simpler::percounter::bind_calendar_launch(runtime, control)) {
-                latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
-                init_failed_.store(true, std::memory_order_release);
-                early_state = kEarlyInvalid;
-            } else if (control != nullptr) {
-                // The leader publishes this with the START decision, including cancellation.
-                calendar_control_bound_ = true;
-                cache_invalidate_range(control, sizeof(*control));
-                if (control->packet_counter_inputs != 0)
-                    counter_init_.store(CounterInit::Pending, std::memory_order_release);
-                if (control->calendar_sample_armed) aicpu_arm_success_flag(&control->calendar_sample_complete);
-                if (simpler::percounter::valid_calendar_graph_prepare_region(control)) {
-                    auto *prepare = simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
-                        control, control->graph_prepare_offset
-                    );
-                    simpler::percounter::clear_calendar_graph_prepare_error(*prepare);
-                }
-                if (!bind_packet_arguments(runtime, control)) {
-                    init_failed_.store(true, std::memory_order_release);
-                    early_state = kEarlyInvalid;
-                } else if (control->graph_invocation_count != 0 && control->args_dump_offset == 0) {
-                    early_state = simpler::percounter::validate_calendar_graph_header(runtime, control) ? kEarlyGraph :
-                                                                                                          kEarlyInvalid;
-                    if (early_state > 0) graph_prepare_initialized_.store(true, std::memory_order_release);
-                } else if (control->graph_invocation_count == 0 &&
-                           simpler::percounter::validate_calendar_static_header(runtime, control)) {
-                    early_state = kEarlyStatic;
-                }
-            }
-        }
-        early_graph_state_.store(early_state, std::memory_order_release);
+        if (!init_failed_.load(std::memory_order_acquire) &&
+            early_graph_state_.load(std::memory_order_acquire) == kEarlyNone)
+            prepare_calendar_launch(runtime, false);
 
         const uint64_t ready_start = get_sys_cnt_aicpu();
         const int ready_rc = simpler::ccu::wait_local_ready(
@@ -445,7 +480,11 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             runtime,
             [this, runtime, tidx, nthreads] {
                 if (hs_setup_done_.load(std::memory_order_acquire)) return true;
-                try_initialize_counters(runtime);
+                // The order worker is free to initialize counters while its
+                // peers assemble lanes. The leader covers an absent helper.
+                if (tidx + 1 == nthreads || !early_orders_ready_.load(std::memory_order_acquire))
+                    try_initialize_counters(runtime);
+                if (hs_setup_done_.load(std::memory_order_acquire)) return true;
                 (void)early_graph_idle_step(runtime, tidx, nthreads);
                 return hs_setup_done_.load(std::memory_order_acquire);
             },

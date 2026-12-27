@@ -49,6 +49,11 @@ uint64_t get_sys_cnt_aicpu() {
     return kWindows[cpu].end_cycle;
 }
 
+// This launch has no Calendar. Neither startup nor rejection should touch it.
+void aicpu_prepare_calendar_launch(Runtime *) { ADD_FAILURE() << "unexpected Calendar preparation"; }
+
+void aicpu_finish_rejected_calendar_launch(Runtime *, bool) { ADD_FAILURE() << "unexpected Calendar rejection"; }
+
 extern "C" void aicpu_reset_execution_entry() {}
 extern "C" int aicpu_execute(Runtime *) {
     ++executions;

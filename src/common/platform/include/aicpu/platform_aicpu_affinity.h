@@ -102,6 +102,10 @@ struct AicpuEntryGateResult {
 struct AicpuEntryGateInitializer {
     int32_t (*initialize)(void *context);
     void *context;
+    // The onboard filter can initialize on callback zero before all reports.
+    // The initializer must be independent of admission, TLS and other callbacks.
+    bool initialize_on_first_callback{false};
+    int32_t preflight_status{0};
 };
 
 // All participants provide the same trusted N and execution binding. A local
