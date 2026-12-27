@@ -71,15 +71,17 @@ Each sub-level macro requires `SIMPLER_DFX=1`:
 
 **What's compiled:**
 
-- Base timing counters for the scheduler loop (`sched_complete/dispatch/idle`)
+- Scheduler loop count. At chip swimlane level 3 or 4, the scheduler also
+  samples phase boundaries for the timeline, independently of detailed
+  scheduler profiling.
 - Host-side phase windows: each sched/orch thread publishes its
   start/end window via `aicpu_phase_set_window`, which the host reduces
   into the `Orch` / `Sched` `[STRACE]` markers
 
 **What's NOT compiled:**
 
-- Per-thread scheduler/orchestrator device-log lines (moved to Level 2 / Level 3)
-- Detailed phase breakdowns
+- Per-thread scheduler and orchestrator profiling logs
+- Per-step scheduler tick accumulation and detailed phase breakdowns
 - TensorMap statistics
 
 **Log output (additional lines vs Level 0, per normal run):**
@@ -88,7 +90,8 @@ Each sub-level macro requires `SIMPLER_DFX=1`:
   `sched_start/sched_end/sched_cost`, and `Scheduler summary` lines are NOT
   emitted at this level — `orch_*` is gated by `SIMPLER_ORCH_PROFILING` (Level 3),
   `sched_*` and `Scheduler summary` by `SIMPLER_SCHED_PROFILING` (Level 2).
-  Level 1 only feeds the host-side `Orch` / `Sched` `[STRACE]` timeline.
+  The host-side `Orch` and `Sched` windows remain available at every
+  chip swimlane level.
 
 **LOG_INFO count (normal run):**
 
@@ -110,8 +113,9 @@ Each sub-level macro requires `SIMPLER_DFX=1`:
 **What's compiled:**
 
 - All Level 1 features
-- Detailed scheduler phase counters
-- Phase-specific statistics (complete, dispatch, idle)
+- Per-step counter ticks for completion, async polling, dispatch and idle
+  time, even when chip swimlane recording is off. When recording phases,
+  completion and async polling reuse the corresponding counter samples.
 - Hit rate tracking (complete poll, ready queue pop)
 
 **Log output (per scheduler thread, normal run):** the `sched_start/sched_end/
@@ -332,7 +336,7 @@ SIMPLER_DFX=0
 ### Basic Performance Monitoring
 
 ```bash
-# Minimal overhead, summary logs only
+# Host timing windows without per-thread profiling logs
 SIMPLER_DFX=1
 SIMPLER_ORCH_PROFILING=0
 SIMPLER_SCHED_PROFILING=0
@@ -405,7 +409,7 @@ definitions to runtime headers.
 | Level | Macro Settings | LOG_INFO Count | Description |
 | ----- | -------------- | -------------- | ----------- |
 | 0 | `SIMPLER_DFX=0` | 0 | No timing output |
-| 1 | `SIMPLER_DFX=1` | 0 | Host-side `Orch`/`Sched` `[STRACE]` windows only; no device logs |
+| 1 | `SIMPLER_DFX=1` | 0 | Host-side `Orch`/`Sched` `[STRACE]` windows, no per-thread profiling logs |
 | 2 | `+SIMPLER_SCHED_PROFILING=1` | per sched thread | `sched_start` + phase breakdown + `Scheduler summary` |
 | 3 | `+SIMPLER_ORCH_PROFILING=1` | per orch thread | Orchestrator phase breakdown + `orch_start` + `total submitted tasks` |
 | 4 | `+SIMPLER_TENSORMAP_PROFILING=1` | per orch thread | + TensorMap lookup stats (4 lines) |
