@@ -29,6 +29,20 @@ constexpr uint32_t kQuickTimeoutMs = 500;
 
 }  // namespace
 
+TEST(Ring, DistinguishesIntermediateStorageFromExternalForkBuffers) {
+    Ring owner, other;
+    owner.init(kSmallHeap);
+    other.init(kSmallHeap);
+    auto allocation = owner.alloc(64);
+    CanonicalIdentity identity{};
+    identity.owner_instance_id[0] = 1;
+    identity.buffer_id = identity.generation = 1;
+    const auto descriptor = owner.shared_descriptor(reinterpret_cast<uint64_t>(allocation.heap_ptr), 64, identity);
+    EXPECT_TRUE(owner.owns_heap(descriptor));
+    EXPECT_FALSE(other.owns_heap(descriptor));
+    owner.release(allocation.slot);
+}
+
 TEST(Ring, SlotOnlyIdsAreMonotonic) {
     Ring a;
     a.init(/*heap_bytes=*/0, kQuickTimeoutMs);
@@ -135,6 +149,22 @@ TEST(Ring, HeapReclamationIsFifo) {
     ASSERT_NE(r4.heap_ptr, nullptr);
     a.release(r3.slot);
     a.release(r4.slot);
+}
+
+TEST(Ring, EmptyHeapCanReuseTheWholeSlabWithoutResettingTaskIds) {
+    Ring ring;
+    ring.init(4 * HEAP_ALIGN, kQuickTimeoutMs);
+    auto live = ring.alloc(HEAP_ALIGN, 1);
+    TaskSlot previous = live.slot;
+    for (auto units : {3, 3, 4, 4}) {
+        auto next = ring.alloc(units * HEAP_ALIGN, 0);
+        EXPECT_GT(next.slot, previous);
+        EXPECT_EQ(next.heap_ptr, ring.heap_base(0));
+        previous = next.slot;
+        ring.release(next.slot);
+    }
+    EXPECT_EQ(ring.heap_top(1), HEAP_ALIGN);
+    ring.release(live.slot);
 }
 
 TEST(Ring, HeapWrapsAroundWhenTailLeadsTop) {
@@ -448,6 +478,10 @@ TEST(Ring, SharedDescriptorMapsExactSlabAndClosesOwnedFds) {
         identity.generation = 1;
         const auto descriptor = ring.shared_descriptor(reinterpret_cast<uint64_t>(second.heap_ptr), 64, identity);
         EXPECT_EQ(descriptor.backend_kind, static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE));
+        EXPECT_TRUE(ring.owns_heap(descriptor));
+        auto outside = descriptor;
+        outside.nbytes = kSmallHeap;
+        EXPECT_FALSE(ring.owns_heap(outside));
         uint32_t pid = 0;
         uint32_t fd = 0;
         uint64_t offset = 0;

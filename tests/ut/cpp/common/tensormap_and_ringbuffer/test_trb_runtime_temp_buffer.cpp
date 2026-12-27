@@ -1057,7 +1057,6 @@ uint64_t required_bytes(const PipelineContract &contract, PipelineResourceKind k
 }
 
 void expect_same_contract(const PipelineContract &a, const PipelineContract &b) {
-    EXPECT_EQ(a.abi_version, b.abi_version);
     EXPECT_EQ(a.pipeline_depth, b.pipeline_depth);
     ASSERT_EQ(a.resource_count, b.resource_count);
     for (uint32_t i = 0; i < a.resource_count; ++i) {

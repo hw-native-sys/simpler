@@ -73,6 +73,7 @@
 
 // Worker capacities and per-run options are defined in task_interface/call_config.h.
 #ifdef __cplusplus
+#include <memory>
 struct RuntimeEnv;
 struct CallConfig;
 #endif
@@ -85,8 +86,12 @@ typedef void *RuntimeHandle;
 /** Opaque simpler runner handle, not an ACL/RTS current-context handle. */
 typedef void *DeviceContextHandle;
 
+#ifdef __cplusplus
+/** Onboard pinned input lease. Only handle destruction may outlive the runner. */
+int simpler_allocate_program_input(DeviceContextHandle ctx, size_t bytes, size_t alignment, std::shared_ptr<void> *out);
+#endif
+
 enum {
-    PTO_PIPELINE_CONTRACT_ABI_VERSION = 3,
     PTO_PIPELINE_MAX_RESOURCES = 8,
     SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION = 2,
 };
@@ -156,7 +161,6 @@ typedef struct PipelineResource {
  * not by carrying a second global count.
  */
 typedef struct PipelineContract {
-    uint32_t abi_version;
     uint32_t resource_count;
     uint32_t pipeline_depth;
     PipelineResource resources[PTO_PIPELINE_MAX_RESOURCES];
@@ -264,6 +268,8 @@ typedef struct NativeRunDescriptor {
      * compared. Leave null if the caller only retries or closes the context.
      */
     const void *wait_owner;
+    /** Optional per-tensor H2D sources. The call retains these through device completion. */
+    const void *const *program_inputs;
 } NativeRunDescriptor;
 
 /**

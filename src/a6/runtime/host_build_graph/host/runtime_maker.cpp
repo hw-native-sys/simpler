@@ -20,9 +20,7 @@
  *
  * bind_callable_to_runtime_impl:
  *   - Gives host-memory tensor arguments slices of the pipeline slot's retained
- *     temporary buffer and copies readable inputs H2D. The copy is here rather than in
- *     copy_in_run_inputs_impl because the orchestration entry below reads these
- *     tensors while it builds the graph
+ *     temporary buffer and copies readable inputs H2D before orchestration.
  *   - Runs the resolved orchestration entry to build the graph
  *   - Sets up runtime state for host orchestration
  *
@@ -126,7 +124,6 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     // device heap and the writable portion of the runtime arena.
     // pipeline_depth bounds supported resource sets without preallocating them.
     static const PipelineContract contract = {
-        PTO_PIPELINE_CONTRACT_ABI_VERSION,
         4,
         UINT32_MAX,
         {
@@ -1650,16 +1647,7 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-/**
- * Stage one run's inputs. A no-op for this runtime.
- *
- * host_build_graph runs its orchestrator on the host during bind, and that
- * orchestrator reads the input tensors it was given while it builds the graph,
- * so the bytes have to be in place before orchestration rather than after it —
- * `bind_callable_to_runtime_impl` copies them there. What makes that sound is
- * that a bind serves exactly one run: the graph this bind materializes carries
- * the values it read, so the bytes and the graph belong to the same run.
- */
+// Bind copies H2D inputs synchronously and registers separate HOST/NONE controls.
 extern "C" int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
 /**

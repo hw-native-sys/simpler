@@ -596,11 +596,13 @@ inline void validate_write_overlaps(const std::vector<TaskArgs> &args_list) {
             const Tensor writer = args.storage_view(i);
             for (int32_t j = i + 1; j < args.tensor_count(); ++j) {
                 if (!tensors_overlap(writer, args.storage_view(j))) continue;
-                // A read-only H2D input is snapshotted before Host orchestration.
-                // It may follow a HOST/NONE writer just as it may precede one.
-                if (args.tag(j) == TensorArgType::INPUT && args.transfer(j) == TensorTransfer::H2D &&
-                    args.transfer(i) == TensorTransfer::NONE &&
-                    args.tensor(i).buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))
+                // Host controls and H2D operands have independent input values.
+                // Upload precedes Host orchestration and D2H follows it.
+                if (args.tag(j) == TensorArgType::INPUT &&
+                    writer.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
+                    args.tensor(j).buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
+                    ((args.transfer(i) == TensorTransfer::NONE && args.transfer(j) == TensorTransfer::H2D) ||
+                     (args.transfer(i) == TensorTransfer::H2D && args.transfer(j) == TensorTransfer::NONE)))
                     continue;
                 throw std::invalid_argument(
                     "submit: two arguments of one task write overlapping bytes of the same buffer; "

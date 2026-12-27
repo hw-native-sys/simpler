@@ -462,7 +462,7 @@ leaves work in flight: retain buffers until the result is consumed.
 
 One L3 callback can submit a Group per step and consume results while the
 run stays open. A successful `wait()` covers every member's output delivery.
-Keep two sets of input and output buffers. Before reusing a set for step
+This example keeps two sets of buffers. Before reusing a set for step
 17, wait for step 15 and consume its result. Step 16 can still be running.
 
 Here `chip` is a registered child program. The application supplies the
@@ -730,8 +730,29 @@ raises `ValueError` before any member is dispatched.
 | `HOST/H2D` with `OUT` | Reserve output storage without reading the Host value | Write the result back |
 | `DEVICE/NONE` | Use the supplied device view | Leave the data on the device |
 
-Keep Host storage alive and unchanged until the run completes. With `submit()`,
-wait for the handle before refilling the same address or reading an output.
+Keep storage alive through completion. For a direct L2 Program, keep
+`HOST/H2D IN` inputs of at most 4 MiB per tensor and HBG `HOST/NONE IN`
+controls stable until `submit()` returns successfully. After that, you can
+refill those bytes for the next call if **every use of that range** is a
+snapshotted read. The same rule covers ready external inputs submitted to
+local L3 chip tasks and groups, including `GroupTaskArgs` templates. Runtime-owned
+intermediates from `orch.alloc()` and values produced by another task follow
+their dependencies. Keep them available to their consumers. A pending Host
+write anywhere in the copied byte span, including gaps in a strided view,
+defers the read to dispatch. This applies even to writes with `no_dep=True`.
+Use `add_dep` or another producer edge to order those accesses.
+
+L3 stores a task's ready read-only inputs in one allocation from the
+Worker's shared heap. Ranks that broadcast the same range share its copy.
+Allow space for these inputs alongside any live outputs in each ring.
+Submission fails if the heap is disabled or the allocation exceeds
+`heap_ring_size`. Child dispatch still uses its existing transport.
+
+Wait for completion before changing larger H2D inputs, mapped storage,
+`OUT` or `INOUT` ranges, including aliases of those ranges. An `INOUT`
+argument keeps its original writeback destination even when its initial
+value is snapshotted. A wait timeout does not release storage. Read
+results only after success.
 See [child_memory](../../../examples/workers/l3/child_memory/README.md) for a
 changing Host input alongside a weight uploaded once and
 [ffn_tp_parallel](../../../examples/workers/l3/ffn_tp_parallel/README.md)

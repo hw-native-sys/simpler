@@ -21,6 +21,7 @@
 #include "arg_direction.h"
 #include "tensor_geometry.h"
 #include "chip_args_view.h"
+#include "program_input.h"
 
 // A user-provided constructor keeps make_shared from zero-filling the unused slots.
 template <typename Storage = ChipStorageTaskArgs>
@@ -50,9 +51,17 @@ public:
         std::vector<Control> controls;
         for (int32_t i = 0; i < args_.tensor_count(); ++i) {
             const auto &tensor = args_.tensor(i);
-            if (tensor.address_space != AddressSpace::HOST || tensor.transfer != TensorTransfer::NONE) continue;
+            if (const auto *error = tensor_transfer_error(tensor.address_space, tensor.transfer))
+                throw std::invalid_argument(error);
             if (tensor.direction() == ArgDirection::SCALAR)
-                throw std::invalid_argument("HOST/NONE snapshot requires a tensor direction");
+                throw std::invalid_argument("argument snapshot requires a tensor direction");
+            if (tensor.transfer == TensorTransfer::H2D) {
+                if (!program_h2d_range_valid(tensor) || !tensor.is_contiguous() || tensor.start_offset != 0)
+                    throw std::invalid_argument("HOST/H2D requires a contiguous in-bounds view with zero start_offset");
+                if (tensor.direction() != ArgDirection::OUT && tensor.nbytes() && !tensor.buffer.addr)
+                    throw std::invalid_argument("HOST/H2D input has no source");
+            }
+            if (tensor.address_space != AddressSpace::HOST || tensor.transfer != TensorTransfer::NONE) continue;
             const bool writes = tensor.direction() != ArgDirection::IN;
             has_writable_host_arguments_ |= writes;
             if (tensor.ndims == 0 || tensor.ndims > MAX_TENSOR_DIMS)

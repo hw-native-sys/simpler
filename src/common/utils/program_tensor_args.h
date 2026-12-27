@@ -17,50 +17,44 @@
 
 #include "common/entry_arg_limits.h"
 #include "common/unified_log.h"
+#include "task_interface/program_input.h"
 #include "worker/runtime_c_api.h"
 
-// Direct platform submissions bypass the Worker. A registration constrains
-// declared slots only. Every direction still comes from this call.
-inline int validate_entry_directions(const PlatformChipArgs *args, const std::vector<ArgDirection> &signature) {
-    // Missing storage is diagnosed by the runtime binder.
-    if (!args) return 0;
-    if (args->tensor_count() < 0 || args->tensor_count() > EntryArgLimits::kMaxTensorArgs)
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    for (int i = 0; i < args->tensor_count() && static_cast<size_t>(i) < signature.size(); ++i) {
-        const auto direction = args->tensor(i).direction();
+// The Worker and runtime use the same checks on the occupied descriptors.
+// Worker admission reports failures to the caller. Only runtime binders
+// link the platform log adapter and check platform-specific capacity.
+template <bool LogErrors = false>
+inline int validate_entry_directions(const ChipTensor *tensors, int count, const std::vector<ArgDirection> &signature) {
+    if (count < 0 || (count && !tensors)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    for (int i = 0; i < count && static_cast<size_t>(i) < signature.size(); ++i) {
+        const auto direction = tensors[i].direction();
         if (direction != ArgDirection::SCALAR && direction == signature[i]) continue;
-        LOG_ERROR(
-            "bind: tensor %d direction %s conflicts with callable direction %s", i, arg_direction_name(direction),
-            arg_direction_name(signature[i])
-        );
+        if constexpr (LogErrors) {
+            LOG_ERROR(
+                "bind: tensor %d direction %s conflicts with callable direction %s", i, arg_direction_name(direction),
+                arg_direction_name(signature[i])
+            );
+        }
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     return 0;
 }
 
-// Contiguous H2D views copy exactly these bytes.
-inline bool program_h2d_range_valid(const ChipTensor &tensor) {
-    if (tensor.ndims == 0 || tensor.ndims > MAX_TENSOR_DIMS || tensor.dtype >= DataType::DATA_TYPE_NUM) return false;
-    uint64_t bytes = get_element_size(tensor.dtype);
-    for (uint32_t d = 0; d < tensor.ndims; ++d) {
-        if (tensor.shapes[d] == 0) return true;
-    }
-    for (uint32_t d = 0; d < tensor.ndims; ++d) {
-        if (bytes > UINT64_MAX / tensor.shapes[d]) return false;
-        bytes *= tensor.shapes[d];
-    }
-    return bytes <= tensor.buffer.size && bytes <= UINT64_MAX - tensor.buffer.addr;
+inline int validate_entry_directions(const PlatformChipArgs *args, const std::vector<ArgDirection> &signature) {
+    // Missing storage is diagnosed by the runtime binder.
+    if (!args) return 0;
+    if (args->tensor_count() > EntryArgLimits::kMaxTensorArgs) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    return validate_entry_directions<true>(args->tensor_data(), args->tensor_count(), signature);
 }
 
 // Whole-call preflight precedes binder allocation and copying. HBG can consume
 // HOST/NONE locally; device orchestration cannot. HOST/H2D requires the layout
 // the packed device allocation represents.
-inline int validate_program_tensor_transfers(const PlatformChipArgs *args, bool host_orchestration = false) {
-    if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > EntryArgLimits::kMaxTensorArgs) {
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
-    for (int i = 0; i < args->tensor_count(); ++i) {
-        const auto &t = args->tensor(i);
+template <bool LogErrors = false>
+inline int validate_program_tensor_transfers(const ChipTensor *tensors, int count, bool host_orchestration) {
+    if (count < 0 || (count && !tensors)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    for (int i = 0; i < count; ++i) {
+        const auto &t = tensors[i];
         const char *reason = tensor_transfer_error(t.address_space, t.transfer);
         int status = PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         if (t.direction() == ArgDirection::SCALAR) {
@@ -83,10 +77,12 @@ inline int validate_program_tensor_transfers(const PlatformChipArgs *args, bool 
             }
         }
         if (reason == nullptr) continue;
-        LOG_ERROR(
-            "bind: tensor %d address_space=%u transfer=%u: %s", i, static_cast<unsigned>(t.address_space),
-            static_cast<unsigned>(t.transfer), reason
-        );
+        if constexpr (LogErrors) {
+            LOG_ERROR(
+                "bind: tensor %d address_space=%u transfer=%u: %s", i, static_cast<unsigned>(t.address_space),
+                static_cast<unsigned>(t.transfer), reason
+            );
+        }
         return status;
     }
     // Independent device copies cannot preserve a writable source alias.
@@ -100,9 +96,8 @@ inline int validate_program_tensor_transfers(const PlatformChipArgs *args, bool 
     std::array<H2dSpan, kInlineH2dSpans> inline_spans{};
     std::vector<H2dSpan> heap_spans;
     size_t span_count = 0;
-    const int n_tensors = args->tensor_count();
-    for (int i = 0; i < n_tensors; ++i) {
-        const auto &a = args->tensor(i);
+    for (int i = 0; i < count; ++i) {
+        const auto &a = tensors[i];
         if (a.transfer != TensorTransfer::H2D || a.buffer.addr == 0) continue;
         const uint64_t bytes = a.nbytes();
         if (bytes == 0) continue;
@@ -124,42 +119,76 @@ inline int validate_program_tensor_transfers(const PlatformChipArgs *args, bool 
             if (lhs.start != rhs.start) return lhs.start < rhs.start;
             return lhs.index < rhs.index;
         });
-        uint64_t max_end_any = spans[0].end;
-        int max_any_idx = spans[0].index;
-        uint64_t max_end_writer = spans[0].is_writer ? spans[0].end : 0;
-        int max_writer_idx = spans[0].is_writer ? spans[0].index : -1;
+        const H2dSpan *furthest = spans;
+        const H2dSpan *furthest_writer = spans[0].is_writer ? spans : nullptr;
         for (size_t k = 1; k < span_count; ++k) {
             const H2dSpan &cur = spans[k];
-            if (cur.is_writer && cur.start < max_end_any) {
-                const int lo = std::min(max_any_idx, cur.index);
-                const int hi = std::max(max_any_idx, cur.index);
-                LOG_ERROR(
-                    "bind: HOST/H2D arguments %d and %d overlap with a writer; use explicit device storage", lo, hi
-                );
+            const auto *other = cur.is_writer ? furthest : furthest_writer;
+            if (other && cur.start < other->end) {
+                if constexpr (LogErrors) {
+                    LOG_ERROR(
+                        "bind: HOST/H2D arguments %d and %d overlap with a writer; use explicit device storage",
+                        std::min(other->index, cur.index), std::max(other->index, cur.index)
+                    );
+                }
                 return PTO_RUNTIME_ERR_UNSUPPORTED;
             }
-            if (!cur.is_writer && max_writer_idx >= 0 && cur.start < max_end_writer) {
-                const int lo = std::min(max_writer_idx, cur.index);
-                const int hi = std::max(max_writer_idx, cur.index);
-                LOG_ERROR(
-                    "bind: HOST/H2D arguments %d and %d overlap with a writer; use explicit device storage", lo, hi
-                );
-                return PTO_RUNTIME_ERR_UNSUPPORTED;
-            }
-            if (cur.end > max_end_any) {
-                max_end_any = cur.end;
-                max_any_idx = cur.index;
-            }
-            if (cur.is_writer && cur.end > max_end_writer) {
-                max_end_writer = cur.end;
-                max_writer_idx = cur.index;
-            }
+            if (cur.end > furthest->end) furthest = &cur;
+            if (cur.is_writer && (!furthest_writer || cur.end > furthest_writer->end)) furthest_writer = &cur;
         }
     }
     return 0;
 }
 
-// TMR stages the current input bytes after a successful bind. An invalid
+inline int validate_program_tensor_transfers(const PlatformChipArgs *args, bool host_orchestration = false) {
+    if (!args || args->tensor_count() > EntryArgLimits::kMaxTensorArgs) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    return validate_program_tensor_transfers<true>(args->tensor_data(), args->tensor_count(), host_orchestration);
+}
+
+// Merge only adjacent slices of the same admission pack and device allocation.
+// A gap, a change of arena or a borrowed source ends the synchronous transfer.
+// Flush before Host orchestration can modify an alias or prepare can return.
+template <class Api>
+class ProgramInputCopies {
+public:
+    explicit ProgramInputCopies(const Api &api) :
+        api_(api) {}
+
+    int add(int index, void *dst, const void *host, size_t bytes, const void *arena = nullptr) {
+        if (!bytes) return 0;
+        const void *snapshot = api_.program_input(index);
+        if (bytes_ && arena == arena_ && snapshot && bytes <= kProgramInputMaxSpanBytes - bytes_ &&
+            reinterpret_cast<uintptr_t>(snapshot) == reinterpret_cast<uintptr_t>(src_) + bytes_ &&
+            reinterpret_cast<uintptr_t>(dst) == reinterpret_cast<uintptr_t>(dst_) + bytes_) {
+            bytes_ += bytes;
+            return 0;
+        }
+        if (const int rc = flush(); rc != 0) return rc;
+        if (!snapshot || bytes > kProgramInputMaxSpanBytes)
+            return api_.copy_to_device(dst, snapshot ? snapshot : host, bytes);
+        src_ = snapshot;
+        dst_ = dst;
+        bytes_ = bytes;
+        arena_ = arena;
+        return 0;
+    }
+
+    int flush() {
+        if (!bytes_) return 0;
+        const auto size = bytes_;
+        bytes_ = 0;
+        return api_.copy_to_device(dst_, src_, size);
+    }
+
+private:
+    const Api &api_;
+    const void *src_{};
+    void *dst_{};
+    size_t bytes_{};
+    const void *arena_{};
+};
+
+// TMR stages the accepted input bytes after a successful bind. An invalid
 // endpoint or a failed copy stops preparation before any work launches.
 template <class RuntimeT, class Api>
 int copy_in_host_inputs(const RuntimeT &runtime, const Api &api) {
@@ -167,15 +196,16 @@ int copy_in_host_inputs(const RuntimeT &runtime, const Api &api) {
     if (transfers.inputs.none()) return 0;
     const auto &args = *transfers.args;
     const auto &bound = runtime.get_orch_args();
+    ProgramInputCopies copies(api);
     for (int i = 0; i < args.tensor_count(); ++i) {
         if (!transfers.inputs[i]) continue;
         const auto &host = args.tensor(i);
         void *dst = bound.tensor(i).template data_as<void>();
         if (!dst || !host.buffer.addr) return PTO_RUNTIME_ERR_INTERNAL;
-        const int rc = api.copy_to_device(dst, host.template data_as<void>(), host.nbytes());
+        const int rc = copies.add(i, dst, host.template data_as<void>(), host.nbytes());
         if (rc != 0) return rc;
     }
-    return 0;
+    return copies.flush();
 }
 
 // The slot may already be serving a successor. Read each output from the

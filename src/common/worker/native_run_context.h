@@ -70,6 +70,7 @@ struct NativeRunContext {
         // Publish the storage tag only after every potentially-throwing member
         // has been constructed. A failed placement construction must leave the
         // caller-owned slot reusable rather than looking like a prepared run.
+        host_api.set_program_inputs(descriptor.program_inputs);
         magic = kMagic;
     }
 

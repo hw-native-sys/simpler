@@ -416,6 +416,42 @@ TEST(QueuedSubmissionTest, HostSnapshotRejectsOutOfBoundsViewBeforeReading) {
     EXPECT_THROW(CallArgumentSnapshot{args}, std::invalid_argument);
 }
 
+TEST(QueuedSubmissionTest, RejectsInvalidTransferBeforeReadingAnEarlierControl) {
+    ChipStorageTaskArgs args;
+    ChipTensor tensor{};
+    // The first descriptor is in bounds, but its contents must never be dereferenced.
+    tensor.buffer = {1, sizeof(int32_t)};
+    tensor.shapes[0] = tensor.strides[0] = tensor.ndims = 1;
+    tensor.dtype = DataType::INT32;
+    tensor.address_space = AddressSpace::HOST;
+    tensor.transfer = TensorTransfer::NONE;
+    args.add_tensor(tensor);
+    tensor.address_space = AddressSpace::DEVICE;
+    tensor.transfer = TensorTransfer::H2D;
+    args.add_tensor(tensor);
+    EXPECT_THROW(CallArgumentSnapshot{args}, std::invalid_argument);
+    args.tensor(1).address_space = AddressSpace::HOST;
+    args.tensor(1).buffer.size = 1;
+    EXPECT_THROW(CallArgumentSnapshot{args}, std::invalid_argument);
+    args.tensor(1).buffer = {0, sizeof(int32_t)};
+    EXPECT_THROW(CallArgumentSnapshot{args}, std::invalid_argument);
+}
+
+TEST(QueuedSubmissionTest, EmptyAndOutputH2dTensorsNeedNoInputSource) {
+    ChipStorageTaskArgs args;
+    ChipTensor tensor{};
+    tensor.strides[0] = tensor.ndims = 1;
+    tensor.dtype = DataType::INT32;
+    tensor.address_space = AddressSpace::HOST;
+    tensor.transfer = TensorTransfer::H2D;
+    args.add_tensor(tensor);
+    tensor.shapes[0] = 1;
+    tensor.buffer.size = sizeof(int32_t);
+    tensor.tag = TensorArgType::OUTPUT_EXISTING;
+    args.add_tensor(tensor);
+    EXPECT_NO_THROW(CallArgumentSnapshot{args});
+}
+
 TEST(QueuedSubmissionTest, HostSnapshotBorrowsDeviceAndWritableHostData) {
     int32_t value = 7;
     ChipTensor tensor{};

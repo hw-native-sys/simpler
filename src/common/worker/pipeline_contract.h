@@ -29,10 +29,8 @@
  * Whether `contract` has a valid structure and mode-specific byte counts.
  * Serviceability and runtime-specific resource sets are checked separately.
  *
- * Rejects a contract whose ABI version is not the one compiled in, that
- * declares more resources than fit, that declares no pipeline depth at all, or
- * whose resources carry an unspecified or out-of-range kind, an out-of-range
- * class, or a byte count incompatible with the mode and resource class.
+ * Rejects an oversized resource list, zero pipeline depth, unknown resource
+ * kinds or classes, and byte counts incompatible with the mode and class.
  *
  * There is no fixed ABI ceiling on `pipeline_depth`: it is what a runtime says
  * it can support. The Worker chooses the context's grant, and owners size their
@@ -48,7 +46,6 @@
 // Accept the raw mode value so unknown values can be rejected before an enum cast.
 inline bool is_valid_pipeline_contract(const PipelineContract *contract, uint32_t mode) {
     if ((mode != SIMPLER_MODE_PROGRAM && mode != SIMPLER_MODE_KERNEL) || contract == nullptr ||
-        contract->abi_version != PTO_PIPELINE_CONTRACT_ABI_VERSION ||
         contract->resource_count > PTO_PIPELINE_MAX_RESOURCES || contract->pipeline_depth == 0) {
         return false;
     }

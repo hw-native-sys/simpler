@@ -336,3 +336,20 @@ TEST(HostApiTest, LegacyDiagnosticQueriesKeepRunnerFallbackAndAbsentDefaults) {
     EXPECT_TRUE(legacy.pmu_enabled());
     EXPECT_EQ(legacy.chip_swimlane_level(), 3u);
 }
+
+TEST(HostApiTest, CpuProgramInputCopiesOnlyTheSelectedSnapshot) {
+    HostApiOps ops{};
+    ops.copy_to_device = [](void *, void *device, const void *source, size_t bytes) {
+        std::memcpy(device, source, bytes);
+        return 0;
+    };
+    HostApi api(nullptr, 0, 0, &ops);
+    ASSERT_EQ(api.program_input(0), nullptr);
+    const int snapshot = 7;
+    const void *inputs[] = {nullptr, &snapshot};
+    api.set_program_inputs(inputs);
+    EXPECT_EQ(api.program_input(0), nullptr);
+    int device = 0;
+    ASSERT_EQ(api.copy_to_device(&device, api.program_input(1), sizeof(snapshot)), 0);
+    EXPECT_EQ(device, 7);
+}

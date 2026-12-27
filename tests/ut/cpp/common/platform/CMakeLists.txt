@@ -1107,6 +1107,7 @@ platform_cases(
     test_kernel_entry_validation.cpp
     test_prepared_run_resources.cpp
     test_queued_stream_waits.cpp
+    test_retained_temp_bump.cpp
     test_run_caller_order.cpp
     test_run_completion_fence.cpp
     test_run_drain_result_separation.cpp
@@ -1142,7 +1143,6 @@ simpler_ut_cases(platform_single_case
     test_file_marker_handshake.cpp
     test_host_api.cpp
     test_retained_scheduler_storage.cpp
-    test_retained_temp_bump.cpp
     test_teardown_proof.cpp
     test_worker_chip_orch_comm.cpp)
 

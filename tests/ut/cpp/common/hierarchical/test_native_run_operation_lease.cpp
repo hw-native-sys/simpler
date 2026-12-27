@@ -321,7 +321,7 @@ void prime(ChipWorker &worker, uint32_t depth = 2) {
     // A reference to this executable supplies the runtime owner without another DSO.
     if (worker.runtime_module_ == nullptr) worker.runtime_module_ = std::make_shared<RuntimeModule>(nullptr);
     EXPECT_NE(worker.runtime_module_, nullptr);
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, depth, {}};
+    worker.pipeline_contract_ = {0, depth, {}};
     // One generation per granted set, as `init` sizes it: an unsized filter has no entry for
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.

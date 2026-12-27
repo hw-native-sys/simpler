@@ -153,7 +153,7 @@ void prime_worker(ChipWorker &worker, uint32_t granted_sets = 2) {
     g_finalize_rc = 0;
     g_events.clear();
     worker.initialized_ = true;
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, granted_sets, {}};
+    worker.pipeline_contract_ = {0, granted_sets, {}};
     // One generation per granted set, as `init` sizes it: an unsized filter has no entry for
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.
@@ -1696,10 +1696,11 @@ TEST(ChipRunLaneCallerBuffersTest, AnUnprovableDeviceArgumentStaysOnTheSerialPat
 }
 
 TEST(ChipRunLaneCallerBuffersTest, AllocationFailureBeforeBorrowLeavesSlotUsable) {
-    // The run and its shared argument snapshot are allocated before admission.
+    // Argument storage, ChipRunState and its shared NativeCallArguments
+    // are allocated before admission.
     // Only the FIFO insertion can fail after recording the generation.
-    constexpr int fifo_allocation = 2;
-    for (int fail_after : {0, 1, fifo_allocation}) {
+    constexpr int fifo_allocation = 3;
+    for (int fail_after = 0; fail_after <= fifo_allocation; ++fail_after) {
         SCOPED_TRACE(fail_after);
         ChipWorker worker;
         prime_worker(worker);
