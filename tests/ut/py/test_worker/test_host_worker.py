@@ -5539,6 +5539,37 @@ class TestRunHandle:
         assert handle._resources.retired and handle._cleanup_published
         assert released == [1] and handle not in worker._accepted_run_handles
 
+    def test_retirement_drains_domain_released_after_cleanup_selection(self, monkeypatch):
+        worker = Worker(WorkerSpec(3))
+        worker._worker = cast(Any, object())
+        worker._orch = cast(Any, _StubOrch())
+        handle = RunHandle(worker, 1, ())
+        worker._accepted_run_handles.add(handle)
+        resources = handle._resources
+        domain = worker_mod.CommDomainHandle(
+            name="late",
+            workers=(),
+            contexts={},
+            allocation_id=1,
+            _release_fn=lambda released: worker._release_domain_handle(released, resources),
+        )
+        freed = []
+        monkeypatch.setattr(worker, "_release_domain_now", freed.append)
+        steps = []
+
+        def release_during_remote_frees():
+            pool.submit(domain.release).result(timeout=5.0)
+            assert resources.pending_release_domains == [domain] and not freed
+
+        monkeypatch.setattr(worker, "_flush_pending_remote_frees", release_during_remote_frees)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert worker._finalize_run_handle(handle, 1, None, _after_step=steps.append) is None
+
+        assert {"pending_global_domains", "live_global_domains", "pending_domains", "live_domains"}.isdisjoint(steps)
+        assert steps.index("remote_frees") < steps.index("retire_domains") < steps.index("native_run")
+        assert resources.retired and not resources.pending_release_domains
+        assert domain.freed and freed == [domain]
+
     def test_finalize_drains_after_a_post_step_interrupt_and_close_completes(self):
         interrupt = KeyboardInterrupt("post-step")
         released_refs: list[str] = []

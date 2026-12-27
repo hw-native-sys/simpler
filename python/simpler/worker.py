@@ -11846,10 +11846,12 @@ class Worker:
         with resources.domain_lock:
             resources.domains_fenced = True
             resources.retired = True
-            stragglers = list(resources.pending_release_domains)
-            global_stragglers = list(resources.pending_release_global_domains)
             resources.live_global_domains.clear()
             resources.live_domains.clear()
+            stragglers = resources.pending_release_domains.copy()
+            global_stragglers = resources.pending_release_global_domains.copy()
+        if not stragglers and not global_stragglers and not resources.retained_domain_uses:
+            return
 
         straggler_ids = {id(handle) for handle in (*stragglers, *global_stragglers)}
 
@@ -11878,6 +11880,10 @@ class Worker:
                 with handle._run_use_lock:
                     handle._run_uses.pop(id(resources), None)
                 resources.retained_domain_uses.pop(self._domain_provenance_key(handle), None)
+
+        if not stragglers and not global_stragglers:
+            _raise_cleanup_first(retire_use, list(resources.retained_domain_uses.values()))
+            return
 
         _raise_cleanup_first(
             lambda drain: drain(),
@@ -18199,28 +18205,38 @@ class Worker:
         steps.append(("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)))
         if resources.worker_chip_orch_comm_host_buffers:
             steps.append(("worker_chip_host_buffers", resources.worker_chip_orch_comm_host_buffers.clear))
-        steps.extend(
-            (
-                (
-                    "pending_global_domains",
-                    lambda: self._execute_pending_global_domain_releases(resources),
-                ),
-                (
-                    "live_global_domains",
-                    lambda: self._release_all_live_global_domains(
-                        resources,
-                        include_retained=native_error is not None,
-                    ),
-                ),
-                ("pending_domains", lambda: self._execute_pending_domain_releases(resources)),
-                (
-                    "live_domains",
-                    lambda: self._release_all_live_domains(resources, include_retained=native_error is not None),
-                ),
-                ("retire_domains", lambda: self._retire_run_domains(resources)),
-                ("native_run", _release_native_run),
+        # Only releases can arrive after the fence. Retirement below always
+        # claims late requests, including those enqueued by an earlier step.
+        with resources.domain_lock:
+            sweep_domains = bool(
+                resources.live_domains
+                or resources.live_global_domains
+                or resources.pending_release_domains
+                or resources.pending_release_global_domains
             )
-        )
+        if sweep_domains:
+            steps.extend(
+                (
+                    (
+                        "pending_global_domains",
+                        lambda: self._execute_pending_global_domain_releases(resources),
+                    ),
+                    (
+                        "live_global_domains",
+                        lambda: self._release_all_live_global_domains(
+                            resources,
+                            include_retained=native_error is not None,
+                        ),
+                    ),
+                    ("pending_domains", lambda: self._execute_pending_domain_releases(resources)),
+                    (
+                        "live_domains",
+                        lambda: self._release_all_live_domains(resources, include_retained=native_error is not None),
+                    ),
+                )
+            )
+        steps.append(("retire_domains", lambda: self._retire_run_domains(resources)))
+        steps.append(("native_run", _release_native_run))
         if resources.retained_host_run_id is not None or resources.mpi_host_views:
             steps.append(("host_mapping_uses", _release_host_mapping_uses))
         return _RunFinalizationCursor(steps=tuple(steps))
