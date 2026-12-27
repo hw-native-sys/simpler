@@ -39,6 +39,7 @@
 #include "chip_callable_layout.h"
 #include "common/host_api.h"
 #include "cpu_sim_context.h"
+#include "host/device_phase_request.h"
 #include "host/host_phase_records_artifact.h"
 #include "host/raii_scope_guard.h"
 #include "host/run_boundary.h"
@@ -975,6 +976,68 @@ void SimDeviceRunnerBase::apply_call_config(const CallConfig &config) {
     set_chip_swimlane_enabled(config.enable_chip_swimlane);
     set_pmu_enabled(config.enable_pmu > 0);
     set_output_prefix(config.output_prefix);
+}
+
+uint64_t SimDeviceRunnerBase::DeviceTiming::arm(bool clock_alignment) {
+    buffer.reset();
+    if (!device_phase_requested(clock_alignment)) return 0;
+    wall_ns.fill(0);
+    auto *base = &buffer.emplace();
+    reset_device_phase_buffer(base, PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH);
+    return reinterpret_cast<uint64_t>(base);
+}
+
+void SimDeviceRunnerBase::DeviceTiming::start_wall() {
+    if (buffer) start = std::chrono::steady_clock::now();
+}
+
+void SimDeviceRunnerBase::DeviceTiming::finish_wall(int callback_index) {
+    if (!buffer) return;
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    wall_ns[callback_index] =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+}
+
+void SimDeviceRunnerBase::read_device_timing(const DeviceTiming &timing) {
+    device_wall_ns_ = 0;
+    aicore_wall_ns_ = 0;
+    std::fill_n(device_phase_ns_, NUM_AICPU_PHASES, uint64_t{0});
+    std::fill_n(device_phase_start_ns_, NUM_AICPU_PHASES, uint64_t{0});
+    std::fill_n(task_slot_dispatch_ns_, NUM_TASK_TIMING_SLOTS, uint64_t{0});
+    std::fill_n(task_slot_finish_ns_, NUM_TASK_TIMING_SLOTS, uint64_t{0});
+    if (!timing.buffer) return;
+
+    device_wall_ns_ = *std::max_element(timing.wall_ns.begin(), timing.wall_ns.end());
+    device_phase_ns_[static_cast<int>(AicpuPhase::RunWall)] = device_wall_ns_;
+    const auto &buffer = *timing.buffer;
+    auto cyc_to_ns = [](uint64_t c) {
+        return static_cast<uint64_t>(c * 1'000'000'000.0 / static_cast<double>(PLATFORM_PROF_SYS_CNT_FREQ));
+    };
+    const auto &work = buffer.header.aicore_work;
+    if (work.start_cycle != 0 && work.end_cycle > work.start_cycle) {
+        aicore_wall_ns_ = cyc_to_ns(work.end_cycle - work.start_cycle);
+    }
+
+    // Sim has no device-clock RunWall or Executor. Anchor all device offsets
+    // to the first complete runtime phase, falling back to a tagged dispatch.
+    constexpr int threads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
+    uint64_t starts[NUM_AICPU_PHASES];
+    uint64_t cycles[NUM_AICPU_PHASES];
+    reduce_aicpu_phase_windows(buffer.phases, threads, starts, cycles);
+    constexpr int first = static_cast<int>(AicpuPhase::RuntimeBegin);
+    constexpr int end = static_cast<int>(AicpuPhase::Executor);
+    const uint64_t origin = *std::min_element(starts + first, starts + end);
+    for (int p = first; p < end; ++p) {
+        if (starts[p] == kPhaseUnset) continue;
+        const auto offset = starts[p] - origin;
+        device_phase_start_ns_[p] = cyc_to_ns(offset);
+        device_phase_ns_[p] = cyc_to_ns(offset + cycles[p]) - device_phase_start_ns_[p];
+    }
+    if (buffer.header.task_timing_tail_used != 0) {
+        resolve_task_timing_slots_ns(
+            buffer.tail, threads, origin, cyc_to_ns, task_slot_dispatch_ns_, task_slot_finish_ns_
+        );
+    }
 }
 
 void SimDeviceRunnerBase::begin_host_phase_run(uint32_t pipeline_slot, const DfxRunConfig &dfx) {

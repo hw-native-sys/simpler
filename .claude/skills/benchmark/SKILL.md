@@ -54,9 +54,10 @@ the full sequence; do not submit one job per example or run the script bare.
 - `host_build_graph`
 
 Each architecture/runtime quadrant has its own list at the top of the script.
-TMR reports Host / Device / Effective / Orch / Sched. HBG reports Host / Device
-because its orchestration runs on the host and has no device-side Orch/Sched
-windows. `--serial-orch-sched` is TMR-only and must be rejected for HBG.
+Both runtimes report Host and Device. TMR can also report Effective, Orch
+and Sched. HBG runs orchestration on the Host and measures Sched on A2/A3
+or Calendar on A5/A6. Include AICore whenever its window was captured.
+`--serial-orch-sched` is TMR-only and must be rejected for HBG.
 
 ## Evidence for a performance claim
 
@@ -317,14 +318,18 @@ runtime-inapplicable columns are not zero measurements and must not be printed.
 | ------ | ------ | ---------------- |
 | Host | `[STRACE]` `chip.run` span | steady_clock around dispatch (Python overhead included); rendered from markers by `strace_timing --rounds-table` |
 | Device | `[STRACE]` `chip.run.runner_run.device_wall` span | full on-NPU AICPU run wall (`AicpuPhase::RunWall`, `max(end) − min(start)` across threads); on TMR this whole run + teardown is strictly larger than the windows below |
-| Effective | TMR orch/sched markers' device-domain `ts`+`dur` | TMR only: `max(orch_end,sched_end) − min(orch_start,sched_start)` — the orch∪sched merged window |
-| Orch | `[STRACE]` `…device_wall.orch` span (`--rounds-table`) | TMR only: device orchestrator (graph-build) window |
-| Sched | `[STRACE]` `…device_wall.sched` span (`--rounds-table`) | TMR only: scheduler dispatch/execution window |
+| Effective | TMR Orch and Sched in the same invocation | `max(orch_end, sched_end) − min(orch_start, sched_start)` when both windows are valid |
+| Orch | `…device_wall.orch` | TMR device orchestration window |
+| Sched | `…device_wall.sched` | TMR dispatch and completion, or the A2/A3 HBG scheduling loop |
+| Calendar | `…device_wall.calendar` | A5/A6 HBG from Calendar START through the last observed retirement acknowledgement |
+| AICore | `…runner_run.aicore_wall` | First business kernel start through the last output fence across cores, when measured |
 
-The scene test only *emits* `[STRACE]` markers to stderr; `benchmark_rounds.sh`
-tees the run and renders the Host/Device/Effective/Orch/Sched table with
-`python -m simpler_setup.tools.strace_timing <log> --rounds-table`. All columns
-come from the markers (onboard and sim) — no CANN device log is read.
+`benchmark_rounds.sh` captures the scene's `[STRACE]` markers and runs
+`python -m simpler_setup.tools.strace_timing <log> --rounds-table`. The
+table and Host Swimlane use the same [phase checks](../../../docs/dfx/device-phases.md#fixed-phases-implemented).
+A missing parent, duplicate declaration or out-of-bounds phase excludes
+that measurement from the average. Check the capture before interpreting
+a missing column.
 
 Use Effective as the TMR headline metric. HBG has no equivalent phase window:
 report Host and Device independently and do not synthesize an overall score
@@ -341,8 +346,8 @@ process. Set it explicitly for manual runs that need device timing.
 
 ### Single Mode
 
-Use the runtime's actual column set; the five-column example below is TMR. An
-HBG table contains only Host and Device.
+Use the columns present in the run. The five-column example below is TMR.
+An A5 HBG capture can show Host, Device, AICore and Calendar.
 
 ```text
 Benchmark at: <short SHA>
@@ -359,8 +364,9 @@ benchmark_bgemm                  370000.0        7100.0          892.1          
 
 Show a comparison table per metric (one row per metric per example), **grouped
 by runtime**. For TMR, `Effective` is the headline metric used in the overall
-summary and the other four are context. HBG has no combined headline metric:
-show Host and Device as independent rows and summarize regressions separately.
+summary. For HBG, compare Host and Device independently. Include Sched,
+Calendar and AICore as diagnostic rows when measured. Compare each metric
+only when both runs captured it.
 
 ```text
 Merge-base: <short SHA>  →  HEAD: <short SHA> (+ uncommitted)
@@ -422,6 +428,6 @@ If any example shows > 5% regression, highlight it explicitly.
 - [ ] (Compare mode) Baseline completed — venv activated, `pwd` confirmed worktree path before running
 - [ ] Current completed in main workspace
 - [ ] Worktree cleaned up (compare mode)
-- [ ] Results table uses TMR's five columns or HBG's Host / Device columns
+- [ ] Results include every captured metric and derive Effective only from valid Orch and Sched pairs
 - [ ] (Compare mode) Device difference noted if applicable
 - [ ] (Compare mode) Regressions > 2% flagged

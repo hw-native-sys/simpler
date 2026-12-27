@@ -1128,9 +1128,6 @@ public:
      */
     struct DeviceRunTiming {
         uint64_t wall_ns{0};
-        // Parts of RunWall before the first executor call and after the last return.
-        uint64_t entry_ns{0};
-        uint64_t exit_ns{0};
         uint64_t aicore_wall_ns{0};
         uint64_t aicore_start_cycle{0};
         uint64_t aicore_end_cycle{0};

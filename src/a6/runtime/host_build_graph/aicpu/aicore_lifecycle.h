@@ -128,6 +128,7 @@ private:
 
     struct alignas(64) ThreadWorkWindow {
         AicoreWorkWindowAccumulator summary;
+        uint64_t retirement_cycle{0};
     };
 
     CoreState cores_[kMaxWorkers]{};

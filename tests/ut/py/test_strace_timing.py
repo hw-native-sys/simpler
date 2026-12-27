@@ -35,6 +35,7 @@ from simpler_setup.tools.strace_timing import (
     parse_spans,
     print_rounds_table,
     print_tpot_table,
+    print_tree,
     read_log_spans,
     span_family,
 )
@@ -674,6 +675,71 @@ def test_cli_rejects_a_directory_with_no_span_files(tmp_path):
         main([str(empty)])
 
 
+@pytest.mark.parametrize("hid", ["0", "abc"])
+def test_callable_summaries_exclude_out_of_invocation_events(hid):
+    lines = [
+        _span_record(pid=1, tid=1, inv=0, hid="0", name="chip.run.proof.event_wait", ts=20, dur=0),
+        _span_record(pid=1, tid=1, inv=1, hid=hid, name="chip.run", ts=100, dur=500_000),
+        _span_record(
+            pid=1, tid=1, inv=1, hid=hid, name="chip.run.runner_run.device_wall", ts=0, dur=250_000, attrs="clk=dev"
+        ),
+    ]
+    buckets = bucket_by_hid(group_invocations(parse_spans(lines)))
+    rounds, tree, tpot = StringIO(), StringIO(), StringIO()
+    print_rounds_table(buckets, stream=rounds)
+    print_tree(buckets, stream=tree)
+    print_tpot_table(buckets, stream=tpot)
+    assert "Avg Host: 500.0 us  |  Avg Device: 250.0 us [1/1]" in rounds.getvalue()
+    assert f"callable hid={hid} (prefill) — 1 invocation" in tree.getvalue()
+    assert f"callable hid={hid} — 1 invocation(s)" in tpot.getvalue()
+    for output in (tree, tpot):
+        assert output.getvalue().count("callable hid=") == 1
+        assert "event_wait" not in output.getvalue()
+
+
+@pytest.mark.parametrize("missing_runner", [1, 2])
+def test_tree_keeps_one_median_when_a_host_ancestor_is_missing(missing_runner):
+    runner = "chip.run.runner_run"
+    wall = runner + ".device_wall"
+    lines = []
+    for inv, duration in ((1, 1000), (2, 3000)):
+        lines.append(_record(1, inv, "chip.run", dur=5000))
+        if inv != missing_runner:
+            lines.append(_record(1, inv, runner, dur=4000))
+        lines.append(_record(1, inv, runner + ".prepare", dur=duration))
+        lines.append(_record(1, inv, wall, "clk=dev di=wall dt=Stream dl=RunWall", ts=0, dur=duration))
+        lines.append(
+            _record(1, inv, wall + ".execute", "clk=dev di=exec dp=wall dt=Stream dl=Execute", ts=0, dur=duration)
+        )
+
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations(parse_spans(lines))), stream=output)
+    rows = [line for line in output.getvalue().splitlines() if line.endswith(" us")]
+    assert len(rows) == 5
+    for label in ("    prepare", "    RunWall", "      Execute"):
+        [row] = [line for line in rows if line.startswith(label)]
+        assert row.endswith(" 2.0 us")
+
+
+def test_tree_never_borrows_missing_device_parent_from_another_invocation():
+    wall = "chip.run.runner_run.device_wall"
+    records = []
+    for inv in (1, 2):
+        records.append(_record(1, inv, "chip.run", dur=5000))
+        records.append(_record(1, inv, wall, "clk=dev di=wall dt=Stream dl=RunWall", ts=0, dur=4000))
+        if inv == 1:
+            records.append(
+                _record(1, inv, wall + ".execute", "clk=dev di=exec dp=wall dt=Stream dl=Execute", ts=0, dur=4000)
+            )
+        records.append(
+            _record(1, inv, wall + ".sched", "clk=dev di=s dp=exec dt=Worker dl=Sched", ts=0, dur=inv * 1000)
+        )
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations(parse_spans(records))), stream=output)
+    [sched] = [line for line in output.getvalue().splitlines() if "Sched" in line]
+    assert sched.endswith(" 1.0 us")
+
+
 def test_rounds_table_omits_tmr_only_columns_when_only_host_and_device_exist():
     lines = []
     for inv, host_dur, device_dur in ((1, 100_000, 20_000), (2, 120_000, 24_000)):
@@ -715,6 +781,44 @@ def test_rounds_table_reports_aicore_wall_separately_from_device_wall():
     print_rounds_table(buckets, stream=output)
     assert "Avg AICore: 480.0 us" in output.getvalue()
     assert "Avg Device: 750.0 us [1/1]" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("marker", "fields", "start", "dur", "label", "expected", "absent"),
+    [
+        ("orch", "dt=AICPU_Orchestrator dl=AICPU_Orch", 50_000, 300_000, "AICPU Orch", "Effective: 475.0", "Calendar"),
+        (
+            "calendar",
+            "dt=AICPU_Stream dl=Calendar_Window",
+            30_000,
+            600_000,
+            "Calendar Window",
+            "Calendar: 600.0",
+            "Effective",
+        ),
+    ],
+)
+def test_tree_shows_measured_phases_and_rounds_derive_effective_only_with_orch(
+    marker, fields, start, dur, label, expected, absent
+):
+    wall = "chip.run.runner_run.device_wall"
+    records = [
+        _record(1, 1, "chip.run", dur=900_000),
+        _record(1, 1, wall, "clk=dev di=wall dt=AICPU_Stream dl=AICPU_RunWall", ts=0, dur=750_000),
+        _record(1, 1, wall + "." + marker, f"clk=dev di={marker} dp=wall {fields}", ts=start, dur=dur),
+        _record(
+            1, 1, wall + ".sched", "clk=dev di=sched dp=wall dt=AICPU_Scheduler dl=AICPU_Sched", ts=100_000, dur=425_000
+        ),
+    ]
+    buckets = bucket_by_hid(group_invocations(parse_spans(records)))
+    tree, rounds = StringIO(), StringIO()
+    print_tree(buckets, stream=tree)
+    print_rounds_table(buckets, stream=rounds)
+    assert "Effective" not in tree.getvalue()
+    assert label in tree.getvalue() and "AICPU Sched" in tree.getvalue()
+    assert "Avg Sched: 425.0 us" in rounds.getvalue()
+    assert f"Avg {expected} us" in rounds.getvalue()
+    assert absent not in rounds.getvalue()
 
 
 def _run_records(

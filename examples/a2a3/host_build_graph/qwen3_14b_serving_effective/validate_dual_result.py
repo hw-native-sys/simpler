@@ -63,6 +63,9 @@ def main() -> int:
         steady_skip=int(benchmark["scenario"]["steady_skip_dispatches"]),
     )
     _require(recomputed["aggregation"] == trace["aggregation"], "trace aggregation does not match run.log")
+    _require(
+        recomputed["effective_source"] == trace["effective_source"], "trace effective source does not match run.log"
+    )
     _require(recomputed["official_metrics"] == trace["official_metrics"], "trace metrics do not match run.log")
     expected_slots = [index % 2 for index in range(args.steps)]
     actual_slots = [int(row["slot_id"]) for row in rows]
@@ -129,6 +132,7 @@ def main() -> int:
         ],
         "runner_run_ms": recomputed["official_metrics"]["runner_run_ms"]["pooled_steady_stats"],
         "effective_ms": effective,
+        "effective_source": recomputed["effective_source"],
         "effective_over_50ms_count": sum(float(row["effective_ms"]) > 50.0 for row in rows[steady_skip:]),
         "effective_over_70ms_count": sum(float(row["effective_ms"]) > 70.0 for row in rows[steady_skip:]),
     }

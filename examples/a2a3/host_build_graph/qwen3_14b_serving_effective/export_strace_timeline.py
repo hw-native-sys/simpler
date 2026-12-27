@@ -124,7 +124,6 @@ def export(log_path: Path, output_dir: Path) -> dict[str, object]:
                     "schema": "simpler-strace-chrome-timeline-v1",
                     "runtime": "host_build_graph",
                     "device_clock_alignment": "per-invocation chip.run.runner_run start",
-                    "device_phase_contract": "HBG exposes device_wall without TMR subspans",
                 },
             },
             separators=(",", ":"),
@@ -142,11 +141,6 @@ def export(log_path: Path, output_dir: Path) -> dict[str, object]:
         "unaligned_device_span_count": unaligned,
         "device_phase_counts": dict(sorted(phase_counts.items())),
         "runtime": "host_build_graph",
-        "device_wall_only": True,
-        "missing_device_subspans": [
-            "chip.run.runner_run.device_wall.orch",
-            "chip.run.runner_run.device_wall.sched",
-        ],
     }
     (output_dir / "simpler_strace_timeline_summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",

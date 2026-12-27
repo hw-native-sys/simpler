@@ -57,6 +57,7 @@
 #include "common/platform_config.h"
 #include "common/host_span_scope.h"
 #include "common/strace.h"
+#include "host/device_phase_trace.h"
 #include "common/unified_log.h"
 #include "host/acl_error_log.h"
 #include "host_log.h"
@@ -1427,12 +1428,6 @@ int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, cons
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
-// Emit device-domain trace markers for the AICPU phases. RunWall (the whole
-// on-NPU wall, i.e. the former RunTiming.device_wall) is emitted at depth 2
-// under runner_run; its preamble/so_load/graph_build/post_orch subdivisions are
-// emitted at depth 3 beneath it. Phases never stamped (0 ns) are skipped.
-// Capture and emission share one gate, so a gated-off run performs no transfers
-// for markers that cannot reach the log.
 static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipeline_slot) {
     if (!device_phase_capture_enabled(runner->host_clock_alignment_log_required(pipeline_slot))) return;
     // One read of this run's own record: every field below belongs to the run
@@ -1460,82 +1455,29 @@ static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipelin
         // and run N+1's device start is
         // `dev_start_cycle(N+1) - dev_end_cycle(N)`, differenced as integers and
         // converted with `dev_cnt_hz` afterwards.
-        char dev_attrs[160];
-        const int written = std::snprintf(
-            dev_attrs, sizeof(dev_attrs), "clk=dev dev_id=%d dev_start_cycle=%llu dev_end_cycle=%llu dev_cnt_hz=%llu",
-            timing.device_id, static_cast<unsigned long long>(timing.run_wall_start_cycles),
+        char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+        std::snprintf(
+            attrs, sizeof(attrs), "%s dev_id=%d dev_start_cycle=%llu dev_end_cycle=%llu dev_cnt_hz=%llu",
+            simpler::device_trace::kWallAttributes, timing.device_id,
+            static_cast<unsigned long long>(timing.run_wall_start_cycles),
             static_cast<unsigned long long>(timing.run_wall_end_cycles),
             static_cast<unsigned long long>(timing.sys_cnt_hz)
         );
-        if (written > 0 && static_cast<size_t>(written) < sizeof(dev_attrs)) {
-            STRACE_DEV_SPAN_AT_A(
-                "chip.run.runner_run.device_wall", 0, static_cast<long long>(run_wall_ns), 2, dev_attrs
-            );
-        } else {
-            STRACE_DEV_SPAN_AT("chip.run.runner_run.device_wall", 0, static_cast<long long>(run_wall_ns), 2);
-        }
-        if (timing.entry_ns != 0) {
-            STRACE_DEV_SPAN_AT("chip.run.runner_run.device_wall.entry", 0, static_cast<long long>(timing.entry_ns), 3);
-        }
-        if (timing.exit_ns != 0) {
-            STRACE_DEV_SPAN_AT(
-                "chip.run.runner_run.device_wall.exit", static_cast<long long>(run_wall_ns - timing.exit_ns),
-                static_cast<long long>(timing.exit_ns), 3
-            );
-        }
+        STRACE_DEV_SPAN_AT_A(simpler::device_trace::kWallName, 0, static_cast<long long>(run_wall_ns), 2, attrs);
+        constexpr int executor = static_cast<int>(AicpuPhase::Executor);
+        simpler::device_trace::emit_executor(run_wall_ns, timing.phase_start_ns[executor], timing.phase_ns[executor]);
     }
-    struct PhaseName {
-        AicpuPhase phase;
-        const char *name;
-    };
-    static const PhaseName kPhases[] = {
-        {AicpuPhase::Preamble, "chip.run.runner_run.device_wall.preamble"},
-        {AicpuPhase::SoLoad, "chip.run.runner_run.device_wall.so_load"},
-        {AicpuPhase::GraphBuild, "chip.run.runner_run.device_wall.graph_build"},
-        {AicpuPhase::ConfigValidate, "chip.run.runner_run.device_wall.config_validate"},
-        {AicpuPhase::SmReset, "chip.run.runner_run.device_wall.sm_reset"},
-        {AicpuPhase::PostOrch, "chip.run.runner_run.device_wall.post_orch"},
-        {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},
-        {AicpuPhase::SchedWindow, "chip.run.runner_run.device_wall.sched"},
-    };
-    // Executor supplies the two boundaries inside RunWall above.
-    static_assert(
-        sizeof(kPhases) / sizeof(kPhases[0]) == NUM_AICPU_PHASES - 2,
-        "kPhases[] must list every AicpuPhase except RunWall and Executor"
+    simpler::device_trace::emit_runtime_phases(
+        true,
+        [&](AicpuPhase phase) {
+            return timing.phase_start_ns[static_cast<int>(phase)];
+        },
+        [&](AicpuPhase phase) {
+            return timing.phase_ns[static_cast<int>(phase)];
+        }
     );
-    for (const auto &p : kPhases) {
-        const uint64_t ns = timing.phase_ns[static_cast<int>(p.phase)];
-        if (ns != 0) {
-            STRACE_DEV_SPAN_AT(
-                p.name, static_cast<long long>(timing.phase_start_ns[static_cast<int>(p.phase)]),
-                static_cast<long long>(ns), 3
-            );
-        }
-    }
-
-    // Selective task-timing slots: one span per complete slot, start = dispatch
-    // and duration = finish - dispatch, both on the phase timeline so cross-slot
-    // intervals (e.g. finish(slot_1) - dispatch(slot_0)) stay recoverable.
-    // Untagged / incomplete slots read back 0/0 and are skipped.
-    static const char *const kTaskSlotNames[NUM_TASK_TIMING_SLOTS] = {
-        "chip.run.runner_run.device_wall.task_slot_0",  "chip.run.runner_run.device_wall.task_slot_1",
-        "chip.run.runner_run.device_wall.task_slot_2",  "chip.run.runner_run.device_wall.task_slot_3",
-        "chip.run.runner_run.device_wall.task_slot_4",  "chip.run.runner_run.device_wall.task_slot_5",
-        "chip.run.runner_run.device_wall.task_slot_6",  "chip.run.runner_run.device_wall.task_slot_7",
-        "chip.run.runner_run.device_wall.task_slot_8",  "chip.run.runner_run.device_wall.task_slot_9",
-        "chip.run.runner_run.device_wall.task_slot_10", "chip.run.runner_run.device_wall.task_slot_11",
-        "chip.run.runner_run.device_wall.task_slot_12", "chip.run.runner_run.device_wall.task_slot_13",
-        "chip.run.runner_run.device_wall.task_slot_14", "chip.run.runner_run.device_wall.task_slot_15",
-    };
-    for (int s = 0; s < NUM_TASK_TIMING_SLOTS; ++s) {
-        const uint64_t dispatch_ns = timing.task_slot_dispatch_ns[s];
-        const uint64_t finish_ns = timing.task_slot_finish_ns[s];
-        if (finish_ns > dispatch_ns) {
-            STRACE_DEV_SPAN_AT(
-                kTaskSlotNames[s], static_cast<long long>(dispatch_ns), static_cast<long long>(finish_ns - dispatch_ns),
-                3
-            );
-        }
+    for (int i = 0; i < NUM_TASK_TIMING_SLOTS; ++i) {
+        simpler::device_trace::emit_task_slot(i, timing.task_slot_dispatch_ns[i], timing.task_slot_finish_ns[i]);
     }
 }
 

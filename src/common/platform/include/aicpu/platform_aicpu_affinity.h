@@ -84,12 +84,11 @@ int32_t platform_aicpu_affinity_thread_idx();
 // (same-value) store. Sim's basic gate does NOT assign an exec index, so
 // platform_aicpu_affinity_thread_idx() would return -1 inside the AICPU `.so`;
 // the executor resolves the real index (via its own fallback counter) and
-// publishes it here so every per-thread reader in the `.so` agrees — in
-// particular the per-thread AICPU phase-record slot
-// (aicpu_phase_self_records()), which otherwise has no valid index on sim and
-// drops every sub-phase stamp. Must be called on the executing thread, before
-// any phase stamping. The executing thread must have a bound identity cell;
-// direct executor callers must bind first. An unbound setter logs and terminates.
+// publishes it here for per-thread readers in the `.so`. Bind the index before
+// using DFX_SCOPE without an explicit role. Phases that supply their own index
+// can run earlier, including Preamble during the handshake.
+// The executing thread must have a bound identity cell. Direct executor callers
+// must bind first. An unbound setter logs and terminates.
 void platform_aicpu_affinity_set_thread_idx(int32_t idx);
 
 // The native index includes filtered callbacks. It is not a runtime role index.

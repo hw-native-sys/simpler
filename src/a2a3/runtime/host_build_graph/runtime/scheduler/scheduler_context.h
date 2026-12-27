@@ -589,12 +589,14 @@ private:
 
     __attribute__((noinline)) bool check_idle_timeout(
         int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, uint64_t scheduler_timeout_cycles,
-        uint64_t last_progress_ts, int32_t &idle_iterations, int32_t last_progress_count, int32_t &timeout_rc
+        uint64_t last_progress_ts, int32_t &idle_iterations, int32_t last_progress_count, int32_t &timeout_rc,
+        AicpuPhaseTimer &sched_timer
     );
 
     __attribute__((noinline)) bool check_resolution_timeout(
         int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, uint64_t now,
-        uint64_t scheduler_timeout_cycles, uint64_t observed_materialization, uint64_t &last_progress_ts
+        uint64_t scheduler_timeout_cycles, uint64_t observed_materialization, uint64_t &last_progress_ts,
+        AicpuPhaseTimer &sched_timer
     );
 
     __attribute__((noinline, cold)) void log_stall_diagnostics(

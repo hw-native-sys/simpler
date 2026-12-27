@@ -6339,9 +6339,7 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::by
     // when an AICPU callback failed before reaching its entry gate.
     if (buf.header.phase_generation != submission_storage_[pipeline_slot]->phase_generation) return;
 
-    // Reduce across threads: per phase, min(start) + span = max(end) - min(start)
-    // in cycles. RunWall (slot 0) is published as wall_ns for backward
-    // compatibility; its duration is the whole-run wall.
+    // Callback and execution-role indices are independent. Reduce each slot separately.
     uint64_t start_cycles[NUM_AICPU_PHASES];
     uint64_t span_cycles[NUM_AICPU_PHASES];
     reduce_aicpu_phase_windows(buf.phases, kThreads, start_cycles, span_cycles);
@@ -6356,42 +6354,27 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::by
     // Sub-phases and task slots share the callback start as their time origin.
     // With no complete RunWall, place them relative to the first complete phase.
     const uint64_t run_wall_start = start_cycles[static_cast<int>(AicpuPhase::RunWall)];
+    constexpr int executor = static_cast<int>(AicpuPhase::Executor);
     uint64_t origin = run_wall_start;
     if (origin == kPhaseUnset) {
         origin = *std::min_element(start_cycles, start_cycles + NUM_AICPU_PHASES);
     }
 
-    for (int p = 0; p < NUM_AICPU_PHASES; ++p) {
-        out.phase_ns[p] = span_cycles[p] > 0 ? static_cast<uint64_t>(cycles_to_us(span_cycles[p]) * 1000.0) : 0;
-        if (p != static_cast<int>(AicpuPhase::RunWall) && start_cycles[p] != kPhaseUnset && origin != kPhaseUnset &&
-            start_cycles[p] >= origin) {
-            out.phase_start_ns[p] = static_cast<uint64_t>(cycles_to_us(start_cycles[p] - origin) * 1000.0);
-        }
-    }
-    out.wall_ns = out.phase_ns[static_cast<int>(AicpuPhase::RunWall)];
-
-    // The offsets above are rebased on this run's origin, so they cannot express
-    // the interval between two runs. Keep RunWall's bounds as raw sys-counter
-    // ticks: that counter is a monotone rescaling of CNTVCT_EL0 and is not reset
-    // per run, so consecutive runs' ticks are directly comparable, and a
-    // consumer differences the ticks before converting rather than converting
-    // each bound first.
     if (run_wall_start != kPhaseUnset) {
+        // Retain the absolute ticks for gaps between consecutive runs.
         out.run_wall_start_cycles = run_wall_start;
         out.run_wall_end_cycles = run_wall_start + span_cycles[static_cast<int>(AicpuPhase::RunWall)];
-
-        // Reduce callbacks and execution roles independently. A per-thread
-        // difference would miss filtered callbacks at either end.
-        constexpr int executor = static_cast<int>(AicpuPhase::Executor);
-        const uint64_t last_return = start_cycles[executor] + span_cycles[executor];
-        if (span_cycles[executor] != 0 && start_cycles[executor] >= run_wall_start &&
-            last_return <= out.run_wall_end_cycles) {
-            out.entry_ns = out.phase_start_ns[executor];
-            // Convert the boundary relative to RunWall so rounding cannot
-            // invent an exit when the two end ticks are identical.
-            out.exit_ns = out.wall_ns - static_cast<uint64_t>(cycles_to_us(last_return - run_wall_start) * 1000.0);
-        }
     }
+    // Convert shared boundaries from the same origin. Rounding each duration
+    // separately can push a child a nanosecond past the end of its parent.
+    for (int p = 0; p < NUM_AICPU_PHASES; ++p) {
+        if (start_cycles[p] == kPhaseUnset || start_cycles[p] < origin) continue;
+        const auto end = start_cycles[p] + span_cycles[p];
+        if (p == executor && (run_wall_start == kPhaseUnset || end > out.run_wall_end_cycles)) continue;
+        out.phase_start_ns[p] = static_cast<uint64_t>(cycles_to_us(start_cycles[p] - origin) * 1000.0);
+        out.phase_ns[p] = static_cast<uint64_t>(cycles_to_us(end - origin) * 1000.0) - out.phase_start_ns[p];
+    }
+    out.wall_ns = out.phase_ns[static_cast<int>(AicpuPhase::RunWall)];
 
     // Only dispatched timing slots contribute to the phase timeline.
     constexpr int kTailRecords = task_timing_buffer_slots(kThreads);

@@ -32,12 +32,14 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -591,9 +593,8 @@ public:
     // device-phase trace markers from the sim c_api, mirroring onboard.
     uint64_t last_device_phase_ns(AicpuPhase phase) const { return device_phase_ns_[static_cast<int>(phase)]; }
     uint64_t last_aicore_wall_ns() const { return aicore_wall_ns_; }
-    // Per-phase start offset (ns) on a common device-clock timeline (origin =
-    // earliest sub-phase start), so device spans carry a device-domain `ts` and
-    // the orch∪sched "Effective" window is computable. 0 for RunWall / unstamped.
+    // Device-clock offset (ns) from the earliest complete runtime phase.
+    // Host-clock RunWall and unstamped phases have offset zero.
     uint64_t last_device_phase_start_ns(AicpuPhase phase) const {
         return device_phase_start_ns_[static_cast<int>(phase)];
     }
@@ -1121,12 +1122,19 @@ protected:
     // AICore execute functions via the platform-regs setter functions.
     KernelArgs kernel_args_;
 
-    // Platform-level device wall buffer: 8-byte device-resident slot whose
-    // address rides on KernelArgs.device_wall_data_base. AICPU writes the
-    // run wall (ns) through that pointer; this DeviceRunner pulls it back
-    // via copy_from_device after stream sync and caches it for
-    // last_device_wall_ns(). Allocated lazily at enqueue, freed in finalize().
-    void *device_wall_dev_ptr_{nullptr};
+    // Sim measures RunWall on the host clock. Each executing callback writes
+    // its own elapsed time, and drain takes the latest one after joining.
+    struct DeviceTiming {
+        std::optional<DevicePhaseBufferStorage<PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH>> buffer;
+        std::chrono::steady_clock::time_point start;
+        std::array<uint64_t, PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH> wall_ns{};
+
+        uint64_t arm(bool clock_alignment);
+        void start_wall();
+        void finish_wall(int callback_index);
+    };
+    void read_device_timing(const DeviceTiming &timing);
+
     uint64_t device_wall_ns_{0};
     uint64_t device_phase_ns_[NUM_AICPU_PHASES] = {0};
     uint64_t aicore_wall_ns_{0};
