@@ -232,11 +232,12 @@ run uses a private snapshot, the upload and wait occur **after**
 `chip.run.prepare_execution` returns, still inside prepare. See
 [HBG bind phases](hbg-bind-phases.md) for the full-packet path and replay timing.
 
-Both runtimes support the optional `device_wall` span. Its
+Both runtimes support the optional `device_wall` span. Onboard it covers all
+Simpler AICPU callbacks, including those filtered out at entry. Its
 `.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}`
 children are TMR-only; HBG orchestration runs on the host and stamps none of
-those phases. All emitted device spans are tagged `clk=dev`. They are not host
-`steady_clock` spans: the AICPU stamps raw sys-counter cycles into a host-allocated buffer
+those phases. All emitted device spans are tagged `clk=dev`.
+Onboard, the AICPU stamps raw sys-counter cycles into a host-allocated buffer
 (whose address rides on `KernelArgs::device_wall_data_base`), the host reads it
 back after stream-sync, converts cycles → ns, and emits the marker. `orch`/
 `sched` are the orchestrator/scheduler windows that formerly only appeared as
@@ -269,9 +270,9 @@ spans *within* one run and says nothing about the interval *between* two runs.
 | attribute | meaning |
 | --------- | ------- |
 | `dev_id` | the device these ticks were stamped on; ticks from different devices are not comparable |
-| `dev_start_cycle` | RunWall's `min_start` across AICPU threads, in sys-counter ticks |
-| `dev_end_cycle` | RunWall's `max_end` across AICPU threads, same unit |
-| `dev_cnt_hz` | tick rate those two are expressed in (50 MHz a2a3, 1 GHz a5) |
+| `dev_start_cycle` | Earliest Simpler AICPU callback entry, in sys-counter ticks |
+| `dev_end_cycle` | Latest timestamp just before a Simpler AICPU callback returns, in the same unit |
+| `dev_cnt_hz` | Tick rate for both bounds (50 MHz on A2/A3, 1 GHz on A5 and A6) |
 
 The ticks come from `get_sys_cnt_aicpu()`, which reads the free-running
 `CNTVCT_EL0` **rescaled into the `PLATFORM_PROF_SYS_CNT_FREQ` unit**
@@ -286,12 +287,15 @@ inter-run gap is
 gap = (dev_start_cycle(N+1) - dev_end_cycle(N)) / dev_cnt_hz
 ```
 
+This gap includes platform work between the two callback windows. Use the
+platform task timeline to separate launch and return overhead from time
+between tasks.
+
 **Difference the ticks, then convert.** Converting each bound to ns first rounds
 both ends and can consume a sub-microsecond gap entirely. `sys_cnt_elapsed_ns()`
 in `aicpu/device_time.h` is that operation with the overflow guards already in
-place. `ts` stays 0 on this
-span because it is the origin the depth-3 sub-phases are positioned against;
-moving it to an absolute instant would invert their containment. Comparability
+place. `RunWall` has `ts=0`. Onboard subphase offsets include the time from the
+earliest callback entry to each subphase. Comparability
 holds within one device and one counter epoch — it says nothing across a device
 reset, and these ticks are never comparable to the host clock. Both bounds read
 back as 0 when the phase went unstamped, which also covers the misconfigured

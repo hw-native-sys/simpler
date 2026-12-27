@@ -100,10 +100,10 @@ struct KernelArgs {
     uint64_t scope_stats_data_base{0};  // ScopeStatsBuffer device pointer; 0 when scope_stats is off.
                                         // The host maintains a separate shadow and
                                         // refreshes it via rtMemcpy DEVICE_TO_HOST at dump time.
-    // Device pointer to an 8-byte buffer that the platform AICPU entry writes
-    // the run-wall (ns) into. Allocated once at simpler_init, kept resident.
-    // See the a2a3 kernel_args.h for the full design rationale (CANN's
-    // AICPU args copy makes inline fields write-only).
+    // Device phase buffer for this run. CANN copies the AICPU arguments,
+    // so timing records must reside outside the launch argument block.
+    // Every launch callback writes its own RunWall record in raw counter
+    // cycles. The host reduces the records and converts to nanoseconds.
     uint64_t device_wall_data_base{0};
 
     // A zero address disables private result publication.

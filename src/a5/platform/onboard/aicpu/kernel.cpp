@@ -41,9 +41,9 @@
 
 // Device timing capture: KernelArgs.device_wall_data_base addresses a fixed
 // header followed by per-thread phase records and an optional task-timing tail.
-// Every surviving simpler_aicpu_exec_abi2 thread writes its own phase slot with
-// plain stores. The final thread publishes whether the tail was used, allowing
-// the host to skip that D2H when no task was tagged.
+// Each callback records RunWall by launch index, including filtered callbacks.
+// Selected callbacks record sub-phases by execution role. The last participant
+// flags tail use so the host can skip its D2H when no task was tagged.
 
 // Forward declaration of aicpu_execute (implemented in aicpu_executor.cpp).
 // simpler_aicpu_register_callable is NOT declared/forwarded here: it is
@@ -127,16 +127,11 @@ static int execute_platform_task(Runtime *runtime, const PlatformEntryArgs &entr
     // arguments are borrowed. Base and offset stay separate: the runtime forms
     // the payload address only after checking both against its descriptor.
     set_platform_entry_args(platform_aicpu_affinity_thread_idx(), entry_args);
-    AicpuPhaseScope run_wall(AicpuPhase::RunWall);
 
     int rc = aicpu_execute(runtime);
     if (rc != 0) {
         LOG_ERROR("simpler_aicpu_exec: aicpu_execute failed with rc=%d", rc);
-        return rc;
     }
-
-    // Run-wall end is stamped by run_wall's destructor (covers the early return
-    // above too); host reduces max(end) - min(start) → ns.
     return rc;
 }
 
@@ -163,6 +158,8 @@ struct PlatformEntry {
 extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(void *arg) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
+    const uint64_t wall_base = args->device_wall_data_base;
+    const uint64_t wall_start = wall_base != 0 ? get_sys_cnt_aicpu() : 0;
     if (args->execution_gate_address != 0 || args->execution_gate_identity != 0 ||
         args->execution_gate_generation != 0) {
         return -1;
@@ -216,6 +213,9 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         HbgExecutionImage header{};
         std::memcpy(&header, invocation.execution_image, sizeof(header));
         if (header.reference_count != 0) aicpu_wait_for_native_invocation_callbacks();
+    }
+    if (wall_base != 0) {
+        aicpu_record_run_wall(wall_base, entry.callback_index, wall_start, get_sys_cnt_aicpu());
     }
     return status;
 }

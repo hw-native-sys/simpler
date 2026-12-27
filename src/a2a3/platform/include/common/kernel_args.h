@@ -132,12 +132,12 @@ struct KernelArgs {
     // KernelArgs as a CANN-private copy (see launch_aicpu_payload), so an
     // inline field would be write-only from AICPU;
     // the dedicated host-allocated buffer's address travels via this field.
-    // Onboard layout: one { start_cycle, end_cycle } pair per launched AICPU
-    // thread (PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH pairs, raw sys-counter
-    // cycles). Each surviving thread writes its own slot (plain stores, no
-    // atomics); the host reduces max(end) - min(start) -> ns on readback (see
-    // ensure_device_wall_buffer / read_device_wall_ns). Sim keeps the simpler
-    // single-uint64 wall_ns write-through (sim AICPU and host share memory).
+    // The onboard device phase buffer includes one RunWall record per
+    // launch callback. Even a filtered callback can supply the earliest
+    // entry or latest exit. The host reduces max(end) - min(start) in
+    // raw counter cycles and converts the result to nanoseconds.
+    // Execution sub-phases use the thread's assigned role.
+    // See device_phase.h for the header, phase and task timing layout.
     // Zero when the buffer was not allocated.
     uint64_t device_wall_data_base{0};
 

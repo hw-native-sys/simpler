@@ -9,17 +9,17 @@ generalization to a fixed set of phases, and the design for variable phases.
 
 ## Fixed phases (implemented)
 
-The on-NPU portion of `simpler_run`'s blocking wait subdivides into a **small,
-closed set** of phases, each of which fires **exactly once per run per AICPU
-thread**. Because the cardinality is fixed, a plain indexed store suffices — no
-ring, no rotation, no recycling. This is the same model the original single
-run-wall `{start, end}` pair used, generalized to `N` pairs.
+On A2/A3, A5 and A6, onboard `RunWall` spans the earliest entry into a
+Simpler AICPU callback through the latest timestamp just before a callback
+returns. It includes callbacks filtered out by the affinity gate, entry
+initialization, execution and completion cleanup. Platform work before the
+first entry and after the last return lies outside this window.
 
 `enum class AicpuPhase` (`src/common/platform/include/common/device_phase.h`):
 
 | Phase | Window |
 | ----- | ------ |
-| `RunWall` | whole-run AICPU wall (the legacy `device_wall`, slot 0) |
+| `RunWall` | AICPU callback window (`device_wall`, phase 0) |
 | `Preamble` | executor init + wait-for-init before orchestration |
 | `SoLoad` | orchestration-SO `dlopen` (real cost only on a first/changed callable; ~0 when cached) |
 | `GraphBuild` | `orchestrate()` — submit tasks (the scheduler dispatches concurrently). **A container** for the two prep sub-phases below plus the `OrchWindow`/`SchedWindow` work. |
@@ -47,13 +47,13 @@ deep-dive — see [l2-timing.md](l2-timing.md).
 ### Buffer layout & flow
 
 * Host allocates one fixed buffer with layout `DevicePhaseBufferHeader |
-  AicpuPhaseRecord[] | TaskTimingRecord[]`. Both record regions are
-  **thread-major**. The 32-byte header precedes nine phase records and sixteen
-  task timing records per launch thread. This totals 2,432 bytes on A2/A3 and
-  5,632 bytes on A5 and A6.
+  AicpuPhaseRecord[] | TaskTimingRecord[]`. The 32-byte header precedes nine
+  phase records and sixteen task timing records per launch thread. This
+  totals 2,432 bytes on A2/A3 and 5,632 bytes on A5 and A6.
 * On A5, a single AICPU entry callback resets the whole buffer on each
-  invocation, including each replay. The affinity gate publishes those stores
-  before the surviving callbacks start `RunWall`. The reset adds no H2D task.
+  invocation, including each replay. Each callback saves its entry timestamp
+  locally. The gate publishes the reset before callbacks write their records.
+  The reset falls inside `RunWall` and adds no H2D task.
   The callback echoes the allocation's generation into the header. Host
   readback requires a complete submission and a matching generation, so a
   skipped entry cannot contribute a previous invocation's timestamps.
@@ -68,13 +68,11 @@ deep-dive — see [l2-timing.md](l2-timing.md).
   setter, exactly like `set_platform_dump_base` / `set_platform_chip_swimlane_base`
   (onboard: `kernel.cpp` from `KernelArgs::device_wall_data_base`; sim: the host
   dlsym's the setter). **No C++ `thread_local`** (per
-  [dynamic-linking.md](../dynamic-linking.md)); the per-thread slot is resolved
-  from `platform_aicpu_affinity_thread_idx()` (a pthread-key index).
-* Each surviving AICPU thread stamps its **own** slots — plain stores, no
-  atomics. `kernel.cpp` stamps `RunWall`; the inner `aicpu_execute` / scheduler
-  stamp `Preamble`/`SoLoad`/`GraphBuild`/`PostOrch`/`OrchWindow`/`SchedWindow`
-  via `get_platform_phase_base()` + the affinity index — no change to any
-  `extern "C"` signature.
+  [dynamic-linking.md](../dynamic-linking.md)).
+* Onboard `kernel.cpp` indexes `RunWall` by the gate's unique
+  `callback_index`. The executor and scheduler index subphases by the
+  execution role from `platform_aicpu_affinity_thread_idx()`. The same
+  numeric index can refer to different callbacks in the two sets of records.
 * After every AICPU thread arrives at the existing completion gate, the last
   thread scans the task-timing dispatch records once and writes the header's
   `task_timing_tail_used` bit. This is outside the scheduler dispatch hot path;
@@ -88,7 +86,7 @@ deep-dive — see [l2-timing.md](l2-timing.md).
   Direct readback, including the pinned-memory fallback,
   reads the header and phases first and copies the tail only if used.
 * After completion, `DeviceRunnerBase::read_device_wall_ns` checks the phase
-  generation, reduces each phase across threads as `max(end) - min(start)`,
+  generation, reduces each phase across its records as `max(end) - min(start)`,
   and reads task timings only if the header marks the tail in use.
   It caches per-phase ns
   (`last_device_phase_ns`), and emits each non-zero phase as a `clk=dev`
@@ -110,9 +108,7 @@ without device timing. Both Host and device markers require a build with
 
 Onboard, disabled capture passes a null base, skips AICPU stamping and avoids
 timing transfers in both directions. Simulation applies the setting when
-emitting markers. The `chip.run.runner_run.device_wall` span measures
-`RunWall` across the surviving callbacks. On A5 the entry gate and phase
-buffer reset precede that span.
+emitting markers.
 
 ### Reading the phases — they nest and overlap, don't sum them
 
@@ -123,7 +119,8 @@ the structure, not the bare durations:
 ```text
 device_wall (RunWall)                 ── time flows top → bottom (sequential) ──
 │
-├─ preamble                              init + wait-for-init
+├─ callback entry and affinity gate
+├─ preamble                              executor init + wait-for-init
 │
 ├─ graph_build  (CONTAINER):
 │    │
@@ -136,7 +133,8 @@ device_wall (RunWall)                 ── time flows top → bottom (sequenti
 │         └───────────────────────────┘   └─────────────────────────────┘
 │              (finishes first)                 (outlasts orch)
 │
-└─ post_orch                             last-thread teardown (deinit), after sched
+├─ post_orch                             last-thread teardown (deinit), after sched
+└─ completion cleanup and callback return
 ```
 
 The vertical axis is time: `preamble → graph_build → post_orch` are **sequential**
@@ -150,8 +148,8 @@ min(orch_start, sched_start)` (their merged window).
 
 So:
 
-* `device_wall ≈ preamble + graph_build + post_orch` (left-to-right, sequential
-  — `post_orch` is the teardown tail after `graph_build` returns).
+* `device_wall` also covers callback entry and cleanup outside the stamped
+  executor subphases.
 * `graph_build ≈ prep + Effective`, where `prep = config_validate + sm_reset` (sequential) and `Effective = orch ∪ sched` (the concurrent window).
   You **cannot** add `orch + sched` — they overlap; use their union `Effective`.
 * `graph_build − Effective` ≈ `prep` — the front matter, now broken out. See
@@ -165,10 +163,9 @@ So:
 
 ### Sim
 
-Sim captures the same phases as onboard. `RunWall` comes from the host
-`steady_clock` (the way sim has always measured `device_wall`); the finer
-subdivisions (preamble / so_load / graph_build / post_orch + orch / sched) are
-stamped by the AICPU threads inside the dlopen'd runtime SO, exactly as onboard.
+Sim measures `RunWall` with the host `steady_clock` from before simulated
+AICore thread creation to the timestamp stored after `aicpu_execute` returns.
+The simulated AICPU threads stamp subphases inside the runtime SO.
 
 Sim drives those threads through the basic affinity gate, which — unlike the
 onboard filter gate — does not populate `platform_aicpu_affinity_thread_idx()`.
@@ -230,10 +227,9 @@ threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
   `chip.run.runner_run.device_wall.task_slot_<N>`, retaining start and
   duration so cross-slot intervals are recoverable; `Worker.run()` still returns
   `None`. All slots are reset every run, so a failed/short run cannot leak stale
-  data; unset or incomplete slots are skipped. Slots share the phase timeline's
-  `origin` when phases were stamped, and fall back to the earliest tagged
-  dispatch when they were not (e.g. `host_build_graph`, whose device side stamps
-  no orch/sched phases).
+  data; unset or incomplete slots are skipped. Onboard slots share the start of `RunWall`.
+  If that window is missing, the first complete phase supplies the origin.
+  With no complete phases, the earliest tagged dispatch supplies it.
 * **Thread index.** The fold uses the **Scheduler's own thread index** (not
   `platform_aicpu_affinity_thread_idx()`): `host_build_graph` hands its schedulers
   a local index because the sim affinity gate leaves the affinity idx `-1`, so

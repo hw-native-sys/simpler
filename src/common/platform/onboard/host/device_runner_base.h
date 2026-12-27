@@ -1165,7 +1165,7 @@ public:
 
     /**
      * Per-phase start offset (ns) on a common device-clock timeline shared by
-     * all sub-phases of the run (origin = the earliest sub-phase start). Lets
+     * all sub-phases, relative to the earliest callback entry in RunWall. Lets
      * the host emit each device span with a device-domain `ts` so the
      * orchestrator/scheduler windows are comparable (their union is the
      * "Effective" window) and the sub-phases nest correctly. 0 for RunWall (the

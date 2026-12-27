@@ -6277,13 +6277,12 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::by
             static_cast<uint64_t>(cycles_to_us(aicore_work.end_cycle - aicore_work.start_cycle) * 1000.0);
     }
 
-    // Origin = earliest sub-phase start (Preamble..SchedWindow share the device
-    // clock; RunWall is the bracket at offset 0). Sub-phase start offsets from
-    // this origin give a common device-clock timeline so the orchestrator and
-    // scheduler windows are comparable (their union is the "Effective" window).
-    uint64_t origin = kPhaseUnset;
-    for (int p = static_cast<int>(AicpuPhase::Preamble); p < NUM_AICPU_PHASES; ++p) {
-        if (start_cycles[p] != kPhaseUnset && start_cycles[p] < origin) origin = start_cycles[p];
+    // Sub-phases and task slots share the callback start as their time origin.
+    // With no complete RunWall, place them relative to the first complete phase.
+    const uint64_t run_wall_start = start_cycles[static_cast<int>(AicpuPhase::RunWall)];
+    uint64_t origin = run_wall_start;
+    if (origin == kPhaseUnset) {
+        origin = *std::min_element(start_cycles, start_cycles + NUM_AICPU_PHASES);
     }
 
     for (int p = 0; p < NUM_AICPU_PHASES; ++p) {
@@ -6301,7 +6300,6 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::by
     // per run, so consecutive runs' ticks are directly comparable, and a
     // consumer differences the ticks before converting rather than converting
     // each bound first.
-    const uint64_t run_wall_start = start_cycles[static_cast<int>(AicpuPhase::RunWall)];
     if (run_wall_start != kPhaseUnset) {
         out.run_wall_start_cycles = run_wall_start;
         out.run_wall_end_cycles = run_wall_start + span_cycles[static_cast<int>(AicpuPhase::RunWall)];
