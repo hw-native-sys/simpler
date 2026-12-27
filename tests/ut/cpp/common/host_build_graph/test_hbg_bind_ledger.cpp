@@ -7592,7 +7592,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         ASSERT_EQ(bind(runtime, args), 0);
         const auto &pending = runtime.pending_publication();
         const size_t count = pending.prerequisites.size();
-        ASSERT_EQ(count, a5 ? 2u : 0u);
+        ASSERT_EQ(count, a5 && entry != recording_orch_entry ? 2u : 0u);
         std::vector<Captured> expected;
         for (const auto &region : pending.prerequisites) {
             const auto *source = static_cast<const uint8_t *>(region.source);
@@ -7611,18 +7611,40 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
                 tasks ? simpler::percounter::calendar_working_bytes(entry == recording_orch_entry ? tasks : 0) :
                         pending.bytes
             );
-            // The calendar is staged independently of the execution image.
             using namespace simpler::percounter;
-            const auto *control = calendar_control(runtime);
-            ASSERT_NE(control, nullptr);
-            const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
-            EXPECT_EQ(control->urma_report_address, 0u);
-            const auto &calendar_region = pending.prerequisites.front();
-            EXPECT_EQ(reinterpret_cast<uint64_t>(calendar_region.device_target), base + control->calendar_offset);
             CalendarHeader header{};
-            ASSERT_GE(calendar_region.bytes, sizeof(header));
-            std::memcpy(&header, calendar_region.source, sizeof(header));
-            EXPECT_EQ(header.source_bytes, calendar_region.bytes);
+            PercounterControl seed{};
+            const auto *control = calendar_control(runtime);
+            if (entry == recording_orch_entry) {
+                ASSERT_TRUE(pending.prerequisites.empty());
+                const auto offset = runtime.dev.scheduler_bootstrap.packet_calendar_offset;
+                ASSERT_GT(offset, 0u);
+                const auto sm = reinterpret_cast<uintptr_t>(runtime.get_gm_sm_ptr());
+                const auto start = sm - reinterpret_cast<uintptr_t>(image_target) + offset;
+                ASSERT_LE(start + sizeof(CalendarLaunch), image.size());
+                CalendarLaunch launch{};
+                std::memcpy(&launch, image.data() + start, sizeof(launch));
+                ASSERT_EQ(launch.sink_count, 0u);
+                ASSERT_GE(launch.calendar_bytes, sizeof(header));
+                const auto state = start + CalendarLaunch::state_offset(launch.calendar_bytes);
+                ASSERT_GE(launch.state_bytes, sizeof(seed));
+                ASSERT_LE(state + launch.state_bytes, image.size());
+                std::memcpy(&seed, image.data() + state, sizeof(seed));
+                EXPECT_NE(seed.graph_invocation_count, 0u);
+                EXPECT_EQ(seed.image_bytes, launch.workspace_bytes);
+                control = &seed;
+                std::memcpy(&header, image.data() + start + sizeof(launch), sizeof(header));
+                EXPECT_EQ(header.source_bytes, launch.calendar_bytes);
+            } else {
+                ASSERT_NE(control, nullptr);
+                const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
+                const auto &calendar_region = pending.prerequisites.front();
+                EXPECT_EQ(reinterpret_cast<uint64_t>(calendar_region.device_target), base + control->calendar_offset);
+                ASSERT_GE(calendar_region.bytes, sizeof(header));
+                std::memcpy(&header, calendar_region.source, sizeof(header));
+                EXPECT_EQ(header.source_bytes, calendar_region.bytes);
+            }
+            EXPECT_EQ(control->urma_report_address, 0u);
             ASSERT_LE(header.source_bytes, header.execution_bytes);
             ASSERT_LE(control->calendar_offset, control->image_bytes);
             EXPECT_LE(header.execution_bytes, control->image_bytes - control->calendar_offset);
@@ -7630,7 +7652,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
                 ASSERT_GE(header.span_offset, sizeof(header));
                 ASSERT_EQ(header.span_count, header.boundary_count + 1);
                 ASSERT_LE(
-                    header.span_offset + uint64_t{header.span_count} * sizeof(CalendarSpanRecord), calendar_region.bytes
+                    header.span_offset + uint64_t{header.span_count} * sizeof(CalendarSpanRecord), header.source_bytes
                 );
             }
 #endif

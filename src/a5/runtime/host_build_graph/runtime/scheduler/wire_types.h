@@ -238,12 +238,26 @@ inline __aicore__ int32_t percounter_order_block_num(uint64_t entry) {
     return static_cast<int32_t>((entry >> PERCOUNTER_ORDER_BLOCK_NUM_SHIFT) & PERCOUNTER_ORDER_BLOCK_MASK);
 }
 
-// A synchronous launch carries only the fields needed to initialize its workspace,
-// its terminal notification targets and the bound, immutable Calendar rows.
+// A synchronous launch can carry its final notification targets directly.
 struct CalendarSink {
     uint64_t address;
     uint64_t target;
 };
+
+// The Graph packet carries one input per outer task, indexed by the original task ID.
+struct CalendarCounterInput {
+    uint64_t completion_notify_address;
+    uint32_t completion_notify_target;
+    uint32_t calendar_defer_bit;
+    uint64_t calendar_slot_base;
+};
+static_assert(sizeof(CalendarCounterInput) == 24);
+static_assert(std::is_trivially_copyable_v<CalendarCounterInput> && std::is_standard_layout_v<CalendarCounterInput>);
+
+// Invocation and template offsets match GM. Timing rows exist only in GM.
+inline constexpr uint64_t calendar_counter_inputs_offset(uint64_t task_timing_offset, uint64_t counters_offset) {
+    return task_timing_offset ? task_timing_offset : counters_offset;
+}
 
 struct alignas(64) CalendarLaunch {
     uint64_t workspace_bytes;
@@ -255,6 +269,17 @@ struct alignas(64) CalendarLaunch {
     uint64_t mix_task_count;
     uint64_t sink_count;
     uint64_t calendar_bytes;
+
+    // Graph launches append initial scheduler values after the immutable source.
+    // Only the auxiliary waits and diagnostic outputs need writable storage.
+    uint64_t state_bytes;
+    uint64_t auxiliary_offset;
+    uint64_t auxiliary_bytes;
+    uint64_t has_pmu;
+
+    static constexpr uint64_t state_offset(uint64_t source_bytes) {
+        return (sizeof(CalendarLaunch) + source_bytes + 127) & ~uint64_t{127};
+    }
 
     static constexpr uint64_t rows_offset(uint64_t sinks) {
         return (sizeof(CalendarLaunch) + sinks * sizeof(CalendarSink) + 63) & ~uint64_t{63};
@@ -329,6 +354,9 @@ struct alignas(128) PercounterControl {
     uint64_t packet_sinks;
     // Workspace publications clear these slots. Packet launches use the shared worker allocation.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
+    // AICPU binds these borrowed addresses for one Graph launch.
+    uint64_t packet_graph_inputs;
+    uint64_t packet_counter_inputs;
     // Published by AICPU before START; untouched by AICore Scalar DCache before START
     // so cached post-START reads observe topology and timeout without extra DCCI or bypass loads.
     alignas(128) uint64_t cluster_count;
@@ -355,7 +383,7 @@ static_assert(
     offsetof(PercounterControl, dma_workspace) + sizeof(PercounterControl::dma_workspace) <=
     offsetof(PercounterControl, cluster_count) + 64
 );
-static_assert(sizeof(PercounterControl) == 1152);
+static_assert(sizeof(PercounterControl) == 1152 && alignof(PercounterControl) == 128);
 static_assert(offsetof(PercounterControl, kernel_failure) % 64 + sizeof(kernel_validation::Failure) <= 64);
 static_assert(
     std::is_trivially_copyable_v<kernel_validation::Failure> && std::is_standard_layout_v<kernel_validation::Failure>
@@ -369,8 +397,13 @@ inline __aicore__ const __gm__ CalendarHeader *calendar_header_at(const __gm__ P
     );
 }
 
+// Graph execution offsets are relative to GM even when the source lives in RTS.
+inline __aicore__ __gm__ uint8_t *calendar_execution_at(__gm__ PercounterControl *control) {
+    return reinterpret_cast<__gm__ uint8_t *>(control) + control->calendar_offset;
+}
+
 inline __aicore__ uint64_t calendar_capacity(const __gm__ PercounterControl *control) {
-    if (control->packet_calendar) return control->packet_calendar_bytes;
+    if (control->packet_calendar && !control->graph_invocation_count) return control->packet_calendar_bytes;
     const auto offset = control->calendar_offset;
     if (offset < sizeof(*control) || offset % alignof(CalendarHeader) || offset > control->image_bytes) return 0;
     return control->image_bytes - offset;

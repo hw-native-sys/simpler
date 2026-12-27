@@ -45,27 +45,44 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
     const auto *image = reinterpret_cast<const uint8_t *>(control) + calendar_offset;
     const uint64_t bytes = control->image_bytes - calendar_offset;
 
-    const auto *calendar = reinterpret_cast<const CalendarHeader *>(image);
+    if (control->packet_calendar && control->packet_calendar_bytes < sizeof(CalendarHeader)) return false;
+    const auto *calendar = calendar_header_at(control);
+    const auto *source = reinterpret_cast<const uint8_t *>(calendar);
     const uint32_t workers = calendar->worker_count;
     if (workers != static_cast<uint32_t>(runtime->get_worker_count()) || workers % PLATFORM_CORES_PER_BLOCKDIM != 0)
         return false;
-    if (calendar->source_bytes < sizeof(*calendar) || calendar->source_bytes > bytes) return false;
+    if (calendar->source_bytes < sizeof(*calendar) || calendar->source_bytes > bytes ||
+        (control->packet_calendar && calendar->source_bytes > control->packet_calendar_bytes))
+        return false;
     if (!calendar->span_count) return !control->graph_invocation_count && !calendar->boundary_count;
     if (!calendar_spans_valid(*calendar)) return false;
-    const auto *graphs = calendar_pmu_table<PercounterGraphInvocation>(
-        reinterpret_cast<const uint8_t *>(control), calendar_offset, control->graph_invocations_offset,
-        control->graph_invocation_count
-    );
-    if (control->graph_invocation_count != 0 && graphs == nullptr) return false;
+    const PercounterGraphInvocation *graphs = nullptr;
+    if (control->graph_invocation_count != 0) {
+        const auto packet = control->packet_graph_inputs;
+        const auto limit = packet ?
+                               calendar_counter_inputs_offset(control->task_timing_offset, control->counters_offset) :
+                               calendar_offset;
+        if (packet % alignof(PercounterGraphInvocation) || limit > calendar_offset ||
+            control->graph_invocations_offset < sizeof(*control))
+            return false;
+        const auto *inputs =
+            packet ? reinterpret_cast<const uint8_t *>(packet) : reinterpret_cast<const uint8_t *>(control);
+        graphs = calendar_pmu_table<PercounterGraphInvocation>(
+            inputs, limit, control->graph_invocations_offset, control->graph_invocation_count
+        );
+        if (graphs == nullptr) return false;
+        cache_invalidate_range(graphs, control->graph_invocation_count * sizeof(*graphs));
+    }
     const uint32_t cubes = workers / PLATFORM_CORES_PER_BLOCKDIM;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         const auto core_type = worker < cubes ? CoreType::AIC : CoreType::AIV;
         for (uint32_t span = 0; span < calendar->span_count; ++span) {
             CalendarLaneRange range{};
-            if (!calendar_lane_range(image, *calendar, worker, span, range)) return false;
+            if (!calendar_lane_range(source, *calendar, worker, span, range)) return false;
             if (!range.row_count) continue;
-            const auto *rows =
-                calendar_pmu_table<CalendarExecutionRow>(image, bytes, range.rows_offset, range.row_count);
+            const auto *rows = calendar_pmu_table<CalendarExecutionRow>(
+                source, calendar->source_bytes, range.rows_offset, range.row_count
+            );
             const auto *cells = calendar_pmu_table<CalendarPmuCell>(image, bytes, range.pmu_offset, range.row_count);
             if (rows == nullptr || cells == nullptr) return false;
             cache_invalidate_range(cells, range.row_count * sizeof(CalendarPmuCell));
@@ -99,6 +116,8 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
                     );
                     if (next == graphs) return false;
                     const auto &graph = next[-1];
+                    if (graph.shell_task_id >= control->graph_storage_count || id - graph.body_base >= graph.task_count)
+                        return false;
                     task = TaskId::make_sub_task(static_cast<int32_t>(graph.shell_task_id), id - graph.body_base);
                 }
                 pmu_aicpu_record_staged_task(

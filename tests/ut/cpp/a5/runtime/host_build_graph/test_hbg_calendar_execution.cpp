@@ -1374,6 +1374,89 @@ TEST(CalendarSync, SingleGraphCreditsAnIdleLaneWithoutAnyBoundaries) {
     EXPECT_EQ(progress, 1U);
 }
 
+TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesInWorkspace) {
+    struct Source {
+        CalendarHeader header;
+        CalendarLane lanes[PLATFORM_CORES_PER_BLOCKDIM];
+        uint32_t graph_order;
+        uint64_t arrivals;
+        CalendarTiming timing;
+    } packet{};
+    struct Execution {
+        Source prefix;
+        CalendarDispatchLine replicas[CALENDAR_DISPATCH_REPLICAS];
+        CalendarExecutionExtra extra;
+        CalendarExecutionRow rows[2];
+        CalendarRowDiagnostics diagnostics[2];
+    };
+    struct Workspace {
+        PercounterControl control;
+        Execution image;
+    } workspace{};
+    auto &state = workspace.control;
+    auto &image = workspace.image;
+    state.graph_invocation_count = 1;
+    state.packet_calendar = reinterpret_cast<uint64_t>(&packet);
+    state.packet_calendar_bytes = sizeof(packet);
+    state.calendar_offset = offsetof(Workspace, image);
+    state.image_bytes = sizeof(workspace);
+
+    auto &header = packet.header;
+    header.source_bytes = sizeof(packet);
+    header.execution_bytes = sizeof(image);
+    header.worker_count = PLATFORM_CORES_PER_BLOCKDIM;
+    header.lanes_offset = offsetof(Source, lanes);
+    header.graph_order_offset = offsetof(Source, graph_order);
+    header.initial_graph_invocation = 1;
+    header.progress_notify = reinterpret_cast<uint64_t>(&done);
+    header.boundary_count = 1;
+    header.boundary_arrivals_offset = offsetof(Source, arrivals);
+    header.has_samples = 1;
+    packet.lanes[0] = {offsetof(Execution, rows),   2, 2, offsetof(Execution, diagnostics), 0, 0, 0,
+                       sizeof(CalendarDispatchLine)};
+    std::array<uint8_t, sizeof(packet)> original{};
+    std::memcpy(original.data(), &packet, sizeof(packet));
+
+    // Only the arrival count and timing slot in this prefix are live in GM.
+    std::array<uint8_t, offsetof(Source, arrivals)> poison{};
+    poison.fill(0xa5);
+    std::memcpy(static_cast<void *>(&image.prefix), poison.data(), poison.size());
+    image.prefix.arrivals = header.worker_count - 1;
+    image.rows[0] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
+    image.rows[1] = {offsetof(Execution, replicas), 0, 0, 1, 0, 0};
+    image.diagnostics[1].sample_offset = offsetof(Source, timing);
+    DispatchPayload args{};
+    const PercounterKernelFunc increment = [](int64_t *words) {
+        ++words[0];
+    };
+    producer.dispatch_replica = CALENDAR_DISPATCH_REPLICAS - 1;
+    auto &dispatch = image.replicas[producer.dispatch_replica].records[0];
+    dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+    dispatch.extra_offset = offsetof(Execution, extra);
+
+    PercounterSsbufRegion cluster{};
+    producer.control = &state;
+    producer.cluster_count = 1;
+    producer.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    producer.bind_ssbuf(&cluster);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    PercounterLaneBinding binding{};
+    percounter_warm_calendar_metadata(&state, 0, binding);
+    ASSERT_EQ(binding.calendar, &packet.header);
+    ASSERT_EQ(binding.calendar_bytes, sizeof(image));
+    percounter_calendar_loop(producer, binding.calendar, binding.calendar_bytes);
+    EXPECT_EQ(state.lane_error, 0U);
+    EXPECT_EQ(args.args[0], 1);
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(image.prefix.arrivals, header.worker_count);
+    EXPECT_GT(image.prefix.timing.start, 0U);
+    EXPECT_EQ(image.prefix.timing.start, producer.work_window.start_cycle);
+    EXPECT_EQ(image.prefix.timing.end, producer.work_window.end_cycle);
+    EXPECT_EQ(std::memcmp(&image.prefix, poison.data(), poison.size()), 0);
+    EXPECT_EQ(std::memcmp(&packet, original.data(), sizeof(packet)), 0);
+}
+
 TEST_F(CalendarDeferTest, ControlRowConsumesPreissuedBoundaryWithoutAnotherCredit) {
     struct Program {
         CalendarHeader header;

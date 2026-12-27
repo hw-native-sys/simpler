@@ -317,15 +317,17 @@ struct PercounterLaneBinding {
 inline __aicore__ void
 percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_idx, PercounterLaneBinding &binding) {
     const uint64_t max_bytes = calendar_capacity(control);
-    if (block_idx < 0 || max_bytes < sizeof(CalendarHeader)) return;
+    const uint64_t source_capacity = control->packet_calendar ? control->packet_calendar_bytes : max_bytes;
+    if (block_idx < 0 || max_bytes < sizeof(CalendarHeader) || source_capacity < sizeof(CalendarHeader)) return;
     const auto *calendar = calendar_header_at(control);
+    if (calendar->source_bytes > source_capacity) return;
     binding.calendar = calendar;
     binding.calendar_bytes = max_bytes;
     if (calendar->barrier_count != 0) {
         const uint64_t barrier_offset = calendar->barrier_kinds_offset;
         const uint64_t barrier_bytes = uint64_t{calendar->barrier_count} * sizeof(CalendarBarrierKind);
         if (barrier_offset >= sizeof(CalendarHeader) && barrier_offset % alignof(CalendarBarrierKind) == 0 &&
-            barrier_offset <= max_bytes && barrier_bytes <= max_bytes - barrier_offset)
+            barrier_offset <= source_capacity && barrier_bytes <= source_capacity - barrier_offset)
             binding.barrier_count = calendar->barrier_count;
     }
 #if defined(__CCE_AICORE__)

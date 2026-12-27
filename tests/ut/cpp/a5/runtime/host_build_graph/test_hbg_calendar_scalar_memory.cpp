@@ -106,6 +106,22 @@ TEST(PercounterScalarMemory, UrmaPollingKeepsTheCallersTracePolicy) {
     EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicStoreIssue), 0);
 }
 
+TEST(PercounterScalarMemory, PacketOwnsOuterSlotsWhileGraphBodyUsesList) {
+    PercounterControl control{};
+    PercounterCounter counters[2]{};
+    CalendarCounterInput input{};
+    LaneConfig cfg{};
+    cfg.control = &control;
+    cfg.counters = counters;
+    control.table_task_count = 1;
+    counters[0].calendar_slot_base = 5;
+    EXPECT_EQ(percounter_defer_slot_base(cfg, 0), 5u);
+    input.calendar_slot_base = 7;
+    control.packet_counter_inputs = reinterpret_cast<uint64_t>(&input);
+    EXPECT_EQ(percounter_defer_slot_base(cfg, 0), 7u);
+    EXPECT_EQ(percounter_defer_slot_base(cfg, 1), 0u);
+}
+
 TEST(PercounterScalarMemory, BitmapSnapshotOrdersSlotReadsOncePerSweep) {
     PercounterControl control{};
     PercounterCounter counter{};

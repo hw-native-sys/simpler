@@ -1022,6 +1022,141 @@ struct alignas(128) PacketCalendar {
 };
 static_assert(offsetof(PacketCalendar, calendar) == simpler::percounter::CalendarLaunch::rows_offset(1));
 
+TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingReadOnlyTables) {
+    using namespace simpler::percounter;
+    struct Source {
+        CalendarHeader header;
+        CalendarSpanRecord span;
+        uint32_t order;
+        uint64_t wait;
+        CalendarTiming timing;
+        CalendarPmuCell pmu;
+    };
+    struct Prefix {
+        PercounterControl control;
+        PercounterGraphInvocation invocation;
+        PercounterGraphTemplate definition;
+    };
+    struct Packet {
+        CalendarLaunch launch;
+        Source source;
+        Prefix seed;
+        CalendarCounterInput inputs[2];
+    } packet{};
+    static_assert(offsetof(Packet, source) == sizeof(CalendarLaunch));
+    static_assert(offsetof(Packet, seed) == CalendarLaunch::state_offset(sizeof(Source)));
+    struct Workspace {
+        Prefix state;
+        TaskTimingRecord slots[NUM_TASK_TIMING_SLOTS];
+        PercounterCounter counters[3];
+        PercounterGraphPrepare prepare;
+        Source output;
+    } workspace{};
+    auto &launch = packet.launch;
+    launch.workspace_bytes = sizeof(workspace);
+    launch.state_bytes = sizeof(Prefix) + sizeof(packet.inputs);
+    launch.calendar_bytes = sizeof(Source);
+    launch.auxiliary_offset = offsetof(Source, wait);
+    launch.auxiliary_bytes = sizeof(uint64_t);
+    launch.has_pmu = 1;
+    auto &source = packet.source;
+    source.header.source_bytes = source.header.execution_bytes = sizeof(Source);
+    source.header.has_samples = source.header.span_count = 1;
+    source.header.span_offset = offsetof(Source, span);
+    source.span.row_count = 1;
+    source.span.sample_offset = offsetof(Source, timing);
+    source.span.pmu_offset = offsetof(Source, pmu);
+    source.header.worker_count = 1;
+    source.header.graph_order_offset = offsetof(Source, order);
+    source.wait = 37;
+    source.pmu.kernel_id = 11;
+    auto &seed = packet.seed.control;
+    seed.image_bytes = sizeof(workspace);
+    seed.task_count = 3;
+    seed.table_task_count = seed.graph_storage_count = 2;
+    seed.graph_invocation_count = 1;
+    seed.graph_invocations_offset = offsetof(Prefix, invocation);
+    seed.task_timing_offset = offsetof(Workspace, slots);
+    seed.counters_offset = offsetof(Workspace, counters);
+    seed.graph_prepare_offset = offsetof(Workspace, prepare);
+    packet.seed.invocation = {offsetof(Prefix, definition), 1, 2, 1, 7, 9};
+    packet.seed.definition.task_count = 1;
+    packet.inputs[0] = {0x1000, 3, 1U << 24, 2};
+    seed.calendar_offset = offsetof(Workspace, output);
+    std::array<uint8_t, sizeof(packet)> original{};
+    std::memcpy(original.data(), &packet, sizeof(packet));
+    auto *control = &workspace.state.control;
+    Runtime runtime{};
+    AicpuExecutor executor{};
+    alignas(32) uint32_t lifecycle{};
+    runtime.set_worker_count(1);
+    runtime.publish_scheduler_bootstrap(
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(control),
+        reinterpret_cast<uint64_t>(&lifecycle)
+    );
+    ASSERT_EQ(percounter_control(&runtime), control);
+    for (int slot = 0; slot < 2; ++slot) {
+        std::memset(static_cast<void *>(&workspace), 0xa5, sizeof(workspace));
+        ASSERT_TRUE(bind_graph_calendar_launch(launch, sizeof(packet), 2, control));
+        EXPECT_EQ(calendar_header_at(control), &source.header);
+        EXPECT_EQ(workspace.output.header.source_bytes, 0xa5a5a5a5u);
+        EXPECT_EQ(control->lane_error, 0u);
+        constexpr uint64_t untouched = 0xa5a5a5a5a5a5a5a5ULL;
+        EXPECT_EQ(workspace.counters[0].completion_notify_address, untouched);
+        executor.counter_init_.store(AicpuExecutor::CounterInit::Pending, std::memory_order_release);
+        if (slot == 0) {
+            std::thread helper([&] {
+                executor.try_initialize_counters(&runtime);
+            });
+            helper.join();
+        } else {
+            executor.try_initialize_counters(&runtime);
+        }
+        ASSERT_EQ(executor.counter_init_.load(std::memory_order_acquire), AicpuExecutor::CounterInit::Idle);
+        EXPECT_EQ(workspace.counters[0].completion_notify_address, 0x1000u);
+        EXPECT_EQ(workspace.counters[0].completion_notify_target, 3u);
+        EXPECT_EQ(workspace.counters[0].calendar_defer_bit, 1U << 24);
+        EXPECT_EQ(workspace.counters[0].calendar_slot_base, untouched);
+        EXPECT_EQ(workspace.counters[0].function_addresses[0], untouched);
+        EXPECT_EQ(workspace.counters[1].calendar_defer_head, 0u);
+        EXPECT_EQ(workspace.counters[1].calendar_barrier_defer_pending, 0u);
+        EXPECT_EQ(workspace.counters[1].calendar_predicate_decision, 0u);
+        EXPECT_EQ(workspace.counters[2].completion_notify_address, untouched);
+        workspace.counters[0].completion_notify_target = 17;
+        executor.try_initialize_counters(&runtime);
+        EXPECT_EQ(workspace.counters[0].completion_notify_target, 17u);
+        EXPECT_EQ(workspace.slots[0].dispatch_cycle, kPhaseUnset);
+        EXPECT_EQ(workspace.slots[NUM_TASK_TIMING_SLOTS - 1].finish_cycle, 0u);
+        ASSERT_TRUE(validate_calendar_invocations_and_order(control, source.header, &workspace.prepare));
+        EXPECT_EQ(workspace.state.invocation.body_base, untouched);
+        EXPECT_EQ(workspace.state.invocation.prep_state, PERCOUNTER_GRAPH_PREP_PENDING);
+        EXPECT_EQ(workspace.state.invocation.entry_boundary, 0u);
+        EXPECT_EQ(workspace.state.definition.task_count, untouched);
+        EXPECT_EQ(workspace.output.wait, 37u);
+        EXPECT_EQ(workspace.output.timing.start, 0u);
+        EXPECT_EQ(workspace.output.pmu.kernel_id, 11u);
+        EXPECT_EQ(workspace.output.pmu.publication, CalendarPmuPublication::Empty);
+        EXPECT_EQ(std::memcmp(&packet, original.data(), sizeof(packet)), 0);
+    }
+    const uint64_t end = offsetof(Packet, seed) + launch.state_bytes;
+    EXPECT_FALSE(bind_graph_calendar_launch(launch, end - 1, 2, control));
+    --launch.state_bytes;
+    EXPECT_FALSE(bind_graph_calendar_launch(launch, end, 2, control));
+    ++launch.state_bytes;
+    seed.graph_prepare_offset = seed.counters_offset;
+    EXPECT_FALSE(bind_graph_calendar_launch(launch, end, 2, control));
+    seed.graph_prepare_offset = offsetof(Workspace, prepare);
+    ASSERT_TRUE(bind_graph_calendar_launch(launch, end, 2, control));
+    packet.seed.invocation.template_offset = seed.task_timing_offset;
+    EXPECT_FALSE(validate_calendar_invocations_and_order(control, source.header, &workspace.prepare));
+    packet.seed.invocation.template_offset = offsetof(Prefix, definition);
+    source.span.pmu_offset = sizeof(Source);
+    EXPECT_FALSE(bind_graph_calendar_launch(launch, sizeof(packet), 2, control));
+    source.span.pmu_offset = offsetof(Source, pmu);
+    launch.auxiliary_bytes = sizeof(Source);
+    EXPECT_FALSE(bind_graph_calendar_launch(launch, sizeof(packet), 2, control));
+}
+
 TEST(CalendarLaunchBinding, RestoresWorkspaceAndBorrowsCalendarAndSinks) {
     using namespace simpler::percounter;
     CalendarLaunchWorkspace workspace{};
@@ -1229,6 +1364,70 @@ protected:
     alignas(64) std::array<std::array<uint8_t, SIM_REG_TOTAL_SIZE>, kWorkers> core_regs{};
     std::array<uint64_t, PLATFORM_MAX_CORES> reg_ptrs{};
 };
+
+TEST_F(OneshotRun, CancelledGraphPacketDrainsUrmaOnlyWithCurrentBinding) {
+    using namespace simpler::percounter;
+    struct Workspace {
+        PercounterControl control;
+        PercounterCounter counters[2];
+        PercounterGraphPrepare graph;
+        pto2::resident::AsyncGroupData groups[kWorkers];
+        DeferredCompletionEntry entries[kWorkers * PERCOUNTER_ASYNC_CAPACITY];
+        CalendarHeader calendar;
+        UrmaRunBinding binding;
+    } workspace{};
+    struct Packet {
+        ChipTaskStorage task;
+        alignas(128) CalendarLaunch launch;
+        CalendarHeader calendar;
+        PercounterControl seed;
+        CalendarCounterInput input;
+    } packet{};
+    auto &launch = packet.launch;
+    auto &seed = packet.seed;
+    launch.workspace_bytes = seed.image_bytes = sizeof(workspace);
+    launch.async_groups_offset = seed.async_groups_offset = offsetof(Workspace, groups);
+    launch.async_entries_offset = seed.async_entries_offset = offsetof(Workspace, entries);
+    launch.calendar_bytes = packet.calendar.source_bytes = packet.calendar.execution_bytes = sizeof(CalendarHeader);
+    launch.state_bytes = sizeof(seed) + sizeof(packet.input);
+    seed.task_count = 2;
+    seed.table_task_count = seed.graph_storage_count = seed.graph_invocation_count = 1;
+    seed.counters_offset = offsetof(Workspace, counters);
+    seed.graph_prepare_offset = offsetof(Workspace, graph);
+    seed.calendar_offset = offsetof(Workspace, calendar);
+    queue.init();
+    workspace.binding = queue.image.binding;
+    seed.urma = {offsetof(Workspace, binding), 1, 0};
+    seed.urma_report_address = queue.image.control.urma_report_address;
+
+    // Reject the task arguments after the Calendar binds. On reuse reject the
+    // packet itself while the workspace still points at the first run's queue.
+    for (bool binds : {true, false}) {
+        prepare(1);
+        header().store(0);
+        header_storage.tasks.initial_storage = &packet.task;
+        header_storage.tasks.total_tasks = 0;
+        runtime.dev.host_total_tasks = 1;
+        runtime.dev.sm_image_bytes = sizeof(header_storage) + sizeof(packet);
+        runtime.dev.image_section.bytes =
+            sizeof(HbgExecutionImage) + runtime.dev.sm_image_bytes + sizeof(HbgImageReference);
+        auto &bootstrap = runtime.dev.scheduler_bootstrap;
+        bootstrap.worker_context_base = reinterpret_cast<uint64_t>(&workspace.control);
+        bootstrap.packet_calendar_offset = sizeof(header_storage) + offsetof(Packet, launch);
+        if (!binds) launch.state_bytes = 1;
+        queue.report = {};
+        g_run_clock = [&, previous = lifecycle, ticks = uint64_t{0}]() mutable {
+            if (lifecycle != previous && exited()) ack_all();
+            return ++ticks;
+        };
+        ASSERT_EQ(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&result_storage)), 0);
+        const int rc = executor.init(&runtime);
+        EXPECT_EQ(rc, -SIMPLER_ERROR_INVALID_ARGS);
+        EXPECT_EQ(aicpu_finish_native_invocation(0, rc), rc);
+        EXPECT_EQ(queue.report.published, binds ? 1u : 0u);
+        EXPECT_EQ(queue.report.state, binds ? UrmaDrainState::READY : UrmaDrainState::UNPROVEN);
+    }
+}
 
 TEST_F(OneshotRun, RejectsExecutorArtifactsWithDifferentCalendarProtocols) {
     using simpler::percounter::percounter_mode_enabled;

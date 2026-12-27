@@ -1642,7 +1642,21 @@ TEST_F(NativeAdmissionTest, CallerOwnedPartialSubmissionRetainsItsClaimUntilBoth
 }
 
 TEST_F(NativeAdmissionTest, CallerPreparationReportsSnapshotFailureBeforeAnySubmissionAndDrainsOnReuse) {
-    HbgImageCaptureRunner runner;
+    struct SnapshotRunner : HbgImageCaptureRunner {
+        alignas(HBG_SNAPSHOT_HEADER_BYTES) uint8_t target[2 * HBG_SNAPSHOT_HEADER_BYTES]{};
+        int prepare_execution(
+            Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+            std::unique_ptr<PreparedExecution> *out
+        ) override {
+            if (std::strcmp(get_platform(), "a5sim") == 0) {
+                // The A5 Graph packet has no prerequisites. Stage a full-reset image whose body needs a snapshot.
+                uint8_t source[sizeof(target)]{};
+                HostMetadataRegion image{target, source, sizeof(source), true};
+                if (int rc = stage_launch_metadata(slot, &image, 1); rc != 0) return rc;
+            }
+            return HbgImageCaptureRunner::prepare_execution(runtime, config, slot, identity, out);
+        }
+    } runner;
     ASSERT_EQ(runner.initialize_kernel(), 0);
     auto &c = control();
     auto reset = RAIIScopeGuard([&] {
@@ -1756,10 +1770,18 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageRestoresThePreparedBytesThroughRepea
     if constexpr (PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT) {
         ASSERT_EQ(image.mutable_prefix_bytes, HBG_SNAPSHOT_HEADER_BYTES);
         ASSERT_GT(payload, image.mutable_prefix_bytes);
-        ASSERT_FALSE(control().deferred_copies.empty());
-        for (const auto &copy : control().deferred_copies) {
-            EXPECT_EQ(copy.stream, &caller);
-            EXPECT_EQ(copy.kind, RT_MEMCPY_DEVICE_TO_DEVICE);
+        if (std::strcmp(get_platform(), "a5sim") == 0) {
+            EXPECT_GE(desc.scheduler_bootstrap.packet_calendar_offset, image.mutable_prefix_bytes);
+            EXPECT_LT(desc.scheduler_bootstrap.packet_calendar_offset, payload);
+            EXPECT_TRUE(control().private_upload_streams.empty());
+            EXPECT_EQ(runner.result_storage().args.device_snapshot, nullptr);
+            EXPECT_TRUE(control().deferred_copies.empty());
+        } else {
+            ASSERT_FALSE(control().deferred_copies.empty());
+            for (const auto &copy : control().deferred_copies) {
+                EXPECT_EQ(copy.stream, &caller);
+                EXPECT_EQ(copy.kind, RT_MEMCPY_DEVICE_TO_DEVICE);
+            }
         }
     }
     control().recording_active = false;
