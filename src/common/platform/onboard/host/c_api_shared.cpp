@@ -165,8 +165,6 @@ int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 // The common runtime entry decodes a failed launch's retained diagnostics.
 // The runner finishes onboard tensor transfers before releasing bindings.
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
-const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
-    __attribute__((weak));
 int runtime_calendar_pgo_supported_impl(void) __attribute__((weak));
 /**
  * End the tensor bindings the bind recorded, releasing each the way its
@@ -3406,8 +3404,13 @@ static int finalize_native_run(
         state->runner->release_native_run_reservation(state);
         state->runner_reserved = false;
     }
-    const int result_release_rc =
-        state->runner->release_device_run_result(execution_result(*state), !launched || state->physical_complete);
+    // A completed event alone says nothing about errors reported by the stream observer.
+    const bool observed_success = launched && !transfer && state->result_observed && state->physical_complete &&
+                                  execution_rc == 0 && validation_rc == 0 && reclaim_rc == 0 &&
+                                  state->core_swimlane_capture_rc == 0;
+    const int result_release_rc = state->runner->release_device_run_result(
+        execution_result(*state), !launched || state->physical_complete, observed_success
+    );
     if (caller_owned || state->caller_prepared) {
         if (result_release_rc != 0) return result_release_rc;
         if (prepared) {

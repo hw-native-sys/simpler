@@ -329,6 +329,8 @@ public:
         callables_.at(1).residency_generation = 1;
         control().defer_downloads = true;
     }
+    bool enter_device{true};
+    bool errors_only{false};
     bool publish_success{true};
     int published_error{0};
     int aicpu_submission_error{0};
@@ -381,7 +383,7 @@ public:
         int rc = Runner::prepare_execution(runtime, config, slot, identity, out);
         if (rc != 0) return rc;
         (*out)->resources_owned = true;
-        rc = ensure_device_run_result_region(identity, (*out)->kernel_args, (*out)->dfx);
+        rc = ensure_device_run_result_region(identity, (*out)->kernel_args, (*out)->dfx, errors_only);
         if (rc != 0) return rc;
         return init_runtime_args_with_metadata(runtime, (*out)->kernel_args, slot_persistent_args(slot));
     }
@@ -414,6 +416,7 @@ public:
                 return rc == 0 ? queue_caller_exit(prepared) : rc;
             }
         );
+        if (!enter_device) return result;
         DeviceRunResultRegion published{};
         if (publish_success) {
             published.verdict =
@@ -6052,6 +6055,146 @@ TEST_F(NativeAdmissionTest, ResultReadKeepsTheTransferErrorAndDoesNotRetryOnSlot
     EXPECT_EQ(runner.release_device_run_result(first.run_result, true), 0);
     EXPECT_EQ(runner.release_device_run_result(next.run_result, true), 0);
     EXPECT_EQ(runner.finalize(), 0);
+}
+
+TEST_F(NativeAdmissionTest, ObservedSuccessCanReuseWithoutUploadingOrAcceptingItsOldOk) {
+    FencedCompletionRunner runner;
+    runner.errors_only = true;
+    Attempt first(runner, 0, 10028);
+    ASSERT_EQ(first.prepare(), 0);
+    void *address = runner.result_region().device_ptr;
+    ASSERT_NE(address, nullptr);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, first.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_EQ(simpler_wait_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+    ASSERT_FALSE(control().observed_streams.empty());
+    auto &record = static_cast<NativeInvocationResultStorage *>(address)->result;
+    ASSERT_EQ(record.verdict, static_cast<uint32_t>(DeviceRunVerdict::Ok));
+
+    Attempt next(runner, 0, 10028);
+    const auto copies = control().uploads.size();
+    ASSERT_EQ(next.prepare(), 0);
+    ASSERT_EQ(runner.result_region().device_ptr, address);
+    for (auto i = copies; i < control().uploads.size(); ++i)
+        EXPECT_NE(control().uploads[i].first, address);
+    EXPECT_EQ(record.verdict, static_cast<uint32_t>(DeviceRunVerdict::Ok));
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(next.storage);
+    const auto &result = state->prepared_execution->kernel_args.run_result;
+    ASSERT_EQ(runner.read_device_run_result(result, true), 0);
+    ASSERT_EQ(runner.read_device_run_result(result), 0);
+    EXPECT_EQ(runner.device_run_terminal(result).state, DeviceRunTerminalState::Undecided);
+
+    record.completion_code = -741;
+    record.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+    record.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    ASSERT_EQ(runner.read_device_run_result(result, true), 0);
+    EXPECT_EQ(runner.device_run_terminal(result).code, -741);
+    ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
+
+    Attempt after_failure(runner, 0, 10029);
+    ASSERT_EQ(after_failure.prepare(), 0);
+    EXPECT_EQ(runner.result_region().device_ptr, address);
+    EXPECT_EQ(record.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
+}
+
+TEST_F(NativeAdmissionTest, MissingDeviceEntryCannotTurnAnObservedStreamErrorIntoSuccess) {
+    FencedCompletionRunner runner;
+    runner.errors_only = true;
+    Attempt first(runner, 0, 10101);
+    ASSERT_EQ(first.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+
+    Attempt next(runner, 0, 10102);
+    ASSERT_EQ(next.prepare(), 0);
+    auto *current = static_cast<NativeRunContext<DeviceRunnerBase> *>(next.storage);
+    auto record = current->prepared_execution->kernel_args.run_result;
+    auto *address = static_cast<NativeInvocationResultStorage *>(record->lease.device_ptr());
+    ASSERT_EQ(address->result.verdict, static_cast<uint32_t>(DeviceRunVerdict::Ok));
+    runner.enter_device = false;
+    ASSERT_EQ(simpler_launch_run(&runner, next.storage), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, next.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    control().stream_sync_rc = 507018;
+    EXPECT_EQ(simpler_wait_run(&runner, next.storage), 507018);
+    EXPECT_EQ(runner.device_run_terminal(record).state, DeviceRunTerminalState::Undecided);
+    EXPECT_EQ(simpler_finalize_run(&runner, next.storage), 507018);
+    control().stream_sync_rc = 0;
+    EXPECT_EQ(runner.device_run_terminal(record).state, DeviceRunTerminalState::Undecided);
+
+    // The transport can stay healthy after a failed observation. Do not carry the old proof forward.
+    Attempt retry(runner, 0, 10103);
+    ASSERT_EQ(retry.prepare(), 0);
+    ASSERT_EQ(runner.result_region().device_ptr, address);
+    EXPECT_EQ(address->result.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
+}
+
+TEST_F(NativeAdmissionTest, AbandonedPreparationCannotPassItsPredecessorsSuccessToAnotherCall) {
+    FencedCompletionRunner runner;
+    runner.errors_only = true;
+    Attempt first(runner, 0, 10104);
+    ASSERT_EQ(first.prepare(), 0);
+    auto *storage = static_cast<NativeInvocationResultStorage *>(runner.result_region().device_ptr);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+
+    Attempt abandoned(runner, 0, 10105);
+    ASSERT_EQ(abandoned.prepare(), 0);
+    ASSERT_EQ(runner.result_region().device_ptr, storage);
+    ASSERT_EQ(storage->result.verdict, static_cast<uint32_t>(DeviceRunVerdict::Ok));
+    ASSERT_EQ(simpler_finalize_run(&runner, abandoned.storage), 0);
+
+    Attempt retry(runner, 0, 10106);
+    ASSERT_EQ(retry.prepare(), 0);
+    EXPECT_EQ(runner.result_region().device_ptr, storage);
+    EXPECT_EQ(storage->result.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
+}
+
+TEST_F(NativeAdmissionTest, ReuseForFeedbackOrDiagnosticsStillInvalidatesPriorSuccess) {
+    for (bool diagnostic : {false, true}) {
+        Runner runner;
+        const NativeRunIdentity identity{1, 1, 0};
+        KernelArgsHelper prior, next;
+        ASSERT_EQ(runner.ensure_device_run_result_region(identity, prior, {}), 0);
+        auto *address = reinterpret_cast<NativeInvocationResultStorage *>(prior.args.run_result_data_base);
+        address->result.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
+        ASSERT_EQ(runner.release_device_run_result(prior.run_result, true, true), 0);
+        DfxRunConfig dfx;
+        dfx.scope_stats_enabled = diagnostic;
+        // Feedback requests a complete record. Diagnostics always require one.
+        ASSERT_EQ(runner.ensure_device_run_result_region(identity, next, dfx, /*errors_only=*/diagnostic), 0);
+        ASSERT_EQ(next.run_result->lease.device_ptr(), address);
+        EXPECT_EQ(address->result.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
+        address->result.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
+        ASSERT_EQ(runner.read_device_run_result(next.run_result), 0);
+        EXPECT_EQ(runner.device_run_terminal(next.run_result).state, DeviceRunTerminalState::Succeeded);
+        ASSERT_EQ(runner.release_device_run_result(next.run_result, true), 0);
+        EXPECT_EQ(runner.finalize(), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, ErrorOrFailedReadOverridesReusePermission) {
+    for (int read_rc : {0, -743}) {
+        Runner runner;
+        const NativeRunIdentity identity{1, 1, 0};
+        KernelArgsHelper prior, next;
+        ASSERT_EQ(runner.ensure_device_run_result_region(identity, prior, {}), 0);
+        auto *address = reinterpret_cast<NativeInvocationResultStorage *>(prior.args.run_result_data_base);
+        address->result.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+        address->result.completion_code = -741;
+        address->result.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+        control().copy_rc = read_rc;
+        ASSERT_EQ(runner.read_device_run_result(prior.run_result), read_rc);
+        control().copy_rc = 0;
+        ASSERT_EQ(runner.release_device_run_result(prior.run_result, true, true), 0);
+        ASSERT_EQ(runner.ensure_device_run_result_region(identity, next, {}, /*errors_only=*/true), 0);
+        ASSERT_EQ(next.run_result->lease.device_ptr(), address);
+        EXPECT_EQ(address->result.verdict, static_cast<uint32_t>(DeviceRunVerdict::None));
+        ASSERT_EQ(runner.read_device_run_result(next.run_result, true), 0);
+        EXPECT_EQ(runner.device_run_terminal(next.run_result).state, DeviceRunTerminalState::Undecided);
+        EXPECT_EQ(runner.release_device_run_result(next.run_result, true), 0);
+        EXPECT_EQ(runner.finalize(), 0);
+    }
 }
 
 TEST_F(NativeAdmissionTest, ReusedResultIsUndecidedBeforeDeviceEntryEvenWithIdenticalLaunchMetadata) {

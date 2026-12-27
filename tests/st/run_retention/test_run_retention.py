@@ -70,20 +70,21 @@ class _Fixture:
         self.worker.init(device_id, RuntimeBuilder(platform).get_binaries(runtime))
         handle = self.worker.register_callable(_build_callable(platform, runtime))
         self.cid = self.worker._resolve_handle(handle).slot_id
-        # The first launch after publishing AICore code replaces a stale stream.
-        # Complete it before the two runs share that stream.
-        self._run_once_normally()
 
     def _prepare(self, slot: int, gate_addr: int = 0):
         args = ChipStorageTaskArgs()
         args.add_scalar(gate_addr)
         return self.worker._prepare_native_run_with_pipeline_lease(self.cid, args, slot_id=slot, generation=_GENERATION)
 
-    def _run_once_normally(self):
-        run = self._prepare(_PREDECESSOR_SLOT)
+    def _prepare_predecessor(self):
+        # Warm up the stream after publishing AICore code. The probe needs
+        # positive completion evidence before SDK observation, so keep the
+        # warm-up record live until the predecessor has its own fresh record.
+        run = self._prepare(_SUCCESSOR_SLOT)
         try:
             self.worker._launch_native_run(run)
             self.worker._wait_native_run(run)
+            return self._prepare(_PREDECESSOR_SLOT)
         finally:
             self.worker._finalize_native_run(run)
 
@@ -96,7 +97,7 @@ class _Fixture:
                 zeroes = ctypes.create_string_buffer(_GATE_BYTES)
                 self.worker.copy_to(gate_addr, ctypes.addressof(zeroes), _GATE_BYTES)
 
-            predecessor = self._prepare(_PREDECESSOR_SLOT)
+            predecessor = self._prepare_predecessor()
             cleanup.callback(self.worker._finalize_native_run, predecessor)
             self.worker._launch_native_run(predecessor)
             successor = self._prepare(_SUCCESSOR_SLOT, gate_addr)

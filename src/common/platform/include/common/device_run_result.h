@@ -40,9 +40,10 @@
  * publishes none). Late host reads follow the call's owner, independently of
  * which run currently occupies its execution slot.
  *
- * The verdict is the publication word. Host preparation clears it before
- * exposing either cold or reused storage. Each device entry also clears the
- * verdict before replayed work. AICPU commits Ok or Error after writeback.
+ * The verdict is the publication word. Host preparation clears it on cold
+ * allocation and whenever a reader needs positive completion evidence.
+ * Error-only reuse after observed success must ignore a retained Ok. Each
+ * device entry clears the verdict. AICPU commits Ok or Error after writeback.
  *
  * **Requested records include success.** A producer folds each
  * participant's error state and its runtime's shared error state into one

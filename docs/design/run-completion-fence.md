@@ -51,11 +51,24 @@ when its entry gate admits the callback group.
 Required terminal handoff, signed callback errors and explicit RTS observation
 remain part of execution without a private record.
 
-Preparation initializes a cold `NativeInvocationResultStorage` once. When
-reacquiring idle storage it clears just the four-byte verdict before exposing
-the address, preserving replay evidence even if the next launch fails before
-AICPU entry. A failed copy leaves the lease unreadable and available for
+Preparation initializes a cold `NativeInvocationResultStorage` once. On
+reuse it normally clears just the four-byte verdict, preserving replay
+evidence. A failed copy leaves the lease unreadable and available for
 checked retry. Diagnostic capture prepares its allocation before recording.
+
+An A5 Calendar Program call without diagnostics or a completion feedback
+callback needs only error detail. It can skip that copy when the same
+allocation was returned after successful SDK observation, validation and
+reclamation. A failed or contradictory record read also disqualifies the
+allocation. The proof belongs to the allocation and expires on use, including
+an abandoned preparation. An unobserved event or an idle slot alone cannot
+establish success.
+
+On this path a retained `Ok` may predate the launch. The host accepts only
+a published error from the record, leaves any other value undecided, and
+uses the SDK for the outcome. This includes a launch that never reaches
+AICPU entry. Callers needing positive completion evidence, including PGO
+feedback, still start with an undecided record.
 
 Each actual device entry clears the verdict, including on replay. The last
 callback writes the status, source and optional payload, completes any

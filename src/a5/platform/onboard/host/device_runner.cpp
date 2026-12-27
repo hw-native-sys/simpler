@@ -505,9 +505,10 @@ int DeviceRunner::prepare_execution(
     rc = ensure_device_wall_buffer(pipeline_slot, execution->kernel_args);
     if (rc != 0) return rc;
 
-    // Kernel execution keeps its invocation identity without requesting private
-    // detail when diagnostics are off. Program retains its structured errors.
-    rc = ensure_device_run_result_region(identity, execution->kernel_args, execution->dfx);
+    // Training consumes a positive result before stream observation. Normal Calendar calls only need errors.
+    const bool errors_only = execution->scheduler_runtime_mode == SCHEDULER_RUNTIME_MODE_CALENDAR &&
+                             runtime_completion_feedback_impl && !runtime_completion_feedback_impl(&runtime);
+    rc = ensure_device_run_result_region(identity, execution->kernel_args, execution->dfx, errors_only);
     if (rc != 0) return rc;
 
     if (block_dim < 1) {

@@ -32,6 +32,7 @@ class ReportedPool {
         void *device_ptr{nullptr};
         size_t bytes{0};
         State state{State::Cold};
+        bool observed_success{false};
     };
 
 public:
@@ -44,6 +45,7 @@ public:
         void *device_ptr() const { return region_.device_ptr; }
         size_t bytes() const { return region_.bytes; }
         bool reused() const { return region_.state == State::Reused; }
+        bool follows_success() const { return reused() && region_.observed_success; }
         bool initialized() const { return region_.state == State::Initialized; }
         void mark_initialized() { region_.state = State::Initialized; }
         void abandon_after_reset() noexcept { region_ = {}; }
@@ -90,7 +92,7 @@ public:
     }
 
     /** Return a region after last use, preserving its cold initialization state. */
-    int recycle(uint32_t pipeline_slot, Lease &lease) {
+    int recycle(uint32_t pipeline_slot, Lease &lease, bool observed_success = false) {
         auto &region = lease.region_;
         if (region.device_ptr == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         if (region.state == State::AllocationFailed) {
@@ -104,6 +106,8 @@ public:
             return 0;
         }
         if (idle_.device_ptr != nullptr) return release(lease);
+        // An unlaunched preparation or a failed reset must not inherit the preceding call's proof.
+        region.observed_success = observed_success && lease.initialized();
         idle_ = std::exchange(region, {});
         return 0;
     }
