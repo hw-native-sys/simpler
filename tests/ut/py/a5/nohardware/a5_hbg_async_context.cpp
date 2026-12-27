@@ -288,6 +288,63 @@ int main(int argc, char **argv) {
         writer.fail(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         assert(data->error_code == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
         assert(writer.error_code() == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    } else if (scenario >= 38 && scenario <= 42) {
+        auto ctx = get_async_ctx(args);
+        simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+        simpler::comm::async::CompletionReservation reservation{};
+        assert(writer.reserve(2, reservation));
+        assert(writer.commit(reservation, token));
+        if (scenario == 38) {
+            ++data->generation;
+            assert(!writer.commit(reservation, token));
+            assert(data->error_code == SIMPLER_ERROR_NONE);
+            assert(state.entries[1].addr == 0);
+        } else if (scenario == 39) {
+            ++data->group_index;
+            assert(!writer.finish(reservation, 1));
+            assert(data->error_code == SIMPLER_ERROR_NONE);
+        } else if (scenario == 40) {
+            assert(!writer.finish(reservation, 2));
+            assert(data->error_code == SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+        } else if (scenario == 41) {
+            ++data->reservation_serial;
+            assert(!writer.finish(reservation, 1));
+            assert(data->error_code == SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+        } else {
+            assert(writer.finish(reservation, 1));
+            assert(!reservation.valid);
+            assert(data->reservation_limit == 0);
+            assert(data->reservation_written == 0);
+            assert(data->count == 1);
+            assert(state.entries[0].addr == token.addr);
+            return 0;
+        }
+        assert(data->count == 1);
+        assert(data->reservation_limit == 2);
+        assert(data->reservation_written == 1);
+        assert(state.entries[0].addr == token.addr);
+    } else if (scenario == 43 || scenario == 44) {
+        auto ctx = get_async_ctx(args);
+        simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+        simpler::comm::async::CompletionReservation reservation{};
+        reservation.valid = true;
+        if (scenario == 43) ++data->generation;
+        else ++data->group_index;
+        assert(data->state == pto2::resident::AsyncPublicationState::OPEN && data->count < data->capacity);
+        assert(!writer.reserve(1, reservation));
+        assert(!reservation.valid);
+        assert(data->reservation_serial == 0 && data->reservation_limit == 0);
+        assert(data->count == 0 && data->error_code == SIMPLER_ERROR_NONE);
+    } else if (scenario == 45) {
+        auto ctx = get_async_ctx(args);
+        simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+        simpler::comm::async::CompletionReservation reservation{};
+        assert(writer.reserve(1, reservation));
+        data->entries_bytes = 0;
+        assert(!writer.commit(reservation, token));
+        assert(data->error_code == SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+        assert(data->count == 0 && data->reservation_written == 0);
+        assert(state.entries[0].addr == 0);
     } else return 2;
     return 0;
 }
