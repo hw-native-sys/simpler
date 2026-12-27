@@ -237,9 +237,26 @@ In particular, check:
 
 - **[Execution semantics](../../../rules/design-principles.md).** For changes
   to program execution, trace a valid call through the affected paths.
+  Distinguish a new submission from resuming an invocation or
+  [replaying a recorded graph](../../../../docs/design/native-capture-common-contract.md#execution-scope).
   Check for skipped or repeated side effects, new rejections or unnecessary
-  waits. Verify that borrowed resources remain valid through their last use.
+  [waits](../../../../docs/execution-model.md#what-can-overlap).
+  Verify that borrowed resources remain valid through their last use.
   Look for tests that distinguish these cases using observable events.
+- **[Cross-run reuse](../../../../docs/execution-model.md#what-a-new-submission-executes).**
+  Trace a Calendar hit through binding. Keep input addresses fixed and
+  vary Host control data within a compatible bucket. Verify both the
+  callback's side effects and the device's use of this run's tasks,
+  dependencies and arguments. A callback count alone misses stale task tables.
+- **[Launch data and execution state](../../../../docs/execution-model.md#launch-data-and-execution-state).**
+  Identify the writers of each field. Could read-only data travel in
+  the launch packet instead of a separate copy? Check packet limits,
+  initialization of writable state and the last reader before workspace
+  reuse or replay.
+- **[DFX independence](../../../../docs/execution-model.md#errors-and-cancellation).**
+  Trace a failure with diagnostics off. Verify that ordering, error
+  propagation and retirement still hold without a diagnostic record.
+  Check that a diagnostic flag cannot select a different scheduler.
 - **Layering:** host orchestration, chip runtime, and core task responsibilities,
   plus the platform/runtime boundary; compare affected architecture siblings.
 - **Representations:** modern C++ and RAII for host-owned state; contiguous POD
