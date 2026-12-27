@@ -404,8 +404,8 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
     if (ref == 0) {
         ref = percounter_gm_read(cfg.counters[task].calendar_defer_head);
         if (ref == 0) return true;
-        // Order this snapshot before reading any of its slots, including late publications.
-        if (base != 0) percounter_memory_barrier();
+        // Order the fresh list head or bitmap before reading the records it publishes.
+        percounter_memory_barrier();
     }
     if (base != 0) {
         // Each observer drains a private snapshot. New publications appear on its next sweep.

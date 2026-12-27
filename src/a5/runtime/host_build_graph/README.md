@@ -541,8 +541,10 @@ It starts at a lane-dependent position and scans the remaining bits before
 refreshing the snapshot. The observer still claims each record with a CAS.
 
 Graph body tasks, multiple roles, AIC tasks and wider launches use linked
-records allocated from the front of the same array. In mixed runs the list
-cursor stops before the reserved slots. The supervisor counts only actual
+records allocated from the front of the same array. A DSB orders each new
+nonempty head observation before the first record read. Following `next`
+within that snapshot needs no further publication barrier. In mixed runs
+the list cursor stops before the reserved slots. The supervisor counts only actual
 registrations and settlements. Each launch clears the publication words
 and counts, including on a calendar cache hit.
 

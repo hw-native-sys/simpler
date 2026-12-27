@@ -147,6 +147,39 @@ TEST(PercounterScalarMemory, BitmapSnapshotOrdersSlotReadsOncePerSweep) {
     EXPECT_EQ(observation.phases(), (std::vector{load, fence, load, load, load, fence, load}));
 }
 
+TEST(PercounterScalarMemory, ListSnapshotOrdersRecordReadsOncePerNonemptySweep) {
+    PercounterControl control{};
+    PercounterCounter counter{};
+    PercounterAsyncCompletion groups[3]{};
+    LaneConfig cfg{};
+    cfg.control = &control;
+    cfg.counters = &counter;
+    cfg.async_completions = groups;
+    cfg.async_completion_capacity = 3;
+    groups[2].next = 2;
+    groups[1].next = 1;
+    for (auto &group : groups)
+        group.calendar_defer_owner = UINT64_MAX;
+
+    uint64_t cursor = 0;
+    Observation observation;
+    const auto load = ProfilePhase::BypassLoad;
+    const auto fence = ProfilePhase::DsbAll;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor));
+    EXPECT_EQ(observation.phases(), (std::vector{load}));
+
+    counter.calendar_defer_head = 2;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor));
+    ASSERT_EQ(cursor, 1U);
+    // A new publisher prepends a record while the observer finishes the old list.
+    counter.calendar_defer_head = 3;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor));
+    ASSERT_EQ(cursor, 0U);
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor));
+    ASSERT_EQ(cursor, 2U);
+    EXPECT_EQ(observation.phases(), (std::vector{load, load, fence, load, load, load, load, load, fence, load, load}));
+}
+
 TEST(PercounterScalarMemory, ExclusiveScanKeepsTheProbeAcrossFirstReadyAndBusyPeers) {
     simpler::test::UrmaQueueFixture queues;
     UrmaRowOwner owners[simpler::test::kRows]{};
