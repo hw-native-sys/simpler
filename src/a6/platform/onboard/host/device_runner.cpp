@@ -750,6 +750,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
 
             if (!prepared.caller_owns_submission) prepared.device_progress.publish(RunProgressState::Enqueuing);
 
+            if (const int rc = queue_program_inputs(prepared, sink); rc != 0) return rc;
             // The successor's CPU stream may differ from its predecessor's.
             if (prepared.join.predecessor_owner != nullptr) {
                 const int join_rc = queue_cross_run_wait(prepared, streams.aicpu, sink);
@@ -1296,8 +1297,7 @@ int DeviceRunner::queue_cross_run_wait(
 ) {
     void *predecessor_boundary = nullptr;
     const int rc = open_cross_run_wait(prepared, &predecessor_boundary);
-    // Nothing has been submitted yet, so a refusal here leaves the run
-    // rollback-able and the caller's launch reports it as never started. It is
+    // A refusal submits no wait. Any earlier input upload still requires a drain. It is
     // not a licence to retry: the lane reaches an ordinary launch only through
     // the explicit decline the runtime and the claim already express.
     if (rc != 0) return rc;

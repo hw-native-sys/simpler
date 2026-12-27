@@ -1788,6 +1788,18 @@ int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std
     return rc;
 }
 
+std::shared_ptr<const void> DeviceRunnerBase::retain_program_input(const void *src, size_t bytes) {
+    const auto address = reinterpret_cast<uintptr_t>(src);
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    for (const auto &storage : program_input_storage_) {
+        if (!storage || storage.use_count() == 1 || bytes > storage->pinned_capacity) continue;
+        const auto base = reinterpret_cast<uintptr_t>(storage->pinned_storage);
+        if (address >= base && address - base <= storage->pinned_capacity - bytes)
+            return std::shared_ptr<const void>(storage, src);
+    }
+    return {};
+}
+
 int DeviceRunnerBase::acquire_host_transfer_staging(
     uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **host_out
 ) {
@@ -5156,6 +5168,26 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
     if (retire_rc == 0) retire_rc = storage.fence->retire(prepared.identity);
     if (retire_rc == 0) note_prepared_waits_consumed(prepared.prepared_use);
     return retire_rc;
+}
+
+int DeviceRunnerBase::queue_program_inputs(const PreparedExecution &prepared, LaunchProgressSink &sink) {
+    if (prepared.program_uploads.empty()) return 0;
+    STRACE("chip.run.launch.enqueue_program_inputs");
+    // Run-private inputs can overlap the predecessor. AICPU consumes them in
+    // stream order and queue_run_entry forks AICore after these submissions.
+    // Even a failed enqueue may have reached the device and requires a drain.
+    sink.mark_submitted();
+    for (const auto &upload : prepared.program_uploads) {
+        const int rc = aclrtMemcpyAsync(
+            upload.destination, upload.bytes, upload.source.get(), upload.bytes, ACL_MEMCPY_HOST_TO_DEVICE,
+            prepared.streams.aicpu
+        );
+        if (rc != 0) {
+            LOG_ERROR("Program input upload failed: %d (%zu bytes)", rc, upload.bytes);
+            return rc;
+        }
+    }
+    return 0;
 }
 
 int DeviceRunnerBase::queue_run_entry(

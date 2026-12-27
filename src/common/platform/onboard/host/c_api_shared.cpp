@@ -2011,6 +2011,11 @@ static int prepare_native_run(
             retained_staging_bytes != nullptr ? acquire_split_staging : nullptr, feedback_mode
         );
         state->caller_prepared = independent_preparation;
+        if (resolved.program_inputs && !independent_preparation && !runner->execution_mode_latch().is_kernel()) {
+            state->host_api.defer_program_inputs([](void *ctx, const void *src, size_t bytes) {
+                return static_cast<DeviceRunnerBase *>(ctx)->retain_program_input(src, bytes);
+            });
+        }
         state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
                                              !independent_preparation && !DfxRunConfig::from(*config).diagnostics_any();
         if (state->framework_transfer_eligible) {
@@ -2238,6 +2243,7 @@ static int prepare_native_run(
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+        state->host_api.swap_program_uploads(state->prepared_execution->program_uploads);
         if (const auto &result = state->prepared_execution->kernel_args.run_result)
             state->host_api.bind_run_result(result->region);
         rc = prepare_urma_report(*state, independent_preparation);
@@ -2774,6 +2780,9 @@ static int finish_run_bindings(OnboardNativeRunContext *state) {
     if (state->bindings_released) return 0;
     STRACE("chip.run.finish_bindings");
     if (state->active_execution && state->active_execution->prepared) {
+        // Completion handles may outlive their physical slots. Return the input
+        // leases as soon as both streams have stopped using the bindings.
+        state->active_execution->prepared->program_uploads.clear();
         STRACE_DETAIL("chip.run.apply_output_buffers");
         DeviceRunnerBase::finish_program_outputs(*state->active_execution, state->host_api);
     }

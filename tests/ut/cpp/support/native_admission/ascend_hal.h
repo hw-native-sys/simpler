@@ -23,6 +23,7 @@ constexpr int ADDR_MAP_TYPE_REG_AIC_CTRL = 2;
 constexpr int ADDR_MAP_TYPE_REG_AIC_PMU_CTRL = 3;
 constexpr int PROCESS_CP1 = 1;
 constexpr int RES_AICORE = 0;
+constexpr int DEV_SVM_MAP_HOST = 1;
 struct AddrMapInPara {
     unsigned int addr_type;
     unsigned int devid;

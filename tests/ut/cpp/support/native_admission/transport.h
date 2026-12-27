@@ -38,7 +38,7 @@ struct Download {
     bool complete{false};
 };
 struct StreamEvent {
-    enum class Op { Record, Wait };
+    enum class Op { Record, Wait, Upload, AicoreLaunch, AicpuLaunch };
     Op op;
     void *stream;
     void *event;
@@ -111,6 +111,7 @@ struct Control {
     uint64_t c2c_address{0x12340000};
     size_t c2c_calls{0};
     std::function<int(void *, void *, size_t, const std::string &)> aicpu_payload;
+    std::function<int(void *)> aicore_launch;
     std::vector<std::vector<unsigned char>> aicpu_argument_copies;
     size_t binary_register_calls{0};
     // The provider owns these opaque tokens through context teardown.

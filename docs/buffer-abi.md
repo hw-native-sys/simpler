@@ -224,9 +224,13 @@ Direct Program submission snapshots readable HOST/H2D tensors up to 4 MiB
 each, including INOUT initial values. The accepted descriptors retain their
 original addresses for overlap checks and D2H. Eligible inputs are packed once
 in IN then INOUT order, with gaps matching the aligned device slices. The
-512 KiB parallel copy threshold affects packing only. H2D remains
-synchronous. HBG copies inputs during bind and TMR copies them just after
-bind. Larger H2D tensors keep the existing transfer path.
+512 KiB parallel copy threshold affects packing only. Onboard Program preparation
+records H2D spans backed by retained pinned snapshots for upload at launch on the
+Run's AICPU stream. Borrowed sources and temporary packing buffers still copy
+synchronously during preparation: HBG during bind and TMR just after bind.
+A successful prepare does not establish that device inputs are ready; launch
+orders upload completion before either AICPU or AICore consumption. Larger H2D
+tensors keep the existing transfer path.
 
 The caller can refill a range after a successful submit only if all of its
 uses are snapshotted reads. This includes ready external inputs of local L3
@@ -265,11 +269,13 @@ After H2D binding, the orchestration argument is DEVICE/NONE. Device tasks,
 Graph boundaries and dispatch predicates reject HOST arguments. HBG host access
 rejects DEVICE arguments regardless of producer readiness: it performs no hidden
 D2H/H2D, no device mapping, and no mid-call wait for a producer. If both sides need
-a control tensor, pass two entries as above. H2D copying precedes host orchestration,
-so a host-only write changes only the host backing; it does not update the separate
-device argument. To read a prior device result on the host, wait and explicitly
-copy it before submitting the next call. The caller retains host backing through
-completion; argument registration does not transfer its ownership.
+a control tensor, pass two entries as above. H2D input values are fixed before
+host orchestration, either in an accepted snapshot or by a synchronous copy.
+A host-only write therefore changes only the host backing; it does not update
+the separate device argument, even when a retained pinned snapshot uploads later
+at launch. To read a prior device result on the host, wait and explicitly copy it
+before submitting the next call. The caller retains host backing through completion;
+argument registration does not transfer its ownership.
 
 [Direct MPI](direct-mpi/protocol.md#remotetensordesc) carries the tag and
 transfer in each remote descriptor's flags. The encoder rejects requests the

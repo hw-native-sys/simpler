@@ -501,7 +501,8 @@ inline int slice_and_copy_in_retained_temp_args(
 
     auto copy_input = [api](const StagedTempArg &arg) {
         const void *input = api->program_input(arg.arg_index);
-        return api->copy_to_device(arg.dev_ptr, input ? input : arg.host_ptr, arg.size);
+        if (input) return api->copy_program_input(arg.dev_ptr, input, arg.size);
+        return api->copy_to_device(arg.dev_ptr, arg.host_ptr, arg.size);
     };
 
     // Single-argument fast path avoids band vector heap allocations and staging.
@@ -623,7 +624,7 @@ inline int slice_and_copy_in_retained_temp_args(
                 };
                 if (std::all_of(in_band.begin(), in_band.end(), matches) &&
                     std::all_of(inout_band.begin(), inout_band.end(), matches)) {
-                    const int rc = api->copy_to_device(reinterpret_cast<void *>(base_addr), first, span);
+                    const int rc = api->copy_program_input(reinterpret_cast<void *>(base_addr), first, span);
                     if (rc != 0) {
                         if (failed_arg_index != nullptr) *failed_arg_index = args[first_idx].arg_index;
                         return rc;

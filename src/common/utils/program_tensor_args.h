@@ -146,8 +146,8 @@ inline int validate_program_tensor_transfers(const PlatformChipArgs *args, bool 
 }
 
 // Merge only adjacent slices of the same admission pack and device allocation.
-// A gap, a change of arena or a borrowed source ends the synchronous transfer.
-// Flush before Host orchestration can modify an alias or prepare can return.
+// Flush each span into the launch plan. Borrowed sources are copied during
+// binding, before Host orchestration can modify an alias.
 template <class Api>
 class ProgramInputCopies {
 public:
@@ -177,7 +177,7 @@ public:
         if (!bytes_) return 0;
         const auto size = bytes_;
         bytes_ = 0;
-        return api_.copy_to_device(dst_, src_, size);
+        return api_.copy_program_input(dst_, src_, size);
     }
 
 private:
@@ -188,8 +188,7 @@ private:
     const void *arena_{};
 };
 
-// TMR stages the accepted input bytes after a successful bind. An invalid
-// endpoint or a failed copy stops preparation before any work launches.
+// TMR stages inputs after bind. Onboard pinned snapshots are queued at launch.
 template <class RuntimeT, class Api>
 int copy_in_host_inputs(const RuntimeT &runtime, const Api &api) {
     const auto &transfers = runtime.host_transfers();
