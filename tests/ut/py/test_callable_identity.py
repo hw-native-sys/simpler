@@ -35,7 +35,7 @@ from simpler.callable_identity import (
     validate_hashid,
 )
 from simpler.comm_endpoints import HOST_CPU
-from simpler.orchestrator import Orchestrator
+from simpler.orchestrator import Orchestrator, _callback_run
 from simpler.remote_l3_protocol import (
     CallableKind,
     ChipCallableBlobLocation,
@@ -512,7 +512,7 @@ def test_remote_slot_ref_journal_cleans_both_sides_of_acquire_boundary(monkeypat
 
     monkeypatch.setattr(RemoteBufferHandle, "_acquire_slot_ref", interrupt_acquire)
 
-    with pytest.raises(SystemExit) as caught:
+    with _callback_run(1, worker), pytest.raises(SystemExit) as caught:
         orch.submit_next_level(target, args, worker=worker_id)
 
     assert caught.value is interrupt
@@ -547,7 +547,7 @@ def test_remote_submit_keeps_slot_ref_after_native_commit_boundary_interrupt():
         args = TaskArgs()
         args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8), TensorArgType.INPUT)
 
-        with pytest.raises(SystemExit) as caught:
+        with _callback_run(1, worker), pytest.raises(SystemExit) as caught:
             orch.submit_next_level(handle, args, worker=worker_id)
 
         assert caught.value is interrupt
@@ -589,7 +589,7 @@ def test_remote_group_submit_keeps_all_slot_refs_after_native_commit_boundary_in
             args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8), TensorArgType.INPUT)
             args_list.append(args)
 
-        with pytest.raises(SystemExit) as caught:
+        with _callback_run(1, worker), pytest.raises(SystemExit) as caught:
             orch.submit_next_level_group(handle, args_list, workers=worker_ids)
 
         assert caught.value is interrupt

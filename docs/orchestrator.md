@@ -27,6 +27,12 @@ return opaque `TaskHandle` objects. A later `TaskArgs.add_dep(handle)` or
 inference cannot derive.
 `submit_sub` and `submit_sub_group` still return `None`.
 
+Use [`orch.get_tensor_data(tensor, indices)` and
+`orch.set_tensor_data(tensor, indices, value)`](buffer-abi.md#reading-and-writing-host-elements-in-orchestration)
+for individual Host elements. The caller must order these accesses with
+conflicting tasks. An `OUTPUT` can be read after it has been produced on
+readable storage.
+
 [`orch.host_view(tensor)`](buffer-abi.md#reading-host-input-metadata-in-orchestration)
 reads ready Host inputs during graph construction. The Worker reuses local
 buffers and active Direct MPI mappings, including staging loans and borrowed
@@ -871,8 +877,9 @@ The default no-progress timeout is 10 seconds.
 ## 9. Invariants
 
 1. One builder validates the current submission, updates TensorMap and
-   manages the current scope stack. Local L3 TMR chip submissions on A3/A5
-   must run on the owning Worker's graph callback thread.
+   manages the current scope stack. Submit tasks and groups on the owning
+   Worker's graph callback thread so the builder can check the caller's
+   Host views before it publishes work.
 2. A posted task owns its argument storage. Registration passes producer
    IDs across threads without borrowing producer slots.
 3. Only the Scheduler mutates the published DAG, processes completions

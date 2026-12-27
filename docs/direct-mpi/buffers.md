@@ -81,8 +81,13 @@ finally:
 ```
 
 Copies accept only the owner handle. The range `[offset, offset + nbytes)`
-must fit the allocation. The default offset is zero. The
-[two-host Worker example](../../examples/workers/l4/vector_add_mpi_direct_l3/README.md)
+must fit the allocation. The default offset is zero. When a callback
+receives a view of that allocation, the entire copy must also fit a view
+declared by the caller. The parent checks imported views at their offsets
+in the owner allocation. `remote_copy_to` needs a writable declaration.
+`remote_copy_from` can read a ready input or a result already produced.
+
+The [two-host Worker example](../../examples/workers/l4/vector_add_mpi_direct_l3/README.md)
 also passes `RemoteTensorRef` views of resident buffers to two L3 ranks.
 
 `RemoteTensorRef` computes the byte count from `shape` and `dtype` by
@@ -143,10 +148,19 @@ forwarding preserve the access granted at import, so adding this tensor
 as an `INOUT` argument or extending a view past the window raises
 `ValueError`.
 
-When an L3 forwards overlapping windows of one allocation to the same
-MPI SubWorker task, the callback sees shared bytes. A write through one
-window is immediately visible through a readable view of those bytes.
-Each window retains its own bounds and permissions.
+In an L3 callback, [element access](../buffer-abi.md#reading-and-writing-host-elements-in-orchestration)
+uses the local mapping. The runtime compares `INPUT` and writable Host
+views in owner coordinates, including across different imports. An overlap
+rejects the callback or CPU SubWorker task before execution, in either
+argument order. Forwarding a slice requires a covering declaration on
+that window, even when another import grants access to the same bytes.
+A physical `WRITE` window permits a store but rejects
+`orch.get_tensor_data` even after a store. With a private staging buffer,
+an `OUTPUT` needs no upload and the callee can read its own results before
+writeback.
+
+When an L3 forwards overlapping read-only views to the same MPI SubWorker
+task, they share staged bytes. Each window retains its bounds and permissions.
 
 For a chip task, each H2D argument has its own device copy. Overlapping
 H2D views of the same allocation are allowed only when both are read-only.

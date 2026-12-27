@@ -1439,9 +1439,10 @@ def _update_subworker_host_views(args):
     assert (struct.unpack_from("B", overlap.buffer)[0], struct.unpack_from("B", overlap.buffer, 4995)[0]) == (3, 42)
     assert first.byte_offset == 0
     assert second.byte_offset == 8
-    assert struct.unpack_from("<qq", first.buffer) == (3, 5)
+    assert first.buffer.readonly and struct.unpack_from("<q", first.buffer) == (3,)
+    assert struct.unpack_from("<q", second.buffer) == (5,)
     struct.pack_into("<q", second.buffer, 0, 11)
-    assert struct.unpack_from("<qq", first.buffer) == (3, 11)
+    assert struct.unpack_from("<q", first.buffer) == (3,)
     struct.pack_into("<q", output.buffer, 0, 17)
     struct.pack_into("<q", output.buffer, 16, 23)
     if args.scalar(0):
@@ -1532,9 +1533,16 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
             overlap[-1] = 42
 
             def graph(orch, fail, cfg):
+                second = host.tensor((1,), DataType.INT64, byte_offset=8)
+                conflict = TaskArgs()
+                conflict.add_tensor(host.tensor((2,), DataType.INT64), TensorArgType.INPUT)
+                conflict.add_tensor(second, TensorArgType.INOUT, no_dep=True)
+                with pytest.raises(ValueError, match="INPUT"):
+                    orch.submit_sub(update, conflict)
+
                 args = TaskArgs()
-                args.add_tensor(host.tensor((2,), DataType.INT64), TensorArgType.INPUT)
-                args.add_tensor(host.tensor((1,), DataType.INT64, byte_offset=8), TensorArgType.INOUT)
+                args.add_tensor(host.tensor((1,), DataType.INT64), TensorArgType.INPUT)
+                args.add_tensor(second, TensorArgType.INOUT)
                 args.add_tensor(
                     host.tensor((2,), DataType.INT64, strides=(2,), byte_offset=16), TensorArgType.OUTPUT_EXISTING
                 )
@@ -2219,10 +2227,9 @@ def _copy_window_bytes(args):
     assert source.byte_offset == target.byte_offset == 1
     assert struct.unpack_from("BB", source.buffer) == (2, 3)
     struct.pack_into("<H", target.buffer, 0, struct.unpack_from("<H", source.buffer)[0])
-    expected = (2, 2) if args.scalar(0) == 2 else (2, 3)
-    assert struct.unpack_from("BB", source.buffer) == expected
+    assert struct.unpack_from("BB", source.buffer) == (2, 3)
     for view in owner_views:
-        assert struct.unpack_from("BB", view.buffer) == expected
+        assert struct.unpack_from("BB", view.buffer) == (2, 3)
 
 
 def _forward_peer_windows(orch, args, _config):
@@ -2239,6 +2246,7 @@ def _forward_peer_windows(orch, args, _config):
     assert (source.buffer.window_origin, target.buffer.window_origin) == (1, args.scalar(0))
     assert origin[2:] == (0, 10)
     assert windows[target.buffer.identity].origin == origin
+    orch.set_tensor_data(target, (0,), 2)
     if args.tensor_count() == 3:
         # On the owner, child dependencies must match ordinary views of the allocation.
         assert origin[0] == args.tensor(1).buffer.identity
@@ -2252,18 +2260,28 @@ def _forward_peer_windows(orch, args, _config):
         invalid = TaskArgs()
         invalid.add_tensor(source, TensorArgType.INOUT, no_dep=True)
         orch.submit_sub(copy, invalid, worker=15)
+    # The imported window grants four bytes, but the caller declared only bytes 1 and 2.
+    outside = TaskArgs()
+    outside.add_tensor(target.buffer.tensor((1,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING, no_dep=True)
+    with pytest.raises(ValueError):
+        orch.submit_sub(copy, outside, worker=15)
+    if args.tensor_count() == 3:
+        # The owner's writable backing does not override the caller's INPUT declaration.
+        rewrite = TaskArgs()
+        rewrite.add_tensor(args.tensor(1), TensorArgType.INOUT)
+        with pytest.raises(ValueError, match="INPUT"):
+            orch.submit_sub(copy, rewrite, worker=15)
     child = TaskArgs()
     child.add_tensor(source, TensorArgType.INPUT)
     if args.tensor_count() == 3:
         child.add_tensor(args.tensor(1), TensorArgType.INPUT)
     child.add_tensor(target, TensorArgType.OUTPUT_EXISTING)
-    child.add_scalar(target.buffer.window_origin)
     orch.submit_sub(copy, child, worker=15)
 
 
 @pytest.mark.direct_mpi
 @pytest.mark.parametrize("owner_id", [0, 1])
-@pytest.mark.parametrize("dst_start", [5, 2], ids=["disjoint", "overlap"])
+@pytest.mark.parametrize("dst_start", [5, 3], ids=["disjoint", "overlapping-windows"])
 def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, dst_start):
     require_mpi(native=True, default_mpich=True)
     with Worker(WorkerSpec(4, children=[_cpu_stage(), _cpu_stage(15)]), platform="a2a3sim", transport="mpi") as worker:
@@ -2279,8 +2297,22 @@ def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, d
         dst = worker.remote_import(worker.remote_export(owner, offset=dst_start, nbytes=4), worker=1, access="write")
 
         def dispatch(orch, _args, config):
+            source = RemoteTensorRef(src, offset=1, shape=(2,), dtype=DataType.UINT8)
+            if dst_start == 3:
+                # Owner byte 3 belongs to both imports. Only the actual Tensor views must be disjoint.
+                conflict = RemoteTensorRef(dst, offset=0, shape=(2,), dtype=DataType.UINT8)
+                operands = [(source, TensorArgType.INPUT), (conflict, TensorArgType.OUTPUT_EXISTING)]
+                for order in (operands, reversed(operands)):
+                    invalid = TaskArgs()
+                    for view, tag in order:
+                        invalid.add_tensor(view, tag)
+                    with pytest.raises(ValueError, match="INPUT"):
+                        orch.submit_next_level(forward, invalid, config, worker=1)
+                    with pytest.raises(ValueError, match="INPUT"):
+                        orch.submit_next_level_group(forward, [invalid], config, workers=[1])
+
             task = TaskArgs()
-            task.add_tensor(RemoteTensorRef(src, offset=1, shape=(2,), dtype=DataType.UINT8))
+            task.add_tensor(source)
             if owner_id == 1:
                 task.add_tensor(RemoteTensorRef(owner, offset=2, shape=(2,), dtype=DataType.UINT8))
             task.add_tensor(
@@ -2308,6 +2340,9 @@ def _check_read_only_window(orch, args, _config):
     tensor = args.tensor(0)
     assert tensor.buffer.access == AccessMode.READ
     assert tensor.buffer.nbytes == 4 and tensor.byte_offset == 1
+    assert orch.get_tensor_data(tensor, (0,)) == args.scalar(0)
+    with pytest.raises(ValueError):
+        orch.set_tensor_data(tensor, (0,), 0)
     with orch.host_view(tensor) as values:
         assert values.readonly
         assert values.tolist() == [args.scalar(0), 44]
@@ -2317,6 +2352,8 @@ def _check_read_only_window(orch, args, _config):
     with pytest.raises(ValueError, match="extends past"):
         tensor.buffer.tensor((1,), DataType.UINT8, byte_offset=4)
     window = tensor.buffer.tensor((4,), DataType.UINT8)
+    with pytest.raises(ValueError):
+        orch.host_view(window)
     child = TaskArgs()
     child.add_tensor(window, TensorArgType.INPUT, transfer=TensorTransfer.H2D)
     # An INPUT tag must not let a CHIP callable write the read-only window.
@@ -2327,11 +2364,11 @@ def _check_read_only_window(orch, args, _config):
         imported = imports.materialize(tensor.buffer)
         assert ctypes.string_at(imported.base + tensor.byte_offset, 2) == bytes((args.scalar(0), 44))
         mapped = MappedArg(
-            imported, window.byte_offset, window.shapes, window.strides, window.dtype, TensorArgType.INPUT
+            imported, tensor.byte_offset, tensor.shapes, tensor.strides, tensor.dtype, TensorArgType.INPUT
         )
         with mapped.buffer as data:
             assert data.readonly
-            assert bytes(data) == bytes((42, args.scalar(0), 44, 45))
+            assert bytes(data[:2]) == bytes((args.scalar(0), 44))
 
 
 @pytest.mark.direct_mpi
@@ -2418,6 +2455,41 @@ def test_two_live_mpi_trees_reject_foreign_allocations_and_imports(require_mpi):
 
 
 @pytest.mark.direct_mpi
+def test_remote_copies_obey_host_declarations_in_owner_coordinates(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    stages = [WorkerSpec(3, worker_id=i, children=[WorkerSpec(kind="sub")]) for i in (25, 7)]
+    with Worker(WorkerSpec(4, children=stages), platform="a2a3sim", transport="mpi") as worker:
+        worker.init()
+        owner = worker.remote_malloc(worker=25, nbytes=10)
+        other = worker.remote_malloc(worker=7, nbytes=10)
+        data = (ctypes.c_ubyte * 10)(*range(10))
+        worker.remote_copy_to(owner, data, 10)
+        peer = worker.remote_import(worker.remote_export(owner, offset=2, nbytes=4), worker=7, access="read")
+        args = TaskArgs()
+        args.add_tensor(RemoteTensorRef(peer, offset=1, shape=(2,), dtype=DataType.UINT8), TensorArgType.INPUT)
+        args.add_tensor(RemoteTensorRef(owner, offset=6, shape=(2,), dtype=DataType.UINT8), TensorArgType.INOUT)
+
+        def graph(_orch, _args, _cfg):
+            pair = (ctypes.c_ubyte * 2)(70, 71)
+            with pytest.raises(ValueError, match="INPUT"):
+                worker.remote_copy_to(owner, pair, 2, offset=3)
+            with pytest.raises(ValueError, match="declared"):
+                worker.remote_copy_from(owner, pair, 2, offset=4)
+            assert list(pair) == [70, 71]
+            worker.remote_copy_to(owner, pair, 2, offset=6)
+            worker.remote_copy_from(owner, pair, 2, offset=3)
+            assert list(pair) == [3, 4]
+            worker.remote_copy_to(other, pair, 2, offset=3)
+
+        worker.run(worker.register(graph, kind="orch"), args=args)
+        worker.remote_copy_from(owner, data, 10)
+        assert list(data) == [0, 1, 2, 3, 4, 5, 70, 71, 8, 9]
+        worker.remote_release_import(peer)
+        worker.remote_free(other)
+        worker.remote_free(owner)
+
+
+@pytest.mark.direct_mpi
 def test_direct_mpi_read_only_window_survives_owner_free_until_last_run(require_mpi):
     require_mpi(native=True, default_mpich=True)
     with Worker(WorkerSpec(4, children=[_cpu_stage(), _cpu_stage(15)]), platform="a2a3sim", transport="mpi") as worker:
@@ -2471,8 +2543,12 @@ def _forward_window_output(orch, args, _config):
         TaskArgs().add_tensor(tensor, TensorArgType.INPUT)
     with pytest.raises(ValueError, match="extends past"):
         tensor.buffer.tensor((2,), DataType.UINT8, byte_offset=3)
+    # An OUTPUT can be read back only if the physical grant permits reads.
+    orch.set_tensor_data(tensor, (2,), 73)
+    with pytest.raises(ValueError, match="readable"):
+        orch.get_tensor_data(tensor, (2,))
     child = TaskArgs()
-    child.add_tensor(tensor, TensorArgType.OUTPUT_EXISTING)
+    child.add_tensor(tensor[:2], TensorArgType.OUTPUT_EXISTING)
     orch.submit_sub(args.handle(0), child, worker=15)
 
 
@@ -2492,7 +2568,7 @@ def test_direct_mpi_forwarded_window_honors_narrower_import_access(require_mpi):
 
         def dispatch(orch, _args, config):
             task = TaskArgs()
-            view = RemoteTensorRef(peer, offset=1, shape=(2,), dtype=DataType.UINT8)
+            view = RemoteTensorRef(peer, offset=1, shape=(3,), dtype=DataType.UINT8)
             task.add_tensor(view, TensorArgType.OUTPUT_EXISTING)
             task.add_handle(write)
             orch.submit_next_level(forward, task, config, worker=1)
@@ -2501,7 +2577,7 @@ def test_direct_mpi_forwarded_window_honors_narrower_import_access(require_mpi):
         worker.remote_release_import(peer)
         result = (ctypes.c_ubyte * 8)()
         worker.remote_copy_from(owner, result, 8)
-        assert tuple(result) == (40, 41, 42, 71, 72, 45, 46, 47)
+        assert tuple(result) == (40, 41, 42, 71, 72, 73, 46, 47)
         worker.remote_free(owner)
 
 

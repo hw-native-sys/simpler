@@ -234,7 +234,12 @@ def test_live_storage_aliases_share_permissions_host_view_and_dependencies(rewra
 
         inputs = TaskArgs()
         inputs.add_tensor(original, TensorArgType.INPUT)
-        worker.run(worker.register(submit, kind="orch"), inputs)
+        entry = worker.register(submit, kind="orch")
+        with pytest.raises(ValueError, match="INPUT"):
+            worker.run(entry, inputs)
+        assert source.tolist() == [1.0] * 4
+        inputs.set_tag(0, TensorArgType.INOUT)
+        worker.run(entry, inputs)
         assert result.tolist() == [9.0] * 4
 
 

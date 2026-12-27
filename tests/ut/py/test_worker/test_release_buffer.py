@@ -36,7 +36,7 @@ from simpler.buffer import (
     wrap_vmm_window,
 )
 from simpler.host_ddr import _live_registries
-from simpler.orchestrator import Orchestrator
+from simpler.orchestrator import Orchestrator, _callback_run
 from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, CommDomainHandle, GroupTaskArgs, TaskArgs
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
@@ -188,7 +188,7 @@ class TestTouchedIdentityTracking:
         from simpler import WorkerSpec  # noqa: PLC0415
 
         spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
-        with Worker(spec, platform="a2a3sim", transport="mailbox") as worker:
+        with Worker(spec, platform="a2a3sim", transport="mailbox") as worker, _callback_run(1, worker):
             chip = ChipCallable.build(signature=[direction], func_name="update", binary=b"x", children=[])
             handle = worker.register(chip)
             native = MagicMock()

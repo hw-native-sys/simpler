@@ -37,23 +37,28 @@ from __future__ import annotations
 
 import contextlib
 import operator
+import struct
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from _task_interface import _CompletionCallbackThread, _group_host_sources, _GroupArgsExpander, _RootTask
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from ._callable_args import bind_arguments
+from ._host_geometry import HostRegion, HostRegionTooComplex
 from .buffer import (
-    AccessMode,
     AddressSpace,
+    BackendKind,
     Buffer,
     BufferDescriptor,
     CanonicalIdentity,
     HostTensorView,
     Tensor,
+    _host_element_offset,
+    _host_tensor_format,
     _host_tensor_view,
+    _pack_host_element,
 )
 from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
@@ -72,6 +77,7 @@ from .task_interface import (
     TaskArgs,
     TaskCompletion,
     TaskHandle,
+    TensorArgType,
     TensorTransfer,
     _bind_group_domain_slots,
     _empty_remote_sidecar_for,
@@ -112,7 +118,10 @@ def _require_handle(
         ):
             raise ValueError("CCU task requires explicit ccu_bindings")
         chip = state.target if state.target_namespace == "LOCAL_CHIP" else None
-        if chip is not None and worker._host_buffers is not None and _callback_frame_for(worker) is None:
+        if (
+            (chip is not None and worker._host_buffers is not None)
+            or getattr(worker, "_building_run_resources", None) is not None
+        ) and _callback_frame_for(worker) is None:
             raise RuntimeError(f"{kind} requires this Worker's graph callback thread")
         if getattr(worker, "_scoped_handles", None):
             grant = worker._registration_for(callable_or_handle)
@@ -225,6 +234,139 @@ def _remote_data_eligible_worker_ids(
 _CALLBACK_RUN = threading.local()
 
 
+class _HostArgument(NamedTuple):
+    tensor: Tensor
+    region: HostRegion
+    tag: TensorArgType
+    index: int
+
+
+class _HostBindings:
+    """One invocation's immutable declarations, grouped by the storage owner."""
+
+    def __init__(self, worker: Any, args: TaskArgs | None = None) -> None:
+        self.worker = worker
+        self.views: dict[CanonicalIdentity, list[_HostArgument]] = {}
+        self._inherited: list[tuple[int, int]] = []
+        if args is not None:
+            self._bind(args)
+
+    def _check_inherited(self, desc: BufferDescriptor, *, bind: bool) -> None:
+        # A fork inherits addresses, but every Worker has its own registration
+        # table. A second identity for the same mapping has no caller grant.
+        if desc.backend_kind not in (BackendKind.FORK_SHM, BackendKind.FORK_COW, BackendKind.OWNER_HOST):
+            return
+        base = int.from_bytes(desc.body[:8], "little")
+        end = base + desc.nbytes
+        if any(start < end and base < stop for start, stop in self._inherited):
+            raise ValueError("inherited address conflicts with the identity of live Host storage")
+        if bind:
+            self._inherited.append((base, end))
+
+    def _bind(self, args: TaskArgs) -> None:
+        # TaskArgs is a reusable builder. Neither set_tag nor clear can change
+        # the access promised to the caller once the callback starts.
+        for index in range(args.tensor_count()):
+            tensor = args.tensor(index)
+            desc = tensor.buffer
+            if desc.address_space != AddressSpace.HOST:
+                continue
+            if desc.backend_kind == BackendKind.REMOTE_SIDECAR and not desc.identity.buffer_id:
+                # Inline payloads have no shared storage behind their placeholder.
+                continue
+            owner = self.worker._host_storage_identity(desc)
+            if owner not in self.views:
+                self._check_inherited(desc, bind=True)
+            region = HostRegion.from_tensor(tensor, desc.window_origin)
+            self.views.setdefault(owner, []).append(_HostArgument(tensor, region, args.tag(index), index))
+
+        for views in self.views.values():
+            inputs = [arg for arg in views if arg.tag == TensorArgType.INPUT]
+            for writer in views:
+                if writer.tag == TensorArgType.INPUT:
+                    continue
+                for source in inputs:
+                    try:
+                        overlap = source.region.overlaps(writer.region)
+                    except HostRegionTooComplex as exc:
+                        raise HostRegionTooComplex(
+                            f"cannot prove Host INPUT argument {source.index} and writable argument "
+                            f"{writer.index} are disjoint"
+                        ) from exc
+                    if overlap:
+                        raise ValueError(
+                            f"Host INPUT argument {source.index} overlaps writable argument {writer.index}"
+                        )
+
+    def require(
+        self,
+        desc: BufferDescriptor,
+        *,
+        write: bool,
+        tensor: Tensor | None = None,
+        span: tuple[int, int] | None = None,
+    ) -> None:
+        """Check one scalar, copy interval, or complete view against its original grant."""
+        views = self.views.get(self.worker._host_storage_identity(desc))
+        if not views:
+            if self._inherited:
+                self._check_inherited(desc, bind=False)
+            # Independent allocations are authorized by the Worker's live mapping registry.
+            return
+        # A validated operand cannot overlap an INPUT if it is writable.
+        # Preserve the window grant even when another import shares these bytes.
+        for arg in views:
+            if tensor is not None and tensor == arg.tensor:
+                if write and arg.tag == TensorArgType.INPUT:
+                    raise ValueError("cannot write to an INPUT tensor")
+                return
+        if span is not None:
+            region = HostRegion.span(desc.window_origin + span[0], span[1])
+        else:
+            assert tensor is not None
+            region = HostRegion.from_tensor(tensor, desc.window_origin)
+        self._require_region(views, desc.identity, region, write=write)
+
+    def require_remote_copy(self, owner: CanonicalIdentity, offset: int, size: int, *, write: bool) -> None:
+        # L4 sidecars already encode imported views in the owner's coordinates.
+        views = self.views.get(owner)
+        if views:
+            self._require_region(views, owner, HostRegion.span(offset, size), write=write)
+
+    @staticmethod
+    def _require_region(
+        views: list[_HostArgument], identity: CanonicalIdentity, region: HostRegion, *, write: bool
+    ) -> None:
+        unknown = None
+        for arg in views:
+            if arg.tensor.buffer.identity != identity or (write and arg.tag == TensorArgType.INPUT):
+                continue
+            try:
+                if arg.region.covers(region):
+                    return
+            except HostRegionTooComplex:
+                # A different declaration may prove coverage independently.
+                unknown = arg.index
+        if unknown is not None:
+            raise HostRegionTooComplex(
+                f"cannot prove Host argument {unknown} covers bytes [{region.start}, {region.end})"
+            )
+        if write and any(arg.tag == TensorArgType.INPUT and arg.region.overlaps(region) for arg in views):
+            raise ValueError("cannot write to an INPUT tensor")
+        raise ValueError("Host access is outside the caller's declared views")
+
+    def check_child(self, args: TaskArgs, *, chip: bool) -> None:
+        if self.views:
+            for index in range(args.tensor_count()):
+                tensor = args.tensor(index)
+                if tensor.buffer.address_space == AddressSpace.HOST:
+                    self.require(tensor.buffer, tensor=tensor, write=args.tag(index) != TensorArgType.INPUT)
+        # Chips have transfer-specific alias rules, including independent
+        # device snapshots. Their writes still require a parent grant.
+        if not chip and args.tensor_count() > 1:
+            _HostBindings(self.worker, args)
+
+
 class _CallbackFrame:
     __slots__ = (
         "has_submitted_task",
@@ -233,15 +375,17 @@ class _CallbackFrame:
         "initializing_domain",
         "domain_initialization_error",
         "mailbox_inputs",
+        "host",
     )
 
-    def __init__(self, worker: Any, run_id: int) -> None:
+    def __init__(self, worker: Any, run_id: int, args: TaskArgs | None = None) -> None:
         self.worker = worker
         self.run_id = int(run_id)
         self.has_submitted_task = False
         self.initializing_domain = False
         self.domain_initialization_error: BaseException | None = None
         self.mailbox_inputs: dict[CanonicalIdentity, Buffer] | None = None
+        self.host = _HostBindings(worker, args)
 
 
 def _callback_frames() -> list[_CallbackFrame]:
@@ -261,10 +405,10 @@ def _callback_frame_for(worker: Any) -> _CallbackFrame | None:
 
 
 @contextlib.contextmanager
-def _callback_run(run_id: int, worker: Any = None):
+def _callback_run(run_id: int, worker: Any = None, args: TaskArgs | None = None):
     """Mark this thread as executing *worker*'s *run_id* graph callback."""
     frames = _callback_frames()
-    frames.append(_CallbackFrame(worker, run_id))
+    frames.append(_CallbackFrame(worker, run_id, args))
     try:
         yield
     finally:
@@ -390,6 +534,44 @@ class Orchestrator:
             raise RuntimeError("topology requires an owning Worker")
         return self._worker.topology
 
+    def _host_callback(self, tensor: Tensor) -> _CallbackFrame:
+        frame = _callback_frame_for(self._worker)
+        if self._worker is None or frame is None:
+            raise RuntimeError("Host tensor access requires an active orchestration callback")
+        if not isinstance(tensor, Tensor):
+            raise TypeError("Host tensor access requires a Tensor")
+        return frame
+
+    def _host_element(
+        self, tensor: Tensor, indices: tuple[int, ...], *, write: bool
+    ) -> tuple[_CallbackFrame, str, int]:
+        frame = self._host_callback(tensor)
+        fmt = _host_tensor_format(tensor)
+        size = struct.calcsize(fmt)
+        offset = _host_element_offset(tensor, indices, size)
+        frame.host.require(tensor.buffer, tensor=tensor, write=write, span=(offset, size))
+        return frame, fmt, offset
+
+    def get_tensor_data(self, tensor: Tensor, indices: tuple[int, ...]) -> int | float:
+        """Read one ready Host element by logical indices, without waiting for a producer.
+
+        For an OUTPUT, read only elements already produced by this call.
+        """
+        frame, fmt, offset = self._host_element(tensor, indices, write=False)
+        with frame.worker._host_view_storage(tensor.buffer) as storage:
+            return struct.unpack_from(fmt, storage, offset)[0]
+
+    def set_tensor_data(self, tensor: Tensor, indices: tuple[int, ...], value: int | float) -> None:
+        """Write one Host element before submitting consumers.
+
+        Wait for all conflicting readers and writers first. INPUT arguments
+        are read-only even if the underlying buffer permits writes.
+        """
+        frame, fmt, offset = self._host_element(tensor, indices, write=True)
+        encoded = _pack_host_element(fmt, value)
+        with frame.worker._host_view_storage(tensor.buffer, write=True) as storage:
+            storage.cast("B")[offset : offset + len(encoded)] = encoded
+
     def host_view(self, tensor: Tensor) -> memoryview | HostTensorView:
         """Read ready Host input metadata as a zero-copy, read-only strided view.
 
@@ -399,14 +581,9 @@ class Orchestrator:
         This read neither schedules a task nor waits for a producer. Integer
         and FLOAT32 elements support native indexing.
         """
-        if self._worker is None or _callback_frame_for(self._worker) is None:
-            raise RuntimeError("host_view requires an active orchestration callback")
-        if not isinstance(tensor, Tensor):
-            raise TypeError("host_view requires a Tensor")
-        desc = tensor.buffer
-        if desc.address_space != AddressSpace.HOST or desc.access not in (AccessMode.READ, AccessMode.READWRITE):
-            raise ValueError("host_view requires a readable Host tensor")
-        with self._worker._host_view_storage(desc) as storage:
+        frame = self._host_callback(tensor)
+        frame.host.require(tensor.buffer, tensor=tensor, write=False)
+        with frame.worker._host_view_storage(tensor.buffer) as storage:
             return _host_tensor_view(tensor, storage)
 
     def _next_level_slot(self, value: int | WorkerTopology, *, argument: str = "worker_id") -> int:
@@ -535,6 +712,9 @@ class Orchestrator:
             )
         local_mappings = []
         if worker is not None:
+            frame = _callback_frame_for(worker)
+            if frame is not None:
+                frame.host.check_child(c_args, chip=target_namespace == "LOCAL_CHIP" or remote_chip)
             worker._prepare_child_resources(
                 c_args,
                 cpp_worker_id,
@@ -707,11 +887,19 @@ class Orchestrator:
         if ccu_bindings is not None and any(remote_chips):
             raise ValueError("ccu_bindings require local CHIP submissions")
         context_domains = []
+        frame = _callback_frame_for(self._worker)
+        checked_members = None
         if isinstance(args_list, GroupTaskArgs):
             if target_namespace != "LOCAL_CHIP":
                 raise ValueError("GroupTaskArgs requires an L3-to-L2 CHIP submission")
             plan, domains, contexts = self._group_snapshot(args_list, worker_ids, remote_chips, context_domains)
             if self._worker is not None and not any(remote_chips) and ccu_bindings is None:
+                if frame is not None and frame.host.views and plan._has_host_tensors():
+                    # The native template publishes a dependency summary, not the
+                    # individual operands whose permissions must be checked.
+                    checked_members = self._group_expander.expand(plan, worker_ids, contexts)
+                    for member in checked_members:
+                        frame.host.check_child(member, chip=True)
                 group = self._worker._prepare_local_group_template(plan, worker_ids, contexts, context_domains, chip)
                 if group is not None:
                     eligible = [eligible_worker_ids] * len(worker_ids) if eligible_worker_ids else []
@@ -726,7 +914,11 @@ class Orchestrator:
                             completion,
                             *self._program_inputs(chip),
                         )
-            args_list = self._group_expander.expand(plan, worker_ids, contexts)
+            args_list = (
+                checked_members
+                if checked_members is not None
+                else self._group_expander.expand(plan, worker_ids, contexts)
+            )
             if any(remote_chips) and domains:
                 _bind_group_domain_slots(plan, domains, worker_ids, args_list)
         c_args_list = []
@@ -788,6 +980,8 @@ class Orchestrator:
         local_mappings = []
         if worker is not None:
             for g, c_args in enumerate(c_args_list):
+                if frame is not None and checked_members is None:
+                    frame.host.check_child(c_args, chip=target_namespace == "LOCAL_CHIP" or remote_chips[g])
                 worker._prepare_child_resources(
                     c_args,
                     worker_ids[g],
@@ -905,6 +1099,9 @@ class Orchestrator:
             worker = self._worker._subworker_slot(worker)
         _reject_remote_sidecar_args(args, kind="orch.submit_sub")
         _reject_device_args(args, kind="orch.submit_sub")
+        frame = _callback_frame_for(self._worker)
+        if frame is not None:
+            frame.host.check_child(args, chip=False)
         if self._worker is not None:
             (args,) = self._worker._bind_mpi_subworker_buffers([args])
             self._worker._record_submission_uses([args])
@@ -920,9 +1117,12 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace="LOCAL_PYTHON",
         )
+        frame = _callback_frame_for(self._worker)
         for args in args_list:
             _reject_remote_sidecar_args(args, kind="orch.submit_sub_group")
             _reject_device_args(args, kind="orch.submit_sub_group")
+            if frame is not None:
+                frame.host.check_child(args, chip=False)
         if self._worker is not None:
             args_list = self._worker._bind_mpi_subworker_buffers(args_list)
             self._worker._record_submission_uses(args_list)

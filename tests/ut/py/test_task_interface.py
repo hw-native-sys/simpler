@@ -404,6 +404,12 @@ class TestTorchInterop:
             def data_ptr(self) -> int:
                 return real.data_ptr()
 
+            def numel(self) -> int:
+                return real.numel()
+
+            def element_size(self) -> int:
+                return real.element_size()
+
             @property
             def shape(self):
                 self.shape_reads += 1

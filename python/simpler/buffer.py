@@ -472,7 +472,9 @@ class Buffer:
     # handle a caller still holds derives a fresh descriptor on every call and a field it changes
     # stays visible to the provenance comparison that rejects it.
     _descriptor: BufferDescriptor | None = field(default=None, init=False, compare=False, repr=False)
-    _fork_storages: weakref.WeakSet | None = field(default=None, init=False, compare=False, repr=False)
+    _fork_storages: weakref.WeakValueDictionary | None = field(default=None, init=False, compare=False, repr=False)
+    _fork_owner: Any = field(default=None, init=False, compare=False, repr=False)
+    _fork_file: tuple[bytes, bytes, int] | None = field(default=None, init=False, compare=False, repr=False)
 
     _source_registration: tuple[_DeviceBufferSource, CanonicalIdentity] | None = field(
         default=None, init=False, compare=False, repr=False
@@ -1302,7 +1304,8 @@ _RESOLVERS: dict[
 }
 
 
-_HOST_FORMATS: dict[int, Literal["b", "B", "h", "H", "i", "I", "q", "Q", "f"]] = {
+_HostFormat = Literal["b", "B", "h", "H", "i", "I", "q", "Q", "f"]
+_HOST_FORMATS: dict[int, _HostFormat] = {
     DataType.INT8.value: "b",
     DataType.UINT8.value: "B",
     DataType.INT16.value: "h",
@@ -1315,11 +1318,49 @@ _HOST_FORMATS: dict[int, Literal["b", "B", "h", "H", "i", "I", "q", "Q", "f"]] =
 }
 
 
-def _host_tensor_view(tensor: Tensor, storage: memoryview) -> memoryview | HostTensorView:
-    """Apply a validated Tensor layout to the bytes of its local Buffer grant."""
+def _host_tensor_format(tensor: Tensor) -> _HostFormat:
     fmt = _HOST_FORMATS.get(tensor.dtype)
     if fmt is None:
-        raise ValueError("host_view requires an integer or FLOAT32 tensor")
+        raise ValueError("Host access requires an integer or FLOAT32 tensor")
+    return fmt
+
+
+def _host_element_offset(tensor: Tensor, indices: tuple[int, ...], itemsize: int) -> int:
+    if not isinstance(indices, tuple):
+        raise TypeError("tensor indices must be a tuple")
+    if len(indices) != tensor.ndims:
+        raise IndexError(f"expected {tensor.ndims} tensor indices")
+    offset = tensor.byte_offset
+    for index, size, stride in zip(indices, tensor.shapes, tensor.strides):
+        if isinstance(index, bool):
+            raise TypeError("tensor indices must be integers")
+        index = operator.index(index)
+        if not -size <= index < size:
+            raise IndexError("tensor index out of range")
+        offset += (index % size) * stride * itemsize
+    return offset
+
+
+def _pack_host_element(fmt: str, value: int | float) -> bytes:
+    # Convert before acquiring the mapping. A failed pack_into can overwrite bytes.
+    if isinstance(value, bool):
+        raise TypeError("a boolean is not a tensor element value")
+    if fmt == "f":
+        if not isinstance(value, (int, float)):
+            raise TypeError("FLOAT32 requires an int or float")
+        return struct.pack("=f", float(value))
+    if isinstance(value, float):
+        raise TypeError("integer tensor requires an integer")
+    integer = operator.index(value)
+    try:
+        return struct.pack(fmt, integer)
+    except struct.error as exc:
+        raise OverflowError("integer out of range for tensor dtype") from exc
+
+
+def _host_tensor_view(tensor: Tensor, storage: memoryview) -> memoryview | HostTensorView:
+    """Apply a validated Tensor layout to the bytes of its local Buffer grant."""
+    fmt = _host_tensor_format(tensor)
     if storage.nbytes < tensor.buffer.nbytes:
         raise ValueError("host_view backing is smaller than the buffer descriptor")
     if tensor.ndims == 1:
