@@ -105,7 +105,11 @@ then copies the span fields into a slot. The writer escapes the fields,
 formats a line of up to 512 bytes and appends it to the process file or
 stderr. A producer can return, exit or unload its module without retaining
 any of the submitted data. Ordinary messages enter the same queue as text.
-Hierarchical startup writes synchronously until the final local fork.
+Hierarchical startup writes synchronously until the final local worker
+fork. On Linux, the writer requests `MADV_DONTFORK` for its private slot
+array. This keeps a later helper fork from write-protecting the initialized
+queue pages. If the kernel declines the request, logging still works but
+the next write to each page may incur a minor fault.
 
 If the queue fills or a claim fails, the producer counts the drop and
 continues. Encoding and output failures also count as drops. A quiescent
