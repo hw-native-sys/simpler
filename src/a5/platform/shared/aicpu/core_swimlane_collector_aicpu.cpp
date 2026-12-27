@@ -73,12 +73,21 @@ extern "C" bool is_core_swimlane_enabled() { return g_core_swimlane_live_enabled
 
 bool is_core_swimlane_incremental_copy_enabled() { return is_core_swimlane_enabled() && g_incremental_copy; }
 
-void core_swimlane_note_core_type(uint32_t physical_core_id, bool is_aic) {
+// The sampler may stay live across executions with different profiling flags.
+static std::atomic<bool> g_core_task_marks{false};
+
+void core_swimlane_bind_launch_flags(uint32_t flags) {
+    g_core_task_marks.store(simpler::dfx::core_task_marks_enabled(flags), std::memory_order_relaxed);
+}
+
+void core_swimlane_note_worker(uint32_t physical_core_id, uint32_t worker_id, bool is_aic) {
     if (!g_core_swimlane_live_enabled.load(std::memory_order_acquire)) return;
     const auto &live = g_core_swimlane_live;
     if (live.dfx == nullptr || physical_core_id >= live.core_count) return;
-    core_swimlane_buffer_state(live.dfx, physical_core_id)->core_type =
-        is_aic ? CORE_SWIMLANE_CORE_TYPE_AIC : CORE_SWIMLANE_CORE_TYPE_AIV;
+    auto *state = core_swimlane_buffer_state(live.dfx, physical_core_id);
+    state->worker_id_plus_one = worker_id + 1;
+    state->task_marks = g_core_task_marks.load(std::memory_order_relaxed);
+    state->core_type = is_aic ? CORE_SWIMLANE_CORE_TYPE_AIC : CORE_SWIMLANE_CORE_TYPE_AIV;
 }
 
 static int redirect_live_core_swimlane_capture(const CoreSwimlaneConfigArgs &next) {
@@ -127,6 +136,8 @@ static int redirect_live_core_swimlane_capture(const CoreSwimlaneConfigArgs &nex
         state->run_retired = 0;
         state->producer_stopped = 0;
         state->core_type = CORE_SWIMLANE_CORE_TYPE_UNKNOWN;
+        state->worker_id_plus_one = 0;
+        state->task_marks = 0;
         state->capture_error = CORE_SWIMLANE_CAPTURE_OK;
         const uint64_t old_base = session.bases[core];
         const uint64_t base = buffers[core];
@@ -481,6 +492,8 @@ int configure_core_swimlane_capture(const CoreSwimlaneConfigArgs &config) {
         state->producer_stopped = 0;
         state->run_retired = 0;
         state->core_type = CORE_SWIMLANE_CORE_TYPE_UNKNOWN;
+        state->worker_id_plus_one = 0;
+        state->task_marks = 0;
     }
     g_core_swimlane_live = CoreSwimlaneLiveCapture{
         regs,

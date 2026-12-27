@@ -85,9 +85,10 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestCase, scene_test
-from simpler_setup.tools._core_swimlane_convert import read_capture_metadata
+from simpler_setup.tools._core_swimlane_convert import TASK_BASE, TASK_MASK, read_capture_metadata
 from simpler_setup.tools.dfx_output import execution_prefix
 from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.a5.core_swimlane import check_core_only, check_exported_intervals, scalar_mark_ids
 from tests.st.admission_probes import wait_for_first_release
 
 #: The payload that keeps a run on the device long enough for its successor to be offered beside
@@ -1179,27 +1180,60 @@ class TestCoreSwimlaneExecHandoff(TestDfxJoinedLaunchAttribution):
             chip = chip_records["metadata"]["collection"]["execution_end"]
             assert chip["sequence"] == capture["execution_sequence"]
             assert chip["recording_key"] == capture["recording_key"]
-            # Chip task rows use scheduler core IDs. Sampler records use physical
-            # sub-core IDs. This AIV-only graph requires one sampler lane for
-            # each scheduler worker that ran a task.
+            # Compare this execution's bindings. An equal count can hide activity on the wrong workers.
             scheduled_vectors = {row[0] for row in chip_records["aicore_tasks"]}
-            vector_subcores = set()
+            vector_workers = set()
             with path.open("rb") as raw:
                 for core in capture["cores"]:
                     size = core["raw_bytes"]
                     if "initial_wptr" in core:
                         assert core["run_retired"] == 1 and core["producer_stopped"] == 0
                         assert size > 0, core
+                    samples = raw.read(size)
+                    if core["worker_id"] in scheduled_vectors:
+                        assert core["task_marks"] is True, core
+                        ids = [mark for mark in scalar_mark_ids(samples) if TASK_BASE <= mark <= TASK_BASE + TASK_MASK]
+                        calls = sorted(
+                            (row for row in chip_records["aicore_tasks"] if row[0] == core["worker_id"]),
+                            key=lambda row: row[3],
+                        )
+                        assert ids == [TASK_BASE | (row[2] & TASK_MASK) for row in calls for _ in range(2)]
                     # STATE record (tag F) with the vector unit busy.
-                    if any(
-                        word >> 28 == 0xF and word & (1 << 17) for (word,) in struct.iter_unpack("<I", raw.read(size))
-                    ):
-                        vector_subcores.add(core["physical_core_id"])
-            assert scheduled_vectors and len(vector_subcores) == len(scheduled_vectors), (
-                f"run {capture['execution_sequence']}: observed vector activity on {sorted(vector_subcores)} "
-                f"for {len(scheduled_vectors)} workers that ran vector tasks"
+                    if any(word >> 28 == 0xF and word & (1 << 17) for (word,) in struct.iter_unpack("<I", samples)):
+                        worker = core["worker_id"]
+                        assert worker is not None and worker not in vector_workers, core
+                        assert core["core_type"] == 2 and chip_records["metadata"]["core_types"][worker] == "aiv", core
+                        vector_workers.add(worker)
+            assert scheduled_vectors and vector_workers == scheduled_vectors, (
+                f"run {capture['execution_sequence']}: vector workers {sorted(vector_workers)}, "
+                f"scheduled {sorted(scheduled_vectors)}"
             )
+            check_exported_intervals(path, chip_records["aicore_tasks"], "tensormap_and_ringbuffer")
         assert all(first < second for first, second in zip(sequences[:-1], sequences[1:], strict=True))
+        # Reuse the same Worker after joint runs to catch stale feature flags.
+        for core_only in (True, False):
+            prefix = tmp_path / ("core_only" if core_only else "chip_only")
+            buffers, a, b, result, _, _ = views[0]
+            result.zero_()
+            config = self._build_config(
+                {},
+                enable_chip_swimlane=0 if core_only else 1,
+                enable_core_swimlane=core_only,
+                output_prefix=str(prefix),
+            )
+            self._submit(st_worker, buffers, config, 0).wait()
+            st_worker.flush_diagnostics()
+            torch.testing.assert_close(result, _golden(a, b), rtol=0, atol=0)
+            captures = list(prefix.rglob("core_swimlane/core_swimlane.bin"))
+            chips = _find_artifacts(prefix, "chip_swimlane")
+            if core_only:
+                assert not chips
+                (path,) = captures
+                check_core_only(path, "tensormap_and_ringbuffer", _CHAIN_LENGTH)
+            else:
+                assert not captures
+                (chip_path,) = chips
+                assert json.loads(chip_path.read_bytes())["aicore_tasks"]
 
 
 if __name__ == "__main__":

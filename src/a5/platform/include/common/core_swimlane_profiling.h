@@ -146,6 +146,9 @@ struct alignas(64) CoreSwimlaneBufferState {
     volatile uint32_t accepted;
     CoreSwimlaneCursor begin;
     CoreSwimlaneCursor end;
+    // Keep the existing slot layout. Zero means unbound, including zeroed legacy padding.
+    volatile uint32_t worker_id_plus_one;
+    volatile uint32_t task_marks;  // Task boundary MARKs are enabled for this worker.
 };
 
 constexpr uint32_t CORE_SWIMLANE_CAPTURE_OK = 0;
@@ -351,5 +354,53 @@ private:
     uint64_t last_{0};
 };
 
-// Publish the physical ID and type retained by handshake before taking the terminal snapshot.
-void core_swimlane_note_core_type(uint32_t physical_core_id, bool is_aic);
+// Bind the effective flags of each hardware launch, including launches with no profiling.
+void core_swimlane_bind_launch_flags(uint32_t flags);
+
+// Bind the current execution's Chip worker to the physical L0 slot before the terminal snapshot.
+void core_swimlane_note_worker(uint32_t physical_core_id, uint32_t worker_id, bool is_aic);
+
+// WSE shares the launch structures above without the A5 Core Swimlane flag.
+#if defined(SIMPLER_DFX_FLAG_CORE_SWIMLANE)
+namespace simpler::dfx {
+
+// L0 MARKs have no source tag. During Core Swimlane capture, PIPE_S reserves
+// [TASK_MARK_BASE, TASK_MARK_BASE + TASK_MARK_MASK] for boundaries and TASK_MARK_TAIL for padding.
+// A user MARK with the same pipe and ID can silently replace a lost boundary.
+inline constexpr uint16_t TASK_MARK_BASE = 0x800;
+inline constexpr uint16_t TASK_MARK_MASK = 0x3ff;
+inline constexpr uint16_t TASK_MARK_TAIL = 0xf00;
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool core_task_marks_enabled(uint32_t flags) {
+    return SIMPLER_GET_DFX_FLAG(flags, SIMPLER_DFX_FLAG_CORE_SWIMLANE);
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr uint16_t task_mark_id(uint32_t dispatch_id) {
+    return static_cast<uint16_t>(TASK_MARK_BASE | (dispatch_id & TASK_MARK_MASK));
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__ __attribute__((always_inline)) inline void mark_task_boundary(uint32_t dispatch_id) {
+    bisheng::cce::mark_stamp<PIPE_S>(task_mark_id(dispatch_id));
+}
+
+__aicore__ __attribute__((always_inline)) inline void flush_task_marks() {
+    // Push the last boundary into a full 32-byte sample block before retirement.
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        bisheng::cce::mark_stamp<PIPE_S>(TASK_MARK_TAIL);
+}
+#else
+// The simulator has no L0 sampler.
+inline void mark_task_boundary(uint32_t) {}
+inline void flush_task_marks() {}
+#endif
+
+}  // namespace simpler::dfx
+#endif

@@ -20,6 +20,19 @@ repos:
           pass_filenames: false
           always_run: true
 
+        - id: check-core-swimlane-marks
+          name: Check reserved scalar MARK IDs in the kernel guide
+          entry: python tests/lint/check_core_swimlane_marks.py
+          language: python
+          language_version: python3
+          pass_filenames: false
+          files: >-
+              (?x)^(
+                  docs/aicore-kernel-programming\.md|
+                  src/a5/platform/include/common/core_swimlane_profiling\.h|
+                  tests/lint/check_core_swimlane_marks\.py
+              )$
+
         - id: check-headers
           name: check-headers
           entry: python tests/lint/check_headers.py

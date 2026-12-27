@@ -13,6 +13,7 @@
 #include "aicore/incore_state.h"
 #include "aicore/aicore_profiling_state.h"
 #include "aicore/chip_swimlane_collector_aicore.h"
+#include "common/core_swimlane_profiling.h"
 #include "aicore/pmu_collector_aicore.h"
 #include "common/chip_swimlane_profiling.h"
 #include "common/platform_config.h"  // Register-based communication
@@ -113,6 +114,7 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
     // they are safe to cache here.
     uint32_t profiling_flag = get_aicore_profiling_flag();
     bool chip_swimlane_enabled = SIMPLER_GET_DFX_FLAG(profiling_flag, SIMPLER_DFX_FLAG_CHIP_SWIMLANE);
+    const bool task_marks_enabled = simpler::dfx::core_task_marks_enabled(profiling_flag);
     bool dump_args_enabled = SIMPLER_GET_DFX_FLAG(profiling_flag, SIMPLER_DFX_FLAG_DUMP_ARGS);
     bool pmu_enabled = SIMPLER_GET_DFX_FLAG(profiling_flag, SIMPLER_DFX_FLAG_PMU);
     // This executor chooses first-dispatch lazy resolution. The rotation
@@ -223,7 +225,9 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
             }
 
             // Execute the task
+            if (task_marks_enabled) simpler::dfx::mark_task_boundary(task_id);
             execute_task(exec_payload, core_type);
+            if (task_marks_enabled) simpler::dfx::mark_task_boundary(task_id);
 
             // Keep start_time -> end_time scoped to AICore execution.
             uint64_t end_time = chip_swimlane_enabled ? get_sys_cnt_aicore() : 0;
@@ -255,6 +259,7 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
         }
     }
 
+    if (task_marks_enabled) simpler::dfx::flush_task_marks();
     // Flush all dirty cache lines to HBM before kernel exit.
     dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT);
     acknowledge_aicore_cond_nonce_and_wait(

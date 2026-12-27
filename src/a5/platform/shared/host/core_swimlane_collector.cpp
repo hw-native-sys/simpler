@@ -874,8 +874,17 @@ bool CoreSwimlaneCollector::write_capture_metadata(std::ostream &output, bool co
     for (size_t core = 0; core < outputs_.size(); ++core) {
         const auto *state = core_swimlane_buffer_state(shm_host_.get(), static_cast<uint32_t>(core));
         if (core != 0) manifest << ",\n";
+        const uint32_t worker_id_plus_one = state->worker_id_plus_one;
         manifest << "    {\"physical_core_id\": " << core << ", \"raw_bytes\": " << outputs_[core].bytes
-                 << ", \"core_type\": " << state->core_type << ", \"producer_stopped\": " << state->producer_stopped
+                 << ", \"core_type\": " << state->core_type << ", \"worker_id\": ";
+        if (state->core_type != CORE_SWIMLANE_CORE_TYPE_UNKNOWN && worker_id_plus_one > 0 &&
+            worker_id_plus_one <= outputs_.size()) {
+            manifest << worker_id_plus_one - 1;
+        } else {
+            manifest << "null";
+        }
+        manifest << ", \"task_marks\": " << (state->task_marks ? "true" : "false")
+                 << ", \"producer_stopped\": " << state->producer_stopped
                  << ", \"live_batch_count\": " << state->accepted << ", \"run_retired\": " << state->run_retired
                  << ", \"capture_error\": " << state->capture_error;
         if (!live_.empty() && live_[core].staging_errno)

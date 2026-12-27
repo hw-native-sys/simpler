@@ -460,7 +460,7 @@ void AicoreLifecycle::publish_lifecycle_start() {
     if (is_core_swimlane_enabled()) {
         for (int32_t i = 0; i < core_count_; ++i) {
             const auto &core = cores_[i];
-            core_swimlane_note_core_type(core.physical_core_id, core.core_type == CoreType::AIC);
+            core_swimlane_note_worker(core.physical_core_id, i, core.core_type == CoreType::AIC);
             core_swimlane_task_start(core.physical_core_id);
         }
     }

@@ -1,20 +1,50 @@
 ---
 name: core-swimlane
-description: Produce a Core Swimlane with `simpler_setup.tools.core_swimlane` from a dump-driven single-task simulator replay or a published A5 hardware capture. Use to trace a task's intra-core pipeline, see why an AICore task is slow, choose simulator flags such as `--func-id` and `--restore-arg`, or convert Core Swimlane hardware samples to Perfetto. For a hand-authored single-`kernel_entry` replay use [insight-trace](../insight-trace/SKILL.md); for cross-task / scheduler / dependency timing use the chip swimlane.
+description: Produce a Core Swimlane with `simpler_setup.tools.core_swimlane` from a dump-driven single-task simulator replay or a published A5 hardware capture. Use to trace a task's intra-core pipeline, choose simulator flags such as `--func-id` and `--restore-arg`, convert hardware samples to Perfetto, or distinguish user MARKs from runtime task boundaries in A5 Core Swimlane captures. For a hand-authored single-`kernel_entry` replay use [insight-trace](../insight-trace/SKILL.md). Use Chip Swimlane for scheduler and dependency timing.
 ---
 
 # Core Swimlane
 
 For A5 SceneTest runs, enable `--enable-core-swimlane` and choose the actual
 `recording_N/execution_M` directory under the call prefix. Open
-`core_swimlane/core_<physical-id>.json` in Perfetto for named pipes and
-numeric marks. A separate `.relative.json` file holds any unanchored prefix
-when the same core also has device-counter timestamps.
+`core_swimlane/perfetto/perfetto_core_<physical-id>.json` in Perfetto for
+named pipes and numeric marks. A separate `.relative.json` file holds any
+unanchored prefix when the same core also has device-counter timestamps.
+The corresponding IDE file is
+`core_swimlane/records/ide_core_<physical-id>.swimlane.json`.
 
 To render a saved capture, set `EXECUTION` to the execution directory and run
 `python -m simpler_setup.tools.core_swimlane convert "$EXECUTION/core_swimlane/core_swimlane.bin" --decoder-library <A5-libhost_runtime.so>`.
+The default output directory is `core_swimlane/perfetto/` for traces and
+`core_swimlane/records/` for `--records`.
 See [A5 hardware capture](../../../docs/dfx/README.md#core-swimlane-on-a5-hardware)
-for collection and publication. The procedure below covers single-task simulator replay.
+for collection and publication.
+
+## Distinguish user MARKs from A5 task boundaries
+
+For A5 TMR and HBG captures with or without Chip Swimlane, check each core's
+`task_marks` flag in the raw capture. Only when it is true does the runtime
+reserve scalar (`PIPE_S`) IDs **2048–3071** for paired task boundaries and
+**3840** for padding. Choose **0–2047** for user scalar MARKs. Other pipes
+retain their full ID range.
+
+Perfetto shows only user MARKs on `mark_stamp`. When there are none the
+row is absent. Whole slices inside a pair share a label such as `Task 1 [A]`
+across pipes. The number is `dispatch_low10` and the letter is a repeating
+color key. Slices crossing either boundary keep their pipe label. Use the
+records to inspect the underlying MARKs and match full Chip task IDs.
+
+L0 samples carry no source tag. If a user reuses a reserved scalar ID, the
+extra MARK can cause a conflict or silently replace a lost boundary. Check
+kernel MARKs for collisions before trusting the match. The boundary ID only
+encodes the low ten bits of the worker's dispatch number. In the
+[per-core records](../../../docs/dfx/README.md#export-per-core-cycle-records),
+use `local_task_intervals` to inspect pipeline activity between boundaries
+when Chip data is unavailable. The short number repeats every 1024 calls.
+For full task identity, check `metadata.task_match` and join `metadata.worker_id`
+and the full `reg_task_id` from `task_intervals` to the same execution's Chip tasks.
+
+## Single-task simulator replay
 
 `python -m simpler_setup.tools.core_swimlane` dumps a task's real `args[]`,
 reconstructs them, generates a combined `msprof op simulator` replay of the
@@ -31,7 +61,7 @@ slot/value for any `--set-arg`.
   per-pipe (`MTE2` / `MTE1` / `CUBE` / `FIXP` / `SCALAR` / `VECTOR`)
   intra-core picture, or to confirm AIC↔AIV overlap inside a mix.
 - **Not** for cross-task dependencies / scheduler / dispatch / finish
-  timing — that is the **chip swimlane**. Core swimlane traces ONE task in isolation
+  timing — that is the **chip swimlane**. Simulator replay traces one task in isolation
   with no AICPU, so inter-task ordering is out of scope (doc §9, tier C).
 - **vs `insight-trace`**: that skill hand-authors a wrapper around one
   `kernel_entry`; `core_swimlane` automates the whole thing from a real dump

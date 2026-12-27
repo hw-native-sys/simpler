@@ -21,9 +21,11 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.tools._core_swimlane_convert import read_capture_metadata
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME
 from simpler_setup.tools.hbg import display
 from simpler_setup.tools.swimlane_converter import generate_chrome_trace_json, read_perf_data
+from tests.st.a5.core_swimlane import check_core_only, check_exported_intervals
 
 pytestmark = [
     pytest.mark.platforms(["a5", "a5sim"]),
@@ -34,6 +36,7 @@ pytestmark = [
 
 # Exceeds one 1024-record buffer per AIC even on the widest supported A5.
 BLOCKS = 16385
+PROFILE_BLOCKS = 17
 TASKS = 3
 EXECUTIONS = BLOCKS * TASKS
 STRIDE = 16
@@ -101,7 +104,9 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
                 assert Counter(r[1] for r in rows) == {0: BLOCKS, 1: BLOCKS, 2: BLOCKS}
                 assert all(r[4] >= r[3] > 0 and r[7] == BLOCKS for r in rows)
                 assert {r[6] for r in rows if r[1] == 0} == set(range(BLOCKS))
-                assert max(Counter(r[0] for r in rows).values()) > 1024
+                counts = Counter(r[0] for r in rows)
+                assert max(counts.values()) > 1024
+                assert all(1 <= r[2] <= counts[r[0]] for r in rows)
                 end = capture["metadata"]["collection"]["execution_end"]
                 assert end["sequence"] > previous_sequence and end["status"] == end["dropped_records"] == 0, end
                 assert all(len(row) == 8 for row in rows)
@@ -164,8 +169,81 @@ def _check_task_milestones(milestones, blocks, level):
     ],
 )
 def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
-    blocks = 17
-    worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime=HBG_RUNTIME)
+    _run_profile_levels(st_platform, st_device_ids, tmp_path, levels)
+
+
+@pytest.mark.platforms(["a5"])
+@pytest.mark.parametrize("levels", [pytest.param((2,), id="window"), pytest.param((1, 2, 3, 4, 0), id="continuous")])
+def test_core_swimlane_worker_bindings(st_platform, st_device_ids, tmp_path, levels):
+    _run_profile_levels(st_platform, st_device_ids, tmp_path, levels, core_swimlane=True)
+    for run, level in enumerate(levels):
+        root = tmp_path / f"run{run}"
+        (path,) = root.rglob("core_swimlane/core_swimlane.bin")
+        if not level:
+            assert not list(root.rglob("chip_swimlane_records.json"))
+            check_core_only(path, HBG_RUNTIME, PROFILE_BLOCKS * TASKS)
+            continue
+        (chip_path,) = root.rglob("chip_swimlane_records.json")
+        assert path.parent.parent == chip_path.parent
+        chip = json.loads(chip_path.read_bytes())
+        capture = read_capture_metadata(path)
+        assert chip["chip_swimlane_level"] == level
+        assert len(chip["aicore_tasks"]) == PROFILE_BLOCKS * TASKS
+        _check_calendar_timing(chip, PROFILE_BLOCKS, level)
+        end = chip["metadata"]["collection"]["execution_end"]
+        assert capture["capture_complete"]
+        assert (capture["execution_sequence"], capture["recording_key"]) == (end["sequence"], end["recording_key"])
+        assert all(core["task_marks"] for core in capture["cores"] if core["worker_id"] is not None)
+        check_exported_intervals(path, chip["aicore_tasks"], HBG_RUNTIME)
+        if level >= 3:
+            _check_calendar_bindings(capture, chip)
+
+
+def _check_calendar_bindings(capture, chip):
+    # Calendar streams carry the AICore's own physical ID, independent of the L0 handshake.
+    by_physical = {core["physical_core_id"]: core for core in capture["cores"]}
+    streams = chip["scheduler_records"]["streams"]
+    assert {row[0] for row in chip["aicore_tasks"]} <= {s["worker_id"] for s in streams}
+    for stream in streams:
+        core = by_physical[stream["physical_core_id"]]
+        assert core["worker_id"] == stream["worker_id"], core
+        assert {1: "aic", 2: "aiv"}[core["core_type"]] == stream["core_type"], core
+
+
+def _check_calendar_timing(raw, blocks, level):
+    if level >= 2:
+        rows = raw["aicore_tasks"]
+        timing = raw["scheduler_tasks"]
+        assert timing["producer"] == "aicore"
+        assert timing["finish_boundary"] == ("kernel_return" if level == 2 else "output_fence")
+        assert {(r[0], r[1]) for r in timing["records"]} == {(r[0], r[2]) for r in rows}
+        _check_task_milestones(raw["calendar_task_events"], blocks, level)
+        assert all(
+            event["kind"] == "calendar_exit_wait" and event["boundary"] == 0
+            for event in raw["calendar_task_events"]["boundary_records"]
+        )
+        assert any(
+            0 < r["ready_publish_start_cycles"] <= r["ready_publish_end_cycles"]
+            for r in raw["aicpu_lifecycle_records"]
+            if "ready_publish_start_cycles" in r
+        )
+        assert any(r["sinks_observed_cycles"] for r in raw["aicpu_lifecycle_records"] if "sinks_observed_cycles" in r)
+    else:
+        assert not raw.get("scheduler_tasks", {}).get("records")
+        assert "calendar_task_events" not in raw
+
+
+def _run_profile_levels(st_platform, st_device_ids, tmp_path, levels, *, core_swimlane=False):
+    blocks = PROFILE_BLOCKS
+    retained = core_swimlane and len(levels) > 1
+    # Keep the sampler running across level changes. A stopped A5 sampler
+    # can return zero bytes after a restart on the same Worker.
+    worker = Worker(
+        WorkerSpec(2, device_id=int(st_device_ids[0])),
+        platform=st_platform,
+        runtime=HBG_RUNTIME,
+        collect_across_runs=retained,
+    )
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()
@@ -183,12 +261,16 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                 worker.copy_to(buffer, torch.zeros_like(host))
                 config = CallConfig()
                 config.enable_chip_swimlane = level
+                config.enable_core_swimlane = core_swimlane
                 output = tmp_path / f"run{run}"
                 output.mkdir()
                 config.output_prefix = str(output)
                 worker.run(handle, args, config)
                 worker.copy_from(host, buffer)
                 torch.testing.assert_close(host, golden, rtol=0, atol=0)
+                if retained:
+                    # The level-2 Worker publishes retained captures by close().
+                    continue
                 paths = list(output.rglob("chip_swimlane_records.json"))
                 if level == 0:
                     assert not paths
@@ -200,29 +282,7 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                 assert raw["metadata"]["scheduler_model"] == CALENDAR_MODEL
                 rows = raw["aicore_tasks"]
                 assert len(rows) == blocks * TASKS
-                if level >= 2:
-                    timing = raw["scheduler_tasks"]
-                    assert timing["producer"] == "aicore"
-                    assert timing["finish_boundary"] == ("kernel_return" if level == 2 else "output_fence")
-                    assert {(r[0], r[1]) for r in timing["records"]} == {(r[0], r[2]) for r in rows}
-                    _check_task_milestones(raw["calendar_task_events"], blocks, level)
-                    assert all(
-                        event["kind"] == "calendar_exit_wait" and event["boundary"] == 0
-                        for event in raw["calendar_task_events"]["boundary_records"]
-                    )
-                    assert any(
-                        0 < r["ready_publish_start_cycles"] <= r["ready_publish_end_cycles"]
-                        for r in raw["aicpu_lifecycle_records"]
-                        if "ready_publish_start_cycles" in r
-                    )
-                    assert any(
-                        r["sinks_observed_cycles"]
-                        for r in raw["aicpu_lifecycle_records"]
-                        if "sinks_observed_cycles" in r
-                    )
-                else:
-                    assert not raw.get("scheduler_tasks", {}).get("records")
-                    assert "calendar_task_events" not in raw
+                _check_calendar_timing(raw, blocks, level)
                 if level >= 3:
                     streams = raw["scheduler_records"]["streams"]
                     assert streams and all(s["capture"]["dropped"] == 0 for s in streams)

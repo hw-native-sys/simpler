@@ -720,6 +720,8 @@ TEST_F(CoreSwimlaneCollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable
             [](CoreSwimlaneConfigArgs &args) {
                 auto *shm = reinterpret_cast<void *>(args.dfx_shm);
                 core_swimlane_buffer_state(shm, 0)->core_type = CORE_SWIMLANE_CORE_TYPE_UNKNOWN;
+                core_swimlane_buffer_state(shm, 1)->worker_id_plus_one = 1;
+                core_swimlane_buffer_state(shm, 1)->task_marks = 1;
                 core_swimlane_buffer_state(shm, 2)->core_type = 99;
                 return 0;
             }
@@ -730,8 +732,16 @@ TEST_F(CoreSwimlaneCollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable
     const auto capture = read_core_swimlane_capture(path / "execution_42/core_swimlane/core_swimlane.bin");
     EXPECT_EQ(capture.payload_size, 32u);
     EXPECT_NE(capture.metadata.find("\"physical_core_id\": 0, \"raw_bytes\": 0"), std::string::npos);
-    EXPECT_NE(capture.metadata.find("\"physical_core_id\": 1, \"raw_bytes\": 32"), std::string::npos);
-    EXPECT_NE(capture.metadata.find(R"("physical_core_id": 2, "raw_bytes": 0, "core_type": 0)"), std::string::npos);
+    EXPECT_NE(
+        capture.metadata.find(
+            R"("physical_core_id": 1, "raw_bytes": 32, "core_type": 1, "worker_id": 0, "task_marks": true)"
+        ),
+        std::string::npos
+    );
+    EXPECT_NE(
+        capture.metadata.find(R"("physical_core_id": 2, "raw_bytes": 0, "core_type": 0, "worker_id": null)"),
+        std::string::npos
+    );
     EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
     EXPECT_FALSE(collector.device_io_failed());
 }

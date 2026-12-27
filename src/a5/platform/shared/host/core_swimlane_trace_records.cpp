@@ -20,12 +20,109 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <unistd.h>
 
 #include "common/platform_config.h"
 #include "common/core_type.h"
+
+namespace {
+
+void write_nullable_integer(std::ostream &out, std::optional<uint64_t> value) {
+    if (value) out << *value;
+    else out << "null";
+}
+
+void write_interval(std::ostream &out, const CoreSwimlaneBusyInterval &interval) {
+    out << '[';
+    write_nullable_integer(out, interval.anchor_syscnt);
+    out << ',' << interval.start_cycles << ',' << interval.end_cycles << ',' << static_cast<unsigned int>(interval.lane)
+        << ',';
+    write_nullable_integer(out, interval.block_id);
+    out << ',' << static_cast<unsigned int>(interval.clip_flags) << ']';
+}
+
+// START_STAMPs may repeat both counter and Block. Preserve the two table offsets at each
+// boundary. On corruption, snapshot only the trusted prefix without changing Perfetto's
+// diagnostic event stream. The next START_STAMP establishes a fresh time and state origin.
+class SegmentIndex {
+public:
+    void check_gap(
+        const CoreSwimlaneTraceStats &stats, const CoreSwimlaneBusyIntervalBuilder &intervals, uint64_t busy,
+        size_t marks
+    ) {
+        const auto errors = stats.unknown + stats.unexpected_fillers + stats.malformed_start_groups +
+                            stats.words_without_start + stats.incomplete_start_groups + stats.trailing_bytes;
+        if (errors == errors_) return;
+        errors_ = errors;
+        if (clipped_) return;
+        clipped_ = intervals;
+        valid_busy_ = busy;
+        valid_marks_ = marks;
+    }
+
+    void observe(const CoreSwimlaneTraceEvent &event) {
+        if (clipped_) return;
+        if (!first_cycles_) {
+            first_cycles_ = event.elapsed_cycles;
+            anchor_ = event.anchor_syscnt;
+            block_ = event.block_id;
+        }
+        last_cycles_ = event.elapsed_cycles;
+    }
+
+    void close(uint64_t busy, size_t marks) {
+        if (busy != busy_ || marks != marks_ || first_cycles_) {
+            if (emitted_) out_ << ',';
+            emitted_ = true;
+            out_ << "{\"busy_end\":" << busy << ",\"mark_end\":" << marks;
+            out_ << ",\"anchor_syscnt\":";
+            write_nullable_integer(out_, anchor_);
+            out_ << ",\"block_id\":";
+            write_nullable_integer(out_, block_);
+            out_ << ",\"cycle_range\":";
+            if (first_cycles_ && last_cycles_ > *first_cycles_)
+                out_ << '[' << *first_cycles_ << ',' << last_cycles_ << ']';
+            else out_ << "null";
+            if (clipped_) {
+                out_ << ",\"valid_busy_end\":" << valid_busy_ << ",\"valid_mark_end\":" << valid_marks_
+                     << ",\"clipped_tail\":[";
+                bool first = true;
+                clipped_->finish([&](const CoreSwimlaneBusyInterval &interval) {
+                    if (!first) out_ << ',';
+                    write_interval(out_, interval);
+                    first = false;
+                });
+                out_ << ']';
+            }
+            out_ << '}';
+            busy_ = busy;
+            marks_ = marks;
+        }
+        first_cycles_.reset();
+        clipped_.reset();
+    }
+
+    std::string json() const { return out_.str(); }
+
+private:
+    std::ostringstream out_;
+    bool emitted_{false};
+    std::optional<uint64_t> anchor_;
+    std::optional<uint16_t> block_;
+    std::optional<uint64_t> first_cycles_;
+    uint64_t last_cycles_{0};
+    std::optional<CoreSwimlaneBusyIntervalBuilder> clipped_;
+    uint64_t busy_{0};
+    size_t marks_{0};
+    uint64_t valid_busy_{0};
+    size_t valid_marks_{0};
+    uint64_t errors_{0};
+};
+
+}  // namespace
 
 static bool write_core_swimlane_events_json(
     const std::filesystem::path &run_dir, const std::filesystem::path &raw_path, uint32_t physical_core_id,
@@ -64,32 +161,30 @@ static bool write_core_swimlane_events_json(
     CoreSwimlaneBusyIntervalBuilder intervals;
     CoreSwimlaneTraceDecoder decoder;
     uint64_t interval_count = 0;
-    const auto write_nullable_integer = [&](const auto &value) {
-        if (value) out << *value;
-        else out << "null";
-    };
     const auto emit_interval = [&](const CoreSwimlaneBusyInterval &interval) {
         if (interval_count++ != 0) out << ',';
-        out << '[';
-        write_nullable_integer(interval.anchor_syscnt);
-        out << ',' << interval.start_cycles << ',' << interval.end_cycles << ','
-            << static_cast<unsigned int>(interval.lane) << ',';
-        write_nullable_integer(interval.block_id);
-        out << ',' << static_cast<unsigned int>(interval.clip_flags) << ']';
+        write_interval(out, interval);
     };
     std::vector<CoreSwimlaneTraceEvent> marks;
+    SegmentIndex segments;
     while (raw && out) {
         raw.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         const auto count = raw.gcount();
         if (count <= 0) break;
         decoder.feed(bytes.data(), static_cast<size_t>(count), [&](const CoreSwimlaneTraceEvent &event) {
+            segments.check_gap(decoder.stats(), intervals, interval_count, marks.size());
             if (event.kind == CoreSwimlaneTraceKind::MarkStamp) marks.push_back(event);
             intervals.accept(event, emit_interval);
+            if (event.kind == CoreSwimlaneTraceKind::StartStamp || event.kind == CoreSwimlaneTraceKind::EndFlag)
+                segments.close(interval_count, marks.size());
+            else segments.observe(event);
         });
     }
     if (!raw.eof() || !out) return false;
-    const auto &interval_stats = intervals.finish(emit_interval);
     const auto &stats = decoder.finish();
+    segments.check_gap(stats, intervals, interval_count, marks.size());
+    const auto &interval_stats = intervals.finish(emit_interval);
+    segments.close(interval_count, marks.size());
     out << "],\"mark_columns\":[\"anchor_syscnt\",\"elapsed_cycles\",\"pipe\",\"mark_id\",\"block_id\"],"
            "\"marks\":[";
     bool first_mark = true;
@@ -97,12 +192,13 @@ static bool write_core_swimlane_events_json(
         if (!first_mark) out << ',';
         first_mark = false;
         out << '[';
-        write_nullable_integer(mark.anchor_syscnt);
+        write_nullable_integer(out, mark.anchor_syscnt);
         out << ',' << mark.elapsed_cycles << ',' << static_cast<unsigned int>(mark.ctrl_type) << ',' << mark.payload
             << ',';
-        write_nullable_integer(mark.block_id);
+        write_nullable_integer(out, mark.block_id);
         out << ']';
     }
+    out << "],\"segment_ends\":[" << segments.json();
     out << "],\"interval_count\":" << interval_count
         << ",\"interval_stats\":{\"clipped_start\":" << interval_stats.clipped_start
         << ",\"clipped_end\":" << interval_stats.clipped_end << "},\"stats\":{\"start_stamps\":" << stats.start_stamps

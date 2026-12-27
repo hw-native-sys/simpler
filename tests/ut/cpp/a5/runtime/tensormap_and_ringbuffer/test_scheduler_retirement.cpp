@@ -53,9 +53,11 @@ std::array<int, kCores> start_cursors{};
 std::vector<uint32_t> core_swimlane_checkpoints;
 int snapshots = 0;
 std::array<int, kCores> snapshot_types{};
+std::array<int, kCores> snapshot_workers{};
 }  // namespace
 
 extern "C" uint64_t get_platform_phase_base() { return 0; }
+extern "C" bool is_chip_swimlane_enabled() { return true; }
 extern "C" bool is_core_swimlane_enabled() { return core_swimlane_enabled; }
 bool is_core_swimlane_incremental_copy_enabled() { return core_swimlane_enabled; }
 void checkpoint_core_swimlane_capture(uint32_t physical_id) { core_swimlane_checkpoints.push_back(physical_id); }
@@ -81,9 +83,10 @@ void platform_init_aicore_regs(uint64_t reg_addr) {
 }
 
 extern "C" void simpler_aicpu_core_swimlane_snapshot() { ++snapshots; }
-void core_swimlane_note_core_type(uint32_t physical_id, bool is_aic) {
+void core_swimlane_note_worker(uint32_t physical_id, uint32_t worker_id, bool is_aic) {
     ASSERT_LT(physical_id, snapshot_types.size());
     snapshot_types[physical_id] = is_aic;
+    snapshot_workers[physical_id] = worker_id;
 }
 
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
@@ -202,6 +205,7 @@ protected:
         core_swimlane_checkpoints.clear();
         snapshots = 0;
         snapshot_types.fill(-1);
+        snapshot_workers.fill(-1);
         for (auto &count : retirements)
             count.store(0);
         runtime->dev.worker_count = kCores;
@@ -635,6 +639,7 @@ TEST_F(SchedulerRetirement, RetirementProofRequiresEveryCoreAcknowledgement) {
     EXPECT_TRUE(context->snapshot_retired_core_swimlane(*runtime));
     EXPECT_EQ(snapshots, 1);
     EXPECT_EQ(snapshot_types, (std::array<int, kCores>{0, 0, 1, 0, 0, 1}));
+    EXPECT_EQ(snapshot_workers, (std::array<int, kCores>{5, 4, 3, 2, 1, 0}));
 
     context->deinit();
     ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
