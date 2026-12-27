@@ -10,6 +10,8 @@
  */
 
 #include <atomic>
+#include <cerrno>
+#include <cstdint>
 #include <csignal>
 #include <condition_variable>
 #include <mutex>
@@ -23,6 +25,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #if defined(__linux__)
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #endif
 #include <sys/wait.h>
@@ -35,7 +38,8 @@
 
 using simpler::log::LogLevel;
 
-extern "C" void simpler_host_log_set_queue_hooks_for_test(void (*after_claim)(size_t), void (*before_gap_wait)());
+extern "C" void
+simpler_host_log_set_queue_hooks_for_test(void (*after_claim)(size_t, const void *), void (*before_gap_wait)());
 extern "C" void simpler_host_log_set_span_encode_hook_for_test(void (*before_encode)());
 
 namespace {
@@ -47,7 +51,7 @@ bool g_release_first = false;
 std::thread::id g_writer;
 std::atomic<size_t> g_encodes{0};
 
-void pause_first_queue_claim(size_t position) {
+void pause_first_queue_claim(size_t position, const void *) {
     if (position != 0) return;
     std::unique_lock<std::mutex> lock(g_gap_mutex);
     g_first_claimed = true;
@@ -386,6 +390,57 @@ TEST(HostLogNonblockingTest, HardWriteFailureIncrementsDropCounter) {
     std::signal(SIGPIPE, previous_sigpipe);
     EXPECT_EQ(HostLogger::get_instance().dropped_records(), before + 1);
 }
+
+#if defined(__linux__)
+TEST(HostLogNonblockingTest, HelperForkPreservesLoggingAndExcludesQueueWhenSupported) {
+    HostLogger &logger = HostLogger::get_instance();
+    ASSERT_TRUE(logger.prepare_to_fork());
+    logger.set_level(LogLevel::ERROR);
+    ASSERT_TRUE(logger.start_writer());
+
+    static const void *claimed = nullptr;
+    claimed = nullptr;
+    simpler_host_log_set_queue_hooks_for_test(
+        [](size_t, const void *slot) {
+            claimed = slot;
+        },
+        nullptr
+    );
+    logger.log(LogLevel::ERROR, "producer", "before-helper");
+    simpler_host_log_set_queue_hooks_for_test(nullptr, nullptr);
+    ASSERT_NE(claimed, nullptr);
+    ASSERT_TRUE(logger.flush());
+
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size, 0);
+    // Probe a separate mapping to leave the logger's own page policy intact.
+    void *probe = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(probe, MAP_FAILED);
+    const bool can_exclude = madvise(probe, page_size, MADV_DONTFORK) == 0;
+    ASSERT_EQ(munmap(probe, page_size), 0);
+
+    const auto address = reinterpret_cast<uintptr_t>(claimed);
+    void *page = reinterpret_cast<void *>(address - address % page_size);
+    unsigned char resident = 0;
+    ASSERT_EQ(mincore(page, page_size, &resident), 0);
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        if (!can_exclude) _exit(0);
+        const long rc = syscall(SYS_mincore, page, page_size, &resident);
+        _exit(rc == -1 && errno == ENOMEM ? 0 : 1);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    const auto dropped = logger.dropped_records();
+    logger.log(LogLevel::ERROR, "producer", "after-helper");
+    EXPECT_TRUE(logger.prepare_to_fork());
+    EXPECT_EQ(logger.dropped_records(), dropped);
+}
+#endif
 
 TEST(HostLogNonblockingTest, ExistingWriterIsJoinedBeforeALaterFork) {
     HostLogger &logger = HostLogger::get_instance();

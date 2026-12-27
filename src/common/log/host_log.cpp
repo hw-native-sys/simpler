@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits.h>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <pthread.h>
@@ -34,6 +35,7 @@
 #include <thread>
 #include <type_traits>
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -61,7 +63,7 @@ constexpr uint64_t kProducerStopFlag = UINT64_C(1) << 63;
 static_assert(kQueueCapacity + 1 <= _POSIX_SEM_VALUE_MAX);
 
 #if defined(SIMPLER_HOST_LOG_TEST_HOOKS)
-std::atomic<void (*)(size_t)> g_after_queue_claim_hook{nullptr};
+std::atomic<void (*)(size_t, const void *)> g_after_queue_claim_hook{nullptr};
 std::atomic<void (*)()> g_before_encode{nullptr};
 std::atomic<void (*)()> g_before_gap_wait_hook{nullptr};
 #endif
@@ -364,12 +366,30 @@ bool write_record_now(const SimplerHostLogState *state, const char *record, size
     return write_stderr(record, size);
 }
 
+using QueueSlots = std::array<QueueSlot, kQueueCapacity>;
+
+struct UnmapQueue {
+    void operator()(QueueSlots *slots) const noexcept {
+        slots->~QueueSlots();
+        (void)munmap(slots, sizeof(QueueSlots));
+    }
+};
+
 struct HostLogAsyncSink {
     explicit HostLogAsyncSink(SimplerHostLogState *shared_state) :
         state(shared_state),
         pid(getpid()) {
+        void *storage = mmap(nullptr, sizeof(QueueSlots), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (storage == MAP_FAILED) return;
+#if defined(__linux__)
+        // Helper forks can write-protect the parent's initialized pages.
+        // Only the owning process uses the slots. The sink and its PID stay
+        // visible to inherited logger handles even if the queue is omitted.
+        (void)madvise(storage, sizeof(QueueSlots), MADV_DONTFORK);
+#endif
+        queue.reset(::new (storage) QueueSlots);
         for (size_t index = 0; index < kQueueCapacity; ++index) {
-            queue[index].sequence.store(index, std::memory_order_relaxed);
+            (*queue)[index].sequence.store(index, std::memory_order_relaxed);
         }
         // macOS deliberately does not implement unnamed semaphores. A named
         // semaphore works on both supported host OSes; unlink it immediately so
@@ -464,7 +484,7 @@ private:
         size_t position = sink->enqueue_position.load(std::memory_order_relaxed);
         QueueSlot *slot = nullptr;
         for (size_t attempt = 0; attempt < kProducerClaimAttempts; ++attempt) {
-            slot = &sink->queue[position % kQueueCapacity];
+            slot = &(*sink->queue)[position % kQueueCapacity];
             const size_t sequence = slot->sequence.load(std::memory_order_acquire);
             const auto difference = static_cast<intptr_t>(sequence) - static_cast<intptr_t>(position);
             if (difference == 0) {
@@ -489,7 +509,7 @@ private:
         }
 
 #if defined(SIMPLER_HOST_LOG_TEST_HOOKS)
-        if (auto hook = g_after_queue_claim_hook.load(std::memory_order_acquire); hook != nullptr) hook(position);
+        if (auto hook = g_after_queue_claim_hook.load(std::memory_order_acquire); hook != nullptr) hook(position, slot);
 #endif
 
         fill(slot->record);
@@ -511,7 +531,7 @@ private:
 
     bool pop(QueuedRecord *record) {
         if (queue_size.load(std::memory_order_acquire) == 0) return false;
-        QueueSlot &slot = queue[dequeue_position % kQueueCapacity];
+        QueueSlot &slot = (*queue)[dequeue_position % kQueueCapacity];
         if (slot.sequence.load(std::memory_order_acquire) != dequeue_position + 1) return false;
         *record = slot.record;
         slot.sequence.store(dequeue_position + kQueueCapacity, std::memory_order_release);
@@ -568,7 +588,7 @@ private:
         }
     }
 
-    std::array<QueueSlot, kQueueCapacity> queue;
+    std::unique_ptr<QueueSlots, UnmapQueue> queue;
     std::atomic<size_t> queue_size{0};
     std::atomic<size_t> enqueue_position{0};
     size_t dequeue_position = 0;
@@ -1030,7 +1050,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_host_log_bind_stat
 extern "C" void simpler_host_log_set_span_encode_hook_for_test(void (*before_encode)()) {
     g_before_encode.store(before_encode, std::memory_order_release);
 }
-extern "C" void simpler_host_log_set_queue_hooks_for_test(void (*after_claim)(size_t), void (*before_gap_wait)()) {
+extern "C" void
+simpler_host_log_set_queue_hooks_for_test(void (*after_claim)(size_t, const void *), void (*before_gap_wait)()) {
     g_after_queue_claim_hook.store(after_claim, std::memory_order_release);
     g_before_gap_wait_hook.store(before_gap_wait, std::memory_order_release);
 }
