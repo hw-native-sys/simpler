@@ -8,31 +8,15 @@
 # -----------------------------------------------------------------------------------------------------------
 """Put a caller's own spans on the host timeline.
 
-One producer, one span, one gate — the whole surface:
+Synchronous scopes keep their thread stack. Logical tracks accept independent
+lifetimes whose endpoints may be on different threads in this process.
 
-```python
-from simpler import trace
-
-with trace.span("my_phase", batch=16, layer=3):
-    ...
-
-@trace.span("my_func")
-def f(): ...
-
-with trace.span("checkpoint", token=17):   # a marker is a span of no work
-    pass
-
-if trace.enabled():                        # only then build costly attributes
-    with trace.span("expensive", **compute_attrs()):
+    requests = trace.track("requests")
+    requests.begin("read", 17)
+    with trace.span("publish", flow_out="request17"):
         ...
-
-tracer = trace.producer("pypto")           # a library names itself
-```
-
-There is no separate instant/marker call: a zero-duration event would be a second
-event concept, and `dur=0` already means "this phase was never stamped" on the
-emitting side of our own spans. A marker is a span whose body does no work, which
-records a real short interval instead of a value that means something else.
+    trace.instant("received", flow_in="request17")
+    requests.end(17)
 
 Three properties hold by construction rather than by documentation, which is why
 this surface exists at all next to the seven-argument `_emit_host_span`:
@@ -57,6 +41,7 @@ import functools
 import inspect
 import re
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     _emit_host_span,
@@ -64,7 +49,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _monotonic_now_ns,
 )
 
-__all__ = ["Producer", "enabled", "producer", "span"]
+__all__ = ["Producer", "Track", "enabled", "instant", "producer", "span", "track"]
 
 # The leading word reserved for producers outside simpler: `ext.<producer>.<span>`.
 # `simpler_setup.tools.strace_timing.span_family` reads it.
@@ -88,8 +73,31 @@ def _emit(name: str, start_ns: int, duration_ns: int, attributes: dict) -> None:
     `inv` is the STRACE invocation ID, `hid` the callable digest, and `depth`
     the scheduler's nesting level. External spans leave all three at zero.
     """
-    payload = " ".join(f"{key}={value}" for key, value in attributes.items())
+    # The log escapes the assembled payload. Protect field boundaries inside each
+    # value first so a note containing " ht=..." cannot redirect the record.
+    payload = " ".join(f"{key}={quote(str(value), safe=':')}" for key, value in attributes.items())
     _emit_host_span(name, 0, 0, 0, start_ns, duration_ns, payload)
+
+
+_WIRE_KEYS = frozenset("ht hi hp hs hk hn hz hf ho hb he".split())
+
+
+def _token(value: str | int) -> str:
+    if not isinstance(value, (str, int)) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", str(value)):
+        raise ValueError("expected a nonempty trace token containing only letters, digits, dot, dash or underscore")
+    return str(value)
+
+
+def _fields(attributes: dict) -> dict:
+    if any(not key or re.search(r"[\s=\x00]", key) for key in attributes):
+        raise ValueError("invalid trace attribute name")
+    if _WIRE_KEYS.intersection(attributes):
+        raise ValueError("reserved Host Trace attribute")
+    links = {}
+    for argument, field in (("flow_in", "hf"), ("flow_out", "ho")):
+        if argument in attributes:
+            links[field] = _token(attributes.pop(argument))
+    return {**links, **attributes}
 
 
 class Span:
@@ -145,7 +153,7 @@ class Span:
                 try:
                     return await function(*args, **kwargs)
                 finally:
-                    _emit(name, start_ns, _monotonic_now_ns() - start_ns, attributes)
+                    _emit(name, start_ns, _monotonic_now_ns() - start_ns, {"ht": "Coroutines", **attributes})
 
             return async_wrapper
 
@@ -163,6 +171,44 @@ class Span:
 
     def __repr__(self) -> str:
         return f"Span({self._name!r})"
+
+
+class Track:
+    """Process-local track. Reuse the same token on both sides of a handoff."""
+
+    __slots__ = ("_prefix", "_track", "_serial")
+
+    def __init__(self, producer: str, name: str, *, serial: bool = False):
+        self._prefix = f"ext.{_token(producer)}."
+        self._track = f"{self._prefix}{_token(name)}"
+        self._serial = int(serial)
+
+    def span(
+        self, name: str, *, span_id: str | int | None = None, parent: str | int | None = None, **attrs: Any
+    ) -> Span:
+        """Time a logical interval. Nest only under the named parent on this track."""
+        if not name:
+            raise ValueError("span name must be non-empty")
+        fields = {"ht": self._track, "hs": self._serial}
+        if span_id is not None:
+            fields["hi"] = _token(span_id)
+        if parent is not None:
+            fields["hp"] = _token(parent)
+        return Span(self._prefix + name, {**fields, **_fields(attrs)})
+
+    def begin(self, name: str, token: str | int) -> None:
+        """Open one lifetime, identified uniquely within this process and track."""
+        if not name:
+            raise ValueError("span name must be non-empty")
+        anchor = f"{self._track}:{_token(token)}"
+        if _host_spans_active():
+            _emit(self._prefix + name, _monotonic_now_ns(), 0, {"hk": "m", "hb": anchor, "hs": self._serial})
+
+    def end(self, token: str | int) -> None:
+        """Close the lifetime on the calling thread without retaining a registry."""
+        anchor = f"{self._track}:{_token(token)}"
+        if _host_spans_active():
+            _emit(self._prefix + "end", _monotonic_now_ns(), 0, {"hk": "m", "he": anchor})
 
 
 class Producer:
@@ -188,7 +234,18 @@ class Producer:
         """
         if not name:
             raise ValueError("span name must be non-empty: ext.<producer>. names a producer but no span")
-        return Span(self._prefix + name, attributes)
+        return Span(self._prefix + name, _fields(attributes))
+
+    def instant(self, name: str, **attributes: Any) -> None:
+        """Mark an observation on the current thread, optionally carrying a flow endpoint."""
+        if not name:
+            raise ValueError("instant name must be non-empty")
+        if _host_spans_active():
+            _emit(self._prefix + name, _monotonic_now_ns(), 0, {"hk": "i", **_fields(attributes)})
+
+    def track(self, name: str, *, serial: bool = False) -> Track:
+        """Declare a logical resource or asynchronous request track."""
+        return Track(self.name, name, serial=serial)
 
     def enabled(self) -> bool:
         """Whether this process is emitting host spans right now.
@@ -219,5 +276,7 @@ def producer(name: str) -> Producer:
 # function, and no second implementation to drift from this one.
 _APPLICATION = Producer(_UNNAMED_APPLICATION)
 
+track = _APPLICATION.track
+instant = _APPLICATION.instant
 span = _APPLICATION.span
 enabled = _APPLICATION.enabled

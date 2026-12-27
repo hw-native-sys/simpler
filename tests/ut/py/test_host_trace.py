@@ -24,15 +24,20 @@ def captured_spans():
         spans.append(Span(pid=pid, tid=tid, inv=inv, name=name, ts=start, dur=duration, attrs=attrs, depth=0, hid="0"))
 
     for run, dispatch, start, graph, cycle in [(7, 70, 2000000, 1000000, 10000), (8, 80, 5000000, 3000000, 13000)]:
-        identity = f"run_id={run} dispatch_id={dispatch} slot_id={run - 7} generation=1 ctx=0x42"
+        identity = (
+            f"run_id={run} dispatch_id={dispatch} slot_id={run - 7} generation=1 ctx=0x42 "
+            f"ht=Host_Call hi={run} hz=L2_Chip_Worker_/_Host"
+        )
         parent = f"run_id={run} dispatch_id={dispatch} task_slot={run} worker_id=0 group_index=0"
-        add(100, 101, run, "node.graph_build", graph, 100000, f"run_id={run}")
-        add(100, 102, run, "node.dispatch", graph + 100000, 1000, f"{parent} slot_id={run - 7} generation=1")
+        add(100, 101, run, "node.graph_build", graph, 100000, f"run_id={run} hz=L3_Worker")
+        add(
+            100, 102, run, "node.dispatch", graph + 100000, 1000, f"{parent} slot_id={run - 7} generation=1 ho=cmd{run}"
+        )
         add(100, 102, run, "node.activate", start - 10000, 1000, parent)
         add(100, 102, run, "node.complete", start + 2600000, 10000, parent)
         add(200, 200, run, "chip.run", start, 2550000, identity)
-        add(200, 200, run, "chip.run.bind", start + 10000, 100000)
-        add(200, 200, run, "chip.run.runner_run", start + 120000, 2400000)
+        add(200, 200, run, "chip.run.bind", start + 10000, 100000, f"hf=cmd{run}")
+        add(200, 200, run, "chip.run.runner_run", start + 120000, 2400000, f"ht=Host_Call hp={run}")
         add(200, 200, run, "chip.run.runner_run.aicpu_launch", start + 200000, 0)
         add(
             200,
@@ -67,8 +72,8 @@ def submit_records():
 
 def supply_records():
     return [
-        dict(name="engine.await_apply", pid=50, tid=50, start_ns=1200000, end_ns=4700000, step=685),
-        dict(name="engine.await_apply", pid=50, tid=50, start_ns=4800000, end_ns=7700000, step=686),
+        dict(name="engine.await_apply", hz="Engine", pid=50, tid=50, start_ns=1200000, end_ns=4700000, step=685),
+        dict(name="engine.await_apply", hz="Engine", pid=50, tid=50, start_ns=4800000, end_ns=7700000, step=686),
     ]
 
 
@@ -86,7 +91,7 @@ def test_host_log_export_builds_the_three_process_views_with_recorded_step_label
         (200, "L2 Chip Worker / Host"),
     ]
     chip = [e for e in trace["traceEvents"] if e.get("cat") == "host_device_execution"]
-    assert [e["name"] for e in chip] == ["step685 / run7 Chip Execution", "step686 / run8 Chip Execution"]
+    assert [e["name"] for e in chip] == ["step685 / run7 AICPU RunWall", "step686 / run8 AICPU RunWall"]
     assert [e["dur"] for e in chip] == [2000, 2000]
     assert chip[1]["ts"] - chip[0]["ts"] == 3000
     states = trace["metadata"]["host_async"]["runs"]
@@ -114,18 +119,17 @@ def test_elapsed_stack_keeps_host_bounds_and_chip_flow_endpoints():
     assert [e["name"] for e in stack] == [
         "step685 / run7 Host call",
         "step685 / run7 Host runner",
-        "step685 / run7 Chip Execution",
+        "step685 / run7 AICPU RunWall",
     ]
     assert [(e["ts"], e["dur"]) for e in stack] == [(1000, 2550), (1120, 2400), (1200, 2000)]
     assert [e["args"].get("os_tid") for e in stack] == [200, 201, None]
     assert all(e["args"]["cpu_utilization_available"] is False for e in stack[:2])
-    [lane] = trace["metadata"]["host_views"]["processes"][-1]["logical_state_tracks"]
-    assert lane > 201 and {e["tid"] for e in stack} == {lane}
-    chip = stack[-1]
-    assert [e["relation"] for e in chip["args"]["incoming_dependencies"]] == ["launch to chip"]
-    assert [e["relation"] for e in chip["args"]["outgoing_dependencies"]] == ["chip to completion observation"]
-    assert all(e["tid"] == lane for e in trace["traceEvents"] if e.get("bind_id") == chip["id"])
-    assert not trace["metadata"]["host_flows"]["ambiguous_tracks"]
+    lanes = trace["metadata"]["host_views"]["processes"][-1]["logical_state_tracks"]
+    assert not any(e["cat"] == "host_feedback" for e in events)
+    assert len(lanes) == 2 and min(lanes) > 201 and {e["tid"] for e in stack} == set(lanes)
+    assert stack[0]["tid"] == stack[1]["tid"] != stack[2]["tid"]
+    assert [e["evidence"] for e in trace["metadata"]["host_flows"]["edges"]] == ["cmd7"]
+    assert not trace["metadata"]["host_flows"]["omitted_edges"]
 
 
 @pytest.mark.parametrize("missing", ["chip.run", "chip.run.runner_run", "chip.run.runner_run.device_wall"])
@@ -140,26 +144,38 @@ def test_partial_capture_keeps_only_recorded_host_lifetimes(missing):
     assert len(trace["unalignedDeviceSpans"]) == (0 if missing.endswith("device_wall") else 1)
 
 
-def test_equal_boundaries_nest_in_source_order_and_overlapping_invocations_use_separate_lanes():
+def test_equal_boundaries_preserve_order_and_reuse_lanes_after_all_overlaps():
     # Physical events put the first pair of lifetime blocks on opposite sides of ID 10.
     spans = [Span(20, 21, 0, "0", 1, "node.scheduler_loop", n, 1, "") for n in range(9)]
     for inv, start, dur in [(1, 10, 50), (2, 15, 35), (3, 60, 10)]:
         spans += [
-            Span(20, 21, inv, "0", 0, "chip.run", start, dur, "run_id=0 dispatch_id=0 slot_id=0 generation=1"),
-            Span(20, 21, inv, "0", 1, "chip.run.runner_run", start, dur, ""),
+            Span(
+                20,
+                21,
+                inv,
+                "0",
+                0,
+                "chip.run",
+                start,
+                dur,
+                f"run_id=0 dispatch_id=0 slot_id=0 generation=1 ht=Host_Call hi={inv}",
+            ),
+            Span(20, 21, inv, "0", 1, "chip.run.runner_run", start, dur, f"ht=Host_Call hp={inv}"),
         ]
     trace = build_host_trace(reversed(spans))
     bars = [e for e in trace["traceEvents"] if e.get("cat") == "host_lifetime"]
     assert [e["name"] for e in bars] == [f"inv{i} Host {label}" for i in (1, 2, 3) for label in ("call", "runner")]
-    a, b = bars[0]["tid"], bars[2]["tid"]
-    assert a != b and [e["tid"] for e in bars] == [a, a, b, b, a, a]
+    tids = [e["tid"] for e in bars]
+    assert len(set(tids[:4])) == 2
+    assert tids[0] == tids[1] and tids[2] == tids[3]
+    assert tids[:2] == tids[4:]
     assert not trace["metadata"]["host_flows"]["edges"]
 
 
 def test_host_runner_outside_its_call_cannot_create_false_nesting():
     spans = captured_spans()
     next(s for s in spans if s.name == "chip.run").dur = 1
-    with pytest.raises(ValueError, match="outside its chip.run"):
+    with pytest.raises(ValueError, match="outside its parent"):
         build_host_trace(spans)
 
 
@@ -245,10 +261,10 @@ def test_cli_converts_recorded_logs_and_preserves_existing_output(tmp_path):
     )
     original = target.read_bytes()
     trace = json.loads(original)
-    assert any(e["name"] == "step686 / run8 Chip Execution" for e in trace["traceEvents"])
+    assert any(e["name"] == "step686 / run8 AICPU RunWall" for e in trace["traceEvents"])
     assert any(e.get("args", {}).get("source") == "host_supply_records" for e in trace["traceEvents"])
     assert trace["metadata"]["host_flows"]["rendered_edges"] > 0
-    assert b"Chip Execution" in original and b"Call Outstanding" not in original
+    assert b"AICPU RunWall" in original and b"Call Outstanding" not in original
     with pytest.raises(FileExistsError):
         main([str(log), "--run-id", "8", "-o", str(target)])
     assert target.read_bytes() == original
@@ -262,7 +278,9 @@ def test_run_selection_bounds_external_supply_and_excludes_other_capture_periods
     trace = build_host_trace(
         spans,
         run_ids=[8],
-        supply_records=[dict(name="engine.await_apply", pid=50, tid=50, start_ns=99000000, end_ns=100000000, step=999)],
+        supply_records=[
+            dict(name="engine.await_apply", hz="Engine", pid=50, tid=50, start_ns=99000000, end_ns=100000000, step=999)
+        ],
     )
     assert trace["metadata"]["host_async"]["window_end_ns"] == 7610000
     assert not any("idle" in e.get("name", "") or e.get("args", {}).get("step") == 999 for e in trace["traceEvents"])
@@ -368,17 +386,17 @@ def test_group_submit_links_each_dispatch_without_child_logs(level):
         )
 
     spans = [
-        event("submit", 100, "group_index=-1 group_size=2"),
-        event("dispatch", 150, "group_index=0 worker_id=0"),
-        event("dispatch", 180, "group_index=1 worker_id=1"),
+        event("submit", 100, "group_index=-1 group_size=2 ho=grp0,grp1"),
+        event("dispatch", 150, "group_index=0 worker_id=0 hf=grp0"),
+        event("dispatch", 180, "group_index=1 worker_id=1 hf=grp1"),
         event("dispatch", 200, "group_index=2 worker_id=2"),
         event("dispatch", 220, "group_index=1 worker_id=1", pid=43),
-        event("submit", 250, "group_index=0 worker_id=3"),
+        event("submit", 250, "group_index=0 worker_id=3 ho=grp3"),
         event("dispatch", 270, "group_index=0 worker_id=0"),
-        event("dispatch", 280, "group_index=0 worker_id=3"),
+        event("dispatch", 280, "group_index=0 worker_id=3 hf=grp3"),
     ]
     trace = build_host_trace(reversed(spans))
-    links = [e for e in trace["traceEvents"] if e["name"] == "submit to dispatch"]
+    links = [e for e in trace["traceEvents"] if e["name"] == "handoff"]
     assert [e["ts"] for e in links if e["ph"] == "s"] == [0, 0, 0.15]
     assert [e["ts"] for e in links if e["ph"] == "f"] == [0.05, 0.08, 0.18]
     assert all(e["pid"] == 42 for e in links)
@@ -409,12 +427,10 @@ def test_grouped_run_preserves_both_dispatches_and_links_only_unique_chip_identi
             e["relation"] == "chip to completion observation" for e in trace["metadata"]["host_flows"]["edges"]
         )
         return
-    for relation in ["dispatch to activation", "activation to native prepare", "chip to completion observation"]:
-        edges = [e for e in trace["metadata"]["host_flows"]["edges"] if e["relation"] == relation]
-        assert sorted((bars[e["source"]]["dispatch_id"], bars[e["target"]]["dispatch_id"]) for e in edges) == [
-            (70, 70),
-            (71, 71),
-        ]
+    assert sorted(r["dispatch_id"] for r in trace["metadata"]["host_async"]["runs"]) == [70, 71]
+    # Identical explicit flow tokens in different captures must not be linked.
+    assert not trace["metadata"]["host_flows"]["edges"]
+    assert trace["metadata"]["host_flows"]["omitted_edges"]
 
 
 def test_image_staging_is_a_single_phase_of_publish_image_when_both_sources_are_present():
@@ -448,6 +464,7 @@ def test_run_selection_keeps_one_parent_with_unequal_dispatch_and_invocation_cou
             if s.pid == 200 and s.name in {"chip.run", "chip.run.bind"}:
                 attempt = copy.copy(s)
                 attempt.inv = 42
+                attempt.attrs = attempt.attrs.replace(" hi=7", " hi=42")
                 attempt.ts -= 400000
                 attempt.dur = min(s.dur, 200000)
                 spans.append(attempt)
@@ -481,8 +498,7 @@ def test_missing_worker_on_both_sides_is_not_a_match():
     trace = build_host_trace(spans, run_ids=[7])
     assert not trace["metadata"]["host_async"]["runs"]
     assert not completion_edges(trace)
-    relations = {e["relation"] for e in trace["metadata"]["host_flows"]["edges"]}
-    assert "activation to native prepare" not in relations
+    assert trace["metadata"]["host_flows"]["rendered_edges"] == 1
 
 
 def test_exact_worker_completion_survives_an_unrelated_completion_with_the_same_number():
@@ -493,8 +509,7 @@ def test_exact_worker_completion_survives_an_unrelated_completion_with_the_same_
     other.ts += 50000
     trace = build_host_trace([other, *spans], run_ids=[7])
     assert [r["end_ns"] for r in trace["metadata"]["host_async"]["runs"]] == [complete.ts]
-    bars = {e["id"]: e["args"] for e in trace["traceEvents"] if e["ph"] == "X"}
-    assert [bars[e["target"]]["worker_id"] for e in completion_edges(trace)] == [0]
+    assert [r["worker_id"] for r in trace["metadata"]["host_async"]["runs"]] == [0]
 
 
 def test_native_pid_filter_cannot_make_a_shared_dispatch_unique():

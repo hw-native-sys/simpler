@@ -183,7 +183,7 @@ def test_standalone_logical_tracks_have_distinct_positive_display_ids():
                 dur=10,
                 name="device",
                 cat="host_device_execution",
-                args=dict(os_pid=30, run_id=7, device_id=device),
+                args=dict(os_pid=30, run_id=7, device_id=device, ht=f"dev_{device}", hs=1),
             )
         )
     original["traceEvents"].append(
@@ -195,7 +195,7 @@ def test_standalone_logical_tracks_have_distinct_positive_display_ids():
             dur=10,
             name="device",
             cat="host_device_execution",
-            args=dict(os_pid=30, run_id=7, device_id=0),
+            args=dict(os_pid=30, run_id=7, device_id=0, ht="dev_0", hs=1),
         )
     )
     trace = organize_host_trace(original)
@@ -222,7 +222,7 @@ def test_supply_fallback_window_is_stable_after_restored_intervals_extend_past_i
         traceEvents=[event(10, 11, "original", 0, 0.1)],
     )
     records = [
-        dict(name="engine.dispatch", pid=10, tid=11, start_ns=90, end_ns=120, step=3),
+        dict(name="engine.dispatch", pid=10, tid=12, start_ns=90, end_ns=120, step=3),
         dict(name="engine.command_build", pid=10, tid=11, start_ns=110, end_ns=115, step=4),
     ]
     first = organize_host_trace(original, supply_records=records)
@@ -233,8 +233,9 @@ def test_supply_fallback_window_is_stable_after_restored_intervals_extend_past_i
 
 def test_reorganizing_keeps_correlated_labels_for_physical_and_chip_blocks():
     original = source()
-    original["traceEvents"] = [event(30, 31, "chip.run.bind", 0, 10, run_id=7, step_id=685)]
-    original["traceEvents"].append(
+    events: list[dict[str, Any]] = [event(30, 31, "chip.run.bind", 0, 10, run_id=7, step_id=685)]
+    original["traceEvents"] = events
+    events.append(
         dict(
             ph="X",
             pid=30,
@@ -243,7 +244,7 @@ def test_reorganizing_keeps_correlated_labels_for_physical_and_chip_blocks():
             dur=10,
             name="device",
             cat="host_device_execution",
-            args=dict(os_pid=30, run_id=7, step_id=685, device_id=0),
+            args=dict(os_pid=30, run_id=7, step_id=685, device_id=0, ht="dev_0", hs=1),
         )
     )
     first = organize_host_trace(original)
@@ -270,6 +271,7 @@ def test_inline_graph_recording_preserves_main_role_and_dedicated_worker_attribu
                 2,
                 1,
                 phase="build_graph_image",
+                hn="L2_Orch_Main",
                 host_phase_thread="host_main",
             ),
             event(
@@ -279,6 +281,7 @@ def test_inline_graph_recording_preserves_main_role_and_dedicated_worker_attribu
                 4,
                 1,
                 phase="build_graph_image",
+                hn="Graph_Recorder",
                 host_phase_thread="graph_record_worker",
             ),
         ],
@@ -286,3 +289,80 @@ def test_inline_graph_recording_preserves_main_role_and_dedicated_worker_attribu
     trace = organize_host_trace(original)
     names = {e["tid"]: e["args"]["name"] for e in trace["traceEvents"] if e.get("name") == "thread_name"}
     assert names[31].startswith("L2 Orch Main") and names[32].startswith("Graph Recorder")
+
+
+def test_execution_streams_follow_device_across_overlapping_host_calls():
+    calls = []
+    for invocation, start in ((1, 0), (2, 10), (3, 20)):
+        identity = dict(
+            os_pid=30, run_id=7, slot_id=invocation % 2, host_invocation=invocation, dispatch_id=invocation + 9
+        )
+        calls.append(
+            dict(
+                ph="X",
+                ts=start,
+                dur=19,
+                name="chip.run",
+                cat="host_lifetime",
+                args=dict(identity, os_tid=31, ht="History"),
+            )
+        )
+        for device in (0, 1):
+            for category, marker, offset, length in [
+                ("host_device_execution", "device_wall", 8, 10),
+                ("host_aicore_execution", "aicore_wall", 9, 8),
+            ]:
+                calls.append(
+                    dict(
+                        ph="X",
+                        ts=start + offset,
+                        dur=length,
+                        name=f"chip.run.runner_run.{marker}",
+                        cat=category,
+                        args=dict(
+                            identity,
+                            device_id=device,
+                            ht=f"{('AICPU' if marker == 'device_wall' else 'AICore')}_Stream_/_device_{device}",
+                            hs=1,
+                        ),
+                    )
+                )
+    original = dict(traceEvents=list(reversed(calls)))
+    trace = organize_host_trace(original)
+    assert trace == organize_host_trace(trace)
+    names = {e["tid"]: e["args"]["name"] for e in trace["traceEvents"] if e["name"] == "thread_name"}
+    assert len(names) == 6  # Two overlapping Host lifetimes plus four streams.
+    for device in (0, 1):
+        for role, first, length in [("AICPU", 8, 10), ("AICore", 9, 8)]:
+            lane = f"{role} Stream / device {device}"
+            [tid] = [t for t, name in names.items() if name == lane]
+            bars = [e for e in trace["traceEvents"] if e["ph"] == "X" and e["tid"] == tid]
+            assert [(e["ts"], e["dur"]) for e in bars] == [(first + n * 10, length) for n in range(3)]
+            assert [e["args"]["slot_id"] for e in bars] == [1, 0, 1]
+            assert all(e["name"].startswith(f"run7 / dispatch{i} ") for i, e in enumerate(bars, 10))
+            assert all(e["pid"] == 30 and "os_tid" not in e["args"] and role in e["name"] for e in bars)
+
+
+def test_overlapping_serial_stream_envelopes_are_diagnosed():
+    events = [
+        dict(
+            ph="X",
+            name="chip.run.runner_run.aicore_wall",
+            cat="host_aicore_execution",
+            ts=start,
+            dur=10,
+            args=dict(os_pid=30, device_id=2, host_invocation=invocation, ht="serial", hs=1),
+        )
+        for invocation, start in enumerate((1, 2, 11), 1)
+    ]
+    with pytest.raises(ValueError, match="overlap on serial track"):
+        organize_host_trace(dict(traceEvents=events))
+
+
+def test_one_process_can_host_workers_at_different_levels():
+    original = source()
+    original["traceEvents"][1]["args"]["hz"] = "L3_Worker"
+    original["traceEvents"][2]["args"]["hz"] = "L4_Worker"
+    exported = organize_host_trace(original)
+    names = [e["args"]["name"] for e in exported["traceEvents"] if e["name"] == "process_name" and e["pid"] == 20]
+    assert len(names) == 1 and "L3 Worker" in names[0] and "L4 Worker" in names[0]

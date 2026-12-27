@@ -47,6 +47,7 @@ import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
 # A record's attribute list runs to the end of its line, so what bounds it is the
 # lookahead for the next record's log prefix — which is why this pattern exists at
@@ -766,10 +767,12 @@ def _parsed_attrs(span):
         key, separator, value = attribute.partition("=")
         if not separator:
             continue
-        if re.fullmatch(r"-?\d+", value):
+        # User-selected track names and flow IDs are opaque, including leading zeros.
+        if key not in {"hi", "hp", "hf", "ho", "ht", "hn", "hz"} and re.fullmatch(r"-?\d+", value):
             attrs[key] = int(value)
         else:
-            attrs[key] = decode_field(value)
+            field_value = decode_field(value)
+            attrs[key] = unquote(field_value) if external_producer(span.name) else field_value
     return attrs
 
 
@@ -899,7 +902,10 @@ def host_record_spans(spans, passes):
                     name=name,
                     ts=start,
                     dur=max(0, end - start),
-                    attrs=(f"detail={record.get('detail', 0)} src=host_phase_records host_phase_thread={phase_thread}"),
+                    attrs=(
+                        f"detail={record.get('detail', 0)} src=host_phase_records host_phase_thread={phase_thread}"
+                        + (" hn=Graph_Recorder" if phase_thread == "graph_record_worker" else "")
+                    ),
                 )
             )
     return out, dropped_passes, skipped_records

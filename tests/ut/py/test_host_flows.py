@@ -6,225 +6,192 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Host links use recorded identity and bind to existing blocks."""
+
+"""Producer declarations determine placement, nesting, and navigation."""
 
 import copy
 
+import pytest
+
 from simpler_setup.tools.host_flows import add_host_flows
+from simpler_setup.tools.host_trace import build_host_trace
+from simpler_setup.tools.strace_timing import Span
 
 
-def bar(pid, tid, name, start, dur, **args):
-    return dict(
-        ph="X",
-        pid=pid,
-        tid=tid,
-        cat="host_operation",
-        name=name,
-        ts=start,
-        dur=dur,
-        args=dict(os_pid=pid, os_tid=tid, source_event_name=name, run_id=7, **args),
-    )
+def span(start, duration, attrs="", *, pid=12, tid=13, name="ext.example.unit"):
+    return Span(pid, tid, 1, "0", 0, name, start, duration, attrs)
 
 
-def test_same_dispatch_links_across_processes_and_keeps_input_immutable():
-    task = dict(dispatch_id=8, worker_id=2, task_slot=4, group_index=0)
-    source = dict(
-        traceEvents=[
-            bar(10, 11, "node.submit", 1, 1, dispatch_id=8),
-            bar(10, 12, "node.dispatch", 3, 1, slot_id=0, generation=2, **task),
-            bar(10, 12, "node.activate", 5, 1, **task),
-            bar(20, 21, "chip.run.bind", 7, 2, dispatch_id=8, slot_id=0, generation=2, host_invocation=9),
-        ],
-        metadata={},
-    )
-    saved = copy.deepcopy(source)
-    trace = add_host_flows(source)
-    flows = [e for e in trace["traceEvents"] if e["ph"] in {"s", "f"}]
-    assert len(flows) >= 4
-    pairs = {}
-    for e in flows:
-        pairs.setdefault(e["id"], []).append(e)
-    assert all([e["ph"] for e in pair] == ["s", "f"] for pair in pairs.values())
-    assert source == saved
-    native = next(e for e in trace["traceEvents"] if e.get("name") == "chip.run.bind")
-    assert native["args"]["incoming_dependencies"]
+def blocks(trace):
+    return [e for e in trace["traceEvents"] if e["ph"] in {"X", "i"}]
 
 
-def test_same_run_number_in_another_process_is_not_a_dispatch_match():
-    source = dict(
-        traceEvents=[
-            bar(10, 11, "node.activate", 1, 1, dispatch_id=8, slot_id=0, generation=2),
-            bar(20, 21, "chip.run.bind", 3, 1, dispatch_id=9, slot_id=0, generation=2, host_invocation=9),
-        ],
-        metadata={},
-    )
-    trace = add_host_flows(source)
-    assert not any(e["ph"] in {"s", "f"} for e in trace["traceEvents"])
-
-
-def test_each_flow_endpoint_is_inside_its_named_block():
-    source = dict(
-        traceEvents=[
-            bar(10, 11, "parent", 0, 10, track_kind="OS thread"),
-            bar(10, 11, "child", 2, 3, track_kind="OS thread"),
-            bar(10, 11, "next", 11, 2, track_kind="OS thread"),
-        ],
-        metadata={},
-    )
-    trace = add_host_flows(source)
-    blocks = {e["id"]: e for e in trace["traceEvents"] if e["ph"] == "X"}
-    endpoints = [e for e in trace["traceEvents"] if e["ph"] in {"s", "f"}]
-    assert endpoints
-    for event in endpoints:
-        block = blocks[event["bind_id"]]
-        assert block["ts"] <= event["ts"] < block["ts"] + block["dur"]
-        assert event["pid"] == block["pid"] and event["tid"] == block["tid"]
-    assert [(e["ts"], e["dur"]) for e in blocks.values()] == [(0, 10), (2, 3), (11, 2)]
-
-
-def test_duplicate_parent_dispatch_is_not_guessed():
-    task = dict(dispatch_id=8, worker_id=2, task_slot=4, group_index=0)
-    source = dict(
-        traceEvents=[
-            bar(10, 11, "node.dispatch", 1, 1, slot_id=0, generation=2, **task),
-            bar(11, 12, "node.dispatch", 1, 1, slot_id=0, generation=2, **task),
-            bar(10, 11, "node.activate", 3, 1, **task),
-            bar(20, 21, "chip.run.bind", 5, 1, dispatch_id=8, slot_id=0, generation=2, host_invocation=9),
-        ],
-        metadata={},
-    )
-    trace = add_host_flows(source)
-    assert not trace["metadata"]["host_flows"]["edges"]
-
-
-def test_explicit_step_mapping_connects_engine_submit_and_completion_wait_tail():
-    def correlated(event):
-        event["args"].update(step_id=685, correlated_run_id=718, correlation_session_id="a")
-        return event
-
-    source = dict(
-        traceEvents=[
-            correlated(bar(10, 11, "engine.dispatch", 1, 1)),
-            correlated(bar(20, 21, "node.graph_build", 3, 1)),
-            correlated(bar(10, 11, "engine.await_apply", 4, 100)),
-            correlated(bar(20, 22, "node.complete", 90, 1)),
-        ],
-        metadata={},
-    )
-    trace = add_host_flows(source)
-    relations = {edge["relation"] for edge in trace["metadata"]["host_flows"]["edges"]}
-    assert "Serving step to runtime submit" in relations
-    assert "runtime completion to Engine result" in relations
-    tail = next(
-        e for e in trace["traceEvents"] if e["ph"] == "f" and e["name"] == "runtime completion to Engine result"
-    )
-    assert 90 < tail["ts"] < 104
-    observation = next(e for e in trace["traceEvents"] if e.get("cat") == "host_result_observation")
-    assert observation["ts"] == 91 and observation["dur"] == 13
-    assert observation["args"]["track_kind"] == "elapsed observation"
-    assert add_host_flows(trace) == trace
-    timed = [e["ts"] for e in trace["traceEvents"] if "ts" in e]
-    assert timed == sorted(timed)
-
-
-def test_equal_start_dependencies_serialize_source_before_target():
-    def correlated(event):
-        event["args"].update(step_id=685, correlated_run_id=718, correlation_session_id="a")
-        return event
-
-    trace = add_host_flows(
-        dict(
-            traceEvents=[
-                correlated(bar(10, 11, "engine.dispatch", 1, 1)),
-                correlated(bar(20, 21, "node.graph_build", 1, 100)),
-            ],
-            metadata={},
-        )
-    )
-    endpoints = [e["ph"] for e in trace["traceEvents"] if e.get("cat") == "host_flow"]
-    assert endpoints == ["s", "f"]
-
-
-def test_crossing_physical_intervals_keep_blocks_and_omit_ambiguous_flow_bindings():
-    events = [
-        bar(10, 11, "outer", 0, 10, track_kind="OS thread"),
-        bar(10, 11, "crossing", 5, 10, track_kind="OS thread"),
+def test_declarations_are_independent_of_name_and_log_order():
+    rows = [
+        span(100, 10, "hb=Device_0:g1 ho=f1 hn=Submitter hz=Producer"),
+        span(120, 20, "hb=Device_0:g2 ho=f2"),
+        span(111, 150, "hf=f1 ho=x1", pid=23, tid=27),
+        span(164, 30, "hf=f2 ho=x2", pid=23, tid=26),
+        span(270, 5, "he=Device_0:g1 hf=x1", tid=14),
+        span(210, 5, "he=Device_0:g2 hf=x2", tid=14),
     ]
-    trace = add_host_flows(dict(traceEvents=events, metadata={}))
-    assert len([e for e in trace["traceEvents"] if e.get("ph") == "X"]) == 2
-    assert trace["metadata"]["host_flows"]["ambiguous_tracks"] == [[10, 11]]
-    assert not trace["metadata"]["host_flows"]["edges"]
-
-
-def test_reused_native_dispatch_identity_in_two_children_is_not_guessed():
-    task = dict(dispatch_id=8, worker_id=2, task_slot=4, group_index=0)
-    identity = dict(dispatch_id=8, slot_id=0, generation=2, host_invocation=9)
-    trace = add_host_flows(
-        dict(
-            traceEvents=[
-                bar(10, 11, "node.dispatch", 1, 1, slot_id=0, generation=2, **task),
-                bar(10, 11, "node.activate", 3, 1, **task),
-                bar(20, 21, "chip.run.bind", 5, 1, **identity),
-                bar(30, 31, "chip.run.bind", 5, 1, **identity),
-            ],
-            metadata={},
-        )
+    trace = build_host_trace(rows)
+    assert build_host_trace(reversed(rows)) == trace
+    bars = blocks(trace)
+    flights = [b for b in bars if b["cat"] == "host_async_span"]
+    assert len(flights) == 2
+    assert {b["args"]["hi"]: b["dur"] for b in flights} == {"g1": 0.17, "g2": 0.09}
+    assert len({b["tid"] for b in flights}) == 2
+    assert all(b["tid"] > 27 and b["args"]["os_tid"] == 13 and b["args"]["end_tid"] == 14 for b in flights)
+    assert {b["tid"] for b in bars if b not in flights} == {13, 14, 26, 27}
+    assert {e["args"]["name"] for e in trace["traceEvents"] if e["name"] == "thread_name"} >= {
+        "Device 0",
+        "Device 0 / lane 2",
+        "Submitter / TID 13",
+    }
+    edges = trace["metadata"]["host_flows"]
+    assert {e["evidence"] for e in edges["edges"]} == {"x1", "x2", "f1", "f2"}
+    assert not edges["omitted_edges"]
+    renamed = build_host_trace(
+        [span(s.ts, s.dur, s.attrs, pid=s.pid, tid=s.tid, name="some.renamed.operation") for s in rows]
     )
+    assert [(b["pid"], b["tid"], b["ts"], b["dur"]) for b in blocks(renamed)] == [
+        (b["pid"], b["tid"], b["ts"], b["dur"]) for b in bars
+    ]
+
+
+def test_reused_tokens_scoped_to_process_and_track():
+    rows = []
+    for pid in (1, 2):
+        for op, track in enumerate(("copy", "work")):
+            rows += [span(10, 0, f"hb={track}:1 hk=m", pid=pid), span(20 + op, 0, f"he={track}:1 hk=m", pid=pid)]
+    trace = build_host_trace(rows)
+    assert len(blocks(trace)) == 4
+    assert {b["tid"] for b in blocks(trace)} == {14, 15, 16, 17}
+    assert {b["args"]["ht"] for b in blocks(trace)} == {"work", "copy"}
+    assert not trace["metadata"]["host_views"]["omitted_intervals"]
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [
+        [(1, "hb=jobs:a")],
+        [(1, "he=jobs:a")],
+        [(1, "he=jobs:a"), (2, "hb=jobs:a")],
+        [(1, "hb=jobs:a"), (2, "hb=jobs:a"), (3, "he=jobs:a")],
+    ],
+)
+def test_missing_or_ambiguous_anchors_do_not_fabricate_intervals(markers):
+    trace = build_host_trace([span(ts, 0, token + " hk=m") for ts, token in markers])
+    assert not blocks(trace)
+    assert len(trace["metadata"]["host_views"]["omitted_intervals"]) == 1
+
+
+def test_physical_nested_scopes_keep_one_thread():
+    trace = build_host_trace([span(10, 90), span(11, 11), span(12, 8), span(25, 12)])
+    assert len(blocks(trace)) == 4
+    assert {b["tid"] for b in blocks(trace)} == {13}
+    assert trace["metadata"]["host_views"]["processes"][0]["logical_state_tracks"] == []
+    with pytest.raises(ValueError, match="crossing scopes"):
+        build_host_trace([span(10, 90), span(11, 95)])
+
+
+def test_parent_and_descendants_stay_together_independent_roots_use_peak_rows():
+    rows = [
+        span(100, 100, "ht=bus hi=a"),
+        span(110, 50, "ht=bus hi=b hp=a", tid=23),
+        span(110, 50, "ht=bus hi=c hp=b"),
+        span(115, 10, "ht=bus hi=d"),
+        span(125, 25, "ht=bus hi=e"),
+        span(101, 19, "ht=bus hi=f"),
+        span(200, 10, "ht=bus hi=g"),
+    ]
+    trace = build_host_trace(reversed(rows))
+    lanes = {b["args"]["hi"]: b["tid"] for b in blocks(trace)}
+    assert lanes["a"] == lanes["b"] == lanes["c"] == lanes["g"]
+    assert lanes["a"] != lanes["d"] and lanes["e"] == lanes["f"]
+    assert len(set(lanes.values())) == 3
     assert not trace["metadata"]["host_flows"]["edges"]
+    assert all(b["tid"] > 23 for b in blocks(trace))
 
 
-def test_thread_order_and_context_are_scoped_to_complete_native_identity():
-    identity = dict(dispatch_id=8, slot_id=0, generation=2, host_invocation=9, track_kind="OS thread")
-    other = dict(identity, host_invocation=10)
-    trace = add_host_flows(
-        dict(
-            traceEvents=[
-                bar(20, 21, "prepare", 1, 4, **identity),
-                bar(20, 21, "child", 2, 1, **identity),
-                bar(20, 21, "next", 6, 1, **identity),
-                bar(20, 21, "other invocation", 8, 1, **other),
-            ],
-            metadata={},
-        )
+@pytest.mark.parametrize(
+    ("rows", "reason"),
+    [
+        ([span(0, 10, "ht=a hi=1"), span(1, 17, "ht=a hp=1")], "outside"),
+        ([span(0, 10, "ht=a hi=1"), span(0, 11, "ht=a hi=1")], "duplicate"),
+        ([span(0, 10, "ht=a hi=1 hp=2"), span(0, 10, "ht=a hi=2 hp=1")], "cyclic"),
+        ([span(0, 10, "ht=a hi=1"), span(1, 2, "ht=a hp=1"), span(2, 5, "ht=a hp=1")], "overlapping child"),
+        ([span(0, 10, "ht=a hs=1"), span(11, 2, "ht=a")], "inconsistent layout"),
+        ([span(0, 10, "hb=a")], "invalid async anchor"),
+    ],
+)
+def test_malformed_tracks_are_diagnosed(rows, reason):
+    with pytest.raises(ValueError, match=reason):
+        build_host_trace(rows)
+
+
+def test_instant_and_explicit_links_on_real_threads():
+    trace = build_host_trace(
+        [span(1, 0, "hk=i ho=a,b"), span(4, 0, "hk=i hf=a", tid=14), span(6, 2, "hf=b", pid=20, tid=21)]
     )
-    blocks = {e["id"]: e["name"] for e in trace["traceEvents"] if e.get("ph") == "X"}
-    edges = trace["metadata"]["host_flows"]["edges"]
-    assert {(blocks[e["source"]], blocks[e["target"]]) for e in edges} == {("prepare", "child"), ("prepare", "next")}
+    assert [b["ph"] for b in blocks(trace)] == ["i", "i", "X"]
+    assert all(b.get("s") == "t" and "dur" not in b for b in blocks(trace) if b["ph"] == "i")
+    for endpoint in (e for e in trace["traceEvents"] if e["ph"] in {"s", "f"}):
+        [target] = [b for b in blocks(trace) if b["id"] == endpoint["bind_id"]]
+        assert endpoint["tid"] == target["tid"] and endpoint["ts"] == target["ts"]
+    assert trace["metadata"]["host_flows"]["rendered_edges"] == 2
 
 
-def test_external_producer_identity_cannot_join_native_thread_order():
-    trace = add_host_flows(
-        dict(
-            traceEvents=[
-                bar(20, 21, "ext.other.cache", 1, 1, track_kind="OS thread"),
-                bar(20, 21, "node.graph_build", 3, 1, track_kind="OS thread"),
-            ],
-            metadata={},
-        )
-    )
-    assert not trace["metadata"]["host_flows"]["edges"]
-
-
-def test_equal_intervals_do_not_imply_call_nesting_in_either_input_order():
-    blocks = [bar(20, 21, "one", 1, 3, track_kind="OS thread"), bar(20, 21, "two", 1, 3, track_kind="OS thread")]
-    for events in (blocks, list(reversed(blocks))):
-        trace = add_host_flows(dict(traceEvents=events, metadata={}))
-        assert not trace["metadata"]["host_flows"]["edges"]
-
-
-def test_multi_dispatch_run_matches_each_activation_before_requiring_uniqueness():
-    events = []
-    for dispatch, start in [(8, 1), (9, 10)]:
-        shared = dict(
-            dispatch_id=dispatch, slot_id=0, generation=dispatch, task_slot=dispatch, group_index=0, worker_id=0
-        )
-        events += [
-            bar(10, 11, "node.submit", start, 1, task_slot=dispatch, group_index=0),
-            bar(10, 12, "node.dispatch", start + 2, 1, **shared),
-            bar(10, 12, "node.activate", start + 4, 1, **shared),
-            bar(20, 21, "chip.run.bind", start + 6, 1, host_invocation=dispatch, **shared),
+def test_only_explicit_links_and_source_immutable():
+    source = dict(
+        traceEvents=[
+            dict(ph="X", name="node.submit", pid=1, tid=1, ts=0, dur=1, args=dict(run_id=2, task_slot=3)),
+            dict(ph="X", name="node.dispatch", pid=1, tid=2, ts=2, dur=1, args=dict(run_id=2, task_slot=3)),
         ]
-    trace = add_host_flows(dict(traceEvents=events, metadata={}))
-    edges = trace["metadata"]["host_flows"]["edges"]
-    assert sum(e["relation"] == "activation to native prepare" for e in edges) == 2
-    assert sum(e["relation"] == "submit to dispatch" for e in edges) == 2
+    )
+    original = copy.deepcopy(source)
+    assert not add_host_flows(source)["metadata"]["host_flows"]["edges"]
+    assert source == original
+
+
+def test_stable_endpoint_order_at_same_timestamp_and_cycle_handling():
+    trace = build_host_trace([span(10, 20, "hf=ok", tid=1), span(10, 1, "ho=ok", tid=2)])
+    assert [b["tid"] for b in blocks(trace)] == [2, 1]
+    cyclic = build_host_trace([span(10, 20, "hf=b ho=a", tid=1), span(10, 1, "ho=b hf=a", tid=2)])
+    assert not cyclic["metadata"]["host_flows"]["edges"]
+    assert len(cyclic["metadata"]["host_flows"]["omitted_edges"]) == 2
+
+
+@pytest.mark.parametrize("attrs", [("ho=a", "hf=b"), ("hf=a", "ho=a"), ("ho=a", "ho=a", "hf=a")])
+def test_ambiguous_or_missing_flows_stay_disconnected(attrs):
+    trace = build_host_trace([span(i * 10, 1, a) for i, a in enumerate(attrs)])
+    assert not trace["metadata"]["host_flows"]["edges"]
+    assert trace["metadata"]["host_flows"]["omitted_edges"]
+
+
+def test_equal_time_handoff_preserves_slice_stack_and_zero_duration_endpoint():
+    trace = build_host_trace(
+        [
+            span(10, 20, "hf=first"),
+            span(10, 6, "ho=second"),
+            span(10, 0, "ho=first", tid=2),
+            span(20, 0, "hf=second", tid=3),
+        ]
+    )
+    assert [(b["tid"], b.get("dur")) for b in blocks(trace)] == [(2, None), (13, 0.020), (13, 0.006), (3, None)]
+    assert trace["metadata"]["host_flows"]["rendered_edges"] == 2
+
+
+def test_track_and_flow_tokens_are_opaque_even_when_numeric():
+    trace = build_host_trace(
+        [
+            span(1, 8, "ht=bus hi=001 ho=01"),
+            span(2, 5, "ht=bus hi=1 ho=1"),
+            span(2, 2, "ht=bus hp=001 hf=01"),
+            span(3, 1, "ht=bus hp=1 hf=1"),
+        ]
+    )
+    lanes = {b["args"].get("hi") or b["args"]["hp"]: b["tid"] for b in blocks(trace)}
+    assert set(lanes) == {"001", "1"} and len(set(lanes.values())) == 2
+    assert {e["evidence"] for e in trace["metadata"]["host_flows"]["edges"]} == {"01", "1"}
