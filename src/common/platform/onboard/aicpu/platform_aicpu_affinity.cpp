@@ -32,7 +32,7 @@
 // -1 = dropped, otherwise this thread's index in allowed_cpus[].
 // The per-thread binding record snapshots the slot value; invalidating the
 // record never writes the slot. Read via platform_aicpu_affinity_thread_idx();
-// used as the run-wall buffer slot and the sched/orch role id.
+// used as the execution sub-phase slot and the sched/orch role id.
 namespace {
 simpler::AffinityTlsKey &affinity_tls_key() {
     static simpler::AffinityTlsKey value;

@@ -21,7 +21,7 @@ opt-in (`--enable-chip-swimlane`) and documented separately in
 | Span | What it measures | Source |
 | ---- | ---------------- | ------ |
 | **`chip.run`** (host_wall) | Host `steady_clock` delta wrapping the dispatch call — includes Python/host overhead. | host side, around the C-ABI run call |
-| **`chip.run.runner_run.device_wall`** | AICPU execution window across participating threads. Entry setup precedes this span. | Each participant stamps its own `RunWall` slot. The host reduces `max(end) - min(start)`. |
+| **`chip.run.runner_run.device_wall`** | Onboard, first Simpler AICPU callback entry through the last pre-return timestamp, including filtered callbacks. | The host reduces `RunWall` by `max(end) - min(start)` across callback indices. [Sim uses the host clock](device-phases.md#sim). |
 
 Mixed Host/Device chip swimlanes that need a clock alignment log automatically
 enable device timing for that run. See [device marker settings](device-phases.md#gating-device-domain-markers).
@@ -39,9 +39,9 @@ sim):
 host and it stamps no device-side Orch/Sched phases. Its rounds table therefore
 contains Host / Device only.
 
-**`device_wall` is the full kernel wall, NOT the orchestration span** — on TMR
-it is strictly larger than Orch/Sched/Effective below, because it also covers
-AICPU init and exec teardown around the orchestrate+schedule work.
+Onboard `device_wall` includes the entry gate, AICPU initialization and
+completion cleanup. Platform launch and return overhead outside the Simpler
+callbacks is excluded.
 
 For a finer per-stage breakdown of `device_wall` (preamble / SO-load /
 graph-build / post-orch) and of the host side (`bind` / `runner_run` /
@@ -79,20 +79,13 @@ invocation).
 | Column | Definition |
 | ------ | ---------- |
 | **Host** | `chip.run` span — host wall incl. Python/dispatch overhead. |
-| **Device** | `device_wall` span — full on-NPU wall incl. init/teardown. |
+| **Device** | `device_wall` span — AICPU RunWall. |
 | **Effective** | TMR only: `max(orch_end, sched_end) − min(orch_start, sched_start)` — the orch∪sched merged window (the effective on-device execution window). Computed from the orch/sched markers' **device-domain** `ts`+`dur` (the device spans carry a device-clock start offset, not the host emit time). This is the old device-log "Total", now derived purely from the markers — no device log needed. |
 | **Orch** | TMR only: `…device_wall.orch` span — device orchestrator (graph-build) window. |
 | **Sched** | TMR only: `…device_wall.sched` span — scheduler dispatch/execution window. |
 
-```text
-device_wall  =  init  +  [ orchestrate + schedule/execute ≈ Effective ]  +  teardown
-                 ^^^^                                                       ^^^^^^^^
-                 only in device_wall, not in Effective/Orch/Sched
-```
-
-For TMR, use Orch/Sched/Effective to see *where inside the run* time went (graph
-build vs scheduling). For both runtimes, use `device_wall` for the end-to-end
-on-NPU cost including init/teardown.
+For TMR, use Orch/Sched/Effective to compare graph building and scheduling.
+These role-based windows can overlap within `device_wall`.
 
 `tools/benchmark_rounds.sh` runs this tool for you across a set of examples (it
 tees each run and renders the table, then builds a cross-example summary).

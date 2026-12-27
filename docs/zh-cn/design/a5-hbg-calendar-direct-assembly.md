@@ -393,6 +393,10 @@ K=3、S4、双槽流水和在线 PGO。两版使用相同的模型、输入、�
 
 ### 性能口径
 
+实板的 Device wall（[`RunWall`](../../dfx/device-phases.md#fixed-phases-implemented)）从最早进入 Simpler AICPU 回调计到最后一个回调返回前的打点。
+它包含未获执行角色的回调、入口初始化和完成清理，排除回调外的平台开销。
+`RunWall` 按 `callback_index` 记录，子阶段仍按执行角色记录。`a5sim` 使用 Host 的 `steady_clock` 计时。
+
 开启设备泳道采集时，Graph 物化事件提供三项设备计数器耗时。`prefix_ticks` 从实例计数器清零之后开始，
 统计前缀初始化和跳过的阶段。`completion_relocate_ticks` 统计本图的完成链基值、必要的分链成员和后续普通段重定位。
 `task_bind_ticks` 统计图内逐任务绑定及出口等待项写入。三者不覆盖整个物化区间，不能当作绝对设备时间戳。

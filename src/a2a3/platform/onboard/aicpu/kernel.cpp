@@ -41,9 +41,9 @@
 
 // Device timing capture: KernelArgs.device_wall_data_base addresses a fixed
 // header followed by per-thread phase records and an optional task-timing tail.
-// Every surviving simpler_aicpu_exec_abi2 thread writes its own phase slot with
-// plain stores. The final thread publishes whether the tail was used, allowing
-// the host to skip that D2H when no task was tagged.
+// Each callback records RunWall by launch index, including filtered callbacks.
+// Selected callbacks record sub-phases by execution role. The last participant
+// flags tail use so the host can skip its D2H when no task was tagged.
 
 // Forward declaration of aicpu_execute (implemented in aicpu_executor.cpp).
 // simpler_aicpu_register_callable is NOT declared/forwarded here: it is
@@ -122,23 +122,18 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
     // post_orch + orch/sched phases stamped inside aicpu_execute / the scheduler
     // resolve their per-thread slot via platform_aicpu_affinity_thread_idx()
     // (no C++ thread_local — see docs/dynamic-linking.md). Idempotent across the
-    // concurrent exec threads (same base). Run-wall is stamped here.
+    // concurrent exec threads (same base).
     set_platform_phase_base(k_args->device_wall_data_base);
     // This thread's own view of the launch package, published under its gate
     // survivor index so no other thread writes the slot and no other thread's
     // arguments are borrowed. Base and offset stay separate: the runtime forms
     // the payload address only after checking both against its descriptor.
     set_platform_entry_args(platform_aicpu_affinity_thread_idx(), entry_args);
-    AicpuPhaseScope run_wall(AicpuPhase::RunWall);
 
     int rc = aicpu_execute(runtime);
     if (rc != 0) {
         LOG_ERROR("simpler_aicpu_exec: aicpu_execute failed with rc=%d", rc);
-        return rc;
     }
-
-    // Run-wall end is stamped by run_wall's destructor (covers the early return
-    // above too); host reduces max(end) - min(start) → ns.
     return rc;
 }
 
@@ -162,6 +157,8 @@ static ExecutionGateOutcome enter_execution_gate(const KernelArgs &args) {
 extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(void *arg) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
+    const uint64_t wall_base = args->device_wall_data_base;
+    const uint64_t wall_start = wall_base != 0 ? get_sys_cnt_aicpu() : 0;
     const auto gate = enter_execution_gate(*args);
     if (gate == ExecutionGateOutcome::Cancel) return 0;
     if (gate != ExecutionGateOutcome::Go) return -1;
@@ -197,7 +194,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
         invocation.initializer()
     );
-    return invocation.complete(
+    const int status = invocation.complete(
         entry,
         [arg, runtime, args, &runtime_view, has_image = runtime_view.execution_image() != nullptr] {
             if (has_image && parallel_execution_image) {
@@ -221,6 +218,10 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
             return platform_aicpu_affinity_bind_thread(nullptr);
         }
     );
+    if (wall_base != 0) {
+        aicpu_record_run_wall(wall_base, entry.callback_index, wall_start, get_sys_cnt_aicpu());
+    }
+    return status;
 }
 
 /**

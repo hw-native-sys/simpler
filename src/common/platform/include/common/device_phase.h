@@ -18,11 +18,11 @@
  * address rides on `KernelArgs::device_wall_data_base`; the host reads the
  * buffer back after the run and converts cycles → ns.
  *
- * This buffer holds a FIXED set of phases — each fires exactly once per run per
- * AICPU thread, so a plain indexed store (no ring, no rotation, no recycle)
- * suffices. That is the same model the original single run-wall pair used; this
- * just generalizes "one {start,end} pair" to "N_FIXED {start,end} pairs", with
- * AicpuPhase::RunWall keeping the original whole-run wall as slot 0.
+ * Each phase record has at most one writer per run. Onboard RunWall uses
+ * the launch callback index. Sub-phases use the selected execution role.
+ * A filtered callback contributes only its RunWall record. Equal indices
+ * in different phases may refer to different callbacks, so the host
+ * reduces each phase independently.
  *
  * Variable-cardinality phases (per-submit, per-scheduler-loop, arbitrary
  * nesting) do NOT belong here — they need a rotating ring and live in the
@@ -40,14 +40,14 @@
 #include <cstdint>
 #include <type_traits>
 
-// Fixed AICPU run phases. Each fires once per run per thread. RunWall (slot 0)
+// Fixed AICPU run phases. Each fires at most once per slot. RunWall (slot 0)
 // is the whole-run wall preserved from the original device_wall buffer; the
 // rest subdivide the on-NPU portion of simpler_run's blocking wait. Append new
 // fixed phases before Count (this is a small, closed set by design — variable
 // phases go to the chip swimlane ring, not here).
 enum class AicpuPhase : uint32_t {
-    RunWall = 0,  // whole-run AICPU wall (legacy device_wall pair)
-    Preamble,     // init + affinity gate before orchestration
+    RunWall = 0,  // onboard callback entry through cleanup, including filtered callbacks
+    Preamble,     // executor initialization before orchestration
     SoLoad,       // orchestration SO dlopen
     GraphBuild,   // orchestrate(): submit tasks (scheduler dispatches concurrently)
     PostOrch,     // AICore exec tail + drain after orchestration returns
@@ -343,11 +343,9 @@ reduce_task_timing_slots(const TaskTimingRecord *buf, int threads, uint64_t *out
 // pick a timeline origin, and convert the surviving slots.
 //
 // `phase_origin` anchors slots to the phase timeline so slots and phases are
-// comparable; when it is kPhaseUnset — no sub-phase was stamped, e.g.
-// host_build_graph runs orchestration on the host and the device stamps no
-// orch/sched phases — the earliest tagged dispatch becomes the origin so tagged
-// slots are still emitted on a self-consistent timeline. `cyc_to_ns` converts a
-// raw cycle delta to ns using the platform sys-counter frequency. Untagged or
+// comparable. With no complete phase the earliest tagged dispatch supplies
+// the origin. `cyc_to_ns` converts a raw cycle delta to ns using the platform
+// sys-counter frequency. Untagged or
 // incomplete slots (no dispatch, or finish <= dispatch) yield 0/0. `out_*` each
 // hold NUM_TASK_TIMING_SLOTS entries.
 inline void resolve_task_timing_slots_ns(

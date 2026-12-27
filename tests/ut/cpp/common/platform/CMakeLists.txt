@@ -1194,8 +1194,12 @@ platform_single_case(test_aicpu_entry_gate.cpp
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp)
 platform_single_case(test_aicpu_filter_entry_gate.cpp
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicpu/platform_aicpu_affinity.cpp)
+platform_case(test_aicpu_run_wall.cpp PER_ARCH TIER aicpu
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicpu/platform_aicpu_affinity.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp)
 
-set_tests_properties(test_aicpu_entry_gate test_aicpu_filter_entry_gate PROPERTIES TIMEOUT 15)
+set_tests_properties(test_aicpu_entry_gate test_aicpu_filter_entry_gate
+    test_a2a3_aicpu_run_wall test_a5_aicpu_run_wall PROPERTIES TIMEOUT 15)
 
 platform_single_case(test_native_invocation_entry.cpp
     SOURCES

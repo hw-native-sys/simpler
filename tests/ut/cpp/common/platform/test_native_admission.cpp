@@ -2532,6 +2532,11 @@ TEST_F(NativeAdmissionTest, ProgramTimingUsesTheAicpuBoundaryEvenWithoutHostOutp
     auto *image = runner.image;
     ASSERT_NE(image, nullptr);
     reset_device_phase_buffer(image, runner.threads);
+    constexpr auto wall = static_cast<int>(AicpuPhase::RunWall);
+    constexpr auto preamble = static_cast<int>(AicpuPhase::Preamble);
+    image->phases[wall] = {300, 1700};
+    image->phases[NUM_AICPU_PHASES + wall] = {100, 400};
+    image->phases[preamble] = {400, 700};
     image->header.aicore_work = {500, 1500};
     image->header.task_timing_tail_used = 1;
     image->tail[3] = {700, 1200};
@@ -2548,6 +2553,11 @@ TEST_F(NativeAdmissionTest, ProgramTimingUsesTheAicpuBoundaryEvenWithoutHostOutp
     ASSERT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     EXPECT_EQ(runner.timing.aicore_start_cycle, 500u);
     EXPECT_EQ(runner.timing.aicore_end_cycle, 1500u);
+    EXPECT_EQ(runner.timing.run_wall_start_cycles, 100u);
+    EXPECT_EQ(runner.timing.run_wall_end_cycles, 1700u);
+    EXPECT_GT(runner.timing.phase_start_ns[preamble], 0u);
+    EXPECT_EQ(runner.timing.phase_start_ns[preamble], runner.timing.phase_ns[preamble]);
+    EXPECT_GT(runner.timing.task_slot_dispatch_ns[3], runner.timing.phase_start_ns[preamble]);
     EXPECT_GT(runner.timing.task_slot_finish_ns[3], 0u);
     EXPECT_EQ(control().d2h_calls, 0u);
     EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);

@@ -17,13 +17,9 @@
  * into the AICPU SO via
  * `set_platform_phase_base()` (onboard: kernel.cpp from KernelArgs; sim: the
  * host dlsym's the setter), exactly like the dump / chip_swimlane / pmu bases.
- * The per-thread slot is resolved from `platform_aicpu_affinity_thread_idx()`
- * (POSIX pthread-key TLS) — no C++ `thread_local`, per docs/dynamic-linking.md,
- * so the base survives the dlopen boundary on sim.
- *
- * Each surviving thread stamps its OWN slot with raw get_sys_cnt_aicpu() cycles
- * — plain stores, no atomics, no rotation (each fixed phase fires once per run).
- * The host reduces across threads on readback (see read_device_wall_ns).
+ * Onboard RunWall uses the launch callback index, including filtered callbacks.
+ * Sub-phases use the execution role in pthread-key TLS. Each (index, phase)
+ * pair has one writer, and the host reduces each phase independently.
  *
  * All helpers are no-ops when the base is unset (capture disabled) or the
  * thread slot is out of range, so call sites need no extra guards.
@@ -49,7 +45,7 @@ extern "C" uint64_t get_platform_phase_base();
  * capture is disabled / the slot is out of range.
  *
  * @param buffer_base  the phase buffer base (get_platform_phase_base()).
- * @param thread_idx   platform_aicpu_affinity_thread_idx() for this thread.
+ * @param thread_idx   Launch callback index for RunWall or execution role for a sub-phase.
  */
 inline AicpuPhaseRecord *aicpu_phase_records(uint64_t buffer_base, int thread_idx) {
     if (buffer_base == 0 || thread_idx < 0 || thread_idx >= PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH) {
@@ -57,6 +53,13 @@ inline AicpuPhaseRecord *aicpu_phase_records(uint64_t buffer_base, int thread_id
     }
     AicpuPhaseRecord *records = device_phase_records(reinterpret_cast<void *>(buffer_base));
     return records + thread_idx * NUM_AICPU_PHASES;
+}
+
+// The entry gate publishes callback indices after the phase buffer reset.
+// At callback exit the execution role has already been released.
+inline void aicpu_record_run_wall(uint64_t base, int32_t callback_index, uint64_t start_cycle, uint64_t end_cycle) {
+    AicpuPhaseRecord *records = aicpu_phase_records(base, callback_index);
+    if (records != nullptr) records[static_cast<int>(AicpuPhase::RunWall)] = {start_cycle, end_cycle};
 }
 
 /** This thread's phase records, resolved from the published base + affinity idx. */
@@ -183,10 +186,10 @@ inline void aicpu_task_timing_finish(int slot, int thread_idx) {
  *         ...                              // end stamped at the closing }
  *     }
  *
- * Each AicpuPhase has its own fixed slot, so nested scopes (e.g. RunWall ⊃
- * GraphBuild ⊃ SmReset, each its own guard) record independently and never
- * interfere; a phase must still fire at most once per run (a second guard for
- * the same phase would overwrite the slot).
+ * Nested sub-phases such as GraphBuild and SmReset have separate slots.
+ * A second guard for the same phase on one role would overwrite its slot.
+ * Onboard RunWall is recorded separately by callback index because the
+ * execution role is released before the exit timestamp.
  */
 class AicpuPhaseScope {
 public:
