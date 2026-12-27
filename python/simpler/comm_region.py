@@ -480,6 +480,8 @@ class RegionInstanceRegistry:
             self._settle(instance)
 
     def cleanup_run(self, run_scope: Any) -> None:
+        if not self._instances:
+            return
         errors: list[BaseException] = []
         for instance in self._iter_run(run_scope):
             if instance._close_attempted or instance._state in (

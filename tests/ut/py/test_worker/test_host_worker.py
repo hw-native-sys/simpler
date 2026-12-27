@@ -28,6 +28,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import Any, Optional, cast
@@ -5511,6 +5512,32 @@ class TestRunHandle:
 
         assert hw._finalize_run_handle(handle, 1, None) is interrupt
         assert not hw._accepted_run_handles
+
+    def test_empty_run_drains_worker_remote_debt_once(self, monkeypatch):
+        worker = Worker(WorkerSpec(3))
+        released = []
+        worker._orch = cast(Any, SimpleNamespace(_wait_run=lambda task: None, _release_run=released.append))
+        handle = RunHandle(worker, 1, (), completion=1)
+        worker._accepted_run_handles.add(handle)
+        debt = worker_mod.RemoteBufferHandle._from_remote_allocation(
+            worker_id=0, buffer_id=7, generation=1, address_space=worker_mod.RemoteAddressSpace.REMOTE_DEVICE, nbytes=4
+        )
+        worker._pending_remote_buffer_frees.append(debt)
+        freed = []
+        monkeypatch.setattr(worker, "_send_remote_free", freed.append)
+        steps = []
+        monkeypatch.setattr(
+            worker, "_finalize_run_handle", partial(worker._finalize_run_handle, _after_step=steps.append)
+        )
+
+        handle.result()
+        handle.result()
+
+        assert "remote_slot_refs" not in steps and "worker_chip_host_buffers" not in steps
+        assert steps.count("remote_frees") == 1
+        assert freed == [debt] and not worker._pending_remote_buffer_frees
+        assert handle._resources.retired and handle._cleanup_published
+        assert released == [1] and handle not in worker._accepted_run_handles
 
     def test_finalize_drains_after_a_post_step_interrupt_and_close_completes(self):
         interrupt = KeyboardInterrupt("post-step")
