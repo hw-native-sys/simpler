@@ -4643,7 +4643,7 @@ int DeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
 }
 
 int DeviceRunnerBase::ensure_device_run_result_region(
-    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
+    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx, bool errors_only
 ) {
     const uint32_t pipeline_slot = identity.pipeline_slot;
     kernel_args.args.run_result_data_base = 0;
@@ -4672,8 +4672,14 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         // Checked frees preserve the platform status in both execution modes.
         return free_failure || execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
+    if (errors_only && !dfx.diagnostics_any() && !execution_mode_latch().is_kernel() &&
+        result->lease.follows_success()) {
+        // The previous invocation cannot have left Error. AICPU invalidates Ok on entry.
+        result->errors_only = true;
+        result->lease.mark_initialized();
+    }
     if (!result->lease.initialized()) {
-        // Clear before exposing the address, even if AICPU never enters.
+        // Readers of success need an undecided record even if AICPU never enters.
         // Only a cold allocation needs its evidence and cancellation lines initialized.
         const NativeInvocationResultStorage cold{};
         const size_t bytes = result->lease.reused() ? sizeof(cold.result.verdict) : sizeof(cold);
@@ -4816,6 +4822,8 @@ int DeviceRunnerBase::read_device_run_result(const OnboardRunResultHandle &resul
         return rc;
     lock.lock();
     if (decided()) return result->transfer_rc;
+    // A retained Ok cannot distinguish this invocation from one that never entered.
+    if (result->errors_only && rc == 0 && region.verdict != static_cast<uint32_t>(DeviceRunVerdict::Error)) return 0;
     result->region = rc == 0 ? region : DeviceRunResultRegion{};
     result->transfer_rc = rc;
     result->read = rc == 0 ? RunRecordRead::Ok : RunRecordRead::Failed;
@@ -4896,7 +4904,9 @@ int DeviceRunnerBase::finalize_device_run_results() {
     return first_error != 0 ? first_error : pool_rc;
 }
 
-int DeviceRunnerBase::release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved) {
+int DeviceRunnerBase::release_device_run_result(
+    const OnboardRunResultHandle &result, bool last_use_proved, bool observed_success
+) {
     if (!last_use_proved || !result) return 0;
     std::lock_guard<std::mutex> lock(run_result_mu_);
     if (!result->lease.device_ptr()) return 0;
@@ -4905,8 +4915,13 @@ int DeviceRunnerBase::release_device_run_result(const OnboardRunResultHandle &re
     // A poisoned context retains the region until verified reset or quarantine.
     if (!can_accept_run()) return 0;
     const bool reuse = !result->retain_evidence && !result->cancel_attempted;
-    const int rc =
-        reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease) : reported_pool_.release(result->lease);
+    // Never carry a contradictory or unreadable record across calls.
+    const bool success =
+        observed_success && (result->read == RunRecordRead::NotAttempted ||
+                             (result->read == RunRecordRead::Ok &&
+                              device_run_result_terminal(result->region).state == DeviceRunTerminalState::Succeeded));
+    const int rc = reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease, success) :
+                           reported_pool_.release(result->lease);
     if (rc == 0) outstanding_results_.erase(result);
     return rc;
 }

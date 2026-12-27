@@ -138,6 +138,7 @@ struct OnboardRunResult {
     DeviceRunResultRegion region{};
     RunRecordRead read{RunRecordRead::NotAttempted};
     int transfer_rc{0};
+    bool errors_only{false};
     bool retain_evidence{false};
     bool cancel_attempted{false};
     bool evidence_observed{false};
@@ -146,6 +147,9 @@ struct OnboardRunResult {
 
 enum class SchedulerStorageKind;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
+
+extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
+    __attribute__((weak));
 
 /**
  * Common base class for both a2a3 and a5 onboard `DeviceRunner`s.
@@ -1212,7 +1216,9 @@ public:
      * remains distinct from missing or unpublished detail.
      */
     int read_device_run_result(const OnboardRunResultHandle &result, bool failure_only = false);
-    int release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved);
+    int release_device_run_result(
+        const OnboardRunResultHandle &result, bool last_use_proved, bool observed_success = false
+    );
     DeviceRunTerminal device_run_terminal(const OnboardRunResultHandle &result) const;
     RunRecordRead device_run_result_read_status(const OnboardRunResultHandle &result) const;
     int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
@@ -2435,7 +2441,8 @@ protected:
      * backing before recording. Reuse preserves any existing replay evidence.
      */
     int ensure_device_run_result_region(
-        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
+        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx,
+        bool errors_only = false
     );
 
     /**

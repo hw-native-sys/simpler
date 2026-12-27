@@ -69,11 +69,18 @@ def _check_graph_overflow(raw, instances):
             assert event["task_id"] not in consumers, f"Graph consumer ran during overflow: {event}"
 
 
-@pytest.mark.parametrize("scenario,instances", [(Scenario.BASIC, 1), (Scenario.GRAPH, 2)], ids=["ordinary", "graph_2"])
+@pytest.mark.parametrize(
+    "scenario,instances,level",
+    [(Scenario.BASIC, 1, 4), (Scenario.GRAPH, 2, 4), (Scenario.BASIC, 1, 0)],
+    ids=["ordinary", "graph_2", "after_success_no_diagnostics"],
+)
 @l3_case
-def test_capacity_overflow_is_not_success(st_platform, st_device_ids, tmp_path, capfd, scenario, instances):
+def test_capacity_overflow_is_not_success(st_platform, st_device_ids, tmp_path, capfd, scenario, instances, level):
     case = Case(scenario=scenario, instances=instances, conditions=CONDITION_LIMIT + 1)
-    with CounterRunner(st_platform, st_device_ids, tmp_path, case) as runner:
+    # With no diagnostics or training, the overflow can reuse the support probe's successful record.
+    with CounterRunner(
+        st_platform, st_device_ids, tmp_path, case, profiling_level=level, disable_pgo=level == 0
+    ) as runner:
         runner.require_support()
         capfd.readouterr()
         cursor = error_log_cursor()
