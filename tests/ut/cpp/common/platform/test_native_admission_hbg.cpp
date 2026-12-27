@@ -1217,7 +1217,7 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionF
     EXPECT_EQ(runner.reservations(), 0u);
 }
 
-TEST_F(NativeAdmissionTest, ParkedProgramInputIsCopiedOnceBeforeResumeOrCancel) {
+TEST_F(NativeAdmissionTest, ParkedProgramInputIsUploadedOnlyAfterResumeAndLaunch) {
     for (bool cancel : {true, false}) {
         SCOPED_TRACE(cancel);
         auto owner = make_fenced_completion_runner(0);
@@ -1242,7 +1242,7 @@ TEST_F(NativeAdmissionTest, ParkedProgramInputIsCopiedOnceBeforeResumeOrCancel) 
                 return copy.second == snapshot.get();
             });
         };
-        EXPECT_EQ(snapshot_copies(), 1);
+        EXPECT_EQ(snapshot_copies(), 0);
         runner.retire(0);
         control().ceiling = std::numeric_limits<size_t>::max();
         std::fill(candidate.bytes.begin(), candidate.bytes.end(), 9);
@@ -1255,9 +1255,10 @@ TEST_F(NativeAdmissionTest, ParkedProgramInputIsCopiedOnceBeforeResumeOrCancel) 
         EXPECT_EQ(callbacks, previous_callbacks + (cancel ? 2 : 1));
         const auto &runtime = *static_cast<NativeRunContext<DeviceRunnerBase> *>(candidate.storage)->runtime;
         const auto *dst = runtime.get_orch_args().tensor(0).data_as<uint8_t>();
+        EXPECT_EQ(snapshot_copies(), 0);
         ASSERT_EQ(simpler_launch_run(&runner, candidate.storage), 0);
         EXPECT_EQ(*dst, cancel ? 9 : 7);
-        EXPECT_EQ(snapshot_copies(), 1);
+        EXPECT_EQ(snapshot_copies(), cancel ? 0 : 1);
         ASSERT_EQ(simpler_finalize_run(&runner, candidate.storage), 0);
     }
 }

@@ -10,12 +10,13 @@
  */
 // CPU-only transport. Production runner, allocator, ledger, maker and C API own the policy.
 #include "transport.h"
+#include "rt_external_device.h"
 #include "ascend_hal.h"
 #include "runtime/rt.h"
 #include "acl/acl.h"
 #include "aicpu_loader/host/load_aicpu_op.h"
 #include "platform_comm/comm.h"
-#include "run_retention_probe.h"
+#include "runtime_status/error_codes.h"
 #include <utility>
 #include <cstdio>
 #include <cstdlib>
@@ -238,11 +239,27 @@ int rtRegisterAllKernel(const rtDevBinary_t *, void **out) {
     *out = &c.registered_binaries.emplace_back();
     return 0;
 }
-int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t, rtTaskCfgInfo_t *) {
-    return -1;
+int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t stream, rtTaskCfgInfo_t *) {
+    auto &c = native_admission_transport::control();
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::AicoreLaunch, stream, nullptr});
+    return c.aicore_launch ? c.aicore_launch(stream) : -1;
 }
 const char *aclGetRecentErrMsg() { return "native admission CPU transport"; }
+int aclInit(const char *) { return 0; }
 int aclFinalize() { return 0; }
+int aclFinalizeReference(uint64_t *) { return 0; }
+int aclrtSetDevice(int32_t device) { return rtSetDevice(device); }
+int aclrtResetDevice(int32_t device) { return rtDeviceReset(device); }
+int aclrtResetDeviceForce(int32_t device) { return rtDeviceReset(device); }
+int aclrtSynchronizeDeviceWithTimeout(int32_t) { return 0; }
+int aclrtStreamAbort(aclrtStream) { return 0; }
+int aclrtGetThreadLastTaskId(uint32_t *task) {
+    *task = 1;
+    return 0;
+}
+int rtCtxGetCurrent(rtContext_t *out) { return aclrtGetCurrentContext(out); }
+int rtCtxSetCurrent(rtContext_t context) { return aclrtSetCurrentContext(context); }
 static int default_context;
 static thread_local aclrtContext current_context = &default_context;
 int aclrtGetDevice(int32_t *out) {
@@ -366,6 +383,8 @@ int aclrtMemcpyAsync(
     if (kind != ACL_MEMCPY_HOST_TO_DEVICE) return -2;
     auto &c = native_admission_transport::control();
     c.private_upload_streams.push_back(stream);
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Upload, stream, dst});
     const int rc = rtMemcpyAsync(dst, capacity, src, bytes, RT_MEMCPY_HOST_TO_DEVICE, stream);
     return rc != 0 ? rc : c.private_upload_rc;
 }
@@ -446,6 +465,8 @@ int LoadAicpuOp::LaunchBuiltInOp(
         std::memcpy(copy.data(), args, bytes);
         args = copy.data();
     }
+    if (c.trace_stream_events && name == KernelNames::RunName)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::AicpuLaunch, stream, nullptr});
     if (c.aicpu_payload) return c.aicpu_payload(stream, args, bytes, name);
     if (name != KernelNames::RegisterCallableName) return c.loader_start_rc;
     if (!c.allow_registration || bytes != sizeof(RegisterCallableArgs)) return -1;
@@ -454,17 +475,6 @@ int LoadAicpuOp::LaunchBuiltInOp(
     return c.registration_launch_rc;
 }
 }  // namespace host
-
-// The late-read hardware probe needs real stream-pair ownership. This transport
-// cannot retire that ownership; native admission/close uses the real base runner.
-int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &, PreparedExecution &) {
-    return PTO_RUNTIME_ERR_UNSUPPORTED;
-}
-
-void RunRetentionProbePeer::adopt_drain_ownership(DeviceRunnerBase &, const PreparedExecution &) {
-    std::fputs("native admission CPU transport cannot adopt hardware drain ownership\n", stderr);
-    std::abort();
-}
 
 // The native-admission binary exports these for the real PMU lease's dlsym.
 extern "C" int prof_drv_start(unsigned int, unsigned int, void *) {
@@ -522,4 +532,19 @@ int halResMap(unsigned int, res_map_info *info, uint64_t *address, unsigned int 
     *bytes = 0x300000;
     return 0;
 }
+}
+
+extern "C" int aclrtCntNotifyCreate(aclrtCntNotify *, uint64_t) { return ACL_ERROR_RT_NO_NOTIFY_RESOURCE; }
+extern "C" int aclrtCntNotifyDestroy(aclrtCntNotify) { return 0; }
+extern "C" int aclrtCntNotifyGetId(aclrtCntNotify, uint32_t *) { return -1; }
+extern "C" int rtGetDevResAddress(rtDevResInfo *, rtDevResAddrInfo *) { return -1; }
+extern "C" int rtReleaseDevResAddress(rtDevResInfo *) { return 0; }
+
+extern "C" int rtMemset(void *dst, uint64_t maximum, uint32_t value, uint64_t bytes) {
+    return aclrtMemset(dst, maximum, value, bytes);
+}
+
+extern "C" int rtGetL2CacheOffset(uint32_t, uint64_t *offset) {
+    *offset = 0;
+    return 0;
 }

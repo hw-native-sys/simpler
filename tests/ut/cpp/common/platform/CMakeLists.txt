@@ -1071,14 +1071,23 @@ foreach(_arch IN ITEMS a2a3 a5)
     endforeach()
 endforeach()
 
-# Native capture lifetime cases drive the real PMU lease through exported fake driver symbols.
+# Native admission drives the real architecture launchers and PMU lease through SDK boundary stubs.
 foreach(_arch IN ITEMS a2a3 a5)
     foreach(_rt IN ITEMS tmr hbg)
+        target_sources(test_${_arch}_${_rt}_native_admission PRIVATE
+            ${SIMPLER_SRC}/${_arch}/platform/onboard/host/device_runner.cpp)
         set_target_properties(test_${_arch}_${_rt}_native_admission PROPERTIES ENABLE_EXPORTS ON)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_options(test_${_arch}_${_rt}_native_admission PRIVATE -Wl,--wrap=_ZnwmSt11align_val_t)
         endif()
         if(_arch STREQUAL "a5")
+            target_sources(test_${_arch}_${_rt}_native_admission PRIVATE
+                ${SIMPLER_SRC}/a5/platform/onboard/host/aicpu_topology_probe.cpp
+                ${SIMPLER_SRC}/a5/platform/onboard/host/scheduler_done_notifications.cpp
+                ${SIMPLER_SRC}/a5/platform/shared/host/core_swimlane_retained_runs.cpp
+                ${SIMPLER_SRC}/a5/platform/shared/host/core_swimlane_collector.cpp)
+            target_include_directories(test_${_arch}_${_rt}_native_admission PRIVATE
+                ${CMAKE_SOURCE_DIR}/a5/platform/support/core_swimlane_capture)
             set_tests_properties(test_${_arch}_${_rt}_native_admission PROPERTIES TIMEOUT 180)
             target_compile_definitions(test_${_arch}_${_rt}_native_admission PRIVATE CONTEXT_ARCH_A5=1)
         else()

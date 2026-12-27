@@ -14,6 +14,9 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
+
+#include "common/host_api.h"
 
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
@@ -46,7 +49,12 @@ struct RetainedHostPrepareState {
     void *retained_temp_base{nullptr};
     size_t retained_temp_size{0};
 
-    void park(Runtime &runtime) {
+    // The saved graph already names its device inputs. A retry skips binding,
+    // so the upload leases must move with the bound addresses.
+    std::vector<ProgramInputUpload> program_uploads;
+
+    void park(Runtime &runtime, const HostApi &api) {
+        api.swap_program_uploads(program_uploads);
         graph_section_source = runtime.get_graph_section_source();
         graph_section_base = runtime.get_graph_section_base();
         graph_section_bytes = runtime.get_graph_section_bytes();
@@ -56,7 +64,8 @@ struct RetainedHostPrepareState {
         retained_temp_size = runtime.retained_temp_size();
         runtime.clear_retained_temp_bounds();
     }
-    void resume(Runtime &runtime) {
+    void resume(Runtime &runtime, const HostApi &api) {
+        api.swap_program_uploads(program_uploads);
         runtime.publish_graph_section(graph_section_source, graph_section_base, graph_section_bytes);
         runtime.restore_pending_publication(std::move(publication));
         publication = {};

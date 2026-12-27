@@ -39,6 +39,7 @@
 #pragma once
 #include "host/aligned_image_storage.h"
 #include "host/executor_binary_abi.h"
+#include "host/program_input_upload.h"
 #include "native_execution_gate.h"
 
 #include <runtime/rt.h>
@@ -487,6 +488,7 @@ public:
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
     int allocate_program_input(size_t bytes, size_t alignment, std::shared_ptr<void> &out);
+    std::shared_ptr<const void> retain_program_input(const void *src, size_t bytes);
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
         std::vector<HbgImageReference> *owner = nullptr
@@ -1569,6 +1571,7 @@ public:
         PreparedExecution(PreparedExecution &&other) noexcept :
             identity(other.identity),
             runtime(std::exchange(other.runtime, nullptr)),
+            program_uploads(std::move(other.program_uploads)),
             output_staging(std::move(other.output_staging)),
             phase_staging(std::exchange(other.phase_staging, nullptr)),
             direct_output_copy(std::exchange(other.direct_output_copy, false)),
@@ -1617,6 +1620,7 @@ public:
 
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};
+        std::vector<ProgramInputUpload> program_uploads;
         // The stream owns these bytes until its completion is proved. The slot may then reuse them.
         std::shared_ptr<std::byte> output_staging;
         // The timing image follows the tensor slices in the same per-slot pinned allocation.
@@ -2514,6 +2518,7 @@ protected:
      * still submitted nothing and can roll back.
      */
     int arm_run_fence(const PreparedExecution &prepared);
+    int queue_program_inputs(const PreparedExecution &prepared, LaunchProgressSink &sink);
     int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish = {});
     int queue_caller_exit(const PreparedExecution &prepared);
     RunStreams borrowed_run_streams() const;

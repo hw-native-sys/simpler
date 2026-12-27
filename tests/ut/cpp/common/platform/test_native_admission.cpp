@@ -44,6 +44,7 @@
 #include "context_preparation.h"
 #include "callable.h"
 #include "fixture.h"
+#include "device_runner.h"
 #include "host_log.h"
 #include "executor_elf.h"
 #include "native_run_context.h"
@@ -401,6 +402,7 @@ public:
                     );
                     if (gate_rc != 0) return gate_rc;
                 }
+                if (const int rc = queue_program_inputs(prepared, sink); rc != 0) return rc;
                 const int entry_rc = queue_run_entry(prepared, sink);
                 if (entry_rc != 0) return entry_rc;
                 ++launch_calls;
@@ -2282,7 +2284,114 @@ TEST_F(NativeAdmissionTest, SuccessfulObservationDoesNotRequireAPrivateTerminalP
     EXPECT_TRUE(active.empty());
 }
 
-TEST_F(NativeAdmissionTest, ProgramInputUsesSnapshotDuringSynchronousPreparation) {
+class ProgramUploadLaunchRunner : public DeviceRunner {
+public:
+    ProgramUploadLaunchRunner() {
+        device_id_ = 0;
+        timeout_configuration_rc_ = 0;
+        EXPECT_EQ(resolve_worker_layout_impl(test_runtime_env(), worker_layout_, &kernel_contract_), 0);
+        EXPECT_TRUE(set_run_resource_grant(2));
+        static int binary;
+        aicore_bin_handle_ = &binary;
+        callables_[1].residency_generation = 1;
+    }
+    int prepare_launch(PreparedExecution &prepared) {
+        prepared.runtime->set_worker_count(cores_per_blockdim_);
+        prepared.runtime->set_active_callable_id(1);
+        prepared.num_aicore = cores_per_blockdim_;
+        prepared.launch_aicpu_num = 2;
+        prepared.joinable_boundary = true;
+        const int rc = init_runtime_args_with_metadata(
+            *prepared.runtime, prepared.kernel_args, slot_persistent_args(prepared.pipeline_slot)
+        );
+        return rc != 0 ? rc : prepare_submission_resources(prepared);
+    }
+    void *boundary(const NativeRunIdentity &id) {
+        return run_fence(id.pipeline_slot).boundary_event(id, RunCompletionFence::StreamRole::Aicpu);
+    }
+    using DeviceRunnerBase::discharge_boundary_waits;
+    using DeviceRunnerBase::retire_run_fence;
+};
+
+TEST_F(NativeAdmissionTest, ProgramInputPrecedesPredecessorWaitAndBothConsumersInArchitectureLaunch) {
+    ProgramUploadLaunchRunner runner;
+    Runtime first_runtime, second_runtime;
+    const NativeRunIdentity first_id{1, 1, 0}, second_id{2, 2, 1};
+    auto first = std::make_unique<DeviceRunnerBase::PreparedExecution>(first_id, first_runtime, CallConfig{}, 0);
+    auto second = std::make_unique<DeviceRunnerBase::PreparedExecution>(second_id, second_runtime, CallConfig{}, 1);
+    ASSERT_EQ(runner.prepare_launch(*first), 0);
+    ASSERT_EQ(runner.prepare_launch(*second), 0);
+    auto &transport = control();
+    transport.events_complete = false;
+    transport.aicore_launch = [](void *) {
+        return 0;
+    };
+    transport.aicpu_payload = [](void *, void *, size_t, const std::string &) {
+        return 0;
+    };
+    auto predecessor = runner.launch_execution(std::move(first), NativeRunExecutionTestPeer::mint(first_id));
+    ASSERT_EQ(predecessor.rc, 0);
+    ASSERT_NE(predecessor.active, nullptr);
+    void *predecessor_boundary = runner.boundary(first_id);
+    ASSERT_NE(predecessor_boundary, nullptr);
+    ASSERT_TRUE(runner.has_whole_operator_boundary(first_id));
+    std::shared_ptr<void> source;
+    ASSERT_EQ(runner.allocate_program_input(16, 64, source), 0);
+    std::memset(source.get(), 7, 16);
+    std::array<uint8_t, 16> destination{};
+    second->program_uploads.push_back({destination.data(), source, destination.size()});
+    second->join = {predecessor.active.get(), first_id};
+    transport.trace_stream_events = true;
+    transport.stream_events.clear();
+    transport.aicore_launch = [&](void *) {
+        EXPECT_EQ(destination, (std::array<uint8_t, 16>{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7}));
+        return 0;
+    };
+    auto successor = runner.launch_execution(std::move(second), NativeRunExecutionTestPeer::mint(second_id));
+    ASSERT_EQ(successor.rc, 0);
+    ASSERT_NE(successor.active, nullptr);
+    const auto &streams = successor.active->prepared->streams;
+    EXPECT_NE(streams.aicpu, predecessor.active->prepared->streams.aicpu);
+    using Op = native_admission_transport::StreamEvent::Op;
+    const auto &events = transport.stream_events;
+    const auto find = [&](Op op, void *stream, void *event) {
+        return std::find_if(events.begin(), events.end(), [&](const auto &entry) {
+            return entry.op == op && entry.stream == stream && entry.event == event;
+        });
+    };
+    const auto upload = find(Op::Upload, streams.aicpu, destination.data());
+    const auto predecessor_wait = find(Op::Wait, streams.aicpu, predecessor_boundary);
+    const auto core = find(Op::AicoreLaunch, streams.aicore, nullptr);
+    const auto cpu = find(Op::AicpuLaunch, streams.aicpu, nullptr);
+    ASSERT_NE(upload, events.end());
+    ASSERT_NE(predecessor_wait, events.end());
+    ASSERT_NE(core, events.end());
+    ASSERT_NE(cpu, events.end());
+    EXPECT_LT(upload, predecessor_wait);
+    ASSERT_LT(predecessor_wait, core);
+    const auto fork_wait = std::find_if(predecessor_wait, core, [&](const auto &entry) {
+        return entry.op == Op::Wait && entry.stream == streams.aicore;
+    });
+    ASSERT_NE(fork_wait, core);
+    const auto fork_record = find(Op::Record, streams.aicpu, fork_wait->event);
+    ASSERT_NE(fork_record, events.end());
+    EXPECT_LT(predecessor_wait, fork_record);
+    EXPECT_LT(fork_record, fork_wait);
+    EXPECT_LT(fork_wait, core);
+    EXPECT_LT(fork_record, cpu);
+    transport.trace_stream_events = false;
+    transport.events_complete = true;
+    ASSERT_EQ(runner.discharge_boundary_waits(*successor.active->prepared, true), 0);
+    ASSERT_EQ(runner.discharge_boundary_waits(*predecessor.active->prepared, true), 0);
+    for (auto *active : {successor.active.get(), predecessor.active.get()}) {
+        ASSERT_EQ(
+            active->prepared->stream_owner->retire(RunStreamPair::CompletionStatus::Complete, active->prepared.get()), 0
+        );
+        runner.retire_run_fence(*active->prepared);
+    }
+}
+
+TEST_F(NativeAdmissionTest, ProgramInputUploadsSnapshotAtLaunchOnTheRunStream) {
     FencedCompletionRunner runner;
     Attempt active(runner, 0, 1);
     std::shared_ptr<void> snapshot;
@@ -2301,12 +2410,133 @@ TEST_F(NativeAdmissionTest, ProgramInputUsesSnapshotDuringSynchronousPreparation
             return upload.first == dst && upload.second == snapshot.get();
         });
     };
-    EXPECT_EQ(copies(), 1);
+    EXPECT_EQ(copies(), 0);
+    control().defer_async_copies = true;
+    ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+    const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(active.storage);
+    const auto &requests = control().deferred_copies;
+    ASSERT_FALSE(requests.empty());
+    const auto &first = requests.front();
+    EXPECT_EQ(first.destination, dst);
+    EXPECT_EQ(first.source, snapshot.get());
+    EXPECT_EQ(first.bytes, active.bytes.size());
+    EXPECT_EQ(first.kind, RT_MEMCPY_HOST_TO_DEVICE);
+    EXPECT_EQ(first.stream, state->active_execution->prepared->streams.aicpu);
+    EXPECT_EQ(
+        std::count_if(
+            requests.begin(), requests.end(),
+            [&](const auto &r) {
+                return r.destination == dst;
+            }
+        ),
+        1
+    );
+    EXPECT_EQ(copies(), 0);
+    for (const auto &copy : requests)
+        std::memcpy(copy.destination, copy.source, copy.bytes);
     EXPECT_EQ(std::vector<uint8_t>(dst, dst + active.bytes.size()), std::vector<uint8_t>(active.bytes.size(), 7));
     EXPECT_EQ(active.bytes.front(), 9);
-    ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
-    EXPECT_EQ(copies(), 1);
     ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ProgramInputLeaseEndsAtPhysicalCompletionBeforeFinalize) {
+    FencedCompletionRunner runner;
+    runner.use_input_argument();
+    Attempt active(runner, 0, 1);
+    std::shared_ptr<void> snapshot;
+    ASSERT_EQ(simpler_allocate_program_input(&runner, active.bytes.size(), 64, &snapshot), 0);
+    const void *inputs[] = {snapshot.get()};
+    active.descriptor.program_inputs = inputs;
+    ASSERT_EQ(active.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+    snapshot.reset();
+    std::shared_ptr<void> next;
+    ASSERT_EQ(simpler_allocate_program_input(&runner, active.bytes.size(), 64, &next), 0);
+    EXPECT_NE(next.get(), inputs[0]);
+    control().events_complete = true;
+    ASSERT_EQ(simpler_wait_run_completion(&runner, active.storage), 0);
+    ASSERT_EQ(simpler_allocate_program_input(&runner, active.bytes.size(), 64, &snapshot), 0);
+    EXPECT_EQ(snapshot.get(), inputs[0]);
+    ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ProgramInputWithoutAPinnedLeaseIsCopiedDuringBind) {
+    FencedCompletionRunner runner;
+    runner.use_input_argument();
+    Attempt active(runner, 0, 1);
+    std::vector<uint8_t> snapshot(active.bytes.size(), 7);
+    const void *inputs[] = {snapshot.data()};
+    active.descriptor.program_inputs = inputs;
+    ASSERT_EQ(active.prepare(), 0);
+    const auto &state = *static_cast<const NativeRunContext<DeviceRunnerBase> *>(active.storage);
+    EXPECT_TRUE(state.prepared_execution->program_uploads.empty());
+    const auto *dst = bound_runtime(active).get_orch_args().tensor(0).data_as<uint8_t>();
+    EXPECT_EQ(std::vector<uint8_t>(dst, dst + snapshot.size()), snapshot);
+    ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ProgramInputEnqueueErrorsRetainPartialRunsUntilDrain) {
+    for (int failed : {0, 1}) {
+        SCOPED_TRACE(failed);
+        FencedCompletionRunner runner;
+        runner.use_input_argument();
+        Attempt active(runner, 0, 1);
+        std::array<uint8_t, 19> other{};
+        ChipTensor tensor;
+        const uint32_t shape[] = {other.size()};
+        tensor.init_external(other.data(), other.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+        tensor.tag = TensorArgType::INPUT;
+        active.args.add_tensor(tensor);
+        std::shared_ptr<void> first, second;
+        ASSERT_EQ(simpler_allocate_program_input(&runner, active.bytes.size(), 64, &first), 0);
+        ASSERT_EQ(simpler_allocate_program_input(&runner, other.size(), 64, &second), 0);
+        std::memset(first.get(), 7, active.bytes.size());
+        std::memset(second.get(), 9, other.size());
+        const std::array<std::weak_ptr<void>, 2> owners{first, second};
+        const void *inputs[] = {first.get(), second.get()};
+        active.descriptor.program_inputs = inputs;
+        ASSERT_EQ(active.prepare(), 0);
+        auto &transport = control();
+        transport.deferred_copies.clear();
+        transport.defer_async_copies = true;
+        transport.failed_async_destination = bound_runtime(active).get_orch_args().tensor(failed).data_as<void>();
+        transport.async_copy_rc = -763;
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), -763);
+        EXPECT_EQ(transport.deferred_copies.size(), static_cast<size_t>(failed + 1));
+        EXPECT_EQ(runner.launch_calls, 0);
+        const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(active.storage);
+        ASSERT_NE(state->active_execution, nullptr);
+        EXPECT_EQ(state->active_execution->progress, LaunchProgress::Partial);
+        EXPECT_TRUE(runner.holds(active.workspace));
+        first.reset();
+        second.reset();
+        auto expect_inputs_held = [&] {
+            for (size_t i = 0; i < owners.size(); ++i) {
+                // The allocation pool owns one reference independently of the run.
+                EXPECT_GT(owners[i].use_count(), 1);
+                const auto source = owners[i].lock();
+                ASSERT_NE(source, nullptr);
+                const auto *bytes = static_cast<const uint8_t *>(source.get());
+                const size_t size = i == 0 ? active.bytes.size() : other.size();
+                EXPECT_EQ(std::vector<uint8_t>(bytes, bytes + size), std::vector<uint8_t>(size, i == 0 ? 7 : 9));
+            }
+        };
+        expect_inputs_held();
+        size_t drain_observations = 0;
+        transport.stream_sync_hook = [&] {
+            ++drain_observations;
+            expect_inputs_held();
+        };
+        EXPECT_EQ(simpler_finalize_run(&runner, active.storage), -763);
+        transport.stream_sync_hook = {};
+        EXPECT_GT(drain_observations, 0u);
+        EXPECT_FALSE(runner.holds(active.workspace));
+        EXPECT_FALSE(runner.accepts_new_run());
+        for (const auto &owner : owners)
+            EXPECT_EQ(owner.use_count(), 1);
+        transport.defer_async_copies = false;
+    }
 }
 
 TEST_F(NativeAdmissionTest, ProgramInputReservationCannotEvictAnOutstandingLease) {

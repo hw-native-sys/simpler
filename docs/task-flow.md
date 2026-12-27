@@ -271,7 +271,19 @@ run has returned its execution slot.
 
 For staged tensors, the original tensor index identifies both the host view in
 the accepted snapshot and the device address in the bound entry arguments.
-The runtime freezes the invocation directions at bind. On A2/A3 and A5, the
+The runtime freezes the invocation directions at bind. Onboard Program runs
+record H2D spans from pinned snapshots during binding or input staging.
+A parked HBG graph keeps those spans with its bound addresses until resume or
+cancellation. Borrowed inputs and temporary packs are copied synchronously.
+
+At launch, the AICPU stream enqueues the uploads after any explicit execution
+gate and before a cross-run wait. A successor can therefore upload into its
+own device slots while a predecessor computes. Stream order protects the
+AICPU consumer and the entry event orders AICore after the uploads. Even a
+failed enqueue requires a drain before releasing the pinned storage. A
+completed run can return that storage before the caller collects its result.
+
+On A2/A3 and A5, the
 AICPU stream normally waits for AICore completion after its own kernel and
 performs [output D2H](design/run-completion-fence.md#program-host-output-transfers).
 Physical retirement finishes the Host copy before releasing the slot,

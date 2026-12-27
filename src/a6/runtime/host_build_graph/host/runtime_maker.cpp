@@ -20,7 +20,9 @@
  *
  * bind_callable_to_runtime_impl:
  *   - Gives host-memory tensor arguments slices of the pipeline slot's retained
- *     temporary buffer and copies readable inputs H2D before orchestration.
+ *     temporary buffer. Readable input values are fixed before orchestration.
+ *     Retained pinned snapshots upload at launch; borrowed sources and temporary
+ *     packing buffers copy synchronously during bind.
  *   - Runs the resolved orchestration entry to build the graph
  *   - Sets up runtime state for host orchestration
  *
@@ -1151,7 +1153,7 @@ int32_t run_host_orchestration(
 int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr<HostPreparePlan> &plan) {
     if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
     api->set_prepare_plan(plan);
-    plan->resume(*runtime);
+    plan->resume(*runtime, *api);
     host_phase_trace_note_submitted(static_cast<uint64_t>(plan->total_tasks));
     if (plan->staging_bytes != 0) {
         void *staging = nullptr;
@@ -1163,7 +1165,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         if (rc != 0) {
             if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
                 if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-                plan->park(*runtime);
+                plan->park(*runtime, *api);
             }
             return rc;
         }
@@ -1174,7 +1176,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
         if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-        plan->park(*runtime);
+        plan->park(*runtime, *api);
         return result;
     }
     if (result < 0) return result;
@@ -1578,7 +1580,7 @@ extern "C" int bind_callable_to_runtime_impl(
     plan->heap_bytes = heap_capacity;
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
-    plan->park(*runtime);
+    plan->park(*runtime, *api);
     const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 
@@ -1647,7 +1649,7 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-// Bind copies H2D inputs synchronously and registers separate HOST/NONE controls.
+// Bind stages H2D inputs, deferring pinned uploads to launch, and registers separate HOST/NONE controls.
 extern "C" int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
 /**

@@ -1254,7 +1254,7 @@ int32_t run_host_orchestration(
 int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr<HostPreparePlan> &plan) {
     if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
     api->set_prepare_plan(plan);
-    plan->resume(*runtime);
+    plan->resume(*runtime, *api);
     host_phase_trace_note_submitted(static_cast<uint64_t>(plan->total_tasks));
     if (plan->staging_bytes != 0) {
         void *staging = nullptr;
@@ -1266,7 +1266,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         if (rc != 0) {
             if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
                 if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-                plan->park(*runtime);
+                plan->park(*runtime, *api);
             }
             return rc;
         }
@@ -1277,7 +1277,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
         if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-        plan->park(*runtime);
+        plan->park(*runtime, *api);
         return result;
     }
     if (result < 0) return result;
@@ -1669,7 +1669,7 @@ extern "C" int bind_callable_to_runtime_impl(
     }
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
-    plan->park(*runtime);
+    plan->park(*runtime, *api);
     const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 

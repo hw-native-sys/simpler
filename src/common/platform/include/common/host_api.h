@@ -22,6 +22,7 @@
 #include "common/device_run_result.h"
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
+#include "host/program_input_upload.h"
 #include "host/scheduler_notifications.h"
 
 /**
@@ -407,6 +408,20 @@ public:
     // Indexed by tensor position. Writable destinations stay in the original arguments.
     void set_program_inputs(const void *const *inputs) { program_inputs_ = inputs; }
     const void *program_input(size_t index) const { return program_inputs_ ? program_inputs_[index] : nullptr; }
+
+    using RetainProgramInput = std::shared_ptr<const void> (*)(void *, const void *, size_t);
+    void defer_program_inputs(RetainProgramInput retain) { retain_program_input_ = retain; }
+    int copy_program_input(void *dst, const void *src, size_t bytes) const {
+        if (retain_program_input_) {
+            if (auto lease = retain_program_input_(runner_ctx_, src, bytes)) {
+                program_uploads_.push_back({dst, std::move(lease), bytes});
+                return 0;
+            }
+        }
+        return copy_to_device(dst, src, bytes);
+    }
+    void swap_program_uploads(std::vector<ProgramInputUpload> &uploads) const { program_uploads_.swap(uploads); }
+
     int copy_from_device(void *host_ptr, const void *dev_ptr, size_t size) const {
         return ops_->copy_from_device(runner_ctx_, host_ptr, dev_ptr, size);
     }
@@ -677,6 +692,8 @@ private:
     RegionBanks banks_{};
     const HostApiOps *ops_{nullptr};
     const void *const *program_inputs_{nullptr};
+    RetainProgramInput retain_program_input_{nullptr};
+    mutable std::vector<ProgramInputUpload> program_uploads_;
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;
     CalendarFeedbackMode calendar_feedback_mode_;

@@ -19,11 +19,14 @@ the multi-round statistics described below.
 `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` makes the runtime emit one depth-2
 `chip.run.bind.<segment>` `[STRACE]` span per measured segment. Most run inside
 `chip.run.bind`. The `image_stage` segment keeps the same prefix but runs inside
-`chip.run.publish_image` after bind returns.
+`chip.run.publish_image` after bind returns. For pinned Program inputs,
+`chip.run.launch.enqueue_program_inputs` measures Host submission inside
+`chip.run.launch`; its duration is already included in that parent span.
+Use the device timeline for DMA duration and overlap.
 
 | Segment | What it covers |
 | ------- | -------------- |
-| `args` | copying readable caller tensors in H2D into slices of the pipeline slot's retained temporary buffer, and exposing their existing host buffers to orchestration; pure outputs skip both. On A2/A3 HBG Program runs with a managed workspace and diagnostics disabled, each call stages read-only H2D inputs in a separate workspace block instead, and the retained buffer grows only to the writable H2D high-water. The buffers are reused, so a steady-state workload allocates no device memory here |
+| `args` | binding device slices, recording pinned input spans, copying borrowed H2D inputs and registering Host controls. Pure outputs skip input copies. On A2/A3 HBG Program runs with a managed workspace and diagnostics disabled, each call stages read-only H2D inputs in a separate workspace block instead, and the retained buffer grows only to the writable H2D high-water. The buffers are reused, so a steady-state workload allocates no device memory here |
 | `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init` | arena layout, GM heap and shared-memory bring-up |
 | `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Graph image packing and Graph task binding in `bind_recorded_graphs` |
 | `graph_pack` | Preparing Graphs in `bind_recorded_graphs`. A2/A3 packs a framed section for the AICPU launch package. A5 retains a Host snapshot and publishes its resident scheduler image later. WSE builds scheduler templates directly from recordings. This phase excludes Graph task binding and H2D. It is absent when there is no Graph |
