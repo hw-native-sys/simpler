@@ -1210,7 +1210,7 @@ class TestGroupTaskArgs:
         worker, _, _ = self._mpi_group(monkeypatch, nested=False)
         domain = self._mpi_domain(worker)
         native = Mock()
-        native._begin_run.return_value = 1
+        native._begin_run.return_value = SimpleNamespace(id=1)
         monkeypatch.setattr(worker, "_worker", native)
         monkeypatch.setattr(worker, "_orch", Orchestrator(native, worker))
         active = worker.create_buffer(8)

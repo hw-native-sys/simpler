@@ -200,7 +200,7 @@ def install():
             _report_error(channel, exc)
             channel.close()
             raise
-        pending[run._run_id] = probe
+        pending[run._completion] = probe
         return run, cancel
 
     def abort(chip, failed, exc):
@@ -214,28 +214,27 @@ def install():
                     probe.unblock(chip)
             probe.stage = _ERROR
 
-    def observe(worker, run_id, timeout):
+    def observe(worker, task, timeout):
         chip = worker._chip_worker
-        for identity, probe in tuple(pending.items()):
+        for native, probe in tuple(pending.items()):
             if probe.stage in (_RELEASE, _ERROR):
                 continue
             try:
-                native = worker._chip_run_for(identity)
-                if native is not None and native.launched:
+                if native.launched:
                     probe.poll(chip)
             except Exception as exc:
                 abort(chip, probe, exc)
                 break
-        done = wait(worker, run_id, timeout)
-        if done and run_id in pending:
-            probe = pending[run_id]
+        done = wait(worker, task, timeout)
+        if done and task in pending:
+            probe = pending[task]
             try:
                 if probe.stage != _ERROR:
                     probe.verify(chip)
             except Exception as exc:
                 abort(chip, probe, exc)
             finally:
-                pending.pop(run_id)
+                pending.pop(task)
                 with suppress(OSError):
                     probe.channel.close()
         return done

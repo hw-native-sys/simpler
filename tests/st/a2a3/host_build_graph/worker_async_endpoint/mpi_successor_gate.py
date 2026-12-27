@@ -32,19 +32,18 @@ def install(root: str) -> None:
     wait = Worker._wait_run_handle
     command_loop = remote_l3_session._run_command_loop
 
-    def hold_completion(worker, run_id, timeout):
+    def hold_completion(worker, task, timeout):
         nonlocal held_run
         if worker.level == 2 and armed.exists() and not release.exists() and timeout is not None:
             if held_run is None:
-                held_run = run_id
-            if held_run == run_id:
-                native = worker._chip_run_for(run_id)
-                if native is not None and native.launched and not (directory / "entered").exists():
+                held_run = task
+            if held_run is task:
+                if task.launched and not (directory / "entered").exists():
                     (directory / "entered").touch()
                 # Leave the L2 Run owned and return to the command loop so it
                 # can service stage requests. The device itself is not stalled.
                 return False
-        return wait(worker, run_id, timeout)
+        return wait(worker, task, timeout)
 
     def observe_loop(conn, *args, **kwargs):
         # The launcher runs the executor module as __main__. Observe the

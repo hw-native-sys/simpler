@@ -38,6 +38,8 @@ void TaskSlotState::reset() {
     state.store(TaskState::FREE, std::memory_order_relaxed);
     run_id = INVALID_RUN_ID;
     pipeline_lease = PipelineSlotLease{};
+    pending_ends = 0;
+    ended_members.clear();
     queued_after = INVALID_SLOT;
     delivered_consumer = INVALID_SLOT;
     fanin_count.store(0, std::memory_order_relaxed);
@@ -94,11 +96,15 @@ uint64_t current_submitter_token() noexcept {
 
 }  // namespace
 
+void SubmitterThread::record() noexcept { token_ = current_submitter_token(); }
+
+bool SubmitterThread::is_current() const noexcept { return token_ && token_ == submitter_token.get(); }
+
 void TaskCompletion::attach(const std::shared_ptr<RunState> &run) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (attached_) throw std::invalid_argument("TaskCompletion is already attached to a submission");
     if (!run->success_fences.empty()) gated_run_ = run;
-    submitter_token_ = current_submitter_token();
+    submitter_.record();
     attached_ = true;
 }
 
@@ -153,7 +159,7 @@ bool TaskCompletion::wait_impl(std::optional<double> timeout, const OnWait &on_w
             duration >= limit ? Clock::time_point::max() : now + std::chrono::duration_cast<Clock::duration>(duration);
         on_wait(WaitPath::Timed);
         if (!ready_.wait_until(lock, deadline, ready)) return false;
-    } else if (submitter_token_ && submitter_token_ == submitter_token.get()) {
+    } else if (submitter_.is_current()) {
         // The submitter needs this result to build the next group. Poll without
         // holding the publisher's lock. The acquire also makes error_ visible.
         on_wait(WaitPath::Poll);

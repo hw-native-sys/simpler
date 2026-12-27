@@ -884,7 +884,7 @@ class _FakeChipRun:
         return self._lane._lane_poisoned
 
     @property
-    def _execution_ended(self) -> bool:
+    def execution_ended(self) -> bool:
         # This collaborator completes observation atomically in _progress;
         # real ENDED/result-pending behavior is covered by native fork tests.
         return False
@@ -930,7 +930,17 @@ class _FakeChipRun:
     def done(self) -> bool:
         return self._lane._progress(self)
 
-    def _progress_observation(self) -> bool:
+    @staticmethod
+    def _progress_mailbox(requests):
+        progress = []
+        for run, observe, published in requests:
+            complete = (not run.launched or published) and (run.observe() if observe else run.done())
+            ended = complete and run.execution_ended
+            prepared = run._disposition == worker_mod._NATIVE_PREPARED
+            progress.append((prepared, run.launched, ended, complete and not ended))
+        return progress
+
+    def observe(self) -> bool:
         return self.done()
 
     def _raise_if_failed(self) -> None:
@@ -2189,7 +2199,7 @@ def test_two_frame_consumes_new_frame_before_observing_completed_run(monkeypatch
     harness = _TwoFrameLoopHarness(supports_concurrent_native_prepare=True, chip_runtime="host_build_graph")
     ended = threading.Event()
     frame_at_observation: list[int] = []
-    original_progress = _FakeChipRun._progress_observation
+    original_progress = _FakeChipRun.observe
     original_raise = _FakeChipRun._raise_if_failed
 
     def progress(run):
@@ -2207,9 +2217,9 @@ def test_two_frame_consumes_new_frame_before_observing_completed_run(monkeypatch
             return
         original_raise(run)
 
-    monkeypatch.setattr(_FakeChipRun, "_progress_observation", progress)
+    monkeypatch.setattr(_FakeChipRun, "observe", progress)
     monkeypatch.setattr(
-        _FakeChipRun, "_execution_ended", property(lambda run: run.submission.slot_id == 0 and ended.is_set())
+        _FakeChipRun, "execution_ended", property(lambda run: run.submission.slot_id == 0 and ended.is_set())
     )
     monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", finish)
     try:
@@ -2477,7 +2487,7 @@ def _cancel_after_retry(harness, monkeypatch, command, error):
         _mailbox_store_i32(request, 1)
 
     monkeypatch.setattr(worker_mod, "_mailbox_store_i32", publish_successor)
-    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(lambda r: r.submission.slot_id == 0 and r.terminal))
+    monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda r: r.submission.slot_id == 0 and r.terminal))
     monkeypatch.setattr(_FakeChipRun, "_prepare_front", wait_for_quota)
     monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", observe_predecessor)
     harness.publish(0, 1)
@@ -2571,7 +2581,7 @@ def test_ccu_native_cancel_preserves_ended_predecessor(ccu_run_frames, monkeypat
         raise _ChipRunCancelledBeforeLaunch("peer failed before launch")
 
     monkeypatch.setattr(worker_mod, "_mailbox_store_i32", publish_successor)
-    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(lambda r: r.submission.slot_id == 0 and r.terminal))
+    monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda r: r.submission.slot_id == 0 and r.terminal))
     monkeypatch.setattr(cw, "_prepare", native_prepare)
     if path == "poll":
         monkeypatch.setattr(_FakeChipRun, "_prepare_front", lambda run: setattr(run, "prepare_at_front", True))
@@ -2694,7 +2704,7 @@ def test_ccu_late_failure_fences_before_handback(ccu_run_frames, monkeypatch, wi
     harness = ccu_run_frames
     cw = harness.cw
     # Physical END retires the local missions before the strong observer reports the error.
-    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(lambda run: run.terminal))
+    monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda run: run.terminal))
     fenced_at_failure = []
     store = worker_mod._mailbox_store_i32
 
@@ -4372,7 +4382,7 @@ class TestRunHandle:
 
             def _begin_run(self):
                 events.append("begin")
-                return 1
+                return SimpleNamespace(id=1)
 
             def _scope_begin(self):
                 events.append("scope_begin")
@@ -4387,8 +4397,8 @@ class TestRunHandle:
                     self.failures_left -= 1
                     raise RuntimeError("injected cancellation failure")
 
-            def _wait_run(self, run_id):
-                assert run_id == 1
+            def _wait_run(self, task):
+                assert task.id == 1
                 events.append("wait")
                 raise RuntimeError("native graph failure")
 
@@ -4655,7 +4665,7 @@ class TestRunHandle:
                 self.cancellations = 0
 
             def _begin_run(self):
-                return 1
+                return SimpleNamespace(id=1)
 
             def _scope_begin(self):
                 return None
@@ -4696,7 +4706,7 @@ class TestRunHandle:
         worker.close()
         assert abandoned._keepalive is None
 
-    def test_submit_returns_before_completion_and_timeout_is_retryable(self):
+    def test_submit_returns_before_completion_and_timeout_is_retryable(self, monkeypatch):
         state_shm = SharedMemory(create=True, size=8)
         state_buf = state_shm.buf
         assert state_buf is not None
@@ -4722,6 +4732,10 @@ class TestRunHandle:
             handle = hw.submit(hw.register(orch, kind="orch"))
             assert isinstance(handle, RunHandle)
             assert callback_done
+            task = handle._completion
+            assert task is not None
+            assert task.id == handle._run_id
+            monkeypatch.setattr(hw, "_chip_run_for", lambda _: pytest.fail("unexpected chip lookup"))
             assert not handle.done
             with pytest.raises(TimeoutError, match="timed out"):
                 handle.wait(0.01)
@@ -4731,6 +4745,7 @@ class TestRunHandle:
             handle.wait(5.0)
             assert handle.done
             assert _get_flag(state_buf, 4) == 1
+            assert handle._completion is None
             handle.wait()
             assert handle.result() is None
             hw.close()
@@ -4947,7 +4962,7 @@ class TestRunHandle:
         native_orch = NativeOrchestrator()
         worker._worker = cast(Any, native_worker)
         worker._orch = cast(Any, native_orch)
-        handle = RunHandle(worker, 1, ())
+        handle = RunHandle(worker, 1, (), completion=1)
         worker._accepted_run_handles.add(handle)
         worker._active_ops = 1
 
@@ -5114,19 +5129,20 @@ class TestRunHandle:
             handle._wait_for_serialization()
 
     def test_acceptance_wait_does_not_block_completion_waiter(self):
+        task = object()
         acceptance_entered = threading.Event()
         acceptance_release = threading.Event()
         completion_entered = threading.Event()
         completion_release = threading.Event()
 
         class FakeWorker:
-            def _wait_run_handle_accepted(self, run_id):
-                assert run_id == 1
+            def _wait_run_handle_accepted(self, completion):
+                assert completion is task
                 acceptance_entered.set()
                 assert acceptance_release.wait(5.0)
 
-            def _wait_run_handle(self, run_id, timeout):
-                assert run_id == 1
+            def _wait_run_handle(self, completion, timeout):
+                assert completion is task
                 completion_entered.set()
                 assert completion_release.wait(5.0)
                 return True
@@ -5134,7 +5150,7 @@ class TestRunHandle:
             def _finalize_run_handle(self, handle, run_id, error):
                 return error
 
-        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, ())
+        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, (), completion=task)
         completion_thread = threading.Thread(target=handle.wait)
         acceptance_thread = threading.Thread(target=handle._wait_for_acceptance)
         completion_thread.start()
@@ -5149,6 +5165,7 @@ class TestRunHandle:
             completion_thread.join(5.0)
         assert not acceptance_thread.is_alive()
         assert not completion_thread.is_alive()
+        assert handle._completion is None
 
     def test_done_query_cannot_race_native_run_release(self):
         done_entered = threading.Event()
@@ -5171,7 +5188,7 @@ class TestRunHandle:
                 assert run_id == 1
                 return error
 
-        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, ())
+        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, (), completion=1)
         wait_attempted = threading.Event()
         handle._cv = ObservedCondition(  # noqa: SLF001
             handle._cv,  # noqa: SLF001
@@ -5217,7 +5234,7 @@ class TestRunHandle:
             def _finalize_run_handle(self, handle, run_id, error):
                 return error
 
-        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, ())
+        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, (), completion=1)
         assert handle.done
 
         def observe():
@@ -5266,9 +5283,8 @@ class TestRunHandle:
                 self.observations += 1
                 return True
 
-        worker = Worker(WorkerSpec(3))
+        worker = Worker(WorkerSpec(2, device_id=0))
         chip_run = CompletedChipRun()
-        worker._chip_runs[1] = chip_run
         worker._chip_run_touched_identities[1] = set()
         source_uses = (object(),)
         released_uses = []
@@ -5277,7 +5293,7 @@ class TestRunHandle:
         keepalive = Keepalive()
         retained = weakref.ref(keepalive)
         handle = RunHandle(worker, 1, (keepalive,))
-        worker._accepted_run_handles.add(handle)
+        worker._accept_l2_run(1, chip_run, handle)
         del keepalive
         assert handle.done
 
@@ -5329,7 +5345,7 @@ class TestRunHandle:
             def _finalize_run_handle(self, handle, run_id, error):
                 raise interrupt
 
-        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, ())
+        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, (), completion=1)
         with pytest.raises(KeyboardInterrupt) as first:
             handle.wait()
         assert first.value is interrupt
@@ -5353,7 +5369,7 @@ class TestRunHandle:
                 assert finalize_release.wait(5.0)
                 raise KeyboardInterrupt
 
-        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, ())
+        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, (), completion=1)
         elected: list[BaseException] = []
         parked: list[BaseException] = []
 
@@ -5398,7 +5414,7 @@ class TestRunHandle:
                 self._cv.notify_all()
 
         hw = Worker(WorkerSpec(3))
-        handle = RunHandle(hw, 1, ())
+        handle = RunHandle(hw, 1, (), completion=1)
         hw._accepted_run_handles.add(handle)
         hw._orch = cast(object, type("FakeOrch", (), {"_release_run": lambda self, run_id: None})())
         hw._hierarchical_start_cv = cast(threading.Condition, OnceInterruptingCV(hw._hierarchical_start_cv))
@@ -5429,7 +5445,7 @@ class TestRunHandle:
         worker._orch = cast(Any, NativeOrchestrator())
         resources = worker_mod._RunResources()
         resources.remote_slot_refs.append(cast(Any, SlotRef()))
-        handle = RunHandle(worker, 1, (object(),), resources)
+        handle = RunHandle(worker, 1, (object(),), resources, completion=1)
         worker._accepted_run_handles.add(handle)
         original_finalize = worker._finalize_run_handle
         interrupted = False
@@ -5492,7 +5508,7 @@ class TestRunHandle:
 
         worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
-        handle = InterruptingHandle(worker, 1, ())
+        handle = InterruptingHandle(worker, 1, (), completion=1)
         worker._accepted_run_handles.add(handle)
         interrupted = False
 
@@ -5550,7 +5566,7 @@ class TestRunHandle:
 
         worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
-        handle = InterruptingHandle(worker, 1, ())
+        handle = InterruptingHandle(worker, 1, (), completion=1)
         worker._accepted_run_handles.add(handle)
         interrupted = False
 
@@ -5602,7 +5618,7 @@ class TestRunHandle:
         worker._worker = cast(Any, NativeWorker())
         worker._orch = cast(Any, NativeOrchestrator())
         keepalive = object()
-        handle = RunHandle(worker, 1, (keepalive,))
+        handle = RunHandle(worker, 1, (keepalive,), completion=1)
         worker._accepted_run_handles.add(handle)
         worker._finalize_run_handle = cast(Any, lambda *_args: (_ for _ in ()).throw(finalization_interrupt))
         recover = worker._recover_interrupted_run_finalization
@@ -5656,7 +5672,7 @@ class TestRunHandle:
 
         worker = Worker(WorkerSpec(3))
         worker._orch = cast(Any, NativeOrchestrator())
-        handle = RunHandle(worker, 1, ())
+        handle = RunHandle(worker, 1, (), completion=1)
         handle._accept_wait_in_progress = True
         worker._accepted_run_handles.add(handle)
         finished = threading.Event()
@@ -5714,7 +5730,7 @@ class TestRunHandle:
         worker._orch = cast(Any, NativeOrchestrator())
         resources = worker_mod._RunResources()
         resources.remote_slot_refs.append(cast(Any, SlotRef()))
-        handle = RunHandle(worker, 1, (), resources)
+        handle = RunHandle(worker, 1, (), resources, completion=1)
         worker._accepted_run_handles.add(handle)
         original_finalize = worker._finalize_run_handle
 
@@ -5755,7 +5771,7 @@ class TestRunHandle:
             def _wait_run_handle_accepted(self, run_id):
                 native_waits.append(run_id)
 
-        handle = InterruptingHandle(cast(Worker, FakeWorker()), 1, ())
+        handle = InterruptingHandle(cast(Worker, FakeWorker()), 1, (), completion=1)
         interrupted = False
 
         def interrupt_after_election(phase: str) -> None:
@@ -5799,7 +5815,7 @@ class TestRunHandle:
             def _wait_run_handle_accepted(self, run_id):
                 native_waits.append(run_id)
 
-        handle = InterruptingHandle(cast(Worker, FakeWorker()), 1, ())
+        handle = InterruptingHandle(cast(Worker, FakeWorker()), 1, (), completion=1)
         interrupted = False
 
         def interrupt_after_wait(phase: str) -> None:
@@ -5856,7 +5872,7 @@ class TestRunHandle:
         second_ref = SlotRef("second")
         resources.remote_slot_refs.extend([cast(Any, first_ref), cast(Any, second_ref)])
         keepalive = object()
-        handle = RunHandle(worker, 1, (keepalive, first_ref, second_ref), resources)
+        handle = RunHandle(worker, 1, (keepalive, first_ref, second_ref), resources, completion=1)
         worker._accepted_run_handles.add(handle)
 
         def teardown_tree():
@@ -10468,7 +10484,8 @@ def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkey
                 store(address, value)
 
             monkeypatch.setattr(worker_mod, "_mailbox_store_i32", observe_store)
-            run_id = native_orch._begin_run()
+            task = native_orch._begin_run()
+            run_id = task.id
             native_orch._scope_begin()
             native_orch.submit_next_level_group(
                 harness0.digest, "CHIP_CALLABLE", "LOCAL_CHIP", [TaskArgs(), TaskArgs()], CallConfig(), [0, 1]
@@ -10480,7 +10497,7 @@ def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkey
             native_orch._request_parent_cancel(run_id)
             release_prepare_1.set()
             with pytest.raises(RuntimeError):
-                assert native_orch._wait_run_for(run_id, 5.0)
+                assert native_orch._wait_run_for(task, 5.0)
             native_orch._release_run(run_id)
             assert not harness0.cw.launched[0].is_set() and not harness1.cw.launched[0].is_set()
             assert terminals == ([worker_mod._TASK_FAILED], [worker_mod._TASK_FAILED])
@@ -10493,7 +10510,8 @@ def test_open_callback_receives_group_completion_after_both_chips(use_template):
     from uuid import uuid4
 
     with _two_card_cohort_worker() as (first, last, orch):
-        run_id = orch._begin_run()
+        task = orch._begin_run()
+        run_id = task.id
         orch._scope_begin()
         completion = TaskCompletion()
         chip = (first.digest, "CHIP_CALLABLE", "LOCAL_CHIP")
@@ -10524,21 +10542,22 @@ def test_open_callback_receives_group_completion_after_both_chips(use_template):
             first.cw.completed[0].set()
             last.cw.completed[0].set()
             orch._close_run_submission(run_id)
-            assert orch._wait_run_for(run_id, 5.0)
+            assert orch._wait_run_for(task, 5.0)
             orch._release_run(run_id)
         assert completion.done
 
 
 def test_two_card_mailbox_open_callback_receives_worker0_reply_before_returning():
     with _two_card_cohort_worker() as (harness0, harness1, native_orch):
-        run_id = native_orch._begin_run()
+        task = native_orch._begin_run()
+        run_id = task.id
         native_orch._scope_begin()
         native_orch.submit_next_level(harness0.digest, "CHIP_CALLABLE", "LOCAL_CHIP", TaskArgs(), CallConfig(), 0)
         assert harness0.cw.launched[0].wait(2.0), "worker 0 task did not launch before submission closed"
         harness0.cw.completed[0].set()
         native_orch._scope_end()
         native_orch._close_run_submission(run_id)
-        assert native_orch._wait_run_for(run_id, 5.0)
+        assert native_orch._wait_run_for(task, 5.0)
         native_orch._release_run(run_id)
         assert not harness1.cw.launched[0].is_set()
 

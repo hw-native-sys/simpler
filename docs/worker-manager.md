@@ -305,6 +305,14 @@ required to join. If the check fails the successor keeps its FIFO place.
 Shutdown, stale activation and pre-launch errors require cleanup of
 unlaunched native tokens exactly once.
 
+The local chip child orders the staged entries by dispatch ID once per
+pass. `ChipRun::progress_mailbox` advances the executing head under the
+lane lock. It proceeds to the next head only when the previous one leaves
+the execution queue. It returns preparation, launch, END and terminal
+status for each entry. The child publishes launch before END even for
+work that finishes immediately. It rechecks entry ownership before
+delivery because activation or failure may have removed an entry.
+
 Task-frame publication briefly shares the base control mutex so it has a
 defined order relative to a control request. Once published, ordinary controls
 may run while the device task is active. Registry-mutating controls are

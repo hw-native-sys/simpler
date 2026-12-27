@@ -74,7 +74,7 @@ def _publish_group_template(mailboxes, token):
         [0, 1], [], token, None, worker_mod.ProvenanceTable(), worker_mod._RunBufferUses(), None
     )
     orch = native.get_orchestrator()
-    run_id = orch._begin_run()
+    run_id = orch._begin_run().id
     orch._scope_begin()
     orch.submit_next_level_group(b"d" * 32, "CHIP_CALLABLE", "LOCAL_CHIP", group, worker_mod.CallConfig(), [])
     orch._scope_end()

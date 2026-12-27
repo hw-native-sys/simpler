@@ -317,9 +317,9 @@ def test_close_drains_unawaited_use_before_unmapping(mapped_worker):
     chip._unmap_host_ddr.side_effect = lambda _: order.append("unmap")
     buffer = mapped_table(mapped_worker)
     mapped_worker._chip_import_registry.host_mappings.acquire(1, input_args(buffer))
-    mapped_worker._chip_runs[1] = SimpleNamespace(wait=lambda _: order.append("wait") or True)
+    native = SimpleNamespace(wait=lambda _: order.append("wait") or True)
     handle = RunHandle(mapped_worker, 1, ())
-    mapped_worker._accepted_run_handles.add(handle)
+    mapped_worker._accept_l2_run(1, native, handle)
     mapped_worker.close()
     assert order.index("wait") < order.index("unmap") < order.index("finalize")
     assert order.count("wait") == 1

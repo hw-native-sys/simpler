@@ -55,7 +55,7 @@ class FenceWorker:
 
 
 def chain(worker):
-    handles = [RunHandle(worker, i, ()) for i in (1, 2, 3)]
+    handles = [RunHandle(worker, i, (), completion=i) for i in (1, 2, 3)]
     for predecessor, successor in zip(handles, handles[1:]):
         Worker._attach_success_predecessor(worker, successor, predecessor)
     return handles
@@ -64,7 +64,7 @@ def chain(worker):
 @pytest.mark.parametrize("error_type", [KeyboardInterrupt, ExecutionContextRefused])
 def test_finalized_distinguishes_interrupted_wait_from_terminal_failure(error_type):
     worker = FenceWorker()
-    handle = RunHandle(cast(Worker, worker), 1, ())
+    handle = RunHandle(cast(Worker, worker), 1, (), completion=1)
     interrupt = error_type("interrupted native wait")
     worker.native_error = interrupt
     with pytest.raises(error_type):

@@ -289,7 +289,7 @@ private:
     NextLevelReadyQueues ready_next_level_queues_;
     ReadyQueue ready_sub_queue_;
     DirectedSubReadyQueues targeted_sub_queues_;
-    Orchestrator orchestrator_;
+    Orchestrator orchestrator_{level_};
     std::shared_ptr<SchedulerTransportProgress> transport_progress_;
     Scheduler scheduler_;
     WorkerManager manager_{&orchestrator_.group_pool()};

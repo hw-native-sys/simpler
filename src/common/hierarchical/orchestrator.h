@@ -26,6 +26,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -146,6 +147,8 @@ enum class OrchestratorTestPoint : int32_t {
     BEFORE_SCOPE_RELEASE_POST = 15,
     BEFORE_ALLOC_COMPLETION_POST = 16,
     BEFORE_RUN_CLOSE_POST = 17,
+    RUN_WAIT_POLL = 18,
+    RUN_WAIT_BLOCK = 19,
 };
 
 // ---------------------------------------------------------------------------
@@ -159,6 +162,9 @@ public:
 
 class Orchestrator {
 public:
+    explicit Orchestrator(int32_t level = 3) :
+        level_(level) {}
+
     void init(
         TensorMap *tensormap, Ring *allocator, Scope *scope, ReadyQueue *ready_sub_queue,
         NextLevelReadyQueues *ready_next_level_queues, WorkerManager *manager = nullptr,
@@ -237,6 +243,12 @@ public:
         bool hold_activation = false, bool enqueue_before_success = false,
         std::shared_ptr<CompletionCallbackThread> predecessor_callback = nullptr
     );
+    // A submitter can hold the root task through finalization and observe it
+    // directly. A null result means the FIFO head needs external progress.
+    std::shared_ptr<RunState> begin_root_task(
+        bool hold_activation, bool enqueue_before_success,
+        std::shared_ptr<CompletionCallbackThread> predecessor_callback
+    );
     // Resolve an explicitly requested predecessor-success dependency. Failure
     // cancels staged descriptors before their native launch or output delivery.
     void resolve_held_run(RunId run_id, bool success);
@@ -306,6 +318,10 @@ public:
     void abandon_parent_cancel(RunId run_id);
     // Caller holds the scheduler loop lock. Wake waiters without releasing leases.
     void abandon_from_progress(RunId run_id, std::exception_ptr cause);
+    void wait_root_accepted(RunState &run);
+    void wait_root(RunState &run);
+    bool wait_root_for(RunState &run, double timeout_seconds);
+    bool root_done(RunState &run) const;
     void wait_run_accepted(RunId run_id);
     bool run_accepted(RunId run_id) const;
     void wait_run(RunId run_id);
@@ -416,6 +432,7 @@ public:
 private:
     bool apply_admissible_depth_locked(uint32_t sets);
 
+    const int32_t level_;
     GroupTemplatePool group_pool_;
     TensorMap *tensormap_ = nullptr;
     Ring *allocator_ = nullptr;
@@ -469,8 +486,7 @@ private:
     static bool is_terminal(RunPhase phase);
     // Caller holds the run's completion_mu.
     void close_registration_locked(RunState &run);
-    static bool execution_ended_locked(const RunState &run);
-    static bool acceptance_ready(const std::shared_ptr<RunState> &run);
+    static bool acceptance_ready(const RunState &run);
     // Callers hold runs_mu_.
     bool quiescent_locked() const;
     bool dispatchable_locked(RunId run_id) const;
@@ -535,7 +551,8 @@ private:
     void activate_fifo_head();
     void retire_terminal_run(const std::shared_ptr<RunState> &run, std::unique_lock<std::mutex> registry);
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);
-    void request_run_observation(const std::shared_ptr<RunState> &run);
+    void request_run_observation(RunState &run);
+    bool wait_root_since(RunState &run, std::chrono::steady_clock::time_point start, double timeout_seconds);
     void cancel_unstarted_run(const std::shared_ptr<RunState> &run, const std::string &message);
     void register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members = 1);
     void clear_run_ready_queues(RunId run_id);

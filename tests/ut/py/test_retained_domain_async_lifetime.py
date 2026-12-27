@@ -251,8 +251,8 @@ def test_shared_window_waits_for_failed_runs_ccu_stop(retained_state, monkeypatc
     domain.release()
     worker._building_run_resources = None
 
-    producer = worker_mod.RunHandle(worker, 1, (domain,), first)
-    successor = worker_mod.RunHandle(worker, 2, (domain,), second)
+    producer = worker_mod.RunHandle(worker, 1, (domain,), first, completion=1)
+    successor = worker_mod.RunHandle(worker, 2, (domain,), second, completion=2)
     worker._accepted_run_handles.update((producer, successor))
     native_error = RuntimeError("producer task failed")
 

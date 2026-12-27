@@ -4257,7 +4257,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.ccu_binding.finish()
                 staged.ccu_started = False
 
-        def republish_native_preparation(staged: _StagedRun) -> None:
+        def republish_native_preparation(staged: _StagedRun, native_prepared: bool | None = None) -> None:
             """Publish a staged run's preparation once it becomes native, not only when it staged.
 
             A run staged behind a predecessor that has not launched yet cannot be prepared beside
@@ -4270,8 +4270,12 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             """
             if staged.published_disposition != _VALIDATED_ONLY:
                 return
-            raw = staged.chip_run.preparation_disposition
-            disposition = int(getattr(raw, "value", raw))
+            if native_prepared is None:
+                raw = staged.chip_run.preparation_disposition
+                native_prepared = int(getattr(raw, "value", raw)) == _NATIVE_PREPARED
+            if not native_prepared:
+                return
+            disposition = _NATIVE_PREPARED
             if _publish_native_promotion(staged.entry_addr, staged.entry_buf, staged.identity, disposition):
                 staged.published_disposition = disposition
 
@@ -4554,17 +4558,18 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if not activate_pending_runs():
                     break
 
-                ordered_new_runs = sorted(new_runs, key=lambda run: run.identity.dispatch_id)
+                if len(new_runs) > 1:
+                    new_runs.sort(key=lambda run: run.identity.dispatch_id)
                 fast_cohort_wait = (
-                    len(ordered_new_runs) == 1
+                    len(new_runs) == 1
                     and not staged_runs
-                    and ordered_new_runs[0].prepare_front
-                    and not ordered_new_runs[0].activated
+                    and new_runs[0].prepare_front
+                    and not new_runs[0].activated
                     and _mailbox_load_i32 is _native_mailbox_load_i32
                     and _mailbox_store_i32 is _native_mailbox_store_i32
                 )
                 broke_on_fast_activate = False
-                for staged in ordered_new_runs:
+                for staged in new_runs:
                     if ccu_terminal_requested:
                         fail_run(staged, shutdown_message)
                         continue
@@ -4622,35 +4627,43 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if ccu_terminal_requested:
                     break
 
-                stop_progress = False
-                for staged in sorted(staged_runs.values(), key=lambda run: run.identity.dispatch_id):
-                    try:
-                        republish_native_preparation(staged)
-                        if staged.chip_run.launched and not staged.launched_published:
-                            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
-                            staged.launched_published = True
-                            continue
-                        if not staged.observation_requested and _mailbox_load_i32(
-                            staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED
-                        ):
-                            if _read_run_entry_identity(staged.entry_buf) != staged.identity:
-                                shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
-                                stop_progress = True
-                                break
-                            staged.observation_requested = True
-                        if staged.observation_requested:
-                            run_complete = bool(staged.chip_run._progress_observation())
-                        else:
-                            run_complete = bool(staged.chip_run.done())
-                        if not run_complete and staged.chip_run.launched and not staged.launched_published:
-                            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
-                            staged.launched_published = True
-                        if not run_complete:
-                            continue
+                ordered = list(staged_runs.values())
+                if len(ordered) > 1:
+                    ordered.sort(key=lambda run: run.identity.dispatch_id)
+                requests = []
+                for staged in ordered:
+                    if not staged.observation_requested and _mailbox_load_i32(
+                        staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED
+                    ):
+                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                            shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
+                            break
+                        staged.observation_requested = True
+                    requests.append((staged.chip_run, staged.observation_requested, staged.launched_published))
+                if len(requests) != len(ordered):
+                    break
+                try:
+                    progress: list[tuple[bool, bool, bool, bool]] = (
+                        ordered[0].chip_run._progress_mailbox(requests) if ordered else []
+                    )
+                    if len(progress) != len(ordered):
+                        raise RuntimeError("chip mailbox returned an unexpected number of run states")
+                except Exception as e:  # noqa: BLE001
+                    shutdown_message = _format_exc(f"chip_process dev={device_id}: chip run progress", e)
+                    break
 
-                        if not staged.chip_run._execution_ended:
-                            # done() also includes cached terminal failures. Deliver
-                            # those directly; a failed rollback is not physical END.
+                stop_progress = False
+                for staged, (native_prepared, launched, ended, terminal) in zip(ordered, progress):
+                    try:
+                        republish_native_preparation(staged, native_prepared)
+                        if launched and not staged.launched_published:
+                            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
+                            staged.launched_published = True
+                            continue
+                        if not ended and not terminal:
+                            continue
+                        if terminal:
+                            # Failed rollback gives no proof of physical END.
                             code, msg = publish_completed_run(staged)
                             if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):
                                 shutdown_message = msg
@@ -4681,18 +4694,20 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # Every activation above is processed before a blocking observer. The
                 # staged loop already polls this shared mailbox continuously, so a
                 # parent request needs no new sleeping waiter or wakeup primitive.
-                live_execution = any(run.chip_run.launched and not run.ended_published for run in staged_runs.values())
+                live_execution = any(run.launched_published and not run.ended_published for run in staged_runs.values())
                 pending_activation = any(not run.activated for run in staged_runs.values())
                 occupied_entries = sum(
                     _mailbox_load_u64(address + _OFF_ENTRY_GENERATION) % 2 for address in entry_addrs
                 )
                 pressure = occupied_entries == live_entry_count and not pending_activation
-                for staged in sorted(staged_runs.values(), key=lambda run: run.identity.dispatch_id):
+                for staged in ordered:
                     # Activation can terminal-publish and remove another member
                     # of this snapshot. Its entry is then the parent's to reuse.
                     if staged_runs.get(staged.index) is not staged:
                         continue
-                    requested = bool(_mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED))
+                    requested = staged.observation_requested or bool(
+                        _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED)
+                    )
                     newly_requested = requested and not staged.observation_requested
                     if newly_requested:
                         if _read_run_entry_identity(staged.entry_buf) != staged.identity:
@@ -4708,15 +4723,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             break
                         if staged_runs.get(staged.index) is not staged:
                             continue
-                    if not staged.chip_run.launched:
-                        continue
+                    # Only a published physical END can enter the strong observer.
                     idle_delivery = not live_execution and not pending_activation
-                    if not requested and not (staged.ended_published and (idle_delivery or pressure)):
-                        continue
-                    # A running observation stays pending. Continue servicing
-                    # future frames; native progress owns its completion timeout.
-                    # Only physical END enters the strong observer here.
-                    if not staged.ended_published:
+                    if not staged.ended_published or not (requested or idle_delivery or pressure):
                         continue
                     # Native preparation or launch above can take longer than a
                     # parent publication. Service any frame that arrived since
@@ -5839,7 +5848,10 @@ class RunHandle:
         run_id: int,
         keepalive: tuple[Any, ...],
         resources: _RunResources | None = None,
+        *,
+        completion: Any = None,
     ) -> None:
+        self._completion = completion
         self._worker = worker
         self._run_id: int | None = run_id
         self._keepalive: tuple[Any, ...] | None = keepalive
@@ -5870,6 +5882,7 @@ class RunHandle:
         handle = cls.__new__(cls)
         handle._worker = worker
         handle._run_id = None
+        handle._completion = None
         handle._keepalive = None
         handle._resources = _RunResources()
         handle._cv = threading.Condition()
@@ -5917,9 +5930,7 @@ class RunHandle:
             # Wait/finalize may release the native identity.
             if self._wait_in_progress:
                 return False
-            run_id = self._run_id
-            assert run_id is not None
-            self._execution_done = self._worker._run_handle_done(run_id)
+            self._execution_done = self._worker._run_handle_done(self._completion)
             return self._execution_done
 
     @property
@@ -6017,6 +6028,7 @@ class RunHandle:
                     if not self._terminal:
                         self._error = effective_error
                         self._run_id = None
+                        self._completion = None
                         if not self._finalization_abandoned:
                             self._keepalive = None
                         self._launch_accepted = True
@@ -6132,6 +6144,7 @@ class RunHandle:
                         raise error
                     return
                 run_id = self._run_id
+                completion = self._completion
                 elected = True
                 self._wait_in_progress = True
 
@@ -6142,7 +6155,7 @@ class RunHandle:
             assert run_id is not None
             remaining = None if deadline is None else max(0.0, deadline - _monotonic())
             try:
-                completed = self._worker._wait_run_handle(run_id, remaining)
+                completed = self._worker._wait_run_handle(completion, remaining)
             except ExecutionContextRefused:
                 # No native completion verdict exists; the elected waiter
                 # unwinds without retiring the run or its argument references.
@@ -6150,6 +6163,9 @@ class RunHandle:
             except Exception as exc:  # native run failures are terminal
                 completed = True
                 native_error = exc
+            finally:
+                # Cached exceptions retain the waiter frames after finalization.
+                del completion
 
             if not completed:
                 raise TimeoutError("RunHandle.wait() timed out")
@@ -6158,10 +6174,8 @@ class RunHandle:
                 with self._cv:
                     self._execution_done = True
 
-            # An acceptance waiter that already captured this run id must leave
-            # the native wait before finalize releases that id. It is terminal
-            # now, so this ownership hand-off does not serialize device
-            # execution with acceptance waiting.
+            # The native result is terminal. An elected acceptance observer
+            # retains its task reference until its own wait returns.
             with self._cv:
                 while self._accept_wait_in_progress:
                     remaining = None if deadline is None else deadline - _monotonic()
@@ -6244,7 +6258,7 @@ class RunHandle:
                     self._cv.wait(timeout=_RUN_HANDLE_WAIT_RECHECK_S)
                 if self._terminal or self._launch_accepted:
                     return
-                run_id = self._run_id
+                completion = self._completion
                 elected = True
                 self._accept_wait_in_progress = True
 
@@ -6252,8 +6266,7 @@ class RunHandle:
             if boundary_hook is not None:
                 boundary_hook("after_acceptance_election")
 
-            assert run_id is not None
-            self._worker._wait_run_handle_accepted(run_id)
+            self._worker._wait_run_handle_accepted(completion)
             acceptance_completed = True
             if boundary_hook is not None:
                 boundary_hook("after_acceptance_wait")
@@ -17307,6 +17320,7 @@ class Worker:
             self._release_source_uses(run_id)
 
     def _accept_l2_run(self, run_id: int, native, handle: RunHandle) -> None:
+        handle._completion = native
         with self._registry_lock:
             self._chip_runs[run_id] = native
         with self._hierarchical_start_cv:
@@ -17543,13 +17557,13 @@ class Worker:
                 host_args.tensor(i).buffer.identity for i in range(host_args.tensor_count())
             )
 
-    def _cancel_graph_submission(self, run_id: int, failure_text: str) -> BaseException | None:
+    def _cancel_graph_submission(self, task, failure_text: str) -> BaseException | None:
         """Return a cancellation error unless the native run can be finalized."""
         assert self._orch is not None
         cancellation_error: BaseException | None = None
         for _ in range(_RUN_CANCELLATION_ATTEMPTS):
             try:
-                self._orch._fail_run_submission(run_id, failure_text)
+                self._orch._fail_run_submission(task.id, failure_text)
             except BaseException as exc:  # noqa: BLE001
                 cancellation_error = exc
             else:
@@ -17558,7 +17572,7 @@ class Worker:
         # A cancellation call can raise after the native run became terminal.
         # Only positive fence evidence allows normal finalization in that case.
         try:
-            if self._orch._run_done(run_id):
+            if self._orch._run_done(task):
                 return None
         except BaseException:  # noqa: BLE001 - retain ownership and preserve the graph failure
             pass
@@ -17593,15 +17607,16 @@ class Worker:
         if success_predecessor is not None and success_predecessor.finalized and success_predecessor._error is None:
             success_predecessor = None
         callback_thread = _CompletionCallbackThread() if completion_callback is not None else None
-        run_id = (
+        task = (
             self._orch._begin_run(True, True, success_predecessor._completion_callback_thread)
             if success_predecessor is not None
             else self._orch._begin_run()
         )
-        if run_id == 0:
+        if task is None:
             raise _HeldFifoFull
+        run_id = task.id
         resources = _RunResources()
-        handle = RunHandle(self, run_id, (callable, args, cfg), resources)
+        handle = RunHandle(self, run_id, (callable, args, cfg), resources, completion=task)
         handle._completion_callback = completion_callback
         handle._completion_callback_thread = callback_thread
         with self._hierarchical_start_cv:
@@ -17657,7 +17672,7 @@ class Worker:
                     self._orch._scope_end()
             finally:
                 failure_text = _format_exc("orchestration", e)
-                cancellation_error = self._cancel_graph_submission(run_id, failure_text)
+                cancellation_error = self._cancel_graph_submission(task, failure_text)
 
                 # Graph-construction failures remain synchronous, but any
                 # tasks already submitted still own their resources until
@@ -17801,28 +17816,28 @@ class Worker:
         if orch is not None:
             orch._cancel_wait_any()
 
-    def _run_handle_done(self, run_id: int) -> bool:
-        chip_run = self._chip_run_for(run_id)
-        if chip_run is not None:
-            return chip_run.done()
+    def _run_handle_done(self, task) -> bool:
+        if self.level == 2:
+            return task.done()
         assert self._orch is not None
-        return self._orch._run_done(run_id)
+        return self._orch._run_done(task)
 
-    def _wait_run_handle(self, run_id: int, timeout: float | None) -> bool:
-        chip_run = self._chip_run_for(run_id)
-        if chip_run is not None:
-            # Negative means "no deadline" to the binding, which then blocks on
-            # the device instead of polling.
-            return chip_run.wait(-1.0 if timeout is None else max(0.0, timeout))
-        assert self._orch is not None
-        if timeout is None:
-            self._orch._wait_run(run_id)
-            return True
-        return self._orch._wait_run_for(run_id, timeout)
+    def _wait_run_handle(self, task, timeout: float | None) -> bool:
+        try:
+            if self.level == 2:
+                # The chip binding uses a negative timeout for an unbounded wait.
+                return task.wait(-1.0 if timeout is None else max(0.0, timeout))
+            assert self._orch is not None
+            if timeout is None:
+                self._orch._wait_run(task)
+                return True
+            return self._orch._wait_run_for(task, timeout)
+        finally:
+            del task
 
-    def _wait_run_handle_accepted(self, run_id: int) -> None:
+    def _wait_run_handle_accepted(self, task) -> None:
         assert self._orch is not None
-        self._orch._wait_run_accepted(run_id)
+        self._orch._wait_run_accepted(task)
 
     def _finalize_run_handle(
         self,

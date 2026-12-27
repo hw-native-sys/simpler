@@ -781,6 +781,38 @@ TEST(ChipRunLaneTest, UnactivatedSuccessorObservationDoesNotStartThePredecessors
     worker.finalize();
 }
 
+TEST(ChipRunLaneTest, MailboxPollsEachExecutingHeadOncePerPass) {
+    ChipWorker worker;
+    prime_worker(worker);
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0);
+    ChipRun second = submit(lane, 102, 1);
+    std::vector<ChipRun::MailboxItem> batch{{first, true, false}, {second, true, false}};
+    ChipRun::progress_mailbox(batch);
+    EXPECT_TRUE(g_observation_slots.empty());
+    batch[0].launch_published = true;
+    ChipRun::progress_mailbox(batch);
+    EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{0}));
+    EXPECT_TRUE(batch[0].launched);
+    EXPECT_FALSE(batch[0].ended);
+    EXPECT_TRUE(batch[1].native_prepared);
+    EXPECT_FALSE(batch[1].launched);
+    g_complete[0] = true;
+    ChipRun::progress_mailbox(batch);
+    EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{0, 0}));
+    EXPECT_TRUE(batch[0].ended);
+    EXPECT_FALSE(batch[0].terminal);
+    EXPECT_TRUE(batch[1].launched);
+    EXPECT_FALSE(batch[1].ended);
+    batch[1].launch_published = true;
+    g_complete[1] = true;
+    ChipRun::progress_mailbox(batch);
+    EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{0, 0, 1}));
+    EXPECT_TRUE(batch[1].ended);
+    lane.close();
+    worker.finalize();
+}
+
 TEST(ChipRunLaneTest, CooperativeObservationOnlyAdvancesTheExecutingHead) {
     ChipWorker worker;
     prime_worker(worker);

@@ -22,6 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional, cast
 from unittest.mock import MagicMock
 
@@ -335,8 +336,8 @@ class _FakeDirectCWorker:
 
 
 class _EndpointFailingOrch:
-    def _begin_run(self) -> int:
-        return 1
+    def _begin_run(self):
+        return SimpleNamespace(id=1)
 
     def _scope_begin(self) -> None:
         pass
@@ -350,8 +351,8 @@ class _EndpointFailingOrch:
     def _fail_run_submission(self, run_id: int) -> None:
         assert run_id == 1
 
-    def _wait_run(self, run_id: int) -> None:
-        assert run_id == 1
+    def _wait_run(self, task) -> None:
+        assert task.id == 1
         raise RuntimeError(
             "child failed: L3-L2 endpoint error op=signal_wait kind=3 region=2 "
             "counter_addr=0x200000 counter_operand=7 observed_counter=0 msg=wait timed out"

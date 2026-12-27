@@ -1046,7 +1046,7 @@ struct ChipRunLaneState {
 
     bool progress(
         const std::shared_ptr<ChipRunState> &target, bool observation_requested = false,
-        bool waiting_for_target = false, bool allow_predecessor_cleanup = true
+        bool waiting_for_target = false, bool allow_predecessor_cleanup = true, bool launch_published = true
     ) {
         if (target->owner == ChipRunOwner::FrameworkObserver && target->error != nullptr)
             std::rethrow_exception(target->error);
@@ -1074,11 +1074,8 @@ struct ChipRunLaneState {
         }
 
         launch_ready_prefix();
-        // Enforced here rather than around a wait, so it applies to every
-        // caller: the local L3 child progresses with `done()` and takes no
-        // credit wait at all, and a credit-starved run on that path would
-        // otherwise never fail. It is a timestamp comparison — no blocking,
-        // no signal — and it fails only the run whose own deadline passed.
+        // Mailbox progress never blocks on credit. Check the individual
+        // deadline here so every caller observes a credit timeout.
         if (fail_if_credit_deadline_passed(target)) {
             launch_ready_prefix();
             return true;
@@ -1091,7 +1088,8 @@ struct ChipRunLaneState {
             launch_ready_prefix();
             return true;
         }
-        if (target->phase != ChipRunState::Phase::LAUNCHED) return false;
+        // The mailbox must publish launch even when a new kernel completes immediately.
+        if (target->phase != ChipRunState::Phase::LAUNCHED || !launch_published) return false;
 
         target->observation_started = target->observation_started || observation_requested;
         try {
@@ -1380,6 +1378,40 @@ struct ChipRunLaneState {
 ChipRun::ChipRun(std::shared_ptr<ChipRunLaneState> lane, std::shared_ptr<ChipRunState> run) :
     lane_(std::move(lane)),
     run_(std::move(run)) {}
+
+void ChipRun::progress_mailbox(std::vector<MailboxItem> &batch) {
+    if (batch.empty()) return;
+    const auto &lane = batch.front().handle.lane_;
+    if (!lane) throw std::runtime_error("empty ChipRun handle");
+    lane->validate_process();
+    std::lock_guard<std::mutex> lock(lane->mu);
+    size_t observe_through = 0;
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const auto &item = batch[i];
+        const auto &run = item.handle.run_;
+        if (item.handle.lane_ != lane || !run || run->owner != ChipRunOwner::Lane)
+            throw std::logic_error("mailbox progress requires one chip lane");
+        // A launched successor can request observation of the executing
+        // prefix. An unlaunched successor cannot start its predecessor's wait.
+        if (item.observation_requested && run->phase == ChipRunState::Phase::LAUNCHED) observe_through = i + 1;
+    }
+    auto front = lane->execution_at(0);
+    for (size_t i = 0; front && i < batch.size(); ++i) {
+        const auto &item = batch[i];
+        if (item.handle.run_ != front) continue;
+        const bool observe = item.observation_requested || i < observe_through;
+        if (front->poll_cleanup_pending && !observe) break;
+        if (!lane->progress(front, observe, false, true, item.launch_published)) break;
+        front = lane->execution_at(0);
+    }
+    for (auto &item : batch) {
+        const auto &run = *item.handle.run_;
+        item.native_prepared = run.disposition == ChipRunPreparationDisposition::NATIVE_PREPARED;
+        item.launched = run.crossed_launch_fence;
+        item.ended = run.phase == ChipRunState::Phase::ENDED;
+        item.terminal = run.phase == ChipRunState::Phase::TERMINAL;
+    }
+}
 
 bool ChipRun::done() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
