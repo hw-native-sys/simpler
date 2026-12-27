@@ -99,7 +99,7 @@ inline __aicore__ uint64_t percounter_defer_slot_base(const LaneConfig &cfg, uin
 
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_seal(
     const LaneConfig &cfg, const __gm__ CalendarExecutionExtra *extra, __gm__ CalendarTiming *sample, uint64_t entry,
-    bool barrier_only, bool *deferred
+    bool barrier_only, bool *deferred, UrmaPollCache *idle = nullptr
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::AsyncSeal, entry);
     auto *scratch = cfg.async_group;
@@ -131,7 +131,35 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
         const CompletionToken token{
             source.addr, source.expected_value, source.engine, source.completion_type, source.backend_cookie
         };
-        if (source._pad != 0 || !percounter_completion_token_valid(token, cfg.control, cfg.urma_sender_plus_one)) {
+        if (source._pad != 0) {
+            percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
+            return false;
+        }
+        if (idle && count == 1 && !barrier_only && (extra->may_defer & CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW) &&
+            token.engine == COMPLETION_ENGINE_URMA) {
+            const auto *domain = find_urma_binding(*cfg.control, token.backend_cookie);
+            if (!domain) {
+                percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
+                return false;
+            }
+            bool exclusive = false;
+            const auto state = poll_urma<true>(token, *domain, cfg.urma_sender_plus_one, idle, &exclusive).state;
+            if (exclusive) {
+                // Both watchdogs need the registration even without a public record.
+                percounter_gm_fetch_add_issue(cfg.control->async_registered, uint64_t{1});
+                scratch->count = 0;
+                percounter_scalar_memory_issue(ProfilePhase::DcciSingle, 1, [=]() __aicore__ {
+                    dcci(scratch, SINGLE_CACHE_LINE, CACHELINE_OUT);
+                });
+                percounter_memory_barrier();
+                *deferred = true;
+                return true;
+            }
+            if (state == CompletionPollState::FAILED) {
+                percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
+                return false;
+            }
+        } else if (!percounter_completion_token_valid(token, cfg.control, cfg.urma_sender_plus_one)) {
             percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
             return false;
         }
@@ -394,6 +422,37 @@ inline __aicore__ void percounter_calendar_disarm_probe(__gm__ UrmaRowOwner *own
     if (!owner) return;
     percounter_gm_store(owner->exclusive_span, uint64_t{0});
     percounter_memory_barrier();
+}
+
+// No successor on this lane can reuse the row. Observe EXIT while the CQE is pending.
+static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_service_idle(
+    const LaneConfig &cfg, const UrmaPollCache &probe, const __gm__ CalendarExecutionExtra *extra,
+    __gm__ CalendarTiming *timing, uint64_t entry, uint64_t command
+) {
+    ProfileScope profile_scope(cfg.scalar, ProfilePhase::AsyncPoll, entry);
+    const auto sample = reinterpret_cast<uint64_t>(timing);
+    if (timing) timing->defer_register = get_sys_cnt_aicore();
+    CompletionPollState state = CompletionPollState::PENDING;
+    if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+            state = probe.poll_exclusive_inline([=]() __aicore__ {
+                percounter_calendar_record_defer_completion(sample);
+            });
+            return state != CompletionPollState::PENDING;
+        })) {
+        // No tails were written. Shutdown drains the posted prefix after all lanes retire.
+        percounter_calendar_disarm_probe(probe.owner);
+        return false;
+    }
+    if (state == CompletionPollState::FAILED) {
+        percounter_calendar_invalid_urma(cfg, extra->task_id);
+        return false;
+    }
+    percounter_soc_sram_increment(command);
+    const uint64_t issued = percounter_task_event_clock(cfg);
+    percounter_calendar_disarm_probe(probe.owner);
+    percounter_gm_fetch_add_issue(cfg.control->async_settled, uint64_t{1});
+    percounter_record_task_event(cfg, PercounterTaskEventKind::CompletionIssue, entry, issued, 1);
+    return true;
 }
 
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_service_defer(
@@ -2359,6 +2418,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             if (has_predicate || capture) inputs_ordered = false;
             if (has_predicate && !skip_kernel && !bind_call()) return false;
         }
+        UrmaPollCache idle;
         bool credited = false;
         const auto completion_barrier = [&]() __aicore__ {
             return calendar_decode_barrier(
@@ -2494,7 +2554,12 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 if (__builtin_expect(async_touched, false)) {
                     // Fixed slots need the block index even when task profiling is off.
                     const auto source = profile_tasks ? entry : percounter_order_entry(extra->task_id, block, blocks);
-                    if (!percounter_calendar_seal(cfg, extra, sample, source, barrier_only, &deferred)) return false;
+                    const bool available = !cube && i + 1 == row_count && !has_barrier && done_add_cmd != 0 &&
+                                           lane.exit_wait_count == 0 && cfg.control->graph_invocation_count == 0;
+                    if (!percounter_calendar_seal(
+                            cfg, extra, sample, source, barrier_only, &deferred, available ? &idle : nullptr
+                        ))
+                        return false;
                     percounter_ssbuf_store_field(&cfg.lane_context->async_touched, uint32_t{0});
                 }
             }
@@ -2589,10 +2654,16 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             }
         }
 #endif
-        percounter_record_task_event(
-            cfg, PercounterTaskEventKind::LocalRetired, entry, percounter_detail_event_clock(cfg)
-        );
+        bool retired = true;
+        if constexpr (CheckDefer) {
+            if (idle.valid()) retired = percounter_calendar_service_idle(cfg, idle, extra, sample, entry, done_add_cmd);
+        }
+        if (retired)
+            percounter_record_task_event(
+                cfg, PercounterTaskEventKind::LocalRetired, entry, percounter_detail_event_clock(cfg)
+            );
         if constexpr (full_diagnostics) percounter_commit_task_timing(cfg);
+        if (!retired) return false;
     }
 
     if (!percounter_calendar_wait_exit(cfg, image, bytes, lane.exit_wait_offset, lane.exit_wait_count)) return false;
