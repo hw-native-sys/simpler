@@ -77,6 +77,7 @@ static int32_t s_filter_thread_cpu[MAX_GATE_THREADS];
 static int32_t s_filter_thread_exec_idx[MAX_GATE_THREADS];
 static int32_t s_filter_logical_counts[MAX_GATE_THREADS];
 static int32_t s_filter_entry_status{0};
+static bool s_filter_initialized{false};
 
 static bool filter_gate_impl(
     const int32_t *allowed_cpus, int32_t allowed_count, int32_t total_launched, AicpuEntryInitializer initialize,
@@ -108,17 +109,22 @@ static bool filter_gate_impl(
 
     if (idx < MAX_GATE_THREADS) {
         s_filter_thread_cpu[idx] = cpu;
-        s_filter_logical_counts[idx] = valid ? allowed_count : -1;
+        s_filter_logical_counts[idx] = valid && (!native || native->preflight_status == 0) ? allowed_count : -1;
     }
 
-    // The last publisher acquires every CPU report and initializes once.
-    // Other callbacks can install TLS while they wait for classification.
-    // The initializer may use TLS itself, so its owner prepares after it returns.
+    // Callback zero can prepare launch state even if it later gets filtered.
+    // Its report publishes the result to the classifier. CPU matching uses
+    // claim order, independent of when the initializer finishes.
+    if (idx == 0) {
+        s_filter_initialized = native != nullptr && native->initialize_on_first_callback;
+        s_filter_entry_status = s_filter_initialized ? native->initialize(native->context) : 0;
+    }
+
+    // The last publisher acquires every CPU report before assigning roles.
     if (s_filter_published.fetch_add(1, std::memory_order_acq_rel) + 1 == total_launched) {
         for (int32_t i = 0; i < total_launched && i < MAX_GATE_THREADS; ++i)
             s_filter_thread_exec_idx[i] = -1;
-        s_filter_entry_status = 0;
-        if (native != nullptr) {
+        if (native != nullptr && s_filter_entry_status == 0) {
             for (int32_t i = 0; i < total_launched; ++i) {
                 if (s_filter_logical_counts[i] <= 0 || s_filter_logical_counts[i] != allowed_count)
                     s_filter_entry_status = -1;
@@ -180,7 +186,7 @@ static bool filter_gate_impl(
         }
 
         if (initialize != nullptr) initialize();
-        if (native != nullptr) {
+        if (native != nullptr && !s_filter_initialized) {
             const int32_t init_status = native->initialize(native->context);
             if (init_status != 0) s_filter_entry_status = init_status;
         }

@@ -203,8 +203,11 @@ replay without AICPU rebuilding these vectors in shared working memory.
 
 The RTS relocation count is 16 bits. If a launch needs more than 65,535
 ordinary Tensor pointers, AICPU binds that launch's vectors in working
-memory before START. Graph shells still need writable execution state.
-Graph materialization binds their child arguments in invocation storage.
+memory before START. Graph shells need writable execution state. On relocated
+launches without `args_dump`, the thread preparing each Graph initializes its
+shell slot from the RTS packet. For launches over the limit or with `args_dump`,
+AICPU binds the shells eagerly before START. Graph materialization binds child
+arguments in invocation storage.
 Treat descriptors and argument words as read-only. Order writes to tensor
 contents and indirect input tables before execution on the caller stream.
 
@@ -217,13 +220,21 @@ the delivered rows and targets. This path submits no H2D or D2D copy for the
 task image or Calendar, even above the RTS relocation limit.
 
 For Graph invocations the packet holds the bound Calendar, Graph descriptors,
-templates and outer task inputs. AICPU resets the shared control block and
-publishes the counter work before binding arguments. One available AICPU
-initializes the outer notification targets and clears mutable fields in GM.
-The leader takes unclaimed work before it releases the handshake partitions.
-Early Graph relocation waits for the counter writer. Each Graph materializer
-owns its body counters. The order worker writes preparation state and entry
-boundaries in GM while the invocation descriptions stay in the packet.
+templates and outer task inputs. The first callback entering the affinity
+filter restores the packet and initializes the GM control block while the
+other callbacks arrive. When RTS relocates the arguments and a separate
+order worker is available, the initializer can also validate the Graph
+order and write entry boundaries before CPU selection. This work is
+private to the invocation. All callbacks still report their CPU and
+participate in admission and cleanup.
+
+After admission the order worker can initialize the outer counters while
+other workers assemble the initial lanes. The leader takes unclaimed
+counter work before releasing the handshake partitions. Once the order
+and counters are ready, the first Graph can bind its arguments and expand
+in parallel with lane assembly. Publication waits for the required lane
+segments. START also requires core discovery and the initial Graphs.
+Each materializer owns its Graph's body counters.
 
 Each outer task carries a 24-byte input, including its read-only completion
 slot base. GM keeps a separate 128-byte atomic sector per task. AICPU

@@ -38,3 +38,41 @@ TEST(AicpuFilterEntryGate, UntrustedCountDoesNotInitializeOrClaimIdentity) {
     EXPECT_FALSE(result.execute);
     EXPECT_EQ(state.initializations, 0);
 }
+
+TEST(AicpuFilterEntryGate, FirstCallbackPreparesBeforeLateReportButCannotAdmitWork) {
+    struct Launch {
+        std::promise<void> prepared;
+        std::atomic<int> calls{0};
+        std::atomic<int> returned{0};
+        int32_t status{0};
+        static int32_t initialize(void *context) {
+            auto &launch = *static_cast<Launch *>(context);
+            EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1);
+            if (launch.calls.fetch_add(1) == 0) launch.prepared.set_value();
+            return launch.status;
+        }
+    };
+    for (int32_t expected : {-1, -29, 0}) {
+        Launch launch;
+        launch.status = expected == -29 ? expected : 0;
+        auto enter = [&](int32_t preflight) {
+            auto entry = entry_gate_test::native_filter(1, 2, {Launch::initialize, &launch, true, preflight});
+            EXPECT_EQ(platform_aicpu_affinity_thread_idx(), entry.execute ? 0 : -1);
+            EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
+            ++launch.returned;
+            return entry;
+        };
+        auto prepared = launch.prepared.get_future();
+        auto early = std::async(std::launch::async, enter, 0);
+        prepared.wait();
+        EXPECT_EQ(launch.returned.load(), 0);
+        const auto late = enter(expected == -1 ? -1 : 0);
+        const auto first = early.get();
+        EXPECT_EQ(launch.calls.load(), 1);
+        EXPECT_EQ(first.callback_index, 0);
+        EXPECT_EQ(late.callback_index, 1);
+        EXPECT_EQ(first.status, expected);
+        EXPECT_EQ(late.status, expected);
+        EXPECT_EQ(first.execute + late.execute, expected == 0 ? 1 : 0);
+    }
+}
