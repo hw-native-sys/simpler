@@ -331,10 +331,8 @@ struct alignas(128) PercounterControl {
     uint64_t async_slot_rows;    // Fixed slots occupy the end of the completion array.
     uint64_t async_list_cursor;  // Mixed runs allocate list records from the front.
 
-    // The host requests a cold PGO sample. Only successful completion validates it.
-    // This cache line occupies padding before the shared AICore counters.
-    alignas(64) uint32_t calendar_sample_armed;
-    uint32_t calendar_sample_complete;
+    // An independently leased GM region for this invocation's PGO feedback.
+    alignas(64) uint64_t calendar_sample_base;
     uint64_t test_hold_ready_step;  // Set only in the fault test's staged image. Zero disables the hold.
 
     // Only the first failing lane writes this before publishing lane_error.
@@ -375,7 +373,7 @@ static_assert(
     "the supervisor's error word must not share a line with the counts lanes increment"
 );
 static_assert(offsetof(PercounterControl, async_completions_offset) == 192);
-static_assert(offsetof(PercounterControl, calendar_sample_armed) == 320);
+static_assert(offsetof(PercounterControl, calendar_sample_base) == 320);
 static_assert(offsetof(PercounterControl, async_registered) == 384);
 static_assert(offsetof(PercounterControl, cluster_count) % 128 == 0);
 static_assert(offsetof(PercounterControl, dma_workspace) == PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET);

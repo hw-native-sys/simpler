@@ -401,8 +401,8 @@ void replay_choices(bool first, bool second, bool anchors = false, bool graph = 
         ASSERT_EQ(injected, rank == 2);
         PhaseOptimizationResult result;
         ASSERT_TRUE(optimize_sampled_phase(
-            phase, clusters, baseline, costs, &records, calendar_plan_id(*baseline), std::chrono::steady_clock::now(),
-            &result
+            phase, clusters, baseline, costs, {records.data(), records.size()}, calendar_plan_id(*baseline),
+            std::chrono::steady_clock::now(), &result
         ));
         ASSERT_TRUE(result.selected && result.selected->prepared);
         layouts.insert(calendar_plan_id(*result.selected));

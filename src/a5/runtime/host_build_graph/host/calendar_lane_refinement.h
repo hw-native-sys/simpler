@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <bitset>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <utility>
@@ -23,6 +24,11 @@
 #include "calendar_protocol_score.h"
 
 namespace simpler::percounter {
+
+struct CalendarTimingView {
+    const CalendarTiming *rows{};
+    size_t count{};
+};
 
 struct SampledLaneRefinement {
     CalendarPlan plan;
@@ -37,16 +43,15 @@ struct SampledLaneRefinement {
 // deferred/predicated execution semantics.
 inline bool refine_sampled_vector_lanes(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &placement,
-    const std::vector<CalendarRowCost> &costs, const CalendarPlan &sampled, const std::vector<CalendarTiming> &records,
+    const std::vector<CalendarRowCost> &costs, const CalendarPlan &sampled, CalendarTimingView records,
     const CalendarEventCosts &events, SampledLaneRefinement &result
 ) {
     using namespace calendar_detail;
     const auto &tasks = phase.tasks;
     const uint32_t workers = clusters * lane_count;
-    if (!valid_calendar_indices(placement, workers) || !valid_calendar_indices(sampled, workers) ||
-        placement.rows.size() != costs.size() || sampled.rows.size() != records.size() ||
-        sampled.logical_row_by_packed.size() != records.size() ||
-        placement.logical_row_by_packed.size() != costs.size())
+    if (!records.rows || !valid_calendar_indices(placement, workers) || !valid_calendar_indices(sampled, workers) ||
+        placement.rows.size() != costs.size() || sampled.rows.size() != records.count ||
+        sampled.logical_row_by_packed.size() != records.count || placement.logical_row_by_packed.size() != costs.size())
         return false;
     Shape shape;
     if (phase.fanins.size() != tasks.size() || !describe(tasks, clusters, costs, &shape) ||
@@ -64,8 +69,8 @@ inline bool refine_sampled_vector_lanes(
     };
     uint64_t first_entry = UINT64_MAX;
     std::vector<uint64_t> completion(tasks.size());
-    for (uint32_t i = 0; i < records.size(); ++i) {
-        const auto &record = records[i];
+    for (uint32_t i = 0; i < records.count; ++i) {
+        const auto &record = records.rows[i];
         const auto task = task_at(sampled, i);
         if (task >= tasks.size() || record.start == 0 || record.end < record.start) return false;
         first_entry = std::min(first_entry, record.start);
@@ -93,7 +98,7 @@ inline bool refine_sampled_vector_lanes(
                 // The insertion before this row still has a measured preceding prefix.
                 break;
             }
-            const auto &sample = records[other++];
+            const auto &sample = records.rows[other++];
             if (row == start && phase.fanins[task_at(placement, row)].empty() && sample.defer_register == 0 &&
                 sample.end > first_entry) {
                 measured[placement.logical_row_by_packed[row]].occupancy_cycles = sample.end - first_entry;

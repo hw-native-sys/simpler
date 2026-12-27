@@ -367,6 +367,17 @@ static int acquire_scheduler_state_storage(
     }
 }
 
+static int
+reserve_calendar_sample(void *runner_ctx, uint32_t slot, size_t bytes, void **device, std::shared_ptr<void> *owner) {
+    if (!runner_ctx || !owner) return -1;
+    return static_cast<DeviceRunnerBase *>(runner_ctx)->reserve_calendar_sample(slot, bytes, device, *owner);
+}
+
+static void
+submit_calendar_sample(void *runner_ctx, std::shared_ptr<void> owner, std::function<void(const void *)> train) {
+    static_cast<DeviceRunnerBase *>(runner_ctx)->submit_calendar_sample(std::move(owner), std::move(train));
+}
+
 static int acquire_calendar_sample_storage(
     void *runner_ctx, uint32_t slot, size_t bytes, size_t alignment, void **device, void **host,
     std::shared_ptr<void> *owner
@@ -715,6 +726,8 @@ static const HostApiOps g_host_api_ops = {
     .acquire_calendar_sample_storage = acquire_calendar_sample_storage,
     .acquire_host_transfer_staging = acquire_host_transfer_staging,
     .release_host_transfer_staging = release_host_transfer_staging,
+    .reserve_calendar_sample = reserve_calendar_sample,
+    .submit_calendar_sample = submit_calendar_sample,
 };
 
 /* ===========================================================================
@@ -2004,6 +2017,7 @@ static int prepare_native_run(
                                                 nullptr;
         auto feedback_mode = CalendarFeedbackMode::Synchronous;
         if (independent_preparation) feedback_mode = CalendarFeedbackMode::Disabled;
+        else if (std::string_view{SIMPLER_PLATFORM_NAME} == "a5") feedback_mode = CalendarFeedbackMode::Isolated;
         else if (runner->execution_mode_latch().is_kernel() && !config->diagnostics_any())
             feedback_mode = CalendarFeedbackMode::Background;
         state = new (runtime) OnboardNativeRunContext(
@@ -2704,6 +2718,15 @@ static void collect_completion_feedback(OnboardNativeRunContext *state) {
     const auto *feedback = runtime_completion_feedback_impl(state->runtime.get());
     if (feedback == nullptr) return;
     state->completion_feedback_attempted = true;
+    if (state->host_api.calendar_feedback_mode() == CalendarFeedbackMode::Isolated) {
+        // Transfer only the sample ticket. The AICPU commits its header after publishing Ok.
+        try {
+            (*feedback)(state->host_api);
+        } catch (const std::exception &error) {
+            LOG_WARN("Calendar sample handoff failed: %s", error.what());
+        }
+        return;
+    }
     const auto result = execution_result(*state);
     if (state->host_api.calendar_feedback_mode() == CalendarFeedbackMode::Background) {
         try {

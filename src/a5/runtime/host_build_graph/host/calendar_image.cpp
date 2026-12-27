@@ -526,6 +526,7 @@ bool layout_calendar(
     uint64_t sequence = 0;
     uint64_t boot_rows = uint64_t{outer.boot_boundary} * workers;
     bool ordinary_sampled = false;
+    CalendarOffsets samples;
     for (size_t i = 0; i < inputs.size(); ++i) {
         const auto &input = inputs[i];
         if (!input.source || !input.span || input.source->workers != workers ||
@@ -562,7 +563,14 @@ bool layout_calendar(
         if (sequence > UINT32_MAX || !span.binding_count || (has_graph && span.exit_count > UINT16_MAX) ||
             lines > UINT32_MAX / sizeof(CalendarDispatchLine) / CALENDAR_DISPATCH_REPLICAS)
             return false;
-        header.has_samples |= input.sample;
+        if (input.sample) {
+            if (samples.size == 0) {
+                samples.reserve<CalendarSampleHeader>(1);
+                image.sample_offsets.resize(inputs.size());
+            }
+            image.sample_offsets[i] = samples.reserve<CalendarTiming>(span.row_count);
+            if (!samples.valid || !span.row_count) return false;
+        }
         if (outer.boot_finish || i < outer.boot_boundary) boot_rows += span.row_count;
     }
 
@@ -594,7 +602,7 @@ bool layout_calendar(
     header.has_deferred_tasks = resources.has_deferred_tasks;
     for (size_t k = 0; k < resources.fusion_counts.size(); ++k)
         image.fusion_counts[k] = resources.fusion_counts[k];
-    if (header.has_samples) image.sample_offsets.resize(inputs.size());
+    header.sample_bytes = samples.size;
     const bool split = !upload.split.empty();
     if (has_graph && image.completion.slot_count) {
         for (size_t i = 0; i < inputs.size(); ++i) {
@@ -651,7 +659,6 @@ bool layout_calendar(
         }
         if (placed.references) placed.slices = offsets.reserve<CalendarLaneSlice>(workers);
         else placed.slices = upload.spans[placed.first_span].slices;
-        if (inputs[i].sample) image.sample_offsets[i] = offsets.reserve<CalendarTiming>(span.row_count);
         if (pmu) placed.pmu = offsets.reserve<CalendarPmuCell>(span.row_count);
     }
     if (has_graph) header.notify_slots_offset = offsets.reserve<uint64_t>(slots);
@@ -1058,7 +1065,6 @@ bool write_calendar(
             image.store(completion_ranges + p * sizeof(range), range);
         }
         const auto sample = input.sample ? image.sample_offsets[p] : 0;
-        if (sample) std::memset(dst + sample, 0, span.row_count * sizeof(CalendarTiming));
         const auto pmu = placed.pmu;
         if (pmu_outer_tasks != nullptr) {
             if (pmu == 0) return false;
@@ -1105,7 +1111,7 @@ bool write_calendar(
                 image.store(
                     lane.diagnostics_offset + i * sizeof(CalendarRowDiagnostics),
                     calendar_row_diagnostics(
-                        header.has_samples ? image.sample_offsets[0] : 0, placed.pmu, part.first + i
+                        header.sample_bytes ? image.sample_offsets[0] : 0, placed.pmu, part.first + i
                     )
                 );
         }

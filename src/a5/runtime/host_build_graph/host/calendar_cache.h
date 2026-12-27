@@ -37,7 +37,6 @@
 #include "calendar_protocol_score.h"
 #include "calendar_storage.h"
 #include "calendar_template.h"
-#include "common/host_api.h"
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_cache.h"
 #include "host_build_graph/runtime.h"
@@ -706,17 +705,12 @@ inline void copy_calendar_phase_deep(const CalendarPhase &source, CalendarPhase 
 }
 
 inline bool read_sampled_phase_costs(
-    const HostApi &api, const void *device_timings, const CalendarPhase &phase, const CalendarPlan &baseline,
-    uint32_t cluster_count, std::vector<CalendarTiming> *records_out, std::vector<CalendarRowCost> *costs_out,
-    size_t *deferred_rows_out
+    CalendarTimingView records, const CalendarPhase &phase, const CalendarPlan &baseline, uint32_t cluster_count,
+    std::vector<CalendarRowCost> *costs_out, size_t *deferred_rows_out
 ) {
     const auto &tasks = phase.tasks;
     const auto &order = baseline.logical_row_by_packed;
-    std::vector<CalendarTiming> records(order.size());
-    if (api.copy_from_device(records.data(), device_timings, records.size() * sizeof(records[0])) != 0) {
-        LOG_WARN("A5 calendar: sample readback failed");
-        return false;
-    }
+    if (!records.rows || records.count != order.size()) return false;
     std::vector<uint64_t> cohort_entries;
     if (std::any_of(tasks.begin(), tasks.end(), [](const auto &task) {
             return task.sync_start;
@@ -724,14 +718,14 @@ inline bool read_sampled_phase_costs(
         calendar_detail::Shape shape;
         if (!calendar_detail::describe(tasks, cluster_count, {}, &shape) ||
             !calendar_detail::validate_calendar_layout(tasks, cluster_count, shape, baseline) ||
-            baseline.rows.size() != records.size()) {
+            baseline.rows.size() != records.count) {
             LOG_WARN("A5 calendar: could not identify sampled cohort rows");
             return false;
         }
         cohort_entries.resize(tasks.size());
-        for (size_t i = 0; i < records.size(); ++i) {
+        for (size_t i = 0; i < records.count; ++i) {
             const auto task = percounter_order_task_id(baseline.rows[i].entry);
-            if (tasks[task].sync_start) cohort_entries[task] = std::max(cohort_entries[task], records[i].start);
+            if (tasks[task].sync_start) cohort_entries[task] = std::max(cohort_entries[task], records.rows[i].start);
         }
     }
     std::vector<CalendarRowCost> costs(order.size(), CalendarRowCost{0, 0});
@@ -739,15 +733,14 @@ inline bool read_sampled_phase_costs(
     for (size_t i = 0; i < order.size(); ++i) {
         const uint64_t cohort_entry =
             cohort_entries.empty() ? 0 : cohort_entries[percounter_order_task_id(baseline.rows[i].entry)];
-        const auto cost = calendar_sample_cost(records[i], cohort_entry);
+        const auto cost = calendar_sample_cost(records.rows[i], cohort_entry);
         if (!cost || order[i] >= costs.size() || costs[order[i]].occupancy_cycles != 0) {
             LOG_WARN("A5 calendar: incomplete or invalid sample at row=%zu", i);
             return false;
         }
         costs[order[i]] = *cost;
-        deferred_rows += records[i].defer_register != 0;
+        deferred_rows += records.rows[i].defer_register != 0;
     }
-    *records_out = std::move(records);
     *costs_out = std::move(costs);
     *deferred_rows_out = deferred_rows;
     return true;
@@ -806,7 +799,7 @@ inline void report_ideal_phase_candidates(
 
 inline bool optimize_sampled_phase(
     const CalendarPhase &phase, uint32_t cluster_count, const std::shared_ptr<const CalendarPlan> &baseline,
-    const std::vector<CalendarRowCost> &costs, const std::vector<CalendarTiming> *measured_records, uint64_t log_key_id,
+    const std::vector<CalendarRowCost> &costs, CalendarTimingView measured_records, uint64_t log_key_id,
     std::chrono::steady_clock::time_point training_start, PhaseOptimizationResult *out
 ) {
     using namespace range_calendar_detail;
@@ -885,12 +878,13 @@ inline bool optimize_sampled_phase(
             continue;
         consider(variant.name, candidate);
     }
-    if (measured_records != nullptr && calendar_allows_training_variant("measured_vector_lanes", has_start_cohorts)) {
+    if (measured_records.rows != nullptr &&
+        calendar_allows_training_variant("measured_vector_lanes", has_start_cohorts)) {
         const auto before_refinement = selected_cycles;
         SampledLaneRefinement refinement;
         if (refine_sampled_vector_lanes(
                 phase, cluster_count, selected_candidate ? *selected_candidate : *baseline, costs, *baseline,
-                *measured_records, calendar_event_costs, refinement
+                measured_records, calendar_event_costs, refinement
             ) &&
             consider("measured_vector_lanes", std::make_shared<CalendarPlan>(std::move(refinement.plan)))) {
             LOG_TIMING(
@@ -948,21 +942,18 @@ struct GraphCalendarTraining {
         }
     }
 
-    void finish(const HostApi &api, const void *device_timings) {
+    void finish(CalendarTimingView records) {
         CalendarPlanningScope scope(&CalendarPlanningObserver::feedback);
-        std::vector<CalendarTiming> records;
         std::vector<CalendarRowCost> costs;
         size_t deferred_rows = 0;
-        if (!read_sampled_phase_costs(
-                api, device_timings, phase, *baseline, cluster_count, &records, &costs, &deferred_rows
-            )) {
+        if (!read_sampled_phase_costs(records, phase, *baseline, cluster_count, &costs, &deferred_rows)) {
             return;
         }
         const uint64_t log_key = graph_bucket_log_id(key);
         const auto training_start = std::chrono::steady_clock::now();
         PhaseOptimizationResult optimized;
         if (!optimize_sampled_phase(
-                phase, cluster_count, baseline, costs, &records, log_key, training_start, &optimized
+                phase, cluster_count, baseline, costs, records, log_key, training_start, &optimized
             )) {
             return;
         }
@@ -1069,7 +1060,7 @@ struct OuterCalendarTraining {
         return bind_calendar_contract(outer_tasks, outer_contract);
     }
 
-    void finish(const HostApi &api, const std::vector<const void *> &device_timings);
+    void finish(const std::vector<CalendarTimingView> &records_by_slot);
 };
 
 }  // namespace simpler::percounter

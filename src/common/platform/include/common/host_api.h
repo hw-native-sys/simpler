@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <new>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -39,7 +41,7 @@ struct RegionBanks {
 };
 
 enum class SchedulerStorageKind { Execution, Profiling };
-enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
+enum class CalendarFeedbackMode { Synchronous, Background, Disabled, Isolated };
 enum class CalendarPgoMode : int32_t { Default = 0, GraphOnly = 1, Disabled = 2 };
 
 inline constexpr bool is_valid_calendar_pgo_mode(int32_t mode) noexcept {
@@ -312,6 +314,8 @@ struct HostApiOps {
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out
     ) = nullptr;
     void (*release_host_transfer_staging)(void *runner_ctx, uint32_t pipeline_slot) = nullptr;
+    int (*reserve_calendar_sample)(void *, uint32_t, size_t, void **, std::shared_ptr<void> *) = nullptr;
+    void (*submit_calendar_sample)(void *, std::shared_ptr<void>, std::function<void(const void *)>) = nullptr;
 };
 
 /**
@@ -496,6 +500,27 @@ public:
         return ops_->acquire_calendar_sample_storage(
             runner_ctx_, pipeline_slot_, bytes, alignment, device, host, &owner
         );
+    }
+    int reserve_calendar_sample(size_t bytes, void **device, std::shared_ptr<void> &owner) const {
+        if (calendar_feedback_mode_ == CalendarFeedbackMode::Disabled || !bytes || !device) return -1;
+        if (ops_->reserve_calendar_sample && ops_->submit_calendar_sample)
+            return ops_->reserve_calendar_sample(runner_ctx_, pipeline_slot_, bytes, device, &owner);
+        if (calendar_feedback_mode_ != CalendarFeedbackMode::Synchronous) return -1;
+        // In simulation the host and device address spaces coincide.
+        void *block = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
+        if (!block) return -1;
+        owner.reset(block, [](void *p) {
+            ::operator delete(p, std::align_val_t{64});
+        });
+        *device = std::memset(block, 0, bytes);
+        return 0;
+    }
+    void submit_calendar_sample(std::shared_ptr<void> owner, std::function<void(const void *)> train) const {
+        if (ops_->submit_calendar_sample) {
+            ops_->submit_calendar_sample(runner_ctx_, std::move(owner), std::move(train));
+        } else if (owner && train && calendar_feedback_mode_ == CalendarFeedbackMode::Synchronous) {
+            train(owner.get());
+        }
     }
     std::shared_ptr<void> get_orchestration_scratch() const {
         return ops_->get_orchestration_scratch == nullptr ?

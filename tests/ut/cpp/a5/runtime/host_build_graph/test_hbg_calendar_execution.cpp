@@ -1305,6 +1305,7 @@ TEST_F(CalendarDeferTest, RegistrationSetsFlagWithoutReleasingTheTask) {
     EXPECT_EQ(lifecycle, 0U);
     EXPECT_EQ(done, defer_bit);
     EXPECT_EQ(control.async_registered, 1U);
+    EXPECT_EQ(groups[0].calendar_sample, reinterpret_cast<uint64_t>(&sample));
     EXPECT_NE(sample.defer_register, 0U);
     EXPECT_EQ(sample.defer_completion, 0U);
 
@@ -1380,8 +1381,11 @@ TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesIn
         CalendarLane lanes[PLATFORM_CORES_PER_BLOCKDIM];
         uint32_t graph_order;
         uint64_t arrivals;
-        CalendarTiming timing;
     } packet{};
+    struct Sample {
+        CalendarSampleHeader header;
+        CalendarTiming timing;
+    } feedback{};
     struct Execution {
         Source prefix;
         CalendarDispatchLine replicas[CALENDAR_DISPATCH_REPLICAS];
@@ -1411,20 +1415,21 @@ TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesIn
     header.progress_notify = reinterpret_cast<uint64_t>(&done);
     header.boundary_count = 1;
     header.boundary_arrivals_offset = offsetof(Source, arrivals);
-    header.has_samples = 1;
+    header.sample_bytes = sizeof(feedback);
+    state.calendar_sample_base = reinterpret_cast<uint64_t>(&feedback);
     packet.lanes[0] = {offsetof(Execution, rows),   2, 2, offsetof(Execution, diagnostics), 0, 0, 0,
                        sizeof(CalendarDispatchLine)};
     std::array<uint8_t, sizeof(packet)> original{};
     std::memcpy(original.data(), &packet, sizeof(packet));
 
-    // Only the arrival count and timing slot in this prefix are live in GM.
+    // Only the arrival count in this prefix is live in GM.
     std::array<uint8_t, offsetof(Source, arrivals)> poison{};
     poison.fill(0xa5);
     std::memcpy(static_cast<void *>(&image.prefix), poison.data(), poison.size());
     image.prefix.arrivals = header.worker_count - 1;
     image.rows[0] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
     image.rows[1] = {offsetof(Execution, replicas), 0, 0, 1, 0, 0};
-    image.diagnostics[1].sample_offset = offsetof(Source, timing);
+    image.diagnostics[1].sample_offset = offsetof(Sample, timing);
     DispatchPayload args{};
     const PercounterKernelFunc increment = [](int64_t *words) {
         ++words[0];
@@ -1450,11 +1455,46 @@ TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesIn
     EXPECT_EQ(args.args[0], 1);
     EXPECT_EQ(done, 1U);
     EXPECT_EQ(image.prefix.arrivals, header.worker_count);
-    EXPECT_GT(image.prefix.timing.start, 0U);
-    EXPECT_EQ(image.prefix.timing.start, producer.work_window.start_cycle);
-    EXPECT_EQ(image.prefix.timing.end, producer.work_window.end_cycle);
     EXPECT_EQ(std::memcmp(&image.prefix, poison.data(), poison.size()), 0);
     EXPECT_EQ(std::memcmp(&packet, original.data(), sizeof(packet)), 0);
+    std::memset(static_cast<void *>(&workspace), 0xa5, sizeof(workspace));
+    EXPECT_GT(feedback.timing.start, 0U);
+    EXPECT_EQ(feedback.timing.start, producer.work_window.start_cycle);
+    EXPECT_EQ(feedback.timing.end, producer.work_window.end_cycle);
+    EXPECT_EQ(feedback.timing.defer_register, 0U);
+    EXPECT_EQ(feedback.timing.defer_completion, 0U);
+}
+
+TEST(PercounterCalendar, GraphAssemblyBoundsSamplesByTheIndependentRegion) {
+    struct Source {
+        CalendarHeader header;
+        CalendarSpanRecord span;
+        CalendarLaneSlice slice;
+        CalendarExecutionRow rows[2];
+    } packet{};
+    packet.header.worker_count = packet.header.span_count = 1;
+    packet.header.span_offset = offsetof(Source, span);
+    packet.header.source_bytes = sizeof(packet);
+    packet.header.sample_bytes = sizeof(CalendarSampleHeader) + 3 * sizeof(CalendarTiming);
+    packet.span.rows_offset = offsetof(Source, rows);
+    packet.span.row_count = 2;
+    packet.span.slices_offset = offsetof(Source, slice);
+    packet.slice = {1, 1};
+    CalendarLaneRange range{};
+    const auto resolve = [&](uint32_t offset) {
+        packet.span.sample_offset = offset;
+        return calendar_lane_range(reinterpret_cast<const uint8_t *>(&packet), packet.header, 0, 0, range);
+    };
+    ASSERT_TRUE(resolve(192));
+    EXPECT_EQ(range.sample_offset, 320u);
+    EXPECT_FALSE(resolve(8));
+    EXPECT_FALSE(resolve(128));
+    EXPECT_FALSE(resolve(320));
+    EXPECT_FALSE(resolve(UINT32_MAX));
+    packet.header.sample_bytes = 0;
+    EXPECT_FALSE(resolve(64));
+    ASSERT_TRUE(resolve(0));
+    EXPECT_EQ(range.sample_offset, 0u);
 }
 
 TEST_F(CalendarDeferTest, ControlRowConsumesPreissuedBoundaryWithoutAnotherCredit) {
@@ -2133,6 +2173,54 @@ SchedulerDispatchPredicate make_gt_zero_predicate(int32_t &value) {
     pred.elem_size = sizeof(int32_t);
     pred.op = 3;  // GT
     return pred;
+}
+
+TEST_F(CalendarDeferTest, SkippedRowUsesItsLeasedSampleAndRejectsMisplacedOffsets) {
+    struct Program {
+        PercounterControl control;
+        CalendarHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+        CalendarRowDiagnostics diagnostics;
+    } program{};
+    struct Sample {
+        CalendarSampleHeader header;
+        CalendarTiming timings[2];
+    } feedback{};
+    constexpr auto start = offsetof(Program, header);
+    const auto *base = reinterpret_cast<const uint8_t *>(&program.header);
+    alignas(32) int32_t gate = 0;
+    auto predicate = make_gt_zero_predicate(gate);
+    program.control.calendar_offset = start;
+    program.control.image_bytes = sizeof(program);
+    program.control.calendar_sample_base = reinterpret_cast<uint64_t>(&feedback);
+    program.header.sample_bytes = sizeof(feedback);
+    program.row = {offsetof(Program, dispatch) - start, 0, 0, 1, 0, CALENDAR_EXEC_PREDICATE};
+    program.dispatch.extra_offset = offsetof(Program, extra) - start;
+    program.extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
+    const CalendarLane lane{offsetof(Program, row) - start, 1, 1, offsetof(Program, diagnostics) - start};
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    producer.control = &program.control;
+    const auto run = [&](uint32_t offset) {
+        program.diagnostics.sample_offset = offset;
+        return execute_profiled_lane(producer, base, sizeof(program) - start, lane);
+    };
+    ASSERT_TRUE(run(offsetof(Sample, timings) + sizeof(CalendarTiming)));
+    EXPECT_EQ(feedback.timings[0].start, 0u);
+    EXPECT_GT(feedback.timings[1].start, 0u);
+    EXPECT_EQ(feedback.timings[1].end, feedback.timings[1].start);
+    EXPECT_EQ(feedback.timings[1].defer_register, 0u);
+    EXPECT_EQ(feedback.timings[1].defer_completion, 0u);
+
+    for (const uint32_t offset : {4U, 65U, 128U, 320U, UINT32_MAX}) {
+        program.control.lane_error_claim = program.control.lane_error = 0;
+        EXPECT_FALSE(run(offset));
+        EXPECT_EQ(program.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+    }
+    EXPECT_EQ(feedback.header.complete, 0u);
+    EXPECT_EQ(feedback.timings[0].start, 0u);
 }
 
 TEST_F(CalendarDeferTest, PacketReplayResolvesCompactArgumentsAndPredicateFromOneBase) {

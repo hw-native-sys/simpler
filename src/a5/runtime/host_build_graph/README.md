@@ -714,6 +714,35 @@ kernel start, output barrier completion, defer registration, and defer
 settlement. These samples distinguish physical lane occupancy from logical
 completion.
 
+On A5 hardware, Program and runner-managed Kernel executions share one
+feedback path, including when diagnostics are enabled. A sampled run reserves
+a private device buffer and a pinned Host buffer. The entry stream clears
+the device region before either launch stream can write to it. AICore writes
+the selected timing rows. The last successful AICPU callback commits the
+sample header after any required run result. Neither the header nor the rows
+share storage with the next execution's scheduler state.
+
+After physical retirement the runner hands the sample to its reader thread.
+One asynchronous copy on a dedicated stream transfers the header and all rows.
+Once that stream has drained, the reader releases the device buffer. A second
+thread scores the Host snapshot and releases the Host buffer. The runner
+limits outstanding samples by its execution capacity. If a reservation fails,
+the run uses its initial plan and a later invocation may retry. A failed read
+or an uncommitted header cannot publish a trained plan.
+
+When pinned memory runs out, the runner can reclaim idle Host snapshots
+without waiting for the reader or trainer. A pending stream drain retains
+both buffers. The run's `reported_bytes` includes the usable capacity of the
+leased device block, even when the current sample uses only part of it.
+The workspace budget excludes this separately allocated device memory.
+
+Waiting for a result does not wait for training. A bind during training can
+log `REUSE` before the eventual `STORE` and `HIT`. The application still
+receives execution errors and requested diagnostics through their usual paths.
+Caller-owned preparation, including capture, never requests a new sample. It
+selects a plan at bind time. Replay keeps that plan even if training publishes
+another plan later. The simulator runs feedback inline.
+
 The Host compares the sampled placement with up to ten placement variants
 and can then refine vector lanes using the measured start times. The variants
 cover submission order, wait-aware priority, backfill, vector batches and

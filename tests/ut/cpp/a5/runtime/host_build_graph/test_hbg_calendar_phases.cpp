@@ -1177,9 +1177,7 @@ TEST(CalendarPhases, SampledMixReusesAnIdleClusterInsteadOfWaitingForOneBusyVect
     EXPECT_EQ(baseline->zero_cycles, 16000U);
 
     PhaseOptimizationResult opt;
-    ASSERT_TRUE(
-        optimize_sampled_phase(phase, clusters, cold, costs, nullptr, 0, std::chrono::steady_clock::now(), &opt)
-    );
+    ASSERT_TRUE(optimize_sampled_phase(phase, clusters, cold, costs, {}, 0, std::chrono::steady_clock::now(), &opt));
     EXPECT_LT(opt.selected_cycles, opt.baseline_cycles);
     const auto &plan = *opt.selected;
     const auto replay = evaluate_static_calendar(phase.tasks, clusters, plan, costs);
@@ -1217,9 +1215,7 @@ TEST(CalendarPhases, SampledMixKeepsFullWidthWhenConsumerWaitCostsMoreThanCluste
     auto cold = std::make_shared<CalendarPlan>();
     ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, cold.get()));
     PhaseOptimizationResult opt;
-    ASSERT_TRUE(
-        optimize_sampled_phase(phase, clusters, cold, costs, nullptr, 0, std::chrono::steady_clock::now(), &opt)
-    );
+    ASSERT_TRUE(optimize_sampled_phase(phase, clusters, cold, costs, {}, 0, std::chrono::steady_clock::now(), &opt));
     const auto split_replay = evaluate_static_calendar(phase.tasks, clusters, split, costs);
     const auto selected = evaluate_static_calendar(phase.tasks, clusters, *opt.selected, costs);
     ASSERT_TRUE(split_replay && selected);
@@ -1347,7 +1343,7 @@ TEST(CalendarPhases, CrossPhaseScoringRespectsSynchronizedMixCandidatePolicy) {
         training.cluster_count = clusters;
         ASSERT_TRUE(training.copy_outer_graph(outer, {}, graph, phases));
         std::vector<std::vector<CalendarTiming>> timings(2);
-        std::vector<const void *> timing_ptrs;
+        std::vector<CalendarTimingView> timings_by_slot;
         const std::array<const std::vector<CalendarRowCost> *, 2> slot_costs{&phase0_costs, &phase2_costs};
         for (size_t s = 0; s < 2; ++s) {
             const auto &phase = phases[training.ordinary_phase_indices[s]];
@@ -1360,17 +1356,11 @@ TEST(CalendarPhases, CrossPhaseScoringRespectsSynchronizedMixCandidatePolicy) {
                 timings[s][i].end = timings[s][i].start + (*slot_costs[s])[row].occupancy_cycles;
             }
             training.baselines.push_back(std::move(baseline));
-            timing_ptrs.push_back(timings[s].data());
+            timings_by_slot.push_back({timings[s].data(), timings[s].size()});
         }
-        HostApiOps ops{};
-        ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-            std::memcpy(dest, src, bytes);
-            return 0;
-        };
-        const HostApi api(nullptr, 0, 0, &ops);
         training.training_token = cache->next_training_token++;
         cache->outer_training[training.outer_hash].token = training.training_token;
-        training.finish(api, timing_ptrs);
+        training.finish(timings_by_slot);
 
         ASSERT_EQ(cache->outer_calendars.size(), 1U);
         const auto &published = cache->outer_calendars.at(0x5150ULL).plan;
@@ -1388,13 +1378,6 @@ TEST(CalendarPhases, CrossPhaseFinalReevaluationRequiresStrictPublishableImprove
     const int32_t offsets[] = {0, 0};
     const int32_t unused[] = {0};
     ASSERT_EQ(build_graph_template(shapes, 1, offsets, unused, 0, 3, &body).status, TemplateStatus::OK);
-
-    HostApiOps ops{};
-    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-        std::memcpy(dest, src, bytes);
-        return 0;
-    };
-    const HostApi api(nullptr, 0, 0, &ops);
 
     // Phase 2 holds five independent Cube tasks (20k, 30k, 20k, 30k, 20k) whose cold
     // round-robin placement balances at 60k across two Cube lanes, while LPT screening
@@ -1452,7 +1435,7 @@ TEST(CalendarPhases, CrossPhaseFinalReevaluationRequiresStrictPublishableImprove
             );
             PhaseOptimizationResult opt;
             ASSERT_TRUE(optimize_sampled_phase(
-                phases[slots[s]], clusters, baseline, *slot_costs[s], nullptr, 0x5200ULL + s,
+                phases[slots[s]], clusters, baseline, *slot_costs[s], {}, 0x5200ULL + s,
                 std::chrono::steady_clock::now(), &opt
             ));
             initial_plans[s] = std::move(opt.selected);
@@ -1473,7 +1456,7 @@ TEST(CalendarPhases, CrossPhaseFinalReevaluationRequiresStrictPublishableImprove
         training.cluster_count = clusters;
         ASSERT_TRUE(training.copy_outer_graph(outer, {}, graph, phases));
         std::vector<std::vector<CalendarTiming>> timings(2);
-        std::vector<const void *> timing_ptrs;
+        std::vector<CalendarTimingView> timings_by_slot;
         for (size_t s = 0; s < 2; ++s) {
             const auto &phase = phases[training.ordinary_phase_indices[s]];
             auto baseline = std::make_shared<CalendarPlan>();
@@ -1485,11 +1468,11 @@ TEST(CalendarPhases, CrossPhaseFinalReevaluationRequiresStrictPublishableImprove
                 timings[s][i].end = timings[s][i].start + (*slot_costs[s])[row].occupancy_cycles;
             }
             training.baselines.push_back(std::move(baseline));
-            timing_ptrs.push_back(timings[s].data());
+            timings_by_slot.push_back({timings[s].data(), timings[s].size()});
         }
         training.training_token = cache->next_training_token++;
         cache->outer_training[training.outer_hash].token = training.training_token;
-        training.finish(api, timing_ptrs);
+        training.finish(timings_by_slot);
 
         ASSERT_EQ(cache->outer_calendars.size(), 1U);
         const auto &published = cache->outer_calendars.at(training.outer_hash).plan;
@@ -4341,7 +4324,7 @@ TEST(CalendarPhases, OuterCalendarTrainingPublishesCompletePhaseSkeletonWith129O
     training.cluster_count = 1;
     ASSERT_TRUE(training.copy_outer_graph(outer, {}, graph_plan, phases));
     std::vector<std::vector<CalendarTiming>> timings(ordinary_count, std::vector<CalendarTiming>(1));
-    std::vector<const void *> timing_ptrs;
+    std::vector<CalendarTimingView> timings_by_slot;
     for (size_t s = 0; s < ordinary_count; ++s) {
         auto plan = std::make_shared<CalendarPlan>();
         ASSERT_TRUE(build_static_calendar(
@@ -4350,18 +4333,12 @@ TEST(CalendarPhases, OuterCalendarTrainingPublishesCompletePhaseSkeletonWith129O
         training.baselines.push_back(std::move(plan));
         timings[s][0].start = 100;
         timings[s][0].end = 200;
-        timing_ptrs.push_back(timings[s].data());
+        timings_by_slot.push_back({timings[s].data(), timings[s].size()});
     }
 
-    HostApiOps ops{};
-    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-        std::memcpy(dest, src, bytes);
-        return 0;
-    };
-    const HostApi api(nullptr, 0, 0, &ops);
     training.training_token = cache->next_training_token++;
     cache->outer_training[training.outer_hash].token = training.training_token;
-    training.finish(api, timing_ptrs);
+    training.finish(timings_by_slot);
 
     ASSERT_EQ(cache->outer_calendars.size(), 1U);
     const auto &published = cache->outer_calendars.at(0x1234ULL).plan;
@@ -5700,6 +5677,7 @@ struct WireGraphRig {
     PercounterLayout layout{};
     uint64_t calendar_offset{0}, total_bytes{0};
     std::vector<uint8_t> storage;
+    std::vector<CalendarSampleHeader> sample_storage;
     std::vector<uint32_t> notify_words;
     uint8_t *raw_control{nullptr};
     PercounterControl *control{nullptr};
@@ -5732,6 +5710,10 @@ inline void init_wire_graph_rig(
     rig.control->graph_invocations_offset = rig.layout.graph_invocations_offset;
     rig.control->graph_prepare_offset = rig.layout.graph_prepare_offset;
     rig.control->calendar_offset = rig.calendar_offset;
+    if (header.sample_bytes) {
+        rig.sample_storage.resize(header.sample_bytes / sizeof(CalendarSampleHeader));
+        rig.control->calendar_sample_base = reinterpret_cast<uint64_t>(rig.sample_storage.data());
+    }
     rig.control->image_bytes = rig.total_bytes;
     alignas(ChipTaskStorage) static uint64_t dummy_storage = 0;
     static uint64_t dummy_callable = 0x1000;
@@ -6093,9 +6075,9 @@ TEST(CalendarPhases, SampledLaneRefinementMovesIndependentBlocksBeforeConsumer) 
         }
     }
     SampledLaneRefinement refined;
-    ASSERT_TRUE(
-        refine_sampled_vector_lanes(phase, clusters, plan, costs, plan, measured, calendar_event_costs, refined)
-    );
+    ASSERT_TRUE(refine_sampled_vector_lanes(
+        phase, clusters, plan, costs, plan, {measured.data(), measured.size()}, calendar_event_costs, refined
+    ));
     EXPECT_EQ(refined.moved, clusters);
     EXPECT_LT(refined.selected_cycles, refined.baseline_cycles);
     ASSERT_TRUE(calendar_detail::validate_calendar_layout(phase.tasks, clusters, shape, refined.plan));
@@ -6121,9 +6103,9 @@ TEST(CalendarPhases, SampledLaneRefinementMovesIndependentBlocksBeforeConsumer) 
         costs[plan.logical_row_by_packed[row]].occupancy_cycles = measured[row].end - measured[row].start;
     }
     SampledLaneRefinement slack;
-    EXPECT_FALSE(
-        refine_sampled_vector_lanes(phase, clusters, plan, costs, plan, measured, calendar_event_costs, slack)
-    );
+    EXPECT_FALSE(refine_sampled_vector_lanes(
+        phase, clusters, plan, costs, plan, {measured.data(), measured.size()}, calendar_event_costs, slack
+    ));
 
     for (uint32_t row = 0; row < measured.size(); ++row) {
         if (percounter_order_task_id(plan.rows[row].entry) == 1) {
@@ -6132,9 +6114,9 @@ TEST(CalendarPhases, SampledLaneRefinementMovesIndependentBlocksBeforeConsumer) 
         }
     }
     SampledLaneRefinement equal;
-    EXPECT_FALSE(
-        refine_sampled_vector_lanes(phase, clusters, plan, costs, plan, measured, calendar_event_costs, equal)
-    );
+    EXPECT_FALSE(refine_sampled_vector_lanes(
+        phase, clusters, plan, costs, plan, {measured.data(), measured.size()}, calendar_event_costs, equal
+    ));
 }
 
 TEST(CalendarPhases, OptimizeSampledPhaseRejectsOffsetOnlyVectorRefinementAndRanksProposals) {
@@ -6163,14 +6145,16 @@ TEST(CalendarPhases, OptimizeSampledPhaseRejectsOffsetOnlyVectorRefinementAndRan
         }
         SampledLaneRefinement direct;
         ASSERT_TRUE(refine_sampled_vector_lanes(
-            phase, clusters, *baseline, costs, *baseline, measured, calendar_event_costs, direct
+            phase, clusters, *baseline, costs, *baseline, {measured.data(), measured.size()}, calendar_event_costs,
+            direct
         ));
         EXPECT_EQ(direct.moved, clusters);
         EXPECT_LT(direct.selected_cycles, direct.baseline_cycles);
 
         PhaseOptimizationResult opt;
         ASSERT_TRUE(optimize_sampled_phase(
-            phase, clusters, baseline, costs, &measured, 0x5301ULL, std::chrono::steady_clock::now(), &opt
+            phase, clusters, baseline, costs, {measured.data(), measured.size()}, 0x5301ULL,
+            std::chrono::steady_clock::now(), &opt
         ));
         EXPECT_EQ(opt.selected, baseline);
         EXPECT_STREQ(opt.selected_variant, "cold");
@@ -6288,7 +6272,8 @@ TEST(CalendarPhases, OptimizeSampledPhaseRejectsOffsetOnlyVectorRefinementAndRan
         }
         SampledLaneRefinement refined;
         ASSERT_TRUE(refine_sampled_vector_lanes(
-            multi_phase, clusters, base_plan, costs, base_plan, measured, calendar_event_costs, refined
+            multi_phase, clusters, base_plan, costs, base_plan, {measured.data(), measured.size()},
+            calendar_event_costs, refined
         ));
         if (high_gain_last) {
             EXPECT_LT(refined.selected_cycles, refined.baseline_cycles);

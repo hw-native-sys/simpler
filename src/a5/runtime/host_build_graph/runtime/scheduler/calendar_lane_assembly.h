@@ -53,8 +53,7 @@ inline bool calendar_lane_range(
     if (slice.first > span.row_count || slice.count > span.row_count - slice.first ||
         span.rows_offset < sizeof(header) ||
         !calendar_span<CalendarExecutionRow>(span.rows_offset, span.row_count, header.source_bytes) ||
-        (span.sample_offset &&
-         !calendar_span<CalendarTiming>(span.sample_offset, span.row_count, header.source_bytes)) ||
+        (span.sample_offset && !calendar_sample_span(span.sample_offset, span.row_count, header.sample_bytes)) ||
         (span.pmu_offset && !calendar_span<CalendarPmuCell>(span.pmu_offset, span.row_count, header.source_bytes)))
         return false;
     range.rows_offset = span.rows_offset + slice.first * sizeof(CalendarExecutionRow);

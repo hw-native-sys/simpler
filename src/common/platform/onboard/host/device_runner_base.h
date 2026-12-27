@@ -92,6 +92,7 @@
 #include "host/kernel_entry_validation.h"
 #include "host/kernel_execution_state.h"
 #include "host/memory_allocator.h"
+#include "calendar_sample_service.h"
 #include "host/reported_pool.h"
 #include "host/auto_admission.h"
 #include "host/run_resource_cost.h"
@@ -344,6 +345,7 @@ public:
 
     // Publish capacities only after successful initialization.
     void complete_program_init(WorkerLayoutPtr layout) {
+        calendar_samples_.reopen();
         worker_layout_ = std::move(layout);
         program_initialized_ = true;
     }
@@ -653,6 +655,10 @@ public:
         SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner = nullptr
     );
     void submit_calendar_feedback(std::function<void()> feedback);
+    int reserve_calendar_sample(uint32_t slot, size_t bytes, void **device, std::shared_ptr<void> &owner);
+    void submit_calendar_sample(std::shared_ptr<void> owner, std::function<void(const void *)> train) {
+        calendar_samples_.submit(std::move(owner), std::move(train));
+    }
     virtual int
     acquire_scheduler_notifications(uint32_t, SchedulerNotificationPurpose, size_t, SchedulerDoneNotifications *) {
         return -1;
@@ -1552,6 +1558,11 @@ public:
         bool ready() const { return aicpu != nullptr && aicore != nullptr; }
     };
 
+    struct SampleRegion {
+        void *base{};
+        size_t bytes{};
+        size_t device_capacity{};
+    };
     struct PreparedExecution {
         PreparedExecution(
             const NativeRunIdentity &identity_in, Runtime &runtime_in, const CallConfig &config_in,
@@ -1586,6 +1597,7 @@ public:
             gate_swimlane_admitted(other.gate_swimlane_admitted),
             gate_swimlane_withdrawn(other.gate_swimlane_withdrawn),
             prepared_use(std::move(other.prepared_use)),
+            sample(std::exchange(other.sample, SampleRegion{})),
             urma_report_source(std::exchange(other.urma_report_source, 0)),
             urma_report_target(std::exchange(other.urma_report_target, nullptr)),
             streams(std::exchange(other.streams, RunStreams{})),
@@ -1649,6 +1661,7 @@ public:
         bool gate_swimlane_admitted{false};
         bool gate_swimlane_withdrawn{false};
         std::shared_ptr<PreparedRunUse> prepared_use;
+        SampleRegion sample;
         uint64_t urma_report_source{0};
         void *urma_report_target{nullptr};
         // Bound before publication under the execution claim, unchanged through
@@ -2266,6 +2279,7 @@ protected:
     // A failed device bind can still leave a process-level SDK reference.
     virtual int finalize_unbound() { return 0; }
     void begin_fatal_close() {
+        calendar_samples_.stop_for_device_failure();
         if (!terminal_close_generation_.has_value()) terminal_close_generation_ = device_health_.generation();
     }
     void stop_shared_collectors_for_device_failure();
@@ -3226,6 +3240,7 @@ protected:
     struct SchedulerBindStorage {
         SchedulerBindRegion execution;
         SchedulerBindRegion profiling;
+        SampleRegion sample;
     };
     RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     struct HostTransferStagingSlot {
@@ -3240,6 +3255,7 @@ protected:
     // Admission precedes slot selection. Each pending call leases one distinct block.
     std::vector<std::shared_ptr<AlignedImageStorage>> program_input_storage_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
+    CalendarSampleService calendar_samples_;
     std::mutex calendar_feedback_mutex_;
     std::future<void> calendar_feedback_;
     bool can_start_calendar_feedback_locked() const;

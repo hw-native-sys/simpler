@@ -36,13 +36,28 @@ pytestmark = [
 
 def _check_stored_plan(events, read_rc, text):
     kinds = [kind for kind, _, _ in events]
-    if read_rc == 0:
+    if read_rc == 0 and "sample readback drain failed" not in text:
         assert kinds == ["MISS", "REUSE", "STORE", "HIT"], events
     else:
-        assert f"sample completion readback failed: {read_rc}" in text
+        assert f"sample readback failed: {read_rc}" in text or "sample readback drain failed" in text
         assert kinds.count("STORE") == 1 and kinds[-1] == "HIT", events
         assert "MISS" in kinds[2 : kinds.index("STORE")], events
     assert next(plan for kind, plan, _ in events if kind == "STORE") == events[-1][1]
+
+
+def _check_diagnostic_plan(run, other, cache_events, key):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if any(e[0] == "STORE" and e[2] != key for e in cache_events()):
+            break
+        run(other)
+        time.sleep(0.01)
+    else:
+        pytest.fail("diagnostic key never trained")
+    run(other)
+    seen = [e for e in cache_events() if e[2] != key]
+    published = [e for e in seen if e[0] == "STORE"]
+    assert len(published) == 1 and seen[-1] == ("HIT", *published[0][1:]), seen
 
 
 def _check(device, output, mode):
@@ -50,6 +65,9 @@ def _check(device, output, mode):
     import torch_npu  # noqa: F401, PLC0415
     from simpler import WorkerSpec, task_interface  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
+
+    from simpler_setup.tools.dfx_output import single_execution_directory  # noqa: PLC0415
+    from simpler_setup.tools.swimlane_converter import read_perf_data  # noqa: PLC0415
 
     example = runpy.run_path(str(_EXAMPLE))
 
@@ -107,12 +125,12 @@ def _check(device, output, mode):
                 config.enable_chip_swimlane = 2
                 config.output_prefix = str(output.parent / "diagnostic")
                 run(other, config)
-                # Observe STORE while the first key's background read is still held.
+                # DFX is delivered while the reader is blocked on the first sample.
                 seen = [e for e in cache_events() if e[2] != key]
-                assert [e[0] for e in seen] == ["MISS", "STORE"], seen
-                run(other)
-                hits = [e for e in cache_events() if e[0] == "HIT"]
-                assert hits == [("HIT", seen[1][1], seen[1][2])], hits
+                assert [e[0] for e in seen] == ["MISS"], seen
+                execution = single_execution_directory(output.parent / "diagnostic")
+                data = read_perf_data(execution / "chip_swimlane_records.json")
+                assert data["chip_swimlane_level"] == 2 and data["tasks"]
 
             def release_completion_read(token):
                 os.write(release, token)
@@ -140,11 +158,13 @@ def _check(device, output, mode):
             while time.monotonic() < deadline:
                 if any(e[0] == "STORE" and e[2] == key for e in cache_events()):
                     break
-                if read_rc != 0:
+                if read_rc != 0 or (mode == "global-capture" and "sample readback drain failed" in logger.read_text()):
                     run()
                 time.sleep(0.01)
             else:
                 pytest.fail("cold sample was not stored after the second retirement")
+            if mode == "diagnostic":
+                _check_diagnostic_plan(run, other, cache_events, key)
             run()
             assert task_interface._flush_host_log()
             text = logger.read_text()

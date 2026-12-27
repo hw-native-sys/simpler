@@ -50,6 +50,18 @@
 
 static AicpuExecutor g_aicpu_executor;
 
+static bool arm_calendar_sample(simpler::percounter::PercounterControl *control) {
+    using namespace simpler::percounter;
+    const auto base = control->calendar_sample_base;
+    if (!base) return true;
+    if (calendar_capacity(control) < sizeof(CalendarHeader)) return false;
+    const auto *header = calendar_header_at(control);
+    cache_invalidate_range(header, sizeof(*header));
+    if (!calendar_sample_region(base, header->sample_bytes)) return false;
+    aicpu_arm_success_flag(&reinterpret_cast<CalendarSampleHeader *>(base)->complete);
+    return true;
+}
+
 extern "C" __attribute__((visibility("default"))) void aicpu_reset_execution_entry() {
     g_aicpu_executor.aicore_lifecycle_.begin_native_entry_reset();
     g_aicpu_executor.reset_entry_state();
@@ -356,13 +368,12 @@ void AicpuExecutor::prepare_calendar_launch(Runtime *runtime, bool at_entry) {
         if (!control->argument_base_field || control->args_dump_offset) return;
     }
     if (control->packet_counter_inputs != 0) counter_init_.store(CounterInit::Pending, std::memory_order_release);
-    if (control->calendar_sample_armed) aicpu_arm_success_flag(&control->calendar_sample_complete);
     if (valid_calendar_graph_prepare_region(control)) {
         auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
         clear_calendar_graph_prepare_error(*prepare);
     }
     int32_t early_state = kEarlyNone;
-    if (!bind_packet_arguments(runtime, control)) {
+    if (!arm_calendar_sample(control) || !bind_packet_arguments(runtime, control)) {
         init_failed_.store(true, std::memory_order_release);
         early_state = kEarlyInvalid;
     } else if (control->graph_invocation_count != 0 && control->args_dump_offset == 0) {

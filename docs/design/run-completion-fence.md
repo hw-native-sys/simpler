@@ -282,10 +282,13 @@ A growing buffer can fit the pinned memory budget on its own even when the
 old and new buffers cannot coexist. A cached output can also leave too little
 space for a later run's execution gate, URMA drain report or launch metadata.
 If one of these required allocations or the output reservation runs out of
-pinned memory, the runner reclaims idle transfer buffers. An input checkout
-or an outstanding DMA reference protects its buffer. The runner retries only
-the failed allocation, once, if it freed storage. It never repeats preparation,
-queue acquisition or stream submission to recover memory.
+pinned memory, the runner reclaims idle transfer buffers and unused pinned
+Calendar snapshots. A snapshot remains leased from reservation through
+readback and training, including any unconfirmed stream drain. The runner
+can reclaim a snapshot left idle by a failed device allocation. An input
+checkout or outstanding DMA reference also protects its buffer. If the
+runner freed storage, it retries only the failed allocation, once. It never
+repeats preparation, queue acquisition or stream submission to recover memory.
 
 A required allocation that still fails stops preparation. For an output
 reservation that still lacks space, the runner selects direct D2H before

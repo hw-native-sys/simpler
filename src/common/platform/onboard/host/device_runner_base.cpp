@@ -1714,6 +1714,19 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     return -1;
 }
 
+int DeviceRunnerBase::reserve_calendar_sample(
+    uint32_t slot, size_t bytes, void **device, std::shared_ptr<void> &owner
+) {
+    if (!can_accept_run() || slot >= scheduler_state_storage_.size()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    size_t device_capacity{};
+    const int rc = calendar_samples_.reserve(
+        bytes, device, device_capacity, owner, mem_alloc_, scheduler_state_storage_.size(),
+        timeout_config_.stream_sync_timeout_ms
+    );
+    if (rc == 0) scheduler_state_storage_[slot].sample = {*device, bytes, device_capacity};
+    return rc;
+}
+
 bool DeviceRunnerBase::can_start_calendar_feedback_locked() const {
     return can_accept_run() && (!calendar_feedback_.valid() ||
                                 calendar_feedback_.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
@@ -1861,7 +1874,7 @@ int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
         if (!slot.checked_out || slot.checked_out->load(std::memory_order_acquire)) continue;
         if (int rc = reclaim(slot.storage); rc != 0) return rc;
     }
-    return 0;
+    return calendar_samples_.reclaim_idle_host(reclaimed);
 }
 
 int DeviceRunnerBase::allocate_required_pinned_host(void **ptr, size_t bytes, int (*allocate)(void **, size_t)) {
@@ -2662,6 +2675,7 @@ void DeviceRunnerBase::stop_shared_collectors_for_device_failure() {
 }
 
 void DeviceRunnerBase::abandon_shared_collectors_after_device_reset() {
+    calendar_samples_.abandon();
     chip_swimlane_collector_.abandon_after_device_reset();
     dump_collector_.abandon_after_device_reset();
     pmu_collector_.abandon_after_device_reset();
@@ -4042,7 +4056,12 @@ int DeviceRunnerBase::launch_aicpu_payload(
     return load_aicpu_op_.LaunchBuiltInOp(stream, args, args_size, aicpu_num, kernel_name, relocations);
 }
 
-int DeviceRunnerBase::finalize_common() { return finalize_common_impl(false); }
+int DeviceRunnerBase::finalize_common() {
+    // The arch has attached the closing thread. Propagate failures through
+    // its normal retry or fatal-reset policy before sweeping the allocator.
+    const int rc = calendar_samples_.close();
+    return rc != 0 ? rc : finalize_common_impl(false);
+}
 
 int DeviceRunnerBase::abandon_common_after_device_failure() { return finalize_common_impl(true); }
 
@@ -5195,6 +5214,13 @@ int DeviceRunnerBase::queue_run_entry(
 ) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
         int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
+        if (rc == 0 && prepared.sample.base != nullptr) {
+            // A launch that never reaches the AICPU must not inherit a successful sample.
+            sink.mark_submitted();
+            rc = aclrtMemsetAsync(
+                prepared.sample.base, prepared.sample.bytes, 0, prepared.sample.bytes, prepared.streams.aicpu
+            );
+        }
         if (rc == 0 && after_publish) rc = after_publish();
         return rc;
     });
@@ -5256,10 +5282,12 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     cost.image_bytes = arena_banks_[banks.image]->runtime_pool->arena.total_size();
     cost.shared_memory_bytes = arena_banks_[banks.sm]->gm_sm->arena.total_size();
     auto &scheduler_storage = scheduler_state_storage_[slot];
+    prepared.sample = std::exchange(scheduler_storage.sample, SampleRegion{});
     auto &scheduler = scheduler_storage.execution.device;
     auto &scheduler_profile = scheduler_storage.profiling.device;
     if (scheduler) cost.scheduler_bytes = scheduler->device_capacity();
-    if (scheduler_profile) cost.reported_bytes = scheduler_profile->device_capacity();
+    cost.reported_bytes = prepared.sample.device_capacity;
+    if (scheduler_profile) cost.reported_bytes += scheduler_profile->device_capacity();
     {
         std::lock_guard<std::mutex> result_lock(run_result_mu_);
         if (prepared.kernel_args.run_result) cost.reported_bytes += prepared.kernel_args.run_result->lease.bytes();
@@ -5658,6 +5686,7 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
     {
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
         if (slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        scheduler_state_storage_[slot].sample = {};
         scheduler_state_storage_[slot].execution.device.reset();
         scheduler_state_storage_[slot].profiling.device.reset();
         auto &current = submission_storage_[slot];
