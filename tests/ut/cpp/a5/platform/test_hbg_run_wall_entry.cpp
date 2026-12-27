@@ -41,12 +41,19 @@ extern "C" int __wrap_sched_getcpu() {
     return cpu;
 }
 
-uint64_t get_sys_cnt_aicpu() { return clock_reads++ == 0 ? kWindows[cpu].start_cycle : kWindows[cpu].end_cycle; }
+uint64_t get_sys_cnt_aicpu() {
+    ++clock_reads;
+    if (clock_reads == 1) return kWindows[cpu].start_cycle;
+    if (cpu == kAllowedCpu && clock_reads == 2) return 160;
+    if (cpu == kAllowedCpu && clock_reads == 3) return 240;
+    return kWindows[cpu].end_cycle;
+}
 
 extern "C" void aicpu_reset_execution_entry() {}
 extern "C" int aicpu_execute(Runtime *) {
     ++executions;
     EXPECT_EQ(cpu, kAllowedCpu);
+    EXPECT_EQ(clock_reads, 2);
     EXPECT_EQ(platform_aicpu_affinity_thread_idx(), 0);
     aicpu_phase_set_window(AicpuPhase::SchedWindow, 175, 225);
     EXPECT_TRUE(aicpu_accept_runtime_terminal({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0));
@@ -80,6 +87,7 @@ TEST(A5RunWallEntry, FilteredCallbacksDefineBothEndsOfTheLaunch) {
             while (arrivals.load(std::memory_order_acquire) != i)
                 std::this_thread::yield();
             EXPECT_EQ(simpler_aicpu_exec_abi2(packet), 0);
+            EXPECT_EQ(clock_reads, cpu == kAllowedCpu ? 4 : 2);
         });
     }
     for (auto &worker : workers)
@@ -99,5 +107,9 @@ TEST(A5RunWallEntry, FilteredCallbacksDefineBothEndsOfTheLaunch) {
     reduce_aicpu_phase_windows(buffer.phases, threads, start, span);
     EXPECT_EQ(start[wall], 100u);
     EXPECT_EQ(span[wall], 200u);
+    constexpr int executor = static_cast<int>(AicpuPhase::Executor);
+    EXPECT_EQ(buffer.phases[executor].start_cycle, 160u);
+    EXPECT_EQ(buffer.phases[executor].end_cycle, 240u);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + executor].start_cycle, kPhaseUnset);
     EXPECT_EQ(span[static_cast<int>(AicpuPhase::SchedWindow)], 50u);
 }

@@ -20,6 +20,7 @@ first entry and after the last return lies outside this window.
 | Phase | Window |
 | ----- | ------ |
 | `RunWall` | AICPU callback window (`device_wall`, phase 0) |
+| `Executor` | Internal onboard window from the first call to `aicpu_execute` through the last return |
 | `Preamble` | executor init + wait-for-init before orchestration |
 | `SoLoad` | orchestration-SO `dlopen` (real cost only on a first/changed callable; ~0 when cached) |
 | `GraphBuild` | `orchestrate()` — submit tasks (the scheduler dispatches concurrently). **A container** for the two prep sub-phases below plus the `OrchWindow`/`SchedWindow` work. |
@@ -44,12 +45,32 @@ summary` (loops, tasks_scheduled) device-log lines are gated behind
 `SIMPLER_ORCH_PROFILING` / `SIMPLER_SCHED_PROFILING` (default off) as an opt-in
 deep-dive — see [l2-timing.md](l2-timing.md).
 
+### Entry and exit
+
+These spans apply to HBG and TMR on A2/A3 and A5, and to HBG on A6.
+With device timing enabled, each execution role records an internal
+`AicpuPhase::Executor` window. The host takes the earliest call and latest
+return across roles and derives two [child spans](host-trace.md#span-tree)
+from the same run's `RunWall`.
+
+* `entry` = first call to `aicpu_execute` − first Simpler AICPU callback entry.
+* `exit` = last pre-return timestamp across all callbacks − last return from `aicpu_execute`.
+
+The executor window must lie inside `RunWall`. The host emits only positive
+durations. `entry` starts at `ts=0` and `exit` ends at the end of `RunWall`.
+Simulation and older traces lack these boundaries, so neither span can be inferred.
+TMR's `Preamble` measures initialization inside `aicpu_execute`, after `entry`.
+Overlapping subphases such as `orch` and `sched` must be counted only once.
+
 ### Buffer layout & flow
 
 * Host allocates one fixed buffer with layout `DevicePhaseBufferHeader |
-  AicpuPhaseRecord[] | TaskTimingRecord[]`. The 32-byte header precedes nine
+  AicpuPhaseRecord[] | TaskTimingRecord[]`. The 32-byte header precedes ten
   phase records and sixteen task timing records per launch thread. This
-  totals 2,432 bytes on A2/A3 and 5,632 bytes on A5 and A6.
+  totals 2,528 bytes on A2/A3 and 5,856 bytes on A5 and A6. The additional
+  `Executor` record changes the row stride and task timing offset. Rebuild
+  and deploy the Host, AICPU and AICore binaries together, including custom
+  runtime binaries.
 * On A5, a single AICPU entry callback resets the whole buffer on each
   invocation, including each replay. Each callback saves its entry timestamp
   locally. The gate publishes the reset before callbacks write their records.
@@ -57,9 +78,7 @@ deep-dive — see [l2-timing.md](l2-timing.md).
   The callback echoes the allocation's generation into the header. Host
   readback requires a complete submission and a matching generation, so a
   skipped entry cannot contribute a previous invocation's timestamps.
-  Rebuild and deploy the A5 Host, AICPU and AICore binaries together,
-  including any custom runtime binaries. A generation check detects stale
-  timing data. It cannot verify that the executor implements the reset.
+  The generation check cannot verify that the executor implements the reset.
 * A2/A3 and A6 queue the reset with launch metadata on the AICPU stream before
   the entry fork. The slot retains the pinned source until completion or
   quarantine. Simulation resets its host mirror directly.
@@ -88,10 +107,9 @@ deep-dive — see [l2-timing.md](l2-timing.md).
 * After completion, `DeviceRunnerBase::read_device_wall_ns` checks the phase
   generation, reduces each phase across its records as `max(end) - min(start)`,
   and reads task timings only if the header marks the tail in use.
-  It caches per-phase ns
-  (`last_device_phase_ns`), and emits each non-zero phase as a `clk=dev`
-  `[STRACE]` marker nested under `chip.run.runner_run.device_wall`
-  (see [host-trace.md](host-trace.md)).
+  The host caches per-phase ns (`last_device_phase_ns`) and emits
+  [device markers](host-trace.md#span-tree) with `clk=dev`. The internal
+  `Executor` window has no separate marker.
 
 ### Gating device-domain markers
 
@@ -119,7 +137,7 @@ the structure, not the bare durations:
 ```text
 device_wall (RunWall)                 ── time flows top → bottom (sequential) ──
 │
-├─ callback entry and affinity gate
+├─ entry                                 callback entry and affinity gate
 ├─ preamble                              executor init + wait-for-init
 │
 ├─ graph_build  (CONTAINER):
@@ -134,7 +152,7 @@ device_wall (RunWall)                 ── time flows top → bottom (sequenti
 │              (finishes first)                 (outlasts orch)
 │
 ├─ post_orch                             last-thread teardown (deinit), after sched
-└─ completion cleanup and callback return
+└─ exit                                  completion cleanup through the final timestamp
 ```
 
 The vertical axis is time: `preamble → graph_build → post_orch` are **sequential**

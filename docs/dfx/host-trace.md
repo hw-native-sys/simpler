@@ -211,6 +211,8 @@ execution can overlap preparation of another invocation.
 | `chip.run.launch` | Host work to launch the prepared execution. |
 | `chip.run.runner_run` | Elapsed runner lifetime from submission through drain. Its parent on the logical Host Call track is `chip.run`. |
 | `chip.run.runner_run.device_wall` | AICPU RunWall, measured in device time. |
+| `chip.run.runner_run.device_wall.entry` | First Simpler AICPU callback entry to the first call to `aicpu_execute`. |
+| `chip.run.runner_run.device_wall.exit` | Last return from `aicpu_execute` to the last pre-return timestamp across all callbacks. |
 | `chip.run.runner_run.aicore_wall` | A5 HBG AICore work window measured in device time. |
 | `chip.run.retire_execution`, `chip.run.finalize` | Onboard retirement after successful completion observation and native result finalization. Paths vary with the caller. |
 
@@ -234,6 +236,8 @@ run uses a private snapshot, the upload and wait occur **after**
 
 Both runtimes support the optional `device_wall` span. Onboard it covers all
 Simpler AICPU callbacks, including those filtered out at entry. Its
+[entry and exit](device-phases.md#entry-and-exit) spans are available
+on hardware when device timing yields valid, positive intervals. The
 `.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}`
 children are TMR-only; HBG orchestration runs on the host and stamps none of
 those phases. All emitted device spans are tagged `clk=dev`.

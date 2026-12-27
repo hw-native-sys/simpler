@@ -135,14 +135,18 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
     // resolve their per-thread slot via platform_aicpu_affinity_thread_idx()
     // (no C++ thread_local — see docs/dynamic-linking.md). Idempotent across the
     // concurrent exec threads (same base).
-    set_platform_phase_base(k_args->device_wall_data_base);
+    const uint64_t wall_base = k_args->device_wall_data_base;
+    set_platform_phase_base(wall_base);
     // This thread's own view of the launch package, published under its gate
     // survivor index so no other thread writes the slot and no other thread's
     // arguments are borrowed. Base and offset stay separate: the runtime forms
     // the payload address only after checking both against its descriptor.
-    set_platform_entry_args(platform_aicpu_affinity_thread_idx(), entry_args);
+    const int32_t role = platform_aicpu_affinity_thread_idx();
+    set_platform_entry_args(role, entry_args);
 
-    int rc = aicpu_execute(runtime);
+    const int rc = aicpu_time_executor(wall_base, role, [runtime] {
+        return aicpu_execute(runtime);
+    });
     if (rc != 0) {
         LOG_ERROR("simpler_aicpu_exec: aicpu_execute failed with rc=%d", rc);
     }

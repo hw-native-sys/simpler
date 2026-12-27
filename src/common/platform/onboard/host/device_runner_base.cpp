@@ -6303,6 +6303,18 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::by
     if (run_wall_start != kPhaseUnset) {
         out.run_wall_start_cycles = run_wall_start;
         out.run_wall_end_cycles = run_wall_start + span_cycles[static_cast<int>(AicpuPhase::RunWall)];
+
+        // Reduce callbacks and execution roles independently. A per-thread
+        // difference would miss filtered callbacks at either end.
+        constexpr int executor = static_cast<int>(AicpuPhase::Executor);
+        const uint64_t last_return = start_cycles[executor] + span_cycles[executor];
+        if (span_cycles[executor] != 0 && start_cycles[executor] >= run_wall_start &&
+            last_return <= out.run_wall_end_cycles) {
+            out.entry_ns = out.phase_start_ns[executor];
+            // Convert the boundary relative to RunWall so rounding cannot
+            // invent an exit when the two end ticks are identical.
+            out.exit_ns = out.wall_ns - static_cast<uint64_t>(cycles_to_us(last_return - run_wall_start) * 1000.0);
+        }
     }
 
     // Only dispatched timing slots contribute to the phase timeline.

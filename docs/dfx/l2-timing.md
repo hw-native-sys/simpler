@@ -26,6 +26,9 @@ opt-in (`--enable-chip-swimlane`) and documented separately in
 Mixed Host/Device chip swimlanes that need a clock alignment log automatically
 enable device timing for that run. See [device marker settings](device-phases.md#gating-device-domain-markers).
 
+For both onboard runtimes, [`device_wall.entry` and `device_wall.exit`](device-phases.md#entry-and-exit)
+measure the parts of RunWall before the first `aicpu_execute` call and after its last return.
+
 For `tensormap_and_ringbuffer`, nested under `device_wall` are the AICPU
 orchestrator / scheduler sub-spans (`clk=dev`; captured on both onboard and
 sim):

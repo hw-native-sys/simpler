@@ -132,6 +132,55 @@ def test_elapsed_stack_keeps_host_bounds_and_chip_flow_endpoints():
     assert not trace["metadata"]["host_flows"]["omitted_edges"]
 
 
+def test_run_wall_boundaries_nest_on_the_device_stream_without_changing_the_gap():
+    spans = captured_spans()
+    wall = "chip.run.runner_run.device_wall"
+    spans += [
+        Span(200, 200, 7, "0", 3, wall + ".exit", 1992500, 7500, "clk=dev"),
+        Span(200, 200, 7, "0", 3, wall + ".entry", 0, 12345, "clk=dev"),
+        Span(200, 200, 7, "0", 3, wall + ".sched", 50000, 100000, "clk=dev"),
+    ]
+    trace = build_host_trace(spans, step_records=submit_records())
+    first, entry, exit_, second = [
+        e for e in trace["traceEvents"] if e.get("cat") in {"host_device_execution", "host_device_phase"}
+    ]
+    assert [entry["name"], exit_["name"]] == ["step685 / run7 AICPU Entry", "step685 / run7 AICPU Exit"]
+    assert entry["tid"] == first["tid"] == exit_["tid"] == second["tid"]
+    assert entry["args"]["hp"] == first["args"]["hi"] == exit_["args"]["hp"]
+    assert (entry["ts"], entry["dur"]) == (first["ts"], 12.345)
+    assert (exit_["ts"] + exit_["dur"], exit_["dur"]) == (first["ts"] + first["dur"], 7.5)
+    assert second["args"]["previous_device_gap_ns"] == 1000000
+    assert [s["name"] for s in trace["unalignedDeviceSpans"]] == [wall + ".sched"]
+
+
+def test_partial_run_wall_boundaries_stay_with_their_own_record():
+    wall = "chip.run.runner_run.device_wall"
+    spans = captured_spans() + [
+        Span(200, 200, 7, "0", 3, wall + ".entry", 0, 1000, "clk=dev"),
+        Span(200, 200, 7, "0", 3, wall + ".exit", 1999001, 1000, "clk=dev"),
+        Span(200, 200, 8, "1", 3, wall + ".entry", 0, 1000, "clk=dev"),
+    ]
+    trace = build_host_trace(spans)
+    [entry] = [e for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"]
+    assert entry["name"] == "run7 AICPU Entry"
+    assert [(s["inv"], s["name"]) for s in trace["unalignedDeviceSpans"]] == [(7, wall + ".exit"), (8, wall + ".entry")]
+
+
+def test_overlapping_edges_do_not_replace_the_measured_run_wall():
+    wall = "chip.run.runner_run.device_wall"
+    trace = build_host_trace(
+        captured_spans()
+        + [
+            Span(200, 200, 7, "0", 3, wall + ".entry", 0, 2000, "clk=dev"),
+            Span(200, 200, 7, "0", 3, wall + ".exit", 1000, 1999000, "clk=dev"),
+        ],
+        run_ids=[7],
+    )
+    assert not any(e.get("cat") == "host_device_phase" for e in trace["traceEvents"])
+    assert [e["dur"] for e in trace["traceEvents"] if e.get("cat") == "host_device_execution"] == [2000]
+    assert len(trace["unalignedDeviceSpans"]) == 2
+
+
 @pytest.mark.parametrize("missing", ["chip.run", "chip.run.runner_run", "chip.run.runner_run.device_wall"])
 def test_partial_capture_keeps_only_recorded_host_lifetimes(missing):
     spans = [s for s in captured_spans() if s.inv == 7 and s.name != missing]

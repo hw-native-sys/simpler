@@ -1463,6 +1463,15 @@ static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipelin
         } else {
             STRACE_DEV_SPAN_AT("chip.run.runner_run.device_wall", 0, static_cast<long long>(run_wall_ns), 2);
         }
+        if (timing.entry_ns != 0) {
+            STRACE_DEV_SPAN_AT("chip.run.runner_run.device_wall.entry", 0, static_cast<long long>(timing.entry_ns), 3);
+        }
+        if (timing.exit_ns != 0) {
+            STRACE_DEV_SPAN_AT(
+                "chip.run.runner_run.device_wall.exit", static_cast<long long>(run_wall_ns - timing.exit_ns),
+                static_cast<long long>(timing.exit_ns), 3
+            );
+        }
     }
     struct PhaseName {
         AicpuPhase phase;
@@ -1478,10 +1487,10 @@ static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipelin
         {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},
         {AicpuPhase::SchedWindow, "chip.run.runner_run.device_wall.sched"},
     };
-    // RunWall is emitted above as device_wall; every other phase is in the table.
+    // Executor supplies the two boundaries inside RunWall above.
     static_assert(
-        sizeof(kPhases) / sizeof(kPhases[0]) == NUM_AICPU_PHASES - 1,
-        "kPhases[] must list every AicpuPhase except RunWall — add the new phase here"
+        sizeof(kPhases) / sizeof(kPhases[0]) == NUM_AICPU_PHASES - 2,
+        "kPhases[] must list every AicpuPhase except RunWall and Executor"
     );
     for (const auto &p : kPhases) {
         const uint64_t ns = timing.phase_ns[static_cast<int>(p.phase)];

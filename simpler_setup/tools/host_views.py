@@ -56,6 +56,8 @@ LOG_LABELS = {
     "node.activate": "Activate",
     "chip.run": "Host call",
     "chip.run.runner_run": "Host runner",
+    "chip.run.runner_run.device_wall.entry": "AICPU Entry",
+    "chip.run.runner_run.device_wall.exit": "AICPU Exit",
     "chip.run.bind": "Native Prepare",
     "chip.run.stage_inputs": "Stage Inputs",
     "chip.run.prepare_execution": "Prepare Execution",
@@ -63,6 +65,7 @@ LOG_LABELS = {
 }
 STREAM_ROLES = {
     "host_device_execution": "AICPU Stream",
+    "host_device_phase": "AICPU Stream",
     "host_aicore_execution": "AICore Stream",
 }
 
