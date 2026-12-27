@@ -971,14 +971,15 @@ The program expresses cross-rank dependencies through its communication operatio
 
 ## `simpler.trace`
 
-Puts your own phases on the same host timeline the runtime's spans land on, on
-the same clock and in the same log. One producer, one span, one gate:
+Use the runtime Host clock and log to record application work and handoffs.
 
 | Name | Use |
 | ---- | --- |
-| `span(name, **attributes)` | A timed region, as a `with` block or a decorator. Emits even when the block raises, and does not swallow the exception. A marker is a span whose body does no work — there is no separate zero-duration call |
-| `producer(name)` | A `Producer` with the same `span` / `enabled`, for a library that wants its own name instead of the default `app` |
-| `enabled()` | Whether spans are being emitted right now — ask before building attributes that cost more than the span |
+| `span(name, **attributes)` | Measure a scope as a context manager or decorator. It emits on exit, including when the body raises. |
+| `instant(name, **attributes)` | Mark an observation on the calling thread. Connect two events with matching `flow_out` and `flow_in` IDs. |
+| `track(name, serial=False)` | Record independent lifetimes with `begin(name, token)` and `end(token)` in one process. Use `track.span()` for a scoped interval. |
+| `producer(name)` | Give a library its own namespace for the operations above. |
+| `enabled()` | Check whether the runtime is collecting Host records before constructing expensive attributes. |
 
 ```python
 from simpler import trace

@@ -1,34 +1,34 @@
 # Host runtime trace markers — `[STRACE]`
 
-`simpler_run()` spans several host-side stages (`bind`, `runner_run`,
-`validate`) plus, inside `runner_run`'s enqueue-through-drain lifetime, an
-on-NPU AICPU window. TMR subdivides that window into preamble / SO-load /
-graph-build / post-orch; HBG emits the whole device wall without those
-device-orchestrator phases. The two headline walls (`host_wall` / `device_wall`, see
-[l2-timing.md](l2-timing.md)) cannot show *where* the time goes.
+A Host Swimlane shows what each thread did, which child dispatches were
+in flight, and where AICPU and AICore execution fell on the same timeline.
+Follow a dispatch from the parent Scheduler to the child process and back.
+Use [Chip Swimlane](chip-swimlane-profiling.md) to examine individual kernels.
 
-`[STRACE]` markers are simpler's answer — host-side trace spans emitted to the
-log, analogous to Android atrace/systrace. A consumer (e.g. pypto-serving)
-reads the per-stage breakdown **from the log**, with **no code change** on its
-side and no API contract: `run()` returns `None`, so markers (not a return
-value) are the channel, and the log is the one sink the L3 parent and its L2
-children share.
+## Choose a collection level
 
-`[STRACE]` rides on the compile-time `SIMPLER_HOST_STRACE` macro (default on, in
-`src/common/task_interface/profiling_config.h` — separate from the
-`SIMPLER_DFX` gate on the device Orch/Sched markers) and is emitted at
-`LOG_TIMING` (the default threshold). Host spans are on by default. In a
-`SIMPLER_HOST_STRACE`-off build the RAII macros compile to nothing. In an
-enabled build, Host call sites also read the live process threshold before
-constructing span attributes; `WARN`, `ERROR`, and `NUL` therefore disable the
-instrumentation work as well as the output. Device logging still uses the
-initialization-time policy described in [logging.md](../logging.md).
+Set the environment before importing Simpler and set the [logging threshold](../logging.md)
+before creating workers. L0, L1 and L2 below describe Host trace detail.
+A worker's level in the hierarchy and its Chip Swimlane setting are independent.
 
-Ordinary runs leave device phase timing off. To include the device layer,
-set `SIMPLER_DEVICE_STRACE_ENABLE=1` before the run and keep Host timing
-enabled. A mixed swimlane capture that needs clock alignment requests device
-timing automatically. Without device timing, Perfetto still shows the recorded
-`Host call` and `Host runner` intervals.
+| Capture | Settings | Evidence |
+| ------- | -------- | -------- |
+| L0 baseline | Host log level `error`, device timing off | Measure elapsed time in the application with tracing disabled. |
+| L1 overview | Host `timing` (default), `SIMPLER_HOST_TRACE_LEVEL` unset | Major work and waits on the instrumented threads, dispatch lifetimes, call lifetimes, handoffs and selected instants. |
+| L2 detail | Host `timing`, `SIMPLER_HOST_TRACE_LEVEL=2` | The same L1 intervals with extra Scheduler phases, argument checks, address resolution, completion and cleanup detail where available. |
+
+For A5 Stream tracks add `SIMPLER_DEVICE_STRACE_ENABLE=1` to L1 or L2.
+Keep logs through clean shutdown to capture all four clock samples per card.
+A mixed swimlane capture requiring clock alignment also requests device
+timing. Without it, Host call and runner lifetimes still show elapsed time.
+A baseline without device timing cannot report the device counter gap.
+
+The compile-time gate is `SIMPLER_HOST_STRACE` in
+`src/common/task_interface/profiling_config.h`. When compiled in, Host
+records use the live TIMING gate. WARN, ERROR or NUL disable Host tracing
+even with `SIMPLER_HOST_TRACE_LEVEL=2`. Use the same input and driver
+boundaries across levels to measure collection overhead. [L2 timing](l2-timing.md)
+describes the per-invocation metrics.
 
 ## Where the records go
 
@@ -42,7 +42,7 @@ is bound, records stay on the console. An embedding that needs a persistent
 complete trace may explicitly call `_set_host_log_directory(path)` before the
 first output run; the automatic binder preserves an existing destination.
 
-After successful execution and validation of an HBG level-3/4 capture with Host
+After successful execution and validation of an HBG Chip Swimlane level-3/4 capture with Host
 recording armed and finished and an output prefix, native finalize
 flushes the executing process's log and exports a capture-local
 `host_clock_alignment.<pid>.log` beside the raw swimlane file, before completion
@@ -135,7 +135,7 @@ Every host log record starts with a `CLOCK_MONOTONIC` nanosecond timestamp:
 The Perfetto axis remains monotonic. Records tagged `clk=dev` use the separate
 device-clock domain described below.
 
-One line per span, emitted on scope exit
+One line per record. A timed scope emits on exit
 (`src/common/log/include/common/strace.h`):
 
 ```text
@@ -148,9 +148,9 @@ One line per span, emitted on scope exit
 | `pid` `tid` | process / thread id — L3 parent and each L2 child are distinct pids, so they land on separate lanes. |
 | `inv` | 64-bit process-wide `simpler_run` invocation id (allocated from an atomic, so `(pid, inv)` is unique even across concurrent calls) — **a grouping key only** (gathers one call's spans), NOT a token index. Set once per call. |
 | `hid` | callable content hash (ELF Build-ID 64), stable across slot reuse / processes / runs. The parser buckets by `hid`; the most-frequent bucket is decode (one invocation per token), a once-seen bucket is prefill. |
-| `depth` | thread-local nesting depth (`++` on enter, `--` on exit). The parser rebuilds the call tree from `depth` — **not** from timestamp containment. |
+| `depth` | thread-local nesting depth (`++` on enter, `--` on exit). `strace_timing` uses this for the invocation tree. Host Swimlane uses time containment on real threads and explicit links on logical tracks. |
 | `name` | dotted span name (self-locating even without the tree). |
-| `ts` `dur` | start + duration in ns. Maps 1:1 onto a Chrome-trace `"X"` event. For host spans `ts` is `CLOCK_MONOTONIC` (`steady_clock`), same-host cross-process comparable. For `clk=dev` device spans (see below) `ts` is instead a **device-clock** start offset on a per-invocation origin — comparable to the other device spans (so the orch∪sched window is recoverable), not the host clock, and **not comparable between invocations**; for that, see [Comparing device spans across runs](#comparing-device-spans-across-runs). |
+| `ts` `dur` | Start and duration in ns. Host scopes use `CLOCK_MONOTONIC`. For `clk=dev`, the offset is relative to one invocation. Use [absolute cycle boundaries](#comparing-device-spans-across-runs) for gaps. |
 | `k=v ...` | optional per-span attributes (e.g. `ntensor=4`); a parser that doesn't recognize one ignores it. |
 
 Program Chip Swimlane saves the root `chip.run` span's `(pid, inv)` in
@@ -171,30 +171,47 @@ single atomic pipe write even when forked workers share captured stderr.
 `strace_timing.py` decodes both on the way back in, so a consumer reading its
 output sees the original text; a consumer reading the raw log does not.
 
+### Track and handoff declarations
+
+Placement comes from the captured boundaries and optional attributes. A name
+can change without changing the layout. Use the [Python API](#emitting-your-own-spans-with-simplertrace)
+for application instrumentation. These fields describe the native records.
+
+| Attribute | Meaning |
+| --------- | ------- |
+| `hz`, `hn` | Consistent display names for the process and its physical thread. Underscores become spaces. |
+| `ht=TRACK` | A measured lifetime on a logical track scoped to the process. Without it, an ordinary scope stays on the emitting thread. |
+| `hi=ID`, `hp=PARENT` | Identify a lifetime and its enclosing lifetime on the same track. Independent roots may overlap. |
+| `hs=1` | Declare the whole logical track serial. Independent intervals must be disjoint. |
+| `hb=TRACK:ID`, `he=TRACK:ID` | Start and end an asynchronous lifetime at the respective records' **start** timestamps. The two records may be emitted on different threads of the same process. |
+| `hk=m`, `hk=i` | Anchor only, or visible thread instant, respectively. Ordinary zero-duration timing points without a flow remain in metadata. |
+| `ho=TOKEN`, `hf=TOKEN` | Outgoing and incoming handoff. Use one globally unique token per pair. A comma-separated list can describe multiple pairs. |
+
+Keep tokens compact. The line writer has fixed capacities of 64 bytes for
+the name and 192 for the attributes, including terminators. IDs are opaque
+strings and retain leading zeros. Each begin/end key must be unique across
+the capture within its process and track. Use a separate token for each
+new lifetime, including after worker restarts.
+
 ## Span tree
 
-```text
-chip.run                                      (= host_wall)
-├─ chip.run.bind
-│  ├─ chip.run.bind.args        (TMR: retained tensor slices and per-run argument bindings)
-│  ├─ chip.run.bind.prebuilt    (TMR: scratch binding and construction for new storage)
-│  └─ .{arena_build,static_arena,gm_heap,shared_mem,runtime_init,host_orch,
-│       graph_pack,host_view_close}
-│           HBG host prepare-path segments, with SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1
-├─ chip.run.publish_image
-│  └─ chip.run.bind.image_stage (onboard HBG host snapshot, with the same flag)
-├─ chip.run.stage_inputs        (this run's input bytes into the buffers its bind named)
-├─ chip.run.prepare_execution   (runner prepare: register tables, topology probe, launch arguments)
-├─ chip.run.runner_run          (device enqueue + completion drain)
-│  └─ chip.run.runner_run.device_wall      (whole on-NPU AICPU wall)
-│     └─ .{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}
-│           TMR device-domain (clk=dev): AICPU subdivision of the on-NPU wall
-└─ chip.run.validate
-```
+The native invocation tree groups stages by `(pid, inv)`. The Host Swimlane
+shows the executing threads and the elapsed Host call separately. Onboard
+execution can overlap preparation of another invocation.
+
+| Measurement | Boundaries |
+| ----------- | ---------- |
+| `chip.run` | Native preparation through final cleanup, including elapsed time between API calls. |
+| `chip.run.native_prepare` | Native preparation including binding, Image publication, input staging and preparation of launch data when required. |
+| `chip.run.bind` | Build current bindings. TMR can include `args` and `prebuilt`. HBG can add [bind phases](hbg-bind-phases.md). |
+| `chip.run.launch` | Host work to launch the prepared execution. |
+| `chip.run.runner_run` | Elapsed runner lifetime from submission through drain. Its parent on the logical Host Call track is `chip.run`. |
+| `chip.run.runner_run.device_wall` | AICPU RunWall, measured in device time. |
+| `chip.run.runner_run.aicore_wall` | A5 HBG AICore work window measured in device time. |
+| `chip.run.retire_execution`, `chip.run.finalize` | Onboard retirement after successful completion observation and native result finalization. Paths vary with the caller. |
 
 `chip.run.prepare_execution` brackets the platform runner's
-`prepare_execution` call, including early failures. Both runtimes emit it
-at the same depth as `chip.run.bind` and `chip.run.publish_image`.
+`prepare_execution` call, including early failures. It shares the native preparation stage with `chip.run.bind` and `chip.run.publish_image`.
 
 | In the span | Not in the span |
 | ----------- | --------------- |
@@ -225,7 +242,7 @@ device-log lines. A phase that was never stamped
 
 With device timing enabled, A5 HBG also emits
 `chip.run.runner_run.aicore_wall`, shown
-as `AICore` by `strace_timing --rounds-table`, independently of L1 collection.
+as `AICore` by `strace_timing --rounds-table`, independently of Chip Swimlane collection.
 Each core records its first actual business-kernel begin and its latest
 business-kernel end, after the output store barrier. The chip window is
 `max(end) - min(start)` across participating cores. It includes scheduling gaps
@@ -278,79 +295,55 @@ counter (`cntfrq_el0` unset makes every stamp 0, so no interval is derived from
 it rather than a bogus one). The onboard platform emits them; the
 sim platform derives `device_wall` from `steady_clock` and emits `ts`/`dur` only.
 
-The phased native-run interface preserves this same marker contract. Prepare
-allocates one `inv` and records the host-wall start; prepare, the child progress
-path's launch/drain lifecycle, and finalize bind that `(inv, hid)` while
-emitting their spans. Finalize releases the runner claim, destroys the per-run
-state, and then emits the stored `chip.run` wall, so the root includes that
-cleanup tail.
-No trace scope or synthetic nesting remains active between C API calls. For
-direct phased use the host wall is the full prepare-to-finalize lifetime,
-including time the caller spends polling or doing other host work; blocking
-`simpler_run` is the same phases composed back-to-back.
-
-| Depth | Span names |
-| ----- | ---------- |
-| 0 | `chip.run` |
-| 1 | `chip.run.bind`, `chip.run.publish_image`, `chip.run.stage_inputs`, `chip.run.prepare_execution`, `chip.run.runner_run`, `chip.run.claim_release`, `chip.run.validate` |
-| 2 | `chip.run.bind.args`, `chip.run.bind.prebuilt`, the other HBG `chip.run.bind.*` segments, `chip.run.runner_run.aicpu_launch` (onboard point), `chip.run.runner_run.device_wall` |
-| 3 | TMR phase spans `chip.run.runner_run.device_wall.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}` and optional `task_slot_*` spans |
+Native preparation allocates one `inv`. Launch, progress and finalization
+reuse that identity when emitting records. Thread scopes close at API
+boundaries. The stored `chip.run` and `chip.run.runner_run` lifetimes can
+extend across calls and threads. The runner can finish while the caller
+still owns the result handle.
 
 ## Host scheduler spans
 
-Every hierarchical worker that drives next-level children emits these spans
-through the logger compiled into `_task_interface`, since the orchestrator and
-scheduler code they run is the same at every level above the chip. **The leading
-word names the level that emitted them**, so `<level>` below is one of `node`
-(L3), `network1` (L4), `network2` (L5) or `network3` (L6) — see
-[`python/simpler/worker_level.py`](../../python/simpler/worker_level.py) for the
-ladder. It is never `host`: that names the *processor* this span ABI belongs to,
-which every one of those levels runs on:
+The leading word identifies the worker level. The same orchestration and
+Scheduler code emits `node` (L3), `network1` (L4), `network2` (L5) or
+`network3` (L6). See the [worker hierarchy](../../python/simpler/worker_level.py).
+The following table lists L1 work in the parent process, with `<level>.`
+omitted from names unless indicated.
 
-| Span | Decision point |
-| ---- | -------------- |
-| `<level>.graph_build` | serialized Python graph callback |
-| `<level>.group_check` | Validate views and grants, collect access records and size the current local template. Counts include logical operands, stored descriptors, domains, admission envelopes and read/write records. |
-| `<level>.group_stage` | Lease and populate a shared template. Counts include block creation, allocated blocks and total capacity. |
-| `<level>.group_dependencies` | Resolve the current Run's producers inside submit. `merge_locked_ns` reports the separate, earlier admission merge under the Run registry lock. |
-| `chip.group_read` | Decode a member. `group_mapped=1` means the child opened a mapping for this request. |
-| `<level>.submit` | next-level task construction after slot allocation through posting the registration command |
-| `<level>.register_dependencies` | Scheduler attaches the task's edges and determines `state` and `live_fanins` |
-| `<level>.dispatch` | scheduler handoff to a worker thread |
-| `<level>.frame_submit` | local child mailbox-frame publication |
-| `<level>.activate` | prepared-frame activation |
-| `<level>.complete` | terminal child progress handling |
-| `<level>.post_fence_retirement` | elapsed time from Run terminal notification through `release_run`, which may post work to the Scheduler |
-| `<level>.scheduler_loop` | one Scheduler iteration with completion events, commands or dispatches |
+| Thread | Records | Work |
+| ------ | ------- | ---- |
+| Orchestrator | `prepare_run`, `graph_build`, `close_submission` | Prepare the invocation, execute the Python callback, close the scope and submission. A resident callback can contain multiple Groups and result waits. |
+| Orchestrator | `submit`, `group_check`, `group_stage`, `group_dependencies` | Construct tasks, validate Group operands, populate the shared template, resolve producers and post registration. |
+| Scheduler | `register_dependencies` | Attach edges and report the task's state and remaining producers. |
+| Scheduler | `dispatch`, `frame_submit`, `activate` | Hand a task to a child, publish a local frame or activate a prepared frame. |
+| Scheduler | `complete` | Handle a terminal child result. Its start ends the parent-observed dispatch lifetime. |
+| Scheduler | `scheduler_loop` | One iteration with endpoint progress, completions, commands or dispatches. It may serve several runs and carries no run key. |
+| Calling thread | `task_wait`, `worker.wait_result`, `worker.finalize_result` | Wait for a task, wait for the root handle's native verdict or finalize the handle, depending on the API path. |
 
-Their attributes carry the available `run_id`, `task_slot`, `group_index`,
-`worker_id`, `dispatch_id`, endpoint kind, and the dispatch's pipeline lease
-(`slot_id` / `generation`).
+One registration serves the whole Group. Use the parent process, level,
+`run_id` and `task_slot` to inspect a submission. `READY` permits entry into
+the ready queue, `PENDING` requires a producer release and `FAILED` records a
+failed producer. `live_fanins` counts remaining producer releases. An eligible
+task still needs worker capacity before dispatch.
 
-One registration serves the whole Group. Match it to the submission using
-`run_id` and `task_slot` within the parent process and worker level. The
-registration reports `READY` when the task can enter the ready queue,
-`PENDING` when it must wait, or `FAILED` for a failed producer.
-`live_fanins` counts remaining producer releases at that decision. A READY
-task still needs a worker before it can dispatch.
+| Scheduler loop attribute | Meaning |
+| ------------------------ | ------- |
+| `progress` | At least one worker endpoint or subworker changed state during the pass. |
+| `drained`, `drain_ns` | Count and elapsed time of draining completion events. |
+| `commands`, `command_ns` | Count and elapsed time of executing and releasing the command batch. |
+| `dispatched`, `dispatch_ns` | Handoffs and time in the dispatch pass, including checks without a handoff. |
+| `spins` | Empty iterations accumulated since the last recorded iteration. |
 
-A `<level>.scheduler_loop` may serve several runs. It has no run key.
+L2 places `endpoint_progress`, `drain`, `commands` and `dispatch_pass`
+inside the same loop where those phases have positive duration.
+`endpoint_progress` includes transport polling and lock acquisition.
+L2 also adds `root_wait` on the waiting thread and a logical `Retirement`
+interval from terminal notification through `release_run`. The latter can
+span work on several threads. Count nested time once.
 
-| Attribute | Meaning |
-| --------- | ------- |
-| `drained`, `drain_ns` | completion FIFO event count and time draining the FIFO, including early failure notices and resumed deliveries |
-| `commands`, `command_ns` | number of commands and time executing and releasing their batch, including dependency registration and retirement |
-| `dispatched`, `dispatch_ns` | worker handoff count and time in the dispatch pass, including checks that produce no handoff |
-| `spins` | iterations since the previous span with all three counts zero |
-
-The three durations are disjoint. The rest of the loop includes endpoint
-progress and lock acquisition. Registration spans fall inside the command
-interval. Count that time once when measuring the path to dispatch.
-
-**An iteration with all three counts zero emits nothing.** The Scheduler
-skips its condition-variable wait while any worker is busy. A gap between
-two spans can include both sleeping and polling. Check `spins` for the
-number of empty iterations in that gap.
+An iteration that only polls unchanged state emits no interval. The
+Scheduler can sleep when no worker is busy. The span begins after waking
+and taking the command batch. A gap can include empty polls, scheduling
+delay or sleep. The spin count gives no duration for any one poll.
 
 The word is resolved once per process, from its Worker's level, and the **first
 binding wins**: a `SpanScope` keeps the name pointer it was handed, so a process
@@ -359,12 +352,8 @@ rather than relabelling spans that are still open. One process therefore carries
 one vocabulary — which is what makes an L4 run readable, since its own spans say
 `network1.` while each of its L3 children says `node.`.
 
-The facade thread emits `<level>.graph_build` and `<level>.submit`.
-The Scheduler records registration, dispatch and completion on its own
-thread. The `role=worker` attribute on `<level>.frame_submit`,
-`<level>.activate` and `<level>.complete` identifies the target worker.
-The exporter omits `node.post_fence_retirement` from the Host lanes since
-its elapsed time can include work on other threads.
+A `role=worker` attribute can identify a target worker while the Scheduler
+executes the operation. Read the recorded OS thread for attribution.
 
 The spans reach the logger over the fixed POD `SimplerHostSpan` ABI in
 `common/host_span.h`. `_task_interface` compiles the host logger directly, so
@@ -380,108 +369,57 @@ afterward its enabled query follows the shared Host threshold on every span.
 
 ## `ext.` — spans from outside simpler
 
-Every level word above belongs to simpler, so a span from any other producer
-leads with the reserved word `ext.` and names itself:
-
-```text
-ext.<producer>.<span>          e.g. ext.pypto.decode_layer
-```
-
-All three segments are required. `ext.foo` names no span of its own and
-`ext..foo` names no producer, so neither attributes to anyone — such a span is
-still recognized as external (it can never be mistaken for ours) but renders in
-an unattributed lane. A producer segment may itself be one of our level words:
-`ext.host.foo` attributes to a producer called `host` and remains external.
-
-What the namespace guarantees, in both directions:
-
-| Guarantee | What holds |
-| --------- | ---------- |
-| **Visible in** | `host_trace`, on the emitting pid/tid. This is the only view that renders external spans. |
-| **Excluded from** | the TPOT, rounds and `--tree` tables, all of which key on `(pid, inv)`. The Host logger assigns `inv` to a Simpler call. External spans have no such invocation ID. |
-| **Cannot affect** | Simpler thread names or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
-| **Process label** | a process that emitted only external spans is labelled `external producer <name> (pid=N)`, with no `simpler` prefix. A producer emitting into one of our processes — the common case for a caller of the public API — leaves that process labelled as ours. |
-
-The contract is executable: `tests/ut/py/test_strace_timing.py` asserts each row
-above under the `ext.` heading near the end of the file. A repository adapting to
-this namespace can read those tests as the specification and mirror them against
-its own emitter.
+A public trace producer writes names of the form `ext.<producer>.<span>`.
+The default producer is `app`. Choose a producer name containing letters,
+digits, underscores or hyphens. A span name may have several dotted parts.
+For example, `ext.foo.node.dispatch` belongs to `foo`. It cannot stand in for
+a Scheduler dispatch. External spans appear in Host Swimlane and are excluded
+from the TPOT, rounds and invocation-tree tables. A thread with only one
+external producer can carry its name.
 
 ## Emitting your own spans with `simpler.trace`
 
-A caller puts its own phases on this timeline through `simpler.trace`
-([`python/simpler/trace.py`](../../python/simpler/trace.py)), rather than
-formatting records itself. One producer, one span, one gate is the whole surface:
+Use a thread scope around work that starts and ends on the current call stack.
+Use an instant to mark the point at which a value becomes readable. Choose
+a logical track for a request that can overlap other requests or finish on
+another thread of the same process.
 
 ```python
 from simpler import trace
 
-with trace.span("my_phase", batch=16, layer=3):
-    ...
+requests = trace.producer("foo").track("requests")
 
-@trace.span("my_func")
-def f(): ...
+def submit():
+    requests.begin("request", 42)
+    with trace.span("publish", flow_out="abc"):
+        publish_request(42)
 
-with trace.span("checkpoint", token=17):   # a marker is a span of no work
-    pass
-
-if trace.enabled():                        # only then build costly attributes
-    with trace.span("expensive", **compute_attrs()):
-        ...
+def consume():
+    with trace.span("accept", flow_in="abc"):
+        consume_request(42)
+    trace.instant("ready")
+    requests.end(42)
 ```
 
-A library names itself, so its spans attribute to it wherever it is imported; a
-caller that names nothing writes under `ext.app.`:
+Here `42` pairs the two request boundaries on their logical track.
+`abc` pairs the start of publication with the start of acceptance.
+Choose fresh IDs for each request and each handoff. Flow tokens are
+global to one capture, including across processes. An arrow documents
+that handoff only. For explicitly nested logical spans, declare the parent
+with `span_id` and the child with `parent`.
 
 ```python
-tracer = trace.producer("pypto")          # -> ext.pypto.<span>
-with tracer.span("decode_layer", layer=3):
-    ...
+with requests.span("batch", span_id="batch7"):
+    with requests.span("fill", parent="batch7"):
+        fill_batch()
 ```
 
-There is deliberately **no separate instant/marker call**. A zero-duration event
-would be a second event concept, and `dur=0` is already what our own emitting
-side writes for a phase that was never stamped — `c_api_shared.cpp` skips a device
-phase whose duration reads back 0 — so a public API producing it would put two
-meanings on one value. A marker is a span whose body does no work, which records a
-real short interval instead.
-
-Three properties hold by construction, which is the reason to call this rather
-than the seven-argument `_emit_host_span` underneath it:
-
-| Property | How |
-| -------- | --- |
-| **One clock** | the wrapper reads `_monotonic_now_ns`, the extension's binding for the `steady_clock` every host record's prefix and every C++ span is stamped with. A caller never handles a timestamp, so this does not rest on Python's `time.monotonic` mapping to the same clock as C++'s on the platform in hand. |
-| **One namespace** | every name is prefixed `ext.<producer>.`, so `trace.span("node.dispatch")` emits `ext.pypto.node.dispatch` — one of our level words is only ever a leaf. Nothing validates the name against them, because nothing a caller passes can reach them. |
-| **One gate** | `trace.enabled()` is `unified_log_host_span_enabled()`, the same runtime query the C++ emit sites read, and it is false in a build with host spans compiled out. Every producer asks that one query. |
-
-`inv`, `hid` and `depth` are our correlation keys and stay off this surface — a
-caller has no value for them and no external span reaches the views that read
-them, so each record carries 0. Correlation goes in an attribute like any other
-field. A producer name is one dot-free word (attribution splits on dots); a span
-name may be dotted to nest, and both are percent-encoded by the record writer, so
-neither can inject the record grammar. The default producer is the constant `app`
-rather than a name derived from the running program: every such derivation is a
-heuristic with its own special cases, and one `trace.producer(...)` call names an
-application better than any of them.
-
-Cost of one `with trace.span(name, k=v, k2=v2)` attempt, measured on this repo's
-aarch64 dev box (median of 7 batches, 200k iterations each): **995 ns with the
-gate closed** against **8998 ns emitting**. The closed-gate figure is dominated by
-Python itself — an empty pure-Python `with` block costs 272 ns there and the gate
-query 166 ns — so a genuinely hot loop should ask `trace.enabled()` once rather
-than open a span per iteration. That is what the query is public for.
-
-**This API does not make the record format a supported external contract.** The
-`v=1` field exists for that decision; making it is separate from offering the
-emitter.
-
-**It is also not a side channel for callers.** `[STRACE]` is the one timeline
-format (see *Reading the markers* below), and a caller's interval is a span for
-the same reason a runtime's own bind segment is. What the reserved namespace
-separates is *whose* span it is, not which format it uses — a producer outside
-this repository writes the same records, on the same clock, through the same
-gate, and they render on the same lanes.
+Pass `serial=True` to `track` for a resource whose independent intervals
+must be disjoint. Use letters, digits, dots, underscores and hyphens for
+track names and tokens. A `trace.span` can also decorate a function. The wrapper uses the native Host clock and logging gate. Check `trace.enabled()` before building expensive
+attributes. The invocation fields `inv`, `hid` and `depth` are zero for
+external events. Keep application correlation in its own attributes. See
+[the Python implementation](../../python/simpler/trace.py) for accepted fields.
 
 ## Reading the markers with `strace_timing` and `host_trace`
 
@@ -499,7 +437,7 @@ python -m simpler_setup.tools.strace_timing path/to/log --tree
 python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json
 
 # ... and subdivide the bind stage with a runtime's own per-event records
-python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane.json \
+python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane_detail.json \
     --host-phase-records outputs/<case>/host_phase_records.jsonl
 ```
 
@@ -536,76 +474,148 @@ python -m simpler_setup.tools.host_trace server.log host_logs/ \
     -o HostTrace.json
 ```
 
-Only the logs and output path are required. `--runtime` names the L2 Host
-thread for HBG or TMR. Repeated `--run-id` selects native runs across cards
-when each selected pipeline identity has dispatch evidence and all matching
-dispatches come from one parent process. A SubTask can add a dispatch and a
-Prepare retry can add a chip invocation. Their counts need not match.
-Use `--native-pid` to select one worker or disambiguate unrelated processes.
+Only logs and a fresh output path are required. `--runtime` records the
+runtime in metadata. `--buffer-detail omit` hides buffered phase intervals.
+`--run-id` is repeatable and selects native run IDs. Across cards, every
+selected pipeline identity needs dispatch evidence from one parent PID.
+`--native-pid` restricts the native roots to one process when run IDs
+overlap. The export retains surrounding Host context in the selected time
+window. Keep a full trace to check endpoints outside a selection.
 
-Engine, L3 Worker and L2 Chip Worker Host processes have separate groups.
-Recorded stages such as Native Prepare and Publish Image share their
-physical threads with the corresponding buffer details.
-`--buffer-detail omit` produces a compact pipeline view from the same capture.
-The exporter creates its output exclusively and leaves an existing file intact.
+### L1 Host Swimlane
 
-Each `Native lifetime` track shows elapsed time for one call at a time.
-The exporter groups intervals by process and invocation. Overlapping calls
-use separate tracks, even when one call starts and finishes inside another.
-A later call can reuse a free track regardless of slot or generation.
+Each PID groups its physical threads with any declared logical tracks and
+measured hardware execution. The same rules apply at every Worker level.
 
-| Perfetto slice | Source | Meaning |
-| -------------- | ------ | ------- |
-| Host call | `chip.run` | Full recorded Host call lifetime |
-| Host runner | `chip.run.runner_run` | Host interval from submission through drain |
-| Chip Execution | `chip.run.runner_run.device_wall` | Measured AICPU wall time placed within the runner |
+| Track | What it measures | How to read it |
+| ----- | ---------------- | -------------- |
+| OS thread | A measured call, wait or instant on its real PID and TID | Nested intervals share the thread. A parent includes its children. Time also includes descheduling. |
+| Child dispatch, per worker | Start of parent `dispatch` to start of matching `complete` | Several tasks can be in flight. The interval includes queueing, child work and the return to the Scheduler. |
+| Host Call | Native `chip.run` lifetime with `chip.run.runner_run` nested inside | A later invocation can begin while another still holds a result. |
+| AICPU Stream | AICPU RunWall on each device | Compare the previous RunWall end to the next RunWall start. |
+| AICore Stream | First recorded kernel start to last recorded output fence, including internal gaps | Compare successive AICore windows on the same device. Use Chip Swimlane for internal detail. |
 
-The Host slices use the original CLOCK_MONOTONIC boundaries. Their durations
-include any nested work and waits. Adding them would double-count time.
-Select a slice to inspect its invocation, original Host TID, slot and
-generation when recorded. Direct calls with run ID zero use the invocation
-number in their labels. A partial log shows just the recorded intervals.
-The logical tracks do not measure CPU utilization.
+A thread has one lane. A crossing pair of thread scopes is a capture error.
+Move asynchronous work to a declared logical track at its source. Within
+each logical track the exporter places independent roots in start order
+on the first free adjacent lane, adding a lane only if every lane is busy.
+Fully contained independent roots also need separate lanes. Explicit children
+stay with their parent. An interval can reuse a lane as soon as the previous
+one ends. A serial Stream rejects overlapping roots. The measured start and
+end times stay unchanged.
 
-The launch-to-completion intervals in `metadata.host_async.runs` provide
-correlation evidence only. They end at a parent observation and never
-define the boundaries of a Host or chip slice.
+Incomplete or ambiguous begin/end pairs are listed in
+`metadata.host_views.omitted_intervals`. A measured logical child without
+its parent retains its own interval and a `missing_parent` flag. Duplicate
+interval IDs, children outside their parent or overlapping siblings on a
+declared stack are invalid. A thread's work cannot be reconstructed by
+adding logical lifetimes.
 
-A cross-process link requires one dispatch and one chip invocation for the
-recorded run, dispatch ID, pipeline slot and generation before filtering.
-Dispatch IDs are local to a worker. Completion arrows and launch-to-completion
-records require one matching completion in the same parent process with the same run ID,
-dispatch ID, worker ID, task slot and group index. Missing or ambiguous
-evidence leaves the measured intervals visible without an inferred link.
+#### Follow one dispatch
 
-Every registration and dispatch links to the most recent submission for
-the same process, worker level, run and task slot. A Group with `group_index=-1`
-can dispatch to multiple workers. The group size bounds valid indices.
-These links work with scheduler logs alone.
+An ordinary L3 callback may submit a Group for one run. A resident L3
+callback can submit many Groups under one run ID. Select a Group member
+by parent PID, run, task slot, member index, worker and dispatch ID.
+A dispatch ID may repeat on another worker. Direct calls with run ID zero
+use the native invocation number in their labels.
 
-For Host detail use `enable_chip_swimlane=0`,
-`SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`, and a per-invocation output prefix.
-Keep TIMING Host logging and prebind a persistent log directory before the first
-output run. `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE` controls the separate summary
-logs; it does not enable the Host record pool. Selected phase passes with dropped
-records are rejected rather than presented as complete detail.
+For a local L3 mailbox, follow the two recorded handoffs.
 
-Lightweight `device_wall` markers carry absolute chip cycle boundaries.
-`host_execution.chip_execution_events` preserves their same-chip durations and
-spacing, and intersects the enclosing Host runner/launch bounds for a common
-placement. It validates Host launch evidence and refuses incompatible clocks or
-an empty placement intersection. A `Chip Execution` slice appears inside
-`Host runner` only for invocations with all four markers:
-`chip.run`, `chip.run.runner_run`, `chip.run.runner_run.aicpu_launch`, and
-`device_wall` carrying absolute cycles. A missing launch marker or incomplete
-cycle fields leave the Host slices visible. The exporter places chip slices
-for the remaining eligible runs.
-An absent envelope does not prove that a run performed no chip work.
-For multiple devices each chip has its own counter origin and Host placement
-bounds in `metadata.chip_execution.devices`. The displayed gap on the same
-device follows its measured cycles. Check the placement uncertainty before
-comparing start times across devices. Unplaced device records remain in
-`unalignedDeviceSpans` with their original timestamps.
+1. The parent starts `node.dispatch`. The child's `chip.read_request`
+   decodes the frame and releases it. `chip.group_read` measures Group
+   template decoding when present. `chip.submit_request` covers submission
+   in the child, including `chip.prepare_arguments` on the applicable path.
+2. The child records `chip.publish_result` immediately before publishing
+   the terminal mailbox state. The parent begins the `node.complete` scope
+   after reading the state and checking the outcome. The interval between
+   these points includes publication, polling delay and any intervening
+   parent work. The Scheduler still has to process the completion.
+
+Edges use the starts of the named records. The exporter connects unique,
+forward handoffs via `ho` and `hf`, including endpoints on separate
+processes. Select a slice to see the evidence and connected IDs. Missing,
+ambiguous, reversed or cyclic equal-time links appear in
+`metadata.host_flows.omitted_edges`. Matching numbers or adjacent timestamps
+alone do not create an arrow.
+
+#### Refine an L1 interval with L2
+
+L2 keeps the same L1 boundaries and adds nested detail on the thread
+performing each operation. It can separate `chip.check_arguments` from
+`chip.resolve_addresses` and split a busy Scheduler pass into phases.
+A5 HBG can also expose `chip.run.bind.calendar.*` stages for planning,
+layout and assembly. A phase absent from this execution path has no interval.
+
+For additional HBG records set `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`
+and use a unique output prefix per rank and invocation. Keep TIMING
+enabled and bind a persistent log directory before the first output run.
+`SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` controls separate bind statistics.
+Neither HBG switch is required for basic L2 detail. Keep Chip Swimlane
+off when comparing Host collection levels alone. Selected phase passes
+with dropped records are rejected.
+
+#### Four clock samples per A5 device
+
+The worker records two timing events after initialization and two during
+clean shutdown. Each `chip.clock_sample` gives Host monotonic timestamps
+immediately before recording and after observing the event, plus the
+device timestamp in microseconds. The capture adds no per-dispatch clock
+commands. Keep the process logs and any stderr from before the log directory
+was bound.
+
+For device time D converted to nanoseconds, each sample bounds the offset
+from device to Host by `[before_ns - D - 1000, after_ns - D + 1000]`.
+The extra microsecond accounts for timestamp resolution. The exporter
+intersects the four bounds with the Host launch, runner and verified Stream
+completion observations on that card. Both streams use the midpoint of
+the same interval. `metadata.chip_execution.devices` reports
+`clock_sample_count`, `calibration_status`, the full feasible width
+(`placement_uncertainty_ns`) and the maximum distance from the displayed
+time to either bound (`placement_error_bound_ns`). The mapping assumes a
+constant offset over the capture.
+
+Missing, incomplete, invalid or contradictory samples leave a visibly
+uncalibrated placement at the earliest feasible Host bound. A complete
+envelope requires a Host call, runner, AICPU launch and RunWall with
+absolute cycles. The AICore interval additionally requires valid bounds
+at the same counter frequency. Unplaced device records remain in
+`unalignedDeviceSpans`. Same-card gaps come directly from cycle differences.
+For comparisons across cards include each card's placement error.
+
+#### Trace a result back to its caller
+
+Start at the chosen AICore or AICPU window end. Follow the same member
+across the real threads and handoffs. The following intervals may overlap
+other work and depend on the completion path.
+
+| Recorded Host work | Meaning |
+| ------------------ | ------- |
+| `chip.run.observe_completion`, `wait_aicpu_stream`, `wait_aicore_stream` | An explicit observer checks the selected Streams. Each wait measures Host time inside that check. A late observer can encounter later work already on the Stream. |
+| `chip.run.retire_execution` | After positive completion observation, retire execution, finish bindings and return the runner claim. Empty polls produce no retirement scope. |
+| `chip.run.finish_bindings`, `copy_staged_outputs`, `copy_direct_outputs` | Copy available staged outputs into the caller's Host buffers or perform direct output copies on that path, then release bindings. Staged Host memcpy measures only the final copy into the caller's buffers. |
+| `chip.release_execution_credit`, `chip.run.finalize` | Return execution capacity and finalize the native result. The handle can still own the result after execution capacity returns. |
+| `chip.deliver_result`, `chip.observe_result`, `chip.publish_result` | Inspect the native result for failure, perform remaining child cleanup and publish terminal state. |
+| `node.complete`, `node.task_wait`, `worker.wait_result`, `worker.finalize_result` | Process child completion, resume a task waiter or finish a root handle on the relevant calling thread. |
+
+L2 can add `chip.run.wait_event`, `chip.run.apply_output_buffers`,
+`chip.run.unbind` and `chip.run.collect_feedback`. The last one concerns
+the runtime's scheduling feedback and may post background work.
+For the time when the application actually reads the result, place an
+instant at that access. Scheduler receipt alone gives no such timestamp.
+
+Report uncovered time explicitly. On one thread subtract the union of
+measured child intervals clipped to the parent. Between threads measure
+only the interval between identified endpoints. Empty polls, descheduling,
+uninstrumented code and lost records can all produce visible gaps. The first
+comparison with a Stream inherits that device's placement error.
+
+#### Serving correlation
+
+The launch-to-completion windows in `metadata.host_async.runs` supply
+identity evidence for Serving overlays. They require a matching parent
+dispatch, an AICPU launch point and one completion. If siblings share the
+same pipeline identity, `chip.read_request` can disambiguate the task slot
+and member index. These windows never set the bounds of a measured slice.
 
 Serving collectors can supply JSONL intervals with `name`, `pid`, `tid`,
 `start_ns`, `end_ns` and producer attributes such as `step` or `step_id`.
@@ -631,52 +641,15 @@ recorded L3 completion observer. Conflicts are rejected and unmatched blocks
 keep their original label. A step with several explicitly recorded runs lists
 them together.
 
-When the submission evidence changes, run `host_trace` again with the original
-logs and updated sidecars. It computes labels and arrows in the same export.
-Unscoped scheduler-loop spans
-retain their measured OS thread and interval without acquiring a run identity.
+Re-export the original logs with updated sidecars when submission evidence
+changes. A supplied interval can carry explicit handoff tokens. A Serving
+label alone adds no flow. Record a result observation at its source if
+Engine wait or application access matters.
 
-Click a block to navigate recorded handoffs. Same-thread order and enclosing
-call context have separate relationship names; they do not assert tensor data
-dependencies. Runtime-completion-to-Engine-result flows terminate on a
-`Result Observation` subinterval within the wait/apply block: matched native
-completion end through Engine wait/apply end. This derived elapsed observation
-is labelled separately from measured CPU work. Original measured blocks retain
-their times.
-
-The JSON exporter orders equal-start endpoints before serialization. Crossing
-intervals on a physical track can make Perfetto's slice binding ambiguous, so
-flows touching those tracks are omitted and reported in
-`metadata.host_flows.ambiguous_tracks` and `omitted_edges`. The measured blocks
-remain visible. Dependency names, evidence and connected block IDs are retained
-in the attributes of supported endpoints.
-
-The exporter groups operations by process and thread, associates submitted
-steps with runs, then builds flow arrows. Pass the sidecars directly with the
-logs. No intermediate Perfetto files are needed.
-
-**A runtime subdivides a stage it owns with these same markers.** `[STRACE]` is
-the one timeline format: an interval a reader can place on a timeline is a span,
-whoever measured it and however it was captured. `chip.run.bind.args` and
-`chip.run.bind.prebuilt` come from the tensormap runtime rather than the
-platform; the device sub-phases are the TMR AICPU's own breakdown, read back from
-a cycle buffer and re-emitted as spans; and `ext.` (above) admits producers
-outside this repository entirely. So the grammar was never a fixed per-run-stage
-set, and a stage's segments do not need a second format.
-
-What the collection mechanism may be, on the other hand, is open: an RAII scope,
-a fixed-slot device buffer, or a host record pool are all ways to *measure*, and
-each one ends by emitting a span. `--host-phase-records` reads such a pool from
-the artifact the runtime wrote and draws the per-event operations inside their
-`chip.run.bind`, matched on `(pid, inv)`. Both sides are the same
-`CLOCK_MONOTONIC` axis, so nothing is converted. A bind segment the log already
-carries as a span is skipped rather than drawn twice, and the log's copy is the
-one kept — it carries the segment's attributes, where an artifact record carries
-only `detail`. See
-[host_build_graph's profiling levels](../../src/a2a3/runtime/host_build_graph/docs/profiling_levels.md)
-for what that runtime records, and
-[hbg-bind-phases.md](hbg-bind-phases.md) for what those segments are and
-what produces both the log and the artifact on a real decode network.
+`--host-phase-records` matches a recorded HBG pass to `chip.run.bind`
+by PID and native invocation. A segment already present in STRACE is kept
+once with its original attributes. See the [HBG profiling levels](../../src/a2a3/runtime/host_build_graph/docs/profiling_levels.md)
+and [bind phase reference](hbg-bind-phases.md).
 
 ## Async pipeline proof
 
@@ -789,13 +762,3 @@ retain their native borrow and FIFO admission rules.
 The scene test treats inability to stage a successor on a supported
 platform as a **failure**. Its platform gate excludes simulation before
 this assertion.
-
-## Why markers, not a return value
-
-Android's atrace writes to the ftrace `trace_marker` sink and systrace renders
-it; nobody changes their code to be observed. `[STRACE]` mirrors that: the
-runtime emits, tooling renders, the caller is untouched. Concretely, `run()`
-returns `None`: an L3 `DistributedWorker.run` has no single device wall, and a
-return-value channel could not carry each L2 child's host/device breakdown up
-anyway. The log can. This is also why device phases are emitted as markers from
-the host C++ rather than threaded back through any return struct to Python.
