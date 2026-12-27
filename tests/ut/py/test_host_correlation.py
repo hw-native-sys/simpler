@@ -159,10 +159,8 @@ def test_withdrawn_mapping_cannot_regenerate_step_to_runtime_flows():
         metadata={},
     )
     correlated = correlate_host_steps(source, records())
-    assert any(
-        e["relation"] == "Serving step to runtime submit"
-        for e in add_host_flows(correlated)["metadata"]["host_flows"]["edges"]
-    )
+    # A recorded step-to-run mapping supplies labels but does not imply a causal flow.
+    assert not add_host_flows(correlated)["metadata"]["host_flows"]["edges"]
     withdrawn = correlate_host_steps(correlated, [])
     assert not add_host_flows(withdrawn)["metadata"]["host_flows"]["edges"]
 

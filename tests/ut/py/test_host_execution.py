@@ -72,7 +72,7 @@ def test_chip_observation_is_under_parent_process_separate_from_os_threads():
     rows = [e for e in trace["traceEvents"] if e.get("ph") == "X"]
     assert {e["pid"] for e in rows} == {30}
     assert all(e["args"]["track_kind"] == "device observation" for e in rows)
-    assert all(e["name"].endswith("Chip Execution") for e in rows)
+    assert all(e["name"].endswith("AICPU RunWall") for e in rows)
     assert trace["metadata"]["host_views"]["processes"][0]["physical_threads"] == []
 
 
@@ -92,3 +92,88 @@ def test_launch_evidence_must_be_a_host_instant_inside_its_runner(attrs, duratio
     launch.attrs, launch.dur, launch.ts = attrs, duration, start
     with pytest.raises(ValueError, match="launch marker"):
         chip_execution_events(spans, {(30, 7), (30, 8)}, origin_ns=1000000)
+
+
+def clock_samples(pid=30, device=0, offset=-8_950_000):
+    # Each sample brackets the reading by 3 us before rounding.
+    records = []
+    for i in range(4):
+        stamp = (9300, 9400, 18100, 18200)[i]
+        before = stamp * 1000 + offset - 3000
+        records.append(
+            span(
+                pid,
+                0,
+                "chip.clock_sample",
+                before,
+                0,
+                f"dev_id={device} phase={i // 2} sample={i % 2} before_ns={before} "
+                f"after_ns={before + 6000} device_us={stamp}",
+            )
+        )
+    return records
+
+
+def core(pid, inv, first, last):
+    return span(
+        pid,
+        inv,
+        "chip.run.runner_run.aicore_wall",
+        0,
+        (last - first) * 1000,
+        f"clk=dev aicore_start_cycle={first} aicore_end_cycle={last} aicore_cnt_hz=1000000",
+    )
+
+
+def test_four_clock_brackets_calibrate_both_streams_without_changing_measured_gaps():
+    records = [
+        *capture(),
+        core(30, 7, 10100, 12900),
+        core(30, 8, 14200, 16900),
+        *clock_samples(),
+        *clock_samples(pid=31, offset=0),
+        *clock_samples(device=1, offset=0),
+    ]
+    events, info = chip_execution_events(records, {(30, 7), (30, 8)}, origin_ns=1_000_000)
+    [device] = info["devices"]
+    assert device["calibration_status"] == "calibrated"
+    assert device["clock_sample_count"] == 4
+    assert device["placement_error_bound_ns"] == 4000
+    assert device["host_anchor_ns"] == 1_050_000
+    assert [(e["ts"], e["dur"]) for e in events] == [(50, 3000), (150, 2800), (4050, 3000), (4250, 2700)]
+    assert device["instances"][1]["previous_aicore_gap_ns"] == 1_300_000
+    assert device["instances"][1]["previous_device_gap_ns"] == 1_000_000
+
+
+@pytest.mark.parametrize(
+    "bad,status", [("lost", "incomplete"), ("repeat", "incomplete"), ("invalid", "invalid"), ("skew", "inconsistent")]
+)
+def test_clock_capture_must_be_complete_and_agree_with_host_bounds(bad, status):
+    samples = clock_samples()
+    if bad == "lost":
+        samples.pop()
+    elif bad == "repeat":
+        samples[3] = samples[2]
+    elif bad == "invalid":
+        samples[1].attrs = samples[1].attrs.replace("before_ns=", "missing=")
+    else:
+        samples[2].attrs = samples[2].attrs.replace("device_us=18100", "device_us=17100")
+    events, info = chip_execution_events(capture() + samples, {(30, 7), (30, 8)}, origin_ns=1_000_000)
+    [device] = info["devices"]
+    assert device["calibration_status"] == status
+    assert device["placement_error_bound_ns"] == 200_000
+    assert [e["ts"] for e in events] == [0, 4000]
+
+
+def test_matching_stream_observation_tightens_the_clock_bound_without_guessing_an_event():
+    records = [*capture(), core(30, 7, 10100, 12900), *clock_samples()]
+    for role, ts in ((0, 3_948_000), (1, 4_090_000)):
+        key = f"f=0x1 e=0x2{role} slot=0 gen=7 disp=7 role={role}"
+        records.append(span(30, 7, "chip.run.proof.record", 1_000_000, 0, key))
+        records.append(span(30, 0, "chip.run.proof.consume", ts, 0, key + " rc=0 c=1 owner=1"))
+        records.append(span(30, 0, "chip.run.proof.consume", ts - 100000, 0, key + " rc=0 c=1 owner=0"))
+    _, info = chip_execution_events(records, {(30, 7)}, origin_ns=0)
+    assert info["devices"][0]["host_anchor_max_ns"] == 1_048_000
+    records[-2].attrs = records[-2].attrs.replace("e=0x21", "e=0x22")
+    _, info = chip_execution_events(records, {(30, 7)}, origin_ns=0)
+    assert info["devices"][0]["host_anchor_max_ns"] == 1_054_000

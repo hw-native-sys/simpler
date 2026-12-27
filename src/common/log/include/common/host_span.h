@@ -14,6 +14,20 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include <cstdlib>
+
+// Set the diagnostic depth before launching the worker. TIMING is still
+// the only admission gate for writing Host records.
+inline bool simpler_host_trace_detail_enabled() noexcept {
+    static const bool detail = [] {
+        const char *level = std::getenv("SIMPLER_HOST_TRACE_LEVEL");
+        return level != nullptr && level[0] == '2' && level[1] == '\0';
+    }();
+    return detail;
+}
+#endif
+
+#ifdef __cplusplus
 extern "C" {
 #endif
 

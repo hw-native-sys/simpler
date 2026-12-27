@@ -123,6 +123,7 @@ from . import buffer_export as _buffer_export
 from ._callable_args import borrow_arguments, retain_root_arguments
 from ._chip_affinity import bind_chip_affinity, plan_chip_affinity
 from ._host_exports import HostMemfd
+from ._host_trace_detail import detail_enabled as _host_trace_detail
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
 from ._registration_scope import (
@@ -433,6 +434,31 @@ _SPSC_QUEUE_IDENTITY_RE = re.compile(r" \[session=0x([0-9A-Fa-f]{16}) transactio
 def _host_spans_active() -> bool:
     """Whether host-span emission is compiled in and enabled at runtime."""
     return HOST_STRACE_ENABLED and _native_host_spans_active()
+
+
+def _trace_work(name: str, start: int, owner: int | _RunEntryIdentity, attrs: str = "") -> None:
+    if not start:
+        return
+    end = time.monotonic_ns()
+    if isinstance(owner, _RunEntryIdentity):
+        run_id = owner.run_id
+        attrs = f"dispatch_id={owner.dispatch_id} {attrs}"
+    else:
+        run_id = owner
+    _emit_host_span(name, run_id, 0, 0, start, end - start, f"run_id={run_id} {attrs}".rstrip())
+
+
+@contextlib.contextmanager
+def _worker_scope(name: str, owner: int | _RunEntryIdentity, *, detail: bool = False) -> Iterator[None]:
+    """Time synchronous worker work. Do not enter on an empty mailbox poll."""
+    if not _host_spans_active() or (detail and not _host_trace_detail()):
+        yield
+        return
+    start = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        _trace_work(name, start, owner)
 
 
 # ---------------------------------------------------------------------------
@@ -2018,6 +2044,11 @@ class _RunEntryIdentity(NamedTuple):
     task_slot: int
     group_index: int
     group_size: int
+
+
+def _dispatch_trace_key(parent_pid: int, item: _RunEntryIdentity) -> str:
+    # Match the dispatching parent's endpoint, including the Group member.
+    return f"{parent_pid:x}.{item.run_id:x}.{item.task_slot:x}.{item.group_index:x}.{item.dispatch_id:x}"
 
 
 def _read_run_entry_identity(buf: memoryview) -> _RunEntryIdentity:
@@ -3929,9 +3960,30 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # payload is no longer where it could be re-read.
             return any(staged.digest == digest for staged in staged_runs.values())
 
+        def publish_terminal(staged: _StagedRun, code: int) -> None:
+            # Timestamp immediately before release. Emit afterwards using only
+            # the private identity, as the parent may already have reused the entry.
+            publish_ns = time.monotonic_ns() if _host_spans_active() else 0
+            _mailbox_store_i32(
+                staged.entry_addr + _OFF_ENTRY_STATE,
+                _TASK_DONE if code == 0 else _TASK_FAILED,
+            )
+            if publish_ns:
+                item = staged.identity
+                _emit_host_span(
+                    "chip.publish_result",
+                    item.run_id,
+                    0,
+                    0,
+                    publish_ns,
+                    0,
+                    f"hk=i ho=c{_dispatch_trace_key(parent_pid, item)} run_id={item.run_id} "
+                    f"dispatch_id={item.dispatch_id} outcome={code}",
+                )
+
         def fail_run(staged: _StagedRun, message: str) -> None:
             _write_entry_error(staged.entry_buf, 1, message)
-            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
+            publish_terminal(staged, 1)
 
         def release_request_frame(frame_index: int, entry_addr: int, frame_generation: int) -> None:
             """Say the payload is copied, which hands this frame back to the parent.
@@ -3967,6 +4019,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
         def stage_request(frame_index: int, frame_state: int) -> _StagedRun | None:
             """Take one hand-off: verify it, copy the payload out, and give the frame back."""
+            request_start = time.monotonic_ns() if _host_spans_active() else 0
             frame_buf = frame_bufs[frame_index]
             frame_addr = frame_addrs[frame_index]
             # Bounds and identity decide whether this side may publish into that entry at all, so
@@ -4042,7 +4095,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             0,
                             read_start,
                             time.monotonic_ns() - read_start,
-                            f"run_id={run_id} task_slot={_task_slot} group_index={group_index} group_size={group_size} "
+                            f"run_id={run_id} dispatch_id={dispatch_id} task_slot={_task_slot} "
+                            f"group_index={group_index} group_size={group_size} "
                             f"group_block={block} group_generation={image_generation} group_mapped={int(mapped)}",
                         )
                 else:
@@ -4073,6 +4127,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 _mailbox_store_i32(entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
                 return None
             release_request_frame(frame_index, entry_addr, frame_generation)
+            if request_start:
+                _trace_work(
+                    "chip.read_request",
+                    request_start,
+                    run_id,
+                    f"hf=d{_dispatch_trace_key(parent_pid, identity)} hz=L2_Worker hn=Host_Main "
+                    f"dispatch_id={dispatch_id} task_slot={_task_slot} group_index={group_index}",
+                )
             return staged
 
         def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
@@ -4081,6 +4143,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # tensors resolve to local bases (map-once, cached by canonical identity) and rebuild
             # at those bases, as the non-pipelined task path does. The lane copies the args into
             # its own storage, so this POD need not outlive the call.
+            params_start = time.monotonic_ns() if _host_spans_active() else 0
             args = staged.pending_args  # type: ignore[attr-defined]
             plan = args.ccu_bindings()
             staged.uses_ccu = bool(plan)
@@ -4094,19 +4157,22 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if registration not in registrations:
                         registrations.append(registration)
                 staged.ccu_binding = ChipCcuRunSet(cw, base_comm_handle, registrations, dispatch_id, dispatch_id)
-            _validate_chip_directions(registry.get(staged.cid), args)
-            Worker._validate_map_aliases(args)
+            with _worker_scope("chip.check_arguments", staged.identity, detail=True):
+                _validate_chip_directions(registry.get(staged.cid), args)
+                Worker._validate_map_aliases(args)
             if staged.config.output_prefix:
                 _bind_host_log_session_directory()
             # Reserve before native admission; uncertain completion retains the use.
             if import_registry.host_mappings is not None:
                 import_registry.host_mappings.acquire(staged.identity, args)
             try:
-                chip_args = _materialize_chip_task_args(args, import_registry, wse=chip_platform == "wsesim")
+                with _worker_scope("chip.resolve_addresses", staged.identity, detail=True):
+                    chip_args = _materialize_chip_task_args(args, import_registry, wse=chip_platform == "wsesim")
             except BaseException:
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
+            _trace_work("chip.prepare_arguments", params_start, staged.identity)
             try:
                 staged.chip_run = cw._submit_chip_run_materialized(
                     staged.cid,
@@ -4239,7 +4305,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.ccu_binding.begin()
                 staged.ccu_started = True
             try:
-                staged.chip_run.activate()
+                with _worker_scope("chip.activate", staged.identity):
+                    staged.chip_run.activate()
                 staged.native_activated = True
             except BaseException:
                 # A launched CCU mission keeps its uses until coordinated cleanup.
@@ -4292,10 +4359,15 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             return True
 
         def publish_completed_run(staged: _StagedRun, ccu_error: Exception | None = None) -> tuple[int, str]:
+            with _worker_scope("chip.deliver_result", staged.identity):
+                return finish_and_publish(staged, ccu_error)
+
+        def finish_and_publish(staged: _StagedRun, ccu_error: Exception | None) -> tuple[int, str]:
             code = 0
             msg = ""
             try:
-                staged.chip_run._raise_if_failed()
+                with _worker_scope("chip.observe_result", staged.identity):
+                    staged.chip_run._raise_if_failed()
                 if ccu_error is not None:
                     raise ccu_error
                 finish_ccu_run(staged)
@@ -4339,10 +4411,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             _write_entry_admissible_sets(
                 staged.entry_addr, cw._admissible_run_resource_sets if reports_admissible_sets else 0
             )
-            _mailbox_store_i32(
-                staged.entry_addr + _OFF_ENTRY_STATE,
-                _TASK_DONE if code == 0 else _TASK_FAILED,
-            )
+            publish_terminal(staged, code)
             staged_runs.pop(staged.index, None)
             return code, msg
 
@@ -4575,7 +4644,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         continue
                     defer_publish = fast_cohort_wait
                     try:
-                        submit_run(staged, defer_staged_publish=defer_publish)
+                        with _worker_scope("chip.submit_request", staged.identity):
+                            submit_run(staged, defer_staged_publish=defer_publish)
                     except Exception as e:  # noqa: BLE001
                         message = _format_exc(f"chip_process dev={device_id}: chip run submit", e)
                         if staged.uses_ccu:
@@ -4595,15 +4665,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                                 continue
                             direct_activate = staged.ccu_binding is None
                             try:
-                                outcome = _publish_staged_and_wait_activate(
-                                    staged.chip_run,
-                                    mailbox_addr,
-                                    state_addr,
-                                    shutdown_addr,
-                                    staged.entry_addr,
-                                    staged.identity,
-                                    direct_activate,
-                                )
+                                with _worker_scope("chip.wait_and_activate", staged.identity):
+                                    outcome = _publish_staged_and_wait_activate(
+                                        staged.chip_run,
+                                        mailbox_addr,
+                                        state_addr,
+                                        shutdown_addr,
+                                        staged.entry_addr,
+                                        staged.identity,
+                                        direct_activate,
+                                    )
                             except Exception as e:  # noqa: BLE001
                                 staged.activated = True
                                 if (
@@ -4679,11 +4750,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                                 break
                             # Physical retirement returns execution credit only. The entry,
                             # native carrier, IO and strong observer remain this call's owners.
-                            _write_entry_admissible_sets(
-                                staged.entry_addr, cw._admissible_run_resource_sets if reports_admissible_sets else 0
-                            )
-                            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_ENDED)
-                            staged.ended_published = True
+                            with _worker_scope("chip.publish_execution_end", staged.identity):
+                                _write_entry_admissible_sets(
+                                    staged.entry_addr,
+                                    cw._admissible_run_resource_sets if reports_admissible_sets else 0,
+                                )
+                                _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_ENDED)
+                                staged.ended_published = True
                     except Exception as e:  # noqa: BLE001
                         shutdown_message = _format_exc(f"chip_process dev={device_id}: chip run progress", e)
                         stop_progress = True
@@ -6155,7 +6228,11 @@ class RunHandle:
             assert run_id is not None
             remaining = None if deadline is None else max(0.0, deadline - _monotonic())
             try:
-                completed = self._worker._wait_run_handle(completion, remaining)
+                if remaining == 0:
+                    completed = self._worker._wait_run_handle(completion, remaining)
+                else:
+                    with _worker_scope("worker.wait_result", run_id):
+                        completed = self._worker._wait_run_handle(completion, remaining)
             except ExecutionContextRefused:
                 # No native completion verdict exists; the elected waiter
                 # unwinds without retiring the run or its argument references.
@@ -6190,10 +6267,11 @@ class RunHandle:
             # An escape after this flag takes conservative abandonment rather
             # than re-entering cleanup or native run release.
             finalization_started = True
-            final_error = self._worker._finalize_run_handle(self, run_id, native_error)
-            if boundary_hook is not None:
-                boundary_hook("after_finalize")
-            published_error = self._publish_terminal(final_error)
+            with _worker_scope("worker.finalize_result", run_id):
+                final_error = self._worker._finalize_run_handle(self, run_id, native_error)
+                if boundary_hook is not None:
+                    boundary_hook("after_finalize")
+                published_error = self._publish_terminal(final_error)
         except BaseException as exc:  # noqa: BLE001
             if not elected:
                 raise
@@ -17622,6 +17700,8 @@ class Worker:
         completion_callback: Callable[[BaseException | None], None] | None = None,
         failed_completion: list[BaseException | None] | None = None,
     ) -> RunHandle:
+        prepare_start = time.monotonic_ns() if _host_spans_active() else 0
+        graph_end_ns = 0
         entry = callable if isinstance(callable, CallableHandle) else None
         if entry is not None:
             callable = self._root_orchestration(entry)
@@ -17665,7 +17745,8 @@ class Worker:
                 domain_uses.callback(self._use_domains_for_identities, resources.touched_identities)
                 handle._parent_task = bind_parent_run(self, self._orch, run_id)
                 resources.parent_dispatch = handle._parent_task is not None
-                if _host_spans_active():
+                if prepare_start:
+                    _trace_work(f"{self._host_span_prefix}.prepare_run", prepare_start, run_id)
                     graph_start_ns = time.monotonic_ns()
                     try:
                         result = callable(self._orch, args, cfg)
@@ -17678,7 +17759,7 @@ class Worker:
                             0,
                             graph_start_ns,
                             graph_end_ns - graph_start_ns,
-                            f"run_id={run_id} role=facade",
+                            f"run_id={run_id} role=facade hz=L{self.level}_Worker hn=Orchestrator",
                         )
                 else:
                     result = callable(self._orch, args, cfg)
@@ -17726,6 +17807,7 @@ class Worker:
             self._building_run_resources = None
         self._attach_success_predecessor(handle, success_predecessor)
         handle._in_hierarchical_fifo = True
+        _trace_work(f"{self._host_span_prefix}.close_submission", graph_end_ns, run_id)
         return handle
 
     def _held_runs_through(self, run_id: int | None = None) -> list[RunHandle]:

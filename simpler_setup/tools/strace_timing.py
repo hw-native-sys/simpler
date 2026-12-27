@@ -47,6 +47,7 @@ import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
 # A record's attribute list runs to the end of its line, so what bounds it is the
 # lookahead for the next record's log prefix — which is why this pattern exists at
@@ -167,11 +168,8 @@ class Invocation:
     spans: list = field(default_factory=list)
 
     def root(self):
-        """The depth-0 span (chip.run), or None if absent."""
-        for s in self.spans:
-            if s.depth == 0:
-                return s
-        return None
+        """Find the logical Host Call regardless of physical scope depth or write order."""
+        return next((s for s in self.spans if s.name == "chip.run"), None)
 
     def by_name(self):
         m = {}
@@ -351,8 +349,8 @@ def external_producer(name):
 def invocation_spans(spans):
     """Return the spans the invocation-keyed views may consume.
 
-    The scheduler, direct submission and external spans have no invocation.
-    Grouping them by ``(pid, inv)`` would forge an invocation zero.
+    Scheduler, direct submission and external spans have no invocation.
+    Worker waits use the handle ID, which can collide with a native invocation.
 
     Everything else is kept, **including a name this parser does not recognize**.
     Dropping an unfamiliar family silently is how ``chip.prewarm.build`` once
@@ -361,7 +359,9 @@ def invocation_spans(spans):
     return [
         span
         for span in spans
-        if span.name != "chip.direct_submit" and span_family(span.name) not in ("node", "external")
+        if span.name != "chip.direct_submit"
+        and not span.name.startswith("worker.")
+        and span_family(span.name) not in ("node", "external")
     ]
 
 
@@ -374,6 +374,8 @@ def group_invocations(spans):
         if inv is None:
             inv = Invocation(pid=s.pid, inv=s.inv, hid=s.hid)
             groups[key] = inv
+        if s.name == "chip.run":
+            inv.hid = s.hid
         inv.spans.append(s)
     # Stable order: by pid then inv.
     return [groups[k] for k in sorted(groups)]
@@ -621,7 +623,7 @@ def print_tpot_table(buckets, label_for_hid=None, stream=sys.stdout):
         stage_durs: dict = defaultdict(list)
         for inv in invs:
             for name, span in inv.by_name().items():
-                if span.depth == 0:
+                if name == "chip.run":
                     continue
                 stage_durs[name].append(span.dur)
         for name in sorted(stage_durs, key=lambda n: (-len(stage_durs[n]), n)):
@@ -766,10 +768,12 @@ def _parsed_attrs(span):
         key, separator, value = attribute.partition("=")
         if not separator:
             continue
-        if re.fullmatch(r"-?\d+", value):
+        # User-selected track names and flow IDs are opaque, including leading zeros.
+        if key not in {"hi", "hp", "hf", "ho", "ht", "hn", "hz"} and re.fullmatch(r"-?\d+", value):
             attrs[key] = int(value)
         else:
-            attrs[key] = decode_field(value)
+            field_value = decode_field(value)
+            attrs[key] = unquote(field_value) if external_producer(span.name) else field_value
     return attrs
 
 
@@ -899,7 +903,10 @@ def host_record_spans(spans, passes):
                     name=name,
                     ts=start,
                     dur=max(0, end - start),
-                    attrs=(f"detail={record.get('detail', 0)} src=host_phase_records host_phase_thread={phase_thread}"),
+                    attrs=(
+                        f"detail={record.get('detail', 0)} src=host_phase_records host_phase_thread={phase_thread}"
+                        + (" hn=Graph_Recorder" if phase_thread == "graph_record_worker" else "")
+                    ),
                 )
             )
     return out, dropped_passes, skipped_records

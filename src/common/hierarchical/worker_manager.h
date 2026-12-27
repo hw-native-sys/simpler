@@ -1303,7 +1303,9 @@ public:
     );
     void stop_workers();
     void stop();
-    bool progress();
+    // Only next-level progress can change nested admission. SubWorker
+    // activity is exposed separately for timing the scheduler pass.
+    bool progress(bool *sub_progress = nullptr);
     void request_observation(RunId run_id);
     void request_peer_cancel(RunId run_id);
 

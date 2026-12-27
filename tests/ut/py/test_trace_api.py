@@ -24,6 +24,7 @@ import pytest
 import simpler
 from simpler import trace
 
+from simpler_setup.tools.host_trace import build_host_trace
 from simpler_setup.tools.strace_timing import external_producer, parse_spans, span_family
 
 
@@ -168,15 +169,7 @@ def test_a_caller_that_names_no_producer_writes_under_the_unnamed_one(emitted):
     assert external_producer(name) == "app"
 
 
-def test_a_marker_is_a_span_of_no_work_and_never_reports_zero_duration(emitted):
-    """There is no separate instant call, and no record carries `dur=0`.
-
-    `dur=0` is what our own emitting side writes for a phase that was never
-    stamped — `c_api_shared.cpp` skips a device phase whose duration reads back 0
-    — so a public API that produced it would put two meanings on one value.
-    """
-    assert not hasattr(trace, "instant")
-
+def test_short_scopes_still_measure_elapsed_time(emitted):
     with trace.span("checkpoint", token=17):
         pass
 
@@ -335,3 +328,60 @@ def test_importing_simpler_does_not_require_the_extension():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert out.stdout.split() == ["True", "BLOCKED"], f"{out.stdout!r} {out.stderr!r}"
+
+
+def test_logical_tracks_and_flows_give_explicit_endpoints(emitted):
+    client = trace.producer("client")
+    queue = client.track("requests")
+    with client.span("send", flow_out="req42"):
+        queue.begin("write", 42)
+    client.instant("accepted", flow_in="req42")
+    queue.end(42)
+    with queue.span("batch", span_id="outer"):
+        with queue.span("child", parent="outer"):
+            pass
+    spans = parse_spans(
+        f"[STRACE] v=1 pid=45 tid=84 inv=0 hid=0 depth=0 name={name} ts={ts} dur={dur} {payload}\n"
+        for name, _, _, _, ts, dur, payload in emitted
+    )
+    result = build_host_trace(spans)
+    events = [e for e in result["traceEvents"] if e["ph"] in ("X", "i")]
+    assert len(events) == 5
+    assert result["metadata"]["host_flows"]["rendered_edges"] == 1
+    assert any(e["ph"] == "i" and "accepted" in e["name"] for e in events)
+    logical = [e for e in events if e["args"].get("ht")]
+    assert len(logical) == 3
+    assert len({e["tid"] for e in logical}) == 1
+    assert any("write" in e["name"] for e in logical)
+
+
+def test_external_trace_disabled_and_bad_tokens(gate_closed):
+    task = trace.track("tasks")
+    task.begin("work", 1)
+    task.end(1)
+    with task.span("work"):
+        pass
+    trace.instant("tick")
+    with pytest.raises(ValueError):
+        trace.track("invalid:key")
+    with pytest.raises(ValueError):
+        task.end("bad key")
+    with pytest.raises(ValueError):
+        trace.span("bad", flow_in="x y")
+    with pytest.raises(ValueError):
+        trace.span("bad", ht="spoof")
+
+
+def test_attribute_text_cannot_override_track_metadata(tmp_path):
+    spans, _ = _emit_in_child(
+        tmp_path,
+        """
+        with trace.span("read", note="progress 50% ht=elsewhere hk=m"):
+            pass
+        """,
+    )
+    event = next(e for e in build_host_trace(spans)["traceEvents"] if e["ph"] == "X")
+    assert event["args"]["note"] == "progress 50% ht=elsewhere hk=m"
+    assert "ht" not in event["args"]
+    with pytest.raises(ValueError, match="attribute name"):
+        trace.span("read", **{"note ht": 1})

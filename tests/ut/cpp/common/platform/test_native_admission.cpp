@@ -7320,6 +7320,58 @@ size_t uploads_to(const void *target) {
 }  // namespace
 
 #ifdef CONTEXT_ARCH_A5
+TEST_F(NativeAdmissionTest, DeviceClockCalibrationOnlyTouchesIdleWorkerEndpoints) {
+    constexpr auto key = "SIMPLER_DEVICE_STRACE_ENABLE";
+    std::optional<std::string> saved;
+    if (const char *env = std::getenv(key)) saved = env;
+    auto &logger = HostLogger::get_instance();
+    using simpler::log::LogLevel;
+    const auto previous_level = static_cast<LogLevel>(logger.level());
+    auto restore = RAIIScopeGuard([&] {
+        if (saved) setenv(key, saved->c_str(), 1);
+        else unsetenv(key);
+        logger.set_level(previous_level, true);
+    });
+    const auto env = test_runtime_env();
+    const uint8_t binary = 1;
+    struct Case {
+        bool device;
+        LogLevel level;
+        bool complete;
+        size_t events_per_endpoint;
+        size_t reads_per_endpoint;
+    };
+    constexpr Case cases[] = {
+        {false, LogLevel::TIMING, true, 0, 0},
+        {true, LogLevel::WARN, true, 0, 0},
+        {true, LogLevel::TIMING, true, 2, 2},
+        {true, LogLevel::TIMING, false, 1, 0},  // An overdue marker must not stall work or leak its event.
+    };
+    for (const auto &sample : cases) {
+        control() = {};
+        control().loader_start_rc = 0;
+        control().events_complete = sample.complete;
+        ASSERT_EQ(setenv(key, sample.device ? "1" : "0", 1), 0);
+        logger.set_level(sample.level, true);
+        ColdKernelRunner runner;
+        ASSERT_EQ(
+            simpler_init(
+                &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(),
+                aicore_executor.size(), &binary, 1, &env, nullptr, 0
+            ),
+            0
+        );
+        EXPECT_EQ(control().event_timestamp_reads, sample.reads_per_endpoint);
+        // Re-entering the already initialized runner cannot perturb a live stream.
+        ASSERT_EQ(runner.ensure_device_initialized(), 0);
+        EXPECT_EQ(control().timing_event_creates, sample.events_per_endpoint);
+        ASSERT_EQ(finalize_device(&runner), 0);
+        EXPECT_EQ(control().timing_event_creates, 2 * sample.events_per_endpoint);
+        EXPECT_EQ(control().event_timestamp_reads, 2 * sample.reads_per_endpoint);
+        EXPECT_EQ(control().live_events, 0u);
+    }
+}
+
 TEST_F(NativeAdmissionTest, ProgramRequiresAnSdmaQueueForEveryLaunchLaneBeforePublishing) {
     struct InitRunner : GateRecoveryRunner {
         using GateRecoveryRunner::dma_workspace_addr_;

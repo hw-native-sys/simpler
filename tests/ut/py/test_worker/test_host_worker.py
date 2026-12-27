@@ -1518,6 +1518,66 @@ def _publish_template(harness, index, name, size, *, block=0, step=None):
     _mailbox_store_i32(harness.frame_state_addr(0), worker_mod._TASK_READY)
 
 
+@pytest.mark.parametrize("detail", [False, True])
+def test_chip_trace_covers_arguments_and_result_without_tracing_empty_polls(monkeypatch, detail):
+    records = []
+    monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
+    monkeypatch.setattr(worker_mod, "_host_trace_detail", lambda: detail)
+    monkeypatch.setattr(worker_mod, "_emit_host_span", lambda *args: records.append(args))
+    harness = _TwoFrameLoopHarness()
+    try:
+        harness.start()
+        harness.publish(0, 1, task_slot=17)
+        assert harness.cw.launched[0].wait(5)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+    events = {r[0]: r for r in records}
+    assert len(events) == len(records)
+    key = f"{worker_mod.os.getppid():x}.5.11.0.1"
+    assert f"hf=d{key}" in events["chip.read_request"][6]
+    assert "dispatch_id=1 task_slot=17 group_index=0" in events["chip.read_request"][6]
+    assert all("dispatch_id=1" in record[6] for record in records)
+    assert f"ho=c{key}" in events["chip.publish_result"][6]
+    assert "hk=i" in events["chip.publish_result"][6]
+    assert events["chip.publish_result"][5] == 0
+
+    def contains(parent, child):
+        start, duration = events[parent][4:6]
+        child_start, child_duration = events[child][4:6]
+        assert start <= child_start <= child_start + child_duration <= start + duration
+
+    contains("chip.submit_request", "chip.prepare_arguments")
+    contains("chip.deliver_result", "chip.observe_result")
+    contains("chip.deliver_result", "chip.publish_result")
+    for name in ("chip.check_arguments", "chip.resolve_addresses"):
+        assert (name in events) == detail
+        if detail:
+            contains("chip.prepare_arguments", name)
+
+
+def test_chip_trace_links_refused_submission_to_its_dispatch(monkeypatch):
+    from unittest.mock import MagicMock
+
+    records = []
+    monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
+    monkeypatch.setattr(worker_mod, "_emit_host_span", lambda *args: records.append(args))
+    monkeypatch.setattr(worker_mod, "_materialize_chip_task_args", MagicMock(side_effect=ValueError("bad args")))
+    harness = _TwoFrameLoopHarness()
+    try:
+        harness.start()
+        harness.publish(0, 11, task_slot=17)
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+    finally:
+        harness.close()
+
+    (published,) = [record for record in records if record[0] == "chip.publish_result"]
+    assert f"ho=c{worker_mod.os.getppid():x}.5.11.0.b" in published[6]
+    assert "outcome=1" in published[6]
+
+
 @pytest.mark.parametrize("grow", [False, True])
 def test_chip_child_reuses_template_mapping_for_new_arguments(monkeypatch, grow):
     harness = _TwoFrameLoopHarness()
@@ -4433,7 +4493,7 @@ class TestRunHandle:
     def test_graph_failure_still_emits_graph_build_span(self, monkeypatch):
         worker, _events = self._submission_failure_worker(failures=0)
         emitted = []
-        timestamps = iter((100, 275))
+        timestamps = iter((20, 90, 100, 275, *range(300, 900)))
         monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
         monkeypatch.setattr(worker_mod.time, "monotonic_ns", lambda: next(timestamps))
         monkeypatch.setattr(worker_mod, "_emit_host_span", lambda *args: emitted.append(args))
@@ -4444,8 +4504,12 @@ class TestRunHandle:
         with pytest.raises(ValueError, match="bad graph"):
             worker._submit_l3_locked(bad_graph, None, cast(Any, object()))
 
-        expected_name = f"{worker._host_span_prefix}.graph_build"
-        assert emitted == [(expected_name, 1, 0, 0, 100, 175, "run_id=1 role=facade")]
+        prefix = worker._host_span_prefix
+        assert emitted[:2] == [
+            (f"{prefix}.prepare_run", 1, 0, 0, 20, 70, "run_id=1"),
+            (f"{prefix}.graph_build", 1, 0, 0, 100, 175, "run_id=1 role=facade hz=L3_Worker hn=Orchestrator"),
+        ]
+        assert not any(event[0] == f"{prefix}.close_submission" for event in emitted)
 
     def test_host_spans_active_combines_build_and_runtime_gates(self, monkeypatch):
         monkeypatch.setattr(worker_mod, "HOST_STRACE_ENABLED", True)
@@ -5127,6 +5191,32 @@ class TestRunHandle:
         monkeypatch.setattr(RunHandle, "wait", interrupted_wait)
         with pytest.raises(KeyboardInterrupt):
             handle._wait_for_serialization()
+
+    @pytest.mark.parametrize("timeout", [0, 10, None])
+    def test_nonblocking_wait_skips_poll_records_but_keeps_finalization(self, monkeypatch, timeout):
+        events = []
+        monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
+        monkeypatch.setattr(worker_mod, "_emit_host_span", lambda name, *args: events.append(name))
+
+        class FakeWorker:
+            ready = False
+
+            def _wait_run_handle(self, completion, remaining):
+                return self.ready
+
+            def _finalize_run_handle(self, handle, run_id, error):
+                return error
+
+        worker = FakeWorker()
+        handle = RunHandle(cast(Worker, worker), 1, (), completion=1)
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                handle.wait(0)
+        assert events == []
+        worker.ready = True
+        handle.wait(timeout)
+        waits = [] if timeout == 0 else ["worker.wait_result"]
+        assert events == [*waits, "worker.finalize_result"]
 
     def test_acceptance_wait_does_not_block_completion_waiter(self):
         task = object()

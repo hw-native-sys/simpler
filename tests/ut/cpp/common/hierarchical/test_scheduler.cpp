@@ -1863,6 +1863,30 @@ TEST(WorkerManagerTest, WorkerThreadUsesOneProgressOwnerForActiveAndStagedLanes)
     allocator.shutdown();
 }
 
+TEST(WorkerManagerTest, TaskWaitExcludesNonblockingProbes) {
+    ScopedHostSpanCapture host_span_capture;
+    TaskCompletion completion;
+    auto run = std::make_shared<RunState>(73, PipelineSlotLease{});
+    completion.attach(run);
+    EXPECT_FALSE(completion.wait(0.0));
+    EXPECT_TRUE(captured_host_spans_empty());
+    completion.succeed();
+    EXPECT_TRUE(completion.wait(std::nullopt));
+    EXPECT_TRUE(captured_host_span("node.task_wait"));
+}
+
+TEST(WorkerManagerTest, RootWaitExcludesNonblockingProbes) {
+    ScopedHostSpanCapture host_span_capture;
+    Orchestrator orchestrator;
+    RunState run(73, PipelineSlotLease{});
+    EXPECT_FALSE(orchestrator.wait_root_for(run, 0.0));
+    run.phase.store(RunPhase::COMPLETED);
+    EXPECT_TRUE(orchestrator.wait_root_for(run, 0.0));
+    EXPECT_TRUE(captured_host_spans_empty());
+    EXPECT_TRUE(orchestrator.wait_root_for(run, 1.0));
+    EXPECT_EQ(captured_host_span("node.root_wait"), simpler_host_trace_detail_enabled());
+}
+
 TEST(WorkerManagerTest, DispatchAndCompletionEmitHostSpans) {
     ScopedHostSpanCapture host_span_capture;
 
@@ -1891,7 +1915,17 @@ TEST(WorkerManagerTest, DispatchAndCompletionEmitHostSpans) {
     endpoint_ptr->emit(WorkerProgressKind::COMPLETED, submitted);
     worker.progress();
     ASSERT_EQ(completed.size(), 1u);
-    EXPECT_TRUE(captured_host_span(simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::Complete)));
+    const auto start = captured_host_span_attrs("node.dispatch");
+    const auto finish = captured_host_span_attrs("node.complete");
+    const auto track = "L2_Worker_0_Dispatch:" + std::to_string(submitted.dispatch_id);
+    std::ostringstream flow;
+    flow << std::hex << getpid() << "." << 73 << "." << slot << ".0." << submitted.dispatch_id;
+    EXPECT_NE(start.find("hb=" + track), std::string::npos) << start;
+    EXPECT_NE(finish.find("he=" + track), std::string::npos) << finish;
+    EXPECT_NE(start.find("ho=d" + flow.str()), std::string::npos) << start;
+    EXPECT_NE(finish.find("hf=c" + flow.str()), std::string::npos) << finish;
+    EXPECT_LE(start.size(), SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY);
+    EXPECT_LE(finish.size(), SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY);
 
     worker.stop();
     allocator.shutdown();
@@ -2114,11 +2148,13 @@ TEST(WorkerManagerTest, StopBeforeProgressDoesNotActivatePreparedSuccessor) {
 }
 
 TEST(WorkerManagerTest, SubmitExceptionQuiescesEndpointOwnedPublication) {
+    ScopedHostSpanCapture host_span_capture;
     Ring allocator;
     allocator.init(/*heap_bytes=*/0);
     TaskSlot slot = make_progress_slot(allocator, /*run_id=*/21, /*pipeline_slot=*/0, /*generation=*/1);
     ASSERT_NE(slot, INVALID_SLOT);
 
+    allocator.slot_state(slot)->worker_type = WorkerType::SUB;
     WorkerThread worker;
     auto endpoint = std::make_unique<DeterministicProgressEndpoint>();
     DeterministicProgressEndpoint *endpoint_ptr = endpoint.get();
@@ -2141,6 +2177,12 @@ TEST(WorkerManagerTest, SubmitExceptionQuiescesEndpointOwnedPublication) {
     ASSERT_EQ(completed.size(), 1u);
     EXPECT_EQ(completed[0].outcome, EndpointOutcome::ENDPOINT_FAILURE);
     EXPECT_FALSE(worker.busy());
+    const auto start = captured_host_span_attrs("node.dispatch");
+    const auto finish = captured_host_span_attrs("node.complete");
+    EXPECT_NE(start.find("hb=SubWorker_0_Dispatch:1"), std::string::npos) << start;
+    EXPECT_NE(finish.find("he=SubWorker_0_Dispatch:1"), std::string::npos) << finish;
+    EXPECT_EQ(start.find("ho="), std::string::npos);
+    EXPECT_EQ(finish.find("hf="), std::string::npos);
     allocator.shutdown();
 }
 
@@ -5458,6 +5500,9 @@ TEST_F(SchedulerFixture, ADispatchingLoopIterationEmitsOneSpanCountingWhatItDid)
     EXPECT_NE(attrs.find(" dispatch_ns="), std::string::npos) << attrs;
     EXPECT_NE(attrs.find(" spins="), std::string::npos) << attrs;
     EXPECT_EQ(sched.dispatched_total(), 1u);
+    EXPECT_NE(attrs.find("hz=L3_Worker hn=Scheduler"), std::string::npos) << attrs;
+    EXPECT_EQ(captured_host_span("node.commands"), simpler_host_trace_detail_enabled());
+    EXPECT_EQ(captured_host_span("node.dispatch_pass"), simpler_host_trace_detail_enabled());
 
     std::ostringstream expected;
     expected << "role=scheduler run_id=" << run_id << " task_slot=" << submitted.task_slot

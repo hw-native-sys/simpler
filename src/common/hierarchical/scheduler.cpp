@@ -391,7 +391,8 @@ void Scheduler::run() {
 
         // Handing off ACTIVATE returns a staging slot after the previous
         // completion wake. Recheck nested credit on that transition as well.
-        const bool endpoint_changed = cfg_.manager->progress();
+        bool sub_changed = false;
+        const bool endpoint_changed = cfg_.manager->progress(&sub_changed);
 
 #if SIMPLER_HOST_STRACE
         const int64_t drain_start_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
@@ -424,7 +425,7 @@ void Scheduler::run() {
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
-        if (drained == 0 && !submitted && dispatched == 0) {
+        if (!endpoint_changed && !sub_changed && drained == 0 && !submitted && dispatched == 0) {
             spins++;
         } else {
             if (trace_loop) {
@@ -434,11 +435,23 @@ void Scheduler::run() {
                     " dispatched=" + std::to_string(dispatched) +
                     " drain_ns=" + std::to_string(drain_end_ns - drain_start_ns) +
                     " command_ns=" + std::to_string(command_end_ns - drain_end_ns) +
-                    " dispatch_ns=" + std::to_string(loop_end_ns - command_end_ns) + " spins=" + std::to_string(spins);
+                    " dispatch_ns=" + std::to_string(loop_end_ns - command_end_ns) + " spins=" + std::to_string(spins) +
+                    " progress=" + std::to_string(endpoint_changed || sub_changed) + " hz=L" +
+                    std::to_string(simpler::host_trace::worker_level()) + "_Worker hn=Scheduler";
                 simpler::host_trace::emit(
                     simpler::host_trace::host_span_name(simpler::host_trace::HostSpan::SchedulerLoop), 0, 0, 0,
                     loop_start_ns, loop_end_ns - loop_start_ns, loop_attrs.c_str()
                 );
+                if (simpler_host_trace_detail_enabled()) {
+                    using namespace simpler::host_trace;
+                    auto phase = [](HostSpan name, int64_t start, int64_t end) {
+                        if (end > start) emit(host_span_name(name), 0, 0, 1, start, end - start, "");
+                    };
+                    phase(HostSpan::EndpointProgress, loop_start_ns, drain_start_ns);
+                    phase(HostSpan::Drain, drain_start_ns, drain_end_ns);
+                    phase(HostSpan::Commands, drain_end_ns, command_end_ns);
+                    phase(HostSpan::DispatchPass, command_end_ns, loop_end_ns);
+                }
             }
             spins = 0;
         }
