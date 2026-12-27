@@ -28,6 +28,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import Any, Optional, cast
@@ -3654,6 +3655,34 @@ class TestLifecycle:
         hw.init()
         hw.close()
 
+    def test_close_reaps_children_before_reporting_run_retirement_error(self, monkeypatch):
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]), transport="mailbox")
+        failure = worker_mod._RunRetirementError("run retirement failed")
+        native_close = _Worker.close
+
+        def close_and_report(native):
+            native_close(native)
+            raise failure
+
+        hw.init()
+        try:
+            pids = tuple(hw._sub_pids)
+            assert len(pids) == 2
+            with monkeypatch.context() as scoped:
+                scoped.setattr(_Worker, "close", close_and_report)
+                with pytest.raises(worker_mod._RunRetirementError) as caught:
+                    hw.close()
+
+            assert caught.value is failure
+            assert hw._worker is None and hw._orch is None
+            for pid in pids:
+                with pytest.raises(ChildProcessError):
+                    worker_mod.os.waitpid(pid, worker_mod.os.WNOHANG)
+            assert hw._close_framework() is failure
+        finally:
+            if hw._worker is not None:
+                hw.close()
+
     def test_context_manager(self):
         with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as hw:
             hw.register(lambda args: None, kind="sub")
@@ -5585,6 +5614,63 @@ class TestRunHandle:
 
         assert hw._finalize_run_handle(handle, 1, None) is interrupt
         assert not hw._accepted_run_handles
+
+    def test_empty_run_drains_worker_remote_debt_once(self, monkeypatch):
+        worker = Worker(WorkerSpec(3))
+        released = []
+        worker._orch = cast(Any, SimpleNamespace(_wait_run=lambda task: None, _release_run=released.append))
+        handle = RunHandle(worker, 1, (), completion=1)
+        worker._accepted_run_handles.add(handle)
+        debt = worker_mod.RemoteBufferHandle._from_remote_allocation(
+            worker_id=0, buffer_id=7, generation=1, address_space=worker_mod.RemoteAddressSpace.REMOTE_DEVICE, nbytes=4
+        )
+        worker._pending_remote_buffer_frees.append(debt)
+        freed = []
+        monkeypatch.setattr(worker, "_send_remote_free", freed.append)
+        steps = []
+        monkeypatch.setattr(
+            worker, "_finalize_run_handle", partial(worker._finalize_run_handle, _after_step=steps.append)
+        )
+
+        handle.result()
+        handle.result()
+
+        assert "remote_slot_refs" not in steps and "worker_chip_host_buffers" not in steps
+        assert steps.count("remote_frees") == 1
+        assert freed == [debt] and not worker._pending_remote_buffer_frees
+        assert handle._resources.retired and handle._cleanup_published
+        assert released == [1] and handle not in worker._accepted_run_handles
+
+    def test_retirement_drains_domain_released_after_cleanup_selection(self, monkeypatch):
+        worker = Worker(WorkerSpec(3))
+        worker._worker = cast(Any, object())
+        worker._orch = cast(Any, _StubOrch())
+        handle = RunHandle(worker, 1, ())
+        worker._accepted_run_handles.add(handle)
+        resources = handle._resources
+        domain = worker_mod.CommDomainHandle(
+            name="late",
+            workers=(),
+            contexts={},
+            allocation_id=1,
+            _release_fn=lambda released: worker._release_domain_handle(released, resources),
+        )
+        freed = []
+        monkeypatch.setattr(worker, "_release_domain_now", freed.append)
+        steps = []
+
+        def release_during_remote_frees():
+            pool.submit(domain.release).result(timeout=5.0)
+            assert resources.pending_release_domains == [domain] and not freed
+
+        monkeypatch.setattr(worker, "_flush_pending_remote_frees", release_during_remote_frees)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert worker._finalize_run_handle(handle, 1, None, _after_step=steps.append) is None
+
+        assert {"pending_global_domains", "live_global_domains", "pending_domains", "live_domains"}.isdisjoint(steps)
+        assert steps.index("remote_frees") < steps.index("retire_domains") < steps.index("native_run")
+        assert resources.retired and not resources.pending_release_domains
+        assert domain.freed and freed == [domain]
 
     def test_finalize_drains_after_a_post_step_interrupt_and_close_completes(self):
         interrupt = KeyboardInterrupt("post-step")

@@ -103,6 +103,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _read_group_member,
     _region_vmm_granularity,
     _RunBufferUses,
+    _RunRetirementError,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
     _UnadmittedAllocationError,
@@ -7053,6 +7054,7 @@ class Worker:
 
         # Level-3+ internals
         self._worker: _Worker | None = None
+        self._run_retirement_error: _RunRetirementError | None = None
         self._orch: Orchestrator | None = None
         self._chip_shms: list[SharedMemory] = []
         self._chip_pids: list[int] = []
@@ -8153,6 +8155,8 @@ class Worker:
         with self._remote_import_release_mu:
             release_states = self._pending_remote_import_release_states
             pending_imports = self._pending_remote_import_releases
+            if not pending_imports and not release_states and not self._pending_remote_buffer_frees:
+                return
             self._pending_remote_import_releases = []
             for handle in release_states:
                 if handle not in pending_imports:
@@ -11856,10 +11860,12 @@ class Worker:
         with resources.domain_lock:
             resources.domains_fenced = True
             resources.retired = True
-            stragglers = list(resources.pending_release_domains)
-            global_stragglers = list(resources.pending_release_global_domains)
             resources.live_global_domains.clear()
             resources.live_domains.clear()
+            stragglers = resources.pending_release_domains.copy()
+            global_stragglers = resources.pending_release_global_domains.copy()
+        if not stragglers and not global_stragglers and not resources.retained_domain_uses:
+            return
 
         straggler_ids = {id(handle) for handle in (*stragglers, *global_stragglers)}
 
@@ -11888,6 +11894,10 @@ class Worker:
                 with handle._run_use_lock:
                     handle._run_uses.pop(id(resources), None)
                 resources.retained_domain_uses.pop(self._domain_provenance_key(handle), None)
+
+        if not stragglers and not global_stragglers:
+            _raise_cleanup_first(retire_use, list(resources.retained_domain_uses.values()))
+            return
 
         _raise_cleanup_first(
             lambda drain: drain(),
@@ -18178,6 +18188,73 @@ class Worker:
             self._retire_native_submission(handle)
         return native_error
 
+    def _run_cleanup_cursor(
+        self,
+        resources: _RunResources,
+        run_id: int,
+        orch: Orchestrator | None,
+        native_error: BaseException | None,
+        l2_draining: bool,
+    ) -> _RunFinalizationCursor:
+        """Build one-shot cleanup in ownership order after the execution fence."""
+
+        def _release_native_run() -> None:
+            if orch is None:
+                raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
+            orch._release_run(run_id)
+
+        def _release_host_mapping_uses() -> None:
+            if self._host_group_mappings is not None:
+                self._host_group_mappings.release(run_id)
+            resources.retained_host_run_id = None
+            resources.release_mpi_host_backings()
+
+        steps: list[tuple[str, Any]] = []
+        if native_error is not None:
+            steps.append(("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, l2_draining)))
+        if resources.remote_slot_refs:
+            steps.append(("remote_slot_refs", lambda: self._release_active_remote_slot_refs(resources)))
+        # Releasing this run's claims can unblock frees from earlier runs.
+        steps.append(("remote_frees", self._flush_pending_remote_frees))
+        steps.append(("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)))
+        if resources.worker_chip_orch_comm_host_buffers:
+            steps.append(("worker_chip_host_buffers", resources.worker_chip_orch_comm_host_buffers.clear))
+        # Only releases can arrive after the fence. Retirement below always
+        # claims late requests, including those enqueued by an earlier step.
+        with resources.domain_lock:
+            sweep_domains = bool(
+                resources.live_domains
+                or resources.live_global_domains
+                or resources.pending_release_domains
+                or resources.pending_release_global_domains
+            )
+        if sweep_domains:
+            steps.extend(
+                (
+                    (
+                        "pending_global_domains",
+                        lambda: self._execute_pending_global_domain_releases(resources),
+                    ),
+                    (
+                        "live_global_domains",
+                        lambda: self._release_all_live_global_domains(
+                            resources,
+                            include_retained=native_error is not None,
+                        ),
+                    ),
+                    ("pending_domains", lambda: self._execute_pending_domain_releases(resources)),
+                    (
+                        "live_domains",
+                        lambda: self._release_all_live_domains(resources, include_retained=native_error is not None),
+                    ),
+                )
+            )
+        steps.append(("retire_domains", lambda: self._retire_run_domains(resources)))
+        steps.append(("native_run", _release_native_run))
+        if resources.retained_host_run_id is not None or resources.mpi_host_views:
+            steps.append(("host_mapping_uses", _release_host_mapping_uses))
+        return _RunFinalizationCursor(steps=tuple(steps))
+
     def _finalize_run_handle_unlocked(  # noqa: PLR0912 -- one extra branch for the L2 pop-under-lock guard
         self,
         handle: RunHandle,
@@ -18186,18 +18263,13 @@ class Worker:
         *,
         _after_step: Any | None = None,
     ) -> BaseException | None:
-        # A direct-chip run owns no orchestration state: its lane attempts native
-        # finalization before reaching terminal, and this worker built no domains,
-        # remote slots or chip regions for it. Failed native cleanup is retained
-        # for owner close; no direct-chip run enters the orchestration cursor below —
-        # driving those steps here would report a cleanup failure for state that
-        # was never created. The membership check and both removals share one lock
-        # acquisition (pop(..., None), not del) so a concurrent Worker.close() clearing
-        # these same dicts can never make this raise KeyError or read a half-updated pair.
-        with self._registry_lock:
-            chip_run = self._chip_runs.pop(run_id, None)
-            was_l2_run = chip_run is not None
-        if was_l2_run:
+        # Only direct L2 registers chip runs. Claim the entry under the
+        # registry lock so concurrent close cannot claim it a second time.
+        chip_run = None
+        if self.level == 2:
+            with self._registry_lock:
+                chip_run = self._chip_runs.pop(run_id, None)
+        if chip_run is not None:
             prepared = isinstance(handle, PreparedSubmission)
             # A failed run ends its native uses only with the lane's recovery proof
             # (native context destroyed and caller last use proven). Without it, the
@@ -18262,45 +18334,7 @@ class Worker:
             # Another run may reclaim a shared window as soon as this flag is visible.
             resources.domains_fenced = True
 
-            def _release_native_run() -> None:
-                if orch is None:
-                    raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
-                orch._release_run(run_id)
-
-            def _release_host_mapping_uses() -> None:
-                if self._host_group_mappings is not None:
-                    self._host_group_mappings.release(run_id)
-                resources.retained_host_run_id = None
-                resources.release_mpi_host_backings()
-
-            cursor = _RunFinalizationCursor(
-                steps=(
-                    ("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, l2_draining)),
-                    ("remote_slot_refs", lambda: self._release_active_remote_slot_refs(resources)),
-                    ("remote_frees", self._flush_pending_remote_frees),
-                    ("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)),
-                    ("worker_chip_host_buffers", resources.worker_chip_orch_comm_host_buffers.clear),
-                    (
-                        "pending_global_domains",
-                        lambda: self._execute_pending_global_domain_releases(resources),
-                    ),
-                    (
-                        "live_global_domains",
-                        lambda: self._release_all_live_global_domains(
-                            resources,
-                            include_retained=native_error is not None,
-                        ),
-                    ),
-                    ("pending_domains", lambda: self._execute_pending_domain_releases(resources)),
-                    (
-                        "live_domains",
-                        lambda: self._release_all_live_domains(resources, include_retained=native_error is not None),
-                    ),
-                    ("retire_domains", lambda: self._retire_run_domains(resources)),
-                    ("native_run", _release_native_run),
-                    ("host_mapping_uses", _release_host_mapping_uses),
-                )
-            )
+            cursor = self._run_cleanup_cursor(resources, run_id, orch, native_error, l2_draining)
             cursor.drain(_after_step)
         except BaseException as exc:  # noqa: BLE001
             # Any escape outside a committed cursor edge has ambiguous cleanup
@@ -19589,7 +19623,12 @@ class Worker:
 
             def _close_worker() -> None:
                 if self._worker:
-                    self._worker.close()
+                    try:
+                        self._worker.close()
+                    except _RunRetirementError as exc:
+                        # Native shutdown succeeded. Reap every child before
+                        # reporting the error, even across journal retries.
+                        self._run_retirement_error = exc
                     self._worker = None
                     self._orch = None
                 for link in self._mpi_host_links.values():
@@ -19760,7 +19799,7 @@ class Worker:
                 raise error
             if exit_error is None:
                 exit_error = self._cleanup_journal.drive_kinds({"domain-retirement"})
-        return exit_error
+        return exit_error or self._run_retirement_error
 
     def __enter__(self) -> Worker:
         return self
