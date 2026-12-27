@@ -1174,7 +1174,7 @@ class TestGroupTaskArgs:
             kind="CHIP_CALLABLE",
             digest=bytes(32),
             eligible_worker_ids=(0, 1, 2),
-            target=SimpleNamespace(sig_count=0),
+            target=ChipCallable.build(signature=[], func_name="group", binary=b"host", children=[]),
         )
         resolve = worker._resolve_handle_locked
 
@@ -1553,13 +1553,16 @@ class TestTaskArgs:
         args.add_tensor(_dev_ref(0x2, (3,), DataType.FLOAT16), TensorArgType.OUTPUT)
         args.add_tensor(_dev_ref(0x3, (4,), DataType.INT8), TensorArgType.INOUT)
         args.add_tensor(_dev_ref(0x4, (5,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
-        args.add_tensor(_dev_ref(0x5, (6,), DataType.INT32), TensorArgType.NO_DEP)
+        args.add_tensor(_dev_ref(0x5, (6,), DataType.INT32), TensorArgType.INOUT, no_dep=True)
         assert args.tensor_count() == 5
         assert args.tag(0) == TensorArgType.INPUT
         assert args.tag(1) == TensorArgType.OUTPUT
         assert args.tag(2) == TensorArgType.INOUT
         assert args.tag(3) == TensorArgType.OUTPUT_EXISTING
-        assert args.tag(4) == TensorArgType.NO_DEP
+        assert args.tag(4) == TensorArgType.INOUT
+        assert args.direction(4) == ArgDirection.INOUT
+        assert args.no_dep(4)
+        assert not args.no_dep(2)
 
     def test_set_tag(self):
         args = TaskArgs()
@@ -1886,7 +1889,15 @@ class TestRemoteTaskArgsSidecar:
         assert not hasattr(task_interface_module, "RemoteTaskArgs")
         assert "RemoteTaskArgs" not in task_interface_module.__all__
 
-    def test_remote_buffer_ref_uses_whole_backing_and_sidecar_view(self):
+    @pytest.mark.parametrize(
+        ("request_transfer", "expected"),
+        [
+            (None, TensorTransfer.H2D),
+            (TensorTransfer.H2D, TensorTransfer.H2D),
+            (TensorTransfer.NONE, TensorTransfer.NONE),
+        ],
+    )
+    def test_remote_buffer_ref_uses_whole_backing_and_sidecar_view(self, request_transfer, expected):
         handle = RemoteBufferHandle._from_remote_allocation(
             worker_id=3,
             buffer_id=11,
@@ -1899,12 +1910,14 @@ class TestRemoteTaskArgsSidecar:
         ref = RemoteTensorRef(handle=handle, offset=8, shape=(4,), dtype=DataType.UINT8)
 
         args = TaskArgs()
-        args.add_tensor(ref, TensorArgType.OUTPUT)
+        args.add_tensor(ref, TensorArgType.OUTPUT, transfer=request_transfer)
         args.add_scalar(9)
 
         assert args.tensor_count() == 1
         # An arg destined for a remote worker carries a REMOTE_SIDECAR placeholder ref (no local backing).
         assert args.tensor(0).buffer.backend_kind == BackendKind.REMOTE_SIDECAR
+        assert args.tensor(0).buffer.address_space == AddressSpace.HOST
+        assert args.transfer(0) == expected
         assert args.snapshot_for_replay() is None
         assert args.tensor(0).buffer.nbytes == 64
         assert args.tensor(0).byte_offset == 8
@@ -2133,9 +2146,9 @@ class TestRemoteTaskArgsSidecar:
         assert args_bad_tag not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
         assert args_bad_tag.tensor_count() == 0
 
-        # Non-inline REMOTE_DEVICE failures (OOB descriptor, rejected H2D) and remote append
-        # after add_scalar() must leave neither placeholders nor stale sidecar storage behind.
-        remote_dev_handle = RemoteBufferHandle._from_remote_allocation(  # noqa: SLF001
+        # A resident allocation has no shared Host FD for MAP. Rejected arguments
+        # must leave neither placeholders nor stale sidecar storage behind.
+        owner = RemoteBufferHandle._from_remote_allocation(  # noqa: SLF001
             worker_id=3,
             buffer_id=19,
             generation=1,
@@ -2144,14 +2157,14 @@ class TestRemoteTaskArgsSidecar:
             remote_addr=0xCAFE,
             rkey_or_token=0xBEEF,
         )
-        remote_dev_ref = RemoteTensorRef(handle=remote_dev_handle, offset=0, shape=(4,), dtype=DataType.UINT8)
-        args_bad_dev_transfer = TaskArgs()
-        with pytest.raises((ValueError, RuntimeError)):
-            args_bad_dev_transfer.add_tensor(remote_dev_ref, TensorArgType.INPUT, transfer=TensorTransfer.H2D)
-        assert args_bad_dev_transfer.tensor_count() == 0
-        assert args_bad_dev_transfer not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
+        resident = RemoteTensorRef(handle=owner, offset=0, shape=(4,), dtype=DataType.UINT8)
+        args_bad_map = TaskArgs()
+        with pytest.raises(ValueError, match="MAP"):
+            args_bad_map.add_tensor(resident, TensorArgType.INPUT, transfer=TensorTransfer.MAP)
+        assert args_bad_map.tensor_count() == 0
+        assert args_bad_map not in task_interface_module._REMOTE_TASK_ARGS_STORAGE  # noqa: SLF001
 
-        oob_ref = RemoteTensorRef(handle=remote_dev_handle, offset=0, shape=(4,), dtype=DataType.UINT8)
+        oob_ref = RemoteTensorRef(handle=owner, offset=0, shape=(4,), dtype=DataType.UINT8)
         object.__setattr__(oob_ref, "offset", 16)
         args_oob = TaskArgs()
         with pytest.raises(ValueError):
@@ -2471,7 +2484,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         assert pool is not None
 
         def receive(data):
-            flags = wire.HOST_INLINE_L3_ARGS | (TensorArgType.INPUT.value << 4) | (TensorTransfer.H2D.value << 2)
+            flags = wire.TENSOR_ARG_PRESENT | (TensorArgType.INPUT.value << 4) | (TensorTransfer.H2D.value << 2)
             desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 16, 0, 0, 0, 0, 16, flags)
             payload = wire.RemoteTaskArgsWire(
                 (_remote_arg_tensor((16,), nbytes=16),), (wire.RemoteTensorSidecar(True, desc),), (), data
@@ -2564,6 +2577,28 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         finally:
             worker._release_all_buffers()
 
+    @pytest.mark.parametrize(
+        ("flags", "access", "error"),
+        [
+            (0, AccessMode.READ, "missing task argument metadata"),
+            (0x42, AccessMode.READWRITE, "invalid task argument metadata"),
+            (0x0A, AccessMode.READ, "invalid Host transfer"),
+            (0x12, AccessMode.READ, "exceeds access grant"),
+            (0x02, AccessMode.WRITE, "exceeds access grant"),
+        ],
+    )
+    def test_remote_window_refuses_missing_or_unauthorized_direction(self, flags, access, error):
+        from simpler import remote_l3_protocol as wire
+
+        desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.REMOTE_WINDOW, 0, 1, 0, 4, 0, 0, 1, 0, 0, flags)
+        backing = _session_buffer_minter()(4)
+        try:
+            backing.access = access
+            with pytest.raises(ValueError, match=error):
+                wire.decode_tensor_argument(desc, backing.to_descriptor())
+        finally:
+            backing.close()
+
     def test_tensor_extent_rejects_mismatched_shape_and_stride_counts(self):
         from simpler.remote_l3_session import _tensor_extent_bytes
 
@@ -2600,7 +2635,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
     @pytest.mark.parametrize(
         ("flags", "tag", "transfer", "address_space"),
         [
-            (0, TensorArgType.INPUT, TensorTransfer.H2D, AddressSpace.HOST),
+            (0x06, TensorArgType.INPUT, TensorTransfer.H2D, AddressSpace.HOST),
             (0x23, TensorArgType.INOUT, TensorTransfer.NONE, AddressSpace.HOST),
             (0x27, TensorArgType.INOUT, TensorTransfer.H2D, AddressSpace.HOST),
             (0x23, TensorArgType.INOUT, TensorTransfer.NONE, AddressSpace.DEVICE),
@@ -2656,7 +2691,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             worker_id=3,
             mint_inline_buffer=_session_buffer_minter(),
             host_writebacks=writebacks,
-            forward_mapped_host=bool(flags),
+            forward_mapped_host=bool(flags & 1),
         )
 
         try:
@@ -2666,7 +2701,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             assert arg.byte_offset == 0
             assert args.tag(0) == tag
             assert args.transfer(0) == transfer
-            assert writebacks == ([backing] if flags else [])
+            assert writebacks == ([backing] if flags & 1 else [])
             assert ctypes.string_at(backing.base, 4) == b"abcd"
         finally:
             for backing in reversed(inline_backings):
@@ -2695,7 +2730,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             0,
             wire.HOST_STAGED
             | wire.HOST_INLINE_WRITEBACK
-            | wire.HOST_INLINE_L3_ARGS
+            | wire.TENSOR_ARG_PRESENT
             | (TensorArgType.INOUT.value << 4)
             | (TensorTransfer.H2D.value << 2),
         )
@@ -2749,7 +2784,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         worker.create_buffer.side_effect = mint
         worker.release_buffer.side_effect = lambda buf: buf.close()
         stage = _HostStage(worker, False)
-        flags = wire.HOST_INLINE_L3_ARGS | (TensorArgType.INPUT.value << 4) | (TensorTransfer.H2D.value << 2)
+        flags = wire.TENSOR_ARG_PRESENT | (TensorArgType.INPUT.value << 4) | (TensorTransfer.H2D.value << 2)
         data = b"x" * size
         token = 0
         if size > (1 << 20):
@@ -2781,7 +2816,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             stage.close()
 
     @pytest.mark.parametrize("staged", [False, True])
-    def test_mpi_untagged_h2d_rebuilds_write_only_chip_output(self, staged):
+    def test_mpi_output_allows_local_read_after_write_without_widening_owner_grant(self, staged):
         from unittest.mock import Mock
 
         from simpler import remote_l3_protocol as wire
@@ -2789,13 +2824,18 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         mint = _session_buffer_minter()
         worker = Mock(spec=Worker)
-        chip = worker._resolve_handle.return_value.target
-        chip.sig_count = 1
-        chip.sig.return_value = ArgDirection.OUT
+        worker._resolve_handle.return_value.target = ChipCallable.build(
+            signature=[ArgDirection.OUT], func_name="write", binary=b"x", children=[]
+        )
         worker.create_buffer.side_effect = mint
         worker.release_buffer.side_effect = lambda buf: buf.close()
         stage = _HostStage(worker, False)
-        flags = wire.HOST_INLINE_WRITEBACK
+        flags = (
+            wire.HOST_INLINE_WRITEBACK
+            | wire.TENSOR_ARG_PRESENT
+            | (TensorArgType.OUTPUT_EXISTING.value << 4)
+            | (TensorTransfer.H2D.value << 2)
+        )
         data = bytes(4)
         if staged:
             flags |= wire.HOST_STAGED
@@ -2804,16 +2844,37 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         desc = wire.RemoteTensorDesc(
             wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 4, 0, 0, int(staged), 0, len(data), flags
         )
-        payload = wire.RemoteTaskArgsWire(
-            (_remote_arg_tensor((4,), nbytes=4),), (wire.RemoteTensorSidecar(True, desc),), (), data
+        owner = BufferDescriptor(
+            identity=CanonicalIdentity(mint_owner_instance_id(), 7, 1),
+            address_space=AddressSpace.HOST,
+            access=AccessMode.WRITE,
+            backend_kind=BackendKind.REMOTE_SIDECAR,
+            nbytes=4,
+            body=b"",
         )
+        output = owner.tensor((4,), DataType.UINT8)
+        payload = wire.RemoteTaskArgsWire((output,), (wire.RemoteTensorSidecar(True, desc),), (), data)
         backings = []
+        writebacks = []
         try:
             args, backings = _materialize_task_args(
-                payload, {}, 0, mint_inline_buffer=mint, stage=stage, chip_handle=Mock(), host_writebacks=[]
+                payload, {}, 0, mint_inline_buffer=mint, stage=stage, chip_handle=Mock(), host_writebacks=writebacks
             )
             assert args.tag(0) == TensorArgType.OUTPUT_EXISTING
-            assert args.tensor(0).buffer.access == AccessMode.WRITE
+            assert args.tensor(0).buffer.identity != owner.identity
+            assert args.tensor(0).buffer.access == AccessMode.READWRITE
+            local = stage.views[0].backing if staged else writebacks[0]
+            with local.host_view() as data:
+                data[:] = b"abcd"
+                assert bytes(data) == b"abcd"
+            child = TaskArgs()
+            child.add_tensor(args.tensor(0), TensorArgType.INPUT)
+            assert child.tensor(0).buffer == local.to_descriptor()
+            with pytest.raises(ValueError, match="not granted"):
+                child.add_tensor(output, TensorArgType.INPUT)
+            if staged:
+                stage.complete = True
+                assert stage.control(wire.ControlName.READ_HOST_STAGE, struct.pack("<QIQI", 1, 0, 0, 4)) == b"abcd"
         finally:
             for buf in backings:
                 buf.close()
@@ -2833,7 +2894,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         flags = (
             wire.HOST_STAGED
             | wire.HOST_INLINE_WRITEBACK
-            | wire.HOST_INLINE_L3_ARGS
+            | wire.TENSOR_ARG_PRESENT
             | (tag.value << 4)
             | (TensorTransfer.H2D.value << 2)
         )
@@ -2872,7 +2933,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         identity = CanonicalIdentity(mint_owner_instance_id(), 7, 3)
         parent = create_host_fd_buffer(identity, 8, access)
         key = struct.pack("<8sQI", bytes(identity.owner_instance_id), 7, 3)
-        flags = wire.HOST_FD | wire.HOST_INLINE_L3_ARGS | (tag.value << 4) | (TensorTransfer.MAP.value << 2)
+        flags = wire.HOST_FD | wire.TENSOR_ARG_PRESENT | (tag.value << 4) | (TensorTransfer.MAP.value << 2)
         if tag != TensorArgType.INPUT:
             flags |= wire.HOST_INLINE_WRITEBACK
         desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 4, 0, 0, 0, 0, 0, flags)
@@ -2958,7 +3019,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             generation=0,
             inline_payload_offset=0,
             inline_payload_len=4,
-            flags=0,
+            flags=0x06,  # INPUT, HOST/H2D
         )
         wire = RemoteTaskArgsWire((tensor,), (RemoteTensorSidecar(True, desc),), (), b"abcd")
         minter = _session_buffer_minter()
@@ -3004,7 +3065,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
                 generation=1,
                 inline_payload_offset=0,
                 inline_payload_len=0,
-                flags=0,
+                flags=0x06,  # INPUT, HOST/H2D
             )
             wire = RemoteTaskArgsWire((tensor,), (RemoteTensorSidecar(True, desc),), (), b"")
 
@@ -3050,7 +3111,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
                     generation=1,
                     inline_payload_offset=0,
                     inline_payload_len=0,
-                    flags=0,
+                    flags=0x06,  # INPUT, HOST/H2D
                 )
 
             tensor = _remote_arg_tensor((4,), nbytes=8)
@@ -3097,7 +3158,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
                 generation=1,
                 inline_payload_offset=0,
                 inline_payload_len=0,
-                flags=0,
+                flags=0x06,  # INPUT, HOST/H2D
             )
             wire = RemoteTaskArgsWire((tensor,), (RemoteTensorSidecar(True, desc),), (), b"")
 
@@ -3133,7 +3194,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
                 generation=1,
                 inline_payload_offset=0,
                 inline_payload_len=0,
-                flags=0,
+                flags=0x06,  # INPUT, HOST/H2D
             )
             wire = RemoteTaskArgsWire(
                 (_remote_arg_tensor((4,), nbytes=8),), (RemoteTensorSidecar(True, desc),), (), b""

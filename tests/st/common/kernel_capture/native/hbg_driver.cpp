@@ -114,6 +114,7 @@ static void check_program_packet(
     ChipStorageTaskArgs args;
     args.add_tensor(make_tensor_external(input, shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D));
     args.add_tensor(make_tensor_external(output, shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D));
+    args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
     args.add_tensor(make_tensor_external(&control, one, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D));
     args.add_scalar(0);
     NativeRunDescriptor descriptor{};
@@ -196,6 +197,7 @@ int main(int argc, char **argv) {
     args.add_tensor(
         make_tensor_external(output, shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE)
     );
+    args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
     int32_t host_control = scenario == 6 ? 13 : 3;
     const uint32_t control_shape[]{1};
     if (a5 && scenario == 13) {

@@ -359,15 +359,7 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
                 }
             }
             if (staging.writes) desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
-            if (caps_.kind == WorkerEndpointKind::REMOTE_L3) {
-                desc.flags |= remote_l3::host_inline_l3_args_flags(a.tag(i), a.transfer(i));
-            } else if (staging.fd >= 0 || a.transfer(i) == TensorTransfer::NONE) {
-                // CHIP signature directions, rather than the parent DAG tags, govern writeback.
-                const auto tag = !staging.writes ? TensorArgType::INPUT :
-                                 staging.reads   ? TensorArgType::INOUT :
-                                                   TensorArgType::OUTPUT_EXISTING;
-                desc.flags |= remote_l3::host_inline_l3_args_flags(tag, a.transfer(i));
-            }
+            desc.flags |= remote_l3::tensor_arg_flags(a.tag(i), a.transfer(i));
 
             Tensor wire_tensor = ref;
             wire_tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
@@ -394,6 +386,7 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
         if (!tensor_sidecar.present) {
             throw std::runtime_error("RemoteL3Endpoint::build_task_payload: tensor submitted without remote sidecar");
         }
+        tensor_sidecar.desc.flags = remote_l3::tensor_arg_flags(a.tag(i), a.transfer(i));
         payload.args.tensors.push_back(ref);
         payload.args.transfers.push_back(a.transfer(i));
         payload.args.remote_desc.push_back(tensor_sidecar);
@@ -462,12 +455,7 @@ SubHostLayout plan_sub_host_layout(const TaskArgs &args) {
         const auto end = tensor.byte_offset + extent;
         if (end > limit) throw std::invalid_argument(limit_error);
         const auto access = static_cast<AccessMode>(desc.access);
-        auto tag = args.tag(i);
-        if (tag == TensorArgType::NO_DEP) {
-            // The scheduler consumes NO_DEP. SUB carries only the copy direction.
-            if (access == AccessMode::READ) tag = TensorArgType::INPUT;
-            if (access == AccessMode::WRITE) tag = TensorArgType::OUTPUT_EXISTING;
-        }
+        const auto tag = args.tag(i);
         const auto [it, inserted] = mappings.try_emplace(desc.identity, layout.backings.size());
         const size_t index = it->second;
         const auto &view = layout.views.emplace_back(SubHostLayout::View{index, static_cast<size_t>(extent), tag});
@@ -567,7 +555,7 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
         desc.nbytes = backing.size;
         desc.inline_payload_offset = backing.inline_offset;
         desc.inline_payload_len = backing.size;
-        desc.flags = remote_l3::host_inline_l3_args_flags(view.tag, args.transfer(i));
+        desc.flags = remote_l3::tensor_arg_flags(view.tag, args.transfer(i));
         if (view.writes()) desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
         tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
         tensor.buffer.nbytes = backing.size;

@@ -74,7 +74,17 @@ Preparation validates Worker state, process/context, original callable identity 
 
 Ordinary submission and native handoff use distinct entry paths over shared argument snapshotting, source-use reservation and materialization. Both register accepted runs through the same bookkeeping helper. Preparation failure releases reservations before any native execution. A failed run, ordinary or prepared, releases its callable use, touched buffer identities and source uses only with the lane's recovery proof (native context destroyed and caller last use proven); without it they remain until successful owner close, so `release_buffer()` and `free()` keep refusing the run's buffers. Native retirement removes Python roots only after native retirement succeeds.
 
-Snapshots copy descriptors, scalars, configuration and readonly HOST/NONE control contents before handoff returns. The shared `_prepare_l2_args` boundary invokes native `CallArgumentSnapshot` before either ordinary submission or delayed handoff. Shared argument preparation uses the callable signature to select these inputs, preserves view geometry and retains native snapshot storage through safe retirement. Unknown native entry failures retain snapshot storage through the existing safe-use retirement/owner-close boundary, even if no run handle is returned. HOST OUT/INOUT retains its existing external writeback destination and access validation; it is not redirected into an input snapshot. DEVICE contents remain borrowed and governed by queue/stream ordering. Borrowed storage must remain valid and must not be mutated before its ordered use ends.
+Snapshots copy descriptors, scalars, configuration and the contents of
+HOST/NONE arguments tagged `INPUT` before handoff returns. The shared
+`_prepare_l2_args` boundary invokes native `CallArgumentSnapshot` before
+either ordinary submission or delayed handoff. Preparation preserves view
+geometry and retains native snapshot storage through safe retirement.
+Unknown native entry failures retain snapshot storage through the existing
+safe-use retirement/owner-close boundary, even if no run handle is returned.
+HOST OUT/INOUT arguments retain their external writeback destinations and
+access validation. DEVICE contents remain borrowed and governed by queue/stream
+ordering. Borrowed storage must remain valid and must not be mutated before its
+ordered use ends.
 
 The native interface contains context, retain, release and submit. It retains capsule type identity, non-null checks and lifetime validation, but has no V1 type, version field, version negotiation or capability-query replacement. Adapter and extension rebuild together; no independently versioned binary compatibility is promised.
 

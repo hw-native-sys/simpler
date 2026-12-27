@@ -49,9 +49,9 @@ Rules:
 
 ## Wire Encoding
 
-Remote frames encode each field of `CallConfig` and `ChipTensor` using the
-wire layout below. The local mailbox copies these structures directly
-between the parent and its forked children.
+Remote frames encode `CallConfig`, address-free tensor views and their remote
+descriptors using the wire layout below. The [local mailbox](../task-flow.md#mailbox-argument-layout)
+uses fixed-size tensor slots.
 
 Encoding rules:
 
@@ -176,10 +176,10 @@ args: RemoteTaskArgsWire
 scalars, domain context bindings, callable references and optional inline bytes.
 
 TASK frames carry the raw digest from the submitted parent-facing
-`CallableHandle.hashid`. Parent-side dependency inference has already consumed
-`TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
-`HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
-inner orchestration.
+`CallableHandle.hashid`. Every submitted tensor carries the caller's tag and
+transfer request in its [descriptor flags](#remotetensordesc). The receiver
+restores both for execution or forwarding. Explicit task dependencies and
+`no_dep` stay with the submitting scheduler.
 
 Local and remote Direct MPI CPU SubWorkers use the standard TASK payload with
 inline Host staging. The parent Scheduler copies readable views at dispatch, once
@@ -301,9 +301,12 @@ For early imports, a same-host L2 with `HELLO_FEATURE_STAGE_FD` acknowledges
 Across hosts, or for ordinary inputs without an exportable descriptor,
 the scheduler stages views after dependencies are ready. For strided
 HOST/NONE views it copies only addressed elements, zeroes holes on upload
-and skips holes on writeback. Both inline and chunked copies expose only
-the access required by the L3 argument tag or L2 CHIP signature, within
-the original Buffer grant.
+and skips holes on writeback. Both inline and chunked transfers check the
+invocation tag against the original Buffer grant. Private input copies are
+read-only. A pure output skips upload and uses a separate read-write buffer
+so the callee can consume its own results. Only writeback touches the
+destination. Shared FD mappings retain their original grants. A declared
+CHIP direction must match the invocation tag.
 
 A nested L3 with a local MPI child can retain private staging buffers for
 forwarded Host copies. Each task sees a fresh identity. After validating that
@@ -380,6 +383,11 @@ Rules:
 - The incoming `TensorWire` carries no address and no local backing. The
   session runner derives the executable local address only from the validated
   descriptor and its live registry.
+- Every `RemoteTensorDesc.flags` sets bit 1 (`TENSOR_ARG_PRESENT`).
+  Bits 2–3 encode `TensorTransfer` and bits 4–6 encode `TensorArgType`,
+  including on resident allocations and imported windows. The receiver
+  rejects missing metadata, invalid tags and unsupported transfers.
+  Device arguments require `NONE`.
 - A remote buffer dependency key uses the address kind, `owner_worker_id`,
   `buffer_id` and `generation`. Its offset field is zero. The scheduler
   compares view footprints in owner coordinates using the descriptor offset,
@@ -400,24 +408,22 @@ Rules:
   Bit 8 (`HOST_STAGED`) instead identifies an out-of-line view by its TASK
   tensor index and nonzero stage token in `generation`. Both inline fields
   are zero. The declared direction and extent must match the open stage.
-  Bit 0 (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
-  completion. Direct MPI sets this bit for writable staged arguments.
-  For staged Host arguments on a nested Direct MPI L3 route, bit 1 indicates
-  that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
-  `TensorArgType`. The receiving L3 advertises this support in HELLO and
-  restores both values before invoking its orchestration.
-  A Direct MPI `host_build_graph` L2 on A2/A3 or A5 also accepts this metadata with
-  `NONE` so its Host graph can read a staged control tensor. The CHIP
-  signature supplies the copy direction and the corresponding wire tag.
+  Bit 0 (`HOST_INLINE_WRITEBACK`) must match whether the invocation tag
+  permits writes. Writable staged arguments copy back on success.
+  A Direct MPI `host_build_graph` L2 on A2/A3 or A5 accepts `NONE` so
+  its Host graph can read a staged control tensor.
   TMR device orchestration requires an uploaded or mapped view.
 - Bit 7 (`HOST_FD`) references an imported backing by identity. The TASK
   carries the view offset, shape, strides, tag and transfer mode without
   inline data. Host writes are directly visible, including writes made
   before failure. Device transfer (`H2D`, `NONE` or `MAP`) is independent
   of Host sharing and subject to the target runtime's checks.
-- For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
-- A `REMOTE_DEVICE` descriptor names the targeted owner. A borrowed
-  communication-domain view must also match its registered buffer descriptor.
+- For non-`HOST_INLINE` descriptors, `inline_payload_len` and bits 0, 7
+  and 8 must be zero.
+- A `REMOTE_DEVICE` descriptor names the targeted owner. The tensor's
+  buffer descriptor specifies its memory space. A `remote_malloc` allocation
+  uses `HOST` and defaults to `H2D` for a CHIP call. A borrowed Device view
+  uses `DEVICE/NONE` and must match its registered buffer descriptor.
 - For a peer window, the target is the importer. The descriptor retains
   the original owner, buffer ID and generation. The importer uses those
   fields and the mapping token to find its live mapping. Direct MPI exports

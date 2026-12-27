@@ -207,7 +207,7 @@ def test_write_only_host_output_cannot_supply_a_callable_input(l2):
     host = wrap_fork_inherited(
         0x1000, 64, worker._owner_instance_id, 99, access=AccessMode.WRITE, backend_kind=BackendKind.FORK_SHM
     )
-    with pytest.raises(ValueError, match="argument 0.*HOST/H2D.*grant"):
+    with pytest.raises(ValueError, match="argument 0.*direction OUT conflicts.*IN"):
         worker._submit_l2_locked(3, arguments(host, tag=TensorArgType.OUTPUT_EXISTING), CallConfig())
     assert not calls and not worker._chip_run_touched_identities
 
@@ -233,6 +233,9 @@ def test_mixed_host_and_device_args_keep_their_address_spaces_at_the_native_boun
 def test_direct_l2_uses_the_shared_writable_overlap_rule(l2, second_offset, rejected):
     worker, calls, _ = l2
     buffer = register_buffer(worker)
+    worker._callable_registry[3] = ChipCallable.build(
+        signature=[ArgDirection.OUT, ArgDirection.OUT], func_name="write", binary=b"x", children=[]
+    )
     args = arguments(buffer, tag=TensorArgType.OUTPUT_EXISTING)
     args.add_tensor(buffer.tensor((4,), DataType.FLOAT32, byte_offset=second_offset), TensorArgType.OUTPUT_EXISTING)
     if rejected:

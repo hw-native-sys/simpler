@@ -727,7 +727,7 @@ public:
     /** Mark this context's ownership state unproven. */
     void mark_teardown_unresolved() noexcept { teardown_proof_ = TeardownProof::Unresolved; }
 
-    using RetainedStagingBytes = size_t (*)(const ChipStorageTaskArgs *, const ArgDirection *, size_t);
+    using RetainedStagingBytes = size_t (*)(const ChipStorageTaskArgs *);
 
     /**
      * Release obsolete workspace generations whose consumers have all
@@ -740,7 +740,7 @@ public:
      * has nothing reclaimable.
      */
     int reclaim_workspace_obsolete(
-        uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr, int32_t callable_id = -1,
+        uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr,
         RetainedStagingBytes retained_staging_bytes = nullptr
     );
 
@@ -1382,7 +1382,7 @@ public:
      * the per-run binding in one step. Installs the reference to that
      * callable's registration-owned function tables and its
      * active_callable_id, then calls the runtime's bind_callable_to_runtime_impl
-     * with the CallableState-derived host_orch_func_ptr + signature (kept
+     * with the CallableState-derived host_orch_func_ptr (kept
      * internal to the runner rather than returned across the c_api boundary).
      *
      * @param api               Context-bound platform device-memory hooks.

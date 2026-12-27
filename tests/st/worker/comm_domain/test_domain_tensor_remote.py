@@ -256,7 +256,7 @@ def forward_group(orch, args, cfg):
 
     consumer = GroupTaskArgs()
     # Only the explicit group dependency orders the peer reads after both writes.
-    consumer.add_tensor(views("partial", COUNT), TensorArgType.NO_DEP)
+    consumer.add_tensor(views("partial", COUNT), TensorArgType.INPUT, no_dep=True)
     consumer.add_tensor(views("result", COUNT), TensorArgType.OUTPUT_EXISTING)
     consumer.add_scalar(len(workers))
     consumer.add_domain_context(domain)

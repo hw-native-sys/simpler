@@ -238,9 +238,7 @@ bool record_resource(
     const auto bytes = d.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
                            tensor_byte_range(view) :
                            TensorByteRange{origin, origin + d.nbytes};
-    const bool write =
-        tag == TensorArgType::NO_DEP ? d.access != static_cast<uint8_t>(AccessMode::READ) : tag != TensorArgType::INPUT;
-    merge_envelope(resources, d.identity, {bytes, target, write});
+    merge_envelope(resources, d.identity, {bytes, target, tag_writes(tag)});
     return true;
 }
 
@@ -251,9 +249,9 @@ TensorKey local_tensor_key(const BufferDescriptor &d, int32_t target) {
 
 }  // namespace
 
-void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target) {
+void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target, bool no_dep) {
     if (complete && !record_resource(resources, view, tag, target)) complete = false;
-    if (tag == TensorArgType::NO_DEP || !view.buffer.nbytes) return;
+    if (no_dep || !view.buffer.nbytes) return;
     if (!reads_collected && tag == TensorArgType::INPUT) return;
     dependencies.add(local_tensor_key(view.buffer, target), tensor_footprint(view), tag, reads_collected);
 }
@@ -311,7 +309,8 @@ void Orchestrator::collect_run_resources(
         if (!args.ccu_bindings().empty()) run->native_resources_complete = false;
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             if (args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
-            if (!record_resource(resources, args.tensor(i), args.tag(i), target))
+            // A slice or imported alias can have its own handle. Fence the owner's bytes even for no_dep.
+            if (!record_resource(resources, args.storage_view(i), args.tag(i), target))
                 run->native_resources_complete = false;
         }
     }
@@ -1821,26 +1820,19 @@ std::optional<LocalGroupTemplate> LocalGroupTemplate::prepare_snapshot(
     if (needs.envelope) access.resources.reserve(plan->tensors.size() * count);
     if (needs.reads) access.dependencies.reads.reserve(plan->tensors.size() * count);
     for (size_t rank = 0; rank < count; ++rank) {
+        HostControlViews controls;
         for (size_t i = 0; i < plan->tensors.size(); ++i) {
             TensorTransfer request;
             const Tensor view = plan->checked_tensor(i, rank, workers[rank], count, &request);
             const auto kind = static_cast<BackendKind>(view.buffer.backend_kind);
             if (request == TensorTransfer::MAP || kind == BackendKind::REMOTE_SIDECAR) return std::nullopt;
-            if (needs_host_grant_check(view.buffer, request)) {
-                const bool declared = chip && i < static_cast<size_t>(chip->sig_count());
-                const auto direction = declared ? chip->sig(static_cast<int32_t>(i)) : ArgDirection::SCALAR;
-                if (!host_access_permits(static_cast<AccessMode>(view.buffer.access), direction)) {
-                    throw std::invalid_argument(
-                        "GroupTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(workers[rank]) +
-                        ", argument " + std::to_string(i) + ": HOST/" +
-                        (request == TensorTransfer::H2D ? "H2D" : "NONE") +
-                        " access grant does not cover callable direction " +
-                        (declared ? arg_direction_name(direction) : "None")
-                    );
-                }
-            }
+            const auto &column = plan->tensors[i];
+            if (chip && rank == 0) validate_call_direction(chip, static_cast<int32_t>(i), column.tag);
+            if (request == TensorTransfer::NONE &&
+                view.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))
+                controls.add(view, column.tag);
             if (visit_buffer) visit_buffer(rank, i, workers[rank], view.buffer);
-            access.add(view, plan->tensors[i].tag, workers[rank]);
+            access.add(view, column.tag, workers[rank], column.no_dep);
         }
     }
     size_t descriptors = 0;
@@ -1914,7 +1906,9 @@ SubmitResult Orchestrator::submit_impl(
     );
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
     validate_explicit_deps(*run, args_list);
-    validate_submit_access(args_list);
+    validate_submit_access(
+        args_list, worker_type == WorkerType::NEXT_LEVEL && callable.kind == CallableKind::CHIP_CALLABLE
+    );
     if constexpr (TaskArgs::kFullValidation) validate_write_overlaps(args_list);
 
     if (run->parent_cancel_requested.load(std::memory_order_acquire)) {
@@ -2493,6 +2487,13 @@ void Orchestrator::validate_remote_sidecars(
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             const Tensor &ref = args.tensor(i);
             const RemoteTensorSidecar &tensor_sidecar = sidecar.tensors[static_cast<size_t>(i)];
+            if (tensor_sidecar.present) {
+                // Only the endpoint may encode TaskArgs direction, transfer and staging metadata.
+                if (tensor_sidecar.desc.flags != 0)
+                    throw std::invalid_argument("Orchestrator: remote sidecar cannot supply task argument flags");
+                if (tensor_sidecar.desc.address_space == RemoteAddressSpace::HOST_INLINE && tag_writes(args.tag(i)))
+                    throw std::invalid_argument("Orchestrator: an inline remote tensor has no writeback destination");
+            }
             if (tensor_sidecar.present && args.storage_reference(static_cast<size_t>(i))) {
                 throw std::invalid_argument("operand has both local and remote storage origins");
             }
@@ -2670,16 +2671,15 @@ void Orchestrator::infer_deps(
     //  steps B and 4):
     //   INPUT            → lookup only (RaW)
     //   INOUT            → lookup + insert (RaW + WaW)
-    //   OUTPUT_EXISTING  → insert only (user-provided buffer; any WaW dep on
-    //                      the creator must be expressed via INOUT instead)
-    //   OUTPUT           → insert only (pure overwrite)
-    //   NO_DEP           → skip
+    //   OUTPUT_EXISTING, OUTPUT → insert only. A pure overwrite still needs
+    //                      a manual dependency on outstanding readers or writers.
+    //   no_dep skips lookup and publication for any direction.
     for (size_t g = 0; g < inputs.size(); ++g) {
         int32_t worker_id = (g < target_worker_ids.size()) ? target_worker_ids[g] : -1;
         const TaskArgs &a = inputs.args[g];
         for (int32_t i = 0; i < a.tensor_count(); ++i) {
             const TensorArgType tag = a.tag(i);
-            if (tag == TensorArgType::NO_DEP || (!has_producers && tag == TensorArgType::INPUT)) continue;
+            if (a.no_dep(i) || (!has_producers && tag == TensorArgType::INPUT)) continue;
             const Tensor &r = a.tensor(i);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one

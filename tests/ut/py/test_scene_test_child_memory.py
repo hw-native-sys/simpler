@@ -34,6 +34,22 @@ def test_builder_add_tensor_accepts_child_memory():
     assert args.specs[0].child_memory
 
 
+def test_scene_builders_declare_the_same_tensor_directions():
+    from simpler.task_interface import ArgDirection as D
+    from simpler.task_interface import TensorArgType as T
+
+    worker = FakeWorker()
+    signature = [D.IN, D.OUT, D.INOUT]
+    specs = TaskArgsBuilder(*(TensorArg(name, torch.ones(4)) for name in ("x", "y", "state")))
+    for args, outputs in (
+        scene._build_chip_task_args(specs, signature),
+        scene._build_l2_ref_args(specs, signature, worker),
+        scene._build_l3_task_args(specs, signature, worker),
+    ):
+        assert [args.tag(i) for i in range(3)] == [T.INPUT, T.OUTPUT_EXISTING, T.INOUT]
+        assert outputs == ["y", "state"]
+
+
 class FakeWorker:
     def __init__(self):
         from simpler.buffer import mint_owner_instance_id

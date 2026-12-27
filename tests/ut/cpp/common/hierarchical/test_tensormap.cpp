@@ -429,7 +429,6 @@ TEST(TensorMap, WritersAreScopedToRunAndReadBeforeGroupWrites) {
     group.add(key, br(0, 4), TensorArgType::OUTPUT);
     group.add(key, br(2, 5), TensorArgType::INPUT);
     group.add(key, br(4, 8), TensorArgType::INOUT);
-    group.add(key, br(0, 8), TensorArgType::NO_DEP);
     std::vector<TaskSlot> producers;
     std::vector<TensorKey> outputs;
     tm.resolve_task(

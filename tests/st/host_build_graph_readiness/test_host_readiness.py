@@ -18,7 +18,7 @@ import torch
 from simpler import WorkerSpec
 from simpler.buffer import Buffer, create_host_shared_buffer, mint_owner_instance_id
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipWorker, DataType, TaskArgs, Tensor, TensorArgType, TensorTransfer
+from simpler.task_interface import ChipWorker, DataType, GroupTaskArgs, TaskArgs, Tensor, TensorArgType, TensorTransfer
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
@@ -58,6 +58,66 @@ def _args(worker, source, control, output, host_control, mode, offset=0.0):
     args.add_scalar(mode)
     args.add_scalar(struct.unpack("<I", struct.pack("<f", offset))[0])
     return args
+
+
+@pytest.mark.platforms(["a2a3sim", "a5sim"])
+@pytest.mark.device_count(2)
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.parametrize("template", [False, True], ids=["explicit", "template"])
+def test_mailbox_group_preserves_control_direction(st_platform, st_device_ids, template):
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids])
+    storage = torch.zeros((6, 2, _SIZE)).share_memory_()
+    storage[0].fill_(7.0)
+    with Worker(spec, platform=st_platform, runtime=_RUNTIME, transport="mailbox") as worker:
+        chip = worker.register(_build_callable(st_platform))
+        source, control, output, host, first_output, first_host = [
+            [_host_tensor(worker, row) for row in column] for column in storage
+        ]
+
+        def produce(orch, cfg, tag, *, first=False, after=None):
+            # Only control is written by both groups, so an unrelated write cannot supply the manual edge.
+            columns = (source, control, first_output, first_host) if first else (source, control, output, host)
+
+            def arguments(src, dst, out, host_control):
+                args = GroupTaskArgs() if template else TaskArgs()
+                args.add_tensor(src)
+                args.add_tensor(dst, tag, no_dep=after is not None)
+                args.add_tensor(out, TensorArgType.OUTPUT_EXISTING)
+                args.add_tensor(host_control, TensorArgType.INOUT, transfer=TensorTransfer.NONE)
+                args.add_scalar(0)  # Produce
+                args.add_scalar(struct.unpack("<I", struct.pack("<f", 0.0 if first else 2.0))[0])
+                if after is not None:
+                    args.add_dep_wait(after)
+                return args
+
+            if template:
+                group = arguments(*columns)
+            else:
+                group = [arguments(*row) for row in zip(*columns, strict=True)]
+                # A conflict on the last member must reject even the valid first member.
+                if tag == TensorArgType.INPUT:
+                    group[0].set_tag(1, TensorArgType.INOUT)
+            return orch.submit_next_level_group(chip, group, cfg, workers=[0, 1])
+
+        def dispatch(orch, request, cfg):
+            tag = TensorArgType(request.scalar(0))
+            if tag == TensorArgType.INPUT:
+                with pytest.raises(ValueError, match="direction.*conflicts"):
+                    produce(orch, cfg, tag)
+                return
+            previous = produce(orch, cfg, tag, first=True) if request.scalar(1) else None
+            produce(orch, cfg, tag, after=previous)
+
+        entry = worker.register(dispatch, kind="orch")
+        worker.init()
+        for tag, manual in ((TensorArgType.INPUT, False), (TensorArgType.INOUT, False), (TensorArgType.INOUT, True)):
+            storage[1].fill_(-1.0)
+            request = TaskArgs()
+            request.add_scalar(tag.value)
+            request.add_scalar(int(manual))
+            worker.submit(entry, request).wait(30.0)
+            expected = -1.0 if tag == TensorArgType.INPUT else 9.0
+            torch.testing.assert_close(storage[1], torch.full_like(storage[1], expected))
 
 
 @pytest.mark.platforms(["a2a3", "a5", "a2a3sim", "a5sim"])

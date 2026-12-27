@@ -26,7 +26,10 @@ args.add_tensor(source.tensor((4,), DataType.FLOAT32), TensorArgType.INPUT)
 Keep the buffer alive through the last run that uses it. After that run
 finishes, pass the original handle to `worker.release_buffer(source)` on
 the Worker that created it. For results, provide a writable buffer and
-use `OUTPUT_EXISTING` or `INOUT`.
+use `OUTPUT_EXISTING` for an overwrite or `INOUT` when the callee also
+needs the incoming contents. The [caller's direction](../user/reference/python-api.md#tensor-argument-directions)
+determines which staged bytes move on each hop. Every remote descriptor
+carries the tag and transfer request, including for resident buffers.
 
 The selected worker must be eligible for both the registered callable and
 its tensor arguments. A group is submitted only after every member passes
@@ -131,7 +134,7 @@ the owner allocation. Both offsets must be aligned to the element size.
 `remote_export()` returns a `RemoteBufferExport` describing the window.
 Export and import can narrow access. `INPUT` needs
 read access, `OUTPUT` and `OUTPUT_EXISTING` need write access, and `INOUT`
-and `NO_DEP` need both. For grouped submissions the parent checks every
+needs both. These checks also apply with `no_dep=True`. For grouped submissions the parent checks every
 handle against its target before publishing the group.
 
 On worker 7, `args.tensor(0).buffer` spans the 2048-byte window. A new

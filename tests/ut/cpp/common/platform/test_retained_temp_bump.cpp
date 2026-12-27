@@ -469,20 +469,17 @@ int copy_back_outputs(
     int *last_failed_index = nullptr, OnCopyError on_error = {}
 ) {
     ChipStorageTaskArgs accepted;
-    std::vector<ArgDirection> signature;
     for (const auto &arg : args) {
         EXPECT_EQ(arg.arg_index, accepted.tensor_count());
         const uint32_t shape[] = {static_cast<uint32_t>(arg.size)};
         accepted.add_tensor(
             make_tensor_external(arg.host_ptr, shape, 1, DataType::UINT8, AddressSpace::HOST, TensorTransfer::H2D)
         );
-        ArgDirection direction = ArgDirection::INOUT;
-        if (!arg.needs_copy_back) direction = ArgDirection::IN;
-        if (!arg.needs_copy_in) direction = ArgDirection::OUT;
-        signature.push_back(direction);
+        auto &tensor = accepted.tensor(arg.arg_index);
+        if (arg.needs_copy_back) tensor.tag = arg.needs_copy_in ? TensorArgType::INOUT : TensorArgType::OUTPUT_EXISTING;
     }
     HostTensorTransfers transfers;
-    transfers.bind(accepted, signature.data(), accepted.tensor_count());
+    transfers.bind(accepted);
     auto device_address = [&](int i) {
         return args.at(static_cast<size_t>(i)).dev_ptr;
     };

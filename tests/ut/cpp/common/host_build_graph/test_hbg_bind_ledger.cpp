@@ -92,7 +92,7 @@ const simpler::percounter::PercounterControl *calendar_control(const Runtime &ru
 
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
+    const WorkerLayout *layout
 );
 extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
@@ -898,15 +898,15 @@ protected:
     }
 
     int bind(
-        Runtime &rt, const ChipStorageTaskArgs &args, const ArgDirection *sig, int n, uint64_t task_window = 8,
-        uint64_t heap_capacity = 0, const HostApi *api = nullptr
+        Runtime &rt, const ChipStorageTaskArgs &args, uint64_t task_window = 8, uint64_t heap_capacity = 0,
+        const HostApi *api = nullptr
     ) {
         RuntimeEnv env;
         env.ring_task_window[0] = task_window;
         env.ring_heap[0] = heap_capacity;
         WorkerLayoutPtr layout;
         if (const int rc = resolve_worker_layout_impl(env, layout, nullptr); rc != 0) return rc;
-        return bind_callable_to_runtime_impl(&rt, api ? api : &api_, &args, &eps_, sig, n, layout.get());
+        return bind_callable_to_runtime_impl(&rt, api ? api : &api_, &args, &eps_, layout.get());
     }
 
     // The two halves the c_api calls back to back for a run it is finalizing.
@@ -1018,7 +1018,7 @@ TEST_F(HbgBindLedgerTest, CalendarResourceEdgesAreCopiedAndNeverBecomeDeviceWait
         object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
     );
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0, /*task_window=*/128), 0);
+    ASSERT_EQ(bind(runtime, args, /*task_window=*/128), 0);
 }
 
 TEST_F(HbgBindLedgerTest, InvalidCalendarEndpointLeavesNoPartialTask) {
@@ -1045,7 +1045,7 @@ TEST_F(HbgBindLedgerTest, InvalidCalendarEndpointLeavesNoPartialTask) {
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
     ChipStorageTaskArgs args;
-    EXPECT_NE(bind(runtime, args, nullptr, 0, 4), 0);
+    EXPECT_NE(bind(runtime, args, 4), 0);
 }
 
 TEST_F(HbgBindLedgerTest, InvalidResourceListCannotOpenGraphRecording) {
@@ -1077,7 +1077,7 @@ TEST_F(HbgBindLedgerTest, InvalidResourceListCannotOpenGraphRecording) {
         auto cleanup = cleanup_runtime(runtime);
         ChipStorageTaskArgs args;
         args.add_scalar(i);
-        EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+        EXPECT_NE(bind(runtime, args), 0);
     }
 }
 
@@ -1089,9 +1089,10 @@ TEST_F(HbgBindLedgerTest, AnEmptyTensorIsPassedThroughAndTakesNoSlice) {
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(empty));
     args.add_tensor(host_tensor(real));
-    ArgDirection sig[2] = {ArgDirection::INOUT, ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
+    args.tensor(1).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 2), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const auto &bound = runtime.get_orch_args();
     ASSERT_EQ(bound.tensor_count(), 2);
     EXPECT_EQ(bound.tensor(0).buffer.addr, 0u);
@@ -1117,9 +1118,9 @@ TEST_F(HbgBindLedgerTest, PreparingTheRunImageDoesNotPublishIt) {
     std::vector<uint8_t> payload(64, 0x11);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(payload));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
 
     const auto &publication = runtime.pending_publication();
     ASSERT_NE(publication.bytes, 0u) << "the bind recorded no image to publish";
@@ -1203,9 +1204,9 @@ TEST_F(HbgBindLedgerTest, ThePublicationRecordsTheImageStagingSegment) {
     std::vector<uint8_t> payload(64, 0x33);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(payload));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const uint64_t published_bytes = runtime.pending_publication().bytes;
     ASSERT_NE(published_bytes, 0u);
 
@@ -1233,8 +1234,8 @@ TEST_F(HbgBindLedgerTest, StagedImageRecordsHostWorkWithoutAnUploadAnchor) {
     std::vector<uint8_t> payload(64, 0x33);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(payload));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    args.tensor(0).tag = TensorArgType::INOUT;
+    ASSERT_EQ(bind(runtime, args), 0);
     const auto copies_before = fake_.copies.size();
     std::vector<HostMetadataRegion> staged;
     HostApiOps ops = fake_ops();
@@ -1267,9 +1268,9 @@ TEST_F(HbgBindLedgerTest, AnAbandonedPreparationClosesItsTraceOnRelease) {
     std::vector<uint8_t> payload(64, 0x44);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(payload));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_NE(runtime.pending_publication().bytes, 0u);
     EXPECT_EQ(fake_.phase_finish_calls, 0u) << "the bind closed a trace the publication still owns";
 
@@ -1289,9 +1290,9 @@ TEST_F(HbgBindLedgerTest, AnUnpublishedBindLeavesTheImageTargetUnwritten) {
     std::vector<uint8_t> payload(64, 0x22);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(payload));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const auto &publication = runtime.pending_publication();
     ASSERT_NE(publication.bytes, 0u);
     for (const auto &copy : fake_.copies) {
@@ -1358,7 +1359,7 @@ TEST_F(HbgBindLedgerTest, HeapBudgetAccountsForTheAlignedGraphExecutionTail) {
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
         ChipStorageTaskArgs args;
-        const int rc = bind(runtime, args, nullptr, 0, /*task_window=*/8192, capacity);
+        const int rc = bind(runtime, args, /*task_window=*/8192, capacity);
         if (capacity < packed) {
             EXPECT_EQ(rc, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
             EXPECT_TRUE(fake_.gm_heap.empty());
@@ -1406,7 +1407,7 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
             objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto &publication = runtime.pending_publication();
         const auto *arena = static_cast<const char *>(fake_acquire_runtime_arena(nullptr, 0));
         const auto *sm = static_cast<const char *>(runtime.get_gm_sm_ptr());
@@ -1463,8 +1464,8 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     constexpr uint64_t kScalar = 0xfeedfacecafebeedULL;
     args.add_scalar(kScalar);
     runtime.set_orch_args(args);
-    ArgDirection sig[1] = {ArgDirection::INOUT};
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    args.tensor(0).tag = TensorArgType::INOUT;
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_TRUE(runtime.has_pending_outputs());
 
     // HBG snapshots the complete descriptor. Shared worker state is separate.
@@ -1518,9 +1519,9 @@ TEST_F(HbgBindLedgerTest, InputOnlyRebindDropsPendingOutput) {
     std::vector<uint8_t> first(64, 0x11);
     ChipStorageTaskArgs args_a;
     args_a.add_tensor(host_tensor(first));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
+    args_a.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args_a, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args_a), 0);
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
     ASSERT_TRUE(runtime.has_pending_outputs());
 
@@ -1529,8 +1530,7 @@ TEST_F(HbgBindLedgerTest, InputOnlyRebindDropsPendingOutput) {
     ChipStorageTaskArgs args_b;
     args_b.add_tensor(host_tensor(second));
 
-    const ArgDirection read_only[] = {ArgDirection::IN};
-    ASSERT_EQ(bind(runtime, args_b, read_only, 1), 0);
+    ASSERT_EQ(bind(runtime, args_b), 0);
     EXPECT_FALSE(runtime.has_pending_outputs());
     ASSERT_EQ(finish_run(runtime, 0), 0);
     EXPECT_EQ(first, std::vector<uint8_t>(64, 0x11));
@@ -1592,10 +1592,12 @@ void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
     args.add_tensor(host_tensor(out3));
     args.add_tensor(host_tensor(in4));
     args.add_tensor(host_tensor(inout5));
-    const ArgDirection sig[6] = {
-        ArgDirection::OUT, ArgDirection::IN, ArgDirection::INOUT,
-        ArgDirection::OUT, ArgDirection::IN, ArgDirection::INOUT,
+    const TensorArgType tags[] = {
+        TensorArgType::OUTPUT_EXISTING, TensorArgType::INPUT, TensorArgType::INOUT,
+        TensorArgType::OUTPUT_EXISTING, TensorArgType::INPUT, TensorArgType::INOUT,
     };
+    for (int i = 0; i < args.tensor_count(); ++i)
+        args.tensor(i).tag = tags[i];
 
     eps_.entry = +[](const ChipTaskArgs &) {
         ++g_fake->orchestration_count;
@@ -1607,7 +1609,7 @@ void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
         fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
         Runtime attempt;
         init_runtime(attempt);
-        ASSERT_EQ(bind(attempt, refused, sig, 6), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(bind(attempt, refused), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
         EXPECT_FALSE(attempt.has_pending_outputs());
         ASSERT_NE(fake_.prepare_plan, nullptr);
         EXPECT_EQ(fake_.copy_count, 1);
@@ -1619,7 +1621,7 @@ void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    ASSERT_EQ(bind(runtime, args, sig, 6), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     fake_.prepare_plan.reset();
     EXPECT_EQ(fake_.orchestration_count, 1);
     // 4 copy-in tensors (in1, inout2, in4, inout5) coalesced into 1 H2D call.
@@ -1635,10 +1637,10 @@ void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
     const uint8_t *host_ptrs[] = {out0.data(), in1.data(), inout2.data(), out3.data(), in4.data(), inout5.data()};
     for (int i = 0; i < 6; ++i) {
         EXPECT_EQ(args.tensor(i).data_as<uint8_t>(), host_ptrs[i]);
-        EXPECT_EQ(transfers.inputs[i], sig[i] != ArgDirection::OUT);
-        EXPECT_EQ(transfers.outputs[i], sig[i] != ArgDirection::IN);
+        EXPECT_EQ(transfers.inputs[i], tags[i] != TensorArgType::OUTPUT_EXISTING);
+        EXPECT_EQ(transfers.outputs[i], tags[i] != TensorArgType::INPUT);
         ASSERT_NE(dev_args.tensor(i).data_as<uint8_t>(), nullptr);
-        if (sig[i] != ArgDirection::OUT) {
+        if (tags[i] != TensorArgType::OUTPUT_EXISTING) {
             EXPECT_EQ(std::memcmp(dev_args.tensor(i).data_as<uint8_t>(), host_ptrs[i], args.tensor(i).nbytes()), 0);
         }
     }
@@ -1710,9 +1712,9 @@ TEST_F(HbgBindLedgerTest, PureDeviceA5BindSkipsRetainedTempSlotAndTransferPlan) 
     ChipStorageTaskArgs args;
     args.add_tensor(child_memory_tensor(dev0));
     args.add_tensor(child_memory_tensor(dev1));
-    const ArgDirection sig[2] = {ArgDirection::IN, ArgDirection::OUT};
+    args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind(runtime, args, sig, 2), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(counts.get_retained_calls, 0);
     EXPECT_EQ(counts.acquire_retained_calls, 0);
     EXPECT_EQ(counts.staging_acquire_calls, 0);
@@ -1730,14 +1732,15 @@ TEST_F(HbgBindLedgerTest, ValidateAfterARebindLeavesTheEarlierRunsBufferAlone) {
     const std::vector<uint8_t> first_before = first;
     ChipStorageTaskArgs args_a;
     args_a.add_tensor(host_tensor(first));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
-    ASSERT_EQ(bind(runtime, args_a, sig, 1), 0);
+    args_a.tensor(0).tag = TensorArgType::INOUT;
+    ASSERT_EQ(bind(runtime, args_a), 0);
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
 
     std::vector<uint8_t> second(64, 0x22);
     ChipStorageTaskArgs args_b;
     args_b.add_tensor(host_tensor(second));
-    ASSERT_EQ(bind(runtime, args_b, sig, 1), 0);
+    args_b.tensor(0).tag = TensorArgType::INOUT;
+    ASSERT_EQ(bind(runtime, args_b), 0);
 
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     std::memset(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), 0x5a, second.size());
@@ -1752,7 +1755,7 @@ TEST_F(HbgBindLedgerTest, AllMetadataSourcesSurviveBindAndPublishInOrder) {
     init_runtime(runtime);
     eps_ = {recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(fake_.copy_count, 0);
     EXPECT_EQ(fake_.orchestration_count, 1);
     const bool native = std::strcmp(get_platform(), "a5sim") == 0;
@@ -1801,7 +1804,7 @@ TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
     runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
     eps_ = {delayed_graph_recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
 
     const auto records = fake_.phase_records.records();
     const auto find_phase = [&](HostPhaseKind kind) {
@@ -1833,7 +1836,7 @@ TEST_F(HbgBindLedgerTest, ConcurrentGraphRecordingsKeepTheirOwnSubmitIndices) {
     runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
     eps_ = {concurrent_graph_recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0, 32), 0);
+    ASSERT_EQ(bind(runtime, args, 32), 0);
 
     const auto records = fake_.phase_records.records();
     const auto phases = [&](HostPhaseKind kind) {
@@ -1897,7 +1900,7 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
         fake_.section_publications = 0;
         eps_ = {entry, capture_orch_bind};
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         EXPECT_EQ(fake_.copy_count, 0);
         const auto &pending = runtime.pending_publication();
         // A5 publishes the calendar rows and the control as separate regions.
@@ -1973,7 +1976,7 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
             fake_.section_publications = 0;
             eps_ = {entry, capture_orch_bind};
             ChipStorageTaskArgs args;
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             ASSERT_EQ(runtime.pending_publication().prerequisites.size() + 1, regions);
             const uint32_t failed_mode = runtime.dev.scheduler_bootstrap.runtime_mode;
             auto owner = std::make_shared<size_t>(failure);
@@ -2005,7 +2008,7 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
             const bool graphs = entry != recording_orch_entry;
             const bool resident = a5;
             eps_ = {graphs ? recording_orch_entry : ordinary_orch_entry, capture_orch_bind};
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             const auto &replacement = runtime.pending_publication();
             ASSERT_EQ(replacement.prerequisites.size(), resident ? 2u : 0u);
             for (const auto &region : replacement.prerequisites) {
@@ -2036,8 +2039,8 @@ TEST_F(HbgBindLedgerTest, HostGetSetCompletesBeforeMetadataPublication) {
     auto control = host_tensor(input);
     control.transfer = TensorTransfer::NONE;
     args.add_tensor(control);
-    ArgDirection sig[] = {ArgDirection::INOUT};
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    args.tensor(0).tag = TensorArgType::INOUT;
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(fake_.copy_count, 0);
     EXPECT_EQ(input[0], 0x52);
     EXPECT_FALSE(runtime.has_pending_outputs());
@@ -2056,7 +2059,7 @@ TEST_F(HbgBindLedgerTest, EachMetadataFailureConsumesTheRecordAndStopsLaterWrite
             Runtime runtime;
             init_runtime(runtime);
             ChipStorageTaskArgs args;
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             region_count = runtime.pending_publication().prerequisites.size() + 1;
             EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
             expect_only_slot_scheduler_storage_live();
@@ -2066,7 +2069,7 @@ TEST_F(HbgBindLedgerTest, EachMetadataFailureConsumesTheRecordAndStopsLaterWrite
             init_runtime(runtime);
             ChipStorageTaskArgs args;
             fake_.copy_count = 0;
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             EXPECT_EQ(fake_.copy_count, 0);
             fake_.fail_copy_on = static_cast<int>(failure);
             EXPECT_NE(publish_run_image_impl(&runtime, &api_), 0);
@@ -2089,7 +2092,7 @@ TEST_F(HbgBindLedgerTest, RepeatedArgumentsStillOrchestrateEveryInvocation) {
         init_runtime(runtime);
         ChipStorageTaskArgs args;
         args.add_scalar(value);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     }
@@ -2100,10 +2103,10 @@ TEST_F(HbgBindLedgerTest, RejectedRebindPreservesTheUnpublishedImage) {
     Runtime runtime;
     init_runtime(runtime);
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const void *source = runtime.pending_publication().source;
     const auto bytes = runtime.pending_publication().bytes;
-    EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+    EXPECT_NE(bind(runtime, args), 0);
     EXPECT_EQ(runtime.pending_publication().source, source);
     EXPECT_EQ(runtime.pending_publication().bytes, bytes);
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
@@ -2116,10 +2119,10 @@ TEST_F(HbgBindLedgerTest, OldReleaseDoesNotCloseSuccessorTrace) {
     init_runtime(predecessor);
     init_runtime(successor);
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(predecessor, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(predecessor, args), 0);
     ASSERT_EQ(publish_run_image_impl(&predecessor, &api_), 0);
     HostApi successor_api{nullptr, 1, 1, &fake_ops()};
-    ASSERT_EQ(bind(successor, args, nullptr, 0, 8, 0, &successor_api), 0);
+    ASSERT_EQ(bind(successor, args, 8, 0, &successor_api), 0);
     const auto finishes_before = fake_.phase_finish_calls;
     ASSERT_EQ(release_run_bindings_impl(&predecessor, &api_), 0);
     EXPECT_EQ(fake_.phase_finish_calls, finishes_before);
@@ -2138,7 +2141,7 @@ TEST_F(HbgBindLedgerTest, BindDrainsRecordersBeforeReleasingBuildState) {
     auto runtime_cleanup = cleanup_runtime(runtime);
     ChipStorageTaskArgs args;
 
-    EXPECT_EQ(bind(runtime, args, nullptr, 0), 0);
+    EXPECT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(recording.wait_calls, 1);
 }
 
@@ -2152,7 +2155,7 @@ TEST_F(HbgBindLedgerTest, ThrowingBindDrainsRecordersBeforeReleasingBuildState) 
     ChipStorageTaskArgs args;
 
     try {
-        (void)bind(runtime, args, nullptr, 0);
+        (void)bind(runtime, args);
         ADD_FAILURE() << "orchestration exception was swallowed";
     } catch (const std::runtime_error &error) {
         EXPECT_STREQ(error.what(), "host orchestration failed");
@@ -2161,7 +2164,7 @@ TEST_F(HbgBindLedgerTest, ThrowingBindDrainsRecordersBeforeReleasingBuildState) 
 
     // A later bind can use the same runtime after the failed build is drained.
     eps_ = {empty_orch_entry, empty_orch_bind};
-    EXPECT_EQ(bind(runtime, args, nullptr, 0), 0);
+    EXPECT_EQ(bind(runtime, args), 0);
 }
 
 TEST_F(HbgBindLedgerTest, BindDrainsItsRecordersWithoutJoiningAnotherRuntime) {
@@ -2190,9 +2193,9 @@ TEST_F(HbgBindLedgerTest, BindDrainsItsRecordersWithoutJoiningAnotherRuntime) {
         ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
         auto binding = std::async(std::launch::async, [&]() {
             if (throws) {
-                EXPECT_THROW(bind(runtime, args, nullptr, 0), std::runtime_error);
+                EXPECT_THROW(bind(runtime, args), std::runtime_error);
             } else {
-                EXPECT_EQ(bind(runtime, args, nullptr, 0), 0);
+                EXPECT_EQ(bind(runtime, args), 0);
             }
             EXPECT_EQ(recording.wait_calls, 1);
         });
@@ -2214,9 +2217,9 @@ TEST_F(HbgHostAccessContractTest, ExplicitHostInoutReadsAndWritesOnlyCallerBytes
     auto control = host_tensor(input);
     control.transfer = TensorTransfer::NONE;
     args.add_tensor(control);
-    ArgDirection sig[] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_EQ(access_.reads.size(), 1u);
     EXPECT_EQ(access_.reads[0], 0x17u);
     EXPECT_EQ(access_.error, 0);
@@ -2226,7 +2229,7 @@ TEST_F(HbgHostAccessContractTest, ExplicitHostInoutReadsAndWritesOnlyCallerBytes
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     access_.write = true;
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(input[0], 0x5a);
     EXPECT_FALSE(runtime.has_pending_outputs());
 }
@@ -2241,15 +2244,15 @@ TEST_F(HbgHostAccessContractTest, DeviceInputRefusesHostReadAndWrite) {
     child.transfer = TensorTransfer::NONE;
     ChipStorageTaskArgs args;
     args.add_tensor(child);
-    ArgDirection sig[] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+    EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
     ASSERT_EQ(access_.reads.size(), 1u);
     EXPECT_EQ(access_.reads[0], 0u);
     EXPECT_EQ(fake_.retained_queries, 0);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     access_.write = true;
-    EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+    EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
     EXPECT_EQ(device_bytes[0], 0x29);
 }
 
@@ -2264,8 +2267,8 @@ TEST_F(HbgHostAccessContractTest, PureHostOutputRejectsGetAndSet) {
         std::vector<uint8_t> output(4, 0x39);
         ChipStorageTaskArgs args;
         args.add_tensor(host_tensor(output));
-        ArgDirection signature[] = {ArgDirection::OUT};
-        EXPECT_EQ(bind(runtime, args, signature, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+        args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+        EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
         EXPECT_EQ(access_.error, SIMPLER_ERROR_INVALID_ARGS);
         EXPECT_EQ(output, std::vector<uint8_t>(4, 0x39));
     }
@@ -2278,9 +2281,9 @@ TEST_F(HbgHostAccessContractTest, SuccessorReadsPredecessorOutputAfterExplicitCo
     std::vector<uint8_t> output(4, 0x11);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(output));
-    ArgDirection sig[] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
     eps_ = {empty_orch_entry, empty_orch_bind};
-    ASSERT_EQ(bind(predecessor, args, sig, 1), 0);
+    ASSERT_EQ(bind(predecessor, args), 0);
     ASSERT_TRUE(predecessor.has_pending_outputs());
     ASSERT_EQ(predecessor.get_orch_args().tensor_count(), 1);
 
@@ -2299,7 +2302,8 @@ TEST_F(HbgHostAccessContractTest, SuccessorReadsPredecessorOutputAfterExplicitCo
     auto control = host_tensor(output);
     control.transfer = TensorTransfer::NONE;
     host_args.add_tensor(control);
-    ASSERT_EQ(bind(successor, host_args, sig, 1), 0);
+    host_args.tensor(0).tag = TensorArgType::INOUT;
+    ASSERT_EQ(bind(successor, host_args), 0);
     ASSERT_EQ(access_.reads.size(), 1u);
     EXPECT_EQ(access_.reads.back(), 0x42u);
 }
@@ -2313,9 +2317,9 @@ TEST_F(HbgHostAccessContractTest, IndependentAndSharedReadOnlyInputsCanPrepareBe
     ChipStorageTaskArgs first_args;
     first_args.add_tensor(host_tensor(output));
     first_args.add_tensor(host_tensor(shared_input));
-    ArgDirection first_sig[] = {ArgDirection::INOUT, ArgDirection::IN};
+    first_args.tensor(0).tag = TensorArgType::INOUT;
     eps_ = {empty_orch_entry, empty_orch_bind};
-    ASSERT_EQ(bind(predecessor, first_args, first_sig, 2), 0);
+    ASSERT_EQ(bind(predecessor, first_args), 0);
     ASSERT_EQ(predecessor.get_orch_args().tensor_count(), 2);
     *predecessor.get_orch_args().tensor(0).data_as<uint8_t>() = 0x42;
 
@@ -2334,8 +2338,7 @@ TEST_F(HbgHostAccessContractTest, IndependentAndSharedReadOnlyInputsCanPrepareBe
     second_args.add_tensor(shared);
     second_args.add_tensor(other);
     eps_ = {access_entry, access_bind};
-    ArgDirection second_sig[] = {ArgDirection::IN, ArgDirection::IN};
-    EXPECT_EQ(bind(successor, second_args, second_sig, 2), 0);
+    EXPECT_EQ(bind(successor, second_args), 0);
     EXPECT_EQ(access_.reads, (std::vector<uint64_t>{0x27, 0x38}));
     EXPECT_EQ(output[0], 0x11);
     EXPECT_EQ(finish_run(successor, 0), 0);
@@ -2360,9 +2363,9 @@ TEST_F(HbgHostAccessContractTest, GetAndSetRejectCurrentGraphOutputsAndOverlappi
             std::vector<uint8_t> input(4, 0x17);
             ChipStorageTaskArgs args;
             args.add_tensor(host_tensor(input));
-            ArgDirection sig[] = {ArgDirection::INOUT};
+            args.tensor(0).tag = TensorArgType::INOUT;
 
-            EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+            EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
             EXPECT_EQ(access_.error, SIMPLER_ERROR_INVALID_ARGS);
             EXPECT_EQ(input[0], 0x17) << "a rejected write must not reach the caller's buffer";
         }
@@ -2389,9 +2392,9 @@ TEST_F(HbgHostAccessContractTest, DisjointDeviceWriterDoesNotGrantHostAccess) {
         std::vector<uint8_t> input(4, 0x17);
         ChipStorageTaskArgs args;
         args.add_tensor(host_tensor(input));
-        ArgDirection sig[] = {ArgDirection::INOUT};
+        args.tensor(0).tag = TensorArgType::INOUT;
 
-        EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+        EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
         EXPECT_EQ(access_.error, SIMPLER_ERROR_INVALID_ARGS);
         EXPECT_EQ(input[0], 0x17);
         EXPECT_EQ(input[1], 0x17);
@@ -2479,7 +2482,7 @@ protected:
         );
         eps_ = {ordinary_orch_entry, capture_orch_bind};
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(*first.runtime, args, nullptr, 0, 8, 0, &first.host_api), 0);
+        ASSERT_EQ(bind(*first.runtime, args, 8, 0, &first.host_api), 0);
         ASSERT_GT(first.runtime->dev.scheduler_bootstrap.worker_context_base, 0u);
         const size_t predecessor_bytes = slot(0).capacity;
         const auto predecessor_host = slot(0).host;
@@ -2491,7 +2494,7 @@ protected:
         };
         check_diagnostics(*first.runtime, before_level);
 #endif
-        ASSERT_EQ(bind(*second.runtime, args, nullptr, 0, 8, 0, &second.host_api), 0);
+        ASSERT_EQ(bind(*second.runtime, args, 8, 0, &second.host_api), 0);
         ASSERT_GT(second.runtime->dev.scheduler_bootstrap.worker_context_base, 0u);
         // Optional cells can occupy alignment padding without changing total capacity.
 #if __has_include("scheduler/wire_types.h")
@@ -2537,7 +2540,7 @@ TEST_F(HbgCalendarStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNoth
     eps_ = {ordinary_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
 
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_EQ(fake_.scheduler_acquires, 1);
     ASSERT_EQ(slot(0).grows, 1);
     void *const device = slot(0).device;
@@ -2551,7 +2554,7 @@ TEST_F(HbgCalendarStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNoth
     EXPECT_EQ(slot(0).device, device);
     EXPECT_EQ(runtime.dev.scheduler_bootstrap.worker_context_base, 0u) << "the run's claim on it ends here";
 
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(fake_.scheduler_acquires, 2);
     EXPECT_EQ(slot(0).grows, 1) << "a same-sized run allocates nothing";
     EXPECT_EQ(slot(0).device, device);
@@ -2690,7 +2693,7 @@ TEST_F(HbgCalendarStorageTest, OfflineAndColdSeedsEnforceResourceProgress) {
         args.add_scalar(upstream);
         args.add_scalar(offline);
         if (upstream) {
-            EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+            EXPECT_NE(bind(runtime, args), 0);
             if (cached) {
                 const auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
                 ASSERT_TRUE(cache);
@@ -2700,7 +2703,7 @@ TEST_F(HbgCalendarStorageTest, OfflineAndColdSeedsEnforceResourceProgress) {
         }
         for (int round = 0; round < (cached ? 2 : 1); ++round) {
             simpler::percounter::CalendarPlanningObserver no_replan;
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             if (cached) {
                 const auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
                 ASSERT_TRUE(cache);
@@ -2773,7 +2776,7 @@ TEST_F(HbgCalendarStorageTest, UncertainResourceReceiverSurvivesTrainingAndReuse
             args.add_scalar(defer);
             args.add_scalar(seed);
             CalendarPlanningObserver seed_planning;
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             const auto initial = cache->outer_training.at(42).plan.lock();
             ASSERT_NE(initial, nullptr);
             EXPECT_EQ(seed_planning.outer.offline_seed, seed == Offline);
@@ -2789,7 +2792,7 @@ TEST_F(HbgCalendarStorageTest, UncertainResourceReceiverSurvivesTrainingAndReuse
             simpler::percounter::CalendarPlanningObserver no_replan;
             for (uint32_t value : {0U, 1U}) {
                 ready = value;
-                ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+                ASSERT_EQ(bind(runtime, args), 0);
                 EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
                 EXPECT_EQ(cache->outer_calendars.at(42).plan, trained);
                 EXPECT_EQ(no_replan.outer.total() + no_replan.graph.total(), 0u);
@@ -2830,7 +2833,7 @@ TEST_F(HbgCalendarStorageTest, DuplicateResourceIdsCanOutnumberTaskSlots) {
     auto cleanup = cleanup_runtime(runtime);
     install_callable_tables(runtime);
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0, 4), 0);
+    ASSERT_EQ(bind(runtime, args, 4), 0);
 }
 
 std::shared_ptr<simpler::percounter::CalendarImage> ordinary_image(const simpler::percounter::OuterCalendarPlan &plan) {
@@ -2871,7 +2874,7 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoReusesOrdinaryCalendarWithoutSamplingA
         );
         ChipStorageTaskArgs args;
         args.add_scalar(outer_hash);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         EXPECT_EQ(control->calendar_sample_armed, 0u);
@@ -2948,12 +2951,12 @@ TEST_F(HbgCalendarStorageTest, WarmCalendarPublishesCurrentHostSelectedViews) {
     args.add_tensor(child_memory_tensor(input));
     args.add_tensor(child_memory_tensor(output));
     args.add_scalar(reinterpret_cast<uint64_t>(&word));
-    const ArgDirection signature[]{ArgDirection::IN, ArgDirection::IN, ArgDirection::OUT, ArgDirection::SCALAR};
+    args.tensor(2).tag = TensorArgType::OUTPUT_EXISTING;
     std::shared_ptr<const CalendarImage> image;
     for (uint32_t select : {0u, 1u, 0u}) {
         SCOPED_TRACE(select);
         control[0] = select;
-        ASSERT_EQ(bind(runtime, args, signature, 4), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(runtime.dev.host_total_tasks, 2);
         const auto *sm = static_cast<const char *>(runtime.get_gm_sm_ptr());
@@ -3038,7 +3041,7 @@ TEST_F(HbgCalendarStorageTest, OfflineCostsGuideTheColdOrderAndYieldToOnlineFeed
     simpler::hbg::CalendarCostProfile profile;
     ChipStorageTaskArgs args;
     args.add_scalar(reinterpret_cast<uint64_t>(&profile));
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const auto seed = cache->outer_training.at(42).plan.lock();
     ASSERT_NE(seed, nullptr);
     ASSERT_EQ(seed->source.row_tasks.size(), 2u);
@@ -3057,7 +3060,7 @@ TEST_F(HbgCalendarStorageTest, OfflineCostsGuideTheColdOrderAndYieldToOnlineFeed
     // A fresh cold placement would prioritize the opposite task.
     profile.task_cycles = {100, 100};
     profile.task_cycles.at(rows.front()) = 2;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
     EXPECT_EQ(cache->outer_calendars.at(42).plan, trained);
@@ -3129,7 +3132,7 @@ TEST_F(HbgCalendarStorageTest, OfflineSignatureChangesWithResourcePredecessors) 
             args.add_scalar(reinterpret_cast<uint64_t>(&spec));
             args.add_scalar(reinterpret_cast<uint64_t>(&profile));
             args.add_scalar(hash++);
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
             ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         }
@@ -3167,7 +3170,7 @@ TEST_F(HbgCalendarStorageTest, ReusingAnOuterHashCannotChangeResourcePredecessor
     const auto submit = [&](uint64_t predecessor) {
         ChipStorageTaskArgs args;
         args.add_scalar(predecessor);
-        return bind(runtime, args, nullptr, 0);
+        return bind(runtime, args);
     };
     ASSERT_EQ(submit(0), 0);
     auto feedback = runtime.pending_publication().on_execution_complete;
@@ -3252,7 +3255,7 @@ TEST_F(HbgCalendarStorageTest, ShellResourcesFollowInvocationsAndTheOuterHash) {
         ChipStorageTaskArgs args;
         args.add_scalar(static_cast<uint64_t>(drop_edge));
         args.add_scalar(outer_bucket);
-        return bind(runtime, args, nullptr, 0);
+        return bind(runtime, args);
     };
     {
         CalendarPlanningObserver seed;
@@ -3367,7 +3370,7 @@ TEST_F(HbgCalendarStorageTest, OnlySameRecordingCompletionsCanReplaceResourceEdg
             ChipStorageTaskArgs args;
             args.add_scalar(foreign);
             args.add_scalar(inferred);
-            const int rc = bind(runtime, args, nullptr, 0);
+            const int rc = bind(runtime, args);
             EXPECT_EQ(rc == 0, !foreign);
             if (rc == 0) {
                 ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
@@ -3417,7 +3420,7 @@ TEST_F(HbgCalendarStorageTest, GraphResourceEdgesRequireAnEarlierKernelOfThisRec
         install_callable_tables(runtime);
         ChipStorageTaskArgs args;
         args.add_scalar(i);
-        EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+        EXPECT_NE(bind(runtime, args), 0);
     }
 }
 
@@ -3493,7 +3496,7 @@ TEST_F(HbgCalendarStorageTest, GraphResourceEdgesSurviveTrainingAndRejectChanged
     const auto submit = [&](uint64_t predecessor) {
         ChipStorageTaskArgs args;
         args.add_scalar(predecessor);
-        return bind(runtime, args, nullptr, 0);
+        return bind(runtime, args);
     };
     ASSERT_EQ(submit(0), 0);
     auto feedback = runtime.pending_publication().on_execution_complete;
@@ -3570,7 +3573,7 @@ TEST_F(HbgCalendarStorageTest, OuterFeedbackCanReplanResourceEdgesAfterPrepareIs
         CalendarPgoMode::Default
     );
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const auto cache = std::static_pointer_cast<simpler::percounter::CalendarCache>(probe.cache);
     const auto cold = cache->outer_training.at(7).plan.lock();
     ASSERT_TRUE(cold);
@@ -3613,7 +3616,7 @@ TEST_F(HbgCalendarStorageTest, OuterFeedbackCanReplanResourceEdgesAfterPrepareIs
     ASSERT_EQ(cache->graph_plans.size(), 1U);
     for (int hit = 0; hit < 3; ++hit) {
         simpler::percounter::CalendarPlanningObserver no_replan;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
         EXPECT_EQ(cache->outer_calendars.at(7).plan, plan);
         EXPECT_EQ(no_replan.outer.total() + no_replan.graph.total(), 0u);
@@ -3637,7 +3640,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledColdBindsPreserveHotOuterSignatur
         );
         ChipStorageTaskArgs args;
         args.add_scalar(outer_hash);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         auto feedback = runtime.pending_publication().on_execution_complete;
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
@@ -3694,7 +3697,7 @@ TEST_F(HbgCalendarStorageTest, StaticOrdinaryCalendarSkipsSampleStorageAndFeedba
     eps_ = {ordinary_orch_entry, capture_orch_bind};
 
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const auto *control = calendar_control(runtime);
     ASSERT_NE(control, nullptr);
     EXPECT_EQ(control->calendar_sample_armed, 0u);
@@ -3750,7 +3753,7 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
     eps_ = {bucketed_ordinary_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     for (int attempt = 1; attempt <= 2; ++attempt) {
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_NE(calendar_control(runtime), nullptr);
         EXPECT_EQ(probe.sample_requests, attempt);
         EXPECT_EQ(slot(0).grows, 1);
@@ -3762,7 +3765,7 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
     }
 
     probe.allow_second_image = true;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_NE(calendar_control(runtime), nullptr);
     EXPECT_EQ(slot(0).grows, 1);
     EXPECT_EQ(slot(1).grows, 1);
@@ -3861,7 +3864,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoCachesOuterPlansAndSamplesOnlyGraphMi
     {
         ChipStorageTaskArgs args;
         args.add_scalar(0);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         EXPECT_EQ(probe.sample_requests, 1);
@@ -3894,7 +3897,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoCachesOuterPlansAndSamplesOnlyGraphMi
         );
         ChipStorageTaskArgs args;
         args.add_scalar(round);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         EXPECT_EQ(probe.sample_requests, 1);
@@ -3943,7 +3946,7 @@ TEST_F(HbgCalendarStorageTest, EmptyInvocationBypassesBothCalendars) {
             CalendarFeedbackMode::Background, mode
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
@@ -3972,7 +3975,7 @@ TEST_F(HbgCalendarStorageTest, EmptyInvocationPreservesPublishedOuterPlanAndRows
         );
         ChipStorageTaskArgs args;
         args.add_scalar(bucket);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         auto feedback = runtime.pending_publication().on_execution_complete;
         ASSERT_EQ(static_cast<bool>(feedback), sample);
         const auto *control = calendar_control(runtime);
@@ -4096,7 +4099,7 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         probe.storage_slot = 0;
         probe.notify_base = 0x50000000ULL;
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_NE(probe.last_device_base, nullptr);
         ASSERT_NE(probe.last_host_base, nullptr);
         ASSERT_NE(probe.last_device_base, probe.last_host_base);
@@ -4168,7 +4171,7 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         probe.storage_slot = static_cast<uint32_t>(round + 2);
         probe.notify_base = round == 0 ? 0x60000000ULL : 0x70000000ULL;
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_NE(probe.last_device_base, nullptr);
         ASSERT_NE(probe.last_host_base, nullptr);
         ASSERT_NE(probe.last_device_base, probe.last_host_base);
@@ -4301,7 +4304,7 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoPublishesBothPlansForDefaultWithoutSam
         );
         ChipStorageTaskArgs args;
         args.add_scalar(0);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         EXPECT_EQ(probe.sample_requests, 0u);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
@@ -4386,7 +4389,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledLeavesColdGraphUnpublishedButHits
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     }
@@ -4403,7 +4406,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledLeavesColdGraphUnpublishedButHits
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         ASSERT_TRUE(runtime.pending_publication().on_execution_complete);
@@ -4422,7 +4425,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledLeavesColdGraphUnpublishedButHits
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         EXPECT_EQ(cache->graph_plans.at({1, 77}).plan, cached_entry);
@@ -4451,7 +4454,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         auto feedback = runtime.pending_publication().on_execution_complete;
@@ -4470,7 +4473,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     }
@@ -4487,7 +4490,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         EXPECT_EQ(cache->graph_plans.at({1, 77}).plan, warm_entry);
@@ -4501,7 +4504,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         EXPECT_EQ(cache->graph_plans.at({1, 77}).plan, warm_entry);
@@ -4549,7 +4552,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         auto feedback = runtime.pending_publication().on_execution_complete;
@@ -4565,7 +4568,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     }
@@ -4582,7 +4585,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(probe.sample_requests, 1U);
         auto feedback_a = runtime.pending_publication().on_execution_complete;
         ASSERT_TRUE(feedback_a);
@@ -4599,7 +4602,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
             CalendarPgoMode::Default
         );
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         EXPECT_EQ(probe.sample_requests, 1U);
         const auto *control_b = calendar_control(runtime);
         ASSERT_NE(control_b, nullptr);
@@ -4624,7 +4627,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(probe.sample_requests, 2U);
         const auto *control_a = calendar_control(runtime);
         ASSERT_NE(control_a, nullptr);
@@ -4647,7 +4650,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
             CalendarPgoMode::Default
         );
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         EXPECT_EQ(probe.sample_requests, 2U);
         EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
@@ -4689,7 +4692,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
             CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         EXPECT_EQ(cache->graph_plans.at({1, 77}).plan, warm_entry);
@@ -5142,7 +5145,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     bind1_thread = std::thread([&]() {
         tl_overlap_variant = 1;
         ChipStorageTaskArgs args;
-        rc1 = bind_callable_to_runtime_impl(&rt1, &api1, &args, &overlap_eps, nullptr, 0, overlap_layout.get());
+        rc1 = bind_callable_to_runtime_impl(&rt1, &api1, &args, &overlap_eps, overlap_layout.get());
     });
 
     // Wait explicitly until bind #1 is parked holding scratch #1 in publish_calendar_state.
@@ -5157,7 +5160,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     {
         tl_overlap_variant = 2;
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind_callable_to_runtime_impl(&rt2, &api2, &args, &overlap_eps, nullptr, 0, overlap_layout.get()), 0);
+        ASSERT_EQ(bind_callable_to_runtime_impl(&rt2, &api2, &args, &overlap_eps, overlap_layout.get()), 0);
         ASSERT_EQ(publish_run_image_impl(&rt2, &api2), 0);
     }
 
@@ -5179,7 +5182,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     {
         tl_overlap_variant = 3;
         ChipStorageTaskArgs args;
-        EXPECT_NE(bind_callable_to_runtime_impl(&rt3, &api3, &args, &overlap_eps, nullptr, 0, overlap_layout.get()), 0);
+        EXPECT_NE(bind_callable_to_runtime_impl(&rt3, &api3, &args, &overlap_eps, overlap_layout.get()), 0);
         ASSERT_TRUE(observed_failed_plan_alive);
         auto cache3 = std::static_pointer_cast<CalendarCache>(bank3.cache);
         ASSERT_NE(cache3, nullptr);
@@ -5191,7 +5194,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     {
         tl_overlap_variant = 4;
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind_callable_to_runtime_impl(&rt4, &api4, &args, &overlap_eps, nullptr, 0, overlap_layout.get()), 0);
+        ASSERT_EQ(bind_callable_to_runtime_impl(&rt4, &api4, &args, &overlap_eps, overlap_layout.get()), 0);
         ASSERT_EQ(publish_run_image_impl(&rt4, &api4), 0);
     }
 
@@ -5413,7 +5416,7 @@ TEST_F(HbgCalendarStorageTest, StaticGraphRowsAreSharedOnlyWithinTheSameTemplate
         ChipStorageTaskArgs args;
         args.add_scalar(timed_mask);
         args.add_scalar(bucket_mask);
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         EXPECT_EQ(control->calendar_sample_armed, 0U);
@@ -5460,7 +5463,7 @@ TEST_F(HbgCalendarStorageTest, MixedTimingGraphsPreserveUntimedEntryBarriersInBo
         );
         ChipStorageTaskArgs args;
         args.add_scalar(uint64_t{2});  // [untimed, timed]
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         auto feedback = runtime.pending_publication().on_execution_complete;
@@ -5526,7 +5529,7 @@ TEST_F(HbgCalendarStorageTest, MixedTimingGraphsPreserveUntimedEntryBarriersInBo
             ChipStorageTaskArgs args;
             args.add_scalar(timed_mask);
             simpler::percounter::CalendarPlanningObserver no_replan;
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
             EXPECT_EQ(no_replan.outer.total() + no_replan.graph.total(), 0u);
             const auto *control = calendar_control(runtime);
@@ -5636,7 +5639,7 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
         args.add_scalar(uint64_t{10});
         args.add_scalar(uint64_t{1});
         api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous);
-        EXPECT_EQ(bind(runtime, args, nullptr, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     }
 
     eps_ = {two_level_five_round_orch_entry, capture_orch_bind};
@@ -5684,7 +5687,7 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
             );
         using namespace simpler::percounter;
         CalendarPlanningObserver observed;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto check_scope = [](const CalendarPlanningStats &calls, bool miss) {
             if (!miss) {
                 EXPECT_EQ(calls.total(), 0u);
@@ -5935,7 +5938,7 @@ protected:
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
             defer_feedback ? CalendarFeedbackMode::Background : CalendarFeedbackMode::Synchronous, pgo_mode
         );
-        const int rc = bind(runtime, args, nullptr, 0);
+        const int rc = bind(runtime, args);
         if (rc != 0) return rc;
         const auto *control = calendar_control(runtime);
         if (control == nullptr) return -1;
@@ -6159,7 +6162,7 @@ TEST_F(CalendarDfxTest, RejectsChangedOrdinaryDimensionsWithDfxOffAndKeepsTheBuc
         ChipStorageTaskArgs args;
         args.add_scalar(count);
         args.add_scalar(blocks);
-        return bind(runtime, args, nullptr, 0);
+        return bind(runtime, args);
     };
     const auto bind_hot = [&] {
         simpler::percounter::CalendarPlanningObserver observed;
@@ -6471,10 +6474,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentResourceMiss) {
                         ChipStorageTaskArgs args;
                         args.add_scalar(changed ? 1 : 0);
                         ASSERT_EQ(
-                            bind_callable_to_runtime_impl(
-                                &rt2, &api2, &args, &overlap_eps, nullptr, 0, overlap_layout.get()
-                            ),
-                            0
+                            bind_callable_to_runtime_impl(&rt2, &api2, &args, &overlap_eps, overlap_layout.get()), 0
                         );
                         ASSERT_EQ(bool(rt2.pending_publication().on_execution_complete), training);
                         initial = selected();
@@ -6488,8 +6488,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentResourceMiss) {
             });
             ChipStorageTaskArgs args;
             args.add_scalar(0);
-            const auto rc =
-                bind_callable_to_runtime_impl(&rt1, &api1, &args, &overlap_eps, nullptr, 0, overlap_layout.get());
+            const auto rc = bind_callable_to_runtime_impl(&rt1, &api1, &args, &overlap_eps, overlap_layout.get());
             ASSERT_FALSE(publication.feedback);
             ASSERT_TRUE(initial);
             EXPECT_EQ(selected(), initial);
@@ -6740,14 +6739,14 @@ TEST_F(HbgCalendarStorageTest, PhaseStorageUsesThisInvocationRatherThanTheRunner
     ChipStorageTaskArgs args;
     ASSERT_EQ(api_.chip_swimlane_level(), 0U);
     runtime.dev.chip_swimlane_level = 0;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_FALSE(runtime.pending_publication().prerequisites.empty());
     const size_t plain_bytes = runtime.pending_publication().prerequisites.back().bytes;
     EXPECT_EQ(fake_.scheduler_profiles[0].device, nullptr);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     runtime.dev.chip_swimlane_level = static_cast<uint32_t>(ChipSwimlaneLevel::SCHED_PHASES);
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_FALSE(runtime.pending_publication().prerequisites.empty());
     EXPECT_EQ(runtime.pending_publication().prerequisites.back().bytes, plain_bytes);
     ASSERT_NE(fake_.scheduler_profiles[0].device_published, nullptr);
@@ -6771,7 +6770,7 @@ TEST_F(HbgCalendarStorageTest, AWiderRunGrowsItsSlotAndANarrowerOneReusesIt) {
     ChipStorageTaskArgs args;
 
     eps_ = {ordinary_orch_entry, capture_orch_bind};
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_EQ(slot(0).grows, 1);
     void *const narrow = slot(0).device;
     const size_t narrow_capacity = slot(0).capacity;
@@ -6779,7 +6778,7 @@ TEST_F(HbgCalendarStorageTest, AWiderRunGrowsItsSlotAndANarrowerOneReusesIt) {
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     eps_ = {two_task_orch_entry, capture_orch_bind};
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(slot(0).grows, 2) << "a wider graph does not fit the retained capacity";
     void *const wide = slot(0).device;
     EXPECT_NE(wide, narrow);
@@ -6801,7 +6800,7 @@ TEST_F(HbgCalendarStorageTest, AWiderRunGrowsItsSlotAndANarrowerOneReusesIt) {
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     eps_ = {ordinary_orch_entry, capture_orch_bind};
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(slot(0).grows, 2) << "a narrower run reuses what the wider one left";
     EXPECT_EQ(slot(0).device, wide);
 }
@@ -6824,8 +6823,8 @@ TEST_F(HbgCalendarStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
         EXPECT_EQ(release_run_bindings_impl(&second, &other_slot), 0);
     });
 
-    ASSERT_EQ(bind(first, args, nullptr, 0), 0);
-    ASSERT_EQ(bind(second, args, nullptr, 0, 8, 0, &other_slot), 0);
+    ASSERT_EQ(bind(first, args), 0);
+    ASSERT_EQ(bind(second, args, 8, 0, &other_slot), 0);
 
     EXPECT_EQ(slot(0).grows, 1);
     EXPECT_EQ(slot(1).grows, 1);
@@ -6844,7 +6843,7 @@ TEST_F(HbgCalendarStorageTest, AGraphRunPublishesItsOwnCalendarStorage) {
     ChipStorageTaskArgs args;
 
     eps_ = {ordinary_orch_entry, capture_orch_bind};
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_EQ(slot(0).grows, 1);
     void *const retained = slot(0).device;
     const uint32_t resident_mode = runtime.dev.scheduler_bootstrap.runtime_mode;
@@ -6854,7 +6853,7 @@ TEST_F(HbgCalendarStorageTest, AGraphRunPublishesItsOwnCalendarStorage) {
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     eps_ = {recording_orch_entry, capture_orch_bind};
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     const auto &pending = runtime.pending_publication();
     ASSERT_EQ(pending.prerequisites.size(), 2u);
     EXPECT_EQ(fake_.section_publications, 1u);
@@ -6890,15 +6889,14 @@ TEST_F(HbgHostAccessContractTest, DeviceHostAccessIsRejectedRegardlessOfProducer
         if (pending_producer) writes_.declared_by_other_run.emplace_back(1, 64);
         ChipStorageTaskArgs args;
         args.add_tensor(tensor);
-        ArgDirection sig[] = {ArgDirection::IN};
-        EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+        EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
         EXPECT_EQ(access_.error, SIMPLER_ERROR_INVALID_ARGS);
         EXPECT_EQ(writes_.query_calls, 0);
         EXPECT_EQ(fake_.copy_count, 0);
     }
 }
 
-// A run that produces a caller device buffer says so, from the direction its signature carries.
+// A run declares its writable device arguments during binding.
 // That declaration is what another run's build reads, so it has to be in place before this bind
 // runs its orchestration.
 TEST_F(HbgHostAccessContractTest, AnOutputDeviceTensorIsDeclaredAsProducedBeforeOrchestration) {
@@ -6909,9 +6907,9 @@ TEST_F(HbgHostAccessContractTest, AnOutputDeviceTensorIsDeclaredAsProducedBefore
     std::vector<uint8_t> produced(64, 0x11);
     ChipStorageTaskArgs args;
     args.add_tensor(child_memory_tensor(produced));
-    ArgDirection sig[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     if (kMakerDeclaresCallerWrites) {
         EXPECT_EQ(writes_.declare_calls, 1);
         ASSERT_EQ(writes_.declared_by_this_run.size(), 1u);
@@ -6935,9 +6933,9 @@ TEST_F(HbgHostAccessContractTest, AnInoutDeviceTensorIsDeclaredAsProduced) {
     std::vector<uint8_t> inout(64, 0x22);
     ChipStorageTaskArgs args;
     args.add_tensor(child_memory_tensor(inout));
-    ArgDirection sig[1] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(fake_.retained_queries, 0);
     EXPECT_EQ(writes_.declared_by_this_run.size(), kMakerDeclaresCallerWrites ? 1u : 0u);
 }
@@ -6953,17 +6951,17 @@ TEST_F(HbgHostAccessContractTest, ADeclarationThatCannotBeRecordedFailsTheBind) 
     writes_.declare_rc = PTO_RUNTIME_ERR_INTERNAL;
     ChipStorageTaskArgs args;
     args.add_tensor(child_memory_tensor(produced));
-    ArgDirection sig[1] = {ArgDirection::OUT};
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
 
     if (kMakerDeclaresCallerWrites) {
-        EXPECT_EQ(bind(runtime, args, sig, 1), PTO_RUNTIME_ERR_INTERNAL);
+        EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_INTERNAL);
         EXPECT_EQ(writes_.declare_calls, 1);
         // Before orchestration: the graph build never ran, so it read nothing and latched nothing.
         EXPECT_TRUE(access_.reads.empty());
     } else {
         // This maker asks the platform for no statement, so there is none to fail and the bind is
         // unaffected by a table that would have refused one.
-        EXPECT_EQ(bind(runtime, args, sig, 1), 0);
+        EXPECT_EQ(bind(runtime, args), 0);
         EXPECT_EQ(writes_.declare_calls, 0);
     }
     EXPECT_EQ(access_.error, 0);
@@ -6978,19 +6976,13 @@ TEST_F(HbgHostAccessContractTest, AnEarlierFatalSurvivesARefusedHostRead) {
         std::vector<uint8_t> device(64, 0x7f);
         ChipStorageTaskArgs args;
         args.add_tensor(child_memory_tensor(device));
-        ArgDirection sig[] = {ArgDirection::IN};
-        EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(code));
+        EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(code));
         EXPECT_EQ(access_.error, code);
         EXPECT_EQ(writes_.query_calls, 0);
     }
 }
 
-// A device argument the callable's signature does not cover is refused. Direction is the only
-// thing a device argument's handling turns on — it is passed through by address, never copied — so
-// an uncovered index describes an argument list the callable does not, and neither answer about it
-// is available: declaring it would refuse a legal shared read, and leaving it undeclared would let
-// a concurrently preparing run read bytes nobody has produced.
-TEST_F(HbgHostAccessContractTest, ADeviceTensorTheSignatureDoesNotCoverIsRefused) {
+TEST_F(HbgHostAccessContractTest, ADeviceTensorWithoutADirectionIsRefused) {
     eps_ = {empty_orch_entry, empty_orch_bind};
     Runtime runtime;
     init_runtime(runtime);
@@ -6999,19 +6991,9 @@ TEST_F(HbgHostAccessContractTest, ADeviceTensorTheSignatureDoesNotCoverIsRefused
     ChipStorageTaskArgs args;
     args.add_tensor(child_memory_tensor(produced));
 
-    // One tensor, an empty signature: the same shape a caller building its own ChipCallable can
-    // register. A host argument in this position keeps its old conservative handling.
-    const int32_t bind_status = bind(runtime, args, nullptr, 0);
-    if (kMakerDeclaresCallerWrites) {
-        EXPECT_EQ(bind_status, runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
-        // Refused before the orchestration it would have gated, so no graph build observed the
-        // buffer.
-        EXPECT_TRUE(access_.reads.empty());
-    } else {
-        // This maker reads no direction for a device argument and publishes no producer, so an
-        // uncovered index is not its concern and the bind is unaffected.
-        EXPECT_EQ(bind_status, 0);
-    }
+    args.tensor(0).tag = TensorArgType::NO_DEP;
+    EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_TRUE(access_.reads.empty());
     EXPECT_EQ(writes_.declare_calls, 0);
 }
 
@@ -7027,9 +7009,8 @@ TEST_F(HbgHostAccessContractTest, AHostArgumentIsNeverRefusedByADeclaration) {
     auto tensor = host_tensor(payload);
     tensor.transfer = TensorTransfer::NONE;
     args.add_tensor(tensor);
-    ArgDirection sig[1] = {ArgDirection::IN};
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(access_.error, 0);
     EXPECT_EQ(writes_.query_calls, 0);
 }
@@ -7041,7 +7022,7 @@ TEST_F(HbgBindLedgerTest, CarrierRefusalPreventsGraphPublication) {
     eps_ = {recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     fake_.refuse_section = true;
-    EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
+    EXPECT_NE(bind(runtime, args), 0);
     EXPECT_EQ(runtime.get_graph_section_source(), GraphSectionSource::None);
     EXPECT_EQ(runtime.get_graph_section_bytes(), 0u);
     EXPECT_TRUE(runtime.pending_publication().prerequisites.empty());
@@ -7066,14 +7047,14 @@ TEST_F(HbgBindLedgerTest, AnOrdinaryRunAfterAGraphRunNamesNoSection) {
     ChipStorageTaskArgs args;
 
     eps_ = {recording_orch_entry, capture_orch_bind};
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_EQ(runtime.get_graph_section_source(), GraphSectionSource::LaunchEnvelope);
     EXPECT_NE(runtime.get_graph_section_bytes(), 0u);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     fake_.section_publications = 0;
     eps_ = {ordinary_orch_entry, capture_orch_bind};
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(fake_.section_publications, 0u);
     EXPECT_EQ(runtime.get_graph_section_source(), GraphSectionSource::None);
     EXPECT_EQ(runtime.get_graph_section_bytes(), 0u);
@@ -7094,9 +7075,8 @@ TEST_F(HbgBindLedgerTest, RejectsUnsupportedTransferBeforeReadingEarlierArgument
         ChipStorageTaskArgs args;
         args.add_tensor(first);
         args.add_tensor(invalid);
-        const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
         EXPECT_EQ(
-            bind(runtime, args, sig, 2),
+            bind(runtime, args),
             transfer == TensorTransfer::MAP ? PTO_RUNTIME_ERR_UNSUPPORTED : PTO_RUNTIME_ERR_INVALID_ARGUMENT
         );
         EXPECT_EQ(fake_.copy_count, 0);
@@ -7110,18 +7090,17 @@ TEST_F(HbgBindLedgerTest, HostBindingStagesOnlyTheDenseSingletonViewAndPreserves
     auto cleanup = cleanup_runtime(runtime);
     std::vector<uint8_t> storage(127, 0x37);
     const uint32_t shape[] = {64, 1};
-    const ArgDirection sig[] = {ArgDirection::IN};
     const uint32_t gapped_strides[] = {2, 64};
     ChipStorageTaskArgs gapped;
     gapped.add_tensor(make_tensor_strided(storage.data(), shape, gapped_strides, 2, DataType::UINT8));
-    EXPECT_EQ(bind(runtime, gapped, sig, 1), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(bind(runtime, gapped), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_EQ(fake_.device_malloc_count, 0);
     EXPECT_FALSE(runtime.has_pending_outputs());
 
     const uint32_t dense_strides[] = {1, 64};
     ChipStorageTaskArgs dense;
     dense.add_tensor(make_tensor_strided(storage.data(), shape, dense_strides, 2, DataType::UINT8));
-    ASSERT_EQ(bind(runtime, dense, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, dense), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 1);
     const auto &bound = runtime.get_orch_args().tensor(0);
     ASSERT_NE(bound.data_as<uint8_t>(), nullptr);
@@ -7149,13 +7128,13 @@ TEST_F(HbgBindLedgerTest, RejectsUnsupportedHostLayoutBeforeReadingEarlierArgume
             unsupported.start_offset = 1;
             unsupported.buffer.size = 5;
         }
-        for (auto direction : {ArgDirection::IN, ArgDirection::OUT, ArgDirection::INOUT}) {
+        for (auto direction : {TensorArgType::INPUT, TensorArgType::OUTPUT_EXISTING, TensorArgType::INOUT}) {
             SCOPED_TRACE(static_cast<int>(direction));
             ChipStorageTaskArgs args;
             args.add_tensor(first);
             args.add_tensor(unsupported);
-            const ArgDirection sig[] = {ArgDirection::IN, direction};
-            EXPECT_EQ(bind(runtime, args, sig, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
+            args.tensor(1).tag = direction;
+            EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_UNSUPPORTED);
             EXPECT_EQ(fake_.copy_count, 0);
             EXPECT_EQ(fake_.device_malloc_count, 0);
             EXPECT_TRUE(fake_.gm_heap.empty());
@@ -7180,9 +7159,9 @@ TEST_F(HbgBindLedgerTest, AcceptsStridedDeviceViewWithOffsetWithoutTensorCopies)
     tensor.buffer.size = storage.size();
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
-    const ArgDirection sig[] = {ArgDirection::INOUT};
+    args.tensor(0).tag = TensorArgType::INOUT;
 
-    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(fake_.retained_queries, 0);
     EXPECT_EQ(runtime.get_orch_args().tensor(0).data_as<uint8_t>(), storage.data());
@@ -7198,8 +7177,7 @@ TEST_F(HbgHostAccessContractTest, ExplicitHostInputIsReadableWithoutTensorStagin
     tensor.transfer = TensorTransfer::NONE;
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
-    const ArgDirection signature[] = {ArgDirection::IN};
-    ASSERT_EQ(bind(runtime, args, signature, 1), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     EXPECT_EQ(access_.reads, std::vector<uint64_t>{0x37});
     EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(fake_.retained_size, 0u);
@@ -7212,8 +7190,7 @@ TEST_F(HbgHostAccessContractTest, UploadedInputHasNoImplicitHostView) {
     std::vector<uint8_t> payload(16, 0x37);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(payload));
-    const ArgDirection signature[] = {ArgDirection::IN};
-    EXPECT_EQ(bind(runtime, args, signature, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+    EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
     EXPECT_EQ(access_.error, SIMPLER_ERROR_INVALID_ARGS);
 }
 
@@ -7259,8 +7236,7 @@ TEST_F(HbgBindLedgerTest, HostArgumentsCannotReachDeviceTasksOrGraphBoundaries) 
         ChipStorageTaskArgs args;
         args.add_tensor(host);
         args.add_scalar(mode);
-        ArgDirection sig[] = {ArgDirection::IN};
-        EXPECT_EQ(bind(runtime, args, sig, 1), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
+        EXPECT_EQ(bind(runtime, args), runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS));
         EXPECT_EQ(fake_.copy_count, 0);
         EXPECT_FALSE(runtime.has_pending_outputs());
     }
@@ -7287,8 +7263,8 @@ TEST_F(HbgBindLedgerTest, HostAndDeviceBindingsOfOneSourceRemainIndependent) {
     ChipStorageTaskArgs args;
     args.add_tensor(host);
     args.add_tensor(host_tensor(input));
-    ArgDirection sig[] = {ArgDirection::INOUT, ArgDirection::IN};
-    ASSERT_EQ(bind(runtime, args, sig, 2), 0);
+    args.tensor(0).tag = TensorArgType::INOUT;
+    ASSERT_EQ(bind(runtime, args), 0);
     ASSERT_EQ(runtime.get_orch_args().tensor_count(), 2);
     EXPECT_FALSE(runtime.has_pending_outputs());
     EXPECT_EQ(input[0], 0x52);
@@ -7305,12 +7281,12 @@ TEST_F(HbgBindLedgerTest, InvalidHostControlFailsBeforeAnyEarlierInputCopy) {
         auto first = make_tensor_external(reinterpret_cast<void *>(1), shape, 1, DataType::UINT8);
         auto host = first;
         host.transfer = TensorTransfer::NONE;
-        if (!missing_direction) host.buffer.size = 3;
+        if (missing_direction) host.tag = TensorArgType::NO_DEP;
+        else host.buffer.size = 3;
         ChipStorageTaskArgs args;
         args.add_tensor(first);
         args.add_tensor(host);
-        const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
-        EXPECT_EQ(bind(runtime, args, sig, missing_direction ? 1 : 2), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
         EXPECT_EQ(fake_.copy_count, 0);
         EXPECT_TRUE(fake_.live.empty());
     }
@@ -7329,8 +7305,8 @@ TEST_F(HbgBindLedgerTest, RejectsOverlappingWritableH2dCopiesBeforeAllocation) {
     ChipStorageTaskArgs args;
     args.add_tensor(first);
     args.add_tensor(overlap);
-    const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::INOUT};
-    EXPECT_EQ(bind(runtime, args, sig, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
+    args.tensor(1).tag = TensorArgType::INOUT;
+    EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_EQ(fake_.copy_count, 0);
     EXPECT_EQ(fake_.device_malloc_count, 0);
 }
@@ -7344,21 +7320,19 @@ TEST_F(HbgBindLedgerTest, AcceptsOverlappingReadOnlyH2dCopies) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     args.add_tensor(tensor);
-    const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
-    EXPECT_EQ(bind(runtime, args, sig, 2), 0);
+    EXPECT_EQ(bind(runtime, args), 0);
 }
 
 TEST_F(HbgBindLedgerTest, ManagedStagingStatusReachesThePrepareCallerUnchanged) {
     std::vector<uint8_t> input(16, 0x71);
     ChipStorageTaskArgs args;
     args.add_tensor(host_tensor(input));
-    const ArgDirection signature[] = {ArgDirection::IN};
     eps_ = {recording_orch_entry, capture_orch_bind};
     for (int status : {SIMPLER_RUNTIME_ERR_RESOURCE_WAIT, SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE}) {
         Runtime runtime;
         init_runtime(runtime);
         fake_.staging_status = status;
-        EXPECT_EQ(bind(runtime, args, signature, 1), status);
+        EXPECT_EQ(bind(runtime, args), status);
         EXPECT_EQ(fake_.orchestration_count, 0u);
         EXPECT_EQ(fake_.copy_count, 0);
     }
@@ -7373,14 +7347,14 @@ TEST_F(HbgBindLedgerTest, CalendarCounterWaitResumesBuiltPlanAndPublishesOnce) {
     {
         Runtime attempt;
         init_runtime(attempt);
-        ASSERT_EQ(bind(attempt, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(bind(attempt, args), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     }
     ASSERT_NE(fake_.prepare_plan, nullptr);
     fake_.calendar_counter_status = 0;
     Runtime resumed;
     init_runtime(resumed);
     auto cleanup = cleanup_runtime(resumed);
-    ASSERT_EQ(bind(resumed, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(resumed, args), 0);
     EXPECT_EQ(fake_.orchestration_count, 1u);
     EXPECT_EQ(publish_run_image_impl(&resumed, &api_), 0);
 }
@@ -7398,7 +7372,8 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     args.add_tensor(host_tensor(input));
     args.add_tensor(host_control);
     args.add_tensor(host_tensor(output));
-    const ArgDirection signature[] = {ArgDirection::IN, ArgDirection::INOUT, ArgDirection::INOUT};
+    args.tensor(1).tag = TensorArgType::INOUT;
+    args.tensor(2).tag = TensorArgType::INOUT;
 
     // The worker layout outlives the runtime instances used by individual attempts.
     RuntimeEnv env;
@@ -7407,7 +7382,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     ASSERT_EQ(resolve_worker_layout_impl(env, layout, nullptr), 0);
     ASSERT_NE(layout, nullptr);
     const auto bind_attempt = [&](Runtime &rt, const ChipStorageTaskArgs &attempt_args) {
-        return bind_callable_to_runtime_impl(&rt, &api_, &attempt_args, &eps_, signature, 3, layout.get());
+        return bind_callable_to_runtime_impl(&rt, &api_, &attempt_args, &eps_, layout.get());
     };
 
     // A refusal releases that attempt's descriptor storage. Reuse it while
@@ -7509,17 +7484,17 @@ TEST_F(HbgBindLedgerTest, AResumedUnpublishedImageHasOneOwnerEvenWhenPublication
         HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
-        ASSERT_EQ(bind(attempt, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(bind(attempt, args), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     }
     fake_.arena_status = 0;
     HostDependencyCaptureScope resumed_capture(true);
     Runtime resumed;
     init_runtime(resumed);
-    ASSERT_EQ(bind(resumed, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(resumed, args), 0);
     const auto source = resumed.pending_publication().source;
     const auto bytes = resumed.pending_publication().bytes;
     ASSERT_NE(bytes, 0u);
-    EXPECT_NE(bind(resumed, args, nullptr, 0), 0);
+    EXPECT_NE(bind(resumed, args), 0);
     EXPECT_EQ(resumed.pending_publication().source, source);
     EXPECT_EQ(resumed.pending_publication().bytes, bytes);
     fake_.fail_copy_on = fake_.copy_count + 1;
@@ -7544,7 +7519,7 @@ TEST_F(HbgBindLedgerTest, AbandoningAWaitingPlanReleasesItsHostOwnerBeforeSlotRe
     {
         Runtime attempt;
         init_runtime(attempt);
-        ASSERT_EQ(bind(attempt, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(bind(attempt, args), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     }
     std::weak_ptr<void> owner = fake_.prepare_plan;
     fake_.prepare_plan.reset();  // the runner's proven-unlaunched abort boundary
@@ -7553,7 +7528,7 @@ TEST_F(HbgBindLedgerTest, AbandoningAWaitingPlanReleasesItsHostOwnerBeforeSlotRe
     Runtime next;
     init_runtime(next);
     auto cleanup = cleanup_runtime(next);
-    ASSERT_EQ(bind(next, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(next, args), 0);
     EXPECT_EQ(fake_.orchestration_count, 2u);
     ASSERT_EQ(publish_run_image_impl(&next, &api_), 0);
     fake_.prepare_plan.reset();
@@ -7565,7 +7540,7 @@ TEST_F(HbgBindLedgerTest, ABackendWithoutPlanRetentionCannotRetryAnExecutedCallb
     Runtime runtime;
     init_runtime(runtime);
     ChipStorageTaskArgs args;
-    EXPECT_EQ(bind(runtime, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    EXPECT_EQ(bind(runtime, args), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_EQ(fake_.orchestration_count, 1u);
     EXPECT_EQ(fake_.prepare_plan, nullptr);
 }
@@ -7614,7 +7589,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         SCOPED_TRACE(entry == empty_orch_entry ? "empty" : entry == ordinary_orch_entry ? "resident" : "graph");
         eps_ = {entry, capture_orch_bind};
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto &pending = runtime.pending_publication();
         const size_t count = pending.prerequisites.size();
         ASSERT_EQ(count, a5 ? 2u : 0u);
@@ -7700,7 +7675,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
     // Staging refusal prevents the large image copy and consumes the pending record.
     eps_ = {ordinary_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(bind(runtime, args), 0);
     staging.rc = -73;
     const int copies = fake_.copy_count;
     EXPECT_EQ(publish_run_image_impl(&runtime, &api_), -73);
@@ -7720,7 +7695,7 @@ TEST_F(HbgBindLedgerTest, MissingFinishCallbackRejectsBeforeOrchestration) {
     };
     eps_.finish = nullptr;
     ChipStorageTaskArgs args{};
-    EXPECT_EQ(bind(runtime, args, nullptr, 0), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(runtime.pending_publication().bytes, 0u);
 }
 
@@ -7735,7 +7710,7 @@ TEST_F(HbgCalendarStorageTest, ArgsDumpUsesCalendarTaskIdentities) {
         eps_ = {entry, capture_orch_bind};
         runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::FULL);
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         ASSERT_NE(control->args_dump_offset, 0u);
@@ -7774,7 +7749,7 @@ TEST_F(HbgCalendarStorageTest, ArgsDumpExcludesControlRows) {
         eps_ = {entry, capture_orch_bind};
         runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::FULL);
         ChipStorageTaskArgs args;
-        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         ASSERT_NE(control->args_dump_offset, 0u);
@@ -7950,7 +7925,7 @@ TEST_F(HbgCalendarStorageTest, RepeatedGraphWithoutFeedbackSharesOneUnpublishedP
             CalendarPlanningObserver observed;
             ASSERT_TRUE(log.flush());
             ScopedStderrCapture capture;
-            ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+            ASSERT_EQ(bind(runtime, args), 0);
             ASSERT_TRUE(log.flush());
             const auto messages = capture.stop();
             std::istringstream lines(messages);
@@ -8011,7 +7986,7 @@ TEST_F(HbgCalendarStorageTest, SyncMixTrainingAndCacheHitLogsSelectedVariantAndR
                 args.add_scalar(static_cast<uint64_t>(in_graph ? 1 : 0));
                 args.add_scalar(static_cast<uint64_t>(reject_case ? 1 : 0));
                 args.add_scalar(graph_bucket);
-                ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+                ASSERT_EQ(bind(runtime, args), 0);
                 const auto *control = calendar_control(runtime);
                 ASSERT_NE(control, nullptr);
                 auto feedback = runtime.pending_publication().on_execution_complete;

@@ -1010,7 +1010,7 @@ int32_t run_host_orchestration(
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const ArgDirection *signature, int sig_count
+    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1045,7 +1045,7 @@ int32_t run_host_orchestration(
     OrchestratorState orchestrator{};
     const auto *entry_points = static_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
     WseLaunchState launch_state(
-        global_windows, sync_windows, sram, device_id, orch_l2, signature, sig_count, entry_points->pool_count
+        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count
     );
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
@@ -1439,9 +1439,9 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 // Returns zero on success; publication and output delivery are separate operations.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout,
-    const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id
+    const WorkerLayout *worker_layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
+    const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
+    uint32_t device_id
 ) {
     if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
@@ -1460,7 +1460,7 @@ extern "C" int bind_callable_to_runtime_impl(
         LOG_ERROR("Invalid WSE scalar count=%d", orch_args->scalar_count());
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    const int transfer_status = validate_program_tensor_transfers(orch_args, true, signature, sig_count);
+    const int transfer_status = validate_program_tensor_transfers(orch_args, true);
     if (transfer_status != 0) return transfer_status;
     // host_build_graph host-orch: register_callable_impl resolved the
     // orchestration entry on the host and passed it here as host_orch_func_ptr;
@@ -1473,7 +1473,7 @@ extern "C" int bind_callable_to_runtime_impl(
     // keeps its bound addresses even if the caller relocates the argument container.
     const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
         const int rc = resume_host_plan(runtime, api, plan);
-        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args);
         return rc;
     };
 
@@ -1512,7 +1512,7 @@ extern "C" int bind_callable_to_runtime_impl(
     for (int i = 0; i < tensor_count; ++i) {
         const ChipTensor &t = orch_args->tensor(i);
         if (t.address_space == AddressSpace::HOST && t.transfer == TensorTransfer::NONE &&
-            !tensor_access.add(t, signature[i])) {
+            !tensor_access.add(t, t.direction())) {
             LOG_ERROR("host-orch: invalid or overlapping HOST argument %d", i);
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
@@ -1573,10 +1573,7 @@ extern "C" int bind_callable_to_runtime_impl(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
 
-        // OUTPUT has no copy-in; IN/INOUT must be copied before Host orchestration reads them.
-        // The bind and its input bytes belong to exactly one run.
-        bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
-        bool needs_copy_in = !is_pure_output;
+        const bool needs_copy_in = t.direction() != ArgDirection::OUT;
         if (needs_copy_in) {
             int rc = api->copy_to_device(dev_ptr, host_ptr, size);
             if (rc != 0) {
@@ -1654,7 +1651,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan, global_windows, sync_windows, sram, device_id, signature, sig_count
+            *plan, global_windows, sync_windows, sram, device_id, *orch_args
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

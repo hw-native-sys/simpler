@@ -26,6 +26,30 @@ enum class ArgDirection : int32_t {
     INOUT = 3,
 };
 
+// TaskArgs declares the invocation's dependence on the original value and its possible writes.
+// NO_DEP is a CoreTaskArgs scheduling tag only. A Program always carries a direction.
+enum class TensorArgType : uint8_t {
+    INPUT = 0,
+    OUTPUT = 1,
+    INOUT = 2,
+    OUTPUT_EXISTING = 3,
+    NO_DEP = 4,
+};
+
+inline constexpr ArgDirection tensor_arg_direction(TensorArgType tag) noexcept {
+    switch (tag) {
+    case TensorArgType::INPUT:
+        return ArgDirection::IN;
+    case TensorArgType::OUTPUT:
+    case TensorArgType::OUTPUT_EXISTING:
+        return ArgDirection::OUT;
+    case TensorArgType::INOUT:
+        return ArgDirection::INOUT;
+    default:
+        return ArgDirection::SCALAR;
+    }
+}
+
 inline constexpr int CORE_MAX_TENSOR_ARGS = 32;
 inline constexpr int CHIP_MAX_TENSOR_ARGS = 256;
 inline constexpr int CORE_MAX_SCALAR_ARGS = 16;

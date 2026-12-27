@@ -31,7 +31,7 @@ from real_worker_submit import BATCH, PADDED_VOCAB, _bind, _view
 from reference_fixture import ReferenceFixture
 from reference_worker_submit import allocate_resident, load_kv_reference, validate_kv
 from simpler import WorkerSpec
-from simpler.task_interface import CallConfig, TensorArgType
+from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 _PRIVATE = ("k_cache", "v_cache", "sampled_ids_in", "sampled_ids", "next_hidden")
@@ -225,15 +225,9 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
         reference_digest = _sha256(args.fixture / "SHA256SUMS")
         expected_kv = load_kv_reference(args.kv_reference, reference_digest)
         artifact = inspect_artifact(args.artifact)
-        chip = artifact.compile(seed_outputs=("out",))
+        seed_outputs = ("out",)
+        chip = artifact.compile(seed_outputs=seed_outputs)
         specs = json.loads((args.artifact / "distributed_meta.json").read_text())["params"]
-        directions = {
-            item["name"].split("__ssa_", 1)[0]: TensorArgType.INPUT
-            if item["direction"] == "In"
-            else TensorArgType.OUTPUT_EXISTING
-            for item in specs
-        }
-        directions["out"] = TensorArgType.INOUT
         worker = Worker(
             WorkerSpec(3, children=[WorkerSpec(2, device_id=args.device)]), platform="a2a3", runtime="host_build_graph"
         )
@@ -322,7 +316,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
             bound = _bind(
                 specs,
                 _feedback_buffers(slot["device"], output, slot["metadata"][frame], previous),
-                directions=directions,
+                seed_outputs=seed_outputs,
                 cache_pages=fixture.num_pages,
             )
             attempt_row = {

@@ -60,10 +60,8 @@
  * other's bytes unreadable. So the borrow answers only "may this be released", and a second,
  * separate fact answers "may this be read on the host now".
  *
- * **That second fact is a declared write, made by whoever knows the direction.** The storage a
- * run's arguments reach the lane in carries no direction, so the lane cannot supply it — but the
- * runtime's own bind receives the orchestration signature, so it declares which of its caller
- * spans it will write. `written_by_other_run` is then exactly the question a host reader has:
+ * A run's bind declares which of the caller's device spans it will write, based on the
+ * invocation's tensor directions. `written_by_other_run` is then exactly the question a host reader has:
  * whether a *different* live run has said it produces these bytes. A shared read-only input is
  * declared by nobody and stays readable, which is what keeps every path that does not produce a
  * device tensor on the behaviour it already had.
@@ -327,8 +325,7 @@ public:
     /**
      * Declare that `identity` writes the allocations covering `spans`.
      *
-     * Made by the run's own bind, which is where the orchestration signature says which arguments
-     * are outputs. Replaces this identity's previous declaration, so a re-prepared run states its
+     * Replaces this identity's previous declaration, so a re-prepared run states its
      * writes again rather than accumulating them, and is discharged by `release`.
      *
      * A span resolving to no recorded allocation is skipped rather than refused: this is a

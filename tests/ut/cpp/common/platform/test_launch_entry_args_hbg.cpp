@@ -22,6 +22,7 @@
 #include "common/aicore_runtime_packet.h"
 #include "launch_entry_args_fixture.h"
 #include "host/prepared_run_resources.h"
+#include "utils/host_tensor_transfers.h"
 #include "utils/program_tensor_args.h"
 
 using namespace launch_entry_args_test;
@@ -1356,6 +1357,40 @@ TEST_F(LaunchEntryArgs, MixedPinnedAndNonPinnedPartialPublishFailureRetainsSubmi
     EXPECT_EQ(live_allocations, 0);
 }
 
+TEST(ProgramTensorArgs, EachSubmissionDeclaresItsOwnTransfersAndAliases) {
+    uint8_t bytes[4]{};
+    const uint32_t shape[] = {4};
+    ChipStorageTaskArgs args;
+    const auto view = make_tensor_external(bytes, shape, 1, DataType::UINT8, AddressSpace::HOST);
+    args.add_tensor(view);
+    args.add_tensor(view);
+    HostTensorTransfers transfers;
+    ASSERT_EQ(validate_program_tensor_transfers(&args), 0);
+    transfers.bind(args);
+    EXPECT_EQ(transfers.inputs.count(), 2u);
+    EXPECT_TRUE(transfers.outputs.none());
+
+    args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
+    EXPECT_EQ(validate_program_tensor_transfers(&args), PTO_RUNTIME_ERR_UNSUPPORTED);
+    uint8_t destination[4]{};
+    args.tensor(1).buffer.addr = reinterpret_cast<uintptr_t>(destination);
+    ASSERT_EQ(validate_program_tensor_transfers(&args), 0);
+    transfers.bind(args);
+    EXPECT_TRUE(transfers.inputs[0]);
+    EXPECT_FALSE(transfers.inputs[1]);
+    EXPECT_FALSE(transfers.outputs[0]);
+    EXPECT_TRUE(transfers.outputs[1]);
+
+    args.tensor(0).tag = TensorArgType::OUTPUT;
+    args.tensor(1).tag = TensorArgType::INOUT;
+    transfers.bind(args);
+    EXPECT_FALSE(transfers.inputs[0]);
+    EXPECT_TRUE(transfers.inputs[1]);
+    EXPECT_EQ(transfers.outputs.count(), 2u);
+    args.tensor(0).tag = TensorArgType::NO_DEP;
+    EXPECT_EQ(validate_program_tensor_transfers(&args), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
 TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCases) {
     auto make_h2d = [](uint64_t addr, uint32_t bytes, uint64_t buf_size = 0) {
         ChipTensor t{};
@@ -1375,8 +1410,9 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         args.add_tensor(make_h2d(4000, 64));
         args.add_tensor(make_h2d(1000, 64));
         args.add_tensor(make_h2d(2000, 64));
-        const ArgDirection sig[] = {ArgDirection::OUT, ArgDirection::INOUT, ArgDirection::IN};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 3), 0);
+        args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+        args.tensor(1).tag = TensorArgType::INOUT;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), 0);
     }
 
     // 2. Unsorted overlapping with writer -> rejected.
@@ -1384,8 +1420,8 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         ChipStorageTaskArgs args;
         args.add_tensor(make_h2d(2040, 64));
         args.add_tensor(make_h2d(2000, 64));
-        const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::OUT};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
+        args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), PTO_RUNTIME_ERR_UNSUPPORTED);
     }
 
     // 3. Identical start addresses: reader-before-writer and writer-before-reader -> both rejected.
@@ -1393,10 +1429,10 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         ChipStorageTaskArgs args;
         args.add_tensor(make_h2d(1000, 64));
         args.add_tensor(make_h2d(1000, 32));
-        const ArgDirection sig_rw[] = {ArgDirection::IN, ArgDirection::OUT};
-        const ArgDirection sig_wr[] = {ArgDirection::OUT, ArgDirection::IN};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig_rw, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig_wr, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
+        args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), PTO_RUNTIME_ERR_UNSUPPORTED);
+        std::swap(args.tensor(0).tag, args.tensor(1).tag);
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), PTO_RUNTIME_ERR_UNSUPPORTED);
     }
 
     // 4. Nested spans: [100,200) reader + [110,150) reader + [160,180) writer -> rejected.
@@ -1405,8 +1441,8 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         args.add_tensor(make_h2d(100, 100));
         args.add_tensor(make_h2d(110, 40));
         args.add_tensor(make_h2d(160, 20));
-        const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN, ArgDirection::OUT};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 3), PTO_RUNTIME_ERR_UNSUPPORTED);
+        args.tensor(2).tag = TensorArgType::OUTPUT_EXISTING;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), PTO_RUNTIME_ERR_UNSUPPORTED);
     }
 
     // 5. Nested spans: [100,200) writer + [110,150) reader + [160,180) reader -> rejected.
@@ -1415,8 +1451,8 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         args.add_tensor(make_h2d(100, 100));
         args.add_tensor(make_h2d(110, 40));
         args.add_tensor(make_h2d(160, 20));
-        const ArgDirection sig[] = {ArgDirection::OUT, ArgDirection::IN, ArgDirection::IN};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 3), PTO_RUNTIME_ERR_UNSUPPORTED);
+        args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), PTO_RUNTIME_ERR_UNSUPPORTED);
     }
 
     // 6. Adjacent non-overlapping spans -> allowed.
@@ -1425,8 +1461,9 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         args.add_tensor(make_h2d(100, 64));
         args.add_tensor(make_h2d(164, 64));
         args.add_tensor(make_h2d(228, 64));
-        const ArgDirection sig[] = {ArgDirection::OUT, ArgDirection::IN, ArgDirection::INOUT};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 3), 0);
+        args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+        args.tensor(2).tag = TensorArgType::INOUT;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), 0);
     }
 
     // 7. Reader-reader overlaps -> allowed.
@@ -1435,8 +1472,7 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         args.add_tensor(make_h2d(100, 100));
         args.add_tensor(make_h2d(150, 100));
         args.add_tensor(make_h2d(100, 50));
-        const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN, ArgDirection::IN};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 3), 0);
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), 0);
     }
 
     // 8. Zero-size and addr == 0 mixed in with active spans -> ignored for overlap check.
@@ -1446,41 +1482,38 @@ TEST(ProgramTensorArgs, ValidateProgramTensorTransfersHandlesOverlapSweepEdgeCas
         args.add_tensor(make_h2d(120, 0, 64));  // zero-size writer inside [100, 164)
         args.add_tensor(make_h2d(0, 64));       // addr == 0 writer
         args.add_tensor(make_h2d(200, 64));
-        const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::OUT, ArgDirection::OUT, ArgDirection::OUT};
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig, 4), 0);
+        args.tensor(1).tag = TensorArgType::OUTPUT_EXISTING;
+        args.tensor(2).tag = TensorArgType::OUTPUT_EXISTING;
+        args.tensor(3).tag = TensorArgType::OUTPUT_EXISTING;
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), 0);
     }
 
     // 9. Inline-buffer boundary (16 inline vs 17 spilled to dynamic vector): clean vs writer overlap.
     for (int count : {16, 17}) {
         ChipStorageTaskArgs args;
-        std::vector<ArgDirection> sig(static_cast<size_t>(count));
         for (int i = 0; i < count; ++i) {
             const uint64_t addr = 0x4000ULL + static_cast<uint64_t>(count - i) * 128ULL;
             args.add_tensor(make_h2d(addr, 64));
-            sig[static_cast<size_t>(i)] = (i % 2 == 0) ? ArgDirection::IN : ArgDirection::OUT;
+            if (i % 2) args.tensor(i).tag = TensorArgType::OUTPUT_EXISTING;
         }
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig.data(), count), 0);
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), 0);
         // Overlap with index 1 (OUT writer) so both even and odd counts exercise writer-overlap rejection.
         args.tensor(count - 1).buffer.addr = args.tensor(1).buffer.addr + 16;
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig.data(), count), PTO_RUNTIME_ERR_UNSUPPORTED);
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), PTO_RUNTIME_ERR_UNSUPPORTED);
     }
 
     // 10. Full-capacity CHIP_MAX_TENSOR_ARGS (256) tensors in reverse order: clean vs single overlap.
     {
         ChipStorageTaskArgs args;
-        std::vector<ArgDirection> sig(CHIP_MAX_TENSOR_ARGS);
         for (int i = 0; i < CHIP_MAX_TENSOR_ARGS; ++i) {
             const uint64_t addr = 0x10000ULL + static_cast<uint64_t>(CHIP_MAX_TENSOR_ARGS - i) * 128ULL;
             args.add_tensor(make_h2d(addr, 64));
-            sig[static_cast<size_t>(i)] = (i % 2 == 0) ? ArgDirection::IN : ArgDirection::OUT;
+            if (i % 2) args.tensor(i).tag = TensorArgType::OUTPUT_EXISTING;
         }
-        EXPECT_EQ(validate_program_tensor_transfers(&args, true, sig.data(), CHIP_MAX_TENSOR_ARGS), 0);
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), 0);
         // Make last tensor overlap the previous one with a writer.
         args.tensor(CHIP_MAX_TENSOR_ARGS - 1).buffer.addr = args.tensor(0).buffer.addr + 16;
-        EXPECT_EQ(
-            validate_program_tensor_transfers(&args, true, sig.data(), CHIP_MAX_TENSOR_ARGS),
-            PTO_RUNTIME_ERR_UNSUPPORTED
-        );
+        EXPECT_EQ(validate_program_tensor_transfers(&args, true), PTO_RUNTIME_ERR_UNSUPPORTED);
     }
 
     // 11. Invalid args pointer or out-of-range tensor_count_ rejected cleanly.

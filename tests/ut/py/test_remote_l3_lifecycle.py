@@ -34,7 +34,7 @@ from simpler.buffer import (
     remote_sidecar_tensor,
     wrap_vmm_window,
 )
-from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs
+from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources, _SharedExclusiveLock
 
 
@@ -576,7 +576,7 @@ def test_remote_materializer_revalidates_borrowed_backing(mutation):
         2 if mutation == "generation" else 1,
         0,
         0,
-        0,
+        wire.TENSOR_ARG_PRESENT | (TensorArgType.INOUT.value << 4),
     )
     try:
         with (
@@ -589,7 +589,10 @@ def test_remote_materializer_revalidates_borrowed_backing(mutation):
                     tensors,
                     (
                         wire.RemoteTensorSidecar(True, desc),
-                        wire.RemoteTensorSidecar(True, replace(desc, buffer_id=2)),
+                        wire.RemoteTensorSidecar(
+                            True,
+                            replace(desc, buffer_id=2, flags=wire.TENSOR_ARG_PRESENT | (TensorTransfer.H2D.value << 2)),
+                        ),
                     ),
                     (42,),
                     b"",
@@ -601,6 +604,8 @@ def test_remote_materializer_revalidates_borrowed_backing(mutation):
         if mutation is None:
             assert inline == [] and args.tensor(0).buffer == borrowed.to_descriptor()
             assert args.tensor(1).buffer == ordinary.to_descriptor()
+            assert (args.tag(0), args.transfer(0)) == (TensorArgType.INOUT, TensorTransfer.NONE)
+            assert (args.tag(1), args.transfer(1)) == (TensorArgType.INPUT, TensorTransfer.H2D)
             assert (args.tensor(0).byte_offset, args.tensor(1).byte_offset, args.scalar(0)) == (16, 16, 42)
             entries[(1, 1)].close()
             assert not borrowed.closed

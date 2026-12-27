@@ -15,7 +15,15 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from simpler.task_interface import AddressSpace, ChipCallable, ChipStorageTaskArgs, ChipTensor, ChipWorker, DataType
+from simpler.task_interface import (
+    AddressSpace,
+    ChipCallable,
+    ChipStorageTaskArgs,
+    ChipTensor,
+    ChipWorker,
+    DataType,
+    TensorArgType,
+)
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key, scene_level
@@ -81,8 +89,13 @@ def _exercise_rank(chip, rank, rootinfo, ready, image, observe):
 
     args = ChipStorageTaskArgs()
     # terminal_get uses tensor 0 and tensor 2; the other two belong to its shared orchestration signature.
-    for addr in (window, window + ctypes.sizeof(output), output_addr, window + 2 * ctypes.sizeof(output)):
-        args.add_tensor(ChipTensor.make(addr, (total,), DataType.FLOAT32, address_space=AddressSpace.DEVICE))
+    for addr, tag in (
+        (window, TensorArgType.INPUT),
+        (window + ctypes.sizeof(output), TensorArgType.INOUT),
+        (output_addr, TensorArgType.OUTPUT_EXISTING),
+        (window + 2 * ctypes.sizeof(output), TensorArgType.OUTPUT_EXISTING),
+    ):
+        args.add_tensor(ChipTensor.make(addr, (total,), DataType.FLOAT32, address_space=AddressSpace.DEVICE), tag)
     for scalar in (ctx, total, 0, 1):
         args.add_scalar(scalar)
 

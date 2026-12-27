@@ -2865,11 +2865,11 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
         for (auto *ptr : {&out0, &out1}) {
             ChipTensor tensor;
             tensor.init_external(ptr, 1, shape, 1, DataType::UINT8, AddressSpace::HOST);
+            tensor.tag = TensorArgType::OUTPUT_EXISTING;
             args.add_tensor(tensor);
         }
-        const ArgDirection directions[]{ArgDirection::OUT, ArgDirection::OUT};
         HostTensorTransfers transfers;
-        transfers.bind(args, directions, 2);
+        transfers.bind(args);
 
         HostApiOps ops{};
         ops.copy_from_device = [](void *, void *host, const void *src, size_t bytes) -> int {

@@ -1225,23 +1225,20 @@ int DeviceRunnerBase::install_staged_workspace() {
 }
 
 // Reclaim runs before bind's argument validation. An invalid request has no reuse hint.
-static size_t upcoming_staging_bytes(
-    const ChipStorageTaskArgs *args, const ArgDirection *signature, size_t signature_count,
-    DeviceRunnerBase::RetainedStagingBytes retained_staging_bytes
-) {
+static size_t
+upcoming_staging_bytes(const ChipStorageTaskArgs *args, DeviceRunnerBase::RetainedStagingBytes retained_staging_bytes) {
     if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > CHIP_MAX_TENSOR_ARGS) return 0;
     for (int i = 0; i < args->tensor_count(); ++i) {
         const auto &tensor = args->tensor(i);
         if (tensor.transfer == TensorTransfer::H2D && !program_h2d_range_valid(tensor)) return 0;
     }
     return RetainedTempBump::allocation_bytes(
-        retained_staging_bytes ? retained_staging_bytes(args, signature, signature_count) : packed_temp_bytes(args)
+        retained_staging_bytes ? retained_staging_bytes(args) : packed_temp_bytes(args)
     );
 }
 
 int DeviceRunnerBase::reclaim_workspace_obsolete(
-    uint32_t staging_slot, const ChipStorageTaskArgs *args, int32_t callable_id,
-    RetainedStagingBytes retained_staging_bytes
+    uint32_t staging_slot, const ChipStorageTaskArgs *args, RetainedStagingBytes retained_staging_bytes
 ) {
     // Retired arena addresses must be detached before the ledger can release
     // their backing. This also returns their capacity before an input-staging
@@ -1251,14 +1248,7 @@ int DeviceRunnerBase::reclaim_workspace_obsolete(
     // The caller owns proving this thread is attached; this only performs the
     // device releases the ledger has already decided are safe.
     if (!workspace_.enabled() || !workspace_.has_reclaimable()) return 0;
-    const auto callable = retained_staging_bytes ? callables_.find(callable_id) : callables_.end();
-    const auto *signature = callable == callables_.end() ? nullptr : &callable->second.signature;
-    return workspace_.reclaim_obsolete(
-        staging_slot,
-        upcoming_staging_bytes(
-            args, signature ? signature->data() : nullptr, signature ? signature->size() : 0, retained_staging_bytes
-        )
-    );
+    return workspace_.reclaim_obsolete(staging_slot, upcoming_staging_bytes(args, retained_staging_bytes));
 }
 
 bool DeviceRunnerBase::workspace_report(SimplerWorkspaceReport *out) const { return workspace_.report(out); }
@@ -3819,14 +3809,10 @@ uint64_t DeviceRunnerBase::callable_hash(int32_t callable_id) const {
     return it == callables_.end() ? 0 : it->second.hash;
 }
 
-// Per-run binding half, defined in each runtime's runtime_maker.cpp and linked
-// into this same host_runtime.so. Declared here (rather than only in
-// c_api_shared.cpp) so bind_callable_to_runtime can call it directly, keeping
-// the CallableState-derived host_orch_func_ptr / signature internal to the
-// runner instead of returning them across the c_api boundary.
+// Each runtime supplies its own Host binding in runtime_maker.cpp.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
+    const WorkerLayout *layout
 );
 
 int DeviceRunnerBase::validate_caller_submission_args(int32_t callable_id, const void *args) const {
@@ -3834,13 +3820,13 @@ int DeviceRunnerBase::validate_caller_submission_args(int32_t callable_id, const
     const auto found = callables_.find(callable_id);
     if (found == callables_.end()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     const auto &call = *static_cast<const ChipStorageTaskArgs *>(args);
-    const auto &signature = found->second.signature;
-    if (call.tensor_count() < 0 || static_cast<size_t>(call.tensor_count()) > signature.size())
+    if (call.tensor_count() < 0 || call.tensor_count() > CHIP_MAX_TENSOR_ARGS ||
+        static_cast<size_t>(call.tensor_count()) > found->second.signature.size())
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     for (int i = 0; i < call.tensor_count(); ++i) {
         const auto &tensor = call.tensor(i);
         if (tensor.address_space == AddressSpace::HOST && tensor.transfer == TensorTransfer::NONE &&
-            signature[i] != ArgDirection::IN) {
+            tensor.direction() != ArgDirection::IN) {
             return PTO_RUNTIME_ERR_UNSUPPORTED;
         }
     }
@@ -3869,6 +3855,8 @@ int DeviceRunnerBase::bind_callable_to_runtime(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const auto &state = it->second;
+    const auto *args = static_cast<const PlatformChipArgs *>(orch_args);
+    if (const int rc = validate_entry_directions(args, state.signature); rc != 0) return rc;
 
     auto block = chip_callable_buffers_.find(state.chip_buffer_hash);
     if (block == chip_callable_buffers_.end() || block->second.release_pending) {
@@ -3890,17 +3878,7 @@ int DeviceRunnerBase::bind_callable_to_runtime(
     runtime.set_active_callable_id(callable_id, state.chip_buffer_hash);
     bind_runtime_input_cache_proofs(runtime, tables.input_cache_proofs);
 
-    // Per-run binding (tensor args, GM heap, SM alloc). host_orch_func_ptr is
-    // non-null only on the hbg path; signature is the cached ChipCallable
-    // signature(), plumbed end-to-end for per-tensor H2D/D2H direction
-    // decisions in runtime_maker (trb consumes it for copy direction; hbg consumes it too, for
-    // copy direction and for the caller device buffers a run declares it produces). Both stay
-    // internal to the runner now — they are no longer returned to the c_api.
-    return bind_callable_to_runtime_impl(
-        &runtime, api, reinterpret_cast<const ChipStorageTaskArgs *>(orch_args), state.host_orch_func_ptr,
-        state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
-        worker_layout_.get()
-    );
+    return bind_callable_to_runtime_impl(&runtime, api, args, state.host_orch_func_ptr, worker_layout_.get());
 }
 
 void DeviceRunnerBase::apply_call_config(const CallConfig &config) {

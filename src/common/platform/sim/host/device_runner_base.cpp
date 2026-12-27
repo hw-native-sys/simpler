@@ -44,6 +44,7 @@
 #include "host/run_boundary.h"
 #include "task_args_wire.h"
 #include "utils/elf_build_id.h"
+#include "utils/program_tensor_args.h"
 
 // The host-orchestrating runtime's graph hand-off, and a weak fallback for a
 // runtime that captures on the device: its `dep_gen_host_graph_active()` is
@@ -928,14 +929,10 @@ std::shared_ptr<void> SimDeviceRunnerBase::acquire_callable_host_state(
     return state;
 }
 
-// Per-run binding half, defined in each runtime's runtime_maker.cpp and linked
-// into this same sim runtime .so. Declared here (rather than only in
-// c_api_shared.cpp) so bind_callable_to_runtime can call it directly, keeping
-// the CallableState-derived host_orch_func_ptr / signature internal to the
-// runner instead of returning them across the c_api boundary.
+// Each runtime supplies its own Host binding in runtime_maker.cpp.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
+    const WorkerLayout *layout
 );
 
 int SimDeviceRunnerBase::bind_callable_to_runtime(
@@ -952,6 +949,8 @@ int SimDeviceRunnerBase::bind_callable_to_runtime(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const auto &state = it->second;
+    const auto *args = static_cast<const PlatformChipArgs *>(orch_args);
+    if (const int rc = validate_entry_directions(args, state.signature); rc != 0) return rc;
 
     auto block = chip_callable_buffers_.find(state.chip_buffer_hash);
     if (block == chip_callable_buffers_.end()) {
@@ -969,13 +968,7 @@ int SimDeviceRunnerBase::bind_callable_to_runtime(
     // was already delivered at launch_device_register time.
     runtime.set_active_callable_id(callable_id, state.chip_buffer_hash);
 
-    // Per-run binding. host_orch_func_ptr + signature come from CallableState and
-    // stay inside the runner — no longer returned to the c_api.
-    return bind_callable_to_runtime_impl(
-        &runtime, api, reinterpret_cast<const ChipStorageTaskArgs *>(orch_args), state.host_orch_func_ptr,
-        state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
-        worker_layout_.get()
-    );
+    return bind_callable_to_runtime_impl(&runtime, api, args, state.host_orch_func_ptr, worker_layout_.get());
 }
 
 void SimDeviceRunnerBase::apply_call_config(const CallConfig &config) {

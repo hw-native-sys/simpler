@@ -29,9 +29,9 @@ these obligations end.
 | Internal streams, fences and caller-order events | Actual stream generation and event storage survive their recording/execution/wait references. |
 | Program tensor staging | Device storage and pinned output buffers remain live until the execution proves transfer completion and finishes any Host copy. The caller's output range remains borrowed through finalization. |
 
-A2/A3 and A5 Program calls use the callable signature to select transfers.
+A2/A3 and A5 Program calls use the invocation direction to select transfers.
 For a nonempty `HOST/H2D` argument, `IN` skips readback and `OUT` skips copy-in.
-An absent direction defaults to `INOUT`. Ordinary managed A2/A3 HBG calls
+A declared signature must agree with the caller's direction. Ordinary managed A2/A3 HBG calls
 without diagnostics stage read-only inputs in separate workspace blocks.
 
 For [Program Host outputs](run-completion-fence.md#program-host-output-transfers),

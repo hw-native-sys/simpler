@@ -31,7 +31,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 #: uses is the grant it is given, which every per-run resource is built to.
 _UNLIMITED_DEPTH = 0xFFFFFFFF
 _MAX_RESOURCES = 8
-_CONTRACT_ABI_VERSION = 2
+_CONTRACT_ABI_VERSION = 3
 
 
 class _PipelineResource(ctypes.Structure):

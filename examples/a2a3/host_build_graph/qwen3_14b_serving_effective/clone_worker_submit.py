@@ -30,7 +30,7 @@ from reference_worker_submit import (
     validate_kv,
 )
 from simpler import WorkerSpec
-from simpler.task_interface import CallConfig, TensorArgType
+from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
 
@@ -303,12 +303,6 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
         repo_root = Path(__file__).resolve().parents[4]
         report["code_head"] = _source_head(repo_root)
         specs = json.loads((args.artifact / "distributed_meta.json").read_text())["params"]
-        directions = {
-            p["name"].split("__ssa_", 1)[0]: (
-                TensorArgType.INPUT if p["direction"] == "In" else TensorArgType.OUTPUT_EXISTING
-            )
-            for p in specs
-        }
         worker = Worker(
             WorkerSpec(3, children=[WorkerSpec(2, device_id=args.device)]), platform="a2a3", runtime="host_build_graph"
         )
@@ -381,7 +375,7 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
             step = _prepare_step(request_hosts, adapters[request])
             task_buffers = dict(request_devices)
             task_buffers.update({name: request_hosts[name] for name in _HOST_INPUTS})
-            task_args = _bind(specs, task_buffers, directions=directions, cache_pages=fixture.num_pages)
+            task_args = _bind(specs, task_buffers, cache_pages=fixture.num_pages)
 
             handle = worker.submit(dispatch_entry, args=task_args, config=config)
             entry = {"step": step.index, "run_id": handle._run_id, "input": step.input_token_ids.tolist()}

@@ -24,6 +24,7 @@
 #endif
 
 #include "call_config.h"
+#include "remote_wire.h"
 #include "ring.h"
 #include "orchestrator.h"
 #include "scope.h"
@@ -159,7 +160,7 @@ struct OrchestratorFixture : public ::testing::Test {
     static TensorKey ref_key(uint64_t buffer_id) { return TensorKey::local_host(identity_for(buffer_id)); }
 
     // Helper: a TaskArgs whose only ref is a local POSIX_SHM backing keyed by `buffer_id`.
-    static TaskArgs single_tensor_args(uint64_t buffer_id, TensorArgType tag) {
+    static TaskArgs single_tensor_args(uint64_t buffer_id, TensorArgType tag, bool no_dep = false) {
         TaskArgs a;
         Tensor r{};
         r.buffer.backend_kind = static_cast<uint8_t>(BackendKind::POSIX_SHM);
@@ -170,7 +171,7 @@ struct OrchestratorFixture : public ::testing::Test {
         r.shapes[0] = 1;
         r.strides[0] = 1;
         r.dtype = DataType::UINT8;
-        a.add_tensor(r, tag);
+        a.add_tensor(r, tag, no_dep);
         return a;
     }
 
@@ -193,13 +194,14 @@ struct OrchestratorFixture : public ::testing::Test {
         return a;
     }
 
-    static TaskArgs device_row_args(uint64_t buffer_id, uint64_t row, uint64_t rows, TensorArgType tag) {
+    static TaskArgs
+    device_row_args(uint64_t buffer_id, uint64_t row, uint64_t rows, TensorArgType tag, bool no_dep = false) {
         auto host = row_view_args(buffer_id, row, rows, tag);
         auto tensor = host.tensor(0);
         tensor.buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
         tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::VMM_WINDOW);
         TaskArgs result;
-        result.add_tensor(tensor, tag);
+        result.add_tensor(tensor, tag, no_dep);
         return result;
     }
 
@@ -229,7 +231,7 @@ struct OrchestratorFixture : public ::testing::Test {
 
     // Helper: a TaskArgs whose only ref is a REMOTE_SIDECAR placeholder (no local backing; the remote
     // descriptor rides in the paired RemoteTaskArgsSidecar).
-    static TaskArgs remote_placeholder_args(TensorArgType tag) {
+    static TaskArgs remote_placeholder_args(TensorArgType tag, bool no_dep = false) {
         TaskArgs a;
         Tensor r{};
         r.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
@@ -238,7 +240,7 @@ struct OrchestratorFixture : public ::testing::Test {
         r.shapes[0] = 1;
         r.strides[0] = 1;
         r.dtype = DataType::UINT8;
-        a.add_tensor(r, tag);
+        a.add_tensor(r, tag, no_dep);
         return a;
     }
 };
@@ -340,6 +342,31 @@ TEST_F(OrchestratorFixture, DependentTaskIsPending) {
 
     TaskSlot extra;
     EXPECT_FALSE(rq.try_pop(extra));  // B should NOT be in ready queue
+}
+
+TEST_F(OrchestratorFixture, HostControlAliasesAreCheckedWithinEachChipCallBeforeDispatch) {
+    auto control = row_view_args(22, 0, 2, TensorArgType::INPUT).tensor(0);
+    control.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+    control.buffer.body_len = 1;
+    control.buffer.body[0] = 't';
+    control.buffer.identity.generation = 1;
+    auto other = control;
+    other.byte_offset = 1;
+    const auto before = allocator.next_task_id();
+    for (bool reverse : {false, true}) {
+        GroupTaskArgs plan;
+        plan.tensors.push_back({{control}, false, TensorArgType::INPUT, TensorTransfer::NONE, 0, 0, "in"});
+        plan.tensors.push_back(
+            {{other, control}, true, TensorArgType::OUTPUT, TensorTransfer::NONE, 0, 0, "out", true}
+        );
+        if (reverse) std::swap(plan.tensors[0], plan.tensors[1]);
+        const auto args = plan.resolve(1, {0, 1}, {});
+        EXPECT_THROW(orch.submit_next_level(C(1), args, cfg, 0), std::invalid_argument);
+        EXPECT_THROW(LocalGroupTemplate::prepare(plan, {0, 1}, {}, "9a805ff1"), std::invalid_argument);
+        plan.tensors[reverse ? 0 : 1].sources[1] = other;
+        EXPECT_NO_THROW(LocalGroupTemplate::prepare(plan, {0, 1}, {}, "9a805ff1"));
+        EXPECT_EQ(allocator.next_task_id(), before);
+    }
 }
 
 TEST_F(OrchestratorFixture, SharedTemplateRejectsReadOnlyInoutBeforeDispatch) {
@@ -591,7 +618,7 @@ TEST_F(OrchestratorFixture, GroupAccessSeparatesExactViewsFromAdmissionAndLifeti
     row.byte_offset = 8;
     group.add(row, TensorArgType::INOUT, 4);
     row.byte_offset = 0;
-    group.add(row, TensorArgType::NO_DEP, 4);
+    group.add(row, TensorArgType::INOUT, 4, /*no_dep=*/true);
     ASSERT_EQ(group.resources.size(), 1u);
     const auto *envelope = group.resources.find(row.buffer.identity);
     ASSERT_NE(envelope, nullptr);
@@ -1374,18 +1401,26 @@ TEST_F(OrchestratorFixture, FeedbackLoopRetiredPrefixCannotAuthorizeAnotherRun) 
     orch.release_run(next);
 }
 
-TEST_F(OrchestratorFixture, NoDepTagSkipsDependencyTracking) {
+TEST_F(OrchestratorFixture, ManualOrderingSkipsLookupAndPublicationButKeepsTheDirectionAndExplicitEdges) {
     // OUTPUT-tagged input registers a producer
     auto args_a = single_tensor_args(0xAAAA, TensorArgType::OUTPUT);
     auto a = orch.submit_next_level(C(42), args_a, cfg, 0);
     TaskSlot drain_slot;
     rq.try_pop(drain_slot);
 
-    // Second task references same key but tagged NO_DEP -- should be independent
-    auto args_b = single_tensor_args(0xAAAA, TensorArgType::NO_DEP);
+    auto args_b = single_tensor_args(0xAAAA, TensorArgType::INOUT, /*no_dep=*/true);
     auto b = orch.submit_next_level(C(42), args_b, cfg, 0);
     EXPECT_EQ(S(b.task_slot).state.load(), TaskState::READY);
     EXPECT_EQ(S(b.task_slot).fanin_count, 0);
+    EXPECT_EQ(S(b.task_slot).task_args.direction(0), ArgDirection::INOUT);
+    EXPECT_EQ(map_producer(tm, run_id, ref_key(0xAAAA)), a.task_slot);
+
+    auto args_c = single_tensor_args(0xAAAA, TensorArgType::INPUT, /*no_dep=*/true);
+    args_c.add_dep(b);
+    const auto c = orch.submit_next_level(C(42), args_c, cfg, 0);
+    EXPECT_EQ(S(c.task_slot).state.load(), TaskState::PENDING);
+    ASSERT_EQ(S(c.task_slot).fanin_producers.size(), 1u);
+    EXPECT_EQ(S(c.task_slot).fanin_producers.front(), b.task_slot);
 }
 
 TEST_F(OrchestratorFixture, GroupTaskStoresArgsListPerMember) {
@@ -1445,7 +1480,8 @@ TEST_F(OrchestratorFixture, NoDepRejectsConflictingStorageOrigins) {
     auto local = device_row_args(0x101, 0, 1, TensorArgType::OUTPUT_EXISTING);
     local.set_storage_reference(0, identity_for(0xCAFE), 3, 0, 64);
     orch.submit_next_level(C(40), local, cfg, 3);
-    local.tag(0) = TensorArgType::NO_DEP;
+    local = device_row_args(0x101, 0, 1, TensorArgType::INPUT, /*no_dep=*/true);
+    local.set_storage_reference(0, identity_for(0xCAFE), 3, 0, 64);
     auto local_task = orch.submit_next_level(C(42), local, cfg, 3);
     EXPECT_TRUE(S(local_task.task_slot).fanin_producers.empty());
 
@@ -1460,18 +1496,39 @@ TEST_F(OrchestratorFixture, NoDepRejectsConflictingStorageOrigins) {
     entry.desc.nbytes = 1;
     auto remote = remote_placeholder_args(TensorArgType::OUTPUT);
     orch.submit_next_level(C(41), remote, cfg, 3, {3}, sidecar);
-    remote.tag(0) = TensorArgType::NO_DEP;
+    remote = remote_placeholder_args(TensorArgType::INPUT, /*no_dep=*/true);
     auto remote_task = orch.submit_next_level(C(43), remote, cfg, 3, {3}, sidecar);
     EXPECT_TRUE(S(remote_task.task_slot).fanin_producers.empty());
     EXPECT_EQ(tm.size(), 2);
 
-    remote.set_storage_reference(0, identity_for(0xCAFE), 3, 0, 64);
     const auto active = allocator.active_count();
-    for (auto tag : {TensorArgType::NO_DEP, TensorArgType::INPUT}) {
-        remote.tag(0) = tag;
+    for (bool no_dep : {true, false}) {
+        remote = remote_placeholder_args(TensorArgType::INPUT, no_dep);
+        remote.set_storage_reference(0, identity_for(0xCAFE), 3, 0, 64);
         EXPECT_THROW(orch.submit_next_level(C(44), remote, cfg, 3, {3}, sidecar), std::invalid_argument);
         EXPECT_EQ(allocator.active_count(), active);
     }
+}
+
+TEST_F(OrchestratorFixture, RemoteSidecarCannotRedefineDirectionOrSupplyAWritebackTarget) {
+    RemoteTaskArgsSidecar sidecar;
+    sidecar.tensors.resize(1);
+    auto &entry = sidecar.tensors[0];
+    entry.present = true;
+    entry.desc.address_space = RemoteAddressSpace::HOST_INLINE;
+    entry.desc.owner_worker_id = 0;
+    entry.desc.nbytes = 1;
+    entry.desc.inline_payload_len = 1;
+    sidecar.inline_payload = {42};
+    auto args = remote_placeholder_args(TensorArgType::INPUT, /*no_dep=*/true);
+    const auto active = allocator.active_count();
+    entry.desc.flags =
+        remote_l3::tensor_arg_flags(TensorArgType::INOUT, args.transfer(0)) | remote_l3::HOST_INLINE_WRITEBACK;
+    EXPECT_THROW(orch.submit_next_level(C(42), args, cfg, 3, {3}, sidecar), std::invalid_argument);
+    entry.desc.flags = 0;
+    args.set_tag(0, TensorArgType::OUTPUT_EXISTING);
+    EXPECT_THROW(orch.submit_next_level(C(42), args, cfg, 3, {3}, sidecar), std::invalid_argument);
+    EXPECT_EQ(allocator.active_count(), active);
 }
 
 TEST_F(OrchestratorFixture, RemoteBarePayloadFailsBeforeSlotCommit) {

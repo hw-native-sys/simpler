@@ -274,7 +274,9 @@ def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, succ
     successor_args = _args(l3.native)
     successor_args.add_tensor(exclusive.tensor((4,), DataType.INT32), transfer=TensorTransfer.MAP)
     harness = _TwoFrameLoopHarness(owner_instance_id=l3.table.identity.owner_instance_id)
-    harness.registry[7] = SimpleNamespace(sig_count=2, sig=lambda _index: worker_module.ArgDirection.IN)
+    harness.registry[7] = ChipCallable.build(
+        signature=[ArgDirection.IN] * 2, func_name="read", binary=b"x", children=[]
+    )
     monkeypatch.setattr(worker_module, "ImportRegistry", lambda _context: l3.imports[0])
     monkeypatch.setattr(
         _FakeChipRun,

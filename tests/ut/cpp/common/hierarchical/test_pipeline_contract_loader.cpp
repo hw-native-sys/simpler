@@ -113,6 +113,13 @@ TEST(PipelineContractLoader, MissingOrMisclassifiedStreamsRejectBeforeCreatingCo
     }
 }
 
+TEST(PipelineContractLoader, MissingPerCallDirectionSupportRejectsBeforeCreatingContext) {
+    auto contract = program_contract();
+    contract.abi_version = 2;
+    EXPECT_FALSE(is_valid_pipeline_contract(&contract));
+    expect_factory_admission(contract, 0, "host runtime returned a PipelineContract this build cannot accept");
+}
+
 TEST(PipelineContractLoader, LegalProgramDeclarationReachesRealFactoryCall) {
     expect_factory_admission(program_contract(), 1, "create_device_context returned null");
 }

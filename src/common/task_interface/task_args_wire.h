@@ -18,8 +18,8 @@
  *   - TaskArgs             — the unified builder Orchestrator.submit_* takes:
  *                            vector-backed, TensorArgType-tagged, with host-graph
  *                            explicit dependency handles
- *   - TaskArgsView         — zero-copy view over a blob (no tags; they are consumed
- *                            at submit time and never travel)
+ *   - TaskArgsView         — zero-copy view over a blob of tensor views, per-call
+ *                            directions and transfers
  *   - write_blob/read_blob — length-prefixed serialization for PROCESS-mode mailbox
  *                            transport
  *   - validate_submit_access and validate_write_overlaps — submit-time checks
@@ -69,13 +69,15 @@ struct TensorStorageReference {
     uint64_t nbytes;
 };
 
-inline bool access_permits(const BufferDescriptor &buffer, TensorArgType tag);
-
-// Dependency tags do not authorize the reads and writes declared by the callable.
 inline bool needs_host_grant_check(const BufferDescriptor &buffer, TensorTransfer request) {
     return buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
            (request != TensorTransfer::H2D || is_host_window(buffer) ||
             buffer.access != static_cast<uint8_t>(AccessMode::READWRITE));
+}
+
+inline void validate_tensor_tag(TensorArgType tag) {
+    if (tensor_arg_direction(tag) == ArgDirection::SCALAR)
+        throw std::invalid_argument("TaskArgs requires INPUT, OUTPUT, OUTPUT_EXISTING or INOUT for every tensor");
 }
 
 inline bool host_access_permits(AccessMode access, ArgDirection direction) {
@@ -91,6 +93,10 @@ inline bool host_access_permits(AccessMode access, ArgDirection direction) {
     }
 }
 
+inline bool access_permits(const BufferDescriptor &buffer, TensorArgType tag) {
+    return host_access_permits(static_cast<AccessMode>(buffer.access), tensor_arg_direction(tag));
+}
+
 // A scheduler resolves these opaque bytes in its own registration scope.
 using CallableReference = std::array<uint8_t, 32>;
 static_assert(
@@ -99,12 +105,15 @@ static_assert(
 );
 inline constexpr uint32_t MAX_CALLABLE_REFERENCES = 4096;
 
-// Orchestrator.submit_* uses TensorArgType tags for dependency inference.
-// The tags stay with the scheduler. Each tensor travels as an address-free
-// view with a transfer request.
+// Direction and transfer travel with the address-free view. The submitting
+// scheduler alone consumes no_dep and explicit dependency handles.
 class TaskArgs : private TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType> {
     using Base = TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType>;
-    std::vector<TensorTransfer> transfers_;
+    struct Request {
+        TensorTransfer transfer;
+        bool no_dep;
+    };
+    std::vector<Request> requests_;
     std::vector<CcuTaskBinding> ccu_bindings_;
     std::vector<CallableReference> callable_refs_;
     std::vector<std::optional<TensorStorageReference>> storage_references_;
@@ -152,10 +161,13 @@ public:
     using Base::tensor_data;
 
     const TensorArgType &tag(int32_t i) const { return Base::tag(i); }
-    TensorArgType &tag(int32_t i) {
+    void set_tag(int32_t i, TensorArgType tag) {
+        validate_tensor_tag(tag);
+        tags_.at(static_cast<size_t>(i)) = tag;
         recheck_ = true;
-        return Base::tag(i);
     }
+    ArgDirection direction(int32_t i) const { return tensor_arg_direction(tags_.at(static_cast<size_t>(i))); }
+    bool no_dep(int32_t i) const { return requests_.at(static_cast<size_t>(i)).no_dep; }
 
     const Tensor &tensor(int32_t i) const { return Base::tensor(i); }
     Tensor &tensor(int32_t i) {
@@ -184,15 +196,16 @@ public:
     void reserve(size_t tensors, size_t scalars) {
         tensors_.reserve(tensors);
         tags_.reserve(tensors);
-        transfers_.reserve(tensors);
+        requests_.reserve(tensors);
         scalars_.reserve(scalars);
     }
 
-    void add_tensor(const Tensor &t, TensorArgType tag = TensorArgType::INPUT) {
-        add_tensor(t, tag, legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)));
+    void add_tensor(const Tensor &t, TensorArgType tag = TensorArgType::INPUT, bool no_dep = false) {
+        add_tensor(t, tag, legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)), no_dep);
     }
 
-    void add_tensor(const Tensor &t, TensorArgType tag, TensorTransfer transfer) {
+    void add_tensor(const Tensor &t, TensorArgType tag, TensorTransfer transfer, bool no_dep = false) {
+        validate_tensor_tag(tag);
         if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(t.buffer.address_space), transfer)) {
             throw std::invalid_argument(error);
         }
@@ -201,20 +214,20 @@ public:
         // Every append below is non-allocating, so allocation failure cannot separate a view
         // from its tag or request. Growth remains geometric for large host argument lists.
         if (tensors_.size() == tensors_.capacity() || tensors_.size() == tags_.capacity() ||
-            tensors_.size() == transfers_.capacity()) {
+            tensors_.size() == requests_.capacity()) {
             const size_t capacity = (tensors_.size() + 1) * 2;
             tensors_.reserve(capacity);
             tags_.reserve(capacity);
-            transfers_.reserve(capacity);
+            requests_.reserve(capacity);
         }
         Base::add_tensor(value, tag);
-        transfers_.push_back(transfer);
+        requests_.push_back({transfer, no_dep});
         usage_.include(value, transfer);
         recheck_ |= !access_permits(value.buffer, tag);
     }
 
     void set_tensor(size_t i, const Tensor &value) {
-        const auto request = transfers_.at(i);
+        const auto request = requests_.at(i).transfer;
         if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(value.buffer.address_space), request)) {
             throw std::invalid_argument(error);
         }
@@ -271,7 +284,7 @@ public:
     }
 
     TensorTransfer transfer(int32_t i) const {
-        const auto request = transfers_.at(static_cast<size_t>(i));
+        const auto request = requests_.at(static_cast<size_t>(i)).transfer;
         if (const char *error =
                 tensor_transfer_error(static_cast<AddressSpace>(tensor(i).buffer.address_space), request)) {
             throw std::invalid_argument(error);
@@ -300,23 +313,24 @@ public:
         storage_references_.clear();
         ccu_bindings_.clear();
         Base::clear();
-        transfers_.clear();
+        requests_.clear();
         usage_ = {};
         dynamic_views_ = false;
         recheck_ = false;
     }
 };
 
-// The mailbox argument slot reserves one byte of the view padding for the invocation request.
+// The last three bytes of a Tensor slot hold the transfer, tag and one reserved byte.
 inline constexpr size_t TASK_ARG_TRANSFER_OFFSET = offsetof(Tensor, _pad);
+inline constexpr size_t TASK_ARG_TAG_OFFSET = TASK_ARG_TRANSFER_OFFSET + 1;
 static_assert(TASK_ARG_TRANSFER_OFFSET == 165, "mailbox transfer offset is wire ABI");
+static_assert(TASK_ARG_TAG_OFFSET == 166, "mailbox direction offset is wire ABI");
 
 // ============================================================================
 // TaskArgsView — zero-copy view over a wire blob
 // ============================================================================
 //
-// View-only: refers to externally owned tensor + scalar arrays. No tags
-// (tags are consumed by Orchestrator at submit time and never travel further).
+// View-only: refers to externally owned tensor + scalar arrays.
 
 struct TaskArgsView {
     int32_t tensor_count;
@@ -352,21 +366,30 @@ struct TaskArgsView {
     // index would otherwise wrap to a huge offset once cast to size_t. This is the ONLY validation
     // a blob element ever gets — nothing downstream re-checks magic, tag, body_len, the view's
     // containment in its backing, or the FORK_COW read-only rule.
-    Tensor tensors(int32_t i, TensorTransfer *request = nullptr) const {
+    Tensor tensors(int32_t i, TensorTransfer *request = nullptr, TensorArgType *tag = nullptr) const {
         if (i < 0 || i >= tensor_count) {
             throw std::out_of_range("TaskArgsView::tensors: index out of range");
         }
         Tensor t;
         std::memcpy(&t, tensor_bytes + static_cast<size_t>(i) * sizeof(Tensor), sizeof(Tensor));
         const auto transfer = static_cast<TensorTransfer>(t._pad[0]);
-        t._pad[0] = 0;
+        const auto direction_tag = static_cast<TensorArgType>(t._pad[1]);
+        t._pad[0] = t._pad[1] = 0;
         validate_tensor(t);
-        if (request) {
-            if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(t.buffer.address_space), transfer))
-                throw std::invalid_argument(error);
-            *request = transfer;
-        }
+        validate_tensor_tag(direction_tag);
+        if (!access_permits(t.buffer, direction_tag))
+            throw std::invalid_argument("wire tensor access not granted by the buffer");
+        if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(t.buffer.address_space), transfer))
+            throw std::invalid_argument(error);
+        if (request) *request = transfer;
+        if (tag) *tag = direction_tag;
         return t;
+    }
+
+    TensorArgType tag(int32_t i) const {
+        TensorArgType result;
+        tensors(i, nullptr, &result);
+        return result;
     }
 
     TensorTransfer transfer(int32_t i) const {
@@ -384,7 +407,7 @@ struct TaskArgsView {
 //   Ordinary: T, S
 //   Extended: magic, version, T, S, CCU binding count B, callable reference count R
 // Payload: Tensor[T], uint64_t[S], CcuTaskBinding[B], CallableReference[R].
-// Ordinary submissions have B = R = 0. Tags stay at the submitting scheduler.
+// Ordinary submissions have B = R = 0.
 //
 // All platforms share this wire format. The chip child resolves each Tensor
 // view to an address-bearing ChipTensor. It stores tensors and scalars in
@@ -408,7 +431,7 @@ inline size_t task_args_blob_size(const TaskArgs &a) {
 }
 
 // Serialize a TaskArgs into `dst`. Caller must ensure `dst` has room for
-// task_args_blob_size(a) bytes. Tags are not written.
+// task_args_blob_size(a) bytes.
 inline void write_blob(uint8_t *dst, const TaskArgs &a) {
     const int32_t T = a.tensor_count();
     const int32_t S = a.scalar_count();
@@ -428,9 +451,12 @@ inline void write_blob(uint8_t *dst, const TaskArgs &a) {
     }
     if (T > 0) {
         std::memcpy(dst + header, a.tensor_data(), static_cast<size_t>(T) * sizeof(Tensor));
-        for (int32_t i = 0; i < T; ++i)
-            dst[header + static_cast<size_t>(i) * sizeof(Tensor) + TASK_ARG_TRANSFER_OFFSET] =
-                static_cast<uint8_t>(a.transfer(i));
+        for (int32_t i = 0; i < T; ++i) {
+            auto *slot = dst + header + static_cast<size_t>(i) * sizeof(Tensor);
+            validate_tensor_tag(a.tag(i));
+            slot[TASK_ARG_TRANSFER_OFFSET] = static_cast<uint8_t>(a.transfer(i));
+            slot[TASK_ARG_TAG_OFFSET] = static_cast<uint8_t>(a.tag(i));
+        }
     }
     const size_t scalar_offset = header + static_cast<size_t>(T) * sizeof(Tensor);
     if (S > 0) std::memcpy(dst + scalar_offset, a.scalar_data(), static_cast<size_t>(S) * sizeof(uint64_t));
@@ -510,44 +536,40 @@ inline TaskArgsView read_blob(const uint8_t *src, size_t capacity) {
 // Submit-time argument validation
 // ============================================================================
 
-// access ⊆ granted: an arg's TensorArgType may only request what the backing grants.
-//   INPUT -> READ, OUTPUT_EXISTING -> WRITE, INOUT -> READWRITE; READWRITE grants everything.
-//   Imported Host windows also require WRITE for OUTPUT and READWRITE for NO_DEP.
-// Catches e.g. a READ-only copy-on-write backing tagged OUTPUT_EXISTING, whose writes in a forked
-// child would silently never reach the parent.
-inline bool access_permits(const BufferDescriptor &buffer, TensorArgType tag) {
-    const auto granted = buffer.access;
-    auto granted_has = [&](AccessMode need) {
-        return granted == static_cast<uint8_t>(AccessMode::READWRITE) || granted == static_cast<uint8_t>(need);
-    };
-    switch (tag) {
-    case TensorArgType::INPUT:
-        return granted_has(AccessMode::READ);
-    case TensorArgType::OUTPUT:
-        return !is_host_window(buffer) || granted_has(AccessMode::WRITE);
-    case TensorArgType::NO_DEP:
-        return !is_host_window(buffer) || granted == static_cast<uint8_t>(AccessMode::READWRITE);
-    case TensorArgType::OUTPUT_EXISTING:
-        return granted_has(AccessMode::WRITE);
-    case TensorArgType::INOUT:
-        return granted == static_cast<uint8_t>(AccessMode::READWRITE);
-    default:
-        return true;
-    }
-}
-
-// Does this tag declare a write? NO_DEP is excluded deliberately: it opts out of dependency
-// tracking altogether, so its ordering is the caller's to arrange.
+// Manual ordering does not change which arguments may write.
 inline bool tag_writes(TensorArgType tag) {
     return tag == TensorArgType::OUTPUT || tag == TensorArgType::OUTPUT_EXISTING || tag == TensorArgType::INOUT;
 }
 
+// HBG registers the full strided extent of each HOST/NONE control. Preserve that
+// rule before a snapshot can separate aliases or a group can publish any rank.
+class HostControlViews {
+    struct Region {
+        CanonicalIdentity identity;
+        TensorByteRange bytes;
+        bool writes;
+    };
+    std::vector<Region> regions_;
+
+public:
+    void add(const Tensor &view, TensorArgType tag) {
+        const auto bytes = tensor_footprint(view).range();
+        const bool writes = tag_writes(tag);
+        for (const auto &other : regions_) {
+            if ((writes || other.writes) && other.identity == view.buffer.identity && bytes.overlaps(other.bytes))
+                throw std::invalid_argument("overlapping HOST/NONE arguments with a writer");
+        }
+        regions_.push_back({view.buffer.identity, bytes, writes});
+    }
+};
+
 // Mutable views and tags invalidate the append-time grants and transfer checks.
-inline void validate_submit_access(const std::vector<TaskArgs> &args_list) {
+inline void validate_submit_access(const std::vector<TaskArgs> &args_list, bool chip_call = true) {
     for (const TaskArgs &args : args_list) {
-        if (!args.needs_submit_checks()) continue;
+        if (!args.needs_submit_checks() && !(chip_call && args.tensor_usage().host_control)) continue;
+        HostControlViews controls;
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
-            (void)args.transfer(i);  // Mutable C++ views may have changed location since add_tensor.
+            const auto request = args.transfer(i);  // Mutable C++ views may have changed location since add_tensor.
             if (const auto *storage = args.storage_reference(static_cast<size_t>(i))) {
                 if (storage->byte_origin > storage->nbytes ||
                     args.tensor(i).buffer.nbytes > storage->nbytes - storage->byte_origin)
@@ -558,6 +580,9 @@ inline void validate_submit_access(const std::vector<TaskArgs> &args_list) {
                     "submit: an argument's TensorArgType requests access the backing does not grant"
                 );
             }
+            if (chip_call && request == TensorTransfer::NONE &&
+                args.tensor(i).buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))
+                controls.add(args.storage_view(i), args.tag(i));
         }
     }
 }

@@ -646,6 +646,21 @@ class _RehostedTaskArgs:
                 logger.warning("SceneTest rehost cleanup: handle.close failed: %s", exc)
 
 
+@cache
+def _scene_tensor_tag(direction):
+    """Translate the scene's tensor declaration into the caller's per-invocation tag."""
+    from simpler.task_interface import ArgDirection as D  # noqa: PLC0415
+    from simpler.task_interface import TensorArgType  # noqa: PLC0415
+
+    if direction == D.IN:
+        return TensorArgType.INPUT
+    if direction == D.OUT:
+        return TensorArgType.OUTPUT_EXISTING
+    if direction == D.INOUT:
+        return TensorArgType.INOUT
+    raise ValueError(f"Expected a tensor direction, got {direction}")
+
+
 class ChildMemoryTaskArgs:
     """Own a case's device buffers until release; upload each input exactly once.
 
@@ -714,18 +729,16 @@ class ChildMemoryTaskArgs:
         the orchestration signature -- reject that rather than dispatch a silently
         misaligned argument list.
         """
-        from simpler.task_interface import ArgDirection as D  # noqa: PLC0415
-        from simpler.task_interface import TaskArgs, TensorArgType  # noqa: PLC0415
+        from simpler.task_interface import TaskArgs  # noqa: PLC0415
 
         if expected_count is not None and expected_count != len(self.tensors):
             raise ValueError(
                 f"build_args expected {expected_count} child-memory tensors but holds {len(self.tensors)}; "
                 "an empty tensor cannot be child memory -- keep it on the host-memory path instead."
             )
-        tags = {D.IN: TensorArgType.INPUT, D.OUT: TensorArgType.OUTPUT_EXISTING, D.INOUT: TensorArgType.INOUT}
         args = TaskArgs()
         for name, tensor in self.tensors.items():
-            args.add_tensor(tensor, tags[self.directions[name]])
+            args.add_tensor(tensor, _scene_tensor_tag(self.directions[name]))
         return args
 
     def copy_back(self, test_args, names):
@@ -842,8 +855,8 @@ def _build_l2_ref_args(test_args: TaskArgsBuilder, orch_signature: list, worker,
 
     An L2 leaf consumes its own args: `Worker.run(handle, args, cfg)` materializes each TensorArg to a
     local base in-process. Each tensor is named via ``worker.make_tensor_arg`` (a host tensor;
-    at L2 there is no fork, so any host tensor resolves in-process); the direction tag is inert at L2
-    but set for parity with the L3 path.
+    at L2 there is no fork, so any host tensor resolves in-process). Each direction tag
+    controls access, upload and writeback for that invocation.
 
     Explicit `child_memory` arguments use case-owned device addresses; the rest
     keep the per-round host-memory path.
@@ -852,15 +865,10 @@ def _build_l2_ref_args(test_args: TaskArgsBuilder, orch_signature: list, worker,
         args: TaskArgs (TensorArg)
         output_names: list of tensor names that are OUTPUT or INOUT
     """
-    from simpler.task_interface import ArgDirection, TaskArgs, TensorArgType  # noqa: PLC0415
+    from simpler.task_interface import ArgDirection, TaskArgs  # noqa: PLC0415
 
     from simpler_setup.torch_interop import make_tensor_arg  # noqa: PLC0415
 
-    dir2tag = {
-        ArgDirection.IN: TensorArgType.INPUT,
-        ArgDirection.OUT: TensorArgType.OUTPUT_EXISTING,
-        ArgDirection.INOUT: TensorArgType.INOUT,
-    }
     args = TaskArgs()
     output_names: list[str] = []
     tensor_idx = 0
@@ -877,7 +885,7 @@ def _build_l2_ref_args(test_args: TaskArgsBuilder, orch_signature: list, worker,
                 tensor_arg = child_args.tensors[spec.name]
             else:
                 tensor_arg = make_tensor_arg(worker, spec.value)
-            args.add_tensor(tensor_arg, dir2tag.get(direction, TensorArgType.INPUT), transfer=spec.transfer)
+            args.add_tensor(tensor_arg, _scene_tensor_tag(direction), transfer=spec.transfer)
             if direction in (ArgDirection.OUT, ArgDirection.INOUT):
                 output_names.append(spec.name)
             tensor_idx += 1
@@ -891,7 +899,7 @@ def _build_chip_task_args(test_args: TaskArgsBuilder, orch_signature: list):
     """Build `ChipStorageTaskArgs` (POD) from `TaskArgsBuilder`.
 
     Used by the direct chip API (`ChipWorker._run_slot(slot, chip_args, config)`, e.g. the
-    prepared-callable tests): the chip worker expects the runtime.so ABI-shaped POD directly (no tags).
+    prepared-callable tests). Each resolved tensor carries its invocation direction and transfer.
     The `Worker.run` L2 path instead builds TensorArg args via `_build_l2_ref_args`.
 
     Returns:
@@ -920,7 +928,7 @@ def _build_chip_task_args(test_args: TaskArgsBuilder, orch_signature: list):
                     f"Update CALLABLE['orchestration']['signature'] to match generate_args()."
                 )
             direction = orch_signature[tensor_idx]
-            chip_args.add_tensor(make_chip_tensor_arg(spec.value), transfer=spec.transfer)
+            chip_args.add_tensor(make_chip_tensor_arg(spec.value), _scene_tensor_tag(direction), transfer=spec.transfer)
             if direction in (ArgDirection.OUT, ArgDirection.INOUT):
                 output_names.append(spec.name)
             tensor_idx += 1
@@ -991,17 +999,7 @@ def _build_l3_task_args(test_args: TaskArgsBuilder, orch_signature: list, worker
         chip_args: TaskArgs (tagged)
         output_names: list of tensor names that are OUTPUT or INOUT
     """
-    from simpler.task_interface import (  # noqa: PLC0415
-        ArgDirection,
-        TaskArgs,
-        TensorArgType,
-    )
-
-    _DIR_TO_TAG = {
-        ArgDirection.IN: TensorArgType.INPUT,
-        ArgDirection.OUT: TensorArgType.OUTPUT_EXISTING,
-        ArgDirection.INOUT: TensorArgType.INOUT,
-    }
+    from simpler.task_interface import ArgDirection, TaskArgs  # noqa: PLC0415
 
     # Each rehosted tensor is named as a TensorArg over its owning create_buffer handle (the child
     # maps it by canonical identity); tags drive dependency inference.
@@ -1018,7 +1016,7 @@ def _build_l3_task_args(test_args: TaskArgsBuilder, orch_signature: list, worker
                     f"Update CALLABLE['orchestration']['signature'] to match generate_args()."
                 )
             direction = orch_signature[tensor_idx]
-            tag = _DIR_TO_TAG.get(direction, TensorArgType.INPUT)
+            tag = _scene_tensor_tag(direction)
             chip_args.add_tensor(_l3_ref(test_args, spec.name, worker), tag, transfer=spec.transfer)
             if direction in (ArgDirection.OUT, ArgDirection.INOUT):
                 output_names.append(spec.name)

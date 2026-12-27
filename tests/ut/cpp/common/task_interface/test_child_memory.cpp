@@ -172,6 +172,47 @@ TEST(ChildMemory, InvalidTransferDoesNotAppendAnArgumentAndLocationMutationIsRej
     EXPECT_THROW(validate_submit_access({args}), std::invalid_argument);
 }
 
+TEST(ChildMemory, DirectionSurvivesDispatchWhileManualOrderingStaysLocal) {
+    TaskArgs args;
+    const auto tensor = make_wire_tensor(1, AddressSpace::HOST);
+    for (auto tag : {TensorArgType::INPUT, TensorArgType::OUTPUT, TensorArgType::OUTPUT_EXISTING, TensorArgType::INOUT})
+        args.add_tensor(tensor, tag, TensorTransfer::NONE, true);
+    auto copy = args;
+    args.clear();
+    args.add_tensor(tensor);
+    EXPECT_FALSE(args.no_dep(0));
+    EXPECT_EQ(copy.direction(0), ArgDirection::IN);
+    EXPECT_EQ(copy.direction(1), ArgDirection::OUT);
+    EXPECT_EQ(copy.direction(2), ArgDirection::OUT);
+    EXPECT_EQ(copy.direction(3), ArgDirection::INOUT);
+    EXPECT_THROW(copy.direction(4), std::out_of_range);
+    EXPECT_THROW(copy.no_dep(-1), std::out_of_range);
+    std::vector<uint8_t> blob(task_args_blob_size(copy));
+    write_blob(blob.data(), copy);
+    const auto view = read_blob(blob.data(), blob.size());
+    for (int i = 0; i < copy.tensor_count(); ++i) {
+        EXPECT_TRUE(copy.no_dep(i));
+        EXPECT_EQ(view.tag(i), copy.tag(i));
+        EXPECT_EQ(view.tensors(i)._pad[1], 0);
+    }
+    blob[TASK_ARGS_BLOB_HEADER_SIZE + TASK_ARG_TAG_OFFSET] = 255;
+    EXPECT_THROW(view.tensors(0), std::invalid_argument);
+    EXPECT_THROW(args.add_tensor(tensor, TensorArgType::NO_DEP), std::invalid_argument);
+    EXPECT_THROW(args.set_tag(0, TensorArgType::NO_DEP), std::invalid_argument);
+    EXPECT_EQ(args.tag(0), TensorArgType::INPUT);
+    EXPECT_EQ(args.tensor_count(), 1);
+}
+
+TEST(ChildMemory, ManualOrderingDoesNotBypassWriteGrants) {
+    auto tensor = make_wire_tensor(1, AddressSpace::HOST);
+    tensor.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    for (auto tag : {TensorArgType::OUTPUT, TensorArgType::OUTPUT_EXISTING, TensorArgType::INOUT}) {
+        TaskArgs args;
+        args.add_tensor(tensor, tag, TensorTransfer::H2D, true);
+        EXPECT_THROW(validate_submit_access({args}), std::invalid_argument);
+    }
+}
+
 TEST(ChildMemory, ReusingAnOwnedViewAcrossGrowthPreservesEachRequest) {
     TaskArgs args;
     args.add_tensor(make_wire_tensor(1, AddressSpace::HOST));
@@ -232,7 +273,7 @@ TEST(ChildMemory, BuildSelectsValidationForUnchangedArguments) {
 #else
     EXPECT_TRUE(args.needs_submit_checks());
 #endif
-    args.tag(0) = TensorArgType::INOUT;
+    args.set_tag(0, TensorArgType::INOUT);
     EXPECT_TRUE(args.needs_submit_checks());
 }
 
@@ -242,8 +283,7 @@ TEST(ChildMemory, SubmissionRejectsInvalidatedArguments) {
     TaskArgs args;
     args.add_tensor(host);
     EXPECT_NO_THROW(validate_submit_access({args}));
-    auto &tag = args.tag(0);
-    tag = TensorArgType::OUTPUT_EXISTING;
+    args.set_tag(0, TensorArgType::OUTPUT_EXISTING);
     EXPECT_THROW(validate_submit_access({args}), std::invalid_argument);
     args.clear();
     args.add_tensor(host, TensorArgType::INOUT);
@@ -253,7 +293,7 @@ TEST(ChildMemory, SubmissionRejectsInvalidatedArguments) {
     args.add_tensor(host, TensorArgType::INPUT);
     args.add_tensor(host, TensorArgType::OUTPUT_EXISTING);
     EXPECT_NO_THROW(validate_write_overlaps({args}));
-    args.tag(0) = TensorArgType::INOUT;
+    args.set_tag(0, TensorArgType::INOUT);
     EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
     args.clear();
     args.add_tensor(host, TensorArgType::OUTPUT_EXISTING);
@@ -264,10 +304,10 @@ TEST(ChildMemory, SubmissionRejectsInvalidatedArguments) {
 
 TEST(ChildMemory, AWriteIsCheckedAgainstEveryFollowingView) {
     auto view = make_wire_tensor(1, AddressSpace::HOST);
-    for (auto tag : {TensorArgType::INPUT, TensorArgType::NO_DEP, TensorArgType::OUTPUT}) {
+    for (auto tag : {TensorArgType::INPUT, TensorArgType::INOUT, TensorArgType::OUTPUT}) {
         TaskArgs args;
         args.add_tensor(view, TensorArgType::OUTPUT_EXISTING);
-        args.add_tensor(view, tag);
+        args.add_tensor(view, tag, TensorTransfer::H2D, true);
         EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
     }
 }

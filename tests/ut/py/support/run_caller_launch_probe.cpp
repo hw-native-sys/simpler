@@ -1301,6 +1301,7 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     const uint32_t shape[]{16};
     ChipTensor tensor;
     tensor.init_external(output.data(), output.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    tensor.tag = TensorArgType::INOUT;
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
@@ -1399,6 +1400,7 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
         host_output.data(), host_output.size(), shape, 1, DataType::UINT8,
         borrowed || retired_error ? AddressSpace::DEVICE : AddressSpace::HOST
     );
+    tensor.tag = TensorArgType::INOUT;
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
@@ -1614,6 +1616,7 @@ static void check_owned_unknown_close(const std::string &scenario) {
         host_output->data(), host_output->size(), shape, 1, DataType::UINT8,
         borrowed ? AddressSpace::DEVICE : AddressSpace::HOST
     );
+    tensor.tag = TensorArgType::INOUT;
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
@@ -2425,6 +2428,7 @@ static void check_capture_host_effect_refusal() {
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     for (auto direction : {ArgDirection::OUT, ArgDirection::INOUT}) {
         runner.install_host_effect(direction);
+        args.tensor(0).tag = direction == ArgDirection::OUT ? TensorArgType::OUTPUT_EXISTING : TensorArgType::INOUT;
         const auto before = std::make_tuple(submits, syncs, copies, allocation_attempts);
         assert(
             simpler_prepare_caller_run(&runner, storage, 1, &args, &config, &descriptor) == PTO_RUNTIME_ERR_UNSUPPORTED
@@ -2487,6 +2491,7 @@ static void check_standalone_collector_close(const std::string &scenario) {
     tensor.init_external(
         output.data(), output.size(), shape, 1, DataType::UINT8, borrowed ? AddressSpace::DEVICE : AddressSpace::HOST
     );
+    tensor.tag = TensorArgType::INOUT;
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
@@ -2791,6 +2796,7 @@ static int check_capture_submission(bool borrowed, int fault) {
     tensor.init_external(
         output.data(), output.size(), shape, 1, DataType::UINT8, borrowed ? AddressSpace::DEVICE : AddressSpace::HOST
     );
+    tensor.tag = TensorArgType::INOUT;
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;

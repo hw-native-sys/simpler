@@ -17,11 +17,12 @@ from simpler import WorkerSpec
 from simpler.buffer import AccessMode, re_export
 from simpler.task_interface import (
     ArgDirection,
+    ChipCallable,
     DataType,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
-    _validate_host_control_access,
+    _validate_chip_directions,
 )
 from simpler.worker import RunHandle, Worker, _Lifecycle
 
@@ -171,9 +172,7 @@ def test_host_export_pins_backing_until_released(mapped_worker):
     table.close()
 
 
-@pytest.mark.parametrize(
-    "tag", [TensorArgType.OUTPUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.INOUT, TensorArgType.NO_DEP]
-)
+@pytest.mark.parametrize("tag", [TensorArgType.OUTPUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.INOUT])
 def test_mapped_table_supports_normal_dependency_tags(mapped_worker, tag):
     buffer = mapped_table(mapped_worker)
     args = TaskArgs()
@@ -183,38 +182,38 @@ def test_mapped_table_supports_normal_dependency_tags(mapped_worker, tag):
     assert materialize(mapped_worker, args).tensor(0).data == 0x40000010
 
 
-@pytest.mark.parametrize("direction", [None, ArgDirection.SCALAR])
-def test_requires_explicit_tensor_direction(mapped_worker, direction):
-    buffer = mapped_table(mapped_worker)
-    target = SimpleNamespace(sig_count=1, sig=lambda _: direction) if direction is not None else None
-    with pytest.raises(ValueError, match="grant does not cover"):
-        _validate_host_control_access(target, input_args(buffer))
-    _validate_host_control_access(SimpleNamespace(sig_count=1, sig=lambda _: ArgDirection.IN), input_args(buffer))
+def _chip(*directions):
+    return ChipCallable.build(signature=list(directions), func_name="map", binary=b"x", children=[])
+
+
+def test_direction_is_declared_by_task_args(mapped_worker):
+    args = input_args(mapped_table(mapped_worker))
+    _validate_chip_directions(None, args)
+    _validate_chip_directions(_chip(ArgDirection.IN), args)
+    for direction in (ArgDirection.OUT, ArgDirection.INOUT, ArgDirection.SCALAR):
+        with pytest.raises(ValueError, match="direction.*conflicts"):
+            _validate_chip_directions(_chip(direction), args)
 
 
 @pytest.mark.parametrize("access", [AccessMode.READ, AccessMode.WRITE, AccessMode.READWRITE])
-@pytest.mark.parametrize("direction", [ArgDirection.IN, ArgDirection.OUT, ArgDirection.INOUT])
-def test_mapping_preserves_source_grant_for_callable_direction(mapped_worker, access, direction):
+@pytest.mark.parametrize("tag", [TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.INOUT])
+def test_mapping_preserves_source_grant_for_manual_order(mapped_worker, access, tag):
     buffer = mapped_worker.create_buffer(64)
     buffer.access = access
-    native = buffer.tensor((4,), DataType.INT32)
-    mapped = native
-    assert mapped.buffer == native.buffer
+    mapped = buffer.tensor((4,), DataType.INT32)
     args = TaskArgs()
-    # NO_DEP must not bypass the callable's actual access requirements.
-    args.add_tensor(mapped, TensorArgType.NO_DEP, transfer=TensorTransfer.MAP)
-    target = SimpleNamespace(sig_count=1, sig=lambda _: direction)
     needed = {
-        ArgDirection.IN: AccessMode.READ,
-        ArgDirection.OUT: AccessMode.WRITE,
-        ArgDirection.INOUT: AccessMode.READWRITE,
-    }[direction]
+        TensorArgType.INPUT: AccessMode.READ,
+        TensorArgType.OUTPUT_EXISTING: AccessMode.WRITE,
+        TensorArgType.INOUT: AccessMode.READWRITE,
+    }[tag]
     if access in (needed, AccessMode.READWRITE):
-        _validate_host_control_access(target, args)
+        args.add_tensor(mapped, tag, transfer=TensorTransfer.MAP, no_dep=True)
+        _validate_chip_directions(_chip(args.direction(0)), args)
         assert materialize(mapped_worker, args).tensor(0).data == 0x40000000
     else:
-        with pytest.raises(ValueError, match="grant does not cover"):
-            _validate_host_control_access(target, args)
+        with pytest.raises(ValueError, match="access"):
+            args.add_tensor(mapped, tag, transfer=TensorTransfer.MAP, no_dep=True)
 
 
 @pytest.mark.parametrize("tag", [TensorArgType.OUTPUT_EXISTING, TensorArgType.INOUT])
@@ -368,7 +367,7 @@ def test_interrupt_after_host_acquire_rolls_back_all_tables(mapped_worker, monke
     chip = mapped_worker._chip_worker
     chip._execution_environment = None
     chip._submit_chip_run_direct = Mock()
-    mapped_worker._callable_registry[1] = SimpleNamespace(sig_count=table_count, sig=lambda _: ArgDirection.IN)
+    mapped_worker._callable_registry[1] = _chip(*([ArgDirection.IN] * table_count))
     source = mapped_worker._chip_import_registry.host_mappings
     acquire = source.acquire
 
@@ -455,7 +454,7 @@ def test_native_failure_only_retires_proven_host_uses(mapped_worker, refused):
     chip._execution_environment = None
     error = RunPreparationRefused("not submitted") if refused else KeyboardInterrupt("native outcome unknown")
     chip._submit_chip_run_direct = Mock(side_effect=error)
-    mapped_worker._callable_registry[1] = SimpleNamespace(sig_count=1, sig=lambda _: ArgDirection.IN)
+    mapped_worker._callable_registry[1] = _chip(ArgDirection.IN)
     with pytest.raises(type(error)):
         mapped_worker._submit_l2_locked(1, input_args(table), CallConfig())
     if refused:
@@ -766,14 +765,18 @@ def test_native_call_retains_owned_host_backing_without_mapping(mapped_worker, t
 def test_mixed_h2d_map_aliases_reject_overlapping_writers(mapped_worker, direction, overlap):
     table = mapped_worker.create_buffer(64)
     args = TaskArgs()
-    args.add_tensor(table.tensor((4,), DataType.INT32), TensorArgType.NO_DEP, transfer=TensorTransfer.MAP)
+    tag = {
+        ArgDirection.IN: TensorArgType.INPUT,
+        ArgDirection.OUT: TensorArgType.OUTPUT_EXISTING,
+        ArgDirection.INOUT: TensorArgType.INOUT,
+    }[direction]
+    args.add_tensor(table.tensor((4,), DataType.INT32), tag, transfer=TensorTransfer.MAP, no_dep=True)
     args.add_tensor(table.tensor((4,), DataType.INT32, byte_offset=8 if overlap else 16), transfer=TensorTransfer.H2D)
-    target = SimpleNamespace(sig_count=2, sig=lambda i: direction if i == 0 else ArgDirection.IN)
     if overlap and direction != ArgDirection.IN:
         with pytest.raises(ValueError, match="overlapping H2D/MAP"):
-            mapped_worker._validate_map_aliases(target, args)
+            mapped_worker._validate_map_aliases(args)
     else:
-        mapped_worker._validate_map_aliases(target, args)
+        mapped_worker._validate_map_aliases(args)
     mapped_worker._chip_worker._map_host_ddr.assert_not_called()
 
 

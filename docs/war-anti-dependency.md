@@ -27,8 +27,9 @@ tracks the two hazards that a producer-keyed map answers in O(1):
 
 - **RAW** (read-after-write): an `INPUT`/`INOUT` looks up the current writer
   of `X` and takes an edge on it.
-- **WAW** (write-after-write): an `INOUT`/`OUTPUT_EXISTING` replaces the
-  writer entry for `X` and takes an edge on the prior writer.
+- **WAW** (write-after-write) follows from the lookup for `INOUT`. A pure
+  `OUTPUT_EXISTING` publishes a writer without looking up the prior writer.
+  Explicitly order an overwrite against outstanding writes to the same storage.
 
 Tracking **WAR** for pure readers is fundamentally different: a writer would
 have to find *every reader that is still in flight*, which means keeping a
@@ -38,20 +39,17 @@ write is an `O(chain)` cost paid on the orchestration hot path — for an edge
 that most workloads never need, because their reads are already ordered ahead
 of the overwrite by the RAW/WAW chain that produced the new data.
 
-The orchestrator contract states this directly:
-[`docs/orchestrator.md` §7 "Semantics"](orchestrator.md#semantics) — *"WAR is
-not tracked directly … Simultaneous read and write races are a user bug, not a
-scheduler concern."* This document is the how-to for the cases where you own
-that WAR ordering.
+The [L3+ TensorMap](orchestrator.md#semantics) also tracks writers only.
+Keep a pure reader as `INPUT` and add the WAR dependency on the writer.
 
-## Expressing the WAR edge — two options
+## Task dependencies
 
-### Option A — promote the reader to `INOUT`
+### L2 option A — promote the reader to `INOUT`
 
 Change the reader's argument from `add_input(X)` to `add_inout(X)`. An `INOUT`
-access is treated as a writer: it registers `X` in the tensormap, so the later
-write takes a WAW edge on it, and the host-side `set_tensor_data` path becomes
-aware of the reader through the producer's `fanout_refcount`.
+access registers `X` in the tensormap, so a later `INOUT` update takes a WAW
+edge on it. A pure overwrite still needs an explicit edge. The host-side
+`set_tensor_data` path can see the reader through the producer's `fanout_refcount`.
 
 **Cost — unnecessary read serialization.** Because `INOUT` is a write, two or
 more readers of the same buffer no longer run concurrently: each becomes the
@@ -61,7 +59,7 @@ loses that parallelism purely to satisfy the anti-dependency. Reach for this
 only when the reader genuinely also writes `X`, or when you specifically need
 `set_tensor_data` on the host side to observe the reader.
 
-### Option B — manual `add_dep` (recommended)
+### L2 option B — manual `add_dep` (recommended)
 
 Capture the reader's task id and make the later writer depend on it
 explicitly. This creates exactly the WAR edge and nothing else — the reads
@@ -88,19 +86,29 @@ rt_submit_aic_task(FUNC_WRITE_X, w_args);
 Multiple readers each contribute one `add_dep(reader.task_id())` on the writer
 and still run in parallel with each other — only the writer waits.
 
-At L3 and above, the Python API offers the same two dependency names as L2
-with opaque host task handles. This WAR edge is ordering-only, so it uses
-`add_dep_wait` rather than the retaining `add_dep`:
+### L3+ callers
+
+Keep the [argument directions](user/reference/python-api.md#tensor-argument-directions)
+accurate for each invocation. If the caller owns the storage through both
+tasks, use an ordering-only `add_dep_wait` for each outstanding reader.
+Here the writer overwrites `x` without using its old value.
 
 ```python
+reader_args = TaskArgs()
+reader_args.add_tensor(x, TensorArgType.INPUT)
 reader = orch.submit_next_level(reader_handle, reader_args, cfg, worker=rank)
+writer_args = TaskArgs()
+writer_args.add_tensor(x, TensorArgType.OUTPUT_EXISTING)
 writer_args.add_dep_wait(reader)
 orch.submit_next_level(writer_handle, writer_args, cfg, worker=rank)
 ```
 
+Use `add_dep` when the writer must also retain the reader's resources.
 The handle is valid only in the run that returned it. Host `TaskArgs` stores an
 unbounded dynamic list, so there is no `CoreTaskArgsWithDeps<N>`-style fixed
 capacity.
+
+### L2 host accessors
 
 **`add_dep` is a task-to-task edge only — it is invisible to the host-side
 `set_tensor_data`.** `set_tensor_data(X)` is a host write, not a task in the
@@ -125,7 +133,7 @@ the device starts, and `set_tensor_data` rejects any tensor with a producer
 outright (see
 [`SCALAR_DATA_ACCESS.md`](../src/a5/runtime/host_build_graph/docs/SCALAR_DATA_ACCESS.md)).
 
-## Recommendation
+## L2 recommendation
 
 Prefer **Option B (`add_dep`)**. It is precise (one edge, no side effects on
 the tensormap), and it preserves read parallelism. Use **Option A (`INOUT`)**
@@ -136,7 +144,8 @@ its id through each `set_tensor_data` call (see the `set_tensor_data` note in
 
 | Concern | Option A: `INOUT` | Option B: `add_dep` |
 | ------- | ----------------- | ------------------- |
-| Creates the WAR edge | ✓ | ✓ |
+| Orders a later `INOUT` update | ✓ | ✓ |
+| Orders a later pure overwrite | ✗ | ✓ |
 | Keeps readers concurrent | ✗ (readers serialize as WAW) | ✓ |
 | Visible to host `set_tensor_data` | ✓ | ✓ when the id is passed in `deps` |
 | Extra tensormap entry per read | ✓ | ✗ |

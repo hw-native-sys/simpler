@@ -333,7 +333,8 @@ TEST(RemoteEndpoint, SubWorkerCountsOverlappingStorageOnceButEachWritebackSepara
     args.set_storage_reference(0, other, 0, 0, 2 * limit);
     EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
     args.set_storage_reference(0, owner, 0, 0, 2 * limit);
-    args.tag(0) = args.tag(1) = TensorArgType::INOUT;
+    args.set_tag(0, TensorArgType::INOUT);
+    args.set_tag(1, TensorArgType::INOUT);
     EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
 }
 
@@ -368,7 +369,6 @@ TEST(RemoteEndpoint, MixedGroupUsesOneInlineLimitForExternalHostViews) {
         input.add_tensor(ref, TensorArgType::INPUT, TensorTransfer::H2D);
         RemoteTaskArgsSidecar sidecar;
         sidecar.tensors.resize(1);
-        sidecar.host_directions = {ArgDirection::IN};
         // Both members have the same eligible list, but only the second target is local.
         auto result =
             orch.submit_next_level_group({}, {input, input}, {}, {0, 1}, {{0, 1}, {0, 1}}, {sidecar, sidecar});
@@ -441,7 +441,6 @@ TEST(RemoteEndpoint, RejectsNonDeferredGroupPeerBeforePostingStagedTask) {
     input.add_tensor(staged_tensor(storage), TensorArgType::INPUT, TensorTransfer::H2D);
     RemoteTaskArgsSidecar sidecar;
     sidecar.tensors.resize(1);
-    sidecar.host_directions = {ArgDirection::IN};
     try {
         (void)orch.submit_next_level_group({}, {input, scalar_args()}, {}, {0, 1}, {{0}, {1}}, {sidecar, {}});
         ADD_FAILURE() << "expected group admission to reject the non-deferred L3";
@@ -500,7 +499,6 @@ TEST(RemoteEndpoint, FirstFdReceiptGatesStagingPromotionAndCancellation) {
         const auto slot = make_slot(ring, args);
         ring.slot_state(slot)->run_id = 40;
         auto &sidecar = ring.slot_state(slot)->remote_sidecar;
-        sidecar.host_directions = {ArgDirection::INOUT};
         sidecar.host_socket = sockets[0];
         sidecar.host_fds = {sockets[0]};
         endpoint.submit_progress(&ring, WorkerDispatch{slot, 0, 7, true});
@@ -548,7 +546,6 @@ TEST(RemoteEndpoint, HostFdImportRequiresAckAndReusesTheAcceptedIdentity) {
     args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::H2D);
     const auto slot = make_slot(ring, args);
     auto &sidecar = ring.slot_state(slot)->remote_sidecar;
-    sidecar.host_directions = {ArgDirection::INOUT};
     sidecar.host_socket = sockets[0];
     sidecar.host_fds = {sockets[0]};  // Stand-in descriptor. The fake peer discards ancillary data.
     class PipelineTransport final : public FakeRemoteTransport {
@@ -630,13 +627,11 @@ TEST(RemoteEndpoint, ChipStagingChecksImportedWindowsInOwnerCoordinates) {
     args.set_storage_reference(0, owner, 0, 0, 12);
     args.set_storage_reference(1, owner, 0, 0, 12);
     RemoteTaskArgsSidecar sidecar;
-    sidecar.host_directions = {ArgDirection::IN, ArgDirection::OUT};
     // Owner ranges [3, 7) and [7, 11) touch. Moving the output left by one byte creates an overlap.
     EXPECT_NO_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true));
     args.tensor(1).byte_offset = 0;
     EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true), std::invalid_argument);
-    args.tag(1) = TensorArgType::INPUT;
-    sidecar.host_directions[1] = ArgDirection::IN;
+    args.set_tag(1, TensorArgType::INPUT);
     EXPECT_NO_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true));
 }
 
@@ -656,13 +651,10 @@ TEST(RemoteEndpoint, HbgAllowsAnInputSnapshotBeforeAnOverlappingHostWrite) {
         );
         ASSERT_NO_THROW(validate_write_overlaps({args}));
         RemoteTaskArgsSidecar sidecar;
-        sidecar.host_directions = {ArgDirection::IN, ArgDirection::OUT};
-        if (reverse) std::swap(sidecar.host_directions[0], sidecar.host_directions[1]);
         EXPECT_EQ(remote_l3::plan_host_staging(args, sidecar, false, true, true).size(), 2u);
         EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true), std::invalid_argument);
-        args.tag(input) = TensorArgType::OUTPUT_EXISTING;
+        args.set_tag(input, TensorArgType::OUTPUT_EXISTING);
         EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
-        sidecar.host_directions = {ArgDirection::OUT, ArgDirection::OUT};
         EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar, false, true, true), std::invalid_argument);
     }
 }
@@ -676,7 +668,6 @@ TEST(RemoteEndpoint, RefusedOpenRetiresOnlyAdoptedTokens) {
         TaskArgs args;
         args.add_tensor(staged_tensor(storage), TensorArgType::INPUT, TensorTransfer::H2D);
         auto slot = make_slot(ring, args);
-        ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::IN};
         auto *transport = new FakeRemoteTransport();
         transport->deferred = true;
         transport->next_error_code = status;
@@ -719,10 +710,8 @@ TEST(RemoteEndpoint, StridedHostControlCopiesOnlyElementsAcrossChunkBoundary) {
         tensor.shapes[0] = (bytes + 1) / 2;
         tensor.strides[0] = 2;
         TaskArgs args;
-        // HBG writeback follows the chip signature even when the DAG only declares a read.
-        args.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::NONE);
+        args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE, /*no_dep=*/true);
         auto slot = make_slot(ring, args);
-        ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
         auto *transport = new FakeRemoteTransport();
         transport->deferred = true;
         RemoteL3Endpoint endpoint(
@@ -774,7 +763,6 @@ TEST(RemoteEndpoint, RetainedOrCancelledHostStageDiscardsOutput) {
         args.add_tensor(staged_tensor(storage), TensorArgType::OUTPUT_EXISTING, TensorTransfer::H2D);
         auto slot = make_slot(ring, args);
         ring.slot_state(slot)->run_id = 42;
-        ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::OUT};
         auto *transport = new FakeRemoteTransport();
         transport->deferred = true;
         RemoteL3Endpoint endpoint(
@@ -829,7 +817,6 @@ TEST(RemoteEndpoint, SingleSlotAcceptsLaunchProgressAndSerialWriteback) {
     args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::H2D);
     for (uint64_t seq : {1, 2}) {
         const auto slot = make_slot(ring, args);
-        ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
         endpoint.submit_progress(&ring, {slot, 0, seq});
         EXPECT_THROW(endpoint.submit_progress(&ring, {slot, 0, seq + 1, true}), std::runtime_error);
         const auto task = hub->poll_outbound(0.0);
@@ -1130,7 +1117,6 @@ TEST_P(MpiHostStaging, DrainStatusMustMatchSenderAcrossHostStageClose) {
             staged_tensor(storage), TensorArgType::OUTPUT_EXISTING, is_l2 ? TensorTransfer::H2D : TensorTransfer::NONE
         );
         const auto slot = make_slot(ring, args);
-        if (is_l2) ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::OUT};
         auto *transport = new FakeRemoteTransport();
         transport->deferred = true;
         RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), GetParam(), !is_l2);
@@ -1169,9 +1155,6 @@ TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
             const bool is_l3 = kind == WorkerEndpointKind::REMOTE_L3;
             args.add_tensor(ref, TensorArgType::INOUT, is_l3 ? TensorTransfer::NONE : TensorTransfer::H2D);
             TaskSlot slot = make_slot(ring, args);
-            if (kind == WorkerEndpointKind::REMOTE_L2) {
-                ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
-            }
 
             auto *transport = new FakeRemoteTransport();
             transport->progress_polls_before_ready = 1;
@@ -1231,7 +1214,8 @@ TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
             auto task = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
             EXPECT_EQ(task.args.inline_payload, (std::vector<uint8_t>(original.begin() + 1, original.end() - 1)));
             EXPECT_EQ(task.args.tensors[0].buffer.backend_kind, static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR));
-            const uint64_t expected_flags = is_l3 ? (1u | (1u << 1) | (2u << 4)) : 1u;
+            const uint64_t expected_flags =
+                remote_l3::HOST_INLINE_WRITEBACK | remote_l3::tensor_arg_flags(TensorArgType::INOUT, args.transfer(0));
             EXPECT_EQ(task.args.remote_desc[0].desc.flags, expected_flags);
             EXPECT_EQ(task.args.tensors[0].byte_offset, 0u);
 
@@ -1497,7 +1481,6 @@ TEST(RemoteEndpoint, NestedRunStagesByDispatchAndDrainsInOrder) {
                 args.add_tensor(staged_tensor(output), TensorArgType::OUTPUT_EXISTING, TensorTransfer::H2D);
                 RemoteTaskArgsSidecar sidecar;
                 sidecar.tensors.resize(1);
-                sidecar.host_directions = {ArgDirection::OUT};
                 orch.submit_next_level(callable, args, {}, 0, {0}, sidecar, tasks[i]);
             } else {
                 const int worker_id = i == 3 && outcome == Outcome::PEER_FAILURE ? 1 : 0;
@@ -1684,9 +1667,6 @@ TEST(RemoteEndpoint, NestedWritableHostViewsMustBeDisjoint) {
         args.add_tensor(ref, type, TensorTransfer::H2D);
         const auto id = make_slot(ring, args);
         ring.slot_state(id)->run_id = 40;
-        ring.slot_state(id)->remote_sidecar.host_directions = {
-            type == TensorArgType::INPUT ? ArgDirection::IN : ArgDirection::OUT
-        };
         return id;
     };
     lane.dispatch({slot(0, TensorArgType::OUTPUT_EXISTING)});
@@ -2033,7 +2013,7 @@ TEST(RemoteEndpoint, SidecarFreePlaceholderIsRejectedAtSubmission) {
     ring.shutdown();
 }
 
-TEST(RemoteEndpoint, ValidatesTensorTransferBeforeSendingAFrame) {
+TEST(RemoteEndpoint, HostInlineSidecarPreservesCallDirectionAndTransfer) {
     for (TensorTransfer transfer : {TensorTransfer::NONE, TensorTransfer::H2D}) {
         SCOPED_TRACE(static_cast<int>(transfer));
         Ring ring;
@@ -2055,22 +2035,14 @@ TEST(RemoteEndpoint, ValidatesTensorTransferBeforeSendingAFrame) {
         RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport));
         WorkerDispatch dispatch;
         dispatch.task_slot = slot;
-        if (transfer == TensorTransfer::NONE) {
-            try {
-                endpoint.submit_progress(&ring, dispatch);
-                ADD_FAILURE() << "remote encoding must not erase an explicit HOST/NONE request";
-            } catch (const std::runtime_error &error) {
-                EXPECT_NE(
-                    std::string(error.what()).find("tensor transfer cannot be represented by SLR3"), std::string::npos
-                );
-            }
-            EXPECT_TRUE(transport->last_frame.empty());
-        } else {
-            EXPECT_NO_THROW(endpoint.submit_progress(&ring, dispatch));
-            EXPECT_FALSE(transport->last_frame.empty());
-            WorkerEndpointProgress progress;
-            EXPECT_TRUE(endpoint.poll_progress(progress));
-        }
+        ASSERT_NO_THROW(endpoint.submit_progress(&ring, dispatch));
+        ASSERT_FALSE(transport->last_frame.empty());
+        const auto frame = remote_l3::decode_frame(transport->last_frame);
+        const auto task = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
+        ASSERT_EQ(task.args.remote_desc.size(), 1u);
+        EXPECT_EQ(task.args.remote_desc[0].desc.flags, remote_l3::tensor_arg_flags(TensorArgType::INPUT, transfer));
+        WorkerEndpointProgress progress;
+        EXPECT_TRUE(endpoint.poll_progress(progress));
         ring.shutdown();
     }
 }

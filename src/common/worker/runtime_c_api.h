@@ -86,7 +86,7 @@ typedef void *RuntimeHandle;
 typedef void *DeviceContextHandle;
 
 enum {
-    PTO_PIPELINE_CONTRACT_ABI_VERSION = 2,
+    PTO_PIPELINE_CONTRACT_ABI_VERSION = 3,
     PTO_PIPELINE_MAX_RESOURCES = 8,
     SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION = 2,
 };

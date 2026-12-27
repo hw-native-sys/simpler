@@ -108,8 +108,7 @@ inline int validate_kernel_callable_image(
 }
 
 // Kernel callers own tensor placement. HOST/NONE remains available to a
-// host-orchestrating runtime; the runtime's bind validates that capability and
-// the callable signature. This check precedes allocation and orchestration.
+// host-orchestrating runtime. The bind validates that capability before orchestration.
 inline int validate_kernel_run_args(const void *args) {
     if (args == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     const auto &call = *static_cast<const ChipStorageTaskArgs *>(args);
@@ -119,7 +118,7 @@ inline int validate_kernel_run_args(const void *args) {
     }
     for (int i = 0; i < call.tensor_count(); ++i) {
         const auto &tensor = call.tensor(i);
-        if (tensor.transfer != TensorTransfer::NONE ||
+        if (tensor.direction() == ArgDirection::SCALAR || tensor.transfer != TensorTransfer::NONE ||
             (tensor.address_space != AddressSpace::HOST && tensor.address_space != AddressSpace::DEVICE)) {
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }

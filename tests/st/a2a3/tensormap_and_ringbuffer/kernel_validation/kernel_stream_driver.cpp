@@ -75,6 +75,7 @@ int main(int argc, char **argv) {
     args.add_tensor(
         make_tensor_external(output, shape, 1, DataType::INT32, AddressSpace::DEVICE, TensorTransfer::NONE)
     );
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
     NativeRunDescriptor descriptor{};
     descriptor.generation = 1;
     const auto prepare_run = capture ? simpler_prepare_caller_run : simpler_prepare_run;

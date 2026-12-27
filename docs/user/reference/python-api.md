@@ -592,7 +592,10 @@ for up to 256 Tensors and 128 Scalars together. Use `platform="wsesim"` for
 Scalar slots cannot hold additional Tensors, and vice versa.
 
 `ArgDirection` is `SCALAR`, `IN`, `OUT`, or `INOUT`. The signature list is
-positional and defines the task-arg order. `func_id` must match the id the
+positional and defines the task-arg order. Each declared tensor position
+must match the [direction supplied by the caller](#tensor-argument-directions).
+An empty signature leaves the caller's directions intact.
+`func_id` must match the id the
 orchestration submits. `ChipCallable` exposes `binary_size` and
 `scalar_count`. `scalar_count` counts the signature's `SCALAR` entries,
 including for callables loaded from cached bytes. The tensor count is
@@ -659,9 +662,8 @@ For a dynamically allocated device buffer, use the `Buffer` returned by
 `Tensor(buffer, *, shapes, dtype, strides=None, byte_offset=0)` validates a view
 without allocation or transfer. `buffer.tensor(...)` remains a compatibility
 forwarder. Views carry descriptor values; they do not own the backing allocation.
-Add tensors **in signature order**, before any scalars. Use `INPUT` for an
-input, `OUTPUT_EXISTING` for a caller-allocated output, and `INOUT` for an
-input/output view. `DataType` carries the element types.
+Add tensors **in signature order**, before any scalars. `DataType` carries
+the element types.
 
 For allocation diagnostics, `simpler.task_interface.ProvenanceTable` exposes
 two queries. `check_dispatch(args, target_worker_id)` checks device operands
@@ -671,15 +673,55 @@ against the table and returns `None` or the first failing `(index, reason)`.
 backings. This query neither validates targets nor retains allocations.
 The Worker manages per-run retention internally.
 
+### Tensor argument directions
+
+`TaskArgs.add_tensor(tensor, tag=TensorArgType.INPUT, *, transfer=None, no_dep=False)`
+declares how the callee uses this view for one invocation. The same declaration
+applies to each member of a [group](#grouptaskargs).
+
+| Caller tag | Direction | Needs the incoming value | May write | Required Buffer grant |
+| ---------- | --------- | ------------------------ | --------- | --------------------- |
+| `INPUT` (default) | `IN` | Yes | No | READ |
+| `OUTPUT` or `OUTPUT_EXISTING` | `OUT` | No | Yes | WRITE |
+| `INOUT` | `INOUT` | Yes | Yes | READWRITE |
+
+Use `OUTPUT_EXISTING` for a caller-allocated destination that the callee
+overwrites. The callee may use values it produces within the call, including
+reading them back when the storage grant and access API permit it. If any
+result depends on the incoming contents of a writable view, use `INOUT`.
+Inspect a `TaskArgs` entry with `args.tag(i)`, `args.direction(i)`,
+`args.transfer(i)` and `args.no_dep(i)`.
+
+At L3+, `no_dep=True` skips TensorMap lookup and publication for that entry.
+The caller must order its conflicting uses explicitly. Direction, transfer
+and access checks still apply. In the examples below, `previous` is a task
+handle from this Run, `x` is one writable view and `shards` is a list
+of writable views in worker order.
+
+```python
+from simpler.task_interface import GroupTaskArgs, TaskArgs, TensorArgType
+
+args = TaskArgs()
+args.add_tensor(x, TensorArgType.INOUT, no_dep=True)
+args.add_dep(previous)
+
+group_args = GroupTaskArgs()
+group_args.add_tensor(shards, TensorArgType.INOUT, no_dep=True)
+group_args.add_dep(previous)
+```
+
+With automatic inference enabled, a pure output publishes a writer without
+waiting for earlier users. Before reusing storage, add dependencies on any
+outstanding writers and readers. An `INOUT` update also needs explicit
+dependencies on outstanding readers. See [TensorMap ordering](../../orchestrator.md#semantics).
+
 ### Program tensor transfers
 
-For an owning Worker running a Program, the chip callable signature determines
-which bytes move. The same rules apply to direct L2 calls and L3 chip submissions,
-including groups. A dependency tag cannot grant extra access to a Host buffer.
-For local chip groups, L3 checks each member against the callable signature
-before dispatch, whether the caller supplies a list or a `GroupTaskArgs` template.
-If any member lacks permission, the submission raises `ValueError` before any
-member is dispatched.
+The invocation direction and transfer request determine which bytes move for
+direct L2 calls and L3 chip submissions, including groups. L3 checks each local
+chip group member against the Buffer grant and any declared signature before
+dispatch, for both per-worker lists and `GroupTaskArgs` templates. A conflict
+raises `ValueError` before any member is dispatched.
 
 | Argument | Before device use | On successful completion |
 | -------- | ----------------- | ------------------------ |
@@ -736,12 +778,13 @@ group = orch.submit_next_level_group(chip, args, config, workers=workers)
 ```
 
 - `add_tensor(tensor, tag=TensorArgType.INPUT, *, shape=None, strides=None,
-  offset_bytes=0, rank_stride_bytes=0, transfer=None, name="")` snapshots a
+  offset_bytes=0, rank_stride_bytes=0, transfer=None, name="", no_dep=False)` snapshots a
   shared `Tensor` or an ordered list or tuple of one `Tensor` per worker.
   For logical rank `r`, the selected view begins at
   `selected.byte_offset + offset_bytes + r * rank_stride_bytes`. Either supply
   both the local shape and positive element strides or inherit both. The
-  optional name identifies the argument in diagnostics. Each member requires
+  optional name identifies the argument in diagnostics. The tag, transfer
+  request and `no_dep` policy apply to every rank. Each member requires
   the same local shape and dtype. [Transfer defaults and constraints](../../buffer-abi.md)
   apply to the resulting views, including contiguous HOST/H2D storage.
 - Add tensors before scalars. Each `add_scalar(value)` supplies one scalar slot

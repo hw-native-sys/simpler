@@ -42,14 +42,14 @@ inline constexpr int32_t OPEN_ADOPTED = 3;
 inline constexpr uint64_t HOST_STAGED = 1ULL << 8;
 inline constexpr uint64_t HOST_FD = 1ULL << 7;
 inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
-// Optional staged HOST argument metadata for Direct MPI callbacks and HBG chip tasks.
-inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
-inline constexpr unsigned HOST_INLINE_TRANSFER_SHIFT = 2;
-inline constexpr unsigned HOST_INLINE_TAG_SHIFT = 4;
+// Every remote tensor carries the invocation direction and transfer in its descriptor flags.
+inline constexpr uint64_t TENSOR_ARG_PRESENT = 1ULL << 1;
+inline constexpr unsigned TENSOR_TRANSFER_SHIFT = 2;
+inline constexpr unsigned TENSOR_TAG_SHIFT = 4;
 
-inline constexpr uint64_t host_inline_l3_args_flags(TensorArgType tag, TensorTransfer transfer) {
-    return HOST_INLINE_L3_ARGS | (static_cast<uint64_t>(transfer) << HOST_INLINE_TRANSFER_SHIFT) |
-           (static_cast<uint64_t>(tag) << HOST_INLINE_TAG_SHIFT);
+inline constexpr uint64_t tensor_arg_flags(TensorArgType tag, TensorTransfer transfer) {
+    return TENSOR_ARG_PRESENT | (static_cast<uint64_t>(transfer) << TENSOR_TRANSFER_SHIFT) |
+           (static_cast<uint64_t>(tag) << TENSOR_TAG_SHIFT);
 }
 
 struct HostStagingRange {
@@ -63,7 +63,7 @@ struct HostStagingRange {
 
 // Validate the local views without reading them. The scheduler copies inputs once ready.
 std::vector<HostStagingRange> plan_host_staging(
-    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none,
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool nested_orchestration, bool allow_host_none,
     bool local_host
 );
 

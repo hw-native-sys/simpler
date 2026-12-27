@@ -2018,7 +2018,7 @@ TEST(ChipRunLaneTest, NativeSubmissionPinsTheNativeWorkerUntilCancellation) {
     };
     std::weak_ptr<ChipWorker> observed = worker;
     auto token = worker->prepare_chip_submission(
-        1, CallArgumentSnapshot(ChipStorageTaskArgs{}, {}), CallConfig{}, reinterpret_cast<void *>(1)
+        1, CallArgumentSnapshot(ChipStorageTaskArgs{}), CallConfig{}, reinterpret_cast<void *>(1)
     );
     worker.reset();
     EXPECT_FALSE(observed.expired());
@@ -2351,7 +2351,7 @@ protected:
         };
         worker->supports_joined_native_launch_fn_ = supports_successor;
         first = worker->submit_chip_run(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1));
-        second = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+        second = capture_origin(worker, CallArgumentSnapshot(device_args()));
         second->claim_framework();
         second->submit();
         ASSERT_EQ(g_events, (std::vector<std::string>{"prepare0", "stream_launch0", "prepare1", "stream_launch1"}));
@@ -2486,7 +2486,7 @@ TEST(ChipRunLaneTest, SharedOriginFrameworkClaimUsesTheSameQueueAndPhysicalTrans
         *observed = 1;
         return 0;
     };
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     state->claim_framework();
     EXPECT_TRUE(state->framework_claimed());
     state->note_export();
@@ -2519,7 +2519,7 @@ TEST(ChipRunLaneTest, SharedOriginCaptureRegistrationCannotBeClaimedByTheEagerOb
         *observed = 1;
         return 0;
     };
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     int started = 0;
     state->register_model_destroy_notice(started);
     ASSERT_EQ(started, 1);
@@ -2535,6 +2535,28 @@ TEST(ChipRunLaneTest, SharedOriginCaptureRegistrationCannotBeClaimedByTheEagerOb
     EXPECT_FALSE(state->framework_transferred());
     state->retire();
     worker->finalize();
+}
+
+TEST(ChipRunLaneTest, HostSnapshotChecksOriginalAddressesBeforeDetachingInputs) {
+    uint32_t words[4]{};
+    for (bool reverse : {false, true}) {
+        ChipStorageTaskArgs args;
+        const uint32_t shape[] = {2};
+        auto input = make_tensor_external(words, shape, 1, DataType::UINT32, AddressSpace::HOST, TensorTransfer::NONE);
+        input.start_offset = 1;
+        input.buffer.size = sizeof(words);
+        auto writer =
+            make_tensor_external(words + 2, shape, 1, DataType::UINT32, AddressSpace::HOST, TensorTransfer::NONE);
+        writer.tag = TensorArgType::OUTPUT_EXISTING;
+        args.add_tensor(reverse ? writer : input);
+        args.add_tensor(reverse ? input : writer);
+        EXPECT_THROW((void)CallArgumentSnapshot(args), std::invalid_argument);
+        args.tensor(reverse ? 0 : 1).tag = TensorArgType::INPUT;
+        EXPECT_NO_THROW((void)CallArgumentSnapshot(args));
+        args.tensor(reverse ? 0 : 1).tag = TensorArgType::INOUT;
+        args.tensor(reverse ? 1 : 0).start_offset = 0;
+        EXPECT_NO_THROW((void)CallArgumentSnapshot(args));
+    }
 }
 
 TEST(ChipRunLaneTest, OriginStateOwnsTheHostSnapshotBeforeLateRegistration) {
@@ -2559,7 +2581,7 @@ TEST(ChipRunLaneTest, OriginStateOwnsTheHostSnapshotBeforeLateRegistration) {
         host.transfer = TensorTransfer::NONE;
         args.add_tensor(host);
         args.add_scalar(41);
-        state = capture_origin(worker, CallArgumentSnapshot(args, {ArgDirection::IN}));
+        state = capture_origin(worker, CallArgumentSnapshot(args));
         controls[1] = 19;
         args.scalars_[0] = 22;
         EXPECT_TRUE(g_events.empty());
@@ -2589,7 +2611,7 @@ TEST(ChipRunLaneTest, OriginCapsuleViewsShareOneRegistrationAndTheOriginalRun) {
     int model;
     AclNoticeTransport notice{&model};
     bind_acl_notice_transport(*worker, notice);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     auto first = origin_ref(state);
     auto second = origin_ref(state);
     int started = 0;
@@ -2618,7 +2640,8 @@ TEST(ChipRunLaneTest, ModelRegistrationRejectsWritableHostArgumentsBeforePrepari
     prime_capture_worker(*worker);
     auto args = device_args();
     args.tensor(0).address_space = AddressSpace::HOST;
-    auto state = capture_origin(worker, CallArgumentSnapshot(args, {ArgDirection::OUT}));
+    args.tensor(0).tag = TensorArgType::OUTPUT_EXISTING;
+    auto state = capture_origin(worker, CallArgumentSnapshot(args));
     int started = 1;
     EXPECT_THROW(state->register_model_destroy_notice(started), RunPreparationRefused);
     EXPECT_FALSE(started);
@@ -2634,7 +2657,7 @@ TEST(ChipRunLaneTest, OriginModelQueryRefusalConsumesTheTokenAndStillAllowsCheck
     int model;
     AclNoticeTransport notice{&model};
     bind_acl_notice_transport(*worker, notice);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     auto reference = origin_ref(state);
     int started = 0;
     state->register_model_destroy_notice(started);
@@ -2658,7 +2681,7 @@ TEST(ChipRunLaneTest, OriginSubmittingModelQueryCannotBeCancelledOrReleaseItsRes
     int model;
     AclNoticeTransport notice{&model};
     bind_acl_notice_transport(*worker, notice);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     auto reference = origin_ref(state);
     int started = 0;
     state->register_model_destroy_notice(started);
@@ -2708,7 +2731,7 @@ TEST(ChipRunLaneTest, OriginCleanupProgressDoesNotReplaceTheHistoricalLaunchErro
     int model;
     AclNoticeTransport notice{&model};
     bind_acl_notice_transport(*worker, notice);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     auto reference = origin_ref(state);
     int started = 0;
     state->register_model_destroy_notice(started);
@@ -2743,7 +2766,7 @@ TEST(ChipRunLaneTest, OriginCleanupProgressDoesNotReplaceTheHistoricalLaunchErro
 TEST(ChipRunLaneTest, OriginPrepareFailureKeepsItsActualCleanRollbackProof) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     int model;
     AclNoticeTransport notice{&model};
     bind_acl_notice_transport(*worker, notice);
@@ -2765,7 +2788,7 @@ TEST(ChipRunLaneTest, OriginUnknownPrepareRollbackPinsTheExactNativeOwnersWithou
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
     std::weak_ptr<ChipWorker> observed = worker;
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     auto reference = std::make_unique<NativeSubmissionRef>(origin_ref(state));
     g_prepare_rc[0] = -72;
     g_prepare_release_proven = false;
@@ -2798,7 +2821,7 @@ TEST(ChipRunLaneTest, OriginRetiredTokenRejectsRegistrationBeforeTouchingTheRele
     int context = 0;
     worker->device_ctx_ = &context;
     worker->validate_execution_context_fn_ = validate_context;
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     EXPECT_TRUE(state->release_model_resources());
     state->retire();
     const size_t checks = g_context_checks;
@@ -2827,7 +2850,7 @@ TEST(ChipRunLaneTest, OriginSnapshotOnlyFactoryStillEnforcesOrdinaryStreamAdmiss
         return -66;
     };
     auto state = worker->prepare_chip_submission(
-        1, CallArgumentSnapshot(device_args(), {}), CallConfig{}, reinterpret_cast<void *>(1)
+        1, CallArgumentSnapshot(device_args()), CallConfig{}, reinterpret_cast<void *>(1)
     );
     EXPECT_EQ(stream_checks, 0);
     EXPECT_TRUE(g_events.empty());
@@ -2849,7 +2872,7 @@ TEST(ChipRunLaneTest, OriginRegistrationGateRefusesSubmitAndReportsInFlightToEve
     int model;
     AclNoticeTransport notice{&model};
     bind_acl_notice_transport(*worker, notice);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     auto first = origin_ref(state);
     auto second = origin_ref(state);
     {
@@ -2943,7 +2966,7 @@ struct OriginContextGate {
 TEST(ChipRunLaneTest, OriginOrdinarySubmitCanWinBeforeRegistrationClaimsWithoutChangingItsMode) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     auto reference = origin_ref(state);
     OriginContextGate gate;
     worker->device_ctx_ = &gate;
@@ -2976,7 +2999,7 @@ TEST(ChipRunLaneTest, OriginOrdinarySubmitCanWinBeforeRegistrationClaimsWithoutC
 TEST(ChipRunLaneTest, OriginCancellationCanWinBeforeRegistrationClaimAndKeepsItsLocalWorkerPin) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     OriginContextGate gate;
     worker->device_ctx_ = &gate;
     worker->validate_execution_context_fn_ = OriginContextGate::validate;
@@ -3020,7 +3043,7 @@ TEST(ChipRunLaneTest, DefaultGrantRecordsFiveTokensWhileEveryModelReferenceStays
     std::vector<NativeSubmissionRef> references;
     size_t submitted = 0;
     for (size_t index = 0; index < 5; ++index) {
-        states.push_back(capture_origin(worker, CallArgumentSnapshot(ChipStorageTaskArgs{}, {})));
+        states.push_back(capture_origin(worker, CallArgumentSnapshot(ChipStorageTaskArgs{})));
         references.push_back(origin_ref(states.back()));
         int started = 0;
         try {
@@ -3060,7 +3083,7 @@ TEST(ChipRunLaneTest, AclModelNoticeHoldsAllOriginalRunsUntilTheSharedCallback) 
     bind_acl_notice_transport(*worker, transport);
     std::vector<std::shared_ptr<NativeSubmissionState>> states;
     for (int i = 0; i < 3; ++i) {
-        auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+        auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
         int started = 0;
         state->register_model_destroy_notice(started, states.empty() ? nullptr : states.front().get());
         EXPECT_EQ(started, 1);
@@ -3105,7 +3128,7 @@ TEST(ChipRunLaneTest, DestroyedModelCannotStartItsFirstRun) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
     bind_acl_notice_transport(*worker, transport);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     int started = 0;
     state->register_model_destroy_notice(started);
     ASSERT_EQ(transport.registrations.size(), 1u);
@@ -3127,10 +3150,10 @@ TEST(ChipRunLaneTest, AclModelHandleReuseRequiresTheEarlierDestroyNotice) {
     prime_capture_worker(*worker);
     bind_acl_notice_transport(*worker, transport);
     int started = 0;
-    auto first = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto first = capture_origin(worker, CallArgumentSnapshot(device_args()));
     first->register_model_destroy_notice(started);
     first->submit();
-    auto uncertain = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto uncertain = capture_origin(worker, CallArgumentSnapshot(device_args()));
     EXPECT_THROW(uncertain->register_model_destroy_notice(started), RunPreparationRefused);
     EXPECT_EQ(started, 1);
     uncertain->release_model_resources();
@@ -3138,7 +3161,7 @@ TEST(ChipRunLaneTest, AclModelHandleReuseRequiresTheEarlierDestroyNotice) {
     ASSERT_EQ(transport.registrations.size(), 1u);
 
     transport.registrations.front().notify();
-    auto successor = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto successor = capture_origin(worker, CallArgumentSnapshot(device_args()));
     successor->register_model_destroy_notice(started);
     successor->submit();
     ASSERT_EQ(transport.registrations.size(), 2u);
@@ -3161,17 +3184,17 @@ TEST(ChipRunLaneTest, AclModelAnchorAndSubmitRefuseAnotherActiveModel) {
     prime_capture_worker(*worker);
     bind_acl_notice_transport(*worker, transport);
     int started = 0;
-    auto first = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto first = capture_origin(worker, CallArgumentSnapshot(device_args()));
     first->register_model_destroy_notice(started);
     auto wrong_stream = worker->prepare_chip_submission(
-        1, CallArgumentSnapshot(device_args(), {}), CallConfig{}, reinterpret_cast<void *>(2)
+        1, CallArgumentSnapshot(device_args()), CallConfig{}, reinterpret_cast<void *>(2)
     );
     EXPECT_THROW(wrong_stream->register_model_destroy_notice(started, first.get()), RunPreparationRefused);
     wrong_stream->release_model_resources();
     wrong_stream->retire();
 
     transport.active_model = &other_model;
-    auto wrong = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto wrong = capture_origin(worker, CallArgumentSnapshot(device_args()));
     EXPECT_THROW(wrong->register_model_destroy_notice(started, first.get()), RunPreparationRefused);
     wrong->release_model_resources();
     wrong->retire();
@@ -3194,7 +3217,7 @@ TEST(ChipRunLaneTest, AclModelRegistrationFailurePreservesTheCallbackCookie) {
         auto worker = std::make_shared<ChipWorker>();
         prime_capture_worker(*worker);
         bind_acl_notice_transport(*worker, transport);
-        auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+        auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
         int started = 0;
         EXPECT_THROW(state->register_model_destroy_notice(started), RunPreparationRefused);
         EXPECT_EQ(started, 1);
@@ -3210,7 +3233,7 @@ TEST(ChipRunLaneTest, AclModelRegistrationFailurePreservesTheCallbackCookie) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
     bind_acl_notice_transport(*worker, transport);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     int started = 0;
     state->register_model_destroy_notice(started);
     ASSERT_EQ(transport.registrations.size(), 2u);
@@ -3226,7 +3249,7 @@ TEST(ChipRunLaneTest, AclModelNoticeKeepsTheCheckedReleaseFailureRetryable) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
     bind_acl_notice_transport(*worker, transport);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     int started = 0;
     state->register_model_destroy_notice(started);
     state->submit();
@@ -3253,7 +3276,7 @@ TEST(ChipRunLaneTest, AclModelRetentionRefusesInactiveCaptureWithoutEmitting) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
     bind_acl_notice_transport(*worker, transport);
-    auto state = capture_origin(worker, CallArgumentSnapshot(device_args(), {}));
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     int started = 0;
     EXPECT_THROW(state->register_model_destroy_notice(started), RunPreparationRefused);
     EXPECT_EQ(started, 1);

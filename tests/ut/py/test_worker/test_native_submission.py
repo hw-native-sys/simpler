@@ -775,7 +775,9 @@ def test_host_writable_handoff_preserves_external_destination(prepared, directio
     try:
         args = TaskArgs()
         args.add_tensor(
-            Tensor(backing, shapes=(1,), dtype=DataType.INT32), TensorArgType.INOUT, transfer=TensorTransfer.NONE
+            Tensor(backing, shapes=(1,), dtype=DataType.INT32),
+            TensorArgType.OUTPUT_EXISTING if direction == "OUT" else TensorArgType.INOUT,
+            transfer=TensorTransfer.NONE,
         )
         ticket = chip.worker.prepare_submission(callable, args, caller_stream=123)
         native = pending[-1].values[1].tensor(0)

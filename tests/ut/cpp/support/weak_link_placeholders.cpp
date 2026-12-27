@@ -40,7 +40,7 @@ __attribute__((weak)) bool graph_recorder_stand_up_storage(GraphRecording &) { r
 // described below.
 extern "C" __attribute__((weak)) int bind_callable_to_runtime_impl(
     void * /* runtime */, const void * /* api */, const void * /* orch_args */, void * /* host_orch_func_ptr */,
-    const void * /* signature */, int /* sig_count */, const WorkerLayout * /* layout */
+    const WorkerLayout * /* layout */
 ) {
     return -1;
 }

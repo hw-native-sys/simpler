@@ -26,7 +26,12 @@ from enum import Enum, auto
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
-from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeLaunch, _DeviceLeaseReplyPending
+from _task_interface import (
+    _REMOTE_DEVICE_LEASE_RETRY,
+    _ChipRunCancelledBeforeLaunch,
+    _DeviceLeaseReplyPending,
+    _validate_call_direction,
+)
 
 from ._callable_args import borrow_arguments
 from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
@@ -93,6 +98,7 @@ from .global_comm_domain import (
 )
 from .mpi_direct_topology import supports_mpi_l2_host_none
 from .remote_l3_protocol import (
+    ACCESS_MODES,
     DIRECT_MPI_TRANSPORT_PROFILE,
     FEATURE_TASK_CANCEL,
     HELLO_FEATURE_L3_HOST_ARGS,
@@ -112,6 +118,7 @@ from .remote_l3_protocol import (
     MAX_TENSORS,
     OPEN_ADOPTED,
     OPEN_NOT_ADOPTED,
+    REMOTE_BUFFER_ACCESS_READ,
     STAGE_CHUNK_BYTES,
     CallableKind,
     ChipCallableBlobLocation,
@@ -135,12 +142,12 @@ from .remote_l3_protocol import (
     decode_control,
     decode_digest_callable_command,
     decode_export_buffer_request,
-    decode_host_inline_l3_args,
     decode_import_buffer_request,
     decode_register_callable_command,
     decode_release_import_request,
     decode_remote_chip_callable_payload,
     decode_task_payload,
+    decode_tensor_argument,
     encode_completion,
     encode_control_reply,
     encode_export_buffer_result,
@@ -149,12 +156,11 @@ from .remote_l3_protocol import (
     host_fd_key,
 )
 from .task_interface import (
-    ArgDirection,
     ChipCallable,
     RunPreparationRefused,
     TaskArgs,
-    TensorArgType,
     TensorTransfer,
+    _required_remote_access_for_tag,
     get_element_size,
 )
 from .worker import (
@@ -394,7 +400,7 @@ def _import_wire_buffer(request: ImportBufferRequest, shm: SharedMemoryAttachmen
         identity=remote_backing_identity(export_desc.owner_worker_id, export_desc.buffer_id, export_desc.generation),
         owner_worker_path_id=intern_worker_path(f"remote/{int(export_desc.owner_worker_id)}"),
         address_space=AddressSpace.HOST,
-        access=_ACCESS_MODES[request.requested_access_flags],
+        access=ACCESS_MODES[request.requested_access_flags],
         backend_kind=BackendKind.POSIX_SHM_WINDOW,
         nbytes=export_desc.nbytes,
         body=shm.name.encode("utf-8") + struct.pack("<Q", export_desc.offset),
@@ -621,6 +627,12 @@ class _ForwardHostPool:
         self.nbytes -= slot.nbytes
 
 
+def _private_stage_access(direction: int) -> AccessMode:
+    # The wire direction limits access to the caller's bytes. An output has no upload,
+    # but the callee can read its own results on a separate, private backing.
+    return AccessMode.READ if direction == REMOTE_BUFFER_ACCESS_READ else AccessMode.READWRITE
+
+
 class _HostStage:
     """One ordered MPI endpoint owns one temporary set until readback or abort."""
 
@@ -672,7 +684,7 @@ class _HostStage:
             ):
                 raise ValueError("invalid Host stage extent or direction")
             if self.pool is not None:
-                access = _ACCESS_MODES[direction]
+                access = _private_stage_access(direction)
                 buf, reused = self.pool.acquire(size, access)
             else:
                 buf = self.worker.create_buffer(size)
@@ -723,7 +735,7 @@ class _HostStage:
             raise ValueError("invalid Host stage readback")
         return ctypes.string_at(view.backing.base + offset, size)
 
-    def bind(self, args: RemoteTaskArgsWire, chip: ChipCallable | None = None) -> None:
+    def bind(self, args: RemoteTaskArgsWire) -> None:
         staged = {
             i: sc.desc for i, sc in enumerate(args.remote_desc) if sc.desc is not None and sc.desc.flags & HOST_STAGED
         }
@@ -737,49 +749,10 @@ class _HostStage:
             if desc.generation != self.token or desc.nbytes != v.size:
                 raise ValueError("stale or incomplete Host stage")
             tensor = args.tensors[index]
-            meta = decode_host_inline_l3_args(desc.flags & ~HOST_STAGED, tensor.buffer.address_space)
-            access = _host_access(tensor.buffer.access, desc.flags, meta, chip, index)
-            if v.direction != _ACCESS_BITS[access] or (v.direction & 1 and v.written != v.size):
+            tag, _ = decode_tensor_argument(desc, tensor.buffer)
+            if v.direction != _required_remote_access_for_tag(tag) or (v.direction & 1 and v.written != v.size):
                 raise ValueError("Host stage direction mismatch or incomplete upload")
-            v.backing.access = access
-
-
-_ACCESS_BITS = {AccessMode.READ: 1, AccessMode.WRITE: 2, AccessMode.READWRITE: 3}
-_ACCESS_MODES = {bits: mode for mode, bits in _ACCESS_BITS.items()}
-
-
-def _host_access(grant, flags, meta, chip: ChipCallable | None, index: int) -> AccessMode:
-    """Validate the declared grant and deliver only the access required by this task."""
-    tagged = None
-    if meta is not None:
-        tagged = {
-            TensorArgType.INPUT: AccessMode.READ,
-            TensorArgType.OUTPUT: AccessMode.WRITE,
-            TensorArgType.OUTPUT_EXISTING: AccessMode.WRITE,
-            TensorArgType.INOUT: AccessMode.READWRITE,
-            TensorArgType.NO_DEP: AccessMode.READWRITE,
-        }[meta[0]]
-    if chip is not None:
-        direction = chip.sig(index) if index < chip.sig_count else None
-        access = {
-            ArgDirection.IN: AccessMode.READ,
-            ArgDirection.OUT: AccessMode.WRITE,
-            ArgDirection.INOUT: AccessMode.READWRITE,
-        }.get(direction)
-        if access is None or (tagged is not None and tagged != access):
-            raise ValueError("Host direction disagrees with CHIP signature")
-    elif tagged is not None:
-        access = tagged
-    elif flags & HOST_STAGED:
-        raise ValueError("missing Host stage direction")
-    else:
-        # Untagged inline tensors carry their direction in the writeback flag.
-        access = AccessMode.READWRITE if flags & HOST_INLINE_WRITEBACK else AccessMode.READ
-    if grant not in (access, AccessMode.READWRITE) or bool(flags & HOST_INLINE_WRITEBACK) != (
-        access != AccessMode.READ
-    ):
-        raise ValueError("Host access grant or writeback disagrees with task direction")
-    return access
+            v.backing.access = _private_stage_access(v.direction)
 
 
 def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Host buffers have separate owners
@@ -812,11 +785,9 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
         raise ValueError("remote TASK descriptor count does not match tensor count")
     chip = None
     if stage is not None:
-        if chip_handle is not None and any(
-            sc.desc is not None and sc.desc.address_space == RemoteAddressSpace.HOST_INLINE for sc in args.remote_desc
-        ):
+        if chip_handle is not None and args.tensors:
             chip = stage.worker._resolve_handle(chip_handle, expected_namespace="LOCAL_CHIP").target  # noqa: SLF001
-        stage.bind(args, chip)
+        stage.bind(args)
     task_args = TaskArgs()
     inline_backings: list[Buffer] = []
     writeback_size = 0
@@ -834,29 +805,22 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
                 raise ValueError("remote TASK descriptor nbytes is smaller than the tensor view extent")
             if tensor.byte_offset + desc.nbytes > tensor.buffer.nbytes:
                 raise ValueError("remote TASK descriptor view range exceeds the wire backing")
-            l3_args = None
+            tag, transfer = decode_tensor_argument(desc, tensor.buffer)
+            if chip is not None:
+                _validate_call_direction(chip, index, tag)
             window_origin = 0
             if desc.address_space == RemoteAddressSpace.HOST_INLINE and desc.flags & HOST_FD:
                 if stage is None or not stage.local or desc.nbytes != view_extent:
                     raise ValueError("Host FD requires a same-host Direct MPI endpoint and a valid view")
-                l3_args = decode_host_inline_l3_args(desc.flags, tensor.buffer.address_space)
-                if (
-                    l3_args is None
-                    or (l3_args[1] == TensorTransfer.MAP and not allow_map)
-                    or (l3_args[1] == TensorTransfer.NONE and not (chip_host_none or forward_mapped_host))
+                if (transfer == TensorTransfer.MAP and not allow_map) or (
+                    transfer == TensorTransfer.NONE and not (chip_host_none or forward_mapped_host)
                 ):
                     raise ValueError("Host FD transfer is unavailable on this endpoint")
-                _host_access(tensor.buffer.access, desc.flags, l3_args, chip, index)
                 backing = stage.fd.resolve(tensor.buffer)
                 byte_offset = tensor.byte_offset
             elif desc.address_space == RemoteAddressSpace.HOST_INLINE:
-                l3_args = decode_host_inline_l3_args(desc.flags & ~HOST_STAGED, tensor.buffer.address_space)
-                if (
-                    l3_args is not None
-                    and not forward_mapped_host
-                    and not (chip_host_none and l3_args[1] == TensorTransfer.NONE)
-                ):
-                    raise ValueError("staged Host argument metadata requires a nested Direct MPI L3 or HBG L2")
+                if transfer == TensorTransfer.NONE and not (forward_mapped_host or chip_host_none):
+                    raise ValueError("HOST/NONE requires a nested Direct MPI L3 or HBG L2")
                 if desc.flags & HOST_STAGED:
                     if stage is None or not stage.used or view_extent != desc.nbytes:
                         raise ValueError("invalid Host stage binding")
@@ -867,7 +831,7 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
                     writeback_size += desc.nbytes * writeback
                     if writeback and (host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES):
                         raise ValueError("invalid Host writeback for remote TASK")
-                    access = _host_access(tensor.buffer.access, desc.flags, l3_args, chip, index)
+                    access = _private_stage_access(_required_remote_access_for_tag(tag))
                     backing, byte_offset = _materialize_inline_payload(
                         args, desc, mint_inline_buffer, access, stage.pool if stage is not None else None
                     )
@@ -884,16 +848,6 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
             byte_offset -= window_origin
             # Keep the registered descriptor until child submission can validate and pin the backing.
             view = backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
-            tag, transfer = l3_args or (TensorArgType.INPUT, None)
-            if desc.address_space == RemoteAddressSpace.REMOTE_WINDOW and backing.access == AccessMode.WRITE:
-                tag = TensorArgType.OUTPUT_EXISTING
-            if chip is not None and l3_args is None and desc.address_space == RemoteAddressSpace.HOST_INLINE:
-                # Untagged H2D copies use the CHIP signature validated during binding.
-                tag = {
-                    AccessMode.READ: TensorArgType.INPUT,
-                    AccessMode.WRITE: TensorArgType.OUTPUT_EXISTING,
-                    AccessMode.READWRITE: TensorArgType.INOUT,
-                }[backing.access]
             task_args.add_tensor(view, tag, transfer=transfer)
         for scalar in scalars:
             task_args.add_scalar(int(scalar))

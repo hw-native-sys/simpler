@@ -43,7 +43,7 @@ The view refers to the receiving process's storage,
 which may already contain a copy transferred by MPI.
 
 `TaskArgs.snapshot_for_replay()` copies tensor views, tags, transfer requests,
-and scalars into an independent builder for local `submit_next_level` or
+`no_dep` flags and scalars into an independent builder for local `submit_next_level` or
 `submit_next_level_group` calls. It returns `None` for explicit task dependencies,
 CCU bindings, `TensorTransfer.MAP`, remote sidecars, domain-context bindings,
 file-backed heap slices (`SHARED_FD_SLICE`) and Region-private `VMM_SHAREABLE` handles.
@@ -254,7 +254,7 @@ Each submission records the Buffer identities of its current arguments for
 the run and checks device allocation ownership and liveness on the selected
 worker. Tensor placement and transfer requests determine which host mapping
 and device reference checks apply. An argument with a remote descriptor
-cannot also supply a local storage reference, even with `NO_DEP`.
+cannot also supply a local storage reference, even with `no_dep=True`.
 
 Debug diagnoses conflicting writes within a task. Release leaves that
 obligation to the caller. Both builds use overlapping views across tasks to
@@ -283,7 +283,12 @@ views submitted through an import on another worker. See the
 | `OUTPUT` | — | ✓ |
 | `INOUT` | ✓ | ✓ |
 | `OUTPUT_EXISTING` | — | ✓ |
-| `NO_DEP` | — | — |
+| Any tag with `no_dep=True` | — | — |
+
+The flag is local to this submission. The [invocation tag](user/reference/python-api.md#tensor-argument-directions)
+still determines access checks and transfers, and travels to the callee.
+Provide explicit dependencies for conflicting uses of an untracked entry,
+including later consumers of its writes.
 
 `TaskArgs.add_dep(*handles)` retains producers. `add_dep_wait(*handles)`
 only orders execution. Both wait for success, propagate failure and
@@ -360,7 +365,7 @@ that visit, each with a different lifetime.
 | Record | Owner and use |
 | ------ | ------------- |
 | Buffer references | The Run retains each distinct allocation through release. Repeated uses still require a live grant for the current worker and descriptor. |
-| Read and write views | The builder queries only the current Run's writers. When none exist it can skip read records. It still registers writes including INOUT. `NO_DEP` skips dependency inference and keeps its authorization and resource checks. |
+| Read and write views | The builder queries only the current Run's writers. When none exist it can skip read records. It still registers writes including INOUT. `no_dep=True` skips lookup and publication for the column. Authorization and resource checks still apply. |
 | Admission ranges | The builder merges each backing's ranges and write intent. Device ranges include strides. Host ranges cover the backing. Once the Run has retired any tasks, a suffix cannot prove whole-Run independence. |
 
 The same checks apply to successive Groups in a long-lived callback and
@@ -693,19 +698,18 @@ covered writer remains relevant to the rest of its view.
 ### Semantics
 
 - **RAW (read-after-write)**. `INPUT` and `INOUT` collect overlapping writers.
-- **WAW (write-after-write)**. `OUTPUT` and `OUTPUT_EXISTING` register new
-  writers without waiting for former writers. Use `INOUT` or an explicit
-  dependency when the writes need ordering.
-- **WAR (write-after-read)** is not tracked directly. Read tasks don't
-  register in TensorMap; write tasks only look up current producer. If a
-  consumer reads `X` (recording fanin on producer P1) and then a later task
-  writes `X` (new producer P2 in TensorMap), there's no P1 → P2 edge. This is
-  correct: the reader only needs P1 to have completed, the new writer only
-  needs its own prior producer. Simultaneous read and write races are a user
-  bug, not a scheduler concern. When a workload genuinely needs the reader
-  ordered ahead of the overwrite, express it explicitly — see
-  [WAR anti-dependencies](war-anti-dependency.md) (issue #1306) for the
-  `add_dep` vs `INOUT` trade-off.
+- **WAW (write-after-write)**. An `INOUT` update depends on overlapping
+  writers because it needs the incoming value. `OUTPUT` and `OUTPUT_EXISTING`
+  only register the new writer. A pure overwrite still conflicts with live
+  writers of the same storage. Order it after those writers explicitly.
+- **WAR (write-after-read)**. TensorMap does not record pure readers.
+  Before writing an overlapping view, wait for all outstanding readers
+  with [manual dependencies](war-anti-dependency.md). This applies to
+  `INOUT` as well as pure outputs. For a producer P, reader R and overwrite W,
+  P → R alone leaves R and W free to race. Adding R → W orders all three.
+
+These rules apply within one Run. Across Runs the caller must ensure
+readiness and prevent conflicting use of borrowed storage.
 
 ### Retirement
 
@@ -789,27 +793,13 @@ releases the heap position. The ring reuses the slab in FIFO order.
 
 ### Tag semantics for write-after-write
 
-`infer_deps` mirrors L2 (`orchestrator.cpp` Step B): only `INPUT`
-and `INOUT` do a tensormap lookup. `OUTPUT` and `OUTPUT_EXISTING`
-are pure inserts — the latter is the way users signal "skip the
-lookup even though I'm writing a pre-existing buffer".
-
-| Tag | TensorMap lookup | TensorMap insert | Dep wired on prior owner |
-| --- | ---------------- | ---------------- | ------------------------ |
-| `INPUT` | ✓ | — | RaW |
-| `INOUT` | ✓ | ✓ | RaW + WaW |
-| `OUTPUT` | — | ✓ | **none** — pure overwrite |
-| `OUTPUT_EXISTING` | — | ✓ | **none** — pure overwrite, skips lookup |
-| `NO_DEP` | — | — | — |
-
-A task that writes into a buffer handed out by `orch.alloc()` and
-needs the alloc-slot to stay live while it writes must tag the
-tensor `INOUT`. `INOUT` is the only tag that pulls the creator in
-as a fanin producer, pinning the alloc-slot against reclamation.
-Tagging the same buffer `OUTPUT` / `OUTPUT_EXISTING` is a pure
-overwrite and leaves no lifetime link: if the caller needs the
-buffer to outlive the creator they must maintain that lifetime
-themselves.
+The [producer lookup rules](#finding-producers) apply to `orch.alloc()`
+as well. An `INOUT` update that needs the old value looks up the current
+producer and retains it. A pure overwrite skips this lookup, so its tag
+alone cannot keep the allocation slot alive. Keep the allocating scope
+live through those uses. For task-owned storage use a retaining `add_dep`
+edge when a producer handle is available. Use `add_dep_wait` only when
+the storage lifetime is already guaranteed.
 
 Ordinary submissions take a slot without allocating a HeapRing slab.
 Use `orch.alloc()` for an intermediate with scope-managed storage.

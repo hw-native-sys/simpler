@@ -15,20 +15,19 @@
 
 #include "common/entry_arg_limits.h"
 
-// Both argument arrays retain the caller's tensor indices. Only direction
-// decisions must survive a change to the registered callable before delivery.
+// Both argument arrays retain the caller's tensor indices through output delivery.
 // The run owns the accepted descriptors and the runtime owns the bound ones.
 struct HostTensorTransfers {
     const PlatformChipArgs *args{nullptr};
     std::bitset<EntryArgLimits::kMaxTensorArgs> inputs;
     std::bitset<EntryArgLimits::kMaxTensorArgs> outputs;
 
-    void bind(const PlatformChipArgs &accepted, const ArgDirection *signature, int count) {
+    void bind(const PlatformChipArgs &accepted) {
         *this = {};
         for (int i = 0; i < accepted.tensor_count(); ++i) {
             const auto &tensor = accepted.tensor(i);
             if (tensor.transfer != TensorTransfer::H2D || tensor.nbytes() == 0) continue;
-            const auto direction = signature && i < count ? signature[i] : ArgDirection::INOUT;
+            const auto direction = tensor.direction();
             args = &accepted;
             inputs[i] = direction != ArgDirection::OUT;
             outputs[i] = direction != ArgDirection::IN && tensor.buffer.addr != 0;

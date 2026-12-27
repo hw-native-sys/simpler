@@ -612,11 +612,11 @@ def test_remote_group_submit_keeps_all_slot_refs_after_native_commit_boundary_in
         (TensorArgType.OUTPUT, 1),
         (TensorArgType.INOUT, 1),
         (TensorArgType.INPUT, 2),
-        (TensorArgType.NO_DEP, 1),
-        (TensorArgType.NO_DEP, 2),
+        (TensorArgType.INOUT, 2),
     ],
 )
-def test_remote_callable_submit_rejects_tag_access_mismatch(tag, access_flags):
+@pytest.mark.parametrize("no_dep", [False, True])
+def test_remote_callable_submit_rejects_tag_access_mismatch(tag, access_flags, no_dep):
     class FakeCOrchestrator:
         def submit_next_level(self, *args):
             self.submit_next_level_args = args
@@ -639,7 +639,7 @@ def test_remote_callable_submit_rejects_tag_access_mismatch(tag, access_flags):
         )
         worker._bind_remote_buffer(remote_buf)
         args = TaskArgs()
-        args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8), tag)
+        args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8), tag, no_dep=no_dep)
 
         with pytest.raises(ValueError, match="remote tensor .* access"):
             orch.submit_next_level(handle, args, worker=worker_id)
@@ -654,10 +654,10 @@ def test_remote_callable_submit_rejects_tag_access_mismatch(tag, access_flags):
         TensorArgType.OUTPUT,
         TensorArgType.OUTPUT_EXISTING,
         TensorArgType.INOUT,
-        TensorArgType.NO_DEP,
     ],
 )
-def test_remote_callable_submit_accepts_readwrite_handle_for_all_tags(tag):
+@pytest.mark.parametrize("no_dep", [False, True])
+def test_remote_callable_submit_accepts_readwrite_handle_for_all_tags(tag, no_dep):
     class FakeCOrchestrator:
         def submit_next_level(self, *args):
             self.submit_next_level_args = args
@@ -681,7 +681,7 @@ def test_remote_callable_submit_accepts_readwrite_handle_for_all_tags(tag):
         )
         worker._bind_remote_buffer(remote_buf)
         args = TaskArgs()
-        args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8), tag)
+        args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8), tag, no_dep=no_dep)
 
         orch.submit_next_level(handle, args, worker=worker_id)
 

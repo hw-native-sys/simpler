@@ -541,12 +541,12 @@ Tensor resource_tensor(uint64_t buffer_id, uint64_t offset = 0, uint32_t stride 
 
 EarlyLaunchHarness::Run sealed_tensor_run(
     EarlyLaunchHarness &h, const Tensor &tensor, TensorArgType tag, uint64_t domain, int32_t rank = 0,
-    bool complete = true
+    bool complete = true, bool no_dep = false
 ) {
     EarlyLaunchHarness::Run run;
     run.id = h.orch.begin_run();
     TaskArgs args;
-    args.add_tensor(tensor, tag);
+    args.add_tensor(tensor, tag, no_dep);
     run.task = h.orch.submit_next_level(CallableIdentity{}, args, CallConfig{}, rank);
     h.orch.seal_run_resources(run.id, {domain}, complete);
     h.orch.close_run_submission(run.id);
@@ -604,9 +604,29 @@ TEST(EarlyLaunchAdmission, HostViewsAndNoDepWritesRemainConservative) {
     tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::POSIX_SHM);
     const auto first = sealed_tensor_run(h, tensor, TensorArgType::INPUT, 71);
     tensor.byte_offset = 8;
-    const auto second = sealed_tensor_run(h, tensor, TensorArgType::NO_DEP, 72);
+    const auto second = sealed_tensor_run(h, tensor, TensorArgType::INOUT, 72, 0, true, /*no_dep=*/true);
     h.accept(first);
     EXPECT_FALSE(h.orch.run_activation_authorized(second.id));
+}
+
+TEST(EarlyLaunchAdmission, NoDepDeviceAliasWritesUseOwnerCoordinates) {
+    for (uint64_t origin : {8u, 16u}) {
+        EarlyLaunchHarness h(2);
+        h.orch.set_comm_execution_fence(71, true);
+        const auto owner = resource_tensor(101, 8);
+        const auto first = sealed_tensor_run(h, owner, TensorArgType::INPUT, 71);
+        auto alias = resource_tensor(102);
+        alias.buffer.nbytes = 16;
+        TaskArgs args;
+        args.add_tensor(alias, TensorArgType::OUTPUT_EXISTING, /*no_dep=*/true);
+        args.set_storage_reference(0, owner.buffer.identity, 0, origin, owner.buffer.nbytes);
+        const auto second = h.orch.begin_run();
+        h.orch.submit_next_level(CallableIdentity{}, args, CallConfig{}, 0);
+        h.orch.seal_run_resources(second, {72}, true);
+        h.orch.close_run_submission(second);
+        h.accept(first);
+        EXPECT_EQ(h.orch.run_activation_authorized(second), origin == 16);
+    }
 }
 
 TEST(EarlyLaunchAdmission, UnsealedOrExplicitlyIncompletePredecessorRemainsFenced) {
