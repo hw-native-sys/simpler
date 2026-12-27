@@ -16,7 +16,7 @@ from typing import Any
 
 from .containment import _HOST_IDENTITY_FIELDS as DISPATCH_FIELDS
 from .host_correlation import correlate_host_steps
-from .host_execution import CHIP_CLOCK_FIELDS, CLOCK_SAMPLE, CORE_WALL, chip_execution_events
+from .host_execution import CHIP_CLOCK_FIELDS, CLOCK_SAMPLE, chip_execution_events
 from .host_flows import add_host_flows
 from .host_views import organize_host_trace
 from .strace_timing import (
@@ -298,10 +298,10 @@ def build_host_trace(
     )
     if runtime is not None:
         metadata["runtime"] = runtime
-    aligned_cores = set()
+    aligned_device_spans = set()
     if timed:
         chip_events, chip = chip_execution_events(spans, timed, origin_ns=origin)
-        aligned_cores = {(e["pid"], e["args"]["host_invocation"]) for e in chip_events if e["name"] == CORE_WALL}
+        aligned_device_spans = {(e["pid"], e["args"]["host_invocation"], e["name"]) for e in chip_events}
         events.extend(chip_events)
         metadata["chip_execution"] = chip
     trace = organize_host_trace(
@@ -326,8 +326,7 @@ def build_host_trace(
         for s in spans
         if s.is_device
         and (not filtered or (s.pid, s.inv) in selected)
-        and not ((s.pid, s.inv) in timed and s.name in _TIMING)
-        and not ((s.pid, s.inv) in aligned_cores and s.name == CORE_WALL)
+        and (s.pid, s.inv, s.name) not in aligned_device_spans
     ]
     return add_host_flows(trace)
 

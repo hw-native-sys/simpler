@@ -58,6 +58,7 @@ enum class AicpuPhase : uint32_t {
     // entries appended (not reordered) so existing slot indices stay stable.
     ConfigValidate,  // config_func() + arg-count validate
     SmReset,         // SM/ring reset + finalize + bind, up to releasing the schedulers
+    Executor,        // onboard aicpu_execute() call per selected role, enclosing the runtime phases
     Count,
 };
 

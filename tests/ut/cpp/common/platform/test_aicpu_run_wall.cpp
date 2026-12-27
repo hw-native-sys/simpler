@@ -17,9 +17,16 @@
 #include "aicpu/device_phase_aicpu.h"
 
 namespace {
+thread_local uint64_t cycle;
+}  // namespace
+
+uint64_t get_sys_cnt_aicpu() { return cycle; }
+
+namespace {
 
 constexpr int kThreads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
 constexpr int kWall = static_cast<int>(AicpuPhase::RunWall);
+constexpr int kExecutor = static_cast<int>(AicpuPhase::Executor);
 constexpr int kSched = static_cast<int>(AicpuPhase::SchedWindow);
 
 TEST(AicpuRunWall, FilteredCallbacksSupplyBothExtremesAfterIdentityRelease) {
@@ -29,9 +36,9 @@ TEST(AicpuRunWall, FilteredCallbacksSupplyBothExtremesAfterIdentityRelease) {
     set_platform_phase_base(base);
     std::atomic<int> filtered{0};
     auto enter = [&] {
-        const int32_t cpu = 0;
+        const int32_t cpus[] = {0, 1};
         const auto gate = platform_aicpu_entry_gate_filter(
-            &cpu, 1, 3,
+            cpus, 2, 4,
             {[](void *) -> int32_t {
                  return 0;
              },
@@ -40,8 +47,15 @@ TEST(AicpuRunWall, FilteredCallbacksSupplyBothExtremesAfterIdentityRelease) {
         EXPECT_EQ(gate.status, 0);
         AicpuPhaseRecord wall{150, 250};
         if (gate.execute) {
-            EXPECT_EQ(platform_aicpu_affinity_thread_idx(), 0);
-            aicpu_phase_set_window(AicpuPhase::SchedWindow, 175, 225);
+            // Different roles supply the earliest start and latest end.
+            const int32_t role = platform_aicpu_affinity_thread_idx();
+            cycle = role == 0 ? 170 : 160;
+            const int rc = aicpu_time_executor(base, role, [role] {
+                if (role == 0) aicpu_phase_set_window(AicpuPhase::SchedWindow, 175, 225);
+                cycle = role == 0 ? 240 : 230;
+                return role == 0 ? 0 : -7;
+            });
+            EXPECT_EQ(rc, role == 0 ? 0 : -7);
         } else {
             wall = filtered.fetch_add(1) == 0 ? AicpuPhaseRecord{100, 180} : AicpuPhaseRecord{130, 300};
         }
@@ -51,15 +65,24 @@ TEST(AicpuRunWall, FilteredCallbacksSupplyBothExtremesAfterIdentityRelease) {
     };
     std::thread first(enter);
     std::thread second(enter);
+    std::thread third(enter);
     enter();
     first.join();
     second.join();
+    third.join();
     set_platform_phase_base(0);
     ASSERT_EQ(filtered.load(), 2);
+    EXPECT_EQ(buffer.phases[kExecutor].start_cycle, 170u);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + kExecutor].end_cycle, 230u);
+    for (int i = 2; i < kThreads; ++i) {
+        EXPECT_EQ(buffer.phases[i * NUM_AICPU_PHASES + kExecutor].start_cycle, kPhaseUnset);
+    }
     uint64_t start[NUM_AICPU_PHASES]{}, span[NUM_AICPU_PHASES]{};
     reduce_aicpu_phase_windows(buffer.phases, kThreads, start, span);
     EXPECT_EQ(start[kWall], 100u);
     EXPECT_EQ(span[kWall], 200u);
+    EXPECT_EQ(start[kExecutor], 160u);
+    EXPECT_EQ(span[kExecutor], 80u);
     EXPECT_EQ(start[kSched], 175u);
     EXPECT_EQ(span[kSched], 50u);
 }

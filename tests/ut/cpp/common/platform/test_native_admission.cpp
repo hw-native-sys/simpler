@@ -2533,9 +2533,14 @@ TEST_F(NativeAdmissionTest, ProgramTimingUsesTheAicpuBoundaryEvenWithoutHostOutp
     ASSERT_NE(image, nullptr);
     reset_device_phase_buffer(image, runner.threads);
     constexpr auto wall = static_cast<int>(AicpuPhase::RunWall);
+    constexpr auto executor = static_cast<int>(AicpuPhase::Executor);
     constexpr auto preamble = static_cast<int>(AicpuPhase::Preamble);
     image->phases[wall] = {300, 1700};
-    image->phases[NUM_AICPU_PHASES + wall] = {100, 400};
+    image->phases[NUM_AICPU_PHASES + wall] = {100, 1200};
+    // Callback and role indices are independent. Different execution roles
+    // supply the first call and the last return.
+    image->phases[executor] = {350, 1400};
+    image->phases[NUM_AICPU_PHASES + executor] = {300, 950};
     image->phases[preamble] = {400, 700};
     image->header.aicore_work = {500, 1500};
     image->header.task_timing_tail_used = 1;
@@ -2555,12 +2560,45 @@ TEST_F(NativeAdmissionTest, ProgramTimingUsesTheAicpuBoundaryEvenWithoutHostOutp
     EXPECT_EQ(runner.timing.aicore_end_cycle, 1500u);
     EXPECT_EQ(runner.timing.run_wall_start_cycles, 100u);
     EXPECT_EQ(runner.timing.run_wall_end_cycles, 1700u);
+    EXPECT_EQ(runner.timing.entry_ns, static_cast<uint64_t>(cycles_to_us(200) * 1000.0));
+    EXPECT_EQ(runner.timing.wall_ns - runner.timing.exit_ns, static_cast<uint64_t>(cycles_to_us(1300) * 1000.0));
     EXPECT_GT(runner.timing.phase_start_ns[preamble], 0u);
     EXPECT_EQ(runner.timing.phase_start_ns[preamble], runner.timing.phase_ns[preamble]);
     EXPECT_GT(runner.timing.task_slot_dispatch_ns[3], runner.timing.phase_start_ns[preamble]);
     EXPECT_GT(runner.timing.task_slot_finish_ns[3], 0u);
     EXPECT_EQ(control().d2h_calls, 0u);
     EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, RunWallEdgesRequireContainedExecutorTicksAndResetOnReuse) {
+    TimedRunner runner;
+    runner.use_input_argument();
+    struct Window {
+        AicpuPhaseRecord executor;
+        bool entry;
+        bool exit;
+    };
+    const Window windows[] = {
+        {{100, 700}, false, true},        {{200, 900}, true, false}, {{100, 900}, false, false},
+        {{200, 0}, false, false},         {{50, 700}, false, false}, {{200, 950}, false, false},
+        {{kPhaseUnset, 0}, false, false},
+    };
+    int run_id = 10;
+    for (const auto &window : windows) {
+        SCOPED_TRACE(run_id);
+        Attempt run(runner, 0, run_id++);
+        ASSERT_EQ(run.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+        ASSERT_NE(runner.image, nullptr);
+        reset_device_phase_buffer(runner.image, runner.threads);
+        runner.image->phases[static_cast<int>(AicpuPhase::RunWall)] = {100, 900};
+        runner.image->phases[static_cast<int>(AicpuPhase::Executor)] = window.executor;
+        ASSERT_EQ(simpler_poll_run(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        EXPECT_GT(runner.timing.wall_ns, 0u);
+        EXPECT_EQ(runner.timing.entry_ns > 0, window.entry);
+        EXPECT_EQ(runner.timing.exit_ns > 0, window.exit);
+        EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    }
 }
 
 TEST_F(NativeAdmissionTest, ProgramTimingKeepsHostOutputSeparateAndRejectsStaleRecords) {

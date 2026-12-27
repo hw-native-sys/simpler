@@ -62,6 +62,18 @@ inline void aicpu_record_run_wall(uint64_t base, int32_t callback_index, uint64_
     if (records != nullptr) records[static_cast<int>(AicpuPhase::RunWall)] = {start_cycle, end_cycle};
 }
 
+// Only selected callbacks enter the executor. Resolve the role's slot while
+// its identity is bound and keep both timestamps inside the callback's RunWall.
+template <typename Execute>
+inline int aicpu_time_executor(uint64_t base, int32_t role, Execute execute) {
+    AicpuPhaseRecord *records = aicpu_phase_records(base, role);
+    if (records == nullptr) return execute();
+    const uint64_t start = get_sys_cnt_aicpu();
+    const int rc = execute();
+    records[static_cast<int>(AicpuPhase::Executor)] = {start, get_sys_cnt_aicpu()};
+    return rc;
+}
+
 /** This thread's phase records, resolved from the published base + affinity idx. */
 inline AicpuPhaseRecord *aicpu_phase_self_records() {
     return aicpu_phase_records(get_platform_phase_base(), platform_aicpu_affinity_thread_idx());

@@ -121,14 +121,17 @@ static bool valid_launch_image(const Descriptor &desc, const RuntimeLaunchView &
     return true;
 }
 
-static int execute_platform_task(Runtime *runtime, const PlatformEntryArgs &entry_args) {
+static int execute_platform_task(Runtime *runtime, const PlatformEntryArgs &entry_args, uint64_t wall_base) {
     // This thread's own view of the launch package, published under its gate
     // survivor index so no other thread writes the slot and no other thread's
     // arguments are borrowed. Base and offset stay separate: the runtime forms
     // the payload address only after checking both against its descriptor.
-    set_platform_entry_args(platform_aicpu_affinity_thread_idx(), entry_args);
+    const int32_t role = platform_aicpu_affinity_thread_idx();
+    set_platform_entry_args(role, entry_args);
 
-    int rc = aicpu_execute(runtime);
+    const int rc = aicpu_time_executor(wall_base, role, [runtime] {
+        return aicpu_execute(runtime);
+    });
     if (rc != 0) {
         LOG_ERROR("simpler_aicpu_exec: aicpu_execute failed with rc=%d", rc);
     }
@@ -197,8 +200,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
     );
     const int status = invocation.complete(
         entry,
-        [runtime, &runtime_view] {
-            return execute_platform_task(runtime, runtime_view.entry_args());
+        [runtime, &runtime_view, wall_base] {
+            return execute_platform_task(runtime, runtime_view.entry_args(), wall_base);
         },
         [runtime, args] {
             (void)abort_aicore_startup(runtime, args->regs);

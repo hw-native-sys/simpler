@@ -40,6 +40,7 @@ extern "C" int aicpu_execute(Runtime *) {
     ++calls;
     aicpu_arm_success_flag(&published);
     EXPECT_TRUE(aicpu_accept_runtime_terminal({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0));
+    cycle = 250;
     return 0;
 }
 namespace {
@@ -91,4 +92,8 @@ TEST(EntryCacheProjection, RunWallIncludesResetAndCompletionAfterIdentityRelease
     const auto &wall = buffer.phases[static_cast<int>(AicpuPhase::RunWall)];
     EXPECT_EQ(wall.start_cycle, 100u);
     EXPECT_EQ(wall.end_cycle, 300u);
+    const auto &executor = buffer.phases[static_cast<int>(AicpuPhase::Executor)];
+    EXPECT_EQ(executor.start_cycle, 200u);
+    EXPECT_EQ(executor.end_cycle, 250u);
+    EXPECT_EQ(clock_reads, 4);
 }

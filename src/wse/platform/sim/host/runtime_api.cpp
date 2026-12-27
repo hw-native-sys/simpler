@@ -737,10 +737,10 @@ static void emit_device_phase_markers(WseHostRunner *runner) {
         {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},
         {AicpuPhase::SchedWindow, "chip.run.runner_run.device_wall.sched"},
     };
-    // RunWall is emitted above as device_wall; every other phase is in the table.
+    // RunWall is emitted above. Only onboard callbacks record Executor.
     static_assert(
-        sizeof(kPhases) / sizeof(kPhases[0]) == NUM_AICPU_PHASES - 1,
-        "kPhases[] must list every AicpuPhase except RunWall — add the new phase here"
+        sizeof(kPhases) / sizeof(kPhases[0]) == NUM_AICPU_PHASES - 2,
+        "kPhases[] must list every AicpuPhase except RunWall and Executor"
     );
     for (const auto &p : kPhases) {
         const uint64_t ns = runner->last_device_phase_ns(p.phase);
