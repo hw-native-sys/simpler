@@ -186,6 +186,8 @@ inline Host staging. The parent Scheduler copies readable views at dispatch, onc
 their dependencies are ready. Views of the same backing share staged bytes,
 including overlapping imports and ordinary views of the owner allocation.
 Each mapping keeps its own access grant and window-relative offsets.
+The parent rejects overlapping `INPUT` and writable bytes for each CPU
+SubWorker task before submission, including across imports of one allocation.
 On success, the completion carries writable
 views back to the parent, which applies them before releasing dependent tasks.
 A failed task returns an error without Host writes. The staged arena and the

@@ -475,6 +475,84 @@ tasks rendezvous with each other, a spurious edge holds back the dispatch that
 would release the other, and the run deadlocks. That is why the disjointness
 above is answered precisely rather than conservatively.
 
+## Reading and writing Host elements in orchestration
+
+An L3 or higher callback can read one ready Host element or write one
+element by its logical coordinates. The Worker resolves the live backing
+for the current callback and reuses its mappings. Neither operation exports
+a view, copies the whole tensor or transfers data from a device.
+
+```python
+def graph(orch, args, cfg):
+    counts = args.tensor(0)  # ready INT32 INPUT
+    blocks = args.tensor(1)  # INT32 OUTPUT of length nranks
+    for rank in range(blocks.shapes[0]):
+        count = orch.get_tensor_data(counts, (rank,))
+        orch.set_tensor_data(blocks, (rank,), (count + 127) // 128)
+    # The callback can now read blocks or pass it to a child as INPUT.
+```
+
+Use one integer per axis in a tuple, including the trailing comma for
+a vector. Negative indices count from the end of their axes. A slice
+retains its byte offset and element strides, so `matrix[row]` at
+`(column,)` addresses the same element as `matrix` at `(row, column)`.
+
+Both methods support signed and unsigned 8-, 16-, 32- and 64-bit integers
+and `FLOAT32`. Reads return a Python `int` or `float`. Integer writes require
+an integer and never wrap. `FLOAT32` accepts an `int` or `float` and rounds
+to single precision. Booleans are invalid as indices and values.
+Invalid argument types raise `TypeError`, a wrong index count or an
+out-of-bounds index raises `IndexError`, and a value outside the numeric
+range raises `OverflowError`. An unsupported dtype, a Device tensor,
+expired storage or insufficient access raises `ValueError`. Access outside
+the owning Worker's callback thread raises `RuntimeError`.
+
+The Buffer grant and the caller's directions both apply. Reading requires
+`READ` or `READWRITE`, and writing requires `WRITE` or `READWRITE`.
+For Host storage passed in `TaskArgs`, the caller's declarations are fixed
+at callback entry. An element, a complete `orch.host_view`, a managed copy
+range or a forwarded child view must fit a declaration for that window.
+Writes require a writable declaration. A strided declaration covers only
+the bytes of its elements. A dense alias cannot fill in the gaps. When
+the runtime cannot prove coverage or disjointness for an interleaved
+layout within its bitmap budget (8,388,608 bits per mask), it raises
+`ValueError`. Regular slices can cover much larger spans without a mask.
+
+`worker.make_tensor_arg` preserves the storage identity and offset of a
+slice of the Worker's `Buffer.host_view()` or a recognized external alias,
+including a Torch tensor exported through NumPy and a memoryview. The
+requested span, including stride gaps, must fit the supplied view. Register
+external storage once and derive views from it. The Worker rejects ambiguous
+overlapping registrations it can identify, including separate mappings of
+overlapping bytes of a shared file on Linux. Callers must retain the storage
+and avoid independent registrations of aliases with unknown provenance.
+Keep the array that owns a NumPy column alive. A temporary contiguous
+column can go out of scope after registration, including for a Fortran-order
+array. For a resizable buffer such as `bytearray`, wait for every use to
+complete before resizing. After resizing, call `make_tensor_arg` again and
+replace the old tensor in any reusable `TaskArgs`.
+
+Forward shared storage explicitly through each level. Code that uses a
+raw pointer, an external tensor or a SubWorker's underlying mapping must
+observe the same byte limits itself.
+
+`INOUT` can depend on the original contents. `OUTPUT` and `OUTPUT_EXISTING` must
+produce the declared results independently of old contents. A callee can
+read its own results or forward them as child inputs as soon as it produces
+them on a readable backing.
+The runtime does not track which elements have been initialized.
+
+These operations add no DAG edge and perform no wait. Before reading an
+asynchronous result in the callback, wait for its producer to succeed with
+`TaskCompletion.wait()`. Before a direct overwrite, wait for every
+conflicting reader and writer. For a later task overwriting an earlier
+reader's input, use `task_args.add_dep(reader_handle)` to order the write.
+Keep local temporaries within their allocating scope. A completed write
+is visible to later submissions from the callback. With
+[Direct MPI](direct-mpi/buffers.md) the
+callback operates on the local window or staging buffer. Successful task
+completion includes any required writeback to the caller.
+
 ## Reading Host input metadata in orchestration
 
 An L3 or higher callback can read a ready Host input to choose task arguments.
@@ -635,7 +713,15 @@ Every submitted argument list must satisfy the following conditions.
   needs READWRITE. Python checks the grant in `add_tensor`. Changing a tag or replacing a view forces a
   new check at submit. A child writing through a read-only copy-on-write
   backing would otherwise silently lose its writes.
-- **Write overlap within one task.** Each `OUTPUT`, `OUTPUT_EXISTING` or
+- **Host inputs in L3+ callbacks and CPU SubWorker tasks.** No byte of
+  an `INPUT` may be written by this call or its descendants. Binding rejects
+  an `INPUT` overlapping an `OUTPUT`, `OUTPUT_EXISTING` or `INOUT` in either
+  argument order, before the callback runs or the child task is published.
+  This applies in both builds, including with `no_dep=True`. Disjoint even
+  and odd elements can share a backing. For an in-place update that uses
+  old values, declare the updated elements as `INOUT` and exclude them
+  from any `INPUT`. Each Group member must satisfy the rule separately.
+- **Other write overlap within one task.** Each `OUTPUT`, `OUTPUT_EXISTING` or
   `INOUT` must be disjoint from every later argument on the same backing,
   including `INPUT`. A read-only H2D input may overlap a
   HOST/NONE writer because staging snapshots it before host orchestration.
@@ -649,8 +735,9 @@ Every submitted argument list must satisfy the following conditions.
 
 The host binding's build type controls repeated validation. In Release
 (`NDEBUG` defined), chip submissions still reject overlapping HOST/NONE
-views with a writer before snapshots detach the input addresses. For other
-within-task overlaps, L3 trusts the caller to satisfy the rule. Violations
+views with a writer before snapshots detach the input addresses. Outside
+this check and the Host input rule above, L3 trusts the caller to satisfy
+the within-task overlap rule. Violations
 can silently corrupt results. L3 reuses the
 grant and transfer checks from construction for unchanged arguments. It
 rechecks invalidated grants and transfers even when overlap diagnostics

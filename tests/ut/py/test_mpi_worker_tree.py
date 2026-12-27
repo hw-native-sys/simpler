@@ -291,6 +291,8 @@ def test_post_join_startup_rollback(tmp_path, require_mpi, role, fault):
     result = subprocess.run(
         [sys.executable, "-c", script],
         env={**os.environ, "SIMPLER_STARTUP_ARTIFACT_CACHE": str(tmp_path / "cache")},
+        # Keep process-group cleanup of the failed MPI world away from pytest.
+        start_new_session=True,
         capture_output=True,
         text=True,
         timeout=90,

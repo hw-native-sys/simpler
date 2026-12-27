@@ -51,6 +51,7 @@ import itertools
 import json
 import logging
 import math
+import mmap
 import operator
 import os
 import re
@@ -163,6 +164,7 @@ from .buffer import (
     host_ptr_nbytes,
     mint_owner_instance_id,
     re_export,
+    remote_backing_identity,
     select_adapter,
     wrap_device_malloc,
     wrap_fork_inherited,
@@ -803,6 +805,13 @@ _CLOSE_CANCEL_UNWIND_TIMEOUT_S = 60.0
 # terminal state and notifying), a parked waiter re-observes that state within
 # this interval instead of blocking forever.
 _RUN_HANDLE_WAIT_RECHECK_S = 1.0
+
+
+def _strided_byte_span(shapes: Sequence[int], strides: Sequence[int], itemsize: int) -> int:
+    """Bytes from the first element through the last, including stride gaps."""
+    if 0 in shapes:
+        return 0
+    return itemsize * (1 + sum((size - 1) * stride for size, stride in zip(shapes, strides)))
 
 
 def _copy_span_base(base: int, offset: int) -> int:
@@ -5763,7 +5772,7 @@ class _RunResources:
     # releasing, so a Buffer never goes away while a dispatched task still names it.
     touched_identities: _RunBufferUses = field(default_factory=_RunBufferUses)
     callable_handle_ids: set[int] = field(default_factory=set)
-    # Native MPI staging and writeback use these local mappings until fence or tree teardown.
+    # MPI staging and resizable Host exports stay pinned until fence or tree teardown.
     mpi_host_views: dict[CanonicalIdentity, memoryview] = field(default_factory=dict)
     retained_host_run_id: int | None = None
     # True once the owning run's fence has claimed the domains above. A release
@@ -7168,6 +7177,7 @@ class Worker:
         # make_tensor_arg memo: a Host tensor's storage base -> its handle, so every ref
         # over the same storage shares one canonical identity (dependencies key on it). Worker-scoped.
         self._fork_tensor_handles: dict[int, Buffer] = {}
+        self._fork_builtins: weakref.WeakValueDictionary[CanonicalIdentity, Buffer] = weakref.WeakValueDictionary()
         # L2 leaf only: the in-process consumer import cache. An L2 Worker materializes its own tensor
         # args itself (no forked child, no mailbox), resolving each ref's descriptor to a local base
         # map-once — the chip-child path minus the mailbox hop. Lazily created on first L2 run.
@@ -7722,6 +7732,16 @@ class Worker:
                     self._publish_pending_remote_buffer_free(handle)
                     self._flush_pending_remote_frees()
 
+    def _check_host_copy(self, handle: Buffer | RemoteBufferHandle, offset: int, size: int, *, write: bool) -> None:
+        frame = _callback_frame_for(self)
+        if frame is None:
+            return
+        if isinstance(handle, RemoteBufferHandle):
+            owner = remote_backing_identity(handle._owner_slot, handle._buffer_id, handle._generation)
+            frame.host.require_remote_copy(owner, offset, size, write=write)
+        else:
+            frame.host.require(handle.to_descriptor(), write=write, span=(offset, size))
+
     def remote_copy_to(self, handle: RemoteBufferHandle, host_ptr: Any, nbytes: int, *, offset: int = 0) -> None:
         """Copy ``nbytes`` from host memory into an owner remote buffer.
 
@@ -7738,6 +7758,7 @@ class Worker:
                 raise ValueError("Worker.remote_copy_to size and offset must be non-negative")
             if start + size > handle.nbytes:
                 raise ValueError("Worker.remote_copy_to range exceeds RemoteBufferHandle.nbytes")
+            self._check_host_copy(handle, start, size, write=True)
             assert self._worker is not None
             self._worker.remote_copy_to(
                 handle._worker_slot,
@@ -7765,6 +7786,7 @@ class Worker:
                 raise ValueError("Worker.remote_copy_from size and offset must be non-negative")
             if start + size > handle.nbytes:
                 raise ValueError("Worker.remote_copy_from range exceeds RemoteBufferHandle.nbytes")
+            self._check_host_copy(handle, start, size, write=False)
             assert self._worker is not None
             self._worker.remote_copy_from(
                 self._host_ptr_value(host_ptr),
@@ -14179,8 +14201,7 @@ class Worker:
     @staticmethod
     def _fixed_view_span(view) -> int:
         """Byte span protected by a view, including gaps between strided elements."""
-        elements = 1 + sum((size - 1) * stride for size, stride in zip(view.shapes, view.strides))
-        return int(get_element_size(view.dtype)) * elements
+        return _strided_byte_span(view.shapes, view.strides, int(get_element_size(view.dtype)))
 
     def _bind_fixed_storage_references(self, args, *, window_ranges=None):
         """Attach validated source geometry without changing any operand handle.
@@ -14325,6 +14346,11 @@ class Worker:
             self._use_domains(domains)
         if resources is None:
             return
+        if self._fork_builtins:
+            with self._registry_lock:
+                for identity, handle in self._fork_builtins.items():
+                    if identity in identities:
+                        self._pin_fork_storage_locked(handle, resources)
         if ccu_domains:
             resources.ccu_domains.update(ccu_domains)
         if isinstance(identities, _RunBufferUses):
@@ -15716,6 +15742,7 @@ class Worker:
         if self.level != 2:
             self._check_chip_worker_id(wid)
             host = self._require_buffer_host_side(host, "copy_to")
+            self._check_host_copy(host, src_offset, nbytes, write=False)
         with self._operation_lease("copy_to", allow_continuation=True), self._device_control_admission("copy_to"):
             # This worker's lock spans authorization and the native call. `free` and a CommDomain
             # release both take it before revoking an allocation on this chip, so neither can retire
@@ -15791,6 +15818,7 @@ class Worker:
         if self.level != 2:
             self._check_chip_worker_id(wid)
             host = self._require_buffer_host_side(host, "copy_from")
+            self._check_host_copy(host, dst_offset, nbytes, write=True)
         with self._operation_lease("copy_from", allow_continuation=True), self._device_control_admission("copy_from"):
             # This worker's lock spans authorization and the native call. `free` and a CommDomain
             # release both take it before revoking an allocation on this chip, so neither can retire
@@ -16083,23 +16111,28 @@ class Worker:
         entry = self._mpi_host_loans.get(identity)
         return entry[0] if entry else self._buffers.get(identity)
 
+    def _host_storage_identity(self, descriptor: BufferDescriptor) -> CanonicalIdentity:
+        # Peer imports have separate grants but can alias the same owner bytes.
+        window = self._mpi_host_windows.get(descriptor.identity)
+        return window.origin[0] if window is not None else descriptor.identity
+
     @staticmethod
     def _matches_host_descriptor(handle: Buffer, descriptor: BufferDescriptor) -> bool:
-        return (
-            not handle.closed
-            and handle.to_descriptor() == descriptor
-            and (handle._fork_storages is None or bool(handle._fork_storages))
-        )
+        return not handle.closed and handle.to_descriptor() == descriptor and Worker._has_fork_storage(handle)
 
-    def _host_view_storage(self, descriptor: BufferDescriptor) -> memoryview:
+    def _host_view_storage(self, descriptor: BufferDescriptor, *, write: bool = False) -> memoryview:
         """Resolve the backing at its granted origin. Tensor offsets apply to this view."""
+        access = AccessMode.WRITE if write else AccessMode.READ
+        if descriptor.address_space != AddressSpace.HOST or descriptor.access not in (access, AccessMode.READWRITE):
+            permission = "writable" if write else "readable"
+            raise ValueError(f"Host tensor access requires a {permission} Host tensor")
         identity = descriptor.identity
         with self._registry_lock:
             storage = self._mpi_host_storage_locked(identity)
             if storage is not None:
                 if storage.to_descriptor() != descriptor:
                     raise ValueError("host_view descriptor differs from its registered storage")
-                return storage.host_view()
+                return storage._pin_host_mapping() if write else storage.host_view()
 
             # A borrowed MPI window belongs to this import only. Pin the live
             # attachment and restrict the export to its grant before indexing.
@@ -16129,11 +16162,16 @@ class Worker:
                 handle = self._fork_tensor_handles.get(int.from_bytes(descriptor.body[:8], "little"))
             if handle is None or not self._matches_host_descriptor(handle, descriptor):
                 raise ValueError("host_view requires a live Host buffer matching the descriptor")
+            if handle._fork_owner is not None:
+                self._pin_fork_storage_locked(handle, self._building_run_resources)
             if self._host_import_registry is None:
                 self._host_import_registry = ImportRegistry(self._owner_endpoint_context(mailbox=True))
-            imported = self._host_import_registry.materialize(descriptor)
-            if BufferCapability.DIRECT_LOAD not in imported.capabilities:
-                raise ValueError("host_view requires direct read access")
+            # Tensor.buffer borrows its parent. Cache the equivalent standalone
+            # descriptor so materialization does not keep the Tensor alive.
+            imported = self._host_import_registry.materialize(handle.to_descriptor())
+            capability = BufferCapability.DIRECT_STORE if write else BufferCapability.DIRECT_LOAD
+            if capability not in imported.capabilities:
+                raise ValueError(f"Host tensor access requires {capability.value}")
             return imported._host_view()
 
     def _release_mpi_host_window(self, identity: CanonicalIdentity) -> None:
@@ -16264,42 +16302,121 @@ class Worker:
             orch._heap_scopes[-1][int(identity.buffer_id)] = (handle, handle.to_descriptor(), int(va))
         return handle
 
-    def _fork_tensor_backend(self, tensor, storage, base: int, nbytes: int) -> BackendKind:
+    def _fork_tensor_backend(
+        self, tensor, storage, base: int, nbytes: int
+    ) -> tuple[BackendKind, tuple[bytes, bytes, int] | None]:
         shared = getattr(tensor, "is_shared", lambda: False)()
-        if storage is None or storage.resizable():
+        generic = BackendKind.OWNER_HOST if self.level == 2 else BackendKind.FORK_COW
+        if storage is None:
+            if sys.platform != "linux" or not (
+                isinstance(tensor, mmap.mmap) or isinstance(getattr(tensor, "base", None), mmap.mmap)
+            ):
+                return generic, None
+        elif storage.resizable():
             if self.level == 2:
-                return BackendKind.OWNER_HOST
-            return BackendKind.FORK_SHM if shared else BackendKind.FORK_COW
-
-        # Torch can report is_shared() for both kinds of file mapping. NumPy
-        # wrappers can also lose the flag while still naming a shared mapping.
-        if sys.platform != "linux":
+                return BackendKind.OWNER_HOST, None
+            return (BackendKind.FORK_SHM if shared else BackendKind.FORK_COW), None
+        elif sys.platform != "linux":
             from simpler_setup.torch_interop import _shared_storage_metadata  # noqa: PLC0415
 
             if self.level == 2:
-                return BackendKind.OWNER_HOST
-            return BackendKind.FORK_SHM if shared and _shared_storage_metadata(storage) else BackendKind.FORK_COW
+                return BackendKind.OWNER_HOST, None
+            writable = shared and _shared_storage_metadata(storage)
+            return (BackendKind.FORK_SHM if writable else BackendKind.FORK_COW), None
 
+        # Torch reports is_shared() for private files too. Linux can also
+        # identify a shared file mapped at two distinct virtual addresses.
         mpi = self._mpi_direct_session is not None or self._use_default_l3_mpi
         try:
             with open("/proc/self/maps", "rb") as mappings:
                 for line in mappings:
-                    bounds, permissions, _, _, inode, *_ = line.split(None, 5)
+                    bounds, permissions, offset, device, inode, *_ = line.split(None, 5)
                     left, right = bounds.split(b"-")
                     if int(right, 16) <= base:
                         continue
                     if int(left, 16) > base or base + nbytes > int(right, 16):
                         break
-                    if permissions == b"rw-s":
-                        return BackendKind.FORK_SHM
+                    if permissions.endswith(b"s"):
+                        file = (device, inode, int(offset, 16) + base - int(left, 16)) if inode != b"0" else None
+                        if storage is None:
+                            return generic, file
+                        return (BackendKind.FORK_SHM if permissions == b"rw-s" else BackendKind.FORK_COW), file
+                    if storage is None:
+                        return generic, None
                     # A private Torch file is a valid destination for owner-side
                     # copyback. Ordinary COW inputs keep their read-only grant.
                     if permissions == b"rw-p" and (self.level == 2 or (mpi and inode != b"0")):
-                        return BackendKind.OWNER_HOST
+                        return BackendKind.OWNER_HOST, None
                     break
         except OSError:
             pass
-        return BackendKind.FORK_COW
+        return (generic if storage is None else BackendKind.FORK_COW), None
+
+    def _owned_host_range(self, base: int, nbytes: int) -> Buffer | None:
+        """Find the live owner of a wrapped Host view under _registry_lock."""
+        if not self._buffers and not self._mpi_host_loans:
+            return None
+        # A staging loan carries the active grant for its backing.
+        loans = (loan for loan, _ in self._mpi_host_loans.values())
+        for handle in itertools.chain(loans, self._buffers.values()):
+            if handle.closed or handle.shm is None:
+                continue
+            end = handle.base + handle.nbytes
+            if base >= end or base + nbytes <= handle.base:
+                continue
+            if base < handle.base or base + nbytes > end:
+                raise ValueError("make_tensor_arg: Host storage crosses a registered Buffer boundary")
+            return handle
+        return None
+
+    @staticmethod
+    def _has_fork_storage(handle: Buffer) -> bool:
+        if handle._fork_storages is None or handle._fork_storages:
+            return True
+        owner = handle._fork_owner
+        return owner is not None and host_ptr_nbytes(owner) == (handle.base, handle.nbytes)
+
+    def _pin_fork_args_locked(self, args, resources) -> None:
+        for identity in args.identities():
+            handle = self._fork_builtins.get(identity)
+            if handle is not None:
+                self._pin_fork_storage_locked(handle, resources)
+
+    @staticmethod
+    def _pin_fork_storage_locked(handle: Buffer, resources) -> None:
+        # TaskArgs may be reused after completion. Only the active Run
+        # holds a buffer export that prevents the caller from resizing.
+        owner = handle._fork_owner
+        assert owner is not None
+        if handle.identity not in resources.mpi_host_views:
+            pin = memoryview(owner)
+            if host_ptr_nbytes(pin) != (handle.base, handle.nbytes):
+                pin.release()
+                raise ValueError("tensor requires live Host storage matching the descriptor")
+            resources.mpi_host_views[handle.identity] = pin
+            assert handle._fork_storages is not None
+            handle._fork_storages[id(pin)] = pin
+
+    def _track_fork_owner(self, handle: Buffer, storage) -> None:
+        # NumPy arrays and ctypes exports can be weakly referenced but are unhashable.
+        owners = handle._fork_storages
+        if owners is None:
+            owners = handle._fork_storages = weakref.WeakValueDictionary()
+        if handle._fork_owner is not None:
+            if storage is handle._fork_owner:
+                return
+        if id(storage) not in owners:
+            try:
+                owners[id(storage)] = storage
+            except TypeError:
+                # A resizable built-in has no weak reference. Its address
+                # and extent must be rechecked when reusing the descriptor.
+                if self.level == 2:
+                    # Direct L2 keeps the caller-managed address only.
+                    handle._fork_storages = None
+                    return
+                handle._fork_owner = storage
+                self._fork_builtins[handle.identity] = handle
 
     def _live_fork_handle(self, base: int, nbytes: int, storage) -> Buffer | None:
         """Look up a live range under _registry_lock. A new wrapper can own the same bytes."""
@@ -16309,44 +16426,87 @@ class Worker:
         owners = handle._fork_storages
         if owners is None:
             return handle if handle.nbytes == nbytes else None
-        if not owners:
+        if not self._has_fork_storage(handle):
             return None
         if handle.nbytes != nbytes:
             raise ValueError("make_tensor_arg: conflicting extent for live Host storage")
-        if storage is not None and storage not in owners:
-            owners.add(storage)
+        self._track_fork_owner(handle, storage)
         return handle
 
     @staticmethod
-    def _host_tensor_range(tensor: Any) -> tuple[Any, Any, int, int, int]:
+    def _host_tensor_range(tensor: Any) -> tuple[Any, Any, int, int, int, int]:
+        # The exported slice limits the request. Its owner establishes storage
+        # identity even when an intermediate memoryview obscures a NumPy base.
+        owner = tensor
         if hasattr(tensor, "untyped_storage"):
-            owner = tensor
-            ptr = int(tensor.data_ptr())
+            if tensor.is_contiguous():
+                ptr, supplied = host_ptr_nbytes(tensor)
+            else:
+                ptr = int(tensor.data_ptr())
+                supplied = _strided_byte_span(tensor.shape, tensor.stride(), tensor.element_size())
         else:
-            ptr, nbytes = host_ptr_nbytes(tensor)
-            # NumPy slices can have several .base links to the exporting Tensor.
-            owner = tensor
-            while hasattr(owner, "__array_interface__") and getattr(owner, "base", None) is not None:
-                owner = owner.base
+            ptr, supplied = host_ptr_nbytes(tensor)
+            while True:
+                if isinstance(owner, memoryview):
+                    owner = owner.obj
+                elif hasattr(owner, "__array_interface__") and getattr(owner, "base", None) is not None:
+                    # NumPy maps an aligned file prefix before its actual array.
+                    if isinstance(owner.base, mmap.mmap):
+                        break
+                    owner = owner.base
+                else:
+                    break
             if not hasattr(owner, "untyped_storage"):
-                return tensor, None, ptr, nbytes, 0
+                try:
+                    # A Fortran-ordered array has the same contiguous storage
+                    # as its C-ordered transpose. ctypes requires the latter.
+                    flags = getattr(owner, "flags", None)
+                    if getattr(flags, "f_contiguous", False) and not getattr(flags, "c_contiguous", False):
+                        base, nbytes = host_ptr_nbytes(owner.T)
+                    else:
+                        base, nbytes = host_ptr_nbytes(owner)
+                except (TypeError, BufferError):
+                    # Only the supplied export has a contiguous writable buffer.
+                    return owner, None, ptr, supplied, 0, supplied
+                return owner, None, base, nbytes, ptr - base, supplied
         storage = owner.untyped_storage()
         base = int(storage.data_ptr())
-        return owner, storage, base, int(storage.nbytes()), ptr - base
+        return owner, storage, base, int(storage.nbytes()), ptr - base, supplied
 
-    def _publish_fork_handle(self, base: int, nbytes: int, storage, backend: BackendKind) -> Buffer:
-        fixed = storage is not None and not storage.resizable()
+    def _publish_fork_handle(
+        self, base: int, nbytes: int, storage, backend: BackendKind, file: tuple[bytes, bytes, int] | None
+    ) -> Buffer:
         with self._registry_lock:
             handle = self._live_fork_handle(base, nbytes, storage)
             if handle is not None:
                 return handle
 
-            # A separately wrapped subrange has no offset linking it to the original.
-            # Publishing another identity would hide dependencies on overlapping bytes.
-            if fixed:
-                for address, other in self._fork_tensor_handles.items():
-                    if other._fork_storages and address < base + nbytes and base < address + other.nbytes:
-                        raise ValueError("make_tensor_arg: overlapping extent for live Host storage")
+            # Neither an opaque subrange nor a second shared mapping can
+            # safely introduce an independent identity for live storage.
+            expired = []
+            for address, other in self._fork_tensor_handles.items():
+                if not self._has_fork_storage(other) or (
+                    other._fork_owner is not None
+                    and not other._fork_storages
+                    # The registry owns one reference and getrefcount borrows
+                    # one. Caller references and active buffer exports keep it
+                    # above two. Tensor descriptors contain no Python owner.
+                    and sys.getrefcount(other._fork_owner) == 2
+                ):
+                    expired.append(address)
+                    continue
+                if address == base:
+                    continue
+                start, current = address, base
+                if file and other._fork_file and file[:2] == other._fork_file[:2]:
+                    start, current = other._fork_file[2], file[2]
+                if start < current + nbytes and current < start + other.nbytes:
+                    raise ValueError("make_tensor_arg: overlapping extent for live Host storage")
+            for address in expired:
+                retired = self._fork_tensor_handles.pop(address)
+                self._fork_builtins.pop(retired.identity, None)
+                if self._host_import_registry is not None:
+                    self._host_import_registry.unregister(retired.identity)
             identity = self._burn_buffer_identity()
             handle = wrap_fork_inherited(
                 base,
@@ -16359,13 +16519,18 @@ class Worker:
                 backend_kind=backend,
             )
             handle.freeze_descriptor()
-            if storage is not None:
-                handle._fork_storages = weakref.WeakSet([storage])
+            handle._fork_file = file
+            self._track_fork_owner(handle, storage)
             self._fork_tensor_handles[base] = handle
             return handle
 
     def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):
         """Name a Host tensor and share its Buffer identity across live aliases.
+
+        A full or sliced ``host_view()`` of this Worker's Buffer keeps its identity.
+        The requested tensor must fit the supplied view, including stride gaps.
+        Derive aliases from one registered storage. Overlapping live exports
+        with incompatible extents or independent shared file mappings are rejected.
 
         Mailbox children inherit allocations made before ``init()``. Only shared writable
         mappings such as ``share_memory_()`` can carry their outputs. Direct MPI stages
@@ -16377,16 +16542,30 @@ class Worker:
         dimensions. L3+ accepts up to eight and can slice a view down to chip rank before dispatch.
         ``dtype`` is the ``DataType`` int value.
         """
-        shapes = tuple(shapes)
+        shapes = tuple(map(operator.index, shapes))
         if self.level == 2 and not 1 <= len(shapes) <= MAX_TENSOR_DIMS:
             raise ValueError(f"Tensor ndims must be in [1, {MAX_TENSOR_DIMS}], got {len(shapes)}")
-        owner, storage, base, nbytes, offset = self._host_tensor_range(tensor)
+        owner, storage, base, nbytes, offset, supplied = self._host_tensor_range(tensor)
+        if offset < 0 or offset + supplied > nbytes:
+            raise ValueError("make_tensor_arg: invalid Host view extent")
+        width = int(get_element_size(dtype))
+        if strides is None:
+            requested = math.prod(shapes) * width
+        else:
+            strides = tuple(map(operator.index, strides))
+            requested = _strided_byte_span(shapes, strides, width)
+        if requested > supplied:
+            raise ValueError("make_tensor_arg: tensor exceeds the supplied Host view")
         with self._registry_lock:
-            handle = self._live_fork_handle(base, nbytes, storage)
+            backing = storage if storage is not None else owner
+            owned = self._owned_host_range(base + offset, supplied)
+            handle = owned or self._live_fork_handle(base, nbytes, backing)
+        if owned is not None:
+            return owned.tensor(shapes, dtype, strides=strides, byte_offset=base - owned.base + offset)
         if handle is None:
             # VMA lookup can block. Publish only after checking for a concurrent winner.
-            backend = self._fork_tensor_backend(owner, storage, base, nbytes)
-            handle = self._publish_fork_handle(base, nbytes, storage, backend)
+            backend, file = self._fork_tensor_backend(owner, storage, base, nbytes)
+            handle = self._publish_fork_handle(base, nbytes, backing, backend, file)
         return handle.tensor(shapes=shapes, dtype=dtype, strides=strides, byte_offset=offset)
 
     def _bind_mpi_subworker_buffers(self, members: list[TaskArgs]) -> list[TaskArgs]:
@@ -17648,6 +17827,9 @@ class Worker:
         return host_args, mappings, []
 
     def _acquire_l3_host_args(self, run_id, resources, host_args, mappings, mpi_maps):
+        if self._fork_builtins:
+            with self._registry_lock:
+                self._pin_fork_args_locked(host_args, resources)
         if mpi_maps:
             with self._registry_lock:
                 for descriptor in mpi_maps:
@@ -17741,7 +17923,7 @@ class Worker:
             self._acquire_l3_host_args(run_id, resources, host_args, mappings, mpi_maps)
             self._orch._scope_begin()
             scope_open = True
-            with _callback_run(run_id, self), contextlib.ExitStack() as domain_uses:
+            with _callback_run(run_id, self, host_args), contextlib.ExitStack() as domain_uses:
                 domain_uses.callback(self._use_domains_for_identities, resources.touched_identities)
                 handle._parent_task = bind_parent_run(self, self._orch, run_id)
                 resources.parent_dispatch = handle._parent_task is not None

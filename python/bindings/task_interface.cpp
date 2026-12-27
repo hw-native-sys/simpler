@@ -3694,6 +3694,17 @@ NB_MODULE(_task_interface, m) {
             }
         )
         .def(
+            "_has_host_tensors",
+            [](const GroupTaskArgsBuilder &self) {
+                for (const auto &slot : self.plan->tensors) {
+                    for (const auto &source : slot.sources) {
+                        if (source.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST)) return true;
+                    }
+                }
+                return false;
+            }
+        )
+        .def(
             "_domain_slots",
             [](const GroupTaskArgsBuilder &self) {
                 std::vector<std::pair<size_t, size_t>> slots;

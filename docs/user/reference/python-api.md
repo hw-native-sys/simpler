@@ -435,10 +435,16 @@ before calling the backend; cached host counters and descriptors do not perform
 device operations.
 
 At L3 and above, the Worker calls the registered function as
-`fn(orch, args, cfg)`. The `Orchestrator` passed as `orch` exposes these methods.
+`fn(orch, args, cfg)`. The caller's [Host declarations](../../buffer-abi.md#reading-and-writing-host-elements-in-orchestration)
+apply throughout the callback and to child submissions. An `INPUT` must be
+disjoint from writable Host arguments in the same callback or CPU SubWorker
+task. Use `INOUT` for an in-place update that reads the original value.
+Call the following `Orchestrator` methods on the graph callback thread.
 
 | Method | Notes |
 | ------ | ----- |
+| [`get_tensor_data(tensor, indices) -> int \| float`](../../buffer-abi.md#reading-and-writing-host-elements-in-orchestration) | Read one ready Host element. Pass a tuple of logical integer coordinates, one per axis. |
+| [`set_tensor_data(tensor, indices, value) -> None`](../../buffer-abi.md#reading-and-writing-host-elements-in-orchestration) | Write one Host element after conflicting tasks finish. An `INPUT` remains read-only through aliases. |
 | [`host_view(tensor)`](../../buffer-abi.md#reading-host-input-metadata-in-orchestration) | Read ready Host metadata as a read-only `memoryview` for vectors or a `HostTensorView` for higher dimensions. Creates no DAG edge and waits for no producer. |
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
 | `submit_next_level_group(callable_handle, args_list, config=None, *, workers, ccu_bindings=None, completion=None) -> TaskHandle` | Select workers by ID or topology node. Submit one group DAG node from a list of `TaskArgs` or one L3 CHIP [`GroupTaskArgs`](#grouptaskargs) template |
