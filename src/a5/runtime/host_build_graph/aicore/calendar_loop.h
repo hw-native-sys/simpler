@@ -1791,10 +1791,15 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     const auto *dispatch_base = image + displacement;
     const auto *rows = percounter_calendar_table<CalendarExecutionRow>(image, bytes, lane.rows_offset, row_count);
     const __gm__ CalendarRowDiagnostics *diagnostics = nullptr;
+    __gm__ uint8_t *sample_base = nullptr;
+    uint32_t sample_bytes = 0;
     if constexpr (full_diagnostics) {
-        if (lane.diagnostics_offset != 0)
+        if (lane.diagnostics_offset != 0) {
             diagnostics =
                 percounter_calendar_table<CalendarRowDiagnostics>(image, bytes, lane.diagnostics_offset, row_count);
+            sample_base = reinterpret_cast<__gm__ uint8_t *>(cfg.control->calendar_sample_base);
+            if (sample_base) sample_bytes = calendar_header_at(cfg.control)->sample_bytes;
+        }
     }
     if ((row_count != 0 && rows == nullptr) ||
         (RecordDiagnostics && lane.diagnostics_offset != 0 && diagnostics == nullptr)) {
@@ -2068,9 +2073,13 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             if (diagnostics != nullptr) {
                 const auto sample_offset = diagnostics[i].sample_offset;
                 const auto pmu_offset = diagnostics[i].pmu_offset;
-                if (sample_offset != 0)
-                    sample =
-                        reinterpret_cast<__gm__ CalendarTiming *>(const_cast<__gm__ uint8_t *>(image) + sample_offset);
+                if (sample_offset != 0) {
+                    if (!calendar_sample_span(sample_offset, 1, sample_bytes)) {
+                        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+                        return false;
+                    }
+                    sample = reinterpret_cast<__gm__ CalendarTiming *>(sample_base + sample_offset);
+                }
                 if (pmu_offset != 0 && !control_row)
                     measurement =
                         reinterpret_cast<__gm__ CalendarPmuCell *>(const_cast<__gm__ uint8_t *>(image) + pmu_offset);
@@ -2595,8 +2604,9 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
         if (diagnostics != nullptr) {
             auto *writable = const_cast<__gm__ uint8_t *>(image);
             for (uint32_t i = 0; i < row_count; ++i) {
-                if (diagnostics[i].sample_offset != 0)
-                    dcci(writable + diagnostics[i].sample_offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
+                const auto offset = diagnostics[i].sample_offset;
+                if (offset && calendar_sample_span(offset, 1, sample_bytes))
+                    dcci(sample_base + offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
                 if (diagnostics[i].pmu_offset != 0)
                     dcci(writable + diagnostics[i].pmu_offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
             }

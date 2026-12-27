@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory_resource>
 #include <mutex>
@@ -416,6 +417,46 @@ struct PublishCalendarScratchGuard {
     PublishCalendarScratchGuard &operator=(const PublishCalendarScratchGuard &) = delete;
 };
 
+// Only the private Host snapshot and these immutable mappings survive execution.
+struct CalendarTraining {
+    std::shared_ptr<OuterCalendarTraining> outer;
+    std::vector<std::shared_ptr<GraphCalendarTraining>> graphs;
+    std::vector<uint32_t> offsets;
+    uint32_t bytes{};
+
+    void operator()(const void *sample) const {
+        if (!sample || static_cast<const CalendarSampleHeader *>(sample)->complete != 1) return;
+        const auto records = [&](size_t index, const CalendarPlan &plan) -> CalendarTimingView {
+            const size_t count = plan.logical_row_by_packed.size();
+            if (index >= offsets.size() || count > UINT32_MAX ||
+                !calendar_sample_span(offsets[index], static_cast<uint32_t>(count), bytes))
+                return {};
+            const auto *start = static_cast<const uint8_t *>(sample) + offsets[index];
+            return {reinterpret_cast<const CalendarTiming *>(start), count};
+        };
+        if (outer) {
+            try {
+                std::vector<CalendarTimingView> phases;
+                phases.reserve(outer->baselines.size());
+                for (size_t i = 0; i < outer->baselines.size(); ++i) {
+                    phases.push_back(records(outer->ordinary_phase_indices.at(i), *outer->baselines[i]));
+                }
+                outer->finish(phases);
+            } catch (const std::exception &error) {
+                LOG_WARN("A5 calendar: could not retain outer schedule: %s", error.what());
+            }
+        }
+        for (size_t p = 0; p < graphs.size(); ++p) {
+            if (!graphs[p]) continue;
+            try {
+                graphs[p]->finish(records(p, *graphs[p]->baseline));
+            } catch (const std::exception &error) {
+                LOG_WARN("A5 calendar: could not retain schedule: %s", error.what());
+            }
+        }
+    }
+};
+
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
@@ -481,8 +522,11 @@ inline int publish_calendar_state(
     };
     const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
     const auto callable_id = runtime->get_active_callable_id();
-    std::shared_ptr<OuterCalendarTraining> outer_training;
-    std::vector<std::shared_ptr<GraphCalendarTraining>> graph_training;
+    CalendarTraining training;
+    auto &outer_training = training.outer;
+    auto &graph_training = training.graphs;
+    void *sample_device = nullptr;
+    std::shared_ptr<void> sample_owner;
     using CalendarEvent = PublishCalendarEvent;
     std::optional<CalendarEvent> outer_event;
     bool stored_slots = false;
@@ -866,6 +910,28 @@ inline int publish_calendar_state(
             );
         }
         STRACE_DETAIL("chip.run.bind.calendar.layout");
+        if (outer_training || !graph_training.empty()) {
+            uint64_t bytes = sizeof(CalendarSampleHeader);
+            for (const auto &input : selected) {
+                if (!input.sample) continue;
+                bytes += uint64_t{input.span->row_count} * sizeof(CalendarTiming);
+                if (bytes > UINT32_MAX) break;
+            }
+            const int rc = bytes <= sizeof(CalendarSampleHeader) || bytes > UINT32_MAX ?
+                               PTO_RUNTIME_ERR_INVALID_ARGUMENT :
+                               api->reserve_calendar_sample(bytes, &sample_device, sample_owner);
+            if (rc != 0 || !sample_owner ||
+                !calendar_sample_region(reinterpret_cast<uint64_t>(sample_device), static_cast<uint32_t>(bytes))) {
+                LOG_WARN("A5 calendar: skipping sample, could not reserve %" PRIu64 " bytes (rc=%d)", bytes, rc);
+                for (auto &input : selected)
+                    input.sample = false;
+                training = {};
+                sample_device = nullptr;
+                sample_owner.reset();
+            } else {
+                training.bytes = static_cast<uint32_t>(bytes);
+            }
+        }
         if (!layout_calendar(
                 selected, graph_plan, task_count, cluster_count, *outer->source.ordinary, api->pmu_enabled(), upload,
                 calendar
@@ -891,10 +957,11 @@ inline int publish_calendar_state(
         runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
     }
     const auto &calendar_header = calendar.header;
+    if (calendar_header.sample_bytes != training.bytes) return PTO_RUNTIME_ERR_INTERNAL;
     const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
     const bool readonly_calendar =
         plan.launch_image && graph.invocations.empty() && defer_rows == 0 && api->urma.domains.empty() &&
-        calendar_header.has_samples == 0 && !calendar.has_task_timing && !api->pmu_enabled() &&
+        calendar_header.sample_bytes == 0 && !calendar.has_task_timing && !api->pmu_enabled() &&
         runtime->dev.chip_swimlane_level == 0 && dump_level == DumpArgsLevel::OFF && !ordinary.has_predicate;
     PercounterLayout layout{};
     if (!plan_layout(
@@ -968,25 +1035,6 @@ inline int publish_calendar_state(
         device_state == nullptr || host_base == nullptr) {
         LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", allocation_size);
         return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    std::shared_ptr<void> sample_owner;
-    bool collect_sample = calendar_header.has_samples != 0;
-    if (collect_sample && api->calendar_feedback_mode() == CalendarFeedbackMode::Background) {
-        // Reserve ordinary execution capacity first so a held sample cannot
-        // prevent the next same-sized run from binding.
-        void *sample_device = nullptr;
-        void *sample_host = nullptr;
-        const int rc = api->acquire_calendar_sample_storage(
-            allocation_size, alignof(PercounterControl), &sample_device, &sample_host, sample_owner
-        );
-        if (rc == 0 && sample_device != nullptr && sample_host != nullptr && sample_owner) {
-            device_state = sample_device;
-            host_base = sample_host;
-        } else {
-            outer_training.reset();
-            graph_training.clear();
-            collect_sample = false;
-        }
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
     void *device_profiling = nullptr;
@@ -1162,8 +1210,7 @@ inline int publish_calendar_state(
 
     {
         control->argument_base_field = plan.packet_arguments() ? storage_field : 0;
-        control->calendar_sample_armed = collect_sample;
-        control->calendar_sample_complete = 0;
+        control->calendar_sample_base = reinterpret_cast<uint64_t>(sample_device);
         if (!urma_domains.empty()) {
             auto *bindings = region_at<UrmaRunBinding>(host_base, bindings_offset);
             for (size_t i = 0; i < urma_domains.size(); ++i)
@@ -1281,45 +1328,14 @@ inline int publish_calendar_state(
                 fusion_counts[4], calendar_header.source_bytes, calendar_header.execution_bytes
             );
         }
-        if (collect_sample) {
-            runtime->on_pending_execution_complete(
-                [sample_owner = std::move(sample_owner), outer_training = std::move(outer_training),
-                 graph_training = std::move(graph_training), offsets = std::move(calendar.sample_offsets),
-                 timings_base = device_base + calendar_offset,
-                 completed = device_base + layout.control_offset +
-                             offsetof(PercounterControl, calendar_sample_complete)](const HostApi &run_api) {
-                    uint32_t ready = 0;
-                    const int rc =
-                        run_api.copy_from_device(&ready, reinterpret_cast<const void *>(completed), sizeof(ready));
-                    if (rc != 0) {
-                        LOG_WARN("A5 calendar: sample completion readback failed: %d", rc);
-                        return;
-                    }
-                    if (ready != 1) return;
-                    if (outer_training != nullptr) {
-                        try {
-                            std::vector<const void *> outer_timings;
-                            outer_timings.reserve(outer_training->ordinary_phase_indices.size());
-                            for (size_t idx : outer_training->ordinary_phase_indices) {
-                                outer_timings.push_back(reinterpret_cast<const void *>(timings_base + offsets[idx]));
-                            }
-                            outer_training->finish(run_api, outer_timings);
-                        } catch (const std::exception &error) {
-                            LOG_WARN("A5 calendar: could not retain outer schedule: %s", error.what());
-                        }
-                    }
-                    for (size_t p = 0; p < graph_training.size(); ++p) {
-                        if (graph_training[p] == nullptr) continue;
-                        try {
-                            graph_training[p]->finish(
-                                run_api, reinterpret_cast<const void *>(timings_base + offsets[p])
-                            );
-                        } catch (const std::exception &error) {
-                            LOG_WARN("A5 calendar: could not retain schedule: %s", error.what());
-                        }
-                    }
-                }
-            );
+        if (sample_owner) {
+            runtime->retain_pending_resource(sample_owner);
+            training.offsets = std::move(calendar.sample_offsets);
+            std::function<void(const void *)> train = std::move(training);
+            runtime->on_pending_execution_complete([owner = std::move(sample_owner),
+                                                    train = std::move(train)](const HostApi &run_api) mutable {
+                run_api.submit_calendar_sample(std::move(owner), std::move(train));
+            });
         }
     }
     retain_profile_state(

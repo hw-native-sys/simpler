@@ -41,6 +41,7 @@
 #ifndef CONTEXT_ARCH_A5
 #include "common/hbg_thread_plan.h"
 #endif
+#include "common/host_api.h"
 #include "context_preparation.h"
 #include "callable.h"
 #include "fixture.h"
@@ -2327,6 +2328,62 @@ TEST_F(NativeAdmissionTest, ProgramInputReservationCannotEvictAnOutstandingLease
     control().host_free_rc = 0;
     EXPECT_EQ(runner.finalize(), 0);
     EXPECT_EQ(control().live_host_allocations, 0u);
+}
+
+TEST_F(NativeAdmissionTest, ProgramInputReclaimsOnlyFinishedCalendarSnapshotsAndRetriesOnce) {
+    using namespace std::chrono_literals;
+    std::promise<void> training[2], resume[2];
+    FencedCompletionRunner runner;
+    auto &c = control();
+    constexpr size_t bytes = 192;
+    c.pinned_available = 2 * (bytes + 63);
+    std::shared_ptr<void> tickets[2], input;
+    for (unsigned i = 0; i < 2; ++i) {
+        void *device{};
+        ASSERT_EQ(runner.reserve_calendar_sample(i, bytes, &device, tickets[i]), 0);
+        std::memset(device, i + 1, bytes);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        runner.submit_calendar_sample(std::move(tickets[i]), [&, i](const void *data) {
+            training[i].set_value();
+            EXPECT_EQ(resume[i].get_future().wait_for(5s), std::future_status::ready);
+            EXPECT_EQ(static_cast<const uint8_t *>(data)[bytes - 1], i + 1);
+        });
+    }
+    EXPECT_EQ(training[0].get_future().wait_for(5s), std::future_status::ready);
+    const auto initial = c.host_allocations;
+    EXPECT_EQ(simpler_allocate_program_input(&runner, bytes, 64, &input), ACL_ERROR_RT_MEMORY_ALLOCATION);
+    EXPECT_EQ(c.host_allocations, initial + 1);
+    EXPECT_FALSE(input);
+    resume[0].set_value();
+
+    // The single trainer drops the first job before starting the second.
+    EXPECT_EQ(training[1].get_future().wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(simpler_allocate_program_input(&runner, bytes, 64, &input), 0);
+    EXPECT_EQ(c.host_allocations, initial + 3);
+    EXPECT_EQ(c.live_host_allocations, 2u);
+    EXPECT_NE(input, nullptr);
+    resume[1].set_value();
+    input.reset();
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(c.live_host_allocations, 0u);
+}
+
+TEST_F(NativeAdmissionTest, ProgramInputReclaimsCalendarSnapshotAfterDeviceAllocationFails) {
+    FencedCompletionRunner runner;
+    auto &c = control();
+    c.pinned_available = 192 + 63;
+    c.fail_allocation = c.allocations + 1;
+    void *device{};
+    std::shared_ptr<void> owner, input;
+    ASSERT_NE(runner.reserve_calendar_sample(0, 192, &device, owner), 0);
+    ASSERT_FALSE(owner);
+    ASSERT_EQ(c.live_host_allocations, 1u);
+    const auto initial = c.host_allocations;
+    EXPECT_EQ(simpler_allocate_program_input(&runner, 192, 64, &input), 0);
+    EXPECT_EQ(c.host_allocations, initial + 2);
+    EXPECT_EQ(c.live_host_allocations, 1u);
+    EXPECT_NE(input, nullptr);
 }
 
 TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
@@ -5341,6 +5398,43 @@ TEST_F(NativeAdmissionTest, AProvenSetReportsTheBytesItsCommitCommitted) {
     EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), cost.total_bytes());
     // No budget was configured, so the proof still offers the exploratory set.
     EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
+}
+
+TEST_F(NativeAdmissionTest, CalendarSampleReportsLeasedDeviceCapacityOutsideTheWorkspaceBudget) {
+    Runner runner;
+    Runtime runtime;
+    void *first{};
+    auto check = [&](uint64_t id, size_t bytes, size_t capacity) {
+        std::shared_ptr<void> owner;
+        void *device{};
+        if (bytes) {
+            ASSERT_EQ(runner.reserve_calendar_sample(0, bytes, &device, owner), 0);
+            ASSERT_NE(device, nullptr);
+            if (!first) first = device;
+            EXPECT_EQ(device, first);
+        }
+        constexpr size_t profile_bytes = 128;
+        void *profile{}, *host{};
+        ASSERT_EQ(
+            runner.acquire_scheduler_state_storage(
+                0, profile_bytes, 64, &profile, &host, SchedulerStorageKind::Profiling
+            ),
+            0
+        );
+        DeviceRunnerBase::PreparedExecution prepared(NativeRunIdentity{id, id, 0}, runtime, CallConfig{}, 0);
+        ASSERT_EQ(runner.retain_prepared_run_resources(prepared, 0), 0);
+        EXPECT_EQ(prepared.sample.base, device);
+        EXPECT_EQ(prepared.sample.bytes, bytes);
+        EXPECT_EQ(prepared.sample.device_capacity, capacity);
+        const auto cost = runner.run_resource_cost(0);
+        EXPECT_EQ(cost.reported_bytes, profile_bytes + capacity);
+        EXPECT_EQ(cost.budgeted_bytes(), 0u);
+        for (auto fact : {Fact::NoDeviceSubmission, Fact::BindingsReleased, Fact::ContextDestroyed})
+            runner.note_prepared_run_fact(prepared.prepared_use, fact);
+    };
+    check(1, 320, 320);
+    check(2, 192, 320);
+    check(3, 0, 0);
 }
 
 // A workspace limit constrains allocations, not the count of proven identities.
@@ -10765,6 +10859,41 @@ TEST_F(NativeAdmissionTest, OrdinaryCallerUsesItsOwnDeviceContext) {
     EXPECT_EQ(runner.current, 0);
     EXPECT_EQ(c.selected_free_attempts, 1U);
     EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, CalendarSampleDrainFailureUsesProgramResetAndKeepsTheUnknownTransfer) {
+    struct SampleRunner : GateRecoveryRunner {
+        int finalize_impl() override {
+            if (!can_accept_run()) return GateRecoveryRunner::finalize_impl();
+            const int rc = finalize_common();
+            return rc != 0 ? recover_failed_close(rc) : 0;
+        }
+    } runner;
+    auto &c = control();
+    c.defer_downloads = true;
+    c.pinned_available = 4096;
+    c.stream_sync_rc = 507018;
+    void *device{};
+    std::shared_ptr<void> owner;
+    ASSERT_EQ(runner.reserve_calendar_sample(0, 192, &device, owner), 0);
+    runner.submit_calendar_sample(std::move(owner), [](const void *) {
+        ADD_FAILURE();
+    });
+    EXPECT_EQ(finalize_device(&runner), 507018);
+    EXPECT_FALSE(runner.can_accept_run());
+    EXPECT_FALSE(runner.terminal_reset_confirmed());
+    EXPECT_GT(committed_device_memory_ctx(&runner), 0u);
+    EXPECT_EQ(c.live_host_allocations, 1u);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_TRUE(runner.terminal_reset_confirmed());
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0u);
+    EXPECT_EQ(c.stream_destroy_calls, 0u);
+    EXPECT_EQ(c.observed_streams.size(), 2u);
+    // Simulate the provider reclaiming the quarantined pinned allocation.
+    native_admission_transport::release_provider_state();
+    ASSERT_EQ(c.budgeted_pinned.size(), 1u);
+    std::free(c.budgeted_pinned.begin()->first);
 }
 
 TEST_F(NativeAdmissionTest, OrdinaryCallerCloseStopsAfterWorkspaceFatalError) {

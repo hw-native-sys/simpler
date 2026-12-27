@@ -20,7 +20,7 @@
  * already-proven set — the pooled GM heap is the usual one — is reported by
  * every holder of it. `budgeted_bytes()` is the part the workspace ledger's
  * own limit covers, because the ledger allocates the arena regions; the
- * scheduler state and the run-result region are allocated through the device
+ * scheduler state and readback regions are allocated through the device
  * allocator directly, so they are part of the set's footprint but outside that
  * ledger's budget.
  */
@@ -34,8 +34,8 @@ struct RunResourceCost {
     /** This set's retained scheduler state (a5); zero where the runtime has none. */
     std::uint64_t scheduler_bytes{0};
     /**
-     * Device storage retained for readback: the run-result region this run's
-     * epoch committed, plus the run's scheduler profiling allocation (a5).
+     * Usable device capacity retained for readback, including the run result
+     * and the A5 scheduler profiling and calendar sample allocations.
      */
     std::uint64_t reported_bytes{0};
 
