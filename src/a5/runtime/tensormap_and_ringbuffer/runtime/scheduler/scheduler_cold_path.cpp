@@ -17,7 +17,6 @@
 
 #include "common/unified_log.h"
 #include "aicpu/aicpu_device_config.h"
-#include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
@@ -179,24 +178,9 @@ void SchedulerContext::log_stall_diagnostics(int32_t thread_idx, int32_t idle_it
 
 #undef STALL_DUMP_LOG
 
-#if SIMPLER_DFX
-void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, [[maybe_unused]] int32_t cur_thread_completed) {
-    auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
-    uint64_t sched_end_ts = get_sys_cnt_aicpu();
-    // Ride the sched window home to the host phase buffer (the host reduces
-    // across sched threads → the `Sched` [STRACE] marker). The verbose
-    // per-thread device-log line below is now opt-in deep-dive.
-    aicpu_phase_set_window(
-        AicpuPhase::SchedWindow, static_cast<uint64_t>(chip_swimlane.sched_start_ts),
-        static_cast<uint64_t>(sched_end_ts)
-    );
 #if SIMPLER_SCHED_PROFILING
-    LOG_INFO(
-        "Thread %d: sched_start=%" PRIu64 " sched_end=%" PRIu64 " sched_cost=%.3fus", thread_idx,
-        static_cast<uint64_t>(chip_swimlane.sched_start_ts), static_cast<uint64_t>(sched_end_ts),
-        cycles_to_us(sched_end_ts - chip_swimlane.sched_start_ts)
-    );
-
+void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, int32_t cur_thread_completed) {
+    auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
     uint64_t sched_total = chip_swimlane.sched_complete_cycle + chip_swimlane.sched_async_cycle +
                            chip_swimlane.sched_dispatch_cycle + chip_swimlane.sched_idle_cycle;
     if (sched_total == 0) sched_total = 1;
@@ -312,7 +296,6 @@ void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, [[maybe_unu
         "Thread %d: Scheduler summary: total_time=%.3fus, loops=%" PRIu64 ", tasks_scheduled=%d", thread_idx,
         cycles_to_us(sched_total), static_cast<uint64_t>(chip_swimlane.sched_loop_count), cur_thread_completed
     );
-#endif
 }
 #endif
 
@@ -1268,10 +1251,6 @@ void SchedulerContext::record_progress_timeout(
 int32_t SchedulerContext::handle_timeout_exit(
     int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t idle_iterations,
     int32_t last_progress_count
-#if SIMPLER_DFX
-    ,
-    uint64_t sched_start_ts
-#endif
 ) {
     if (header != nullptr) {
         const bool done = completed_.load(std::memory_order_acquire);
@@ -1292,19 +1271,6 @@ int32_t SchedulerContext::handle_timeout_exit(
         }
     }
     handle_failure(runtime, thread_idx, ProgressTimeout{header, idle_iterations, last_progress_count});
-#if SIMPLER_DFX
-    uint64_t sched_timeout_ts = get_sys_cnt_aicpu();
-    aicpu_phase_set_window(
-        AicpuPhase::SchedWindow, static_cast<uint64_t>(sched_start_ts), static_cast<uint64_t>(sched_timeout_ts)
-    );
-#if SIMPLER_SCHED_PROFILING
-    LOG_INFO(
-        "Thread %d: sched_start=%" PRIu64 " sched_end(timeout)=%" PRIu64 " sched_cost=%.3fus", thread_idx,
-        static_cast<uint64_t>(sched_start_ts), static_cast<uint64_t>(sched_timeout_ts),
-        cycles_to_us(sched_timeout_ts - sched_start_ts)
-    );
-#endif
-#endif
     return scheduler_timeout_status(header);
 }
 

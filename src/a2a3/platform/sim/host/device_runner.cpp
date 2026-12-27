@@ -25,14 +25,12 @@
 
 #include <algorithm>
 #include <cassert>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
 
-#include "aicpu/device_phase_aicpu.h"
 #include "aicpu/platform_aicpu_affinity.h"
 #include "call_config.h"
 #include "callable_protocol.h"
@@ -96,7 +94,7 @@ struct DeviceRunner::ActiveRun {
     void *pmu_reg_blocks{nullptr};
     std::vector<std::thread> aicpu_threads;
     std::vector<std::thread> aicore_threads;
-    DevicePhaseBufferStorage<PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH> phase_buf{};
+    DeviceTiming timing;
 
     void reset_startup() {
         // The launch owner serializes reset with thread creation and join.
@@ -512,17 +510,6 @@ int DeviceRunner::prepare_execution(
         return rc;
     }
 
-    // Lazy-allocate the 8-byte device_wall buffer on first run. Sim's "device
-    // pointer" is a host malloc returned by allocate_tensor; the sim AICPU
-    // thread writes through this pointer just like onboard's AICPU does.
-    if (device_wall_dev_ptr_ == nullptr) {
-        device_wall_dev_ptr_ = allocate_tensor(sizeof(uint64_t));
-        if (device_wall_dev_ptr_ != nullptr) {
-            kernel_args_.device_wall_data_base = reinterpret_cast<uint64_t>(device_wall_dev_ptr_);
-            *static_cast<uint64_t *>(device_wall_dev_ptr_) = 0;
-        }
-    }
-
     int num_aicore = block_dim * cores_per_blockdim_;
     // The profiling flag is built by `arm_collectors_for_run` at launch, beside
     // the collector pools it describes.
@@ -625,7 +612,6 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         run_completion_.abandon(startup_error);
         LOG_INFO("Simulated startup cancelled; all created core threads joined");
     });
-    std::chrono::steady_clock::time_point sim_t0;
 
     LaunchTransactionResult result = exact_launch_transaction(
         prepared.identity, std::move(permit),
@@ -705,13 +691,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 set_platform_dep_gen_run_terminal_func_(kernel_args_.dep_gen_run_terminal_bank);
                 set_platform_scope_stats_run_terminal_func_(kernel_args_.scope_stats_run_terminal_bank);
 
-                if (kernel_args_.device_wall_data_base != 0) {
-                    *reinterpret_cast<uint64_t *>(kernel_args_.device_wall_data_base) = 0;
-                }
-                reset_device_phase_buffer(&run->phase_buf, over_launch);
-                set_platform_phase_base_func_(reinterpret_cast<uint64_t>(&run->phase_buf));
+                set_platform_phase_base_func_(
+                    run->timing.arm(host_clock_alignment_log_required(prepared.pipeline_slot))
+                );
                 if (!open_dfx_execution(kernel_args_)) return PTO_RUNTIME_ERR_INTERNAL;
-                sim_t0 = std::chrono::steady_clock::now();
+                run->timing.start_wall();
                 run_completion_.reset(static_cast<size_t>(over_launch) + static_cast<size_t>(num_aicore));
             } catch (...) {
                 LOG_ERROR("launch_execution: arming failed before any simulated core started");
@@ -757,7 +741,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             LOG_INFO("Launching %d AICPU threads (logical=%d)", over_launch, launch_aicpu_num);
             for (int i = 0; i < over_launch; i++) {
                 run->aicpu_threads.push_back(create_thread(
-                    [this, run, launch_aicpu_num, over_launch, sim_t0, result_base = prepared.result_region_base()]() {
+                    [this, run, launch_aicpu_num, over_launch, result_base = prepared.result_region_base()]() {
                         // Cancelled startup is joined and abandoned by the launch owner;
                         // only released workers contribute task_finished().
                         int32_t affinity_index = -1;
@@ -773,15 +757,9 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                         const auto entry = run->entry_gate.enter(launch_aicpu_num, invocation.initializer());
                         const int rc = invocation.complete(
                             entry,
-                            [this, run, sim_t0] {
+                            [this, run, index = entry.callback_index] {
                                 const int status = aicpu_execute_func_(run->runtime);
-                                if (kernel_args_.device_wall_data_base != 0) {
-                                    const auto t1 = std::chrono::steady_clock::now();
-                                    *reinterpret_cast<uint64_t *>(kernel_args_.device_wall_data_base) =
-                                        static_cast<uint64_t>(
-                                            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - sim_t0).count()
-                                        );
-                                }
+                                run->timing.finish_wall(index);
                                 return status;
                             },
                             [this, run] {
@@ -850,47 +828,7 @@ int DeviceRunner::collect_run_diagnostics(PreparedExecution &prepared, int runti
         );
     }
 
-    // Snapshot the device_wall buffer into device_wall_ns_.
-    device_wall_ns_ = 0;
-    if (device_wall_dev_ptr_ != nullptr) {
-        device_wall_ns_ = *static_cast<uint64_t *>(device_wall_dev_ptr_);
-    }
-
-    // Reduce the AICPU phase records (cycles → ns via the sim sys-cnt freq).
-    // RunWall keeps the steady_clock device_wall above for a single source.
-    // Per-phase start offsets (from the earliest sub-phase start) give the
-    // device spans a device-domain `ts`, so the orch∪sched "Effective" window
-    // is computable and the sub-phases nest correctly.
-    uint64_t phase_start[NUM_AICPU_PHASES];
-    uint64_t phase_cycles[NUM_AICPU_PHASES];
-    constexpr int kPhaseThreads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
-    const void *phase_buffer = &active_run_->phase_buf;
-    reduce_aicpu_phase_windows(device_phase_records(phase_buffer), kPhaseThreads, phase_start, phase_cycles);
-    auto cyc_to_ns = [](uint64_t c) {
-        return static_cast<uint64_t>(c * 1'000'000'000.0 / static_cast<double>(PLATFORM_PROF_SYS_CNT_FREQ));
-    };
-    uint64_t origin = kPhaseUnset;
-    for (int p = static_cast<int>(AicpuPhase::Preamble); p < NUM_AICPU_PHASES; ++p) {
-        if (phase_start[p] != kPhaseUnset && phase_start[p] < origin) origin = phase_start[p];
-    }
-    for (int p = 0; p < NUM_AICPU_PHASES; ++p) {
-        device_phase_ns_[p] = cyc_to_ns(phase_cycles[p]);
-        device_phase_start_ns_[p] = 0;
-        if (p != static_cast<int>(AicpuPhase::RunWall) && phase_start[p] != kPhaseUnset && origin != kPhaseUnset &&
-            phase_start[p] >= origin) {
-            device_phase_start_ns_[p] = cyc_to_ns(phase_start[p] - origin);
-        }
-    }
-    device_phase_ns_[static_cast<int>(AicpuPhase::RunWall)] = device_wall_ns_;
-
-    std::fill_n(task_slot_dispatch_ns_, NUM_TASK_TIMING_SLOTS, uint64_t{0});
-    std::fill_n(task_slot_finish_ns_, NUM_TASK_TIMING_SLOTS, uint64_t{0});
-    if (device_phase_buffer_header(phase_buffer)->task_timing_tail_used != 0) {
-        const TaskTimingRecord *tail = task_timing_tail_records(phase_buffer, kPhaseThreads);
-        resolve_task_timing_slots_ns(
-            tail, kPhaseThreads, origin, cyc_to_ns, task_slot_dispatch_ns_, task_slot_finish_ns_
-        );
-    }
+    read_device_timing(active_run_->timing);
 
     if (runtime_rc != 0) {
         LOG_ERROR("AICPU execution failed with rc=%d", runtime_rc);
@@ -1082,13 +1020,6 @@ int DeviceRunner::finalize() {
         bank->cached_gm_sm_size = 0;
         bank->cached_runtime_arena_size = 0;
         bank->instance_created = false;
-    }
-
-    // Free the 8-byte device_wall buffer (allocated lazily in prepare_execution()) before
-    // mem_alloc_.finalize().
-    if (device_wall_dev_ptr_ != nullptr) {
-        free_tensor(device_wall_dev_ptr_);
-        device_wall_dev_ptr_ = nullptr;
     }
 
     if (dma_workspace_handle_ != nullptr) {

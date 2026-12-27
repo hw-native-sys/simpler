@@ -12,15 +12,5 @@
 #include "device_phase_capture.h"
 
 #include "host/device_phase_request.h"
-#include "host_log.h"
-#include "profiling_config.h"
 
-bool device_phase_capture_enabled(bool clock_alignment) {
-#if SIMPLER_HOST_STRACE
-    return device_phase_requested(clock_alignment) &&
-           HostLogger::get_instance().is_enabled(simpler::log::LogLevel::TIMING);
-#else
-    (void)clock_alignment;
-    return false;
-#endif
-}
+bool device_phase_capture_enabled(bool clock_alignment) { return device_phase_requested(clock_alignment); }

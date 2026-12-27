@@ -40,6 +40,7 @@
 
 // Runtime headers for instance access and SIMPLER_SCOPE
 #include "runtime_core.h"
+#include "common/runtime_phase.h"
 #include "runtime_types.h"
 #include "shared_memory.h"
 
@@ -280,6 +281,8 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         LOG_ERROR("AICPU affinity thread idx %d out of range [0,%d) in init", tidx, nthreads);
         return -1;
     }
+    // Simulation assigns the handshake index here, before the execution role exists.
+    DFX_SCOPE(Preamble, tidx);
     const bool is_leader = (tidx == 0);
 
     if (is_leader) {
@@ -411,10 +414,6 @@ int32_t AicpuExecutor::load_orch_so(
 
     // Registration always (re)loads: the slot may have been reused after an
     // unregister, so dlclose any stale handle before dlopen'ing the new SO.
-    // No AicpuPhase::SoLoad stamp here: that phase times the dlopen within a
-    // simpler_run launch, but loading now happens in the separate
-    // register_callable launch which has no phase buffer (the run-path SoLoad
-    // slot is simply 0 now that run never loads).
     LOG_INFO("Thread %d: New orch SO detected (callable_id=%d), (re)loading", thread_idx, callable_id);
     if (release_callable(entry) != 0) return -1;
 
@@ -564,9 +563,7 @@ static __attribute__((noinline, cold)) void register_scope_stats_capacities(Runt
  * them, reporting 507018 in place of the failure.
  */
 int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
-#if SIMPLER_DFX
-    uint64_t orch_cycle_start = 0;
-#endif
+    AicpuPhaseTimer orch_timer(device_phase::Orch, thread_idx, SIMPLER_ORCH_PROFILING);
 #if SIMPLER_ORCH_PROFILING
     int32_t submitted_tasks = -1;
 #endif
@@ -602,7 +599,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
         DeviceOrchestrationBindRuntimeFunc *p_bind = nullptr;
         void *sm_ptr = nullptr;
         {
-            AicpuPhaseScope config_validate(AicpuPhase::ConfigValidate);
+            DFX_SCOPE(ConfigValidate, thread_idx);
             OrchSoEntry &entry = orch_so_table_[callable_id];
             p_func = &entry.func;
             p_bind = &entry.bind;
@@ -648,7 +645,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
         }
 
         {
-            AicpuPhaseScope sm_reset(AicpuPhase::SmReset);
+            DFX_SCOPE(SmReset, thread_idx);
             void *const base = runtime->get_prebuilt_arena_base();
             const size_t offset = runtime->get_prebuilt_runtime_offset();
             if (const int rc = runtime_reset_instance(base, offset, sm_ptr, rt); rc != 0) {
@@ -709,9 +706,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
         scope_stats_aicpu_set_orch_thread_idx(thread_idx);
 #endif
 
-#if SIMPLER_DFX
-        orch_cycle_start = get_sys_cnt_aicpu();
-#endif
+        orch_timer.start();
         framework_bind_runtime(rt);
         if (*p_bind != nullptr) {
             (*p_bind)(rt);
@@ -737,10 +732,6 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             dep_gen_aicpu_close_run();
         }
         scope_stats_aicpu_close_run();
-#endif
-#if SIMPLER_DFX
-        uint64_t orch_cycle_end = get_sys_cnt_aicpu();
-        (void)orch_cycle_end;
 #endif
 
         // Print orchestrator profiling data
@@ -830,17 +821,11 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
 
         sched_ctx_.on_orchestration_done(runtime, rt, thread_idx, total_tasks);
     }
-#if SIMPLER_DFX
-    uint64_t orch_end_ts = get_sys_cnt_aicpu();
-    // Ride the orch window home to the host phase buffer so the host emits
-    // it as an `Orch` [STRACE] marker (the everyday path). The verbose
-    // per-thread device-log line below is now opt-in deep-dive.
-    aicpu_phase_set_window(AicpuPhase::OrchWindow, static_cast<uint64_t>(orch_cycle_start), orch_end_ts);
+    [[maybe_unused]] const auto orch_window = orch_timer.finish();
 #if SIMPLER_ORCH_PROFILING
     LOG_INFO(
-        "Thread %d: orch_start=%" PRIu64 " orch_end=%" PRIu64 " orch_cost=%.3fus", thread_idx,
-        static_cast<uint64_t>(orch_cycle_start), static_cast<uint64_t>(orch_end_ts),
-        cycles_to_us(orch_end_ts - orch_cycle_start)
+        "Thread %d: orch_start=%" PRIu64 " orch_end=%" PRIu64 " orch_cost=%.3fus", thread_idx, orch_window.start_cycle,
+        orch_window.end_cycle, cycles_to_us(orch_window.end_cycle - orch_window.start_cycle)
     );
     if (submitted_tasks >= 0) {
         LOG_INFO(
@@ -848,7 +833,6 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
         );
     }
 #endif  // SIMPLER_ORCH_PROFILING
-#endif  // SIMPLER_DFX
     LOG_INFO("Thread %d: Orchestrator completed", thread_idx);
     return 0;
 }
@@ -883,6 +867,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     // stamps below would have no valid slot and silently drop. Idempotent
     // onboard, where the filter gate already set this same value.
     platform_aicpu_affinity_set_thread_idx(thread_idx);
+    DFX_SCOPE(GraphBuild, thread_idx);
 
     // Orchestrator check
     if (thread_idx >= sched_thread_num_) {
@@ -1149,24 +1134,12 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
 
     LOG_INFO("%s", "aicpu_execute: Starting AICPU kernel execution");
 
-    // Each phase is bracketed by its own scope so the start/end boundaries are
-    // visible and an early `return` still records the end via the guard dtor.
-    {
-        AicpuPhaseScope preamble(AicpuPhase::Preamble);
-        // init() barriers every thread internally until init is complete on the
-        // leader (or a thread failed), then returns the status — so a non-zero
-        // return is authoritative on all threads and no extra spin is needed.
-        if (g_aicpu_executor.init(runtime) != 0) {
-            LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
-            return -1;
-        }
+    if (g_aicpu_executor.init(runtime) != 0) {
+        LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
+        return -1;
     }
 
-    int32_t rc = 0;
-    {
-        AicpuPhaseScope graph_build(AicpuPhase::GraphBuild);
-        rc = g_aicpu_executor.run(runtime);
-    }
+    const int32_t rc = g_aicpu_executor.run(runtime);
     if (rc != 0) {
         LOG_ERROR("aicpu_execute: Thread execution failed with rc=%d", rc);
     }
@@ -1177,7 +1150,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     // It hands off the terminal record after the phase scope closes.
     if (g_aicpu_executor.completion_gate_.claim_cleanup()) {
         {
-            AicpuPhaseScope post_orch(AicpuPhase::PostOrch);
+            DFX_SCOPE(PostOrch);
             LOG_INFO("aicpu_execute: Last thread finished, cleaning up");
             g_aicpu_executor.deinit(runtime);
         }

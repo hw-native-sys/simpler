@@ -19,10 +19,13 @@
 #include <type_traits>
 #include <vector>
 
+#include "aicpu/aicpu_device_config.h"
+#include "aicpu/device_phase_aicpu.h"
 #include "callable.h"
 #include "orchestrator.h"
 #include "runtime.h"
 #include "runtime_core.h"
+#include "common/runtime_phase.h"
 #include "scheduler/scheduler_context.h"
 
 class MixAdmissionTestPeer {
@@ -376,7 +379,36 @@ protected:
         EXPECT_EQ(MixAdmissionTestPeer::drain_pending(*context), 0);
         EXPECT_EQ(MixAdmissionTestPeer::drain_task(*context), nullptr);
     }
+
+    int32_t dispatch_with_device_timing() {
+        Runtime launch;
+        context->on_orchestration_done(&launch, runtime.get(), 1, 1);
+
+        DevicePhaseBufferStorage<1> buffer{};
+        reset_device_phase_buffer(&buffer, 1);
+        set_platform_phase_base(reinterpret_cast<uint64_t>(&buffer));
+        const int32_t result = context->resolve_and_dispatch(&launch, 0);
+        set_platform_phase_base(0);
+
+        const auto &window = buffer.phases[static_cast<int>(device_phase::Sched)];
+        EXPECT_NE(window.start_cycle, kPhaseUnset);
+        EXPECT_GT(window.end_cycle, window.start_cycle);
+        return result;
+    }
 };
+
+TEST_F(EarlyDispatchDeferredCompletion, DeviceTimingRecordsDispatchWithoutChipSwimlane) {
+    ASSERT_TRUE(orch->submit_dummy_task(CoreTaskArgs{}).task_id().is_valid());
+    EXPECT_EQ(dispatch_with_device_timing(), 1);
+}
+
+TEST_F(EarlyDispatchDeferredCompletion, DeviceTimingRecordsDispatchTimeoutWithoutChipSwimlane) {
+    submit(KernelKind::Aic);  // The simulated core never acknowledges the launch.
+    const int previous_timeout = get_scheduler_timeout_ms();
+    set_scheduler_timeout_ms(1);
+    EXPECT_EQ(dispatch_with_device_timing(), -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    set_scheduler_timeout_ms(previous_timeout);
+}
 
 TEST_F(EarlyDispatchDeferredCompletion, ReusedRingDoesNotPublishThePreviousRunsTaskCount) {
     Runtime launch;

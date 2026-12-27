@@ -28,6 +28,7 @@
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_core.h"
 #include "runtime.h"
+#include "common/runtime_phase.h"
 #include "spin_hint.h"
 
 // Performance profiling headers
@@ -50,6 +51,13 @@ static_assert(sizeof(simpler::hbg::Tensor) == TASKPAYLOAD_TENSOR_STRIDE);
 
 namespace {
 #if SIMPLER_DFX
+void log_sched_window(int32_t thread_idx, const AicpuPhaseRecord &window, bool timeout) {
+    LOG_INFO(
+        "Thread %d: sched_start=%" PRIu64 " sched_end%s=%" PRIu64 " sched_cost=%.3fus", thread_idx, window.start_cycle,
+        timeout ? "(timeout)" : "", window.end_cycle, cycles_to_us(window.end_cycle - window.start_cycle)
+    );
+}
+
 void capture_shared_ready_depth(SchedulerState *scheduler, int16_t shared_depth[CHIP_SWIMLANE_NUM_QUEUE_SHAPES]) {
     // Each shape's dispatch depth combines its regular lane with the sync-start
     // lane; both feed dispatch_ready_tasks for that shape. The clamp is
@@ -1050,10 +1058,9 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
     };
 #endif
 
+    AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx, SIMPLER_DFX);
     uint64_t last_progress_ts = get_sys_cnt_aicpu();
-#if SIMPLER_DFX
-    chip_swimlane.sched_start_ts = last_progress_ts;
-#endif
+    sched_timer.start(last_progress_ts);
     uint64_t observed_materialization = materializer_.progress();
     uint64_t scheduler_timeout_cycles = SCHEDULER_TIMEOUT_CYCLES;
     const int32_t scheduler_timeout_ms_override = get_scheduler_timeout_ms();
@@ -1242,7 +1249,7 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         if (SIMPLER_UNLIKELY(now - last_progress_ts > scheduler_timeout_cycles)) {
             if (check_resolution_timeout(
                     thread_idx, header, runtime, now, scheduler_timeout_cycles, observed_materialization,
-                    last_progress_ts
+                    last_progress_ts, sched_timer
                 )) {
                 break;
             }
@@ -1251,8 +1258,9 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         SPIN_WAIT_HINT();
     }
 
+    [[maybe_unused]] const auto sched_window = sched_timer.finish();
 #if SIMPLER_DFX
-    flush_async_poll(get_sys_cnt_aicpu());
+    flush_async_poll(sched_window.end_cycle);
 #endif
     flush_thread_diagnostics(thread_idx);
 
@@ -1261,7 +1269,7 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
 
 bool SchedulerContext::check_resolution_timeout(
     int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, uint64_t now, uint64_t scheduler_timeout_cycles,
-    uint64_t observed_materialization, uint64_t &last_progress_ts
+    uint64_t observed_materialization, uint64_t &last_progress_ts, AicpuPhaseTimer &sched_timer
 ) {
     for (int32_t s = 0; s < thread_plan_.scheduler_count(); ++s) {
         const auto &queue = sp_queues_[s];
@@ -1279,7 +1287,11 @@ bool SchedulerContext::check_resolution_timeout(
     if (rt_ && rt_->aicore_mailbox && rt_->aicore_mailbox->has_published_message()) return false;
     if (has_pending_work()) {
         // P tracks elapsed time only and has no dispatch iteration counters.
+        [[maybe_unused]] const auto window = sched_timer.finish(now);
         handle_timeout_exit(thread_idx, header, runtime, 0, 0);
+#if SIMPLER_DFX
+        log_sched_window(thread_idx, window, true);
+#endif
         return true;
     }
     return false;
@@ -1287,7 +1299,8 @@ bool SchedulerContext::check_resolution_timeout(
 
 bool SchedulerContext::check_idle_timeout(
     int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, uint64_t scheduler_timeout_cycles,
-    uint64_t last_progress_ts, int32_t &idle_iterations, int32_t last_progress_count, int32_t &timeout_rc
+    uint64_t last_progress_ts, int32_t &idle_iterations, int32_t last_progress_count, int32_t &timeout_rc,
+    AicpuPhaseTimer &sched_timer
 ) {
     // Polling: no deferred producer-release phase to drain on an idle pass.
     idle_iterations++;
@@ -1304,10 +1317,13 @@ bool SchedulerContext::check_idle_timeout(
     }
     // Only the owner can time out a running core. P handles stalled
     // dependencies and completion delivery even when every core is idle.
-    if (core_trackers_[thread_idx].has_any_running_cores() &&
-        get_sys_cnt_aicpu() - last_progress_ts > scheduler_timeout_cycles) {
-        timeout_rc = handle_timeout_exit(thread_idx, header, runtime, idle_iterations, last_progress_count);
-        return true;
+    if (core_trackers_[thread_idx].has_any_running_cores()) {
+        const uint64_t now = get_sys_cnt_aicpu();
+        if (now - last_progress_ts > scheduler_timeout_cycles) {
+            sched_timer.finish(now);
+            timeout_rc = handle_timeout_exit(thread_idx, header, runtime, idle_iterations, last_progress_count);
+            return true;
+        }
     }
     return false;
 }
@@ -1352,10 +1368,6 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     // PMU is definitionally off when profiling is compiled out; hard-set false
     // so dispatch keeps its overlapping (non-single-issue) fast path.
     constexpr bool pmu_active = false;
-#endif
-
-#if SIMPLER_DFX
-    chip_swimlane.sched_start_ts = get_sys_cnt_aicpu();
 #endif
 
 #if SIMPLER_DFX
@@ -1407,7 +1419,9 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 #endif
 
+    AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx, SIMPLER_DFX);
     uint64_t last_progress_ts = get_sys_cnt_aicpu();
+    sched_timer.start(last_progress_ts);
     auto note_progress = [&]() {
         idle_iterations = 0;
         last_progress_ts = get_sys_cnt_aicpu();
@@ -1560,7 +1574,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
                 note_progress();
             } else if (check_idle_timeout(
                            thread_idx, header, runtime, scheduler_timeout_cycles, last_progress_ts, idle_iterations,
-                           last_progress_count, timeout_rc
+                           last_progress_count, timeout_rc, sched_timer
                        )) {
                 break;
             }
@@ -1662,7 +1676,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         } else {
             if (check_idle_timeout(
                     thread_idx, header, runtime, scheduler_timeout_cycles, last_progress_ts, idle_iterations,
-                    last_progress_count, timeout_rc
+                    last_progress_count, timeout_rc, sched_timer
                 )) {
                 break;
             }
@@ -1680,6 +1694,8 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         }
     }
 
+    [[maybe_unused]] const auto sched_window = sched_timer.finish();
+
     // Polling: no deferred producer-release batch to drain at loop exit.
 
 #if SIMPLER_DFX
@@ -1695,18 +1711,18 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         debug_assert(final_pop_hit_delta < (1ULL << 32));
         debug_assert(final_pop_miss_delta < (1ULL << 32));
         if (final_pop_hit_delta != 0 || final_pop_miss_delta != 0) {
-            uint64_t t_now = get_sys_cnt_aicpu();
             int16_t phase_end_shared[CHIP_SWIMLANE_NUM_QUEUE_SHAPES];
             capture_phase_end(phase_end_shared);
             chip_swimlane_aicpu_record_sched_phase(
-                thread_idx, SchedPhaseKind::Dispatch, t_now, t_now, chip_swimlane.sched_loop_count, 0,
-                static_cast<uint32_t>(final_pop_hit_delta), static_cast<uint32_t>(final_pop_miss_delta),
-                phase_end_shared, phase_end_shared
+                thread_idx, SchedPhaseKind::Dispatch, sched_window.end_cycle, sched_window.end_cycle,
+                chip_swimlane.sched_loop_count, 0, static_cast<uint32_t>(final_pop_hit_delta),
+                static_cast<uint32_t>(final_pop_miss_delta), phase_end_shared, phase_end_shared
             );
             chip_swimlane.pop_hit_at_last_emit = chip_swimlane.pop_hit;
             chip_swimlane.pop_miss_at_last_emit = chip_swimlane.pop_miss;
         }
     }
+    log_sched_window(thread_idx, sched_window, timeout_rc != 0);
     log_chip_swimlane_summary(thread_idx, cur_thread_completed);
 #endif
 

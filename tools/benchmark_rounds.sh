@@ -15,7 +15,9 @@
 #   - Effective orch∪sched merged window, from the TMR orch/sched markers'
 #               device-domain ts+dur (the old device-log "Total", now pure-marker)
 #   - Orch      TMR chip.run.runner_run.device_wall.orch span
-#   - Sched     TMR chip.run.runner_run.device_wall.sched span
+#   - Sched     TMR and A2/A3 HBG chip.run.runner_run.device_wall.sched span
+#   - AICore    chip.run.runner_run.aicore_wall span when measured
+#   - Calendar  A5/A6 HBG chip.run.runner_run.device_wall.calendar span
 #
 # Usage:
 #   ./tools/benchmark_rounds.sh [-p <platform>] [-d <device>] [-n <rounds>] [-r <runtime>] [--serial-orch-sched]
@@ -150,7 +152,8 @@ to control which examples and cases to benchmark.
 Output:
   Per-round and average latency (microseconds), all from the [STRACE] markers:
   TMR: Host, Device, Effective, Orch, Sched.
-  HBG: Host, Device. Columns without captured markers are omitted.
+  HBG: Host, Device, Sched (A2/A3) or Calendar (A5), AICore when available.
+  Columns without captured markers are omitted.
   All metrics are parsed by strace_timing --rounds-table.
 USAGE
             exit 0
@@ -234,7 +237,9 @@ fi
 #     - Effective (us) orch∪sched merged window, from orch/sched device-domain ts+dur
 #     - Orch (us)      [STRACE] device_wall.orch span
 #     - Sched (us)     [STRACE] device_wall.sched span
-#   Effective/Orch/Sched come from TMR's AICPU phase subdivision.
+#     - AICore (us)    [STRACE] aicore_wall span
+#     - Calendar (us)  [STRACE] device_wall.calendar span
+#   Effective and Orch require TMR. Sched also applies to A2/A3 HBG.
 #   No CANN device log is read.
 # ---------------------------------------------------------------------------
 parse_timing() {
@@ -350,17 +355,21 @@ run_bench() {
 
     local avg_line
     avg_line=$(echo "$timing_output" | grep -E 'Avg (Host|Device|Orch|Sched|Effective):' | grep -v 'Trimmed' | head -1 || true)
-    local avg_host="-" avg_device="-" avg_effective="-" avg_sched="-" avg_orch="-"
+    local avg_host="-" avg_device="-" avg_effective="-" avg_sched="-" avg_orch="-" avg_calendar="-" avg_aicore="-"
     if [[ -n "$avg_line" ]]; then
         avg_host=$(     echo "$avg_line" | grep -oE 'Avg Host: [0-9.]+'      || true); avg_host=${avg_host##* }
         avg_device=$(   echo "$avg_line" | grep -oE 'Avg Device: [0-9.]+'    || true); avg_device=${avg_device##* }
         avg_effective=$(echo "$avg_line" | grep -oE 'Avg Effective: [0-9.]+' || true); avg_effective=${avg_effective##* }
         avg_sched=$(    echo "$avg_line" | grep -oE 'Avg Sched: [0-9.]+'     || true); avg_sched=${avg_sched##* }
+        avg_aicore=$(    echo "$avg_line" | grep -oE 'Avg AICore: [0-9.]+'     || true); avg_aicore=${avg_aicore##* }
+        avg_calendar=$(    echo "$avg_line" | grep -oE 'Avg Calendar: [0-9.]+'     || true); avg_calendar=${avg_calendar##* }
         avg_orch=$(     echo "$avg_line" | grep -oE 'Avg Orch: [0-9.]+'      || true); avg_orch=${avg_orch##* }
         [[ -z "$avg_host" ]]      && avg_host="-"
         [[ -z "$avg_device" ]]    && avg_device="-"
         [[ -z "$avg_effective" ]] && avg_effective="-"
         [[ -z "$avg_sched" ]]     && avg_sched="-"
+        [[ -z "$avg_aicore" ]]     && avg_aicore="-"
+        [[ -z "$avg_calendar" ]]     && avg_calendar="-"
         [[ -z "$avg_orch" ]]      && avg_orch="-"
     fi
 
@@ -370,6 +379,8 @@ run_bench() {
     SUMMARY_DEVICE+=("$avg_device")
     SUMMARY_EFFECTIVE+=("$avg_effective")
     SUMMARY_SCHED+=("$avg_sched")
+    SUMMARY_AICORE+=("$avg_aicore")
+    SUMMARY_CALENDAR+=("$avg_calendar")
     SUMMARY_ORCH+=("$avg_orch")
 }
 
@@ -386,6 +397,8 @@ SUMMARY_HOST=()
 SUMMARY_DEVICE=()
 SUMMARY_EFFECTIVE=()
 SUMMARY_SCHED=()
+SUMMARY_AICORE=()
+SUMMARY_CALENDAR=()
 SUMMARY_ORCH=()
 
 find_example_dir() {
@@ -451,12 +464,14 @@ done
 # ---------------------------------------------------------------------------
 if [[ ${#SUMMARY_NAMES[@]} -gt 0 ]]; then
     # Show only columns that have at least one non-"-" value
-    _has_host=0; _has_device=0; _has_orch=0; _has_sched=0; _has_effective=0
+    _has_host=0; _has_device=0; _has_orch=0; _has_sched=0; _has_effective=0; _has_calendar=0; _has_aicore=0
     for _i in "${!SUMMARY_NAMES[@]}"; do
         [[ "${SUMMARY_HOST[$_i]}"      != "-" ]] && _has_host=1
         [[ "${SUMMARY_DEVICE[$_i]}"    != "-" ]] && _has_device=1
         [[ "${SUMMARY_ORCH[$_i]}"      != "-" ]] && _has_orch=1
         [[ "${SUMMARY_SCHED[$_i]}"     != "-" ]] && _has_sched=1
+        [[ "${SUMMARY_AICORE[$_i]}"     != "-" ]] && _has_aicore=1
+        [[ "${SUMMARY_CALENDAR[$_i]}"     != "-" ]] && _has_calendar=1
         [[ "${SUMMARY_EFFECTIVE[$_i]}" != "-" ]] && _has_effective=1
     done
 
@@ -473,6 +488,8 @@ if [[ ${#SUMMARY_NAMES[@]} -gt 0 ]]; then
     if [[ $_has_effective -eq 1 ]]; then _hdr=$(printf "%s  %14s" "$_hdr" "Effective (us)"); _sep=$(printf "%s  %14s" "$_sep" "--------------"); fi
     if [[ $_has_orch      -eq 1 ]]; then _hdr=$(printf "%s  %12s" "$_hdr" "Orch (us)");      _sep=$(printf "%s  %12s" "$_sep" "------------"); fi
     if [[ $_has_sched     -eq 1 ]]; then _hdr=$(printf "%s  %12s" "$_hdr" "Sched (us)");     _sep=$(printf "%s  %12s" "$_sep" "------------"); fi
+    if [[ $_has_aicore     -eq 1 ]]; then _hdr=$(printf "%s  %12s" "$_hdr" "AICore (us)");     _sep=$(printf "%s  %12s" "$_sep" "------------"); fi
+    if [[ $_has_calendar     -eq 1 ]]; then _hdr=$(printf "%s  %12s" "$_hdr" "Calendar (us)");     _sep=$(printf "%s  %12s" "$_sep" "------------"); fi
     echo "$_hdr"
     echo "$_sep"
 
@@ -484,6 +501,8 @@ if [[ ${#SUMMARY_NAMES[@]} -gt 0 ]]; then
         if [[ $_has_effective -eq 1 ]]; then _row=$(printf "%s  %14s" "$_row" "${SUMMARY_EFFECTIVE[$_i]}"); fi
         if [[ $_has_orch      -eq 1 ]]; then _row=$(printf "%s  %12s" "$_row" "${SUMMARY_ORCH[$_i]}");      fi
         if [[ $_has_sched     -eq 1 ]]; then _row=$(printf "%s  %12s" "$_row" "${SUMMARY_SCHED[$_i]}");     fi
+        if [[ $_has_aicore     -eq 1 ]]; then _row=$(printf "%s  %12s" "$_row" "${SUMMARY_AICORE[$_i]}");     fi
+        if [[ $_has_calendar     -eq 1 ]]; then _row=$(printf "%s  %12s" "$_row" "${SUMMARY_CALENDAR[$_i]}");     fi
         echo "$_row"
     done
 
@@ -524,6 +543,8 @@ if [[ ${#SUMMARY_NAMES[@]} -gt 0 ]]; then
             print_delta_row "${SUMMARY_NAMES[$_i]}" "Effective" "${SUMMARY_EFFECTIVE[$_base_idx]}" "${SUMMARY_EFFECTIVE[$_i]}"
             print_delta_row "${SUMMARY_NAMES[$_i]}" "Orch"      "${SUMMARY_ORCH[$_base_idx]}"      "${SUMMARY_ORCH[$_i]}"
             print_delta_row "${SUMMARY_NAMES[$_i]}" "Sched"     "${SUMMARY_SCHED[$_base_idx]}"     "${SUMMARY_SCHED[$_i]}"
+            print_delta_row "${SUMMARY_NAMES[$_i]}" "AICore"     "${SUMMARY_AICORE[$_base_idx]}"     "${SUMMARY_AICORE[$_i]}"
+            print_delta_row "${SUMMARY_NAMES[$_i]}" "Calendar"     "${SUMMARY_CALENDAR[$_base_idx]}"     "${SUMMARY_CALENDAR[$_i]}"
         done
     fi
 fi

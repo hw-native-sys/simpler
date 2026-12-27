@@ -520,9 +520,6 @@ private:
     struct IdleWatchdog {
         uint64_t timeout_cycles{SCHEDULER_TIMEOUT_CYCLES};
         uint64_t last_progress_ts{0};
-#if SIMPLER_DFX
-        uint64_t sched_start_ts{0};
-#endif
         int32_t idle_iterations{0};
         int32_t timeout_rc{0};
         bool stall_warning_reported{false};
@@ -557,13 +554,9 @@ private:
     __attribute__((noinline, cold)) int32_t handle_timeout_exit(
         int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t idle_iterations,
         int32_t last_progress_count
-#if SIMPLER_DFX
-        ,
-        uint64_t sched_start_ts
-#endif
     );
 
-#if SIMPLER_DFX
+#if SIMPLER_SCHED_PROFILING
     __attribute__((noinline, cold)) void log_chip_swimlane_summary(int32_t thread_idx, int32_t cur_thread_completed);
 #endif
 

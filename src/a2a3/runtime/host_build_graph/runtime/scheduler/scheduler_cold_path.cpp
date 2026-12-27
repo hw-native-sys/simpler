@@ -392,28 +392,12 @@ int32_t SchedulerContext::handle_timeout_exit(
 #endif
         emergency_shutdown(runtime);
     }
-#if SIMPLER_DFX
-    const uint64_t sched_start_ts = sched_chip_swimlane_[thread_idx].sched_start_ts;
-    uint64_t sched_timeout_ts = get_sys_cnt_aicpu();
-    LOG_INFO(
-        "Thread %d: sched_start=%" PRIu64 " sched_end(timeout)=%" PRIu64 " sched_cost=%.3fus", thread_idx,
-        static_cast<uint64_t>(sched_start_ts), static_cast<uint64_t>(sched_timeout_ts),
-        cycles_to_us(sched_timeout_ts - sched_start_ts)
-    );
-#endif
     return -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
 }
 
 #if SIMPLER_DFX
 void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, int32_t cur_thread_completed) {
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
-    uint64_t sched_end_ts = get_sys_cnt_aicpu();
-    LOG_INFO(
-        "Thread %d: sched_start=%" PRIu64 " sched_end=%" PRIu64 " sched_cost=%.3fus", thread_idx,
-        static_cast<uint64_t>(chip_swimlane.sched_start_ts), static_cast<uint64_t>(sched_end_ts),
-        cycles_to_us(sched_end_ts - chip_swimlane.sched_start_ts)
-    );
-
     uint64_t sched_total =
         chip_swimlane.sched_complete_cycle + chip_swimlane.sched_dispatch_cycle + chip_swimlane.sched_idle_cycle;
     if (sched_total == 0) sched_total = 1;

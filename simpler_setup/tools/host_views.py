@@ -56,18 +56,12 @@ LOG_LABELS = {
     "node.activate": "Activate",
     "chip.run": "Host call",
     "chip.run.runner_run": "Host runner",
-    "chip.run.runner_run.device_wall.entry": "AICPU Entry",
-    "chip.run.runner_run.device_wall.exit": "AICPU Exit",
     "chip.run.bind": "Native Prepare",
     "chip.run.stage_inputs": "Stage Inputs",
     "chip.run.prepare_execution": "Prepare Execution",
     "chip.run.publish_image": "Publish Image",
 }
-STREAM_ROLES = {
-    "host_device_execution": "AICPU Stream",
-    "host_device_phase": "AICPU Stream",
-    "host_aicore_execution": "AICore Stream",
-}
+STREAM_CATEGORIES = {"host_device_execution", "host_device_phase", "host_aicore_execution"}
 
 
 def _source_name(event):
@@ -87,7 +81,7 @@ def _actor(event):
     if (
         type(pid) is not int
         or pid <= 0
-        or (event.get("cat") not in STREAM_ROLES and (type(tid) is not int or tid <= 0))
+        or (event.get("cat") not in STREAM_CATEGORIES and (type(tid) is not int or tid <= 0))
     ):
         raise ValueError("Host event requires a real OS PID/TID")
     return pid, tid
@@ -169,18 +163,20 @@ def _present(event, role, resident_runs):
     args.pop("display_group", None)
     args.pop("detail_group", None)
     category = event.get("cat")
-    if category in STREAM_ROLES or (category == "host_lifetime" and name in LOG_LABELS):
+    if category in STREAM_CATEGORIES or (category == "host_lifetime" and name in LOG_LABELS):
         prefix = (
             f"inv{args['host_invocation']}"
             if "host_invocation" in args and not args.get("run_id")
             else f"run{args['run_id']}"
         )
         if category == "host_device_execution":
-            label = "AICPU RunWall"
+            label = args.get("dl", "AICPU_RunWall").replace("_", " ")
             args["measurement"] = (
-                "Current onboard RunWall spans the first AICPU callback entry to the last pre-return timestamp, "
-                "including filtered callbacks. Older onboard traces may cover only aicpu_execute."
+                "Onboard RunWall spans the first AICPU callback entry to the last pre-return timestamp, "
+                "including filtered callbacks."
             )
+        elif category == "host_device_phase":
+            label = args["dl"].replace("_", " ")
         elif category == "host_aicore_execution":
             label = "AICore Compute"
             args["measurement"] = "First kernel start to last output fence across AICores, including scheduling gaps"
@@ -208,7 +204,7 @@ def _present(event, role, resident_runs):
     if "correlation_original_name" in args:
         args["correlation_original_name"] = event["name"]
     event["name"] = step_run_label(event["name"], args)
-    if category in STREAM_ROLES:
+    if category in STREAM_CATEGORIES:
         event["cname"] = "good" if category == "host_aicore_execution" else "rail_animation"
     elif category in {"host_lifetime", "host_async_span"}:
         event["cname"] = "cq_build_running" if "hp" in args else "rail_response"
@@ -377,7 +373,9 @@ def _process_tracks(members):
             track = str(args["ht"])
             if not track:
                 raise ValueError("empty logical track")
-            args["track_kind"] = "device observation" if event.get("cat") in STREAM_ROLES else "logical observation"
+            args["track_kind"] = (
+                "device observation" if event.get("cat") in STREAM_CATEGORIES else "logical observation"
+            )
             tracks[track].append(event)
         else:
             args["track_kind"] = "OS thread"

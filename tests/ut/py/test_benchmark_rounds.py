@@ -32,11 +32,11 @@ def _fake_python_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
             #!/usr/bin/env bash
             set -euo pipefail
             if [[ "${1:-}" == "-m" ]]; then
-                cat <<'EOF'
+                cat <<EOF
               Round      Host (us)   Device (us)
               ----------------------------------
               0              100.0          20.0
-              Avg Host: 100.0 us  |  Avg Device: 20.0 us [1/1]  (1 rounds)
+              Avg Host: 100.0 us  |  Avg Device: 20.0 us [1/1] ${FAKE_DEVICE_COLUMNS:-} (1 rounds)
             EOF
                 exit 0
             fi
@@ -82,6 +82,23 @@ def _invoked_cases(invocations: Path) -> list[tuple[str, str, str]]:
         assert "--skip-golden" in args
         assert args[case_idx + 2 : case_idx + 4] == ["--manual", "include"]
     return result
+
+
+@pytest.mark.parametrize(
+    ("platform", "columns", "labels"),
+    [
+        ("a2a3", "| Avg Sched: 8.5 us", ["Sched (us)"]),
+        ("a5", "| Avg AICore: 5.5 us | Avg Calendar: 8.5 us", ["AICore (us)", "Calendar (us)"]),
+    ],
+)
+def test_hbg_summary_preserves_measured_device_columns(tmp_path, monkeypatch, platform, columns, labels):
+    monkeypatch.setenv("FAKE_DEVICE_COLUMNS", columns)
+    result, _ = _run_harness(tmp_path, "--runtime", "host_build_graph", "--platform", platform, "--rounds", "1")
+    assert result.returncode == 0, result.stderr
+    summary = result.stdout.split("Performance Summary (host_build_graph)")[-1]
+    assert all(label in summary for label in labels)
+    assert "8.5" in summary
+    assert "Effective (us)" not in summary
 
 
 @pytest.mark.parametrize(
@@ -325,7 +342,7 @@ def test_help_lists_both_runtime_metric_shapes(tmp_path: Path) -> None:
     assert "tensormap_and_ringbuffer (default)" in result.stdout
     assert "host_build_graph" in result.stdout
     assert "TMR: Host, Device, Effective, Orch, Sched." in result.stdout
-    assert "HBG: Host, Device." in result.stdout
+    assert "HBG: Host, Device, Sched (A2/A3) or Calendar (A5)" in result.stdout
     assert not invocations.exists()
 
 

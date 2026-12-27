@@ -212,6 +212,7 @@ execution can overlap preparation of another invocation.
 | `chip.run.runner_run` | Elapsed runner lifetime from submission through drain. Its parent on the logical Host Call track is `chip.run`. |
 | `chip.run.runner_run.device_wall` | AICPU RunWall, measured in device time. |
 | `chip.run.runner_run.device_wall.entry` | First Simpler AICPU callback entry to the first call to `aicpu_execute`. |
+| `chip.run.runner_run.device_wall.execute` | First call to `aicpu_execute` through the last return. |
 | `chip.run.runner_run.device_wall.exit` | Last return from `aicpu_execute` to the last pre-return timestamp across all callbacks. |
 | `chip.run.runner_run.aicore_wall` | A5 HBG AICore work window measured in device time. |
 | `chip.run.retire_execution`, `chip.run.finalize` | Onboard retirement after successful completion observation and native result finalization. Paths vary with the caller. |
@@ -236,18 +237,15 @@ run uses a private snapshot, the upload and wait occur **after**
 
 Both runtimes support the optional `device_wall` span. Onboard it covers all
 Simpler AICPU callbacks, including those filtered out at entry. Its
-[entry and exit](device-phases.md#entry-and-exit) spans are available
-on hardware when device timing yields valid, positive intervals. The
-`.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}`
-children are TMR-only; HBG orchestration runs on the host and stamps none of
-those phases. All emitted device spans are tagged `clk=dev`.
-Onboard, the AICPU stamps raw sys-counter cycles into a host-allocated buffer
-(whose address rides on `KernelArgs::device_wall_data_base`), the host reads it
-back after stream-sync, converts cycles → ns, and emits the marker. `orch`/
-`sched` are the orchestrator/scheduler windows that formerly only appeared as
-device-log lines. A phase that was never stamped
-(0 ns) is skipped — e.g. `so_load` is ~0 on a cached-callable run. See
-[device-phases.md](device-phases.md) for the device-side mechanism.
+[entry, execute and exit](device-phases.md#entry-execute-and-exit) spans are available
+on hardware when device timing yields valid, positive intervals.
+
+The Host emits `clk=dev` with a [phase declaration](device-phases.md#fixed-phases-implemented)
+on RunWall and each measured child. Both `--tree` and the Host timeline use
+the declared parent and label. The timeline projects each child's offset
+from its own RunWall onto its declared track. TMR can run Orch and Sched
+concurrently on separate tracks. HBG builds its graph on the Host and
+reports [Sched on A2/A3 or Calendar on A5/A6](device-phases.md#scheduler-window).
 
 With device timing enabled, A5 HBG also emits
 `chip.run.runner_run.aicore_wall`, shown
@@ -453,9 +451,14 @@ python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane_detail.jso
     --host-phase-records outputs/<case>/host_phase_records.jsonl
 ```
 
-`strace_timing` groups by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
-buckets by `hid`, and prints each callable's mean `chip.run` plus per-stage
-means. Use `host_trace` for the individual calls in [Perfetto](https://ui.perfetto.dev).
+`strace_timing` groups by `(pid, inv)` and buckets calls by `hid`. All three
+summaries count only groups with a `chip.run` root. Registration and proof
+records outside a call remain available in the raw log.
+The default table reports mean durations. The tree reports the median of
+each stage's recorded samples. It resolves dotted Host names across the
+callable so a missing Host ancestor in one call does not split the samples.
+Device parents (`dp`) must be present and valid in the same call.
+Use `host_trace` for the individual calls in [Perfetto](https://ui.perfetto.dev).
 The timeline keeps the recorded call and runner intervals visible alongside
 any detailed Host stages.
 
@@ -504,7 +507,8 @@ measured hardware execution. The same rules apply at every Worker level.
 | OS thread | A measured call, wait or instant on its real PID and TID | Nested intervals share the thread. A parent includes its children. Time also includes descheduling. |
 | Child dispatch, per worker | Start of parent `dispatch` to start of matching `complete` | Several tasks can be in flight. The interval includes queueing, child work and the return to the Scheduler. |
 | Host Call | Native `chip.run` lifetime with `chip.run.runner_run` nested inside | A later invocation can begin while another still holds a result. |
-| AICPU Stream | AICPU RunWall on each device | Compare the previous RunWall end to the next RunWall start. |
+| AICPU Stream | AICPU RunWall on each device, with measured Entry, Execute and Exit inside it | Compare the previous RunWall end to the next RunWall start. Calendar appears inside Execute on A5/A6 HBG. |
+| Runtime tracks | Measured phases on the declared tracks, including AICPU Scheduler | Compare overlapping role windows within the same Execute interval. |
 | AICore Stream | First recorded kernel start to last recorded output fence, including internal gaps | Compare successive AICore windows on the same device. Use Chip Swimlane for internal detail. |
 
 A thread has one lane. A crossing pair of thread scopes is a capture error.
@@ -590,8 +594,13 @@ Missing, incomplete, invalid or contradictory samples leave a visibly
 uncalibrated placement at the earliest feasible Host bound. A complete
 envelope requires a Host call, runner, AICPU launch and RunWall with
 absolute cycles. The AICore interval additionally requires valid bounds
-at the same counter frequency. Unplaced device records remain in
-`unalignedDeviceSpans`. Same-card gaps come directly from cycle differences.
+at the same counter frequency. Select RunWall in Perfetto to see
+`unplaced_device_spans` when the capture contains child records that the
+timeline could not place. The field lists their marker names relative to
+`device_wall`. For example, Entry and Exit without phase declarations
+appear as `entry, exit` in the details. The exporter keeps the raw records
+in `unalignedDeviceSpans` and never guesses their tracks from their names.
+Same-card gaps come directly from cycle differences.
 For comparisons across cards include each card's placement error.
 
 #### Trace a result back to its caller

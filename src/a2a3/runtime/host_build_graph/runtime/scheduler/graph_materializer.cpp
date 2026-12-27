@@ -12,6 +12,7 @@
 #include "scheduler_context.h"
 #include "device/graph_image_source.h"
 #include "runtime.h"
+#include "common/runtime_phase.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 
 int32_t GraphMaterializer::run(SchedulerContext &scheduler, Runtime *runtime, int32_t thread_idx) {
@@ -29,6 +30,8 @@ int32_t GraphMaterializer::run(SchedulerContext &scheduler, Runtime *runtime, in
     // Discovery belongs to M, after P/S are released. Never collect the whole
     // Graph list on a bootstrap leader before unrelated ready kernels can run.
     auto &tasks = *scheduler.sched_->task_view.tasks;
+    AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx);
+    sched_timer.start();
     for (int32_t id = 0; id < scheduler.total_tasks_; ++id) {
         if (scheduler.check_latched_sched_error(thread_idx, header, runtime) == LoopAction::BREAK_LOOP) break;
         if (tasks.is_completed(id)) continue;
@@ -89,6 +92,7 @@ int32_t GraphMaterializer::run(SchedulerContext &scheduler, Runtime *runtime, in
         }
         if (result_code < 0) break;
     }
+    sched_timer.finish();
     done_.store(true, std::memory_order_release);
     scheduler.flush_thread_diagnostics(thread_idx);
     return result_code < 0 ? result_code : prepared_total;

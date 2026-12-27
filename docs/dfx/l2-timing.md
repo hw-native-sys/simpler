@@ -1,4 +1,4 @@
-# L2 Timing — host_wall / device_wall / Effective / Orch / Sched (`[STRACE]`)
+# L2 timing from `[STRACE]` markers
 
 Host timing is enabled by default. Set `SIMPLER_DEVICE_STRACE_ENABLE=1`
 for device timing. Both use `[STRACE]` markers compiled with
@@ -26,21 +26,14 @@ opt-in (`--enable-chip-swimlane`) and documented separately in
 Mixed Host/Device chip swimlanes that need a clock alignment log automatically
 enable device timing for that run. See [device marker settings](device-phases.md#gating-device-domain-markers).
 
-For both onboard runtimes, [`device_wall.entry` and `device_wall.exit`](device-phases.md#entry-and-exit)
-measure the parts of RunWall before the first `aicpu_execute` call and after its last return.
+For both onboard runtimes, [`device_wall.entry`, `device_wall.execute` and
+`device_wall.exit`](device-phases.md#entry-execute-and-exit) describe the three
+parts of RunWall around and inside `aicpu_execute`.
 
-For `tensormap_and_ringbuffer`, nested under `device_wall` are the AICPU
-orchestrator / scheduler sub-spans (`clk=dev`; captured on both onboard and
-sim):
-
-| Span | Window |
-| ---- | ------ |
-| **`…device_wall.orch`** (Orch) | orchestrator run window — graph construction on the AICPU. |
-| **`…device_wall.sched`** (Sched) | scheduler dispatch/execution window. |
-
-`host_build_graph` also emits `device_wall`, but its orchestration runs on the
-host and it stamps no device-side Orch/Sched phases. Its rounds table therefore
-contains Host / Device only.
+TMR records Orch and Sched under Execute on separate tracks. HBG builds
+its graph on the Host and measures [Sched on A2/A3 and Calendar on
+A5/A6](device-phases.md#scheduler-window). Basic device markers are available
+with `SIMPLER_DFX=0`.
 
 Onboard `device_wall` includes the entry gate, AICPU initialization and
 completion cleanup. Platform launch and return overhead outside the Simpler
@@ -76,11 +69,10 @@ python -m simpler_setup.tools.strace_timing run.log --rounds-table
   Avg Host: 468000.0 us  |  Avg Device: 9010.0 us [100/100]  |  Avg Effective: 930.0 us  |  Avg Orch: 539.0 us  |  Avg Sched: 928.0 us  (100 rounds)
 ```
 
-One column per `[STRACE]` wall found — **Host** always, plus **Device** /
-**Orch** / **Sched** / **Effective** whenever those markers were captured. TMR
-captures all five on onboard and sim; HBG captures Host / Device. A column is
-hidden when every round read 0, and an individual phase whose duration rounds
-to 0 is not emitted. Because the offline tool groups markers by `(pid, inv)`,
+**Host** is always shown. The other columns depend on the captured markers.
+**Effective** requires both the Orch and Sched markers. **AICore** measures
+the AICore work window. A column is hidden when every round reads 0.
+Because the offline tool groups markers by `(pid, inv)`,
 this works for **L3 multi-round too** (each chip-child's `simpler_run` is its own
 invocation).
 
@@ -90,9 +82,11 @@ invocation).
 | ------ | ---------- |
 | **Host** | `chip.run` span — host wall incl. Python/dispatch overhead. |
 | **Device** | `device_wall` span — AICPU RunWall. |
-| **Effective** | TMR only: `max(orch_end, sched_end) − min(orch_start, sched_start)` — the orch∪sched merged window (the effective on-device execution window). Computed from the orch/sched markers' **device-domain** `ts`+`dur` (the device spans carry a device-clock start offset, not the host emit time). This is the old device-log "Total", now derived purely from the markers — no device log needed. |
-| **Orch** | TMR only: `…device_wall.orch` span — device orchestrator (graph-build) window. |
-| **Sched** | TMR only: `…device_wall.sched` span — scheduler dispatch/execution window. |
+| **Effective** | Elapsed time from the earlier start through the later end of TMR Orch and Sched. Requires both markers. |
+| **Orch** | TMR orchestration window (`device_wall.orch`). |
+| **Sched** | AICPU scheduling window for TMR and A2/A3 HBG (`device_wall.sched`). |
+| **Calendar** | A5/A6 HBG START through the last retirement acknowledgement, including AICore execution (`device_wall.calendar`). |
+| **AICore** | `…runner_run.aicore_wall` span from first business-kernel start to the last business-kernel output barrier. |
 
 For TMR, use Orch/Sched/Effective to compare graph building and scheduling.
 These role-based windows can overlap within `device_wall`.

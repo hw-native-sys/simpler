@@ -27,7 +27,27 @@ namespace {
 constexpr int kThreads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
 constexpr int kWall = static_cast<int>(AicpuPhase::RunWall);
 constexpr int kExecutor = static_cast<int>(AicpuPhase::Executor);
-constexpr int kSched = static_cast<int>(AicpuPhase::SchedWindow);
+constexpr int kSched = static_cast<int>(runtime_phase<0>());
+
+TEST(AicpuRunWall, RuntimeTimerReusesTicksAndPreservesTheFirstFinish) {
+    DevicePhaseBufferStorage<kThreads> buffer{};
+    reset_device_phase_buffer(&buffer, kThreads);
+    set_platform_phase_base(reinterpret_cast<uint64_t>(&buffer));
+    AicpuPhaseTimer timer(runtime_phase<0>(), 1);
+    timer.start(100);
+    timer.finish(200);
+    EXPECT_EQ(timer.finish(300).end_cycle, 200u);
+    set_platform_phase_base(0);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + kSched].start_cycle, 100u);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + kSched].end_cycle, 200u);
+    AicpuPhaseTimer disabled(runtime_phase<0>(), 0);
+    disabled.start(100);
+    EXPECT_EQ(disabled.finish(200).start_cycle, kPhaseUnset);
+    AicpuPhaseTimer profile(runtime_phase<0>(), 0, true);
+    profile.start(100);
+    EXPECT_EQ(profile.finish(200).end_cycle, 200u);
+    EXPECT_EQ(buffer.phases[kSched].start_cycle, kPhaseUnset);
+}
 
 TEST(AicpuRunWall, FilteredCallbacksSupplyBothExtremesAfterIdentityRelease) {
     DevicePhaseBufferStorage<kThreads> buffer{};
@@ -51,7 +71,11 @@ TEST(AicpuRunWall, FilteredCallbacksSupplyBothExtremesAfterIdentityRelease) {
             const int32_t role = platform_aicpu_affinity_thread_idx();
             cycle = role == 0 ? 170 : 160;
             const int rc = aicpu_time_executor(base, role, [role] {
-                if (role == 0) aicpu_phase_set_window(AicpuPhase::SchedWindow, 175, 225);
+                if (role == 0) {
+                    AicpuPhaseTimer timer(runtime_phase<0>(), role);
+                    timer.start(175);
+                    timer.finish(225);
+                }
                 cycle = role == 0 ? 240 : 230;
                 return role == 0 ? 0 : -7;
             });

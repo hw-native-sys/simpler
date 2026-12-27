@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "common/runtime_phase.h"
 #include "aicore_lifecycle.h"
 #include "profiling_config.h"
 #if SIMPLER_DFX
@@ -27,6 +28,7 @@
 #include "aicpu/args_dump_aicpu.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
+#include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/platform_regs.h"
@@ -464,6 +466,10 @@ void AicoreLifecycle::publish_lifecycle_start() {
             core_swimlane_task_start(core.physical_core_id);
         }
     }
+    if (lifecycle_notify_ != nullptr) {
+        if (auto *phases = aicpu_phase_records(get_platform_phase_base(), 0); phases != nullptr)
+            phases[static_cast<int>(device_phase::Calendar)].start_cycle = get_sys_cnt_aicpu();
+    }
     started_.store(true, std::memory_order_release);
     publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_);
     lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kStart), std::memory_order_relaxed);
@@ -545,9 +551,12 @@ int32_t AicoreLifecycle::finish_shutdown_partition(
                     &runtime->get_workers()[core_id].retired_lifecycle, &runtime->get_teardown_gates()[core_id]
                 };
             }
+            auto *last_ack_cycle = get_platform_phase_base() != 0 && started_.load(std::memory_order_acquire) ?
+                                       &thread_work_windows_[thread_idx].retirement_cycle :
+                                       nullptr;
             rc = platform_retire_calendar_handshake_group(
                 hs_targets, count, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, deadline, released, poll_fn,
-                poll_context
+                poll_context, last_ack_cycle
             );
             // A timeout is still an error. After START the RTS packet must
             // outlive even a late descriptor read. Keep this callback alive
@@ -561,7 +570,8 @@ int32_t AicoreLifecycle::finish_shutdown_partition(
                     LOG_ERROR("AICore retirement: retaining launch arguments for %zu pending readers", pending);
                     latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::TIMEOUT);
                     if (platform_retire_calendar_handshake_group(
-                            hs_targets, pending, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, UINT64_MAX, nullptr
+                            hs_targets, pending, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, UINT64_MAX, nullptr,
+                            nullptr, nullptr, last_ack_cycle
                         ) == 0)
                         std::fill_n(released, count, true);
                 }
@@ -645,6 +655,17 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
             retired, core_count_
         );
         return false;
+    }
+    // Only the completion owner can prove that every partition retired.
+    // Use the last ACK observation, excluding the join and diagnostic flush.
+    if (auto *phases = aicpu_phase_records(get_platform_phase_base(), 0); phases != nullptr) {
+        auto &calendar = phases[static_cast<int>(device_phase::Calendar)];
+        if (calendar.start_cycle != kPhaseUnset) {
+            for (int32_t t = 0; t < aicpu_thread_num_; ++t) {
+                const auto ack = thread_work_windows_[t].retirement_cycle;
+                if (ack > calendar.end_cycle) calendar.end_cycle = ack;
+            }
+        }
     }
     if (is_core_swimlane_enabled()) simpler_aicpu_core_swimlane_snapshot();
     if (is_dump_args_enabled()) {

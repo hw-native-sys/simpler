@@ -1,76 +1,102 @@
-# Device-side phase timing — fixed AICPU phases + the variable-phase plan
+# Device phase timing
 
-The AICPU **cannot write the host log on its hot path** — logging perturbs the
-very timing it would measure, and the AICore side has no log path at all.
-Instead it **stamps raw `get_sys_cnt_aicpu()` cycles into a host-allocated
-buffer**; the host reads the buffer back after stream-sync and converts cycles
-→ ns. This is how `device_wall` has always worked; this doc describes the
-generalization to a fixed set of phases, and the design for variable phases.
+AICPU producers record two raw counter readings per interval. Host reduces
+those readings after completion, converts them to nanoseconds and emits
+`[STRACE]` markers. The device hot path carries no strings or registration
+calls. Detailed per-task and per-loop events use the separate Chip Swimlane
+collectors.
 
 ## Fixed phases (implemented)
 
-On A2/A3, A5 and A6, onboard `RunWall` spans the earliest entry into a
-Simpler AICPU callback through the latest timestamp just before a callback
-returns. It includes callbacks filtered out by the affinity gate, entry
-initialization, execution and completion cleanup. Platform work before the
-first entry and after the last return lies outside this window.
+The platform owns `RunWall` and `Executor`. Each runtime defines one ordered
+table in [TMR](../../src/common/tensormap_and_ringbuffer/runtime_device_phases.h)
+or [HBG](../../src/common/host_build_graph/runtime_device_phases.h).
+For example, TMR declares GraphBuild with this row and measures it at the
+start of the corresponding scope.
 
-`enum class AicpuPhase` (`src/common/platform/include/common/device_phase.h`):
+```cpp
+// Phase, parent, track, optional display label
+X(GraphBuild, Execute, Runtime)
 
-| Phase | Window |
-| ----- | ------ |
-| `RunWall` | AICPU callback window (`device_wall`, phase 0) |
-| `Executor` | Internal onboard window from the first call to `aicpu_execute` through the last return |
-| `Preamble` | executor init + wait-for-init before orchestration |
-| `SoLoad` | orchestration-SO `dlopen` (real cost only on a first/changed callable; ~0 when cached) |
-| `GraphBuild` | `orchestrate()` — submit tasks (the scheduler dispatches concurrently). **A container** for the two prep sub-phases below plus the `OrchWindow`/`SchedWindow` work. |
-| `ConfigValidate` | (inside `GraphBuild`, orch thread) `config_func()` + arg-count validate |
-| `SmReset` | (inside `GraphBuild`, orch thread) SM/ring reset + finalize + bind, up to releasing the scheduler threads |
-| `PostOrch` | last-thread teardown after the run completes — a2a3 deinit invalidates host-DMA/SDMA-published state before reset; a5 resets scheduler state without cache invalidation. Stamped only on the thread that finishes last, so it is the real teardown tail, strictly after `sched`. |
-| `OrchWindow` | orchestrator thread's submit window (the former device-log `orch_start/end`) |
-| `SchedWindow` | scheduler thread's dispatch window (the former device-log `sched_start/end`) |
+// In AicpuExecutor::run, reuse the resolved role.
+DFX_SCOPE(GraphBuild, thread_idx);
+```
 
-`ConfigValidate` and `SmReset` break out the per-run prep the
-orchestrator thread does **inside `GraphBuild`, before the `OrchWindow` opens**
-(the scheduler threads spin-wait on `runtime_init_ready_` across this whole
-region). The orchestrator stamps both phases. Construction runs separately
-on the control stream before the first invocation.
+Host and AICPU compile the same rows into consecutive slots, starting at
+`RuntimeBegin`. Append a row after its parent to preserve existing slot numbers.
+A ninth runtime phase fails compilation. The device writes only the two ticks
+to its slot. `DFX_SCOPE(GraphBuild)` uses the bound execution role when the
+caller omits the index. Use `AicpuPhaseTimer` for explicit boundaries or to
+reuse existing counter readings.
 
-`OrchWindow` / `SchedWindow` replace the device-log `Orch` / `Sched` lines for
-everyday use: the orchestrator and each scheduler thread store their
-already-measured window into the host buffer, the host reduces across threads
-(`Sched` = `min(start)..max(end)` over the scheduler threads) and emits them as
-markers. The verbose per-thread `orch_start=…` / `sched_start=…` / `Scheduler
-summary` (loops, tasks_scheduled) device-log lines are gated behind
-`SIMPLER_ORCH_PROFILING` / `SIMPLER_SCHED_PROFILING` (default off) as an opt-in
-deep-dive — see [l2-timing.md](l2-timing.md).
+Host converts each PascalCase phase name to a snake_case marker ID at compile
+time. The example yields `di=graph_build dp=execute dt=AICPU_Runtime dl=AICPU_GraphBuild`.
+A fourth column overrides the default label. The platform maps the `Execute`
+parent to RunWall in simulation, which has no executor boundary.
 
-### Entry and exit
+Host converts each declaration to four fields on the phase marker.
+
+| Field | Meaning |
+| ----- | ------- |
+| `di` | Unique phase ID within the invocation. |
+| `dp` | Parent ID, omitted on RunWall. |
+| `dt` | Serial track. Concurrent siblings use distinct tracks. |
+| `dl` | Display label. Underscores in labels and track names render as spaces. |
+
+For example, `di=sched dp=execute dt=AICPU_Scheduler dl=AICPU_Sched` puts
+Sched under Execute in the tree and on the scheduler track in the timeline.
+The tree, Host Swimlane and `--rounds-table` use the same parent chain and
+check time containment within one invocation. Only ancestors on the same
+track enclose a rendered slice.
+Missing parents, duplicate IDs, intervals outside a parent and overlapping
+siblings on a serial track prevent placement. The original measurements
+remain in the log. The rounds table excludes invalid phases from averages
+and computes Effective only for rounds with valid Orch and Sched windows.
+
+### Entry, execute and exit
 
 These spans apply to HBG and TMR on A2/A3 and A5, and to HBG on A6.
 With device timing enabled, each execution role records an internal
 `AicpuPhase::Executor` window. The host takes the earliest call and latest
-return across roles and derives two [child spans](host-trace.md#span-tree)
+return across roles and derives three [child spans](host-trace.md#span-tree)
 from the same run's `RunWall`.
 
 * `entry` = first call to `aicpu_execute` − first Simpler AICPU callback entry.
+* `execute` = last return from `aicpu_execute` − first call to `aicpu_execute`.
 * `exit` = last pre-return timestamp across all callbacks − last return from `aicpu_execute`.
 
 The executor window must lie inside `RunWall`. The host emits only positive
 durations. `entry` starts at `ts=0` and `exit` ends at the end of `RunWall`.
-Simulation and older traces lack these boundaries, so neither span can be inferred.
+The three spans share the same boundary offsets after conversion to nanoseconds.
+Simulation measures RunWall from the host clock and has no executor boundaries.
 TMR's `Preamble` measures initialization inside `aicpu_execute`, after `entry`.
 Overlapping subphases such as `orch` and `sched` must be counted only once.
+
+### Scheduler window
+
+| Runtime | Marker | Boundaries |
+| ------- | ------ | ---------- |
+| TMR | `device_wall.sched` | First scheduler entering dispatch through the last scheduler finishing dispatch and completion. |
+| A2/A3 HBG | `device_wall.sched` | First scheduling loop entry through the last loop exit across dispatchers, the completion resolver and any graph materializer. Initialization and core retirement lie outside the window. |
+| A5/A6 HBG | `device_wall.calendar` | AICPU publication of Calendar START through the last successful retirement acknowledgement observed by a nonempty partition. |
+
+These are elapsed windows. Calendar includes AICore execution and the exit
+handshake. Its endpoint precedes the release writes that follow the last
+acknowledgement. A late acknowledgement still counts if the partition
+recovers after a timeout. The timeout error remains visible to the caller.
+The completion owner publishes the window only after all cores
+have retired. [AICore Wall](host-trace.md#span-tree) measures the separate
+business-kernel window. HBG builds the graph on the Host, where
+`chip.run.bind.host_orch` records orchestration when bind detail is enabled.
 
 ### Buffer layout & flow
 
 * Host allocates one fixed buffer with layout `DevicePhaseBufferHeader |
   AicpuPhaseRecord[] | TaskTimingRecord[]`. The 32-byte header precedes ten
   phase records and sixteen task timing records per launch thread. This
-  totals 2,528 bytes on A2/A3 and 5,856 bytes on A5 and A6. The additional
-  `Executor` record changes the row stride and task timing offset. Rebuild
-  and deploy the Host, AICPU and AICore binaries together, including custom
-  runtime binaries.
+  totals 2,528 bytes on A2/A3 and 5,856 bytes on A5 and A6. Each row
+  reserves eight runtime slots between the two platform slots. Host and
+  AICPU must use the same runtime declaration.
 * On A5, a single AICPU entry callback resets the whole buffer on each
   invocation, including each replay. Each callback saves its entry timestamp
   locally. The gate publishes the reset before callbacks write their records.
@@ -108,8 +134,7 @@ Overlapping subphases such as `orch` and `sched` must be counted only once.
   generation, reduces each phase across its records as `max(end) - min(start)`,
   and reads task timings only if the header marks the tail in use.
   The host caches per-phase ns (`last_device_phase_ns`) and emits
-  [device markers](host-trace.md#span-tree) with `clk=dev`. The internal
-  `Executor` window has no separate marker.
+  [device markers](host-trace.md#span-tree) with `clk=dev`.
 
 ### Gating device-domain markers
 
@@ -124,74 +149,44 @@ an output prefix and chip swimlane level 3 or higher. Other collectors can run
 without device timing. Both Host and device markers require a build with
 `SIMPLER_HOST_STRACE=1` and a log threshold that admits `TIMING`.
 
-Onboard, disabled capture passes a null base, skips AICPU stamping and avoids
-timing transfers in both directions. Simulation applies the setting when
-emitting markers.
+Both onboard and simulation pass a null timing base when disabled. Onboard
+also skips timing transfers in both directions. Basic phase timing, including
+TMR Orch and Sched, works with `SIMPLER_DFX=0`. Detailed Chip Swimlane events
+and per-thread profiling logs keep their own controls.
 
-### Reading the phases — they nest and overlap, don't sum them
+### Reading the phases
 
-The phases are **not a flat partition** of the wall — they nest, and some run
-concurrently. Use each span's `ts` (device-domain start offset) + `dur` to see
-the structure, not the bare durations:
+The TMR tree groups the measured intervals by ownership. Siblings can overlap
+when different execution roles progress concurrently.
 
 ```text
-device_wall (RunWall)                 ── time flows top → bottom (sequential) ──
-│
-├─ entry                                 callback entry and affinity gate
-├─ preamble                              executor init + wait-for-init
-│
-├─ graph_build  (CONTAINER):
-│    │
-│    ├─ config_validate   ┐  prep (sequential, orch thread)
-│    ├─ sm_reset          ┘
-│    │
-│    └─ Effective         ← orch & sched run SIDE BY SIDE (concurrent):
-│         ┌──── orch (OrchWindow) ────┐   ┌──── sched (SchedWindow) ────┐
-│         │ orchestrator submits tasks│   │ scheduler dispatches/drains │
-│         └───────────────────────────┘   └─────────────────────────────┘
-│              (finishes first)                 (outlasts orch)
-│
-├─ post_orch                             last-thread teardown (deinit), after sched
-└─ exit                                  completion cleanup through the final timestamp
+RunWall
+├─ Entry
+├─ Execute
+│  ├─ Preamble             executor initialization and wait
+│  ├─ GraphBuild           orchestrate() across participating roles
+│  │  ├─ Config Validate   configuration and argument validation
+│  │  └─ SM Reset          shared-memory reset and binding
+│  ├─ Orch                 orchestrator submission
+│  ├─ Sched                scheduler dispatch and drain
+│  └─ PostOrch             cleanup by the participant that claims deinit
+└─ Exit
 ```
 
-The vertical axis is time: `preamble → graph_build → post_orch` are **sequential**
-(top to bottom), and inside `graph_build` the prep phases are sequential too. Only
-`orch` and `sched` are drawn **side by side** because they are **concurrent** — both
-start when the schedulers are released, and `sched` outlasts `orch` (the scheduler
-keeps dispatching after the orchestrator has submitted everything). `«Effective»`
-is **not a stamped marker** — `orch` and `sched` are the two real spans, and
-`strace_timing` derives `Effective = max(orch_end, sched_end) −
-min(orch_start, sched_start)` (their merged window).
-
-So:
-
-* `device_wall` also covers callback entry and cleanup outside the stamped
-  executor subphases.
-* `graph_build ≈ prep + Effective`, where `prep = config_validate + sm_reset` (sequential) and `Effective = orch ∪ sched` (the concurrent window).
-  You **cannot** add `orch + sched` — they overlap; use their union `Effective`.
-* `graph_build − Effective` ≈ `prep` — the front matter, now broken out. See
-  [l2-timing.md](l2-timing.md) for how the rounds-table reports `Effective`.
-* `post_orch` is stamped **only on the thread that finishes last** (gated on
-  `finished_`), so it captures just the `deinit` teardown. (An earlier version
-  stamped it on every thread; an orchestrator thread that finished submitting
-  early then sat idle waiting for the scheduler, and the cross-thread
-  `max(end) − min(start)` reduction absorbed that orch-waits-for-sched overlap
-  into `post_orch` — inflating it to tens of ms. It is now the real teardown.)
+Use the [rounds table](l2-timing.md) to compare overlapping roles.
+It computes Effective as the earliest start through the latest end of Orch
+and Sched only when both exist. Adding their durations double-counts overlap.
+HBG reports Sched or Calendar under Execute and has no device Orch phase.
 
 ### Sim
 
-Sim measures `RunWall` with the host `steady_clock` from before simulated
-AICore thread creation to the timestamp stored after `aicpu_execute` returns.
-The simulated AICPU threads stamp subphases inside the runtime SO.
-
-Sim drives those threads through the basic affinity gate, which — unlike the
-onboard filter gate — does not populate `platform_aicpu_affinity_thread_idx()`.
-The executor resolves the thread's index anyway (via its own fallback counter)
-and publishes it with `platform_aicpu_affinity_set_thread_idx()` before any
-stamping, so the per-thread phase-record slot resolves correctly inside the SO.
-A phase whose measured duration rounds to 0 (e.g. preamble / graph_build on a
-trivial example) is simply not emitted.
+Sim measures RunWall with `steady_clock` from before simulated AICore
+thread creation through the latest return from `aicpu_execute` among
+executing callbacks. Each callback writes its own elapsed time. The host
+reduces these values after joining the workers. Runtime phases use the
+first completed phase's earliest start as their relative origin. There
+are no absolute callback ticks for cross-run placement. WSE simulation
+reports its own wall only.
 
 ## Selective task-timing slots (implemented)
 
