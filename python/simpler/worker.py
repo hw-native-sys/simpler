@@ -2064,6 +2064,14 @@ def _read_run_entry_identity(buf: memoryview) -> _RunEntryIdentity:
     return _RunEntryIdentity(*struct.unpack_from("=7Q", buf, _OFF_ENTRY_RUN_ID))
 
 
+def _can_deliver_unrequested(live_execution: bool, pending_activation: bool, entry_addrs: list[int]) -> bool:
+    """Prefer activation, then deliver on idle or when every entry is occupied."""
+    if pending_activation:
+        return False
+    # An odd generation denotes an occupied entry. One free entry rules out pressure.
+    return not live_execution or all(_mailbox_load_u64(addr + _OFF_ENTRY_GENERATION) & 1 for addr in entry_addrs)
+
+
 def _write_error_fields(buf, code: int, msg: str, code_offset: int, message_offset: int) -> None:
     """Write an error code and NUL-terminated, zero-padded UTF-8 message."""
     struct.pack_into("i", buf, code_offset, code)
@@ -4778,10 +4786,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # parent request needs no new sleeping waiter or wakeup primitive.
                 live_execution = any(run.launched_published and not run.ended_published for run in staged_runs.values())
                 pending_activation = any(not run.activated for run in staged_runs.values())
-                occupied_entries = sum(
-                    _mailbox_load_u64(address + _OFF_ENTRY_GENERATION) % 2 for address in entry_addrs
-                )
-                pressure = occupied_entries == live_entry_count and not pending_activation
+                deliver_unrequested = None
                 for staged in ordered:
                     # Activation can terminal-publish and remove another member
                     # of this snapshot. Its entry is then the parent's to reuse.
@@ -4806,9 +4811,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         if staged_runs.get(staged.index) is not staged:
                             continue
                     # Only a published physical END can enter the strong observer.
-                    idle_delivery = not live_execution and not pending_activation
-                    if not staged.ended_published or not (requested or idle_delivery or pressure):
+                    if not staged.ended_published:
                         continue
+                    if not requested:
+                        # Share the fallback decision only within this progress pass.
+                        if deliver_unrequested is None:
+                            deliver_unrequested = _can_deliver_unrequested(
+                                live_execution, pending_activation, entry_addrs
+                            )
+                        if not deliver_unrequested:
+                            continue
                     # Native preparation or launch above can take longer than a
                     # parent publication. Service any frame that arrived since
                     # the scan before entering the stream-wide observer, which

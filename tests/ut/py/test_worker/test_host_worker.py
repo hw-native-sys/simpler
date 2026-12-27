@@ -59,6 +59,7 @@ from simpler.task_interface import (
     TensorArgType,
     WorkerType,
     _Worker,
+    mailbox_run_entry_count,
 )
 from simpler.worker import (
     _CONTROL_REQUEST,
@@ -1276,8 +1277,9 @@ class _TwoFrameLoopHarness:
         chip_runtime: str = "",
         chip_platform: str = "a2a3",
         owner_instance_id: Optional[bytes] = None,
+        granted_sets: int = 2,
     ) -> None:
-        self.shm = SharedMemory(create=True, size=worker_mod.mailbox_size(2))
+        self.shm = SharedMemory(create=True, size=worker_mod.mailbox_size(granted_sets))
         self.buf = cast(memoryview, self.shm.buf)
         assert self.buf is not None
         self.mailbox_addr = _mailbox_addr(self.shm)
@@ -1322,7 +1324,7 @@ class _TwoFrameLoopHarness:
                 "chip_count": 1 if chip_platform == "a5" else 0,
                 "prepared": self.prepared,
                 "reports_admissible_sets": reports_admissible_sets,
-                "granted_sets": 2,
+                "granted_sets": granted_sets,
                 "provider_region_store": _chip_loop_provider_region_store(chip_platform=chip_platform),
             },
         )
@@ -2216,6 +2218,78 @@ def test_two_frame_hbg_prepares_already_staged_successor_after_active_claim():
         assert harness.cw.launched[1].wait(5.0)
         harness.cw.completed[1].set()
         harness.wait_state(1, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize(
+    "ended, requested, full, expected_reads, expected_delivery",
+    [
+        pytest.param(0, False, False, [], [], id="no-end"),
+        pytest.param(1, True, False, [], [0], id="requested-while-next-runs"),
+        pytest.param(1, False, False, [0, 1, 2], [], id="first-free"),
+        pytest.param(2, False, False, [0, 1, 2, 3], [], id="share-free-check"),
+        pytest.param(2, False, True, [0, 1, 2, 3, 4], [0, 1], id="share-full-check"),
+    ],
+)
+def test_two_frame_result_delivery_capacity_reads(
+    monkeypatch, ended, requested, full, expected_reads, expected_delivery
+):
+    # One live execution keeps the idle fallback out of this pass.
+    count = max(2, ended + 1)
+    harness = _TwoFrameLoopHarness(granted_sets=count, chip_runtime="host_build_graph")
+    entries = [harness.mailbox_addr + harness._entry_offset(i) for i in range(mailbox_run_entry_count(count))]
+    generations = [addr + worker_mod._OFF_ENTRY_GENERATION for addr in entries]
+    events = []
+    measuring = False
+    sampled = threading.Event()
+    states = []
+
+    def load(address):
+        if measuring and address in generations:
+            events.append(("read", generations.index(address)))
+        return _mailbox_load_u64(address)
+
+    def progress(requests):
+        nonlocal measuring
+        # Bound the sample by two native progress calls. Frame admission and
+        # shutdown check generations for ownership outside this interval.
+        if measuring:
+            measuring = False
+            states.extend(_mailbox_load_i32(harness.state_addr(i)) for i in range(count))
+            sampled.set()
+        if not sampled.is_set() and len(requests) == count and all(published for _, _, published in requests):
+            measuring = True
+            for run, _, _ in requests[:ended]:
+                harness.cw._finish(run)
+        return [(True, True, measuring and i < ended, False) for i in range(len(requests))]
+
+    observe = _FakeChipRun._raise_if_failed
+
+    def deliver(run):
+        if measuring:
+            events.append(("deliver", run.submission.slot_id))
+        observe(run)
+
+    monkeypatch.setattr(worker_mod, "_mailbox_load_u64", load)
+    monkeypatch.setattr(_FakeChipRun, "_progress_mailbox", staticmethod(progress))
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", deliver)
+    try:
+        if full:
+            for address in generations[count:]:
+                _mailbox_store_u64(address, 1)
+        harness.publish(0, 1)
+        harness.publish(1, 2)
+        if requested:
+            _mailbox_store_i32(entries[0] + worker_mod._OFF_ENTRY_OBSERVATION_REQUESTED, 1)
+        harness.start()
+        if count == 3:
+            harness.wait_state(0, worker_mod._TASK_LAUNCHED)
+            harness.publish(2, 3)
+        assert sampled.wait(5.0)
+        assert events == [("read", i) for i in expected_reads] + [("deliver", i) for i in expected_delivery]
+        end_state = worker_mod._TASK_DONE if expected_delivery else worker_mod._TASK_ENDED
+        assert states == [end_state] * ended + [worker_mod._TASK_LAUNCHED] * (count - ended)
     finally:
         harness.close()
 
