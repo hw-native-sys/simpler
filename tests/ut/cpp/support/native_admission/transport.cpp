@@ -290,6 +290,14 @@ int aclrtGetMemInfo(int, size_t *free, size_t *total) {
     *free = *total = 1ULL << 30;
     return 0;
 }
+int aclrtCreateEvent(aclrtEvent *out) {
+    ++native_admission_transport::control().timing_event_creates;
+    return aclrtCreateEventExWithFlag(out, 0);
+}
+int aclrtEventGetTimestamp(aclrtEvent, uint64_t *timestamp) {
+    *timestamp = ++native_admission_transport::control().event_timestamp_reads;
+    return 0;
+}
 int aclrtCreateEventExWithFlag(aclrtEvent *out, uint32_t) {
     auto &c = native_admission_transport::control();
     ++c.event_create_calls;

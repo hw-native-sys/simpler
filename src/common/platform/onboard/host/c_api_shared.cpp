@@ -1540,17 +1540,28 @@ native_run_context(DeviceContextHandle ctx, RuntimeHandle runtime, const char *o
 
 static void
 emit_native_run_host_wall(uint64_t trace_inv, uint64_t trace_hid, long long trace_start_ns, const char *trace_attrs) {
+    if (!simpler::host_trace::enabled()) return;
     const long long end_ns = STRACE_NOW_NS();
     STRACE_CONTEXT(trace_inv, trace_hid, 0);
-    STRACE_HOST_SPAN_AT_A("chip.run", trace_start_ns, end_ns - trace_start_ns, 0, trace_attrs);
+    // A call can outlive its submitting thread. Its lifetime must never
+    // become a frame on the thread that happens to destroy the carrier.
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+    std::snprintf(
+        attrs, sizeof(attrs), "ht=Host_Call hi=c%llx %.150s", static_cast<unsigned long long>(trace_inv), trace_attrs
+    );
+    STRACE_HOST_SPAN_AT_A("chip.run", trace_start_ns, end_ns - trace_start_ns, 0, attrs);
 }
 
 static void emit_native_run_runner_wall(OnboardNativeRunContext *state) {
     if (state->runner_trace_start_ns == 0) return;
     const long long end_ns = STRACE_NOW_NS();
-    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
-    STRACE_HOST_SPAN_AT("chip.run.runner_run", state->runner_trace_start_ns, end_ns - state->runner_trace_start_ns, 1);
+    const long long start_ns = state->runner_trace_start_ns;
     state->runner_trace_start_ns = 0;
+    if (!simpler::host_trace::enabled()) return;
+    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+    std::snprintf(attrs, sizeof(attrs), "ht=Host_Call hp=c%llx", static_cast<unsigned long long>(state->trace_inv));
+    STRACE_HOST_SPAN_AT_A("chip.run.runner_run", start_ns, end_ns - start_ns, 1, attrs);
 }
 
 int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx) {
@@ -1687,7 +1698,7 @@ emit_overlap_storage_marks(OnboardNativeRunContext *state, const PipelineContrac
 
     char attrs[512];
     int at = std::snprintf(
-        attrs, sizeof(attrs), "shares=%d decl_depth=%u heap_class=%d image_class=%d live=%zu",
+        attrs, sizeof(attrs), "hk=i shares=%d decl_depth=%u heap_class=%d image_class=%d live=%zu",
         shares_arena_bank ? 1 : 0, contract.pipeline_depth,
         heap == nullptr ? -1 : static_cast<int>(heap->resource_class),
         image == nullptr ? -1 : static_cast<int>(image->resource_class), live
@@ -1956,6 +1967,8 @@ static int prepare_native_run(
     const uint64_t trace_hid = runner->callable_hash(callable_id);
     const uint64_t trace_inv = STRACE_ALLOC_INV();
     const long long trace_start_ns = STRACE_NOW_NS();
+    STRACE_CONTEXT(trace_inv, trace_hid, 0);
+    STRACE("chip.run.native_prepare");
     try {
         workspace_scope.emplace();
         capture_scope.emplace(config->enable_dep_gen != 0);
@@ -2032,7 +2045,6 @@ static int prepare_native_run(
         state->trace_inv = trace_inv;
         state->trace_start_ns = trace_start_ns;
         if (config->enable_chip_swimlane >= 3) state->clock_log_offset = host_clock_alignment_log_offset();
-        STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
 
         // Refuse before bind or diagnostic allocation, but only after this
         // attempt owns a validated carrier. Successful cleanup supplies the
@@ -2541,7 +2553,8 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
 static void emit_joined_launch_span(const DeviceRunnerBase::JoinedLaunchRecord &record, uint64_t predecessor_inv) {
     char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
     (void)std::snprintf(
-        attrs, sizeof(attrs), "s_slot=%u s_disp=%llu p_inv=%llu p_slot=%u p_disp=%llu observed=%d unfired=%d rc=%d",
+        attrs, sizeof(attrs),
+        "hk=i s_slot=%u s_disp=%llu p_inv=%llu p_slot=%u p_disp=%llu observed=%d unfired=%d rc=%d",
         record.successor.pipeline_slot, static_cast<unsigned long long>(record.successor.dispatch_id),
         static_cast<unsigned long long>(predecessor_inv), record.predecessor.pipeline_slot,
         static_cast<unsigned long long>(record.predecessor.dispatch_id), record.observed ? 1 : 0,
@@ -2588,7 +2601,8 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     // launch_execution emits point-in-time markers from the DeviceRunner
     // without carrying trace identity through that interface. Restore the
     // prepared invocation on this API thread for the duration of the launch.
-    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
+    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 0);
+    STRACE("chip.run.launch");
     state->runner_trace_start_ns = STRACE_NOW_NS();
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     // Captured where it is known: the transaction's own report of how far
@@ -2751,10 +2765,13 @@ static int verify_urma_report(OnboardNativeRunContext &state, bool allow_sync_fa
 // after the streams stop using the bindings, or after a confirmed non-launch.
 static int finish_run_bindings(OnboardNativeRunContext *state) {
     if (state->bindings_released) return 0;
+    STRACE("chip.run.finish_bindings");
     if (state->active_execution && state->active_execution->prepared) {
+        STRACE_DETAIL("chip.run.apply_output_buffers");
         DeviceRunnerBase::finish_program_outputs(*state->active_execution, state->host_api);
     }
     if (state->runtime) {
+        STRACE_DETAIL("chip.run.unbind");
         const int rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
         if (rc != 0) return rc;
     }
@@ -2783,16 +2800,22 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     const int rc = after_blocking_wait ? state->runner->retire_execution_after_wait(*state->active_execution) :
                                          state->runner->retire_completed_execution(*state->active_execution);
     if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
+    // Only a positive poll owns retirement work. An unsuccessful query is
+    // never charged as retirement and never generates a scope.
+    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 0);
+    STRACE("chip.run.retire_execution");
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
     if (execution_gate_cancelled(state) && state->completion_rc == 0)
         state->completion_rc = SIMPLER_NATIVE_RUN_CANCELLED;
-    if (state->completion_rc == 0) collect_completion_feedback(state);
+    if (state->completion_rc == 0) {
+        STRACE_DETAIL("chip.run.collect_feedback");
+        collect_completion_feedback(state);
+    }
     if (finish_run_bindings(state) != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     auto &prepared = *state->active_execution->prepared;
     if (prepared.prepared_use) prepared.prepared_use->resources()->release_temporary_lease();
     prepared.runtime = nullptr;
     state->runtime.reset();
-    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
     emit_native_run_runner_wall(state);
     emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
     state->runner->release_device_run_timing(state->descriptor.pipeline_slot);
@@ -3146,7 +3169,8 @@ static int finalize_native_run(
     char trace_attrs[sizeof(state->trace_attrs)];
     std::memcpy(trace_attrs, state->trace_attrs, sizeof(trace_attrs));
 
-    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
+    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 0);
+    STRACE("chip.run.finalize");
 
     int execution_rc = native_run_completion_with_urma(*state);
     const bool caller_owned = state->caller_owns_submission;
@@ -3299,6 +3323,7 @@ static int finalize_native_run(
     }
 
     if (!state->bindings_released) return validation_rc;
+    STRACE("chip.run.release_resources");
     // Unconditional: this run is over, so its slot's device-timing storage is
     // reusable whether or not the result was emitted above. A run that never
     // launched, failed, lost its attach, or threw has no result to read — but it

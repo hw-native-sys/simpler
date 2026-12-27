@@ -58,6 +58,8 @@ int aclrtFree(void *);
 int aclrtMallocHost(void **, size_t);
 int aclrtFreeHost(void *);
 int aclrtGetMemInfo(int, size_t *, size_t *);
+int aclrtCreateEvent(aclrtEvent *);
+int aclrtEventGetTimestamp(aclrtEvent, uint64_t *);
 int aclrtCreateEventExWithFlag(aclrtEvent *, uint32_t);
 int aclrtDestroyEvent(aclrtEvent);
 int aclrtRecordEvent(aclrtEvent, aclrtStream);

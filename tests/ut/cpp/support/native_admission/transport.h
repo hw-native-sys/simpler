@@ -121,6 +121,8 @@ struct Control {
     size_t notify_record_calls{0};
     std::vector<uint32_t> notify_wait_timeouts;
     int notify_record_rc{0};
+    size_t timing_event_creates{0};
+    size_t event_timestamp_reads{0};
     size_t event_create_calls{0};
     bool trace_stream_events{false};
     std::vector<StreamEvent> stream_events;

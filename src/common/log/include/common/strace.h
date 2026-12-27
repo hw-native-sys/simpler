@@ -76,11 +76,11 @@ inline void emit_record(
 
 class StraceScope {
 public:
-    explicit StraceScope(const char *name, const char *attrs = "") :
+    explicit StraceScope(const char *name, const char *attrs = "", bool enabled = true) :
         name_(name),
         attrs_(attrs),
-        state_(strace_state()),
-        t0_ns_(simpler::log::monotonic_now_ns()) {
+        state_(enabled && unified_log_host_span_enabled() ? strace_state() : nullptr),
+        t0_ns_(state_ ? simpler::log::monotonic_now_ns() : 0) {
         if (state_ != nullptr) ++state_->depth;
     }
 
@@ -193,6 +193,9 @@ inline void emit_host_span_at(const char *name, long long ts_ns, long long dur_n
 
 /** Open a trace scope spanning the enclosing block. */
 #define STRACE(name) ::simpler::strace::StraceScope STRACE_CAT(_strace_, __LINE__)(name)
+/** Include a nested detail only at Host Trace level two. */
+#define STRACE_DETAIL(name) \
+    ::simpler::strace::StraceScope STRACE_CAT(_strace_, __LINE__)(name, "", simpler_host_trace_detail_enabled())
 /** Like STRACE but appends a caller-formatted "k=v ..." attribute string. */
 #define STRACE_A(name, attrs) ::simpler::strace::StraceScope STRACE_CAT(_strace_, __LINE__)(name, attrs)
 /** Begin a new invocation group (call once per simpler_run); returns inv id. */
@@ -226,6 +229,7 @@ inline void emit_host_span_at(const char *name, long long ts_ns, long long dur_n
 #else  // !SIMPLER_HOST_STRACE
 
 #define STRACE(name) ((void)0)
+#define STRACE_DETAIL(name) ((void)0)
 #define STRACE_A(name, attrs) ((void)0)
 #define STRACE_NEW_INV() UINT64_C(0)
 #define STRACE_ALLOC_INV() UINT64_C(0)

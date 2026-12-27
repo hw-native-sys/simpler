@@ -91,6 +91,43 @@ extern "C" int dep_gen_host_graph_take(simpler::dfx::host_graph::HostGraphExport
 
 namespace {
 
+// Two independent brackets per idle endpoint. Keep timing events separate
+// from completion fences and never synchronize a stream for diagnostics.
+void trace_clock_samples(rtStream_t stream, int device_id, int phase) noexcept {
+    constexpr std::string_view platform = SIMPLER_PLATFORM_NAME;
+    if constexpr (!SIMPLER_HOST_STRACE || (platform != "a5" && platform != "a5sim")) return;
+    try {
+        if (!device_phase_capture_enabled()) return;
+        constexpr long long timeout_ns = 10'000'000;
+        for (int sample = 0; sample < 2; ++sample) {
+            aclrtEvent event{};
+            if (aclrtCreateEvent(&event) != ACL_SUCCESS) return;
+            auto release = RAIIScopeGuard([&]() {
+                (void)aclrtDestroyEvent(event);
+            });
+            aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+            const auto before = STRACE_NOW_NS();
+            if (aclrtRecordEvent(event, stream) != ACL_SUCCESS) return;
+            long long after;
+            do {
+                if (aclrtQueryEventStatus(event, &status) != ACL_SUCCESS) return;
+                after = STRACE_NOW_NS();
+                if (after - before >= timeout_ns) return;
+            } while (status != ACL_EVENT_RECORDED_STATUS_COMPLETE);
+
+            uint64_t device_us = 0;
+            if (aclrtEventGetTimestamp(event, &device_us) != ACL_SUCCESS || device_us == 0) continue;
+            char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+            const int size = std::snprintf(
+                attrs, sizeof(attrs), "dev_id=%d phase=%d sample=%d before_ns=%lld after_ns=%lld device_us=%llu",
+                device_id, phase, sample, before, after, static_cast<unsigned long long>(device_us)
+            );
+            if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) continue;
+            STRACE_HOST_SPAN_AT_A("chip.clock_sample", before, 0, 0, attrs);
+        }
+    } catch (...) {}
+}
+
 void trace_execution_gate(const char *name, const NativeRunIdentity &identity, uint64_t begin, int rc) noexcept {
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
@@ -282,6 +319,7 @@ RunCompletionFence::DeviceEventOps make_acl_event_ops() {
         return 0;
     };
     ops.wait = [](void *event, int timeout_ms) -> int {
+        STRACE_DETAIL("chip.run.wait_event");
         aclError rc = aclrtSynchronizeEventWithTimeout(static_cast<aclrtEvent>(event), timeout_ms);
         trace_event_return("chip.run.proof.event_wait", event, static_cast<int>(rc), false, 0, timeout_ms);
         return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
@@ -1983,10 +2021,12 @@ void DeviceRunnerBase::finish_program_outputs(ActiveExecution &active, const Hos
         (prepared.execution_gate && prepared.execution_gate->cancelled()))
         return;
     if (direct) {
+        STRACE("chip.run.copy_direct_outputs");
         active.direct_output_rc = copy_back_host_outputs(*prepared.runtime, api);
         return;
     }
     if (!staging || !prepared.runtime->has_pending_outputs()) return;
+    STRACE("chip.run.copy_staged_outputs");
     const auto &transfers = prepared.runtime->host_transfers();
     const ProgramOutputLayout layout(*prepared.runtime);
     for (int i = 0; i < transfers.args->tensor_count(); ++i) {
@@ -2983,6 +3023,7 @@ int DeviceRunnerBase::ensure_aicpu_initialized(rtStream_t control_stream) {
         LOG_ERROR("ensure_aicpu_initialized: stream sync failed: %d (device_id=%d)", rc, device_id_);
         return rc;
     }
+    trace_clock_samples(control_stream, device_id_, /*phase=*/0);
     aicpu_initialized_ = true;
     return 0;
 }
@@ -4165,6 +4206,9 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             if (dlclose(handle) != 0) return PTO_RUNTIME_ERR_INTERNAL;
             handle = nullptr;
         }
+        if (aicpu_initialized_ && control_stream != nullptr) {
+            trace_clock_samples(control_stream, device_id_, /*phase=*/1);
+        }
     }
     if (stream_aicpu_ != nullptr) {
         if (!abandon_device_resources) {
@@ -4976,7 +5020,11 @@ void DeviceRunnerBase::activate_launch_shape(const Runtime &runtime) {
 
 int DeviceRunnerBase::sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicore_stream) {
     LOG_INFO("=== aclrtSynchronizeStreamWithTimeout AICPU stream ===");
-    int rc = aclrtSynchronizeStreamWithTimeout(aicpu_stream, timeout_config_.stream_sync_timeout_ms);
+    int rc;
+    {
+        STRACE("chip.run.wait_aicpu_stream");
+        rc = aclrtSynchronizeStreamWithTimeout(aicpu_stream, timeout_config_.stream_sync_timeout_ms);
+    }
     trace_stream_return("AICPU", aicpu_stream, rc, timeout_config_.stream_sync_timeout_ms);
     if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
         LOG_ERROR(
@@ -4993,7 +5041,10 @@ int DeviceRunnerBase::sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicor
     }
 
     LOG_INFO("=== aclrtSynchronizeStreamWithTimeout AICore stream ===");
-    rc = aclrtSynchronizeStreamWithTimeout(aicore_stream, timeout_config_.stream_sync_timeout_ms);
+    {
+        STRACE("chip.run.wait_aicore_stream");
+        rc = aclrtSynchronizeStreamWithTimeout(aicore_stream, timeout_config_.stream_sync_timeout_ms);
+    }
     trace_stream_return("AICore", aicore_stream, rc, timeout_config_.stream_sync_timeout_ms);
     if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
         LOG_ERROR(
@@ -5789,6 +5840,7 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
 
 int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
     if (!prepared.streams.ready()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    STRACE("chip.run.observe_completion");
     const bool cached_physical = prepared.physical_complete;
     trace_observation_start(prepared.identity, prepared.streams.aicpu, prepared.streams.aicore);
     // These are the actual handles selected for this call, not today's runner

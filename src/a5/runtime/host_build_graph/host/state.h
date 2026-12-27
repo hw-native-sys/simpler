@@ -492,7 +492,7 @@ inline int publish_calendar_state(
     auto &upload = scratch.upload;
     auto &choices = scratch.choices;
     {
-        STRACE("chip.run.bind.calendar.plan");
+        STRACE_DETAIL("chip.run.bind.calendar.plan");
         const auto pgo_mode = api->calendar_pgo_mode();
         const bool train_outer = pgo_mode == CalendarPgoMode::Default;
         const bool train_graph = pgo_mode != CalendarPgoMode::Disabled;
@@ -628,7 +628,7 @@ inline int publish_calendar_state(
             if (status != 0) return status;
         }
         if (!outer) {
-            STRACE("chip.run.bind.calendar.outer_seed");
+            STRACE_DETAIL("chip.run.bind.calendar.outer_seed");
             if (!bind_calendar_contract(inputs, plan.calendar_contract)) {
                 LOG_ERROR("A5 calendar: invalid resource endpoint after folding");
                 return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
@@ -778,7 +778,7 @@ inline int publish_calendar_state(
             const bool cold = !choice.plan;
             if (cold) {
                 CalendarPlanningScope scope(&CalendarPlanningObserver::graph);
-                STRACE("chip.run.bind.calendar.graph_seed");
+                STRACE_DETAIL("chip.run.bind.calendar.graph_seed");
                 state = GraphPlanState::Unpublished;
                 if (body.fanin_offsets.empty()) {
                     const auto &shell = host_sm_handle.header->tasks.get_slot_state_by_task_id(inv.shell_task_id);
@@ -864,7 +864,7 @@ inline int publish_calendar_state(
                 storage.peak.load(std::memory_order_relaxed)
             );
         }
-        STRACE("chip.run.bind.calendar.layout");
+        STRACE_DETAIL("chip.run.bind.calendar.layout");
         if (!layout_calendar(
                 selected, graph_plan, task_count, cluster_count, *outer->source.ordinary, api->pmu_enabled(), upload,
                 calendar
@@ -1035,7 +1035,7 @@ inline int publish_calendar_state(
     }
     const void *uploaded_sm = image.data;
     {
-        STRACE("chip.run.bind.calendar.assemble");
+        STRACE_DETAIL("chip.run.bind.calendar.assemble");
         calendar.upload = host_calendar;
         if (allocation_size > UINT64_MAX - device_base) return PTO_RUNTIME_ERR_INTERNAL;
         upload.graph_argument_base = device_base + ordinary_copies_end;
