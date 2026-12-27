@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -156,6 +157,7 @@ enum class OrchestratorTestPoint : int32_t {
     BEFORE_RUN_CLOSE_POST = 17,
     RUN_WAIT_POLL = 18,
     RUN_WAIT_BLOCK = 19,
+    BEFORE_RUN_RETIRE_POST = 20,
 };
 
 // ---------------------------------------------------------------------------
@@ -398,6 +400,8 @@ public:
      */
     void notify_run_staged(RunId run_id);
     void release_run(RunId run_id);
+    // Called after the Scheduler has drained its last retirement command.
+    void check_retirement_error() const;
 
     // Open a nested scope. Every task submitted between this call and the
     // matching `scope_end()` picks a heap ring based on the current scope
@@ -454,7 +458,8 @@ private:
     NextLevelReadyQueues *ready_next_level_queues_ = nullptr;
 
     mutable std::mutex runs_mu_;
-    bool cancel_cleanup_failed_ = false;  // Protected by runs_mu_. Only whole-worker teardown can recover.
+    std::exception_ptr retirement_error_;  // First failed retirement. Protected by runs_mu_.
+    bool cancel_cleanup_failed_ = false;   // Protected by runs_mu_. Only whole-worker teardown can recover.
     std::condition_variable runs_cv_;
     bool completion_wait_wake_{false};
     bool completion_wait_cancelled_{false};

@@ -547,7 +547,7 @@ std::shared_ptr<RunState> Orchestrator::begin_root_task(
             // pipeline-slot lease here; `refresh_leases_locked` hands one out
             // when a run reaches a role that can use it.
             runs_cv_.wait(lk, [this] {
-                if (run_fifo_.size() < admission_depth_ || cancel_cleanup_failed_) return true;
+                if (run_fifo_.size() < admission_depth_ || cancel_cleanup_failed_ || retirement_error_) return true;
                 const auto &head = *runs_.at(run_fifo_.front());
                 if (!head.activation_held) return false;
                 std::lock_guard<std::mutex> run_lk(head.completion_mu);
@@ -558,6 +558,7 @@ std::shared_ptr<RunState> Orchestrator::begin_root_task(
             throw;
         }
         --begin_run_waiters_;
+        if (retirement_error_) std::rethrow_exception(retirement_error_);
         if (cancel_cleanup_failed_) throw ParentCancelCleanupFailed("parent cancellation cleanup failed; close worker");
         // The caller can run the predecessor's outer callback only outside
         // its submit lock. No run identity or lease exists until admission.
@@ -1507,11 +1508,12 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
     return true;
 }
 
+void Orchestrator::check_retirement_error() const {
+    std::lock_guard<std::mutex> lk(runs_mu_);
+    if (retirement_error_) std::rethrow_exception(retirement_error_);
+}
+
 void Orchestrator::compact_if_quiescent() {
-    if (off_scheduler())
-        return scheduler_->invoke([&] {
-            compact_if_quiescent();
-        });
     // `begin_run` takes only runs_mu_, and no slot is allocated without a
     // building run, so holding runs_mu_ across both the test and the reset is
     // what stops a run registered mid-compaction from losing its first slot.
@@ -1539,19 +1541,34 @@ void Orchestrator::release_run(RunId run_id) {
                 release_run(run_id);
             });
         }
-        if (!it->second->task_slots.empty()) {
-            // Terminal notification can precede the last fanout traversal's
-            // return. The Scheduler drops the nodes between traversals.
-            if (off_scheduler()) {
-                scheduler_->post([this, run = it->second] {
-                    allocator_->retire_consumed(*run);
+        const bool last = runs_.size() == 1 && building_run_id_ == INVALID_RUN_ID;
+        if (off_scheduler()) {
+            // A terminal notification can precede the end of fanout traversal.
+            // Transfer ownership before erasing the entry so a rejected post
+            // leaves the run registered. Even an empty last run can rewind
+            // slots retired by earlier commands.
+            if (last || !it->second->task_slots.empty()) {
+                if (test_hook_) test_hook_(OrchestratorTestPoint::BEFORE_RUN_RETIRE_POST);
+                scheduler_->post([this, run = it->second, last] {
+                    try {
+                        if (!run->task_slots.empty()) allocator_->retire_consumed(*run);
+                        if (last) compact_if_quiescent();
+                    } catch (...) {
+                        // The result is already terminal. Keep draining accepted
+                        // work and surface the first failure on admission and close.
+                        {
+                            std::lock_guard<std::mutex> guard(runs_mu_);
+                            if (!retirement_error_) retirement_error_ = std::current_exception();
+                        }
+                        runs_cv_.notify_all();
+                    }
                 });
-            } else {
-                allocator_->retire_consumed(*it->second);
             }
+        } else {
+            if (!it->second->task_slots.empty()) allocator_->retire_consumed(*it->second);
+            may_compact = last;
         }
         runs_.erase(it);
-        may_compact = quiescent_locked();
     }
     if (may_compact) compact_if_quiescent();
 #if SIMPLER_HOST_STRACE

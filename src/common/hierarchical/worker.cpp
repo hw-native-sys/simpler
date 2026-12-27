@@ -157,7 +157,7 @@ void *Worker::map_mailbox(int fd, size_t bytes) {
 }
 
 Worker::~Worker() {
-    if (initialized_) close();
+    if (initialized_) shutdown();
 }
 
 void Worker::add_worker(
@@ -324,6 +324,17 @@ void Worker::init() {
 
 void Worker::close() {
     if (!initialized_) return;
+    shutdown();
+    try {
+        orchestrator_.check_retirement_error();
+    } catch (const std::exception &error) {
+        throw RunRetirementError(std::string("Worker: run retirement failed: ") + error.what());
+    } catch (...) {
+        throw RunRetirementError("Worker: run retirement failed");
+    }
+}
+
+void Worker::shutdown() {
     scheduler_.request_stop();
     scheduler_.stop();
     manager_.stop();

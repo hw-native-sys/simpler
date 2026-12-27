@@ -103,6 +103,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _read_group_member,
     _region_vmm_granularity,
     _RunBufferUses,
+    _RunRetirementError,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
     _UnadmittedAllocationError,
@@ -7041,6 +7042,7 @@ class Worker:
 
         # Level-3+ internals
         self._worker: _Worker | None = None
+        self._run_retirement_error: _RunRetirementError | None = None
         self._orch: Orchestrator | None = None
         self._chip_shms: list[SharedMemory] = []
         self._chip_pids: list[int] = []
@@ -19609,7 +19611,12 @@ class Worker:
 
             def _close_worker() -> None:
                 if self._worker:
-                    self._worker.close()
+                    try:
+                        self._worker.close()
+                    except _RunRetirementError as exc:
+                        # Native shutdown succeeded. Reap every child before
+                        # reporting the error, even across journal retries.
+                        self._run_retirement_error = exc
                     self._worker = None
                     self._orch = None
                 for link in self._mpi_host_links.values():
@@ -19780,7 +19787,7 @@ class Worker:
                 raise error
             if exit_error is None:
                 exit_error = self._cleanup_journal.drive_kinds({"domain-retirement"})
-        return exit_error
+        return exit_error or self._run_retirement_error
 
     def __enter__(self) -> Worker:
         return self

@@ -644,8 +644,19 @@ the same two sets of buffers bounds that bookkeeping as well.
 releases it, then takes `slots_mu_` briefly to publish the new slot —
 no nested locking. `reset_to_empty()` takes `slots_mu_` first and each
 ring's mu sequentially. Readers that need both lock in the same order.
-The Scheduler also owns quiescent compaction. It checks the run registry
-while resetting the ring so a new run cannot lose its first slot.
+An ordinary caller posts one retirement command before removing the run
+from the registry. The command keeps the run alive until the Scheduler
+finishes its current traversal. A rejected post leaves the run registered.
+The last release requests compaction in the same command, even when that
+run had no tasks. Result delivery can finish before this command runs.
+The Scheduler holds the registry lock across the idle check and ring reset.
+If another run has registered, the reset is skipped. Single-subtree release
+still waits for its Scheduler command to finish.
+
+Shutdown drains accepted commands before freeing the ring. If asynchronous
+retirement fails, the Scheduler continues draining admitted runs. New
+admissions report the first error. Explicit close reports the error after
+native shutdown and child cleanup, including when no later run was submitted.
 
 **Ownership by role**:
 

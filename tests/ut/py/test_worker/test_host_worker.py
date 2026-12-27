@@ -3581,6 +3581,34 @@ class TestLifecycle:
         hw.init()
         hw.close()
 
+    def test_close_reaps_children_before_reporting_run_retirement_error(self, monkeypatch):
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]), transport="mailbox")
+        failure = worker_mod._RunRetirementError("run retirement failed")
+        native_close = _Worker.close
+
+        def close_and_report(native):
+            native_close(native)
+            raise failure
+
+        hw.init()
+        try:
+            pids = tuple(hw._sub_pids)
+            assert len(pids) == 2
+            with monkeypatch.context() as scoped:
+                scoped.setattr(_Worker, "close", close_and_report)
+                with pytest.raises(worker_mod._RunRetirementError) as caught:
+                    hw.close()
+
+            assert caught.value is failure
+            assert hw._worker is None and hw._orch is None
+            for pid in pids:
+                with pytest.raises(ChildProcessError):
+                    worker_mod.os.waitpid(pid, worker_mod.os.WNOHANG)
+            assert hw._close_framework() is failure
+        finally:
+            if hw._worker is not None:
+                hw.close()
+
     def test_context_manager(self):
         with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as hw:
             hw.register(lambda args: None, kind="sub")

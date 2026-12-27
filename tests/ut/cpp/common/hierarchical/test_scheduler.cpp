@@ -51,6 +51,7 @@
 #include "group_task_args.h"
 #include "tensormap.h"
 #include "types.h"
+#include "worker.h"
 #include "worker_manager.h"
 #include "task_args.h"
 
@@ -8636,6 +8637,16 @@ TEST_F(ProgressSchedulerFixture, SameRunGroupReservesFastRankAgainstQueuedSingle
 struct ResidentFeedbackFixture : ProgressSchedulerFixture {
     std::array<size_t, 2> submissions{};
 
+    TaskHandle submit_ordinary_group(std::shared_ptr<TaskCompletion> feedback = {}) {
+        const auto run = orchestrator.begin_run();
+        orchestrator.scope_begin();
+        const auto group =
+            orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, feedback);
+        orchestrator.scope_end();
+        orchestrator.close_run_submission(run);
+        return group;
+    }
+
     void complete(size_t worker, TaskHandle task) {
         auto *ep = endpoints[worker];
         const auto index = submissions[worker]++;
@@ -8643,6 +8654,12 @@ struct ResidentFeedbackFixture : ProgressSchedulerFixture {
         const auto dispatch = ep->submitted()[index];
         ASSERT_EQ(dispatch.task_slot, task.task_slot);
         ep->emit(WorkerProgressKind::COMPLETED, dispatch);
+    }
+
+    void finish_ordinary_group(TaskHandle group) {
+        ASSERT_NO_FATAL_FAILURE(complete(0, group));
+        ASSERT_NO_FATAL_FAILURE(complete(1, group));
+        ASSERT_TRUE(orchestrator.wait_run_for(group.run_id, 3.0));
     }
 
     void check_records(int32_t live, int32_t retained = 32) {
@@ -8659,34 +8676,136 @@ struct ResidentFeedbackFixture : ProgressSchedulerFixture {
 };
 
 TEST_F(ResidentFeedbackFixture, AlternatingTwoRunsRetireEachGroupWithoutAnIdleWorker) {
-    auto submit = [&](std::shared_ptr<TaskCompletion> feedback) {
-        const auto run = orchestrator.begin_run();
-        orchestrator.scope_begin();
-        const auto group =
-            orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, feedback);
-        orchestrator.scope_end();
-        orchestrator.close_run_submission(run);
-        return group;
-    };
     auto first_result = std::make_shared<TaskCompletion>();
-    auto current = submit(first_result);
+    auto current = submit_ordinary_group(first_result);
     const auto first_slot = current.task_slot;
     for (int step = 0; step < 2048; ++step) {
         SCOPED_TRACE(step);
-        const auto next = submit(nullptr);
-        ASSERT_NO_FATAL_FAILURE(complete(0, current));
-        ASSERT_NO_FATAL_FAILURE(complete(1, current));
-        ASSERT_TRUE(orchestrator.wait_run_for(current.run_id, 3.0));
+        const auto next = submit_ordinary_group();
+        ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(current));
         orchestrator.release_run(current.run_id);
         current = next;
         if ((step + 1) % 256 == 0) check_records(1, 0);
     }
     EXPECT_EQ(allocator.slot_state(first_slot), nullptr);
     EXPECT_TRUE(first_result->wait(0.0));
-    ASSERT_NO_FATAL_FAILURE(complete(0, current));
-    ASSERT_NO_FATAL_FAILURE(complete(1, current));
-    ASSERT_TRUE(orchestrator.wait_run_for(current.run_id, 3.0));
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(current));
     orchestrator.release_run(current.run_id);
+}
+
+TEST_F(ResidentFeedbackFixture, StopDrainsPostedRetirementOfLastOrdinaryRun) {
+    const auto group = submit_ordinary_group();
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(group));
+    std::unique_lock pause(scheduler.loop_mutex());
+    auto released = std::async(std::launch::async, [&] {
+        orchestrator.release_run(group.run_id);
+    });
+    if (released.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+        pause.unlock();
+        FAIL() << "release_run waited for the paused Scheduler";
+    }
+    released.get();
+    EXPECT_THROW((void)orchestrator.run_done(group.run_id), std::invalid_argument);
+    EXPECT_NE(allocator.slot_state(group.task_slot), nullptr);
+    scheduler.request_stop();
+    pause.unlock();
+    scheduler.stop();
+    EXPECT_EQ(allocator.slot_state(group.task_slot), nullptr);
+    EXPECT_EQ(allocator.next_task_id(), 0);
+}
+
+TEST_F(ResidentFeedbackFixture, PostedCompactionPreservesNewlyRegisteredTask) {
+    const auto first = submit_ordinary_group();
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(first));
+    auto entered = std::make_shared<std::promise<void>>();
+    std::promise<void> resume;
+    orchestrator.set_test_hook([this, entered, resumed = resume.get_future().share()](OrchestratorTestPoint point) {
+        if (point != OrchestratorTestPoint::BEFORE_COMPACTION) return;
+        EXPECT_TRUE(scheduler.on_scheduler_thread());
+        entered->set_value();
+        EXPECT_EQ(resumed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    });
+    orchestrator.release_run(first.run_id);
+    ASSERT_EQ(entered->get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    const auto second = submit_ordinary_group();
+    EXPECT_NE(second.task_slot, first.task_slot);
+    resume.set_value();
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(second));
+    orchestrator.set_test_hook({});
+    EXPECT_EQ(allocator.slot_state(first.task_slot), nullptr);
+    orchestrator.release_run(second.run_id);
+    scheduler.invoke([] {});
+    EXPECT_EQ(allocator.next_task_id(), 0);
+}
+
+TEST_F(ResidentFeedbackFixture, EmptyFinalRunRewindsPreviouslyRetiredSlots) {
+    const auto group = submit_ordinary_group();
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(group));
+    const auto empty = orchestrator.begin_run();
+    orchestrator.close_run_submission(empty);
+    ASSERT_TRUE(orchestrator.wait_run_for(empty, 3.0));
+    orchestrator.release_run(group.run_id);
+    scheduler.invoke([] {});
+    EXPECT_EQ(allocator.slot_state(group.task_slot), nullptr);
+    ASSERT_GT(allocator.next_task_id(), 0);
+    orchestrator.release_run(empty);
+    scheduler.invoke([] {});
+    EXPECT_EQ(allocator.next_task_id(), 0);
+}
+
+TEST_F(ResidentFeedbackFixture, RejectedRetirementPostLeavesRunReleasable) {
+    orchestrator.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_RUN_RETIRE_POST) throw std::bad_alloc();
+    });
+    const auto group = submit_ordinary_group();
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(group));
+    EXPECT_THROW(orchestrator.release_run(group.run_id), std::bad_alloc);
+    EXPECT_TRUE(orchestrator.run_done(group.run_id));
+    EXPECT_NE(allocator.slot_state(group.task_slot), nullptr);
+    scheduler.invoke([&] {
+        orchestrator.set_test_hook({});
+    });
+    orchestrator.release_run(group.run_id);
+    scheduler.invoke([] {});
+    EXPECT_EQ(allocator.next_task_id(), 0);
+}
+
+TEST_F(ResidentFeedbackFixture, FailedResetDrainsAcceptedWorkAndRejectsNewRuns) {
+    orchestrator.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_COMPACTION) throw std::logic_error("reset failed");
+    });
+    const auto first = submit_ordinary_group();
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(first));
+    std::unique_lock pause(scheduler.loop_mutex());
+    orchestrator.release_run(first.run_id);
+    const auto second = submit_ordinary_group();
+    pause.unlock();
+    ASSERT_NO_FATAL_FAILURE(finish_ordinary_group(second));
+    EXPECT_THROW(orchestrator.begin_run(), std::logic_error);
+    orchestrator.release_run(second.run_id);
+    scheduler.stop();
+    EXPECT_EQ(allocator.slot_state(second.task_slot), nullptr);
+    EXPECT_THROW(orchestrator.check_retirement_error(), std::logic_error);
+}
+
+TEST(WorkerRetirementTest, CloseReportsFinalResetFailureOnceAfterDrain) {
+    Worker worker(3, 1ULL << 20);
+    worker.init();
+    auto &orch = worker.get_orchestrator();
+    orch.set_test_hook([](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::BEFORE_COMPACTION) throw std::logic_error("last reset failed");
+    });
+    const auto run = orch.begin_run();
+    orch.close_run_submission(run);
+    ASSERT_TRUE(orch.wait_run_for(run, 3.0));
+    orch.release_run(run);
+    try {
+        worker.close();
+        FAIL() << "close lost the final reset error";
+    } catch (const RunRetirementError &e) {
+        EXPECT_NE(std::string(e.what()).find("last reset failed"), std::string::npos);
+    }
+    EXPECT_NO_THROW(worker.close());
 }
 
 TEST(TaskCompletionTest, SubmitterAndObserverSeeTheSameTerminalResult) {
@@ -8803,8 +8922,8 @@ TEST_F(ResidentFeedbackFixture, ClosePostFailureKeepsTheBuilderCancellable) {
     EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::bad_alloc);
     EXPECT_EQ(allocator.active_count(), 0);
     EXPECT_EQ(tensor_map.size(), 0);
-    orchestrator.release_run(run);
     orchestrator.set_test_hook({});
+    orchestrator.release_run(run);
     const auto next = orchestrator.begin_run();
     orchestrator.close_run_submission(next);
     ASSERT_TRUE(orchestrator.wait_run_for(next, 3.0));

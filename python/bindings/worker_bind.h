@@ -355,6 +355,7 @@ inline MailboxLayout chip_mailbox_layout(const std::string &platform) {
 
 inline void bind_worker(nb::module_ &m) {
     m.def("_local_ipv4_addresses", &local_ipv4_addresses);
+    nb::exception<RunRetirementError>(m, "_RunRetirementError", PyExc_RuntimeError);
     nb::exception<ParentCancelCleanupFailed>(m, "_ParentCancelCleanupFailed", PyExc_RuntimeError);
     nb::exception<DeviceLeaseControlNotSent>(m, "_DeviceLeaseControlNotSent", PyExc_RuntimeError);
     nb::exception<DeviceLeaseReplyPending>(m, "_DeviceLeaseReplyPending", PyExc_RuntimeError);
