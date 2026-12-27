@@ -23,5 +23,9 @@ struct prof_start_para {
 };
 constexpr int32_t MODULE_TYPE_AICORE = 0;
 constexpr int32_t MODULE_TYPE_VECTOR_CORE = 1;
+constexpr int32_t MODULE_TYPE_AICPU = 2;
 constexpr int32_t INFO_TYPE_FREQUE = 0;
+constexpr int32_t INFO_TYPE_OCCUPY = 1;
+constexpr int32_t INFO_TYPE_PF_OCCUPY = 2;
+constexpr int32_t INFO_TYPE_OS_SCHED = 3;
 extern "C" int halGetDeviceInfo(uint32_t device, int32_t module, int32_t info, int64_t *value);

@@ -125,6 +125,25 @@ if(UNIX AND NOT APPLE)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    simpler_ut_add_target(NAME test_a5_hbg_run_wall_entry ARCH a5 RUNTIME host_build_graph TIER aicpu
+        SOURCES test_hbg_run_wall_entry.cpp
+            ${SIMPLER_SRC}/a5/platform/onboard/aicpu/kernel.cpp
+            ${SIMPLER_SRC}/a5/platform/shared/aicpu/platform_regs.cpp
+            ${SIMPLER_SRC}/a5/platform/sim/aicpu/inner_platform_regs.cpp
+            ${SIMPLER_SRC}/a5/platform/shared/aicpu/pmu_collector_aicpu.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicpu/platform_aicpu_affinity.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/platform_entry_args.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/dep_gen_collector_aicpu.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp
+        OBJS a5_hbg_objs
+        INCLUDES_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/support/core_swimlane_capture
+        COMPILE_OPTIONS -ffunction-sections -fdata-sections
+        LINK_OPTIONS -Wl,--gc-sections -Wl,--wrap=sched_getcpu
+        TIMEOUT 15)
+
     add_library(ccu_native_test_module SHARED support/ccu_native_test_module.cpp)
     target_include_directories(ccu_native_test_module PRIVATE
         ${SIMPLER_SRC}/a5/platform/include ${SIMPLER_SRC}/common)
@@ -141,6 +160,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         CCU_TEST_OTHER_MODULE_PATH="$<TARGET_FILE:ccu_native_test_module_other>")
     set_target_properties(test_a5_ccu_native_module PROPERTIES ENABLE_EXPORTS ON)
 else()
+    simpler_ut_exclude_case(test_hbg_run_wall_entry.cpp)
     simpler_ut_exclude_case(test_ccu_native_module.cpp)
 endif()
 

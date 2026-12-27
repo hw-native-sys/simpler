@@ -174,7 +174,10 @@ def _present(event, role, resident_runs):
         )
         if category == "host_device_execution":
             label = "AICPU RunWall"
-            args["measurement"] = "Earliest RunWall entry to latest RunWall exit across participating AICPU threads"
+            args["measurement"] = (
+                "Current onboard RunWall spans the first AICPU callback entry to the last pre-return timestamp, "
+                "including filtered callbacks. Older onboard traces may cover only aicpu_execute."
+            )
         elif category == "host_aicore_execution":
             label = "AICore Compute"
             args["measurement"] = "First kernel start to last output fence across AICores, including scheduling gaps"
