@@ -59,7 +59,7 @@ scheduler has no knowledge of peer ranks or message order.
 
 | Storage | Contents and operations |
 | ------- | ----------------------- |
-| RTS launch packet | Onboard task image and, for eligible static runs, the bound Calendar and completion targets. |
+| RTS launch packet | Onboard task image, Graph Calendar source and initial state, or eligible static Calendar rows and completion targets. |
 | GM workspace | Shared header, scheduler control, mutable tables, Graph execution rows and readiness sectors, and per-core `Handshake::retired_lifecycle` acknowledgements. Runs that need writable Calendar storage also place the source ranges here. |
 | SSBUF | Per-cluster rendezvous tokens for MIX roles and eligible blocks of the same consumer, and the block context read by each kernel. |
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
@@ -216,7 +216,24 @@ Before START, AICPU initializes the writable GM control block and binds it to
 the delivered rows and targets. This path submits no H2D or D2D copy for the
 task image or Calendar, even above the RTS relocation limit.
 
-Runs that need writable Calendar storage use
+For Graph invocations the packet holds the bound Calendar, Graph descriptors,
+templates and outer task inputs. AICPU resets the shared control block and
+publishes the counter work before binding arguments. One available AICPU
+initializes the outer notification targets and clears mutable fields in GM.
+The leader takes unclaimed work before it releases the handshake partitions.
+Early Graph relocation waits for the counter writer. Each Graph materializer
+owns its body counters. The order worker writes preparation state and entry
+boundaries in GM while the invocation descriptions stay in the packet.
+
+Each outer task carries a 24-byte input, including its read-only completion
+slot base. GM keeps a separate 128-byte atomic sector per task. AICPU
+assembles dispatch records, execution rows and mutable waits there. Sampling,
+task timing and PMU outputs also use GM. Packet and workspace bounds are
+checked independently. This path needs no separate Calendar or scheduler
+state upload.
+
+Runs without packet support, Graph images that exceed the combined launch
+size limit, and other ordinary runs needing mutable Calendar storage use
 [separate publication](../../../../docs/design/native-hbg-resource-reset.md).
 A caller-owned run can upload prerequisites once during prepare and restore
 them by D2D on each execution, or copy them from pinned Host storage.

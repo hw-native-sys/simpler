@@ -89,6 +89,14 @@ inline __aicore__ void percounter_calendar_add(uint64_t address) {
     if (address != 0) percounter_soc_sram_increment(address);
 }
 
+// Only outer tasks have packet slots. Graph body completions use the list.
+inline __aicore__ uint64_t percounter_defer_slot_base(const LaneConfig &cfg, uint32_t task) {
+    const uint64_t inputs = cfg.control->packet_counter_inputs;
+    if (!inputs) return cfg.counters[task].calendar_slot_base;
+    if (task >= cfg.control->table_task_count) return 0;
+    return reinterpret_cast<const __gm__ CalendarCounterInput *>(inputs)[task].calendar_slot_base;
+}
+
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_seal(
     const LaneConfig &cfg, const __gm__ CalendarExecutionExtra *extra, __gm__ CalendarTiming *sample, uint64_t entry,
     bool barrier_only, bool *deferred
@@ -141,7 +149,7 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
         }
     }
 
-    const uint64_t base = counter.calendar_slot_base;
+    const uint64_t base = percounter_defer_slot_base(cfg, task);
     const uint32_t block = static_cast<uint32_t>(percounter_order_block_idx(entry));
     uint64_t index;
     if (base != 0) {
@@ -391,7 +399,7 @@ inline __aicore__ void percounter_calendar_disarm_probe(__gm__ UrmaRowOwner *own
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_service_defer(
     const LaneConfig &cfg, uint32_t task, uint64_t *cursor, CalendarUrmaFastPoll *fast = nullptr
 ) {
-    const uint64_t base = cfg.counters[task].calendar_slot_base;
+    const uint64_t base = percounter_defer_slot_base(cfg, task);
     uint64_t ref = *cursor;
     if (ref == 0) {
         ref = percounter_gm_read(cfg.counters[task].calendar_defer_head);
@@ -1974,8 +1982,15 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
             CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER;
         const bool joined = mix_delta != 0 && (flags & non_join_flags) == 0;
         const uint32_t compact_join = joined && (mix_delta & CALENDAR_JOIN_TAG) != 0 ? mix_delta : 0;
-        const auto *join =
-            joined && !compact_join ? reinterpret_cast<const __gm__ CalendarLocalJoin *>(image + mix_delta) : nullptr;
+        const __gm__ CalendarLocalJoin *join = nullptr;
+        if (joined && !compact_join) {
+            // An out-of-line join is relative to the immutable source, even
+            // when its resolved execution row is in a different allocation.
+            const auto *source = cfg.control->packet_calendar ?
+                                     reinterpret_cast<const __gm__ uint8_t *>(cfg.control->packet_calendar) :
+                                     image;
+            join = reinterpret_cast<const __gm__ CalendarLocalJoin *>(source + mix_delta);
+        }
         uint32_t leader_flags = 0;
         if (joined) {
             leader_flags = compact_join ?
@@ -2597,19 +2612,23 @@ percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarHeader *cal
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }
-    const auto *image = reinterpret_cast<const __gm__ uint8_t *>(calendar);
+    const auto *source = reinterpret_cast<const __gm__ uint8_t *>(calendar);
+    const bool packet_graph = cfg.control->packet_calendar != 0 && cfg.control->graph_invocation_count != 0;
     const uint64_t bytes = calendar->execution_bytes;
+    const uint64_t source_bytes = packet_graph ? calendar->source_bytes : bytes;
     const uint32_t workers = calendar->worker_count;
     const uint32_t cluster = static_cast<uint32_t>(cfg.cluster_index);
     const uint32_t lane_index = static_cast<uint32_t>(cfg.cluster_lane);
     const uint32_t worker =
         lane_index == 0 ? cluster : cfg.cluster_count + cluster * cfg.aiv_per_cluster + lane_index - 1;
-    const auto *lanes = percounter_calendar_table<CalendarLane>(image, bytes, calendar->lanes_offset, workers);
-    if (bytes > capacity || workers != cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM || worker >= workers ||
-        lanes == nullptr) {
+    const auto *lanes = percounter_calendar_table<CalendarLane>(source, source_bytes, calendar->lanes_offset, workers);
+    if (bytes > capacity || source_bytes > bytes || workers != cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM ||
+        worker >= workers || lanes == nullptr) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }
+    // Graph lane descriptors stay in the packet. Their offsets address the assembled workspace.
+    const auto *image = packet_graph ? calendar_execution_at(cfg.control) : source;
     const auto &lane = lanes[worker];
     CalendarSyncState boundaries{calendar->boundary_count};
     // A single Graph still requires lane retirement credits even without a SyncAll.

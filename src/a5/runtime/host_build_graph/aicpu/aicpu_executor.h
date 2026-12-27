@@ -41,6 +41,8 @@ struct AicpuExecutor {
     std::atomic<int32_t> hs_arrived_{0};
     std::atomic<int32_t> hs_release_arrived_{0};
     std::atomic<int32_t> hs_thread_seq_{0};
+    enum class CounterInit : uint8_t { Idle, Pending, Running };
+    std::atomic<CounterInit> counter_init_{CounterInit::Idle};
     struct alignas(64) EarlyGraphThreadState {
         uint64_t start_cycles{0};
         uint64_t end_cycles{0};
@@ -62,6 +64,7 @@ struct AicpuExecutor {
     std::atomic<bool> early_graph_invalid_{false};
     std::atomic<bool> graph_prepare_initialized_{false};
     EarlyGraphThreadState early_graph_threads_[PLATFORM_MAX_AICPU_THREADS]{};
+    bool calendar_control_bound_{false};
     bool prepare_graphs_{false};
     bool need_sync_prepare_calendar_{false};
 
@@ -122,6 +125,7 @@ struct AicpuExecutor {
     // Configure the discovered cores and publish READY, between the handshake
     // and register release. Leader only.
     int32_t post_handshake_init(Runtime *runtime);
+    void try_initialize_counters(Runtime *runtime);
     bool early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_t nthreads);
     void flush_early_graph_timing(Runtime *runtime, int32_t tidx);
     void prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads);

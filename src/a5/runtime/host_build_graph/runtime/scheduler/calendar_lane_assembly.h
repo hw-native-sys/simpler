@@ -156,20 +156,21 @@ inline bool assemble_calendar_lane_rows(
 }
 
 inline bool assemble_calendar_lane_segment(
-    uint8_t *base, const CalendarHeader &header, uint32_t worker, uint32_t until_boundary, bool finish_lane,
-    PercounterLaneAssemblyCursor &state
+    uint8_t *execution, const CalendarHeader &header, uint32_t worker, uint32_t until_boundary, bool finish_lane,
+    PercounterLaneAssemblyCursor &state, const uint8_t *source = nullptr
 ) {
     if (worker >= header.worker_count) return false;
-    const auto &lane = reinterpret_cast<const CalendarLane *>(base + header.lanes_offset)[worker];
+    if (!source) source = execution;
+    const auto &lane = reinterpret_cast<const CalendarLane *>(source + header.lanes_offset)[worker];
     if ((lane.row_count != 0 &&
          !calendar_span<CalendarExecutionRow>(lane.rows_offset, lane.row_count, header.execution_bytes)) ||
         (lane.diagnostics_offset != 0 &&
          !calendar_span<CalendarRowDiagnostics>(lane.diagnostics_offset, lane.row_count, header.execution_bytes)))
         return false;
-    auto *dst_rows = reinterpret_cast<CalendarExecutionRow *>(base + lane.rows_offset);
+    auto *dst_rows = reinterpret_cast<CalendarExecutionRow *>(execution + lane.rows_offset);
     auto *dst_diags = lane.diagnostics_offset == 0 ?
                           nullptr :
-                          reinterpret_cast<CalendarRowDiagnostics *>(base + lane.diagnostics_offset);
+                          reinterpret_cast<CalendarRowDiagnostics *>(execution + lane.diagnostics_offset);
 
     constexpr uint32_t STAGE_CAPACITY = 64;
     CalendarExecutionRow row_stage[STAGE_CAPACITY];
@@ -190,7 +191,7 @@ inline bool assemble_calendar_lane_segment(
         if (++staged == STAGE_CAPACITY) flush_stage();
     };
     if (!assemble_calendar_lane_rows(
-            base, header, worker, lane.row_count, lane.dispatch_replica_stride, dst_diags != nullptr, until_boundary,
+            source, header, worker, lane.row_count, lane.dispatch_replica_stride, dst_diags != nullptr, until_boundary,
             finish_lane, state, emit
         ))
         return false;

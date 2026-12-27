@@ -63,9 +63,10 @@ extern "C" int32_t aicpu_release_callables() {
     return 0;
 }
 
-static UrmaDrainState finish_urma_queues(Runtime *runtime, bool cores_retired) {
-    // Packet launches exclude URMA and can fail before GM control is initialized.
-    if (runtime && runtime->dev.scheduler_bootstrap.packet_calendar_offset) return UrmaDrainState::READY;
+static UrmaDrainState finish_urma_queues(Runtime *runtime, bool cores_retired, bool control_bound) {
+    // Until packet binding succeeds the workspace may still name the previous run's queues.
+    if (!control_bound && runtime && runtime->dev.scheduler_bootstrap.packet_calendar_offset)
+        return UrmaDrainState::READY;
     auto *control = simpler::percounter::percounter_control(runtime);
     if (control == nullptr || control->urma.count == 0) return UrmaDrainState::READY;
     return simpler::percounter::drain_urma_on_shutdown(*control, scheduler_timeout_cycles(), cores_retired);
@@ -120,6 +121,18 @@ static int32_t read_runtime_status(Runtime *runtime) {
 
 // ===== AicpuExecutor Method Implementations =====
 
+void AicpuExecutor::try_initialize_counters(Runtime *runtime) {
+    if (counter_init_.load(std::memory_order_relaxed) != CounterInit::Pending) return;
+    auto pending = CounterInit::Pending;
+    if (!counter_init_.compare_exchange_strong(
+            pending, CounterInit::Running, std::memory_order_acquire, std::memory_order_relaxed
+        ))
+        return;
+    auto *control = simpler::percounter::percounter_control(runtime);
+    simpler::percounter::initialize_calendar_counters(control, 0, control->table_task_count);
+    counter_init_.store(CounterInit::Idle, std::memory_order_release);
+}
+
 bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_t nthreads) {
     const int32_t early_state = early_graph_state_.load(std::memory_order_acquire);
     if (tidx < 0 || tidx >= PLATFORM_MAX_AICPU_THREADS || nthreads < 1 || nthreads > PLATFORM_MAX_AICPU_THREADS ||
@@ -169,12 +182,14 @@ bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_
         early_bootstrap_arrived_.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
-    if (early_graph_invalid_.load(std::memory_order_acquire) ||
+    // Lane and order preparation are independent. Graph relocation can already
+    // read and update an outer counter before the handshake barrier.
+    if (counter_init_.load(std::memory_order_acquire) != CounterInit::Idle ||
         (early_bootstrap_arrived_.load(std::memory_order_acquire) < early_workers &&
-         !early_orders_ready_.load(std::memory_order_acquire)))
+         !early_orders_ready_.load(std::memory_order_acquire)) ||
+        early_graph_invalid_.load(std::memory_order_acquire) || init_failed_.load(std::memory_order_acquire))
         return false;
-    const auto &header =
-        *simpler::percounter::percounter_region<simpler::percounter::CalendarHeader>(control, control->calendar_offset);
+    const auto &header = *simpler::percounter::calendar_header_at(control);
     auto &progress = *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
         control, control->graph_prepare_offset
     );
@@ -202,6 +217,8 @@ void AicpuExecutor::flush_early_graph_timing(Runtime *runtime, int32_t tidx) {
 }
 
 void AicpuExecutor::reset_early_graph_state() {
+    calendar_control_bound_ = false;
+    counter_init_.store(CounterInit::Idle, std::memory_order_relaxed);
     graph_assembly_arrived_.store(0, std::memory_order_relaxed);
     early_bootstrap_arrived_.store(0, std::memory_order_relaxed);
     early_graph_state_.store(0, std::memory_order_relaxed);
@@ -219,7 +236,7 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     using namespace simpler::percounter;
     auto *control = percounter_control(runtime);
     auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
-    const auto &calendar = *percounter_region<CalendarHeader>(control, control->calendar_offset);
+    const auto &calendar = *calendar_header_at(control);
     auto *timing = percounter_aicpu_timing(control, tidx);
     const auto &early = early_graph_threads_[tidx];
     if (timing != nullptr)
@@ -327,7 +344,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
             const int32_t shutdown_rc = abort_aicore_startup(runtime, get_platform_regs());
             terminal_.record_participant(-SIMPLER_ERROR_INVALID_ARGS, shutdown_rc);
-            (void)finish_urma_queues(runtime, shutdown_rc == 0);
+            (void)finish_urma_queues(runtime, shutdown_rc == 0, false);
             terminal_publisher_.take(run_terminal_select(false, read_runtime_status(runtime), terminal_), nullptr, 0);
             handoff_run_terminal();
         }
@@ -374,7 +391,11 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                 init_failed_.store(true, std::memory_order_release);
                 early_state = kEarlyInvalid;
             } else if (control != nullptr) {
+                // The leader publishes this with the START decision, including cancellation.
+                calendar_control_bound_ = true;
                 cache_invalidate_range(control, sizeof(*control));
+                if (control->packet_counter_inputs != 0)
+                    counter_init_.store(CounterInit::Pending, std::memory_order_release);
                 if (control->calendar_sample_armed) aicpu_arm_success_flag(&control->calendar_sample_complete);
                 if (simpler::percounter::valid_calendar_graph_prepare_region(control)) {
                     auto *prepare = simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
@@ -415,12 +436,16 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         if (aicore_lifecycle_.pre_handshake_init(runtime, aicpu_thread_num_, get_platform_regs()) != 0) {
             init_failed_.store(true, std::memory_order_release);
         }
+        // Cover single-thread launches and late helpers. Either owner finishes
+        // before contributing to hs_arrived_, including on rejected launches.
+        try_initialize_counters(runtime);
         hs_setup_done_.store(true, std::memory_order_release);
     } else {
         join_initialization_phase(
             runtime,
             [this, runtime, tidx, nthreads] {
                 if (hs_setup_done_.load(std::memory_order_acquire)) return true;
+                try_initialize_counters(runtime);
                 (void)early_graph_idle_step(runtime, tidx, nthreads);
                 return hs_setup_done_.load(std::memory_order_acquire);
             },
@@ -507,9 +532,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             !init_failed_.load(std::memory_order_acquire) && control != nullptr && control->graph_invocation_count != 0;
         bool defer_prepare_to_run = false;
         if (prepare_graphs_ && early_graph_ok) {
-            const auto &calendar = *simpler::percounter::percounter_region<simpler::percounter::CalendarHeader>(
-                control, control->calendar_offset
-            );
+            const auto &calendar = *simpler::percounter::calendar_header_at(control);
             const auto &progress = *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
                 control, control->graph_prepare_offset
             );
@@ -589,7 +612,7 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
     const int32_t nthreads = aicpu_thread_num_;
     const bool last = init_failure_arrived_.fetch_add(1, std::memory_order_acq_rel) + 1 == nthreads;
     if (last) {
-        (void)finish_urma_queues(runtime, aicore_lifecycle_.cores_retired());
+        (void)finish_urma_queues(runtime, aicore_lifecycle_.cores_retired(), calendar_control_bound_);
         terminal_publisher_.take(run_terminal_select(false, header_status, terminal_), nullptr, 0);
         if (args_dump_services_allocated_this_init_ && aicore_lifecycle_.cores_retired()) {
             for (int32_t thread = 0; thread < args_dump_service_count_; ++thread)
@@ -755,7 +778,7 @@ int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retire
             urma_state = simpler::percounter::publish_shutdown_urma_report(*control, report);
         }
     } else {
-        urma_state = finish_urma_queues(runtime, cores_retired);
+        urma_state = finish_urma_queues(runtime, cores_retired, true);
     }
     if (urma_state != UrmaDrainState::READY && header_status == 0 && !terminal_.has_failure())
         terminal_.record_participant(0, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);

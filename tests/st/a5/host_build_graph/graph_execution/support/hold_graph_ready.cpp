@@ -12,30 +12,51 @@
 #include <dlfcn.h>
 
 #include <cstdlib>
+#include <cstring>
 
 #include "host_build_graph/runtime.h"
 #include "scheduler/wire_types.h"
 #include "worker/runtime_c_api.h"
 
-extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
+static const uint8_t *staged_graph_control(const Runtime &runtime) {
     using namespace simpler::percounter;
-    // The fault-test subprocess loads this interposer before the runtime. Arm
-    // the hold in host staging before the AICPU can see the execution image.
-    const uint64_t address = runtime->dev.scheduler_bootstrap.worker_context_base;
-    bool armed = false;
-    for (const auto &region : runtime->pending_publication().prerequisites) {
+    const auto &pending = runtime.pending_publication();
+    const auto &bootstrap = runtime.dev.scheduler_bootstrap;
+    const uint64_t offset = bootstrap.packet_calendar_offset;
+    if (offset) {
+        if (!pending.source || offset > pending.bytes || pending.bytes - offset < sizeof(CalendarLaunch))
+            return nullptr;
+        const auto *packet = static_cast<const uint8_t *>(pending.source) + offset;
+        CalendarLaunch launch{};
+        std::memcpy(&launch, packet, sizeof(launch));
+        if (launch.calendar_bytes > UINT32_MAX || launch.state_bytes < sizeof(PercounterControl)) return nullptr;
+        const uint64_t state = CalendarLaunch::state_offset(launch.calendar_bytes);
+        const uint64_t bytes = pending.bytes - offset;
+        if (state > bytes || launch.state_bytes > bytes - state) return nullptr;
+        return packet + state;
+    }
+
+    const uint64_t address = bootstrap.worker_context_base;
+    for (const auto &region : pending.prerequisites) {
         const auto destination = reinterpret_cast<uint64_t>(region.device_target);
         if (address < destination || address - destination > region.bytes ||
             region.bytes - (address - destination) < sizeof(PercounterControl))
             continue;
-        auto *image = const_cast<uint8_t *>(static_cast<const uint8_t *>(region.source)) + (address - destination);
-        auto *control = reinterpret_cast<PercounterControl *>(image);
-        if (control->graph_invocation_count == 0 || control->graph_prepare_offset == 0) break;
-        control->test_hold_ready_step = 1;
-        armed = true;
-        break;
+        return static_cast<const uint8_t *>(region.source) + (address - destination);
     }
-    if (!armed) return PTO_RUNTIME_ERR_INTERNAL;
+    return nullptr;
+}
+
+extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
+    using namespace simpler::percounter;
+    // Packet staging need not have the 128-byte alignment of the GM control.
+    auto *image = const_cast<uint8_t *>(staged_graph_control(*runtime));
+    if (!image) return PTO_RUNTIME_ERR_INTERNAL;
+    PercounterControl control{};
+    std::memcpy(&control, image, sizeof(control));
+    if (!control.graph_invocation_count || !control.graph_prepare_offset) return PTO_RUNTIME_ERR_INTERNAL;
+    control.test_hold_ready_step = 1;
+    std::memcpy(image, &control, sizeof(control));
 
     void *library = dlopen("libhost_runtime.so", RTLD_NOW | RTLD_NOLOAD);
     if (library == nullptr) std::abort();

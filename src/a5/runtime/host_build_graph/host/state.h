@@ -39,6 +39,7 @@
 #include "host_build_graph/shared_memory.h"
 #include "intrinsic.h"
 #include "host/platform_compile_info.h"
+#include "host/runtime_image_storage.h"
 #include "callable_entry.h"
 #include "image/image_pack.h"
 #include "scheduler/argument_metadata.h"
@@ -891,25 +892,10 @@ inline int publish_calendar_state(
     }
     const auto &calendar_header = calendar.header;
     const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
-    // Graph assembly, deferred completions, shared predicates and instrumentation
-    // write scheduler tables. Only a fully bound read-only image can live in RTS.
-    const bool packet_calendar =
+    const bool readonly_calendar =
         plan.launch_image && graph.invocations.empty() && defer_rows == 0 && api->urma.domains.empty() &&
         calendar_header.has_samples == 0 && !calendar.has_task_timing && !api->pmu_enabled() &&
         runtime->dev.chip_swimlane_level == 0 && dump_level == DumpArgsLevel::OFF && !ordinary.has_predicate;
-    CalendarTaskImage image;
-    if (!packet_calendar) {
-        if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr()); rc != 0) return rc;
-    }
-    const auto &device_segments = plan.device_segments;
-    CalendarArgsDumpPlan dump{};
-    if (!plan_calendar_args_dump(
-            runtime, host_sm_handle, image.data, device_segments, task_metadata, graph_plan,
-            GraphImageView{graph.section, graph.section_bytes}, &dump
-        )) {
-        LOG_ERROR("A5 HBG calendar: could not plan argument capture");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     PercounterLayout layout{};
     if (!plan_layout(
             task_count, block_total, &layout, cluster_count, mix_task_count, graph.layout, defer_rows,
@@ -925,7 +911,32 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
     const size_t calendar_upload = calendar_header.source_bytes;
-    const uint64_t calendar_end = calendar_offset + (packet_calendar ? 0 : calendar_header.execution_bytes);
+    const uint64_t calendar_end = calendar_offset + (readonly_calendar ? 0 : calendar_header.execution_bytes);
+    const uint64_t state_offset = CalendarLaunch::state_offset(calendar_upload);
+    const uint64_t counter_inputs_offset =
+        calendar_counter_inputs_offset(layout.task_timing_offset, layout.counters_offset);
+    const uint64_t state_bytes = counter_inputs_offset + layout.table_task_count * sizeof(CalendarCounterInput);
+    // The launch size field covers the descriptor, Graph section, task image and its storage reference.
+    RuntimeImagePacketLayout packet_layout{};
+    const bool packet_graph = plan.launch_image && !graph.invocations.empty() &&
+                              RuntimeImagePacketLayout::make(
+                                  RUNTIME_LAUNCH_DESCRIPTOR_BYTES, graph.section_bytes,
+                                  plan.image_bytes + state_offset + state_bytes, 1, packet_layout
+                              );
+    CalendarTaskImage image;
+    if (!readonly_calendar) {
+        const uint64_t tail = packet_graph ? state_offset + state_bytes : 0;
+        if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr(), tail); rc != 0) return rc;
+    }
+    const auto &device_segments = plan.device_segments;
+    CalendarArgsDumpPlan dump{};
+    if (!plan_calendar_args_dump(
+            runtime, host_sm_handle, image.data, device_segments, task_metadata, graph_plan,
+            GraphImageView{graph.section, graph.section_bytes}, &dump
+        )) {
+        LOG_ERROR("A5 HBG calendar: could not plan argument capture");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
     uint64_t bindings_offset = 0;
     uint64_t bindings_end = calendar_end;
     const auto &urma_domains = api->urma.domains;
@@ -1020,10 +1031,12 @@ inline int publish_calendar_state(
     auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
     std::byte *host_calendar = nullptr;
     CalendarLaunch *launch = nullptr;
-    if (packet_calendar) {
-        const uint64_t rows = CalendarLaunch::rows_offset(control->sink_count);
-        const uint64_t tail = (rows + calendar_upload + alignment - 1) & ~(alignment - 1);
-        if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr(), tail); rc != 0) return rc;
+    if (readonly_calendar || packet_graph) {
+        const uint64_t rows = CalendarLaunch::rows_offset(packet_graph ? 0 : control->sink_count);
+        const uint64_t tail = packet_graph ? state_offset : (rows + calendar_upload + alignment - 1) & ~(alignment - 1);
+        if (readonly_calendar) {
+            if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr(), tail); rc != 0) return rc;
+        }
         runtime->dev.sm_image_bytes = image.bytes;
         auto *base = static_cast<std::byte *>(image.data) + plan.image_bytes;
         launch = new (base) CalendarLaunch{};
@@ -1200,12 +1213,29 @@ inline int publish_calendar_state(
             launch->mix_task_count = control->mix_task_count;
             std::copy_n(control->max_sync_blocks, 3, launch->max_sync_blocks);
             launch->calendar_bytes = calendar_upload;
-            launch->sink_count = control->sink_count;
-            const auto *ids = region_at<uint64_t>(host_base, layout.sinks_offset);
-            auto *sinks = reinterpret_cast<CalendarSink *>(launch + 1);
-            for (uint64_t i = 0; i < control->sink_count; ++i) {
-                const auto &sink = counters[ids[i]];
-                sinks[i] = {sink.completion_notify_address, sink.completion_notify_target};
+            if (packet_graph) {
+                launch->state_bytes = state_bytes;
+                launch->has_pmu = api->pmu_enabled();
+                launch->auxiliary_offset = upload.outer->auxiliary_offset;
+                launch->auxiliary_bytes = upload.outer->auxiliary.size();
+                auto *state = reinterpret_cast<std::byte *>(launch) + state_offset;
+                std::memcpy(state, host_base, counter_inputs_offset);
+                auto *counter_inputs = region_at<CalendarCounterInput>(state, counter_inputs_offset);
+                for (size_t i = 0; i < layout.table_task_count; ++i) {
+                    const auto &counter = counters[i];
+                    counter_inputs[i] = {
+                        counter.completion_notify_address, counter.completion_notify_target, counter.calendar_defer_bit,
+                        counter.calendar_slot_base
+                    };
+                }
+            } else {
+                launch->sink_count = control->sink_count;
+                const auto *ids = region_at<uint64_t>(host_base, layout.sinks_offset);
+                auto *sinks = reinterpret_cast<CalendarSink *>(launch + 1);
+                for (uint64_t i = 0; i < control->sink_count; ++i) {
+                    const auto &sink = counters[ids[i]];
+                    sinks[i] = {sink.completion_notify_address, sink.completion_notify_target};
+                }
             }
         } else {
             runtime->add_pending_metadata(

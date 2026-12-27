@@ -37,16 +37,17 @@ inline bool calendar_completion_storage_valid(const CalendarHeader &header) {
 // materialization only after relocating both the Graph and its ordinary tail.
 inline bool relocate_calendar_completion(
     const CalendarHeader &header, PercounterCounter *counters, uint64_t task_count, uint32_t thread, uint32_t &cursor,
-    uint32_t entry, uint32_t end, PercounterGraphProfile *profile = nullptr
+    uint32_t entry, uint32_t end, PercounterGraphProfile *profile = nullptr, uint8_t *execution = nullptr
 ) {
     if (header.completion_slots == 0) return true;
     if (thread >= PLATFORM_MAX_AICPU_THREADS || cursor > entry || entry >= end || end > header.boundary_count + 1 ||
         !calendar_completion_storage_valid(header))
         return false;
     const auto prefix_start = profile ? get_sys_cnt_aicpu() : 0;
-    auto *base = reinterpret_cast<uint8_t *>(const_cast<CalendarHeader *>(&header));
+    const auto *base = reinterpret_cast<const uint8_t *>(&header);
+    if (!execution) execution = const_cast<uint8_t *>(base);
     auto *prefix = reinterpret_cast<uint32_t *>(
-        base + header.prefix_offset + uint64_t{thread} * calendar_prefix_stride(header.completion_slots)
+        execution + header.prefix_offset + uint64_t{thread} * calendar_prefix_stride(header.completion_slots)
     );
     auto &allocated = prefix[header.completion_slots];
     auto *free = prefix + header.completion_slots + 1;
@@ -136,7 +137,7 @@ inline bool relocate_calendar_completion(
                         for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
                             const uint64_t at = offset + uint64_t{r} * header.replica_stride;
                             if (!calendar_span<CalendarDispatch>(at, 1, header.graph_output_end)) return false;
-                            auto *dispatch = reinterpret_cast<CalendarDispatch *>(base + at);
+                            auto *dispatch = reinterpret_cast<CalendarDispatch *>(execution + at);
                             dispatch->done_add_cmd = a5_soc_sram_add_address(address);
                         }
                     }
@@ -167,7 +168,7 @@ inline bool relocate_calendar_completion(
             for (uint32_t r = 0; r < copies; ++r) {
                 const uint64_t at = first_offset + uint64_t{r} * range.replica_stride;
                 if (!calendar_span<CalendarWait>(at, 1, header.graph_output_end)) return false;
-                auto *dest = reinterpret_cast<CalendarWait *>(base + at);
+                auto *dest = reinterpret_cast<CalendarWait *>(execution + at);
                 *dest = wait;
             }
         }

@@ -48,7 +48,7 @@ inline bool prepare_calendar_bindings(
     const uint32_t *order, uint64_t scheduled
 ) {
     if (!calendar_binding_storage_valid(h, control)) return false;
-    auto *base = reinterpret_cast<uint8_t *>(const_cast<CalendarHeader *>(&h));
+    const auto *base = reinterpret_cast<const uint8_t *>(&h);
     cache_invalidate_range(base + h.patch_offset, control.graph_invocation_count * sizeof(CalendarGraphBinding));
     const auto origin = reinterpret_cast<uint64_t>(&control);
     uint64_t argument_end = control.calendar_offset + h.execution_bytes;
@@ -84,9 +84,10 @@ inline bool prepare_calendar_bindings(
             return false;
     }
     if (h.outer_stride) {
+        auto *execution = calendar_execution_at(&control);
         cache_invalidate_range(base + h.outer_bindings, uint64_t{h.outer_stride} * CALENDAR_DISPATCH_REPLICAS);
         for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
-            auto *out = base + h.dispatch_offset + r * h.replica_stride;
+            auto *out = execution + h.dispatch_offset + r * h.replica_stride;
             std::memcpy(out, base + h.outer_bindings + r * h.outer_stride, h.outer_stride);
             cache_flush_range(out, h.outer_stride);
         }
@@ -97,18 +98,20 @@ inline bool prepare_calendar_bindings(
 struct CalendarGraphWriter {
     const CalendarHeader &header;
     const CalendarGraphBinding &graph;
-    uint8_t *base;
+    uint8_t *execution;
     PercounterCounter *counters;
     uint32_t task_base;
     const uint32_t *incoming;
     uint64_t copied{};
 
+    const uint8_t *source() const { return reinterpret_cast<const uint8_t *>(&header); }
+
     const CalendarGraphTask &task(uint32_t local) const {
-        return reinterpret_cast<const CalendarGraphTask *>(base + graph.tasks)[local];
+        return reinterpret_cast<const CalendarGraphTask *>(source() + graph.tasks)[local];
     }
 
     const uint64_t *notifications() const {
-        return reinterpret_cast<const uint64_t *>(base + header.notify_slots_offset);
+        return reinterpret_cast<const uint64_t *>(source() + header.notify_slots_offset);
     }
 
     bool init_counter(const CalendarGraphTask &t, uint32_t local) const {
@@ -169,16 +172,16 @@ struct CalendarGraphWriter {
     bool write_waits(uint32_t local, uint32_t first, uint32_t count, uint32_t offset) const {
         if (!count) return true;
         if (!calendar_span<CalendarWait>(offset, count, graph.auxiliary_bytes)) return false;
-        const auto *source = reinterpret_cast<const CalendarGraphWait *>(base + graph.waits);
-        auto *out = reinterpret_cast<CalendarWait *>(base + graph.auxiliary + offset);
+        const auto *waits = reinterpret_cast<const CalendarGraphWait *>(source() + graph.waits);
+        auto *out = reinterpret_cast<CalendarWait *>(execution + graph.auxiliary + offset);
         for (uint32_t i = 0; i < count; ++i)
-            if (!resolve_wait(source[first + i], local, out[i])) return false;
+            if (!resolve_wait(waits[first + i], local, out[i])) return false;
         return true;
     }
 
     bool write_exits() const {
-        const auto *exits = reinterpret_cast<const uint32_t *>(base + graph.exits);
-        auto *out = reinterpret_cast<CalendarWait *>(base + graph.auxiliary);
+        const auto *exits = reinterpret_cast<const uint32_t *>(source() + graph.exits);
+        auto *out = reinterpret_cast<CalendarWait *>(execution + graph.auxiliary);
         for (uint32_t i = 0; i < graph.exit_count; ++i) {
             if (exits[i] >= graph.task_count || !completion_wait(exits[i], out[i])) return false;
         }
@@ -199,14 +202,14 @@ struct CalendarGraphWriter {
         if (t.inline_wait) {
             if (t.wait_count != 1 ||
                 !resolve_wait(
-                    reinterpret_cast<const CalendarGraphWait *>(base + graph.waits)[t.first_wait], local, inlined
+                    reinterpret_cast<const CalendarGraphWait *>(source() + graph.waits)[t.first_wait], local, inlined
                 ))
                 return false;
         } else if (!write_waits(local, t.first_wait, t.wait_count, t.waits)) return false;
         if (!write_waits(local, t.first_wait + t.wait_count, t.barrier_count, t.barrier_waits)) return false;
         const uint32_t id = task_base + local;
         const uint32_t extra_offset = graph.auxiliary + t.extra;
-        auto *extra = reinterpret_cast<CalendarExecutionExtra *>(base + extra_offset);
+        auto *extra = reinterpret_cast<CalendarExecutionExtra *>(execution + extra_offset);
         *extra = {
             id,
             t.timing_slot,
@@ -233,7 +236,7 @@ struct CalendarGraphWriter {
             const uint32_t binding = graph.bindings + index * sizeof(CalendarDispatch);
             for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
                 const uint32_t offset = binding + r * header.replica_stride;
-                auto *out = reinterpret_cast<CalendarDispatch *>(base + offset);
+                auto *out = reinterpret_cast<CalendarDispatch *>(execution + offset);
                 out->kernel_entry = entry;
                 out->args_address = r && copies ? copies + (r - 1) * copy_bytes : original;
                 out->done_add_cmd = done;
