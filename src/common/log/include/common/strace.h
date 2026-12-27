@@ -79,17 +79,19 @@ public:
     explicit StraceScope(const char *name, const char *attrs = "", bool enabled = true) :
         name_(name),
         attrs_(attrs),
-        state_(enabled && unified_log_host_span_enabled() ? strace_state() : nullptr),
-        t0_ns_(state_ ? simpler::log::monotonic_now_ns() : 0) {
+        state_(enabled ? strace_state() : nullptr),
+        t0_ns_(state_ && unified_log_host_span_enabled() ? simpler::log::monotonic_now_ns() : 0) {
+        // Nested modules share the depth even when TIMING is disabled.
         if (state_ != nullptr) ++state_->depth;
     }
 
     ~StraceScope() {
         if (state_ == nullptr) return;
-        const int64_t t1_ns = simpler::log::monotonic_now_ns();
         // depth printed is the scope's own level (post-decrement so the
         // outermost scope prints depth=0).
         const int d = --state_->depth;
+        if (!t0_ns_) return;
+        const int64_t t1_ns = simpler::log::monotonic_now_ns();
         emit_record(name_, state_->inv, state_->hid, d, t0_ns_, t1_ns - t0_ns_, attrs_);
     }
 
