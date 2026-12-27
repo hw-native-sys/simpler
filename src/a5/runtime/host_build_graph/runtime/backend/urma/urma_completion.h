@@ -197,24 +197,38 @@ struct UrmaPollCache {
 
 static_assert(sizeof(UrmaPollCache) == 56);
 
-inline __aicore__ CompletionPollResult poll_urma_row(
-    const __gm__ pto::comm::urma::UrmaWQCtx *sq, const __gm__ pto::comm::urma::UrmaCqCtx *cq,
-    __gm__ UrmaRowOwner *owner, uint32_t target_bb, uint32_t target_cqe, UrmaPollCache *cache, bool *row_busy = nullptr
+struct UrmaQueueRow {
+    const __gm__ pto::comm::urma::UrmaWQCtx *sq;
+    const __gm__ pto::comm::urma::UrmaCqCtx *cq;
+    __gm__ UrmaRowOwner *owner;
+
+    inline __aicore__ void
+    save_probe(UrmaPollCache *cache, uint32_t bb, uint32_t cqe, uint32_t sequence, uint64_t address) const {
+        if (cache != nullptr) *cache = {{{sq, cq}}, owner, bb, cqe, cq->tailAddr, address, {sequence}, cq->depth};
+    }
+};
+
+inline __aicore__ bool resolve_urma_row(
+    const CompletionToken &token, const __gm__ UrmaRunBinding &domain, uint64_t sender_plus_one, UrmaQueueRow &out
 ) {
+    using namespace pto::comm::urma;
+    if (!urma_token_valid(token, domain, sender_plus_one) || !urma_workspace_layout_valid(domain)) return false;
+    const auto *info = reinterpret_cast<const __gm__ UrmaInfo *>(domain.workspace);
+    const uint32_t row = static_cast<uint32_t>(token.addr >> 32);
+    out.sq = reinterpret_cast<const __gm__ UrmaWQCtx *>(info->sqPtr) + row;
+    out.cq = reinterpret_cast<const __gm__ UrmaCqCtx *>(info->scqPtr) + row;
+    out.owner = reinterpret_cast<__gm__ UrmaRowOwner *>(domain.row_owner) + row;
+    return out.cq->dbMode == UrmaDbMode::SW_DB;
+}
+
+template <typename Inspect>
+inline __aicore__ CompletionPollResult inspect_urma_row(__gm__ UrmaRowOwner *owner, bool *row_busy, Inspect inspect) {
     // Different completion records can cover the same row. A busy observer yields to the calendar.
     const bool busy = percounter_gm_compare_exchange(owner->value, uint64_t{0}, UrmaRowOwner::inspecting) != 0;
     if (row_busy) *row_busy = busy;
     if (busy) return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
     percounter_memory_barrier();
-    // Only a pending CQE replaces the locked probe. A successful condition
-    // in the same group leaves a previous pending condition intact.
-    const auto on_pending = [=](uint32_t sequence, uint64_t address) __aicore__ {
-        if (cache != nullptr)
-            *cache = {{{sq, cq}}, owner, target_bb, target_cqe, cq->tailAddr, address, {sequence}, cq->depth};
-    };
-    const auto result = simpler::urma::poll_completion_row<CoreCqAccess, CompletionPollState>(
-        sq, cq, target_bb, target_cqe, CoreRowReceipt{*owner}, on_pending
-    );
+    const auto result = inspect();
     percounter_memory_barrier();
     percounter_gm_store(owner->value, uint64_t{0});
     return {
@@ -222,8 +236,90 @@ inline __aicore__ CompletionPollResult poll_urma_row(
     };
 }
 
+inline __aicore__ CompletionPollResult poll_urma_row(
+    UrmaQueueRow row, uint32_t target_bb, uint32_t target_cqe, UrmaPollCache *cache, bool *row_busy = nullptr
+) {
+    return inspect_urma_row(row.owner, row_busy, [=]() __aicore__ {
+        return simpler::urma::poll_completion_row<CoreCqAccess, CompletionPollState>(
+            row.sq, row.cq, target_bb, target_cqe, CoreRowReceipt{*row.owner},
+            [=](uint32_t sequence, uint64_t address) __aicore__ {
+                row.save_probe(cache, target_bb, target_cqe, sequence, address);
+            }
+        );
+    });
+}
+
 __attribute__((noinline, cold)) __aicore__ CompletionPollResult UrmaPollCache::poll_locked(bool *row_busy) {
-    return poll_urma_row(locked.sq, locked.cq, owner, target_bb, target_cqe, this, row_busy);
+    return poll_urma_row({locked.sq, locked.cq, owner}, target_bb, target_cqe, this, row_busy);
+}
+
+// A claim covers at most one live CQ lap. A missing slot stays pending for
+// this claim so a later target cannot retire an unchecked BB boundary.
+template <typename Access>
+struct UrmaRowProgress {
+    const Access &access;
+    uint64_t sq_tail;
+    uint64_t cq_tail;
+    uint32_t bb;
+    uint32_t cqe;
+    uint64_t pending_address{0};
+    uint64_t pending_head{0};
+    uint64_t last_head{0};
+
+    inline __aicore__ uint32_t load_u32(uint64_t address) const { return address == cq_tail ? cqe : bb; }
+    inline __aicore__ uint64_t load_u64(uint64_t address) {
+        last_head = address == pending_address ? pending_head : access.load64(address);
+        return last_head;
+    }
+    inline __aicore__ void store_u32(uint64_t address, uint32_t value) {
+        if (address == sq_tail) bb = value;
+        if (address == cq_tail) cqe = value;
+    }
+};
+
+template <typename Access = CoreCqAccess>
+static inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma_prefix(
+    const CompletionToken &first, const __gm__ PercounterControl &control, __gm__ PercounterAsyncCompletion &group,
+    uint64_t targets, uint64_t &remaining, UrmaPollCache *cache, const Access &access = {}
+) {
+    const auto *domain = find_urma_binding(control, first.backend_cookie);
+    UrmaQueueRow row;
+    if (!domain || !resolve_urma_row(first, *domain, percounter_gm_read(group.urma_sender_plus_one), row) ||
+        !simpler::urma::valid_completion_row(row.sq, row.cq))
+        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
+
+    return inspect_urma_row(row.owner, nullptr, [&]() __aicore__ {
+        const auto *sq = row.sq;
+        const auto *cq = row.cq;
+        const uint32_t start = access.load(cq->tailAddr);
+        UrmaRowProgress<Access> progress{access, sq->tailAddr, cq->tailAddr, access.load(sq->tailAddr), start};
+        auto result = CompletionPollState::READY;
+        for (uint64_t mask = targets; mask; mask &= mask - 1) {
+            const uint32_t index = static_cast<uint32_t>(__builtin_ctzll(mask));
+            const auto &entry = group.entries[index];
+            const auto bb = static_cast<uint32_t>(entry.addr);
+            const auto cqe = entry.expected_value;
+            const auto state = comm::async::urma::poll_row<CompletionPollState>(
+                progress, cq->bufAddr, cq->tailAddr, cq->dbAddr, cq->cqeShiftSize, cq->depth, sq->tailAddr, sq->depth,
+                bb, cqe, comm::async::urma::NoRowReceipt{}, [&](uint32_t sequence, uint64_t address) __aicore__ {
+                    progress.pending_address = address;
+                    progress.pending_head = progress.last_head;
+                    row.save_probe(cache, bb, cqe, sequence, address);
+                }
+            );
+            // A missing CQE does not excuse an inconsistent later target.
+            if (state == CompletionPollState::READY) remaining &= ~(uint64_t{1} << index);
+            else result = state;
+            if (state == CompletionPollState::FAILED) break;
+        }
+        if (progress.cqe != start) {
+            CoreRowReceipt{*row.owner}.record(progress.bb, progress.cqe);
+            access.store(cq->dbAddr, progress.cqe & comm::async::urma::kDoorbellMask);
+            access.store(sq->tailAddr, progress.bb);
+            access.store(cq->tailAddr, progress.cqe);
+        }
+        return result;
+    });
 }
 
 // ArmOnly leaves a nonexclusive row for normal registration. The caller
@@ -233,18 +329,15 @@ inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma
     const CompletionToken &token, const __gm__ UrmaRunBinding &domain, uint64_t sender_plus_one,
     UrmaPollCache *cache = nullptr, bool *arm_exclusive = nullptr
 ) {
-    using namespace pto::comm::urma;
     const CompletionPollResult invalid{CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    if (!urma_token_valid(token, domain, sender_plus_one) || !urma_workspace_layout_valid(domain)) return invalid;
-    const auto *info = reinterpret_cast<const __gm__ UrmaInfo *>(domain.workspace);
-    const uint32_t row = static_cast<uint32_t>(token.addr >> 32);
-    const auto *sq = reinterpret_cast<const __gm__ UrmaWQCtx *>(info->sqPtr) + row;
-    const auto *cq = reinterpret_cast<const __gm__ UrmaCqCtx *>(info->scqPtr) + row;
-    if (cq->dbMode != UrmaDbMode::SW_DB) return invalid;
-    auto *owner = reinterpret_cast<__gm__ UrmaRowOwner *>(domain.row_owner) + row;
+    UrmaQueueRow row;
+    if (!resolve_urma_row(token, domain, sender_plus_one, row)) return invalid;
     const uint32_t bb = static_cast<uint32_t>(token.addr);
     const uint32_t cqe = token.expected_value;
     if (arm_exclusive) {
+        const auto *sq = row.sq;
+        const auto *cq = row.cq;
+        auto *owner = row.owner;
         *arm_exclusive = false;
         if (!comm::async::urma::valid_row(
                 cq->bufAddr, cq->tailAddr, cq->dbAddr, cq->cqeShiftSize, cq->depth, sq->tailAddr, sq->depth
@@ -278,7 +371,7 @@ inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma
         }
     }
     if constexpr (ArmOnly) return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
-    return poll_urma_row(sq, cq, owner, bb, cqe, cache);
+    return poll_urma_row(row, bb, cqe, cache);
 }
 
 }  // namespace

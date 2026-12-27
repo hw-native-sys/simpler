@@ -1061,6 +1061,290 @@ TEST_F(CalendarUrmaPollTest, FollowerSettlesSingleUseExclusiveRowAndRechecksDone
     EXPECT_EQ(image.control.async_settled, 1U);
 }
 
+struct LateCqes : CoreCqAccess {
+    simpler::test::UrmaQueueFixture &queues;
+    uint32_t sequence;
+    mutable bool published{false};
+    mutable std::vector<uint64_t> writes{};
+
+    uint64_t load64(uint64_t address) const {
+        const auto head = CoreCqAccess::load64(address);
+        if (!published && address == queues.cq[4].bufAddr + sequence * sizeof(simpler::test::TestCqe)) {
+            EXPECT_TRUE(
+                simpler::comm::async::urma::cqe_owner_pending(static_cast<uint32_t>(head), sequence, queues.cq[4].depth)
+            );
+            queues.set_cqe(4, sequence, true);
+            queues.set_cqe(4, sequence + 1, true, 0, 0, sequence + 2);
+            published = true;
+        }
+        return head;
+    }
+
+    void store(uint64_t address, uint32_t value) const {
+        writes.push_back(address);
+        CoreCqAccess::store(address, value);
+    }
+};
+
+struct RepeatedRowTest : CalendarUrmaPollTest {
+    std::array<DeferredCompletionEntry, 64> tokens{};
+    uint64_t cursor = 0;
+    CalendarUrmaFastPoll fast{};
+
+    void set(unsigned i, uint32_t row, uint32_t bb, uint32_t cqe) {
+        tokens[i] = {(uint64_t{row} << 32) | bb,
+                     queues.addr(),
+                     cqe,
+                     COMPLETION_ENGINE_URMA,
+                     COMPLETION_TYPE_URMA_EVENT_HANDLE,
+                     0};
+    }
+
+    void publish(uint32_t count) {
+        scratch.count = count;
+        producer.async_entries = tokens.data();
+        bool deferred = false;
+        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, &sample, 0, false, &deferred));
+        ASSERT_TRUE(deferred);
+    }
+
+    bool visit() { return percounter_calendar_service_defer(follower, 0, &cursor, &fast); }
+
+    void poll_with_arrival(const LateCqes &arrival) {
+        auto &group = registrations[0];
+        const auto &first = group.entries[0];
+        const CompletionToken token{
+            first.addr, first.expected_value, first.engine, first.completion_type, first.backend_cookie
+        };
+        uint64_t remaining = group.pending_mask;
+        const auto result =
+            poll_urma_prefix(token, image.control, group, group.pending_mask, remaining, nullptr, arrival);
+        ASSERT_TRUE(arrival.published);
+        ASSERT_EQ(result.state, CompletionPollState::PENDING);
+        group.pending_mask = remaining;
+    }
+};
+
+TEST_F(RepeatedRowTest, RetiresPrefixBeforePendingAndOnlyNotifiesOnce) {
+    for (unsigned i = 0; i < 4; ++i) {
+        set(i, 4, i + 1, i + 1);
+        queues.set_cqe(4, i, i < 2);
+    }
+    publish(4);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.cq_tail[4], 2u);
+    EXPECT_EQ(queues.sq_tail[4], 2u);
+    EXPECT_EQ(queues.cq_doorbell[4], 2u);
+    EXPECT_EQ(registrations[0].pending_mask, 12u);
+    EXPECT_EQ(done, defer_bit);
+    for (unsigned i = 2; i < 4; ++i)
+        queues.set_cqe(4, i, true);
+    ASSERT_TRUE(visit());
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(done, defer_bit | 1u);
+    EXPECT_EQ(image.control.async_settled, 1u);
+    EXPECT_EQ(queues.cq_tail[4], 4u);
+    EXPECT_EQ(owners[4].value, 0u);
+}
+
+TEST_F(RepeatedRowTest, InvalidIntermediateTargetCannotHideBehindCorrectLastPair) {
+    set(0, 4, 2, 1);
+    set(1, 4, 3, 2);
+    queues.set_cqe(4, 0, true, 0, 0, 0);
+    queues.set_cqe(4, 1, true, 0, 0, 2);
+    publish(2);
+    EXPECT_FALSE(visit());
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(queues.cq_tail[4], 0u);
+    EXPECT_EQ(queues.sq_tail[4], 0u);
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID));
+}
+
+TEST_F(RepeatedRowTest, LateCqesCannotHideAnInvalidFirstBoundary) {
+    set(0, 4, 2, 1);
+    set(1, 4, 3, 2);
+    queues.set_cqe(4, 0, false);
+    publish(2);
+    LateCqes arrival{{}, queues, 0};
+    poll_with_arrival(arrival);
+    EXPECT_TRUE(arrival.writes.empty());
+    EXPECT_EQ(registrations[0].pending_mask, 3U);
+    EXPECT_FALSE(visit());
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID));
+    EXPECT_EQ(queues.sq_tail[4], 0U);
+    EXPECT_EQ(queues.cq_tail[4], 0U);
+    EXPECT_EQ(owners[4].verified_targets, 0U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+    EXPECT_EQ(done, defer_bit);
+}
+
+TEST_F(RepeatedRowTest, LateCqesPreserveTheVerifiedPrefixAndNotifyOnce) {
+    set(0, 4, 1, 1);
+    set(1, 4, 2, 2);
+    set(2, 4, 4, 3);
+    queues.set_cqe(4, 0, true);
+    queues.set_cqe(4, 1, false);
+    publish(3);
+    LateCqes arrival{{}, queues, 1};
+    poll_with_arrival(arrival);
+    const std::vector<uint64_t> order{queues.cq[4].dbAddr, queues.sq[4].tailAddr, queues.cq[4].tailAddr};
+    EXPECT_EQ(arrival.writes, order);
+    EXPECT_EQ(owners[4].verified_targets, (uint64_t{1} << 32) | 1U);
+    EXPECT_EQ(queues.sq_tail[4], 1U);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    EXPECT_EQ(registrations[0].pending_mask, 6U);
+    EXPECT_EQ(done, defer_bit);
+    ASSERT_TRUE(visit());
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.sq_tail[4], 4U);
+    EXPECT_EQ(queues.cq_tail[4], 3U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+    EXPECT_EQ(done, defer_bit | 1U);
+}
+
+TEST_F(RepeatedRowTest, ErrorAfterGoodPrefixPreservesReceipt) {
+    for (unsigned i = 0; i < 3; ++i) {
+        set(i, 4, i + 1, i + 1);
+        queues.set_cqe(4, i, true, i == 1);
+    }
+    publish(3);
+    EXPECT_FALSE(visit());
+    EXPECT_EQ(queues.cq_tail[4], 1u);
+    EXPECT_EQ(owners[4].verified_targets, (uint64_t{1} << 32) | 1u);
+    EXPECT_EQ(owners[4].value, 0u);
+    EXPECT_EQ(image.control.async_settled, 0u);
+    EXPECT_EQ(done, defer_bit);
+}
+
+TEST_F(RepeatedRowTest, RetiredAndLiveAcrossUint32Wrap) {
+    queues.sq_tail[4] = queues.cq_tail[4] = UINT32_MAX;
+    set(0, 4, UINT32_MAX, UINT32_MAX);
+    set(1, 4, 0, 0);
+    set(2, 4, 1, 1);
+    queues.set_cqe(4, UINT32_MAX, true);
+    queues.set_cqe(4, 0, true);
+    publish(3);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.sq_tail[4], 1u);
+    EXPECT_EQ(queues.cq_doorbell[4], 1u);
+    EXPECT_EQ(done, defer_bit | 1u);
+}
+
+TEST_F(RepeatedRowTest, BusyRowDoesNotBlockAnotherJettyAndCounter) {
+    owners[4].value = UrmaRowOwner::inspecting;
+    for (unsigned i = 0; i < 4; ++i) {
+        set(i, 4 + i / 2, 1 + i % 2, 1 + i % 2);
+        queues.set_cqe(4 + i / 2, i % 2, true);
+    }
+    tokens[4] = entries[0];
+    signal = 1;
+    publish(5);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.cq_tail[4], 0u);
+    EXPECT_EQ(queues.cq_tail[5], 2u);
+    EXPECT_EQ(registrations[0].pending_mask, 3u);
+    EXPECT_EQ(done, defer_bit);
+    owners[4].value = 0;
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(done, defer_bit | 1u);
+}
+
+TEST_F(RepeatedRowTest, EqualRowNumbersInDifferentWorkspacesHaveIndependentTails) {
+    simpler::test::UrmaQueueFixture peer;
+    std::array<UrmaRowOwner, simpler::test::kRows> peer_owners{};
+    struct TwoDomains {
+        PercounterControl control;
+        UrmaRunBinding bindings[2];
+    } domains{};
+    domains.control.urma = {offsetof(TwoDomains, bindings), 2, 0};
+    domains.control.image_bytes = sizeof(domains);
+    domains.bindings[0] = image.binding;
+    domains.bindings[1] = {
+        peer.addr(), peer.workspace_size(), reinterpret_cast<uint64_t>(peer_owners.data()), 0, 4, 2, 2
+    };
+    producer.control = follower.control = &domains.control;
+    for (uint32_t i = 0; i < 2; ++i) {
+        set(i, 4, i + 1, i + 1);
+        queues.set_cqe(4, i, true);
+        set(i + 2, 4, i + 1, i + 1);
+        tokens[i + 2].backend_cookie = peer.addr();
+        peer.set_cqe(4, i, i == 0);
+    }
+    publish(4);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.cq_tail[4], 2U);
+    EXPECT_EQ(peer.cq_tail[4], 1U);
+    EXPECT_EQ(registrations[0].pending_mask, 8U);
+    EXPECT_EQ(done, defer_bit);
+    ASSERT_EQ(fast.ref, 1U);
+    EXPECT_EQ(fast.urma.owner, &peer_owners[4]);
+    peer.set_cqe(4, 1, true);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(peer.cq_tail[4], 2U);
+    EXPECT_EQ(done, defer_bit | 1U);
+}
+
+TEST_F(RepeatedRowTest, SparseTargetsKeepTheProbeForAnEarlierPendingRequest) {
+    set(0, 4, 3, 3);
+    tokens[1] = entries[0];
+    set(2, 4, 1, 1);
+    signal = 1;
+    owners[4].value = UrmaRowOwner::inspecting;
+    publish(3);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(registrations[0].pending_mask, 5U);
+    owners[4].value = 0;
+    queues.set_cqe(4, 0, true);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    ASSERT_EQ(fast.ref, 1U);
+    EXPECT_EQ(fast.urma.target_cqe, 3U);
+    EXPECT_EQ(registrations[0].pending_mask, 1U);
+    queues.set_cqe(4, 1, true);
+    queues.set_cqe(4, 2, true);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.cq_tail[4], 3U);
+    EXPECT_EQ(done, defer_bit | 1U);
+}
+
+TEST_F(RepeatedRowTest, FullGroupWithRetiredDuplicates) {
+    for (unsigned i = 0; i < 64; ++i)
+        set(i, 4, 1, 1);
+    queues.set_cqe(4, 0, true);
+    publish(64);
+    ASSERT_TRUE(visit());
+    EXPECT_EQ(queues.cq_tail[4], 1u);
+    EXPECT_EQ(done, defer_bit | 1u);
+    EXPECT_EQ(image.control.async_settled, 1u);
+}
+
+TEST_F(RepeatedRowTest, RejectsInvalidSecondTargetEvenWhenFirstPending) {
+    set(0, 4, 1, 1);
+    set(1, 4, 1, 2);
+    queues.set_cqe(4, 0, false);
+    publish(2);
+    EXPECT_FALSE(visit());
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID));
+    EXPECT_EQ(queues.cq_tail[4], 0u);
+    EXPECT_EQ(owners[4].value, 0u);
+    EXPECT_EQ(done, defer_bit);
+}
+
+TEST_F(RepeatedRowTest, OtherQueueErrorAfterBlockedTarget) {
+    set(0, 4, 1, 1);
+    set(1, 4, 2, 2);
+    set(2, 5, 1, 1);
+    set(3, 5, 2, 2);
+    queues.set_cqe(4, 0, false);
+    queues.set_cqe(5, 0, true, 0, 1);
+    publish(4);
+    EXPECT_FALSE(visit());
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID));
+    EXPECT_EQ(owners[4].value, 0u);
+    EXPECT_EQ(owners[5].value, 0u);
+    EXPECT_EQ(done, defer_bit);
+}
+
 TEST_F(CalendarUrmaPollTest, InvalidExclusiveCompletionLeavesCreditAndSampleUnpublished) {
     extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
     queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
