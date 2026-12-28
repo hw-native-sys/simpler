@@ -14,6 +14,7 @@ import tempfile
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import RunPreparationRefused
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_chip_task_args, _compare_outputs
@@ -164,10 +165,12 @@ class TestNativeRunLifecycle(SceneTestCase):
             # predecessor's execution.
             assert chip_worker.run_stream_set_create_count == stream_count_before_prepare
             assert torch.count_nonzero(test_args.out) == 0, "prepare crossed the device launch fence"
-            with pytest.raises(RuntimeError, match="unfinished native run|owns the runner|active predecessor"):
+            with pytest.raises(RunPreparationRefused, match=r"phase=PREPARING .*phase=PREPARED\b") as conflict:
                 chip_worker._prepare_native_run_with_pipeline_lease(
                     _SLOT, chip_args, slot_id=1, generation=_GENERATION, config=config
                 )
+            assert "request slot=1" in str(conflict.value)
+            assert f"peer slot={first_run.slot_id}" in str(conflict.value)
             with pytest.raises(RuntimeError, match="unregister_callable failed"):
                 chip_worker.unregister_callable(_SLOT)
             with pytest.raises(RuntimeError, match="register_callable failed"):

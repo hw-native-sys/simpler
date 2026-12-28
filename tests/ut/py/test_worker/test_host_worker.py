@@ -952,17 +952,17 @@ class _FakeChipRun:
 
 
 class _FakeNativeRunImpl:
-    def __init__(self, *, supports_concurrent_native_prepare: bool = False) -> None:
+    def __init__(self, *, granted_sets: int, supports_concurrent_native_prepare: bool = False) -> None:
         self.supports_concurrent_native_prepare = supports_concurrent_native_prepare
         # Reached only when the control loop could not establish resource ownership.
         self.admission_stopped = False
         self.events: list[tuple] = []
-        self.completed = [threading.Event(), threading.Event()]
-        self.prepared = [threading.Event(), threading.Event()]
-        self.launched = [threading.Event(), threading.Event()]
+        self.completed = [threading.Event() for _ in range(granted_sets)]
+        self.prepared = [threading.Event() for _ in range(granted_sets)]
+        self.launched = [threading.Event() for _ in range(granted_sets)]
         self._non_head_progress_cv = threading.Condition()
-        self._non_head_progress_counts = [0, 0]
-        self.finalized = [threading.Event(), threading.Event()]
+        self._non_head_progress_counts = [0] * granted_sets
+        self.finalized = [threading.Event() for _ in range(granted_sets)]
         self.launch_errors: dict[tuple[int, int], BaseException] = {}
         self.prepare_errors: dict[tuple[int, int], BaseException] = {}
         self.poll_errors: dict[tuple[int, int], BaseException] = {}
@@ -1216,6 +1216,7 @@ class _FakeNativeRunImpl:
             group_index=int(group_index),
             group_size=int(group_size),
         )
+        self.events.append(("submit", submission.dispatch_id))
         run = _FakeChipRun(self, submission)
         run.activated = bool(activated)
         self._runs.append(run)
@@ -1243,8 +1244,10 @@ class _FakeTwoFrameChipWorker(_FakeNativeRunImpl):
     the two-frame native-run surface the loop drives.
     """
 
-    def __init__(self, *, supports_concurrent_native_prepare: bool = False) -> None:
-        super().__init__(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
+    def __init__(self, *, granted_sets: int, supports_concurrent_native_prepare: bool = False) -> None:
+        super().__init__(
+            granted_sets=granted_sets, supports_concurrent_native_prepare=supports_concurrent_native_prepare
+        )
         self.malloc_called = threading.Event()
         self.unregister_calls: list[int] = []
         self.unregister_called = threading.Event()
@@ -1300,7 +1303,9 @@ class _TwoFrameLoopHarness:
         self.digest = bytes([0x42]) * worker_mod.CALLABLE_HASH_DIGEST_BYTES
         self._frame_generation = 0
         self._entry_generations: dict[int, int] = {}
-        self.cw = _FakeTwoFrameChipWorker(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
+        self.cw = _FakeTwoFrameChipWorker(
+            granted_sets=granted_sets, supports_concurrent_native_prepare=supports_concurrent_native_prepare
+        )
         self.registry = {7: ChipCallable.build(signature=[], func_name="entry", binary=b"host", children=[])}
         self.identity_table = {self.digest: 7}
         self.identity_refs = {self.digest: 1}
@@ -2045,6 +2050,60 @@ def test_two_frame_hbg_prepares_and_launches_reverse_ready_frames_by_dispatch_id
         assert harness.cw.launched[0].wait(5.0)
         harness.cw.completed[0].set()
         harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize("publish_at", ["empty-read", "frame-return"])
+def test_two_frame_hbg_preserves_dispatch_order_during_scan(publish_at):
+    harness = _TwoFrameLoopHarness(
+        supports_concurrent_native_prepare=True, chip_runtime="host_build_graph", granted_sets=3
+    )
+    load = worker_mod._mailbox_load_i32
+    release = worker_mod._return_request_frame
+    published = False
+
+    def publish_successors():
+        nonlocal published
+        published = True
+        harness.publish(1, 14, run_id=14, frame_index=0, state=worker_mod._PREPARE_READY)
+        harness.publish(2, 15, run_id=15, frame_index=1, state=worker_mod._PREPARE_READY)
+
+    def read_state(addr):
+        state = load(addr)
+        if not published and addr == harness.frame_state_addr(0) and state == worker_mod._IDLE:
+            publish_successors()
+        return state
+
+    def return_frame(frame_addr, entry_addr, generation):
+        release(frame_addr, entry_addr, generation)
+        if not published:
+            publish_successors()
+
+    try:
+        harness.publish(0, 13, run_id=13)
+        if publish_at == "empty-read":
+            hook = patch.object(worker_mod, "_mailbox_load_i32", read_state)
+        else:
+            hook = patch.object(worker_mod, "_return_request_frame", return_frame)
+        with hook:
+            harness.start()
+            harness.wait_state(1, worker_mod._FRAME_STAGED)
+            harness.wait_state(2, worker_mod._FRAME_STAGED)
+
+        assert [event[1] for event in harness.cw.events if event[0] == "submit"] == [13, 14, 15]
+        assert harness.cw.launched[0].is_set()
+        assert not harness.cw.finalized[0].is_set()
+        assert harness.preparation_disposition(1) == worker_mod._NATIVE_PREPARED
+        assert not harness.cw.prepared[2].is_set()
+
+        for index in (1, 2):
+            _mailbox_store_i32(harness.state_addr(index), worker_mod._ACTIVATE)
+            harness.cw.completed[index - 1].set()
+            assert harness.cw.launched[index].wait(5.0)
+        harness.cw.completed[2].set()
+        harness.wait_state(2, worker_mod._TASK_DONE)
+        assert [row[3] for row in harness.cw.prepare_identities] == [13, 14, 15]
     finally:
         harness.close()
 

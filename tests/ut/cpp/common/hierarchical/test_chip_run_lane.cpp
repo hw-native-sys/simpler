@@ -1142,6 +1142,36 @@ TEST(ChipRunLaneTest, EarlierActiveDispatchOrdersBeforeAnAlreadyStagedSuccessor)
     worker.finalize();
 }
 
+TEST(ChipRunLaneTest, PreparationRefusalIdentifiesTheConflictingPreparedDispatch) {
+    ChipWorker worker;
+    prime_worker(worker, 3);
+    ChipRunLane lane(worker);
+    ChipStorageTaskArgs args{};
+    ChipRun active = submit(lane, 13, 0);
+    ASSERT_TRUE(active.launched());
+    ChipRun later = lane.submit(1, args, CallConfig{}, PipelineSlotLease{2, 0, 1}, 15, 103, nullptr, 0, false);
+    ASSERT_EQ(later.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+
+    ChipRun earlier = lane.submit(1, args, CallConfig{}, PipelineSlotLease{1, 0, 2}, 14, 102, nullptr, 0, false);
+    int32_t cancel = 0;
+    try {
+        earlier.bind_peer_cancel(&cancel);
+        ADD_FAILURE() << "expected native preparation to reject the out-of-order dispatch";
+    } catch (const RunPreparationRefused &error) {
+        const std::string message = error.what();
+        EXPECT_NE(message.find("prepare run_id=14 dispatch_id=102 phase=PREPARING"), std::string::npos) << message;
+        EXPECT_NE(message.find("blocked by run_id=15 dispatch_id=103 phase=PREPARED"), std::string::npos) << message;
+    }
+
+    later.activate();
+    g_complete[0] = true;
+    EXPECT_TRUE(active.done());
+    g_complete[2] = true;
+    EXPECT_TRUE(later.done());
+    lane.close();
+    worker.finalize();
+}
+
 TEST(ChipRunLaneTest, AcceptsCurrentLeaseGenerationAndRejectsOlderOne) {
     ChipWorker worker;
     prime_worker(worker);

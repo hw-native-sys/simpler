@@ -3917,6 +3917,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             for index in range(MAILBOX_REQUEST_FRAMES)
         ]
         frame_addrs = [mailbox_addr + (1 + index) * MAILBOX_FRAME_SIZE for index in range(MAILBOX_REQUEST_FRAMES)]
+        state_addr0, state_addr1 = (addr + _OFF_STATE for addr in frame_addrs)
+        ready_states = (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE)
         _, args_capacity, args_offsets = _chip_mailbox_layout(granted_sets, chip_platform)
         args_addrs = [mailbox_addr + offset for offset in args_offsets]
         entry_bufs = [
@@ -4541,7 +4543,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         def reject_terminal_frames():
             for frame_index in range(MAILBOX_REQUEST_FRAMES):
                 state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                if state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
+                if state in ready_states:
                     staged = stage_request(frame_index, state)
                     if staged is not None:
                         fail_run(staged, shutdown_message)
@@ -4625,9 +4627,15 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
                 new_runs: list[_StagedRun] = []
                 invalid_header: str | None = None
-                for frame_index in range(MAILBOX_REQUEST_FRAMES):
-                    frame_state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                    if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
+                # The parent publishes serially and can refill a frame as soon as stage_request
+                # returns it. Sample both before either handback. Acquiring frame 1 also makes
+                # any earlier publication to frame 0 visible to a second read.
+                state0 = _mailbox_load_i32(state_addr0)
+                state1 = _mailbox_load_i32(state_addr1)
+                if state1 in ready_states and state0 not in ready_states:
+                    state0 = _mailbox_load_i32(state_addr0)
+                for frame_index, frame_state in enumerate((state0, state1)):
+                    if frame_state in ready_states:
                         try:
                             staged = stage_request(frame_index, frame_state)
                         except _RequestHeaderInvalid as header_error:
@@ -4826,11 +4834,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     # parent publication. Service any frame that arrived since
                     # the scan before entering the stream-wide observer, which
                     # would otherwise prevent this thread from staging it.
-                    if any(
-                        _mailbox_load_i32(address + _OFF_STATE)
-                        in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE)
-                        for address in frame_addrs
-                    ):
+                    if any(_mailbox_load_i32(address + _OFF_STATE) in ready_states for address in frame_addrs):
                         break
                     try:
                         if _read_run_entry_identity(staged.entry_buf) != staged.identity:
