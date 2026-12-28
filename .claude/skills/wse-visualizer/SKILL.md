@@ -38,8 +38,13 @@ renderer and acceptance values. It needs no previously generated report.
    Retain repeated kernel IDs and Device-only tasks. Resolve every direct
    `pred → succ` from that dispatch's `deps.json`. Show a transitive reduction
    for reading and the full direct-edge matrix for inspection. Preserve
-   reachability and distinguish ordering, Core reuse and data dependencies.
-   A task wait alone cannot establish a tensor transfer.
+   reachability and distinguish explicit orchestration, Tensor-derived edges,
+   historical Core-reuse edges and physical placement. For single-Device
+   DSv4.1 captures, verify the direct waits against Calendar records.
+   Do not add a `core_tail_` edge from
+   shared Core ownership or submission order. A Block/Core overlap is a
+   placement fact and does not by itself establish a Task dependency. A task
+   wait alone cannot establish a tensor transfer.
 3. **Placement and movement.** Join `KERNEL_BEGIN` to each task by block index.
    Check the dispatch identity, full group membership and directory rank before
    using a trace. Match each SRAM Device ID to the run's ordered Device list.
