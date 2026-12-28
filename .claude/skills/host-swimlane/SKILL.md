@@ -44,7 +44,12 @@ Keep Chip and Core Swimlane settings independent.
 1. Record revisions, case, rank count, inputs, warmup, measured rounds and
    settings. Keep the first invocation distinct from reuse. To measure
    overhead compare identical workloads and application time boundaries
-   across L0, L1 and L2. Report which settings changed.
+   across L0, L1 and L2. Follow the [overhead checks](../../../docs/dfx/host-trace.md#validate-the-measurement).
+   TIMING minus WARN includes ordinary TIMING logs, Host capture and any
+   enabled device timing. To isolate Host capture, keep logging thresholds
+   fixed, disable device timing and vary only the Host trace build switch.
+   Compare TIMING with ERROR for total configuration cost. Use
+   uninstrumented L0 for performance claims. Report which settings changed.
 2. For hardware follow [the queue rules](../../rules/running-onboard.md).
    On the target host read `task-submit --help` and then `task-submit --skill`.
    Prepare binaries and inputs first. Submit one case with the requested card

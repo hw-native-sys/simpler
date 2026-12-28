@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "host/chip_swimlane_runs.h"
+#include "common/host_span_attributes.h"
 #include "common/strace.h"
 
 static constexpr int bounded_wait_ms(int64_t milliseconds) noexcept {
@@ -520,15 +521,11 @@ struct ChipRunLaneState {
         try {
             if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
                 char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-                const int size = std::snprintf(
-                    attrs, sizeof(attrs),
-                    "hk=i ctx=%p borrow=%llu gen=%llu disp=%llu slot=%u run=%llu proof=%d keep=%d", worker->device_ctx_,
-                    static_cast<unsigned long long>(borrow_identity(*run)),
-                    static_cast<unsigned long long>(run->lease.generation),
-                    static_cast<unsigned long long>(run->dispatch_id), run->lease.slot_id,
-                    static_cast<unsigned long long>(run->run_id), proven_done ? 1 : 0, proven_done ? 0 : 1
-                );
-                if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+                if (!simpler::host_trace::format_attributes(
+                        attrs, "hk=i ctx=", worker->device_ctx_, " borrow=", borrow_identity(*run),
+                        " gen=", run->lease.generation, " disp=", run->dispatch_id, " slot=", run->lease.slot_id,
+                        " run=", run->run_id, " proof=", proven_done, " keep=", !proven_done
+                    )) {
                     STRACE_HOST_SPAN_AT_A("chip.run.borrow_release.invalid", STRACE_NOW_NS(), 0, 1, "hk=i truncated=1");
                 } else {
                     STRACE_HOST_SPAN_AT_A("chip.run.borrow_release", STRACE_NOW_NS(), 0, 1, attrs);

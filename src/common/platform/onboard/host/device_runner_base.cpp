@@ -51,6 +51,7 @@
 #include "chip_callable_layout.h"
 #include "common/core_type.h"
 #include "common/aicore_runtime_packet.h"
+#include "common/host_span_attributes.h"
 #include "common/host_api.h"
 #include "common/platform_config.h"
 #include "common/sdma_warmup_layout.h"
@@ -146,11 +147,10 @@ void trace_event_return(const char *name, void *event, int rc, bool status_valid
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs), "e=%p rc=%d status_valid=%d status=%d timeout_ms=%d fresh=1", event, rc,
-            status_valid ? 1 : 0, status, timeout_ms
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "e=", event, " rc=", rc, " status_valid=", status_valid, " status=", status,
+                " timeout_ms=", timeout_ms, " fresh=1"
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }
@@ -162,10 +162,9 @@ void trace_stream_return(const char *role, void *stream, int rc, int timeout_ms)
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs), "role=%s s=%p rc=%d timeout_ms=%d fresh=1", role, stream, rc, timeout_ms
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "role=", role, " s=", stream, " rc=", rc, " timeout_ms=", timeout_ms, " fresh=1"
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }
@@ -177,12 +176,10 @@ void trace_observation_start(const NativeRunIdentity &identity, void *aicpu, voi
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs), "gen=%llu disp=%llu slot=%u aicpu=%p aicore=%p",
-            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
-            identity.pipeline_slot, aicpu, aicore
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "gen=", identity.generation, " disp=", identity.dispatch_id, " slot=", identity.pipeline_slot,
+                " aicpu=", aicpu, " aicore=", aicore
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }
@@ -197,14 +194,11 @@ void trace_observation_return(
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs),
-            "gen=%llu disp=%llu slot=%u rc=%d cached=%d physical=%d polled=%d poll=%d retained=%d",
-            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
-            identity.pipeline_slot, rc, cached ? 1 : 0, physical ? 1 : 0, polled ? 1 : 0, poll_result,
-            static_cast<int>(retained)
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "gen=", identity.generation, " disp=", identity.dispatch_id, " slot=", identity.pipeline_slot,
+                " rc=", rc, " cached=", cached, " physical=", physical, " polled=", polled, " poll=", poll_result,
+                " retained=", static_cast<int>(retained)
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }

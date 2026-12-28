@@ -48,6 +48,7 @@ std::mutex g_gap_mutex;
 std::condition_variable g_gap_cv;
 bool g_first_claimed = false;
 bool g_release_first = false;
+bool g_hold_writer = false;
 std::thread::id g_writer;
 std::atomic<size_t> g_encodes{0};
 
@@ -62,10 +63,13 @@ void pause_first_queue_claim(size_t position, const void *) {
 }
 
 void observe_writer_gap_wait() {
-    std::scoped_lock lock(g_gap_mutex);
+    std::unique_lock lock(g_gap_mutex);
     if (g_writer != std::thread::id{}) return;
     g_writer = std::this_thread::get_id();
     g_gap_cv.notify_all();
+    g_gap_cv.wait(lock, [] {
+        return !g_hold_writer;
+    });
 }
 
 void observe_span_encode() {
@@ -75,12 +79,13 @@ void observe_span_encode() {
 
 // A missing first slot keeps all subsequent records queued until submit returns.
 template <typename Submit>
-std::string while_writer_waits_for_gap(Submit submit) {
+std::string while_writer_waits_for_gap(Submit submit, bool hold_writer = false) {
     HostLogger &logger = HostLogger::get_instance();
     EXPECT_TRUE(logger.prepare_to_fork());
     logger.set_level(LogLevel::TIMING);
     g_first_claimed = false;
     g_release_first = false;
+    g_hold_writer = hold_writer;
     g_writer = {};
     g_encodes = 0;
     simpler_host_log_set_queue_hooks_for_test(pause_first_queue_claim, observe_writer_gap_wait);
@@ -110,6 +115,11 @@ std::string while_writer_waits_for_gap(Submit submit) {
     }
     g_gap_cv.notify_all();
     first.join();
+    if (hold_writer) {
+        std::scoped_lock lock(g_gap_mutex);
+        g_hold_writer = false;
+        g_gap_cv.notify_all();
+    }
     EXPECT_TRUE(logger.flush());
     EXPECT_TRUE(logger.prepare_to_fork());
     simpler_host_log_set_queue_hooks_for_test(nullptr, nullptr);
@@ -241,6 +251,31 @@ TEST(HostLogNonblockingTest, WriterSleepsWhenAdjacentProducersPublishOutOfOrder)
     const auto captured = while_writer_waits_for_gap([] {});
     EXPECT_LT(captured.find("first-reserved"), captured.find("second-published"));
     EXPECT_NE(captured.find("second-published"), std::string::npos);
+}
+
+TEST(HostLogNonblockingTest, WriterDrainsBatchPublishedBehindMissingHead) {
+    auto &logger = HostLogger::get_instance();
+    const auto drops = logger.dropped_records();
+    const auto captured = while_writer_waits_for_gap(
+        [&] {
+            for (int i = 0; i < 8; ++i)
+                logger.log(LogLevel::ERROR, "producer", "batch-entry-%d", i);
+            EXPECT_EQ(logger.pending_records(), 9u);
+        },
+        /*hold_writer=*/true
+    );
+    EXPECT_EQ(logger.pending_records(), 0u);
+    EXPECT_EQ(logger.dropped_records(), drops);
+    auto last = captured.find("second-published");
+    ASSERT_NE(last, std::string::npos);
+    for (int i = 0; i < 8; ++i) {
+        const auto token = "batch-entry-" + std::to_string(i);
+        const auto pos = captured.find(token);
+        ASSERT_NE(pos, std::string::npos);
+        EXPECT_GT(pos, last);
+        EXPECT_EQ(captured.rfind(token), pos);
+        last = pos;
+    }
 }
 
 TEST(HostLogNonblockingTest, WriterEncodesSpansAfterProducerExitAndConsumerUnload) {
@@ -395,7 +430,7 @@ TEST(HostLogNonblockingTest, HardWriteFailureIncrementsDropCounter) {
 TEST(HostLogNonblockingTest, HelperForkPreservesLoggingAndExcludesQueueWhenSupported) {
     HostLogger &logger = HostLogger::get_instance();
     ASSERT_TRUE(logger.prepare_to_fork());
-    logger.set_level(LogLevel::ERROR);
+    logger.set_level(LogLevel::TIMING);
     ASSERT_TRUE(logger.start_writer());
 
     static const void *claimed = nullptr;
@@ -426,6 +461,10 @@ TEST(HostLogNonblockingTest, HelperForkPreservesLoggingAndExcludesQueueWhenSuppo
     const pid_t pid = fork();
     ASSERT_GE(pid, 0);
     if (pid == 0) {
+        const auto before = logger.dropped_records(SIMPLER_HOST_LOG_DROP_NOT_ADMITTED);
+        const SimplerHostSpan span{1, 0, 0, 0, 10, 2, "inherited", nullptr};
+        unified_log_host_span(&span);
+        if (logger.dropped_records(SIMPLER_HOST_LOG_DROP_NOT_ADMITTED) != before + 1) _exit(2);
         if (!can_exclude) _exit(0);
         const long rc = syscall(SYS_mincore, page, page_size, &resident);
         _exit(rc == -1 && errno == ENOMEM ? 0 : 1);

@@ -30,6 +30,50 @@ even with `SIMPLER_HOST_TRACE_LEVEL=2`. Use the same input and driver
 boundaries across levels to measure collection overhead. [L2 timing](l2-timing.md)
 describes the per-invocation metrics.
 
+## Collection principles and overhead checks
+
+Use L1 to locate trends, overlap and unexplained gaps. Use L2 to subdivide
+the work already visible in L1. Confirm performance changes with tracing
+off. Report overhead and variation for both the application and the
+affected interval. A stable application time can hide a large change
+to a stage overlapped by device work.
+
+Check the capture gate before reading trace-only clocks or constructing
+attributes. Collect bounded records with existing execution identities.
+Keep waits, timeouts, resource ownership and error handling independent of
+capture. Defer presentation to the exporter. Report dropped records and
+avoid counting nested intervals twice.
+
+### Validate the measurement
+
+Use the same inputs, warmup, devices and result boundaries. For the default
+onboard comparison leave `ASCEND_GLOBAL_LOG_LEVEL` unset. The
+[severity mapping](../logging.md#onboard-aicpu-severity-is-cann-owned)
+preserves warnings when enabling TIMING.
+
+| Host threshold | CANN threshold | Timing | Purpose |
+| -------------- | -------------- | ------ | ------- |
+| ERROR | ERROR | Off | Measure application performance |
+| WARN | WARN | Off | Control for the underlying logging level |
+| TIMING | WARN | L1 | Capture the timeline with warnings still visible |
+
+- TIMING minus WARN measures the combined cost of Host trace capture,
+  ordinary TIMING logs and any enabled device timing. Both runs use CANN
+  WARN by default. Even with device timing off, A5 HBG logs the Calendar
+  completion barrier count at TIMING and suppresses it at WARN.
+- To isolate Host capture, keep the Host threshold at TIMING and the
+  CANN threshold at WARN. Disable device timing in both runs and compare
+  otherwise identical builds with `SIMPLER_HOST_STRACE=0` and
+  `SIMPLER_HOST_STRACE=1`. Keep ordinary TIMING logs enabled in both.
+- Compare TIMING with ERROR to measure the total cost of changing the
+  configuration. WARN versus ERROR shows how much changes without tracing.
+- For an interval that the application cannot expose, keep identical
+  endpoint probes in all runs and label the comparison diagnostic.
+  Measure absolute application performance separately without probes.
+- Running ERROR, WARN, TIMING, TIMING, WARN, ERROR gives both comparisons
+  the same two TIMING runs. Report each control separately and retain
+  outliers. Record any explicit overrides.
+
 ## Where the records go
 
 The host logger writes to stderr until an output run enables file logging.

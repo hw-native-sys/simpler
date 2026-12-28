@@ -1526,12 +1526,47 @@ def _publish_template(harness, index, name, size, *, block=0, step=None):
     _mailbox_store_i32(harness.frame_state_addr(0), worker_mod._TASK_READY)
 
 
+def test_chip_feedback_skips_disabled_trace_scopes(monkeypatch):
+    from unittest.mock import Mock
+
+    names = []
+    scope = worker_mod._worker_scope
+    clock = Mock(wraps=time)
+    emit = Mock()
+
+    def track(name, *args, **kwargs):
+        names.append(name)
+        return scope(name, *args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: False)
+    monkeypatch.setattr(worker_mod, "_worker_scope", track)
+    monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda run: run.terminal))
+    harness = _TwoFrameLoopHarness()
+    try:
+        harness.start()
+        harness.publish(0, 1, task_slot=17)
+        assert harness.cw.launched[0].wait(5)
+        monkeypatch.setattr(worker_mod, "time", clock)
+        monkeypatch.setattr(worker_mod, "_emit_host_span", emit)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+    clock.monotonic_ns.assert_not_called()
+    emit.assert_not_called()
+    assert not {"chip.publish_execution_end", "chip.deliver_result", "chip.observe_result"}.intersection(names)
+
+
 @pytest.mark.parametrize("detail", [False, True])
-def test_chip_trace_covers_arguments_and_result_without_tracing_empty_polls(monkeypatch, detail):
+@pytest.mark.parametrize("physical_end", [False, True])
+def test_chip_trace_covers_arguments_and_result_without_tracing_empty_polls(monkeypatch, detail, physical_end):
     records = []
     monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
     monkeypatch.setattr(worker_mod, "_host_trace_detail", lambda: detail)
     monkeypatch.setattr(worker_mod, "_emit_host_span", lambda *args: records.append(args))
+    if physical_end:
+        monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda run: run.terminal))
     harness = _TwoFrameLoopHarness()
     try:
         harness.start()
@@ -1558,12 +1593,43 @@ def test_chip_trace_covers_arguments_and_result_without_tracing_empty_polls(monk
         assert start <= child_start <= child_start + child_duration <= start + duration
 
     contains("chip.submit_request", "chip.prepare_arguments")
+    assert ("chip.publish_execution_end" in events) == physical_end
+    if physical_end:
+        assert events["chip.publish_execution_end"][4] <= events["chip.deliver_result"][4]
     contains("chip.deliver_result", "chip.observe_result")
     contains("chip.deliver_result", "chip.publish_result")
     for name in ("chip.check_arguments", "chip.resolve_addresses"):
         assert (name in events) == detail
         if detail:
             contains("chip.prepare_arguments", name)
+
+
+def test_chip_feedback_keeps_current_dispatch_when_entry_is_reused_after_success(monkeypatch):
+    records = []
+    monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
+    monkeypatch.setattr(worker_mod, "_emit_host_span", lambda *args: records.append(args))
+    monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda run: run.terminal))
+    harness = _TwoFrameLoopHarness()
+    try:
+        harness.start()
+        harness.publish(0, 1, task_slot=17)
+        assert harness.cw.launched[0].wait(5)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        harness.cw.finalize_errors[(0, 12)] = RuntimeError("failed at retirement")
+        harness.publish(0, 2, run_id=6, generation=12, task_slot=18)
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+    finally:
+        harness.close()
+
+    for name in ("chip.publish_execution_end", "chip.observe_result", "chip.deliver_result"):
+        spans = [(r[1], r[6]) for r in records if r[0] == name]
+        assert spans == [(5, "run_id=5 dispatch_id=1"), (6, "run_id=6 dispatch_id=2")]
+    parent = worker_mod.os.getppid()
+    assert [r[6] for r in records if r[0] == "chip.publish_result"] == [
+        f"hk=i ho=c{parent:x}.5.11.0.1 run_id=5 dispatch_id=1 outcome=0",
+        f"hk=i ho=c{parent:x}.6.12.0.2 run_id=6 dispatch_id=2 outcome=1",
+    ]
 
 
 def test_chip_trace_links_refused_submission_to_its_dispatch(monkeypatch):

@@ -16,7 +16,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -26,6 +25,7 @@
 #include "native_run_execution.h"
 #include "runtime_c_api.h"
 #include "common/host_span.h"
+#include "common/host_span_attributes.h"
 #include "common/strace.h"
 
 /**
@@ -637,13 +637,10 @@ private:
         try {
             if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
             char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-            const int size = std::snprintf(
-                attrs, sizeof(attrs), "f=%p e=%p s=%p role=%zu gen=%llu disp=%llu slot=%u",
-                static_cast<const void *>(this), event, stream, static_cast<size_t>(role),
-                static_cast<unsigned long long>(identity_.generation),
-                static_cast<unsigned long long>(identity_.dispatch_id), identity_.pipeline_slot
-            );
-            if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+            if (!simpler::host_trace::format_attributes(
+                    attrs, "f=", this, " e=", event, " s=", stream, " role=", static_cast<size_t>(role),
+                    " gen=", identity_.generation, " disp=", identity_.dispatch_id, " slot=", identity_.pipeline_slot
+                )) {
                 STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
                 return;
             }
@@ -657,15 +654,11 @@ private:
         try {
             if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
             char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-            const int size = std::snprintf(
-                attrs, sizeof(attrs),
-                "f=%p e=%p role=%zu gen=%llu disp=%llu slot=%u op=%s rc=%d c=%d cache=%u owner=%d",
-                static_cast<const void *>(this), boundary(role).event, static_cast<size_t>(role),
-                static_cast<unsigned long long>(identity_.generation),
-                static_cast<unsigned long long>(identity_.dispatch_id), identity_.pipeline_slot, operation, rc,
-                complete ? 1 : 0, cached, owner ? 1 : 0
-            );
-            if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+            if (!simpler::host_trace::format_attributes(
+                    attrs, "f=", this, " e=", boundary(role).event, " role=", static_cast<size_t>(role),
+                    " gen=", identity_.generation, " disp=", identity_.dispatch_id, " slot=", identity_.pipeline_slot,
+                    " op=", operation, " rc=", rc, " c=", complete, " cache=", cached, " owner=", owner
+                )) {
                 STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
                 return;
             }
