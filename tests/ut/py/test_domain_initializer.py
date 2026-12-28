@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 import struct
+import sys
 import threading
 import traceback
 import weakref
@@ -22,6 +25,7 @@ import simpler.worker as worker_mod
 from simpler import Worker, WorkerSpec
 from simpler.buffer import AddressSpace
 from simpler.orchestrator import _admit_task_submission
+from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import ChipCallable, CommBufferSpec, DataType, TaskArgs, TensorArgType
 
 
@@ -38,21 +42,37 @@ def host_domain_worker(request, monkeypatch, native_host_memory):
         worker.init()
         monkeypatch.setitem(worker._config, "platform", platform)
         monkeypatch.setattr(worker, "_ensure_comm_base", lambda: None)
+        mappings = [{}, {}]
         owners = {}
         allocations = []
 
         def dispatch(*, workers, request_shms, reply_shms, op, allocation_id):
             if op == "release":
                 for chip in workers:
-                    owner = owners.pop((allocation_id, chip))
-                    owner.close()
-                    owner.unlink()
+                    if allocation_id in mappings[chip]:
+                        worker_mod._release_native_windows(
+                            native, request_shms[chip].name, 1, domain_imports=mappings[chip]
+                        )
+                    owner = owners.pop((allocation_id, chip), None)
+                    if owner is not None:
+                        owner.close()
+                        owner.unlink()
                 return
             allocations.append(allocation_id)
             for chip in workers:
                 request = request_shms[chip].buf
                 identity, count, rank, size, buffer_count = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)
-                assert identity == allocation_id and rank == chip and count == 2
+                assert identity == allocation_id and workers[rank] == chip and count == 2
+                if allocation_id in worker._domain_buffer_pins:
+                    worker_mod._allocate_native_windows(
+                        native,
+                        request_shms[chip].name,
+                        reply_shms[chip].name,
+                        1,
+                        mailbox=True,
+                        domain_imports=mappings[chip],
+                    )
+                    continue
                 tail = worker_mod._DOMAIN_REQ_HEADER.size + buffer_count * 8 + count * 4
                 name = worker_mod._read_shm_name(request, tail)
                 owners[allocation_id, chip] = native_host_memory(name=name, size=size)
@@ -61,6 +81,23 @@ def host_domain_worker(request, monkeypatch, native_host_memory):
                 worker_mod._DOMAIN_REPLY_HEADER.pack_into(response, 0, 1, base + size, base, size, buffer_count)
                 struct.pack_into("<2Q", response, worker_mod._DOMAIN_REPLY_HEADER.size, base, base + 64)
 
+        imports = []
+
+        def allocate(_comm, _id, _ranks, rank, size, _commit, *, host_window_bases, **_kwargs):
+            imports.append(tuple(ctypes.string_at(addr + 64, 1) if addr else None for addr in host_window_bases))
+            if not host_window_bases[rank]:
+                # Native abort is required even when the local import failed.
+                ctypes.c_uint64.from_address(_commit).value = 1
+                raise RuntimeError("initialization failed")
+            base = 0x100000 * (rank + 1)
+            return base + size, base, size
+
+        native = SimpleNamespace(
+            comm_alloc_domain_windows=allocate,
+            comm_query_domain_fabric_handle=lambda *_: None,
+            comm_abort_domain_windows=lambda *_: None,
+            comm_release_domain_windows=lambda *_: None,
+        )
         monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
         config = dict(
             name="engram",
@@ -70,9 +107,268 @@ def host_domain_worker(request, monkeypatch, native_host_memory):
             memory_source=AddressSpace.HOST,
             retain_after_run=True,
         )
-        yield SimpleNamespace(worker=worker, request=config, owners=owners, allocations=allocations)
+        yield SimpleNamespace(
+            worker=worker, request=config, owners=owners, allocations=allocations, imports=imports, mappings=mappings
+        )
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize("async_engine", [False, True])
+def test_borrowed_host_windows(host_domain_worker, async_engine):
+    env = host_domain_worker
+    worker = env.worker
+    a5 = worker._config["platform"] == "a5"
+    windows = {i: worker.create_buffer(192) for i in (0, 1)}
+    for i, source in windows.items():
+        with source.host_view() as view:
+            view[:] = bytes([i + 1]) * len(view)
+    replacement = worker.create_buffer(192)
+    members = [0, 1] if async_engine and a5 else [1, 0]
+    engines = ("urma" if a5 else "sdma",) if async_engine else ()
+    request = dict(env.request, members=members, window_size=None, window_buffers=windows, workspace_engines=engines)
+    seen = []
+
+    def model(orch, *_):
+        if not seen:
+            domain = orch.allocate_domain(**request)
+            seen.append(domain)
+        else:
+            domain = orch.get_or_allocate_domain(**dict(request, window_buffers=dict(reversed(windows.items()))))
+            assert domain is seen[0]
+            seen.append(domain)
+            for other in ({0: replacement, 1: windows[1]}, {0: windows[1], 1: windows[0]}):
+                with pytest.raises(ValueError, match="configuration differs: window_buffers"):
+                    orch.get_or_allocate_domain(**dict(request, window_buffers=other))
+        for rank, chip in enumerate(members):
+            assert domain.local_context(rank).actual_window_size == 192
+            with domain.member(rank).buffers["table"].shm.buf as view:
+                assert view[64:128] == bytes([chip + 1]) * 64
+                view[-1] = 42
+        if len(seen) == 2:
+            domain.release()
+            assert domain.released and not domain.freed
+            with pytest.raises(BufferError):
+                windows[0].close()
+
+    entry = worker.register(model, kind="orch")
+    worker.run(entry)
+    for close in (lambda: worker.release_buffer(windows[0]), windows[0].close, windows[0].shm.unlink):
+        with pytest.raises(BufferError):
+            close()
+    worker.run(entry)
+    assert len(env.allocations) == 1 and not env.owners
+    both = a5 != async_engine
+    assert env.imports == [
+        tuple(bytes([chip + 1]) if both or i == rank else None for i, chip in enumerate(members)) for rank in range(2)
+    ]
+    assert seen[0].freed and not any(env.mappings)
+    for source in windows.values():
+        with source.host_view() as view:
+            assert view[-1] == 42
+        worker.release_buffer(source)
+
+
+def test_two_domains_borrow_same_buffers(host_domain_worker):
+    env = host_domain_worker
+    worker = env.worker
+    windows = {i: worker.create_buffer(4096) for i in range(2)}
+    source = windows[0]
+    with source.host_view() as view:
+        view[64] = 42
+
+    def model(orch, *_):
+        first = orch.allocate_domain(**env.request, window_buffers=windows)
+        orch.allocate_domain(**dict(env.request, name="second"), window_buffers=windows)
+        first.release()
+        assert first.released and not first.freed
+        with pytest.raises(BufferError, match="engram.*second"):
+            source.close()
+
+    worker.run(worker.register(model, kind="orch"))
+    with pytest.raises(BufferError, match=f"Host Buffer {source.identity.buffer_id}.*second") as error:
+        worker.release_buffer(source)
+    assert "engram" not in str(error.value)
+    worker.live_domains["second"].release()
+    with source.host_view() as view:
+        assert view[64] == 42
+    for buffer in windows.values():
+        worker.release_buffer(buffer)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Direct MPI Host FD staging requires Linux")
+def test_borrowed_window_fd_transfer_failure(host_domain_worker, monkeypatch):
+    env = host_domain_worker
+    worker = env.worker
+    windows = {i: worker._new_mpi_host_buffer(4096) for i in range(2)}
+    sent, returned = [], []
+
+    def control(chip, command, data):
+        if command == ControlName.RELEASE_HOST_FD:
+            returned.append(chip)
+            return
+        assert command == ControlName.IMPORT_HOST_FD
+        sent.append(chip)
+        if chip == 1:
+            raise OSError("send failed")
+
+    def model(orch, *_):
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_worker", SimpleNamespace(local_host_control=control))
+            patch.setattr(worker, "_mpi_host_links", {i: buf.shm for i, buf in windows.items()})
+            orch.allocate_domain(**env.request, window_buffers=windows)
+
+    with pytest.raises(RuntimeError, match="Host FD transfer to L2 1.*source rank.*send failed"):
+        worker.run(worker.register(model, kind="orch"))
+    assert sent[0] == 0 and sent[-1] == 1 and returned == sent[::-1]
+    assert not env.allocations and not worker._domain_buffer_pins
+    for buffer in windows.values():
+        worker.release_buffer(buffer)
+
+
+def test_borrowed_window_import_failure(host_domain_worker, monkeypatch):
+    env = host_domain_worker
+    worker = env.worker
+    windows = {i: worker.create_buffer(4096) for i in range(2)}
+    original = worker_mod._import_host_window
+
+    def fail(slot, size, imports):
+        if env.imports and slot[0].rstrip(b"\0") == windows[1].body:
+            raise OSError("mmap failed")
+        return original(slot, size, imports)
+
+    def model(orch, *_):
+        orch.allocate_domain(**env.request, window_buffers=windows)
+
+    monkeypatch.setattr(worker_mod, "_import_host_window", fail)
+    with pytest.raises(RuntimeError, match="Host window import failed on L2 1.*source rank 1.*OSError: mmap failed"):
+        worker.run(worker.register(model, kind="orch"))
+    assert len(env.imports) == 2 and env.imports[1][1] is None
+    assert not any(env.mappings) and not worker._domain_buffer_pins and not worker.live_domains
+    for buffer in windows.values():
+        worker.release_buffer(buffer)
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_borrowed_window_partial_failure(host_domain_worker, monkeypatch, lost_reply):
+    env = host_domain_worker
+    worker = env.worker
+    windows = {i: worker.create_buffer(4096) for i in range(2)}
+    dispatch = worker._dispatch_control_domain
+    releases = []
+    handles = []
+    with windows[1].host_view() as view:
+        view[64] = 42
+
+    def fail(**kwargs):
+        dispatch(**kwargs)
+        if kwargs["op"] == "release":
+            releases.append(kwargs["workers"])
+            return
+        response = kwargs["reply_shms"][1].buf
+        assert all(env.mappings) and env.imports[1][1] == b"*"
+        handles.append(worker._live_domains["engram"])
+        if not lost_reply:
+            env.mappings[1].pop(kwargs["allocation_id"]).close()
+        struct.pack_into("<Q", response, 0, 0 if lost_reply else worker_mod._DOMAIN_REPLY_REJECTED)
+        raise RuntimeError("rank 1 allocation failed")
+
+    def allocate(orch, *_):
+        orch.allocate_domain(**env.request, window_buffers=windows)
+
+    entry = worker.register(allocate, kind="orch")
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_dispatch_control_domain", fail)
+        with pytest.raises(RuntimeError, match="rank 1 allocation failed"):
+            worker.run(entry)
+    assert releases == [(0,)] and not env.mappings[0]
+    if lost_reply:
+        assert not handles[0].freed and not worker.live_domains and env.mappings[1]
+        for source in windows.values():
+            with pytest.raises(BufferError):
+                source.close()
+            with pytest.raises(BufferError):
+                worker.release_buffer(source)
+        pins = worker._domain_buffer_pins[handles[0].allocation_id]
+        unpin = pins.close
+        pids = tuple(worker._chip_pids)
+        assert len(pids) == 2
+
+        def after_exit():
+            assert all(not os.path.exists(f"/proc/{pid}") for pid in pids)
+            env.mappings[1].pop(handles[0].allocation_id).close()
+            unpin()
+
+        monkeypatch.setattr(pins, "close", after_exit)
+        worker.close()
+        assert not any(env.mappings) and all(source.closed for source in windows.values())
+        return
+    assert not worker._domain_buffer_pins
+    worker.run(entry)
+    handle = worker.live_domains["engram"]
+    assert env.imports[-1][1] == b"*"
+    mark = type(handle)._mark_freed
+
+    published = threading.Event()
+    closing = threading.Event()
+
+    def publish(domain):
+        with pytest.raises(BufferError):
+            windows[0].close()
+        mark(domain)
+        published.set()
+        assert closing.wait(5)
+
+    def close_after_publication():
+        assert published.wait(5) and handle.freed
+        closing.set()
+        windows[0].close()
+
+    monkeypatch.setattr(type(handle), "_mark_freed", publish)
+    with ThreadPoolExecutor(1) as pool:
+        closer = pool.submit(close_after_publication)
+        handle.release()
+        closer.result()
+    worker.release_buffer(windows[1])
+
+
+def test_invalid_window_buffers(host_domain_worker):
+    env = host_domain_worker
+    worker = env.worker
+    original = worker.create_buffer(4096)
+    closed = worker.create_buffer(4096)
+    worker.release_buffer(closed)
+    windows = {0: original, 1: worker.create_buffer(4096)}
+    other = worker.create_buffer(128)
+    unaligned = {i: worker.create_buffer(129) for i in (0, 1)}
+
+    def model(orch, *_):
+        for sources, size, error in (
+            ({0: original, 1: original}, None, "distinct Buffers"),
+            ({0: other, 1: original}, None, "equal nbytes"),
+            (unaligned, None, "window_size must be a multiple of 64 bytes"),
+            (windows, 128, "matching window_size"),
+        ):
+            with pytest.raises(ValueError, match=error):
+                orch.allocate_domain(**dict(env.request, window_buffers=sources, window_size=size))
+        for change in (
+            dict(window_buffers={0: original}),
+            dict(window_buffers={**windows, 2: other}),
+            dict(window_buffers={0: closed, 1: original}),
+            dict(window_buffers={0: foreign, 1: original}),
+            dict(buffers=[CommBufferSpec("large", "uint8", 8192, 8192)]),
+            dict(initializer=_fill),
+            dict(bindings={}),
+            dict(memory_source=AddressSpace.DEVICE),
+        ):
+            with pytest.raises(ValueError):
+                orch.allocate_domain(**(env.request | {"window_buffers": windows} | change))
+
+    with Worker(WorkerSpec(2, device_id=0), platform="a2a3sim") as other_worker:
+        other_worker.init()
+        foreign = other_worker.create_buffer(4096)
+        worker.run(worker.register(model, kind="orch"))
+    assert not env.allocations and not worker._domain_buffer_pins
 
 
 def _fill(domain):

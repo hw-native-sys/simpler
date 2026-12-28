@@ -66,7 +66,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
@@ -156,6 +156,7 @@ from .buffer import (
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
     _HostBufferRegistry,
+    _import_host_window,
     _NativeRegistration,
     _wrap_heap_allocation,
     buffer_reference,
@@ -184,7 +185,7 @@ from .callable_identity import (
     parse_python_callable_payload,
     parse_python_import_target,
 )
-from .comm_domain import CommDomainRef, DomainConfig, HostBufferMapping, seal_host_mappings
+from .comm_domain import CommDomainRef, DomainConfig, HostBufferMapping, HostWindowPins, seal_host_mappings
 from .comm_endpoints import (
     DEVICE_AICORE,
     DEVICE_AICPU,
@@ -1010,10 +1011,14 @@ _DOMAIN_WORKSPACE_CONFIG_OFFSET = 32
 _DOMAIN_WORKSPACE_CONFIG = struct.Struct("<IIIII64s")
 _DOMAIN_WORKSPACE_MASK_OFFSET = struct.calcsize("<QIIQI")
 # Allocation and release use separate requests. The final word carries the
-# local Host retention flag on allocation and the reclamation status on release.
-_DOMAIN_RETAIN_HOST_OFFSET = _DOMAIN_WORKSPACE_CONFIG_OFFSET + _DOMAIN_WORKSPACE_CONFIG.size
+# local Host flags on allocation and the reclamation status on release.
+_DOMAIN_HOST_FLAGS_OFFSET = _DOMAIN_WORKSPACE_CONFIG_OFFSET + _DOMAIN_WORKSPACE_CONFIG.size
 _DOMAIN_RELEASE_STATUS_OFFSET = _DOMAIN_REQ_HEADER.size - 4
-assert _DOMAIN_RETAIN_HOST_OFFSET == _DOMAIN_RELEASE_STATUS_OFFSET
+assert _DOMAIN_HOST_FLAGS_OFFSET == _DOMAIN_RELEASE_STATUS_OFFSET
+_DOMAIN_BORROWED = 2
+# Rank-ordered import slots: POSIX name or MPI Host key, plus backing identity.
+# Unneeded peer slots are zero. No process address or numeric fd crosses L2s.
+_DOMAIN_WINDOW = struct.Struct("<32s20sQQ")
 _DOMAIN_RELEASE_STATUS_UNCONFIRMED = 0
 _DOMAIN_RELEASE_STATUS_RECLAIMED = 1
 _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED = 2
@@ -1216,7 +1221,7 @@ def _domain_reply_committed(reply_shm: SharedMemory | None) -> bool:
     return _domain_reply_ownership(reply_shm) == 1
 
 
-def _domain_reply_ownership(reply_shm: SharedMemory | None) -> int:
+def _domain_reply_ownership(reply_shm: SharedMemory | SharedMemoryAttachment | None) -> int:
     buf = reply_shm.buf if reply_shm is not None else None
     if buf is None:
         return 0
@@ -2800,7 +2805,7 @@ def _read_shm_name(buf, offset: int) -> str:
     return raw[: nul if nul >= 0 else _CTRL_SHM_NAME_BYTES].decode("utf-8", "replace")
 
 
-def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_handle: int) -> None:
+def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_handle: int, domain_imports=None) -> None:
     """CTRL_ALLOC_DOMAIN handler — runs on the chip child.
 
     Reads the request shm (header + buffer_nbytes + rank_ids), calls
@@ -2813,10 +2818,34 @@ def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_han
     request_shm_name = _read_shm_name(buf, _OFF_ARGS)
     reply_shm_name = _read_shm_name(buf, _OFF_ARGS + _CTRL_SHM_NAME_BYTES)
 
-    _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle, mailbox=True)
+    _allocate_native_windows(
+        cw, request_shm_name, reply_shm_name, base_comm_handle, mailbox=True, domain_imports=domain_imports
+    )
 
 
-def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_handle, *, mailbox=False):
+def _domain_window_bases(domain_imports, allocation_id, slots, size, imports):
+    if domain_imports is None or allocation_id in domain_imports:
+        raise RuntimeError("missing or duplicate L2 domain import owner")
+    stack = domain_imports[allocation_id] = contextlib.ExitStack()
+    bases = [0] * len(slots)
+    failure = None
+    for rank, slot in enumerate(slots):
+        # A failed import must still reach the platform's coordinated abort.
+        try:
+            mapping = _import_host_window(slot, size, imports)
+        except (OSError, KeyError, ValueError, OverflowError, MemoryError) as exc:
+            if failure is None:
+                failure = (rank, exc)
+            continue
+        if mapping is not None:
+            stack.callback(mapping.close)
+            bases[rank] = mapping.address
+    return bases, failure
+
+
+def _allocate_native_windows(
+    cw, request_shm_name, reply_shm_name, base_comm_handle, *, mailbox=False, imports=None, domain_imports=None
+):
     req_shm = SharedMemoryAttachment.from_name(request_shm_name)
     req_buf = req_shm.buf
     assert req_buf is not None
@@ -2839,10 +2868,18 @@ def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_han
         rank_ids = list(rank_ids_struct.unpack_from(req_buf, rank_ids_offset))
         tail_offset = rank_ids_offset + rank_ids_struct.size
         host_shm_name = ""
-        if len(req_buf) >= tail_offset + _CTRL_SHM_NAME_BYTES:
+        flags = struct.unpack_from("<I", req_buf, _DOMAIN_HOST_FLAGS_OFFSET)[0]
+        retain_host = flags & 1
+        slots = []
+        if flags & _DOMAIN_BORROWED:
+            if tail < rank_count * _DOMAIN_WINDOW.size:
+                raise ValueError("truncated Host domain window imports")
+            slots = [
+                _DOMAIN_WINDOW.unpack_from(req_buf, tail_offset + i * _DOMAIN_WINDOW.size) for i in range(rank_count)
+            ]
+        elif tail >= _CTRL_SHM_NAME_BYTES:
             host_shm_name = _read_shm_name(req_buf, tail_offset)
-        retain_host = struct.unpack_from("<I", req_buf, _DOMAIN_RETAIN_HOST_OFFSET)[0]
-        if retain_host and (retain_host != 1 or not mailbox or not host_shm_name or workspace_mask):
+        if flags & ~3 or (retain_host and (not mailbox or not (host_shm_name or slots) or workspace_mask)):
             raise ValueError("invalid native Host domain retention request")
     finally:
         req_buf.release()
@@ -2861,23 +2898,37 @@ def _allocate_native_windows(cw, request_shm_name, reply_shm_name, base_comm_han
         if len(reply_buf) < _DOMAIN_REPLY_HEADER.size + buffer_count * 8:
             raise ValueError("invalid native domain reply capacity")
         handle = _require_base_communicator(base_comm_handle)
-        device_ctx, local_window_base, actual_window_size = cw.comm_alloc_domain_windows(
-            int(handle),
-            int(allocation_id),
-            rank_ids,
-            int(domain_rank),
-            int(window_size),
-            _buffer_field_addr(reply_buf, _OFF_DOMAIN_REPLY_COMMITTED),
-            workspace_mask=workspace_mask,
-            **({"host_shm_name": host_shm_name} if host_shm_name else {}),
-            **({"retain_after_run": True} if retain_host else {}),
-            urma_jetties_per_aiv=urma_jetties,
-            urma_sq_depth=urma_sq_depth,
-            ccu_mode=ccu_mode,
-            rdma_qp_num=rdma_qp_num,
-            rdma_base_port=rdma_base_port,
-            rdma_local_ip=rdma_ip.split(b"\0", 1)[0].decode("ascii"),
+        bases, failure = (
+            _domain_window_bases(domain_imports, allocation_id, slots, window_size, imports) if slots else ([], None)
         )
+        try:
+            device_ctx, local_window_base, actual_window_size = cw.comm_alloc_domain_windows(
+                int(handle),
+                int(allocation_id),
+                rank_ids,
+                int(domain_rank),
+                int(window_size),
+                _buffer_field_addr(reply_buf, _OFF_DOMAIN_REPLY_COMMITTED),
+                workspace_mask=workspace_mask,
+                **({"host_shm_name": host_shm_name} if host_shm_name else {}),
+                **({"host_window_bases": bases} if slots else {}),
+                **({"retain_after_run": True} if retain_host else {}),
+                urma_jetties_per_aiv=urma_jetties,
+                urma_sq_depth=urma_sq_depth,
+                ccu_mode=ccu_mode,
+                rdma_qp_num=rdma_qp_num,
+                rdma_base_port=rdma_base_port,
+                rdma_local_ip=rdma_ip.split(b"\0", 1)[0].decode("ascii"),
+            )
+        except BaseException as exc:
+            # An unknown or partially committed allocation can still have registered pages.
+            if slots and domain_imports is not None and _domain_reply_ownership(reply_shm) == _DOMAIN_REPLY_REJECTED:
+                domain_imports.pop(allocation_id).close()
+            if failure and isinstance(exc, Exception):
+                rank, error = failure
+                stage = f"Host window import failed on L2 {rank_ids[domain_rank]} (source rank {rank})"
+                raise RuntimeError(f"{_format_exc(stage, error)}; {exc}") from error
+            raise
 
         # Carve buffer pointers sequentially inside the local window.
         buffer_ptrs: list[int] = []
@@ -3401,14 +3452,14 @@ def _teardown_chip_process_resources(
 
 
 def _handle_ctrl_release_domain(
-    cw: _ChipWorker, buf: memoryview, *, base_comm_handle: int
+    cw: _ChipWorker, buf: memoryview, *, base_comm_handle: int, domain_imports=None
 ) -> tuple[int, CommMarkerCleanupError | None]:
     """Release a published domain or locally abort an unpublished allocation."""
     request_shm_name = _read_shm_name(buf, _OFF_ARGS)
-    return _release_native_windows(cw, request_shm_name, base_comm_handle)
+    return _release_native_windows(cw, request_shm_name, base_comm_handle, domain_imports=domain_imports)
 
 
-def _release_native_windows(cw, request_shm_name, base_comm_handle, *, revoke=None):
+def _release_native_windows(cw, request_shm_name, base_comm_handle, *, revoke=None, domain_imports=None):
     req_shm = SharedMemoryAttachment.from_name(request_shm_name)
     req_buf = req_shm.buf
     assert req_buf is not None
@@ -3421,18 +3472,17 @@ def _release_native_windows(cw, request_shm_name, base_comm_handle, *, revoke=No
         if revoke is not None:
             revoke(allocation_id)
         release = cw.comm_abort_domain_windows if abort_initialization else cw.comm_release_domain_windows
+        marker_error = None
+        status = _DOMAIN_RELEASE_STATUS_RECLAIMED
         try:
             release(int(handle), int(allocation_id), int(rank_count), int(domain_rank))
         except CommMarkerCleanupError as exc:
-            struct.pack_into(
-                "<I",
-                req_buf,
-                _DOMAIN_RELEASE_STATUS_OFFSET,
-                _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED,
-            )
-            return int(allocation_id), exc
-        struct.pack_into("<I", req_buf, _DOMAIN_RELEASE_STATUS_OFFSET, _DOMAIN_RELEASE_STATUS_RECLAIMED)
-        return int(allocation_id), None
+            marker_error = exc
+            status = _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED
+        if domain_imports and (stack := domain_imports.pop(allocation_id, None)):
+            stack.close()
+        struct.pack_into("<I", req_buf, _DOMAIN_RELEASE_STATUS_OFFSET, status)
+        return int(allocation_id), marker_error
     finally:
         req_buf.release()
         req_shm.close()
@@ -3472,6 +3522,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     *,
     chip_platform: str,
     chip_runtime: str = "",
+    domain_imports=None,
     on_task_done_success=None,
     prepared: set[int] | None = None,
     granted_sets: int = 1,
@@ -3705,7 +3756,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         registry.pop(int(cid), None)
                         prepared.discard(int(cid))
             elif sub_cmd == _CTRL_ALLOC_DOMAIN:
-                _handle_ctrl_alloc_domain(cw, buf, base_comm_handle=base_comm_handle)
+                _handle_ctrl_alloc_domain(cw, buf, base_comm_handle=base_comm_handle, domain_imports=domain_imports)
             elif sub_cmd == _CTRL_CCU_DOMAIN:
                 with _ctrl_payload(buf, what="CCU domain") as payload:
                     size = len(payload)
@@ -3798,7 +3849,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         result = cw.control_ccu_run(comm, allocation, operation, generation)
                     struct.pack_into("<i", payload, _CCU_DOMAIN_REQUEST.size - 4, result)
             elif sub_cmd == _CTRL_RELEASE_DOMAIN:
-                released, marker_cleanup_error = _handle_ctrl_release_domain(cw, buf, base_comm_handle=base_comm_handle)
+                released, marker_cleanup_error = _handle_ctrl_release_domain(
+                    cw, buf, base_comm_handle=base_comm_handle, domain_imports=domain_imports
+                )
                 for registration, binding in tuple(ccu_bindings.items()):
                     if isinstance(binding, tuple) and binding[0] == released:
                         del ccu_bindings[registration]
@@ -5102,6 +5155,8 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     sys.stderr.write(f"[chip_process pid={os.getpid()} dev={device_id}] ready\n")
     sys.stderr.flush()
 
+    # Keep outstanding mappings alive through native finalization, even on mailbox failure.
+    domain_imports = {}
     try:
         _run_chip_main_loop(
             cw,
@@ -5115,6 +5170,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             owner_instance_id,
             chip_platform=platform,
             chip_runtime=runtime,
+            domain_imports=domain_imports,
             granted_sets=granted_sets,
             chip_rank=chip_rank,
             chip_count=chip_count,
@@ -7185,6 +7241,7 @@ class Worker:
         # among live handles).  ``orch.allocate_domain`` adds entries here;
         # ``release()`` removes them and queues a deferred backend free.
         self._live_domains: dict[str, CommDomainHandle] = {}
+        self._domain_buffer_pins: dict[int, HostWindowPins] = {}
         self._domain_lifetime_mu = threading.RLock()
         self._retained_domain_backings: dict[_DomainAllocationKey, CommDomainHandle] = {}
         self._live_global_domains: dict[str, GlobalCommDomainHandle] = {}
@@ -10967,7 +11024,31 @@ class Worker:
             handle._initializing = False
             frame.initializing_domain = False
 
-    def _comm_domain(  # noqa: PLR0912 -- domain creation, reuse and optional native CCU binding
+    def _window_buffer(self, buffer: Buffer | None) -> Buffer:
+        """Accept only whole, live create_buffer backings owned by this L3."""
+        with self._registry_lock:
+            if not isinstance(buffer, Buffer) or self._buffers.get(buffer.identity) is not buffer:
+                raise ValueError("window_buffers require live Host Buffers created by this Worker")
+        buffer._host_window_backing()
+        return buffer
+
+    def _domain_windows(self, members, window_buffers, window_size):
+        if self.level != 3 or not isinstance(window_buffers, Mapping):
+            raise ValueError("window_buffers require an L3 mapping from member ID to Host Buffer")
+        slots = tuple(self._next_level_slot(member) for member in members)
+        by_slot = {self._next_level_slot(k): v for k, v in window_buffers.items()}
+        if not slots or len(by_slot) != len(window_buffers) or set(by_slot) != set(slots):
+            raise ValueError("window_buffers must cover exactly the domain members")
+        ordered = tuple(self._window_buffer(by_slot[slot]) for slot in slots)
+        size = ordered[0].nbytes if window_size is None else operator.index(window_size)
+        if any(b.nbytes != size for b in ordered):
+            raise ValueError("window_buffers must have equal nbytes matching window_size")
+        identities = tuple(b.identity for b in ordered)
+        if len(set(identities)) != len(identities):
+            raise ValueError("window_buffers require distinct Buffers for independent rank windows")
+        return size, identities
+
+    def _comm_domain(  # noqa: PLR0912, PLR0913 -- domain creation, reuse and optional native CCU binding
         self,
         *,
         name,
@@ -10979,9 +11060,16 @@ class Worker:
         workspace_engines=(),
         memory_source=AddressSpace.DEVICE,
         initializer=None,
+        window_buffers=None,
         bindings=None,
     ):
         _check_domain_initializer_context(self, "allocate_domain")
+        window_ids = ()
+        if window_buffers is not None:
+            if memory_source != AddressSpace.HOST or initializer is not None or bindings is not None:
+                raise ValueError("window_buffers require Host memory and exclude initializer and bindings")
+            members = tuple(members)
+            window_size, window_ids = self._domain_windows(members, window_buffers, window_size)
         if bindings is not None:
             if (
                 window_size is not None
@@ -11022,6 +11110,8 @@ class Worker:
             config = self._domain_config(
                 members, window_size, buffers, retain_after_run, workspace_engines, memory_source
             )
+            if window_ids:
+                config = replace(config, window_buffers=window_ids)
             mixed = (
                 self.level == 3
                 and config.memory_source == AddressSpace.DEVICE
@@ -11638,6 +11728,46 @@ class Worker:
             if error is not None:
                 raise _DomainAdmissionStopped("communication domain admission stopped after backend failure") from error
 
+    def _release_window_import(self, control, chip, command, key):
+        # RELEASE_HOST_FD is idempotent, including a lost import acknowledgement.
+        # A persistent transport failure leaves the L2 responsible until teardown.
+        try:
+            try:
+                control(chip, command, key)
+            except (OSError, RuntimeError):
+                control(chip, command, key)
+        except BaseException as error:
+            with self._alloc_id_lock:
+                self._comm_domain_error = error
+            raise
+
+    def _pack_domain_windows(self, request, offset, chip, config, windows, imports):
+        from .remote_l3_protocol import ControlName, host_fd_key  # noqa: PLC0415
+
+        peers = (
+            self._config["platform"] == "a5" and not config.workspace_engines
+        ) or "sdma" in config.workspace_engines
+        for rank, source in enumerate(windows):
+            if config.members[rank] != chip and not peers:
+                continue
+            name, fd, dev, ino = source._host_window_backing()
+            key = b""
+            if not name:
+                # L2 retains its own mapping when the temporary FD import is returned.
+                key = host_fd_key(self._burn_buffer_identity())
+                link = self._mpi_host_links[chip]
+                assert self._worker is not None
+                control = self._worker.local_host_control
+                data = struct.pack("<ii", link.fileno(), fd) + key
+                data += struct.pack("<QB", source.nbytes, int(source.access))
+                imports.callback(self._release_window_import, control, chip, int(ControlName.RELEASE_HOST_FD), key)
+                try:
+                    control(chip, int(ControlName.IMPORT_HOST_FD), data)
+                except (OSError, RuntimeError) as exc:
+                    stage = f"Host FD transfer to L2 {chip} failed (source rank {rank})"
+                    raise RuntimeError(_format_exc(stage, exc)) from exc
+            _DOMAIN_WINDOW.pack_into(request, offset + rank * _DOMAIN_WINDOW.size, name, key, dev, ino)
+
     def _allocate_domain(  # noqa: PLR0912, PLR0915 -- input validation, admission and publication share one ordered transaction
         self,
         *,
@@ -11676,7 +11806,9 @@ class Worker:
         buffer_count = len(buffers)
         req_size = _DOMAIN_REQ_HEADER.size + buffer_count * 8 + len(workers) * 4
         host_names = {}
-        if memory_source == AddressSpace.HOST:
+        if config.window_buffers:
+            req_size += len(workers) * _DOMAIN_WINDOW.size
+        elif memory_source == AddressSpace.HOST:
             # Host windows belong to this startup tree even before allocation replies arrive.
             kind = "a3" if self._config.get("platform") == "a2a3" else "h"
             prefix = f"{kind}-{os.getpgrp():x}-"
@@ -11699,12 +11831,22 @@ class Worker:
         contexts: dict[int, ChipDomainContext] = {}
         previous_ordered_cleanup = resources.requires_ordered_cleanup
 
-        def allocate(staged_shms: _SharedMemoryOwner) -> CommDomainHandle:  # noqa: PLR0912 -- ordered allocation and rollback
+        def allocate(staged_shms: _SharedMemoryOwner) -> CommDomainHandle:  # noqa: PLR0912, PLR0915 -- ordered allocation and rollback
             nonlocal handle
             request_shms: dict[int, SharedMemory] = {}
             reply_shms: dict[int, SharedMemory] = {}
             dispatch_started = False
+            windows = []
+            imports = contextlib.ExitStack()
             try:
+                if config.window_buffers:
+                    pins = self._domain_buffer_pins[allocation_id] = HostWindowPins()
+                    for identity in config.window_buffers:
+                        with self._registry_lock:
+                            source = self._buffers.get(identity)
+                        source = self._window_buffer(source)
+                        pins.pin(source, name, allocation_id)
+                        windows.append(source)
                 for chip_idx in workers:
                     req = staged_shms.create(req_size)
                     request_shms[chip_idx] = req
@@ -11740,8 +11882,13 @@ class Worker:
                         struct.pack_into(f"<{buffer_count}Q", req_buf, nbytes_off, *[int(b.nbytes) for b in buffers])
                     rank_ids_off = nbytes_off + buffer_count * 8
                     struct.pack_into(f"<{len(workers)}I", req_buf, rank_ids_off, *[base_ranks[w] for w in workers])
-                    if chip_idx in host_names:
-                        struct.pack_into("<I", req_buf, _DOMAIN_RETAIN_HOST_OFFSET, retain_host)
+                    if windows:
+                        struct.pack_into("<I", req_buf, _DOMAIN_HOST_FLAGS_OFFSET, _DOMAIN_BORROWED | int(retain_host))
+                        self._pack_domain_windows(
+                            req_buf, rank_ids_off + len(workers) * 4, chip_idx, config, windows, imports
+                        )
+                    elif chip_idx in host_names:
+                        struct.pack_into("<I", req_buf, _DOMAIN_HOST_FLAGS_OFFSET, retain_host)
                         host_name_offset = rank_ids_off + len(workers) * 4
                         struct.pack_into("32s", req_buf, host_name_offset, host_names[chip_idx].encode("ascii"))
                     reply = staged_shms.create(reply_size)
@@ -11807,7 +11954,12 @@ class Worker:
                         if has_fabric:
                             fabric_windows.append((fabric_handle, int(actual_window_size), int(device_ids[chip_idx])))
                         host_mapping = None
-                        if chip_idx in host_names:
+                        if windows:
+                            if actual_window_size != window_size:
+                                raise ValueError("borrowed Host domain changed the logical window size")
+                            host_mapping = HostBufferMapping.borrow(windows[worker_to_rank[chip_idx]].shm)
+                            handle._host_mappings.append(host_mapping)
+                        elif chip_idx in host_names:
                             host_mapping = HostBufferMapping(host_names[chip_idx], int(actual_window_size))
                             handle._host_mappings.append(host_mapping)
                         if self._is_remote_chip(chip_idx):
@@ -11843,6 +11995,8 @@ class Worker:
                 finally:
                     if dispatch_started:
                         if any(_domain_reply_ownership(reply_shms[w]) == 0 for w in workers):
+                            if windows:
+                                self._domain_buffer_pins[allocation_id].unconfirmed = True
                             with self._alloc_id_lock:
                                 if self._comm_domain_error is None:
                                     self._comm_domain_error = RuntimeError("allocation ownership reply is unconfirmed")
@@ -11850,6 +12004,8 @@ class Worker:
                         handle._worker_slots = handle.workers = committed
                         if not committed:
                             if all(_domain_reply_ownership(reply_shms[w]) == _DOMAIN_REPLY_REJECTED for w in workers):
+                                if windows:
+                                    self._domain_buffer_pins.pop(allocation_id).close()
                                 if len(workers) > 1:
                                     self._set_comm_execution_fence(allocation_id, False)
                                 with self._alloc_id_lock:
@@ -11860,6 +12016,8 @@ class Worker:
                                 resources.live_domains.pop(name)
                             resources.requires_ordered_cleanup = previous_ordered_cleanup
             except BaseException:  # noqa: BLE001
+                if not dispatch_started and (pins := self._domain_buffer_pins.pop(allocation_id, None)):
+                    pins.close()
                 if handle is not None and not dispatch_started:
                     if len(workers) > 1:
                         self._set_comm_execution_fence(allocation_id, False)
@@ -11869,6 +12027,8 @@ class Worker:
                         resources.live_domains.pop(name)
                     resources.requires_ordered_cleanup = previous_ordered_cleanup
                 raise
+            finally:
+                imports.close()
             assert handle is not None
             return handle
 
@@ -12098,6 +12258,16 @@ class Worker:
     def _domain_free_reclaimed(results: dict[int, BaseException | None], key: int) -> bool:
         return key in results and (results[key] is None or isinstance(results[key], _DomainReleaseMarkerCleanupError))
 
+    def _mark_domain_freed(self, handle: CommDomainHandle) -> None:
+        if not handle._global and (pins := self._domain_buffer_pins.get(handle.allocation_id)):
+            # A rollback of only the confirmed subset cannot retire the whole loan.
+            if pins.unconfirmed:
+                return
+            pins.retire(handle)
+            self._domain_buffer_pins.pop(handle.allocation_id, None)
+        else:
+            handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
+
     def _defer_domain_retirement(self, handle: CommDomainHandle) -> None:
         local = not handle._global
         allocation_id = handle.allocation_id if local else handle.domain_id
@@ -12105,7 +12275,7 @@ class Worker:
 
         def retire() -> None:
             if self._domain_free_reclaimed(results, allocation_id):
-                handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
+                self._mark_domain_freed(handle)
             if not handle.freed:
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
 
@@ -12210,7 +12380,7 @@ class Worker:
             release = self._release_domain_now if local else self._release_global_domain_now
             release(handle)
         except _DomainReleaseMarkerCleanupError:
-            handle._mark_freed()  # noqa: SLF001 -- confirmed physical reclamation
+            self._mark_domain_freed(handle)
             self._discard_deferred_domain_release(handle)
             raise
         except CommTeardownDeferred:
@@ -12220,7 +12390,7 @@ class Worker:
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
-        handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
+        self._mark_domain_freed(handle)
         self._discard_deferred_domain_release(handle)
         return True
 
@@ -13840,6 +14010,7 @@ class Worker:
         # Local MPI domain slices allow bounded copies but never independent free/export.
         self._mpi_native_slices_live: set[CanonicalIdentity] = set()
         self._mpi_native_contexts: dict[CommDomainRef, tuple[int, int]] = {}
+        self._mpi_domain_imports: dict[int, contextlib.ExitStack] = {}
         self._mpi_base_comm = 0
         self._pending_device_frees: dict[CanonicalIdentity, Buffer] = {}
         self._unpublished_mpi_allocations: dict[int, set[tuple[int, int]]] = {}
@@ -14180,7 +14351,7 @@ class Worker:
         """
         return args.has_device_backed_tensor() or args._has_device_reference()
 
-    def _mpi_native_domain_control(self, command, payload, register, revoke) -> bytes:
+    def _mpi_native_domain_control(self, command, payload, register, revoke, imports) -> bytes:
         """Serve a co-located L3's native collective. Only the L3 owns control mappings."""
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
@@ -14193,7 +14364,12 @@ class Worker:
         if command == ControlName.ALLOC_CHIP_DOMAIN:
             owner, request, reply = _MPI_DOMAIN_REQUEST.unpack(payload)
             allocation, rank, ctx, slices = _allocate_native_windows(
-                chip, _read_shm_name(request, 0), _read_shm_name(reply, 0), self._mpi_base_comm
+                chip,
+                _read_shm_name(request, 0),
+                _read_shm_name(reply, 0),
+                self._mpi_base_comm,
+                imports=imports,
+                domain_imports=self._mpi_domain_imports,
             )
             ref = CommDomainRef(owner, allocation, 1)
             self._mpi_native_contexts[ref] = (rank, ctx)
@@ -14215,7 +14391,13 @@ class Worker:
                     del self._mpi_native_contexts[ref]
 
         try:
-            _, marker_error = _release_native_windows(chip, payload.decode("ascii"), self._mpi_base_comm, revoke=retire)
+            _, marker_error = _release_native_windows(
+                chip,
+                payload.decode("ascii"),
+                self._mpi_base_comm,
+                revoke=retire,
+                domain_imports=self._mpi_domain_imports,
+            )
         except CommTeardownDeferred:
             return b"deferred"
         return b"markers" if marker_error is not None else b""
@@ -18933,10 +19115,13 @@ class Worker:
                         self.level == 2 and bool(handles_to_drain)
                     )
                     drain_complete = True
-            if drain_complete:
+
+            def drain_runs(  # noqa: PLR0912 -- one deadline and error policy across all accepted runs
+                attempt: _CloseAttempt, drain_deadline: float
+            ) -> TimeoutError | None:
+                nonlocal result, deferred_run_error, deferred_run_interrupt, drain_deadline_expired, discarded_kernel
                 # CLOSED prevents new submissions. Handle retirement acquires
                 # the lifecycle CV, so the wait runs outside it.
-                assert drain_deadline is not None
                 # An unordered L2 snapshot can put a successor ahead of its
                 # predecessor. A finite successor wait cannot finish a failed
                 # predecessor's deferred native cleanup. Give each direct run
@@ -19016,6 +19201,11 @@ class Worker:
                 if attempt.framework_run_error is None and discarded_kernel is not None:
                     attempt.framework_run_error = discarded_kernel
                     attempt.framework_run_cancelled = True
+                return terminal_timeout
+
+            if drain_complete:
+                assert attempt is not None and drain_deadline is not None
+                terminal_timeout = drain_runs(attempt, drain_deadline)
                 with self._hierarchical_start_cv:
                     if self._accepted_run_handles:
                         # A timeout or asynchronous interruption left at least
@@ -19746,6 +19936,8 @@ class Worker:
         if domain_err is not None:
             errors.append(domain_err)
 
+        # A missing allocation/release reply keeps the owner pinned through tree exit.
+        defer_host_buffers |= bool(self._domain_buffer_pins)
         pre_transport_keys: set[tuple[str, str]] = set()
         for kind, identity, cleanup in (
             ("provenance", "child allocation provenance", self._clear_child_prov),
@@ -19872,6 +20064,9 @@ class Worker:
                 if handle._resources.retained_host_run_id in retained_host_runs:
                     handle._resources.retained_host_run_id = None
         if defer_host_buffers:
+            for pins in self._domain_buffer_pins.values():
+                pins.close()
+            self._domain_buffer_pins.clear()
             for handle in self._abandoned_run_handles:
                 handle._resources.release_mpi_host_backings()
             buffer_error = self._cleanup_journal.drive({("buffer", "all owner Buffers")})
@@ -19921,7 +20116,7 @@ class Worker:
                 with handle._run_use_lock:
                     handle._released = True
                     if not handle._global:
-                        handle._mark_freed()  # noqa: SLF001 -- runtime owns this transition
+                        self._mark_domain_freed(handle)
                     handle._run_uses.pop(id(resources), None)
                 if handle._global:
                     self._defer_domain_retirement(handle)

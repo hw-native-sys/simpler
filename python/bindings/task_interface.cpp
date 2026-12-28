@@ -5585,7 +5585,7 @@ NB_MODULE(_task_interface, m) {
                uint32_t domain_rank, size_t window_size, uint64_t commit_flag_address, uint32_t workspace_mask,
                const std::string &host_shm_name, uint32_t urma_jetties_per_aiv, uint32_t urma_sq_depth,
                uint32_t ccu_mode, uint32_t rdma_qp_num, uint32_t rdma_base_port, const std::string &rdma_local_ip,
-               bool retain_after_run) {
+               bool retain_after_run, const std::vector<uint64_t> &host_window_bases) {
                 if (commit_flag_address == 0 || commit_flag_address % alignof(uint64_t) != 0) {
                     throw std::invalid_argument("comm_alloc_domain_windows: commit flag address is invalid");
                 }
@@ -5598,7 +5598,7 @@ NB_MODULE(_task_interface, m) {
                 auto [device_ctx, local_window_base, actual_window_size] = self.comm_alloc_domain_windows(
                     comm_handle, allocation_id, rank_ids, domain_rank, window_size, workspace_mask,
                     reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(commit_flag_address)), host_shm_name, &config,
-                    retain_after_run
+                    retain_after_run, host_window_bases
                 );
                 return nb::make_tuple(device_ctx, local_window_base, actual_window_size);
             },
@@ -5607,6 +5607,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("host_shm_name") = "", nb::arg("urma_jetties_per_aiv") = 1, nb::arg("urma_sq_depth") = 0,
             nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED}, nb::arg("rdma_qp_num") = 1,
             nb::arg("rdma_base_port") = 0, nb::arg("rdma_local_ip") = "", nb::arg("retain_after_run") = false,
+            nb::arg("host_window_bases") = std::vector<uint64_t>{},
             "Collectively allocate a fresh per-rank pool for a subset; returns "
             "(device_ctx, local_window_base, actual_window_size) for this rank. The ownership reply is 1 for retained "
             "resources or 2 for a confirmed rejection without resources; zero means no reply. Ownership does not "

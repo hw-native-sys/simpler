@@ -115,8 +115,10 @@ struct DomainAllocation {
     std::vector<VmmWindow> peer_windows;
     std::vector<HostWindow> host_windows;
     size_t host_window_size = 0;
+    size_t host_registration_size = 0;
     std::string host_shm_name;
     bool host_shm_owned = false;
+    bool borrowed_host = false;
     CommContext *device_ctx = nullptr;  // aclrtMalloc'd CommContext mirror
     bool rdma_domain = false;
     pto::comm::Workspace rdma_workspace{};
@@ -1226,7 +1228,7 @@ static int release_host_domain_windows(CommHandle h, DomainAllocation &alloc) {
             window.registered = false;
         }
         if (window.cpu != nullptr) {
-            if (munmap(window.cpu, alloc.host_window_size) != 0) {
+            if (!alloc.borrowed_host && munmap(window.cpu, alloc.host_window_size) != 0) {
                 LOG_ERROR("[comm rank %d] Host domain: munmap for window %zu failed: errno=%d", h->rank, rank, errno);
                 record_first_error(ACL_ERROR_FAILURE, &first_error);
             } else {
@@ -1908,14 +1910,14 @@ extern "C" int comm_query_domain_allocation(
     return -1;
 }
 
-static bool map_host_domain_window(DomainAllocation &owner, uint32_t rank, const char *name, bool create) {
-    const std::string path = std::string("/") + name;
+static void *map_host_domain_window(DomainAllocation &owner, uint32_t rank, const char *name, bool create) {
+    const std::string path = name ? std::string("/") + name : "";
     if (create) owner.host_shm_name = path;
     const int flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT | O_EXCL : 0);
     const int fd = shm_open(path.c_str(), flags, 0600);
     if (fd < 0) {
-        LOG_ERROR("Host domain: shm_open for window %u failed: errno=%d", rank, errno);
-        return false;
+        LOG_ERROR("Host domain: open for window %u failed: errno=%d", rank, errno);
+        return nullptr;
     }
     const auto size = static_cast<off_t>(owner.host_window_size);
     if (create) {
@@ -1924,7 +1926,7 @@ static bool map_host_domain_window(DomainAllocation &owner, uint32_t rank, const
         if (error != 0) {
             close(fd);
             LOG_ERROR("Host domain: posix_fallocate for window %u failed: error=%d", rank, error);
-            return false;
+            return nullptr;
         }
     } else {
         struct stat info{};
@@ -1932,7 +1934,7 @@ static bool map_host_domain_window(DomainAllocation &owner, uint32_t rank, const
             const int error = errno;
             close(fd);
             LOG_ERROR("Host domain: fstat for window %u failed: errno=%d", rank, error);
-            return false;
+            return nullptr;
         }
         if (info.st_size != size) {
             close(fd);
@@ -1940,7 +1942,7 @@ static bool map_host_domain_window(DomainAllocation &owner, uint32_t rank, const
                 "Host domain: window %u size mismatch: expected=%llu actual=%lld", rank,
                 static_cast<unsigned long long>(owner.host_window_size), static_cast<long long>(info.st_size)
             );
-            return false;
+            return nullptr;
         }
     }
     void *cpu = mmap(nullptr, owner.host_window_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -1948,12 +1950,17 @@ static bool map_host_domain_window(DomainAllocation &owner, uint32_t rank, const
     close(fd);
     if (cpu == MAP_FAILED) {
         LOG_ERROR("Host domain: mmap for window %u failed: errno=%d", rank, map_error);
-        return false;
+        return nullptr;
     }
+    return cpu;
+}
+
+static bool register_host_domain_window(DomainAllocation &owner, uint32_t rank, void *cpu) {
+    if (!cpu) return false;
     auto &window = owner.host_windows[rank];
     window.cpu = cpu;
     void *device = nullptr;
-    const aclError status = aclrtHostRegister(cpu, owner.host_window_size, ACL_HOST_REGISTER_MAPPED, &device);
+    const aclError status = aclrtHostRegister(cpu, owner.host_registration_size, ACL_HOST_REGISTER_MAPPED, &device);
     if (status != ACL_SUCCESS) {
         LOG_ERROR("Host domain: aclrtHostRegister for window %u failed: %d", rank, static_cast<int>(status));
         return false;
@@ -2008,22 +2015,28 @@ static bool host_domain_sdma_supported() {
     return true;
 }
 
-static bool
-init_host_domain_context(CommHandle h, uint64_t allocation_id, DomainAllocation &owner, const char *name, bool sdma) {
+static bool init_host_domain_context(
+    CommHandle h, uint64_t allocation_id, DomainAllocation &owner, const char *name, bool sdma, const uint64_t *bases
+) {
     CommContext ctx{};
     ctx.rankId = static_cast<uint32_t>(owner.rank);
     ctx.rankNum = static_cast<uint32_t>(owner.nranks);
     ctx.winSize = owner.host_window_size;
     owner.host_windows.resize(ctx.rankNum);
-    const bool mapped =
-        (!sdma || host_domain_sdma_supported()) && map_host_domain_window(owner, ctx.rankId, name, true);
+    auto map_rank = [&](uint32_t rank, const char *shm_name) {
+        void *cpu = bases ? reinterpret_cast<void *>(bases[rank]) :
+                            map_host_domain_window(owner, rank, shm_name, rank == ctx.rankId);
+        return register_host_domain_window(owner, rank, cpu);
+    };
+    const bool mapped = (!sdma || host_domain_sdma_supported()) && map_rank(ctx.rankId, name);
     if (sdma) {
         comm_workspace<CommWorkspaceKind::SDMA>(ctx) = h->sdma_workspace;
         std::vector<std::string> names;
-        if (!exchange_host_window_names(h, allocation_id, owner, mapped ? name : nullptr, names)) return false;
+        if (bases ? !mapped : !exchange_host_window_names(h, allocation_id, owner, mapped ? name : nullptr, names))
+            return false;
         for (uint32_t peer = 0; peer < ctx.rankNum; ++peer) {
             if (peer == ctx.rankId) continue;
-            if (!map_host_domain_window(owner, peer, names[peer].c_str(), false)) return false;
+            if (!map_rank(peer, bases ? nullptr : names[peer].c_str())) return false;
             ctx.windowsIn[peer] = owner.host_windows[peer].device_base;
         }
     } else if (!mapped) {
@@ -2036,31 +2049,37 @@ init_host_domain_context(CommHandle h, uint64_t allocation_id, DomainAllocation 
 extern "C" int comm_alloc_host_domain_windows(
     CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, size_t rank_count, uint32_t domain_rank,
     size_t window_size, uint32_t workspace_mask, const char *host_shm_name, uint64_t *device_ctx_out,
-    uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config
+    uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config,
+    const uint64_t *host_window_bases
 ) try {
     if (workspace_config && (workspace_config->urma_jetties_per_aiv != 1 || workspace_config->urma_sq_depth != 0))
         return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     const uint32_t sdma_mask = comm_workspace_bit(CommWorkspaceKind::SDMA);
     if ((workspace_mask & ~sdma_mask) != 0) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
-    if (!h || !rank_ids || !comm_domain_onboard::valid_host_shm_name(host_shm_name) || !device_ctx_out ||
-        !local_window_base_out || !actual_window_size_out || rank_count == 0 || rank_count > COMM_MAX_RANK_NUM ||
-        domain_rank >= rank_count || window_size == 0 || rank_ids[domain_rank] != static_cast<uint32_t>(h->rank))
+    if (!h || !rank_ids ||
+        (host_window_bases ? host_shm_name != nullptr : !comm_domain_onboard::valid_host_shm_name(host_shm_name)) ||
+        !device_ctx_out || !local_window_base_out || !actual_window_size_out || rank_count == 0 ||
+        rank_count > COMM_MAX_RANK_NUM || domain_rank >= rank_count || window_size == 0 ||
+        rank_ids[domain_rank] != static_cast<uint32_t>(h->rank))
         return -1;
     if (workspace_mask && !h->sdma_workspace.addr) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     if (host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0 || window_size > static_cast<size_t>(std::numeric_limits<off_t>::max()) - page_size) return -1;
     const size_t page = static_cast<size_t>(page_size);
-    const size_t size = ((window_size + page - 1) / page) * page;
+    const size_t registration_size = ((window_size + page - 1) / page) * page;
+    const size_t size = host_window_bases ? window_size : registration_size;
     auto alloc = std::make_unique<DomainAllocation>();
     alloc->rank = static_cast<int>(domain_rank);
     alloc->nranks = static_cast<int>(rank_count);
+    alloc->borrowed_host = host_window_bases != nullptr;
     alloc->host_window_size = size;
+    alloc->host_registration_size = registration_size;
     auto [it, inserted] = h->domain_allocations.emplace(allocation_id, std::move(alloc));
     if (!inserted) return -1;
     auto &owner = *it->second;
     try {
-        if (!init_host_domain_context(h, allocation_id, owner, host_shm_name, workspace_mask != 0)) {
+        if (!init_host_domain_context(h, allocation_id, owner, host_shm_name, workspace_mask != 0, host_window_bases)) {
             return COMM_INITIALIZATION_ABORT_REQUIRED;
         }
         owner.initialized = true;

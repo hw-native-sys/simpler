@@ -354,7 +354,10 @@ int comm_alloc_domain_windows(
 );
 
 /**
- * Initialize a Host-backed domain window identified by host_shm_name, a bare
+ * With host_window_bases, register rank_count process-local Host addresses.
+ * Unused or failed imports are zero. Required entries must remain mapped
+ * through unregister, including initialization rollback.
+ * Otherwise initialize a Host-backed domain window identified by host_shm_name, a bare
  * name of at most 31 ASCII letters, digits, underscores or hyphens.
  * The native rank creates, registers and unlinks its local POSIX backing.
  * The caller supplies the name and may borrow a CPU mapping. Local device
@@ -373,6 +376,11 @@ int comm_alloc_host_domain_windows(
     size_t window_size, uint32_t workspace_mask, const char *host_shm_name, uint64_t *device_ctx_out,
     uint64_t *local_window_base_out, size_t *actual_window_size_out,
     const CommWorkspaceConfig *workspace_config
+#ifdef __cplusplus
+    = nullptr
+#endif
+    ,
+    const uint64_t *host_window_bases
 #ifdef __cplusplus
     = nullptr
 #endif

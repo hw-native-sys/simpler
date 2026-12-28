@@ -773,7 +773,8 @@ static void test_host_domain(const std::string &scenario) {
     const uint32_t mask = scenario == "host_local" || peer_mte ? 0 : 2;
     const size_t rank_count = scenario == "host_local" ? 1 : 2;
     const bool aiv_preflight_failed = scenario == "host_aiv_preflight_failed";
-    const bool peer_prepare_failed = scenario == "host_peer_prepare_failed";
+    const bool borrowed = scenario == "host_borrowed_failure";
+    const bool peer_prepare_failed = scenario == "host_peer_prepare_failed" || borrowed;
     if (aiv_preflight_failed || peer_prepare_failed) {
         auto peer = std::make_unique<CommHandle_>();
         peer->rank = 1;
@@ -783,10 +784,26 @@ static void test_host_domain(const std::string &scenario) {
         peer->hccl_comm = h->hccl_comm;
         const auto aiv_count = device_aiv_count;
         const auto failed_name = name + "_failed";
+        uint64_t bases[2]{};
+        if (borrowed) {
+            auto *cpu =
+                static_cast<char *>(mmap(nullptr, 64, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+            assert(cpu != MAP_FAILED);
+            cpu[63] = 'X';
+            bases[1] = reinterpret_cast<uint64_t>(cpu);
+        }
+        auto allocate_peer = [&](uint64_t id) {
+            return comm_alloc_host_domain_windows(
+                peer.get(), id, ranks, 2, 1, 64, mask, borrowed ? nullptr : name.c_str(), &ctx, &base, &size, nullptr,
+                borrowed ? bases : nullptr
+            );
+        };
         if (aiv_preflight_failed) device_aiv_count = 0;
         fail_host_register = peer_prepare_failed;
-        const int failed_rc =
-            comm_alloc_host_domain_windows(h.get(), 1, ranks, 2, 0, 64, mask, failed_name.c_str(), &ctx, &base, &size);
+        const int failed_rc = comm_alloc_host_domain_windows(
+            h.get(), 1, ranks, 2, 0, 64, mask, borrowed ? nullptr : failed_name.c_str(), &ctx, &base, &size, nullptr,
+            borrowed ? bases : nullptr
+        );
         assert(
             aiv_preflight_failed ? failed_rc == COMM_DOMAIN_URMA_CONFIG_INVALID :
                                    failed_rc == COMM_INITIALIZATION_ABORT_REQUIRED
@@ -797,10 +814,7 @@ static void test_host_domain(const std::string &scenario) {
 
         device_aiv_count = aiv_count;
         fail_host_register = false;
-        assert(
-            comm_alloc_host_domain_windows(peer.get(), 1, ranks, 2, 1, 64, mask, name.c_str(), &ctx, &base, &size) ==
-            COMM_INITIALIZATION_ABORT_REQUIRED
-        );
+        assert(allocate_peer(1) == COMM_INITIALIZATION_ABORT_REQUIRED);
         assert(subcomm_creates == 0 && ctx == 0 && base == 0 && peer->domain_allocations.count(1) == 1);
         assert(peer->domain_allocations.at(1)->host_registered);
         if (peer_prepare_failed) assert(comm_abort_domain_windows(h.get(), 1, 2, 0) == 0);
@@ -808,13 +822,12 @@ static void test_host_domain(const std::string &scenario) {
         assert(h->domain_allocations.empty() && peer->domain_allocations.empty());
         assert(mappings.empty() && registered_hosts.empty());
         assert(shm_open(("/" + failed_name).c_str(), O_RDWR, 0) < 0 && errno == ENOENT);
-        assert(shm_open(path.c_str(), O_RDWR, 0) < 0 && errno == ENOENT);
+        if (!borrowed) assert(shm_open(path.c_str(), O_RDWR, 0) < 0 && errno == ENOENT);
 
         const auto ready = domain_barrier_tag(2, "host_ready");
         assert(file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, ready, 0)));
-        assert(
-            comm_alloc_host_domain_windows(peer.get(), 2, ranks, 2, 1, 64, mask, name.c_str(), &ctx, &base, &size) == 0
-        );
+        assert(allocate_peer(2) == 0);
+        if (borrowed) assert(size == 64 && reinterpret_cast<char *>(base)[63] == 'X');
         assert(subcomm_creates == 1 && ctx != 0 && base != 0);
         const auto release = domain_barrier_tag(2, "release");
         assert(file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, release, 0)));
@@ -826,6 +839,11 @@ static void test_host_domain(const std::string &scenario) {
         );
         assert(comm_release_domain_windows(peer.get(), 2, 2, 1) == 0);
         assert(peer->domain_allocations.empty() && mappings.empty() && registered_hosts.empty());
+        if (borrowed) {
+            auto *cpu = reinterpret_cast<char *>(bases[1]);
+            assert(cpu[63] == 'X');
+            assert(munmap(cpu, 64) == 0);
+        }
         std::filesystem::remove_all(folder);
         return;
     }

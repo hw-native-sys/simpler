@@ -217,7 +217,8 @@ public:
     void local_host_control(int worker_id, remote_l3::ControlName name, const std::vector<uint8_t> &data) {
         auto *target = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (!target || !target->caps().local_host || !target->caps().supports_host_stage_barrier ||
-            (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::RELEASE_HOST_FD))
+            (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::IMPORT_HOST_FD &&
+             name != remote_l3::ControlName::RELEASE_HOST_FD))
             throw std::invalid_argument("local Host control requires a same-host Direct MPI endpoint");
         target->control_remote_domain(name, data);
     }

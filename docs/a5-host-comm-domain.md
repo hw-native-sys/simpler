@@ -1,7 +1,7 @@
 # A5 Host-source Device communication domains
 
 An A5 L3 Worker can create a Device communication domain whose per-rank windows
-live in Host DDR. Each L2 owns a separate Host allocation. The L3 CPU can fill
+live in Host DDR. Each rank uses a separate Host window. The L3 CPU can fill
 those allocations directly. With `workspace_engines=()`, each requesting Device maps the local
 and peer Host windows for synchronous MTE reads. Selecting
 `workspace_engines=("urma",)` registers the table for asynchronous URMA reads
@@ -13,7 +13,7 @@ HBM allocation.
 
 On one A5 machine, the application chooses the weight location per domain.
 With `memory_source=AddressSpace.HOST`, each rank's weight shard lives in its
-ChipWorker-owned Host DDR. With the default `AddressSpace.DEVICE`, each shard lives
+Host DDR, either allocated by L2 or borrowed from L3. With the default `AddressSpace.DEVICE`, each shard lives
 in its rank's HBM. Both domains can stay open in one Worker. For a Host table,
 the issuing AIV submits the selected peer rows into its local HBM, where the
 dependent consumer can use them after completion. A2/A3 uses the same domain
@@ -144,9 +144,11 @@ domain instance, not once per process or model name.
 
 As with Device-source domains, sizes must satisfy the domain's alignment
 requirements. `CommBufferSpec` slices share the rank's physical allocation.
-`buf.shm` is a borrowed Python `SharedMemory` mapping. Its `.buf` exposes the
-entire rank window, including page-alignment padding; use `buffer_range(name)`
-to select a named slice. All named buffers on a rank share that mapping.
+Use [`window_buffers`](comm-domain.md#borrow-existing-host-buffers) in place of
+`initializer` to bind existing Host Buffers. This avoids a second allocation
+and preserves their contents. `buf.shm.buf` exposes the rank window. For
+L2 allocations it includes page padding. For supplied Buffers it spans
+exactly `nbytes`. Use `buffer_range(name)` to select a named slice. All named buffers on a rank share that mapping.
 `buffer.tensor(...)` already names the selected slice through
 its owning Device's mapping; its task argument uses the ordinary domain-buffer
 path, without a per-call MAP request or a whole-table H2D copy.
@@ -168,7 +170,7 @@ scalar. Include `workspace_engines=("urma",)` in that lookup to check
 the URMA workspace before submission.
 
 ```text
-ChipWorker-owned Host DDR
+Host DDR allocated by L2 or borrowed from an L3 Buffer
   +-- L3 CPU mapping -> Buffer.shm.buf
   +-- MTE or URMA domain -> local Device mapping -> windowsIn[rankId]
   +-- MTE domain -> peer process mapping -> requesting Device registration -> peer MTE read
@@ -305,12 +307,11 @@ failure policy.
 Call `domain.release()` after the final use, or let `Worker.close()` release it.
 Do not wrap a retained domain in `with` unless leaving that scope should release
 it. CPU memoryviews and arrays must not be used to race Device readers or writers;
-`.shm.buf` is an addressable CPU view, not a synchronization operation. L2 owns
-creation and unlink; L3 only borrows the mapping and does not register Python
-resource-tracker ownership. Use `domain.release()`, not `buf.close()` or
-`buf.shm.unlink()`.
+`.shm.buf` is an addressable CPU view, not a synchronization operation.
+Use `domain.release()` for the domain views. For supplied Buffers, L3 retains
+ownership. Wait for `domain.freed` before releasing each original Buffer.
 
-Host windows use the owning Worker's `sp-<token>-h-<pgid>-...` namespace. Worker
+L2 creates and unlinks runtime-allocated windows. These windows use the owning Worker's `sp-<token>-h-<pgid>-...` namespace. Worker
 teardown also unlinks orphan windows left by an abruptly terminated L2,
 including allocations that never returned a reply. Other Worker trees are
 outside that namespace and are not swept.
@@ -323,8 +324,7 @@ their slices, keep the borrow alive even after the original memoryview is
 released. Drop those arrays and release memoryviews before releasing the domain
 or closing its Worker. Live exports cause `BufferError` before the domain is
 marked released or any of its native windows are freed. Dropping the last view
-allows the operation to be retried; it does not transfer allocation ownership
-from L2 to L3. Each requester owns its imported registration and mapping but
+allows the operation to be retried. Each requester owns its imported registration and mapping but
 never unlinks a peer's backing. Failed initialization retains partially acquired
 resources until all rank initialization requests have joined and rollback can
 close them. The Worker unregisters a window only after device use finishes.
@@ -355,15 +355,16 @@ TMR and HBG. Prepare its compiled artifacts before taking a device
 allocation, then use its prepared execution mode on both PR and DT.
 
 [`host_comm_domain`](../examples/a5/tensormap_and_ringbuffer/host_comm_domain/README.md)
-initializes distinct rank tables from L3 and gathers boundary and repeated rows
-from the peer through URMA. The same L3 orchestration creates and initializes
-the Host domain on its first invocation and reuses it on later invocations, with
-an assertion that the initializer ran exactly once. URMA writes the gathered rows into HBM. A dependent consumer checks the URMA
-deferred-completion contract. It reuses the table across runs, updates the Host bytes
+gathers boundary and repeated rows from the peer through URMA into HBM.
+By default, the first Run allocates the Host windows and calls the initializer
+once to fill the rank tables. With borrowed windows, L3 fills the Buffers
+before the first Run and the initializer never runs. A dependent consumer
+checks URMA deferred completion. The example reuses the table, updates the Host bytes
 between completed runs, and keeps a Device-source URMA domain active after the
 Host-source domain is released.
-The one-AIV and four-AIV variants both run in serial and staged modes. In the
-four-AIV variant, resident blocks write disjoint rows while fetching from the
+The one-AIV and four-AIV tests cover serial and staged submissions for
+runtime-allocated windows. The borrowed-window tests cover serial submissions only.
+In the four-AIV variant, resident blocks write disjoint rows while fetching from the
 same peer through the domain's URMA workspace; the consumer waits for every
 block's deferred completion. The HBG scene runs the same table, consumer and CPU update checks with its own
 compiled kernels. Both TMR and HBG variants also check that a CPU view keeps

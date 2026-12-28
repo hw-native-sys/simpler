@@ -33,6 +33,7 @@ class HostSharedMemory(SharedMemory):
         self._export_pid = os.getpid()
         self._export_lock = threading.RLock()
         self._export_count = 0
+        self._domain_borrows: dict[int, str] = {}
         self._closing = False
         self._release_guard: Callable[[], AbstractContextManager[None]] = nullcontext
 
@@ -148,6 +149,9 @@ def seal_host_mappings(mappings: Iterable[HostSharedMemory], *, seal: bool = Tru
         for mapping in ordered:
             locks.enter_context(mapping._export_lock)
         for mapping in ordered:
+            if mapping._domain_borrows:
+                users = ", ".join(mapping._domain_borrows.values())
+                raise BufferError(f"{users}; wait for each domain to be freed or for Worker cleanup")
             if mapping._export_count:
                 raise BufferError(
                     f"Host mapping {mapping.name!r} has live CPU exports; "

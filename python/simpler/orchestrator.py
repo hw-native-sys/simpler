@@ -1134,7 +1134,7 @@ class Orchestrator:
     # duration of the alloc / release handshake)
     # ------------------------------------------------------------------
 
-    def allocate_domain(
+    def allocate_domain(  # noqa: PLR0913 -- domain configuration and storage options
         self,
         *,
         name: str,
@@ -1146,6 +1146,7 @@ class Orchestrator:
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
+        window_buffers: dict[int, Buffer] | None = None,
         bindings: dict | None = None,
     ) -> CommDomainHandle:
         """Create a domain using L3 chip ids or L4 ``(node, chip)`` members.
@@ -1184,6 +1185,12 @@ class Orchestrator:
         submit tasks, issue Worker/control operations, or release the domain.
         Failure rolls back creation; live CPU exports can defer physical cleanup.
 
+        Alternatively, pass ``window_buffers={member_id: buffer, ...}`` to borrow
+        one live Host Buffer per member from this Worker's create_buffer().
+        Their common size determines window_size. Contents are preserved.
+        Do not combine with initializer or bindings. Order conflicting uses
+        yourself and wait for domain.freed before releasing the Buffers.
+
         On L3 wsesim, ``bindings={name: {"source": gm_tensor, "reader_ranks": [...]}}``
         maps existing home-GM pages read-only into selected members instead of allocating.
         Reader ranks index ``members``. Sources must be contiguous, exclusive, exact
@@ -1207,6 +1214,7 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            window_buffers=window_buffers,
             bindings=bindings,
             reuse=False,
         )
@@ -1222,11 +1230,13 @@ class Orchestrator:
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
+        window_buffers: dict[int, Buffer] | None = None,
         bindings: dict | None = None,
     ) -> CommDomainHandle:
         """Return the same live handle on an exact configuration match, otherwise create it.
 
         Member order, full buffer definitions, window request, retention and topology must match.
+        Borrowed windows must match by Buffer identity and generation in member order.
         A hit neither allocates nor initializes the existing window, even if a
         different ``initializer`` is supplied. The callback is not retained or
         compared as configuration. Recreating a released domain initializes again.
@@ -1241,11 +1251,12 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            window_buffers=window_buffers,
             bindings=bindings,
             reuse=True,
         )
 
-    def _domain(
+    def _domain(  # noqa: PLR0913 -- shared domain configuration
         self,
         name,
         members,
@@ -1256,6 +1267,7 @@ class Orchestrator:
         workspace_engines=(),
         memory_source=AddressSpace.DEVICE,
         initializer=None,
+        window_buffers=None,
         bindings=None,
         reuse,
     ):
@@ -1271,6 +1283,7 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            window_buffers=window_buffers,
             bindings=bindings,
         )
 

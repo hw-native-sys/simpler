@@ -499,6 +499,33 @@ class Buffer:
                 raise ValueError("host_view requires a readable Host grant")
             return view.toreadonly() if self.access == AccessMode.READ else view[:]
 
+    def _host_window_backing(self):
+        """Resolve a whole read/write Host allocation. Only its owner can lend it."""
+        with self._host_lock:
+            shm = self.shm
+            if (
+                self.closed
+                or self.address_space != AddressSpace.HOST
+                or self.access != AccessMode.READWRITE
+                or not isinstance(shm, HostSharedMemory)
+                or self.nbytes != shm.size
+            ):
+                raise ValueError("window_buffers require whole, live read/write Host Buffers")
+            if isinstance(shm, HostMemfd):
+                fd = shm.fileno()
+                name = b""
+                valid = self.backend_kind == BackendKind.SHARED_FD_SLICE and self.body == struct.pack(
+                    "<IIQ", os.getpid(), fd, 0
+                )
+            else:
+                fd = shm._fd
+                name = shm.name.encode()
+                valid = self.backend_kind == BackendKind.POSIX_SHM and self.body == name
+            if not valid:
+                raise ValueError("window_buffers require the original Host Buffer backing")
+            info = os.fstat(fd)
+            return name, fd, info.st_dev, info.st_ino
+
     def _pin_host_mapping(self) -> memoryview:
         """Pin local storage for a caller that has checked its transfer direction."""
         if self.shm is not None and hasattr(self.shm, "_check_pid"):
@@ -1270,6 +1297,19 @@ def _shm_base(desc: BufferDescriptor, shm: SharedMemoryAttachment) -> int:
             f"ImportRegistry: shm object {shm.name!r} is {shm.size} bytes, short of the {end} its descriptor claims"
         )
     return shm.address + desc.window_origin
+
+
+def _import_host_window(slot, size, imports):
+    """Give this domain its own mapping, independent of task and temporary FD imports."""
+    name, key, dev, ino = slot
+    expected = (dev, ino, size)
+    if name[0]:
+        return SharedMemoryAttachment.from_name(name.rstrip(b"\0").decode("ascii"), expected=expected)
+    if imports is not None and key.strip(b"\0"):
+        source = imports[key]
+        _, fd, _, _ = source._host_window_backing()
+        return SharedMemoryAttachment(fd, expected=expected)
+    return None
 
 
 def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemoryAttachment]:

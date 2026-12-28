@@ -132,8 +132,19 @@ def _build_sdma_callable(platform):
         pytest.param(True, 2, "mailbox", id="sdma-depth2-mailbox", marks=pytest.mark.sdma),
     ],
 )
-def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported and rejected domain lifecycles
-    st_platform, st_device_ids, sdma, depth, transport, tmp_path, monkeypatch, drain_host_log, capsys, require_mpi
+@pytest.mark.parametrize("borrow", [False, True], ids=["allocated", "borrowed"])
+def test_a3_host_source_domain(  # noqa: PLR0912, PLR0913, PLR0915 -- covers supported and rejected domain lifecycles
+    st_platform,
+    st_device_ids,
+    sdma,
+    depth,
+    transport,
+    tmp_path,
+    monkeypatch,
+    drain_host_log,
+    capsys,
+    require_mpi,
+    borrow,
 ):
     mpi = transport is None
     if mpi:
@@ -172,6 +183,13 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
     try:
         worker.init()
         verify_l2_transport(worker, transport, 2)
+        backings = {}
+        if borrow:
+            for member in request["members"]:
+                backing = backings[member] = worker.create_buffer(request["window_size"])
+                with backing.host_view() as data:
+                    data[prefix : prefix + nbytes] = struct.pack("<f", 2.0 - member) * count
+            request["window_buffers"] = backings
         if sdma and 0 in capabilities:
             _assert_host_sdma_rejected(worker, request, st_device_ids[:2], capabilities, mpi=mpi)
             with capsys.disabled():
@@ -210,7 +228,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
         device = state.get("device")
 
         def run_gather(orch, _args, cfg, *, slot=0):
-            host = orch.get_or_allocate_domain(**request, initializer=initialize_host)
+            host = orch.get_or_allocate_domain(**request, initializer=None if borrow else initialize_host)
             assert state.setdefault("host", host) is host
             byte_offset = slot * nbytes
             for rank in range(2 if sdma else 1):
@@ -260,7 +278,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
             pending.wait()
             if following is not None:
                 following.wait()
-            assert initializer_calls == 1
+            assert initializer_calls == int(not borrow)
             host, device = state["host"], state.get("device")
             windows = [host.member(rank).buffers["table"].shm for rank in range(2)]
             assert all(bytes(window.buf[:prefix]) == bytes(prefix) for window in windows)
@@ -276,7 +294,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
             else:
                 offset, _ = host.buffer_range("out")
                 assert struct.unpack_from(f"<{count}f", windows[0].buf, offset) == (value,) * count
-        with pytest.raises(RuntimeError, match="belongs to L2"):
+        with pytest.raises(RuntimeError, match="belongs to"):
             windows[0].unlink()
         with windows[0].buf[prefix : prefix + nbytes] as exported:
             with pytest.raises(BufferError, match="live CPU exports"):
@@ -285,6 +303,12 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
             assert struct.unpack_from(f"<{count}f", exported) == (5.0,) * count
         host.release()
         assert host.freed and all(window.buf is None for window in windows)
+        for member, backing in backings.items():
+            with backing.host_view() as data:
+                assert data[prefix : prefix + nbytes] == struct.pack("<f", 6.0 - member) * count
+                if not sdma and member == 1:
+                    assert data[prefix + nbytes :] == struct.pack("<f", 5.0) * count
+            worker.release_buffer(backing)
         if device is not None:
             assert read_device(1, "out") == (5.0,) * count
             device.release()

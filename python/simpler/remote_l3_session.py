@@ -2131,7 +2131,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if not manifest.get("local_mpi_chip"):
                             raise ValueError("native communication requires a co-located MPI L2")
                         result = inner_worker._mpi_native_domain_control(  # noqa: SLF001
-                            control.control_name, control.command_bytes, register_domain_buffers, revoke_domain_buffers
+                            control.control_name,
+                            control.command_bytes,
+                            register_domain_buffers,
+                            revoke_domain_buffers,
+                            stage.fd.imports,
                         )
                         _control_result_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, result

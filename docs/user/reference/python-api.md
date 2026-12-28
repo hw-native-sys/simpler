@@ -449,8 +449,8 @@ Call the following `Orchestrator` methods on the graph callback thread.
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
 | `submit_next_level_group(callable_handle, args_list, config=None, *, workers, ccu_bindings=None, completion=None) -> TaskHandle` | Select workers by ID or topology node. Submit one group DAG node from a list of `TaskArgs` or one L3 CHIP [`GroupTaskArgs`](#grouptaskargs) template |
 | `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |
-| `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
-| `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
+| `allocate_domain(*, name, members, window_size=None, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE, window_buffers=None)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
+| `get_or_allocate_domain(*, name, members, window_size=None, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE, window_buffers=None)` | Reuse the same live handle after full configuration validation, or create it |
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
@@ -554,6 +554,11 @@ are removed and mappings close. Release with `release_child_export` for child
 allocations or `worker.release_comm_domain_window` for domain windows.
 
 Onboard A2/A3 and A5 L3 domains may select `memory_source=AddressSpace.HOST`.
+Both methods can [borrow Host Buffers](../../comm-domain.md#borrow-existing-host-buffers)
+with `window_buffers={member_id: buffer}`. Use a distinct, equally sized Buffer
+from this Worker's `create_buffer()` for each member. Their size determines
+`window_size`. Omit `bindings` and `initializer` and wait for `domain.freed` before
+releasing the original Buffers. The creator still owns the domain handle.
 A5 supports synchronous Host-source MTE and an optional URMA workspace in
 `host_build_graph` and `tensormap_and_ringbuffer`. Cross-rank Host-source URMA
 has been verified on a UB Host–Device link. A5 HCCS validation is pending.
@@ -564,7 +569,7 @@ and [A2/A3 Host-source windows](../../comm-domain.md#a2a3-host-source-windows).
 
 `domain.member(rank).buffers[name].tensor(...)` has the same L3/L4 semantics and routes to its owning chip.
 `domain.ref` is immutable across nodes; `local_context(rank)` requires a local mapping.
-Borrowed handles reject `release()` and `with`. Cached Tensor use enrolls later runs automatically.
+Handles borrowed via `CommDomainRef` reject `release()` and `with`. Cached Tensor use enrolls later runs automatically.
 Any thread holding the owning handle can call `domain.release()`. Coordinate release with other
 submitters. Once accepted, release sets `domain.released` and rejects new uses. Even outside a
 callback, `release()` can return while accepted runs still hold the window. Wait for each such
