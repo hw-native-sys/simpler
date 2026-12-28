@@ -21,6 +21,7 @@
 #include "aicpu/abort_aicore_startup.h"
 #include "host_build_graph/aicpu/args_dump_service.h"
 #include "calendar_task_timing.h"
+#include "graph_prepare.h"
 #include "supervisor.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
@@ -118,10 +119,11 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
     const bool direct = runtime->dev.image_section.bytes != 0 && runtime->dev.host_total_tasks > 0;
     const bool relocated = control->argument_base_field != 0;
-    if (header == nullptr) return !direct && !relocated;
+    if (header == nullptr) return !direct && !relocated && !control->graph_invocation_count;
     cache_invalidate_range(header, sizeof(*header));
     const auto *tasks = header->tasks.initial_storage;
-    if (tasks == nullptr) return !direct && !relocated;
+    if (tasks == nullptr && !control->graph_invocation_count) return !direct && !relocated;
+    if (!tasks && (direct || relocated)) return false;
     if (relocated && control->argument_base_field != reinterpret_cast<uint64_t>(&header->tasks.initial_storage))
         return false;
     const uint64_t count = control->graph_storage_count;
@@ -131,10 +133,19 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
         count > (bytes - sizeof(*header)) / sizeof(*tasks) ||
         control->graph_storage_address != reinterpret_cast<uint64_t>(header + 1))
         return false;
+    // A non-packet launch already owns writable ChipTaskStorage in GM.
+    if (!tasks) return true;
+    // A relocated Graph shell is bound on its materialization thread.
     if (relocated && !control->args_dump_offset) return true;
     auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
     cache_invalidate_range(tasks, bytes - sizeof(*header));
     for (uint64_t i = 0; i < count; ++i) {
+        if (tasks[i].slot.task_kind == TaskKind::GRAPH) {
+            if (!control->graph_invocation_count || !bind_calendar_launch_arguments(bindings[i], tasks[i]))
+                return false;
+            if (relocated) cache_flush_range(&bindings[i], sizeof(bindings[i].graph));
+            continue;
+        }
         if (!relocated && !bind_calendar_launch_arguments(bindings[i], tasks[i])) return false;
         if (control->args_dump_offset && !bind_calendar_args_dump_child(
                                              percounter_region<void>(control, control->args_dump_offset), i, tasks[i],
@@ -145,6 +156,107 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
     if (!relocated) cache_flush_range(bindings, count * sizeof(*bindings));
     wmb();
     return true;
+}
+
+bool AicpuExecutor::prepare_calendar_partition(Runtime *runtime, int32_t tidx, int32_t nthreads, bool &done) {
+    using namespace simpler::percounter;
+    if (!calendar_bound_.load(std::memory_order_acquire) || init_failed_.load(std::memory_order_acquire) ||
+        (done && !prepare_graphs_))
+        return false;
+    auto *control = percounter_control(runtime);
+    if (control == nullptr) {
+        init_failed_.store(true, std::memory_order_release);
+        return false;
+    }
+    const auto &calendar = *calendar_header_at(control);
+    if (!prepare_graphs_) {
+        done = true;
+        if (!validate_calendar_barrier_table_partition(calendar, tidx, nthreads) ||
+            !percounter_reset_calendar_notifications_partition(calendar, tidx, nthreads)) {
+            LOG_ERROR("A6 HBG calendar: invalid barrier or notification slot");
+            init_failed_.store(true, std::memory_order_release);
+        }
+        return true;
+    }
+
+    auto *timing = percounter_aicpu_timing(control, tidx);
+    if (!done) {
+        done = true;
+        if (timing != nullptr) timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
+        bool orders_ready = false;
+        uint64_t written = 0;
+        if (!prepare_calendar_graph_bootstrap_partition(control, tidx, nthreads, &written, &orders_ready)) {
+            LOG_ERROR("A6 HBG calendar: invalid Graph bootstrap partition %d", tidx);
+            init_failed_.store(true, std::memory_order_release);
+            return false;
+        }
+        if (timing != nullptr) {
+            timing->calendar_bytes_written = written;
+            timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
+        }
+        if (orders_ready) graph_orders_ready_.store(true, std::memory_order_release);
+        graph_bootstrap_arrived_.fetch_add(1, std::memory_order_acq_rel);
+        // If every core reported immediately, this may be the only callback.
+        if (!orders_ready || !calendar.initial_graph_invocation) return true;
+    }
+    // Without a Host prefix, lane assembly needs every cursor. Dump masks
+    // always wait for the leader's post-discovery initialization.
+    if (control->args_dump_offset || init_failed_.load(std::memory_order_acquire) ||
+        (!graph_orders_ready_.load(std::memory_order_acquire) &&
+         graph_bootstrap_arrived_.load(std::memory_order_acquire) != nthreads))
+        return false;
+    auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+    if (calendar_start_ready(control, calendar, progress)) return false;
+    const bool more = calendar_graph_prepare_step(
+        runtime, control, tidx, timing ? &timing->graph_tasks_prepared : nullptr,
+        timing ? &timing->calendar_bytes_written : nullptr, CalendarPreparePhase::STARTUP
+    );
+    if (timing != nullptr) timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
+    return more;
+}
+
+void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads) {
+    if (tidx < 0 || tidx >= PLATFORM_MAX_AICPU_THREADS) return;
+    using namespace simpler::percounter;
+    auto *control = percounter_control(runtime);
+    auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+    const auto &calendar = *calendar_header_at(control);
+    auto *timing = percounter_aicpu_timing(control, tidx);
+    if (timing != nullptr && !timing->graph_prepare_start_cycles)
+        timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
+    uint64_t tasks = 0;
+    uint64_t written = 0;
+    if (!wait_with_scheduler_timeout([&] {
+            if (init_failed_.load(std::memory_order_acquire) || calendar_prepare_failed(progress) ||
+                calendar_start_ready(control, calendar, progress))
+                return true;
+            (void)calendar_graph_prepare_step(runtime, control, tidx, &tasks, &written, CalendarPreparePhase::STARTUP);
+            return init_failed_.load(std::memory_order_acquire) || calendar_prepare_failed(progress) ||
+                   calendar_start_ready(control, calendar, progress);
+        })) {
+        record_lifecycle_timeout(runtime, "calendar initial graph prepare");
+        init_failed_.store(true, std::memory_order_release);
+    }
+    if (timing != nullptr) {
+        timing->graph_tasks_prepared += tasks;
+        timing->calendar_bytes_written += written;
+        timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
+        cache_flush_range(timing, sizeof(*timing));
+    }
+    if (calendar_prepare_failed(progress)) init_failed_.store(true, std::memory_order_release);
+    wmb();
+    graph_assembly_arrived_.fetch_add(1, std::memory_order_acq_rel);
+    if (tidx != 0) return;
+    join_initialization_phase(
+        runtime,
+        [&] {
+            return graph_assembly_arrived_.load(std::memory_order_acquire) == nthreads;
+        },
+        init_failed_
+    );
+    if (!init_failed_.load(std::memory_order_acquire)) return;
+    auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+    (void)percounter_report_graph_prepare_error(progress, header);
 }
 
 int32_t AicpuExecutor::init(Runtime *runtime) {
@@ -191,6 +303,14 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         return -1;
     }
     const bool is_leader = (tidx == 0);
+    struct Partition {
+        AicpuExecutor *executor;
+        bool done;
+    } partition{this, false};
+    const auto prepare_partition = [](void *ctx, Runtime *rt, int32_t thread, int32_t threads) {
+        auto &part = *static_cast<Partition *>(ctx);
+        return part.executor->prepare_calendar_partition(rt, thread, threads, part.done);
+    };
 
     if (is_leader) {
         LOG_INFO("AicpuExecutor: Initializing");
@@ -201,6 +321,11 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
         hs_arrived_.store(0, std::memory_order_relaxed);
         hs_release_arrived_.store(0, std::memory_order_relaxed);
+        graph_assembly_arrived_.store(0, std::memory_order_relaxed);
+        graph_bootstrap_arrived_.store(0, std::memory_order_relaxed);
+        graph_orders_ready_.store(false, std::memory_order_relaxed);
+        prepare_graphs_ = false;
+        need_sync_prepare_calendar_ = false;
 
         if (!init_failed_.load(std::memory_order_acquire) && schedules_on_aicore(runtime)) {
             auto *control = simpler::percounter::percounter_control(runtime);
@@ -208,10 +333,13 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                 cache_invalidate_range(control, sizeof(*control));
                 if (control->calendar_sample_armed) aicpu_arm_success_flag(&control->calendar_sample_complete);
             }
-            if (!simpler::percounter::validate_calendar_static_header(runtime, control) ||
+            if (!simpler::percounter::validate_calendar_header(runtime, control) ||
                 !bind_packet_arguments(runtime, control)) {
-                LOG_ERROR("A6 HBG calendar: invalid static calendar or task arguments");
+                LOG_ERROR("A6 HBG calendar: invalid calendar or task arguments");
                 init_failed_.store(true, std::memory_order_release);
+            } else {
+                prepare_graphs_ = control->graph_invocation_count != 0;
+                calendar_bound_.store(true, std::memory_order_release);
             }
         }
 
@@ -222,7 +350,9 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     } else {
         join_initialization_phase(
             runtime,
-            [this] {
+            [&] {
+                if (hs_setup_done_.load(std::memory_order_acquire)) return true;
+                prepare_partition(&partition, runtime, tidx, nthreads);
                 return hs_setup_done_.load(std::memory_order_acquire);
             },
             init_failed_
@@ -231,27 +361,10 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
     // All threads: handshake this thread's slice of cores in parallel.
     if (hs_setup_done_.load(std::memory_order_acquire)) {
-        // Reset notification slots during idle polls or just after the handshake if all cores report immediately.
-        struct Partition {
-            AicpuExecutor *executor;
-            bool done;
-        } partition{this, false};
-        const auto reset_notifications = [](void *ctx, Runtime *rt, int32_t thread, int32_t threads) {
-            auto &part = *static_cast<Partition *>(ctx);
-            if (part.done || part.executor->init_failed_.load(std::memory_order_acquire)) return false;
-            part.done = true;
-            auto *control = simpler::percounter::percounter_control(rt);
-            if (control == nullptr) return false;
-            const auto &calendar = *simpler::percounter::calendar_header_at(control);
-            if (!simpler::percounter::percounter_reset_calendar_notifications_partition(calendar, thread, threads)) {
-                LOG_ERROR("A6 HBG calendar: invalid notification slot");
-                part.executor->init_failed_.store(true, std::memory_order_release);
-            }
-            return true;
-        };
         if (aicore_lifecycle_.core_count() > 0)
-            aicore_lifecycle_.handshake_partition(runtime, tidx, nthreads, reset_notifications, &partition);
-        reset_notifications(&partition, runtime, tidx, nthreads);
+            aicore_lifecycle_.handshake_partition(runtime, tidx, nthreads, prepare_partition, &partition);
+        // Cores reporting immediately still get exactly one partition pass.
+        prepare_partition(&partition, runtime, tidx, nthreads);
     }
 
     // Barrier 1: every thread discovers its core slice before the leader builds
@@ -291,6 +404,12 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                 }
             }
         }
+        if (prepare_graphs_ && !init_failed_.load(std::memory_order_acquire)) {
+            using namespace simpler::percounter;
+            auto *control = percounter_control(runtime);
+            auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+            need_sync_prepare_calendar_ = !calendar_start_ready(control, *calendar_header_at(control), progress);
+        }
         hs_config_done_.store(true, std::memory_order_release);
     } else {
         join_initialization_phase(
@@ -301,6 +420,10 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             init_failed_
         );
     }
+
+    // All partitions use the leader's decision. START only requires the
+    // initial segment and, when phase zero is a Graph, its materialized body.
+    if (need_sync_prepare_calendar_) prepare_calendar(runtime, tidx, nthreads);
 
     // Only the leader can publish START. A follower timing out concurrently
     // must not issue EXIT before that publication or skip the late-reader ACK.
@@ -339,6 +462,13 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     }
     if (init_failed_.load(std::memory_order_acquire)) {
         if (started) {
+            if (prepare_graphs_ && is_leader) {
+                auto *control = simpler::percounter::percounter_control(runtime);
+                auto *progress = simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
+                    control, control->graph_prepare_offset
+                );
+                simpler::percounter::calendar_abort_pending_graph_prepare(control, *progress);
+            }
             aicore_lifecycle_.signal_shutdown_partition(tidx);
             shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(tidx, runtime);
         }
@@ -375,6 +505,7 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
         shutdown_signaled_.store(0, std::memory_order_relaxed);
         run_status_.store(0, std::memory_order_relaxed);
         init_done_.store(false, std::memory_order_relaxed);
+        calendar_bound_.store(false, std::memory_order_relaxed);
         hs_setup_done_.store(false, std::memory_order_relaxed);
         hs_config_done_.store(false, std::memory_order_relaxed);
         start_decision_.store(StartDecision::Pending, std::memory_order_relaxed);
@@ -530,6 +661,7 @@ void AicpuExecutor::reset_entry_state() {
     run_status_.store(0, std::memory_order_relaxed);
     aicpu_thread_num_ = 0;
     init_failed_.store(false, std::memory_order_relaxed);
+    calendar_bound_.store(false, std::memory_order_relaxed);
     hs_setup_done_.store(false, std::memory_order_relaxed);
     hs_config_done_.store(false, std::memory_order_relaxed);
     start_decision_.store(StartDecision::Pending, std::memory_order_relaxed);

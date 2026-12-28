@@ -41,6 +41,12 @@ struct AicpuExecutor {
     std::atomic<int32_t> hs_release_arrived_{0};
     std::atomic<int32_t> hs_thread_seq_{0};
     std::atomic<int32_t> init_failure_arrived_{0};
+    std::atomic<int32_t> graph_assembly_arrived_{0};
+    std::atomic<int32_t> graph_bootstrap_arrived_{0};
+    std::atomic<bool> calendar_bound_{false};
+    std::atomic<bool> graph_orders_ready_{false};
+    bool need_sync_prepare_calendar_{false};  // Published by hs_config_done_.
+    bool prepare_graphs_{false};              // Published by calendar_bound_.
 
     int32_t aicpu_thread_num_{0};
 
@@ -94,6 +100,8 @@ struct AicpuExecutor {
 
     // Configure the discovered cores before the leader publishes START.
     int32_t post_handshake_init(Runtime *runtime);
+    bool prepare_calendar_partition(Runtime *runtime, int32_t tidx, int32_t nthreads, bool &done);
+    void prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Publish START once all partitions and the launch topology are valid.
     void publish_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Whether this runtime accepts the published bootstrap. A rejection still
@@ -106,7 +114,7 @@ struct AicpuExecutor {
     void await_shutdown(Runtime *runtime, int32_t thread_idx);
     // Return whether this run can retire directly without supervisor sink polling or EXIT broadcast.
     bool can_retire_without_supervisor(Runtime *runtime) const;
-    // Wait for this partition to retire and monitor progress.
+    // Publish remaining Graphs, then monitor core retirement.
     void run_oneshot_partition(Runtime *runtime, int32_t thread_idx, int32_t *run_rc, int32_t *shutdown_rc);
     // Settle this run's error into the shared header and return the status it
     // then carries. Runs inside snapshot_run_terminal, on the last participant

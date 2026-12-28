@@ -140,10 +140,7 @@ inline TemplateResult read_graph_template(
 ) {
     const Graph &recorded_graph = object.graph;
     GraphExecutionStorageLayout layout{};
-    if (!graph_execution_storage_layout(
-            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
-        ))
+    if (!graph_kernel_execution_layout(recorded_graph, &layout))
         return TemplateResult{TemplateStatus::MALFORMED, "the Graph's counts are out of range", -1};
 
     const size_t n = static_cast<size_t>(recorded_graph.task_count);
@@ -155,6 +152,7 @@ inline TemplateResult read_graph_template(
             return TemplateResult{TemplateStatus::MALFORMED, "the body tensor array is out of range", -1};
     }
     std::vector<BodyTaskShape> shapes(n);
+    KernelArgumentPool arguments{static_cast<uint64_t>(recorded_graph.kernel_argument_words)};
     for (int32_t i = 0; i < recorded_graph.task_count; ++i) {
         GraphSubTask source{};
         if (!graph_image_load_element<GraphSubTask>(
@@ -173,8 +171,10 @@ inline TemplateResult read_graph_template(
             source.tensor_offset > recorded_graph.tensor_arg_count ||
             source.tensor_count > recorded_graph.tensor_arg_count - source.tensor_offset)
             return TemplateResult{TemplateStatus::MALFORMED, "a body task has invalid argument spans", i};
-        const size_t arguments_offset =
-            layout.arguments_offset + static_cast<size_t>(i) * GRAPH_KERNEL_ARGUMENT_WORDS * sizeof(uint64_t);
+        const size_t arguments_offset = layout.arguments_offset + arguments.used * sizeof(uint64_t);
+        if (!arguments.reserve(source.tensor_count, source.scalar_count) ||
+            (i + 1 == recorded_graph.task_count && !arguments.full()))
+            return TemplateResult{TemplateStatus::MALFORMED, "the Graph's argument pool size is inconsistent", i};
         const size_t tensor_offset =
             layout.tensors_offset + static_cast<size_t>(source.tensor_offset) * sizeof(simpler::hbg::Tensor);
         const size_t distance = source.tensor_count == 0 ? 0 : arguments_offset - tensor_offset;

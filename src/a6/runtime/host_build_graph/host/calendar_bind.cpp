@@ -110,9 +110,9 @@ bool bind_range_calendar_to_buffer(
             return false;
         }
         dispatch.done_add_cmd = barrier_only ? 0 : uint64_t{image.completion.tasks[patch.global_task].slot} + 1;
+        dispatch.kernel_entry = counter.function_addresses[patch.role];
+        dispatch.kernel_id = static_cast<uint32_t>(counter.kernel_ids[patch.role]);
         if (!patch.graph_body) {
-            dispatch.kernel_entry = counter.function_addresses[patch.role];
-            dispatch.kernel_id = static_cast<uint32_t>(counter.kernel_ids[patch.role]);
             dispatch.args_address = counter.arguments_address;
             dispatch.prefetch_word = calendar_argument_prefetch_word(counter.prefetch);
         }

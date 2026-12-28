@@ -1,16 +1,17 @@
 # A6 单卡 Host Build Graph
 
-本阶段的验收入口是 [C++ Vector Add](../../tests/st/a6/host_build_graph/vector_add/test_vector_add.py)。在一张 A6 上创建二级 Worker，提交一个 AIV 任务，回传两张 FP32 张量的和。关闭 Worker 后，在同一进程、同一设备上重新创建 Worker 并重复执行。
+基础冒烟用例是 [C++ Vector Add](../../tests/st/a6/host_build_graph/vector_add/test_vector_add.py)。在一张 A6 上创建二级 Worker，提交一个 AIV 任务，回传两张 FP32 张量的和。关闭 Worker 后，在同一进程、同一设备上重新创建 Worker 并重复执行。
 
 ## 执行路径
 
 | 环节 | A6 的处理 | 代码入口 |
 | ---- | --------- | -------- |
 | 构建与加载 | 仅提供 `host_build_graph`。Cube 和 Vector 分别使用 `dav-920r1-cube` 和 `dav-920r1-vec` | [构建配置](runtime/host_build_graph/build_config.py) |
-| 设备启动 | 54 个簇，每簇 1C1V。各核通过 GM 握手区报告就绪，AICPU 使用 CntNotify 发布 START。各核收到 START 后向 IPC4 写入 IDLE，按预先绑定的 Calendar 行执行 | [启动与退出](runtime/host_build_graph/aicore/lane_loop.h) |
-| 任务规划 | Host 为普通同步任务分配日历行和完成槽，将等待条件绑定为 HSCB 组号与累计目标。当前最多 32 组 | [任务检查](runtime/host_build_graph/host/state.h) · [完成槽绑定](runtime/host_build_graph/host/calendar_bind.cpp) |
+| 设备启动 | 54 个簇，每簇 1C1V。各核通过 GM 握手区报告就绪，AICPU 使用 CntNotify 发布 START。各核收到 START 后向 IPC4 写入 IDLE，按已就绪的 Calendar 行执行 | [启动与退出](runtime/host_build_graph/aicore/lane_loop.h) |
+| 任务规划 | Host 为普通任务和 Graph 内的任务分配完成槽。同一依赖链和不同阶段可复用槽位。每个 ACSQ 最多使用 160 个 HSCB 组（ID 0–159），超出时 Host 在启动前报错 | [组号范围](platform/include/common/hscb_group.h) · [完成槽绑定](runtime/host_build_graph/host/calendar_bind.cpp) |
 | 入口绑定 | 每次绑定时，Host 用当前注册的设备对象地址加上二进制偏移，将入口写进 Calendar。设备不接收对象表或入口表。开启参数转储时，Host 只为选中的任务下发签名和输出掩码，AICPU 采集实参 | [入口解析](../common/host_build_graph/host/callable_entry.h) · [转储规划](../common/host_build_graph/host/calendar_args_dump.h) |
-| 执行与收尾 | 每轮由 0 号核复位 HSCB 组。满足条件的依赖使用 HWTS 屏障，其余依赖通过 HSCB Record 和 Wait、WaitSpr 交接。正常退休时，各核从 START 推导退出值，写入 GM 的 `retired_lifecycle` 并等待放行。异常退出时，AICPU 通过 CntNotify 广播 EXIT | [核间同步](runtime/host_build_graph/aicore/calendar_sync.h) |
+| Graph 执行 | AICPU 分片校验屏障表。顺序表就绪且已有首段执行行时，可提前绑定首个 Graph，所有分片完成后才能发布首段。运行期间并行准备后续 Graph，通过 GM 中每簇的 `cluster_ready` 按序发布。各核在阶段边界通过 HWTS 汇合，用独立的 CntNotify 回报阶段进度和各核完成情况 | [参数准备](runtime/host_build_graph/aicpu/graph_prepare.h) · [阶段同步](runtime/host_build_graph/aicore/calendar_loop.h) |
+| 执行与收尾 | 0 号核只复位本轮使用的 HSCB 组。满足条件的依赖使用 HWTS 屏障，其余依赖通过 HSCB Record 和 Wait、WaitSpr 交接。正常退休时，各核从 START 推导退出值，写入 GM 的 `retired_lifecycle` 并等待放行。异常退出时，AICPU 通过 CntNotify 广播 EXIT | [核间同步](runtime/host_build_graph/aicore/calendar_sync.h) |
 | 算子报错 | 每个常驻核保留一条 64 字节记录，用于传回错误详情。出错的核停止发布完成计数 | [错误记录](runtime/host_build_graph/runtime/kernel_error_record.h) · [核执行](runtime/host_build_graph/aicore/lane_loop.h) |
 
 ## 在 A6 上运行
@@ -75,7 +76,7 @@ python -m pytest tests/st/a6/host_build_graph/vector_add \
 
 ## HWTS 屏障和芯片泳道
 
-[Host 规划器](runtime/host_build_graph/host/calendar_barriers.cpp)根据各核的日历行选择全核或部分核屏障。部分核场景中，同簇的 Cube 和 Vector 可通过 SSBUF 转交进度。只有所有消费者都无需读取完成计数时，生产者才会省略 HSCB Record。区间退出仍通过 HSCB 确认。带屏障的日历要求完整的 1C1V 启动拓扑，AICPU 在启动前检查参与核的数量、类型和顺序，并确认每对逻辑 Cube 和 Vector 属于同一物理簇。物理簇编号可以不连续。
+[Host 规划器](runtime/host_build_graph/host/calendar_barriers.cpp)根据各核的日历行选择全核或部分核屏障。部分核场景中，同簇的 Cube 和 Vector 可通过 SSBUF 转交进度。只有所有消费者都无需读取完成计数时，生产者才会省略 HSCB Record。Graph 阶段间由全核同步保证顺序，末阶段由各核退休确认完成。仅用于阶段退出的计数可以省略，阶段内实际读取的 HSCB 计数仍然保留。带屏障的日历要求完整的 1C1V 启动拓扑，AICPU 在启动前检查参与核的数量、类型和顺序，并确认每对逻辑 Cube 和 Vector 属于同一物理簇。物理簇编号可以不连续。
 
 在上面的 pytest 命令中加入 `--enable-chip-swimlane 2` 可采集任务执行和依赖等待。芯片泳道支持级别 1 至 4，默认关闭。直接用 Python 提交任务时，还需指定采集输出目录。
 
@@ -95,7 +96,9 @@ python -m simpler_setup.tools.swimlane_converter "${RECORDS:?Set RECORDS to chip
 
 转换结果为同目录下的 `merged_swimlane.json`。检查原始记录的 `metadata.platform` 为 `a6`、`metadata.scheduler_model` 为 `calendar`。满配时，最后一个 Vector 对应簇 53 的 V0。Vector Add 可用于检查采集流程，验证 HWTS 还需要包含跨核依赖的任务链。
 
-普通执行的 L2、L3 和 L4 泳道都保留 HWTS 输入屏障、完成信号和完成等待的独立时间区间。L2 还可逐项分析依赖等待。如果同一行先经过 HWTS 屏障，再等待 HSCB 计数或 SSBUF 信号，后续等待从对应的计数或信号检查开始计时。
+同一阶段内，每个核可一次绑定最多 12 个连续调用。符合条件的普通静态日历可在 START 前预绑定，实际执行仍须等待 START 和 HSCB 初始化。核在等待 HWTS 时可准备后继调用。普通阶段边界没有待确认的退出计数时，核可提前发出全核同步信号，进入下一个 Graph 前仍须确认该簇就绪。
+
+条件任务在依赖满足后判断谓词。即使跳过内核，也会执行已选中的参数转储并通知后继。普通执行的 L2 泳道记录调用绑定区间，缓冲区足够时可在紧凑记录中保存窗口绑定时间。普通执行的 L2、L3 和 L4 泳道都保留 HWTS 输入屏障、完成信号和完成等待的独立时间区间。L2 还可逐项分析依赖等待。如果同一行先经过 HWTS 屏障，再等待 HSCB 计数或 SSBUF 信号，后续等待从对应的计数或信号检查开始计时。
 
 ### 原生 ACL Graph 捕获
 
@@ -110,7 +113,8 @@ python -m simpler_setup.tools.swimlane_converter "${RECORDS:?Set RECORDS to chip
 ## 支持边界
 
 - 使用 `Worker(WorkerSpec(2, device_id=0), platform="a6", runtime="host_build_graph")`。启用外层日历缓存时，每次顶层 C++ 编排返回前调用一次 `rt_set_outer_calendar_hash(uint64_t)`，值 0 有效。
-- 当前仅接入单卡普通同步任务。多卡通信、VMM 共享、延迟完成、独立 Graph 和条件任务不在支持范围内。保留加载器所需的通信符号，调用未支持的操作会报错。
+- 单卡支持普通同步任务、HBG Graph 执行与参数重绑，以及条件任务。多卡通信、VMM 共享和延迟完成（`may_defer`）不在支持范围内。保留加载器所需的通信符号，调用未支持的操作会报错。
 - 核内泳道和 PMU 尚未开放。单 AIV 加法只检验基础执行和重启。ACL Graph 回放、跨核依赖、MIX 协同、长时间复用和异常恢复需要单独验证。
 - AICPU 无法直接读取 HSCB 的逐次 Record 计数。为了减少 GM 访问，普通任务只在区间退出时回写完成进度，不逐块镜像计数或发送周期性心跳。若长时间没有可见的区间进度或新的核退出，正在执行的任务也可能触发调度超时。长任务可按[超时配置说明](../../docs/troubleshooting/local-timeout-defaults.md)调整 `SIMPLER_SCHEDULER_TIMEOUT_MS`。
-- 若前驱异常退出，已经阻塞在 WaitSpr 上的核可能等到设备超时。错误记录有助于定位已上报的异常，无法主动唤醒正在等待的核。
+- 与 [A5 的异常处理](../../docs/aicore-kernel-programming.md)一致，内核报错后保留首错，停止发布该任务的完成信号。AICPU 中止尚未就绪的 Graph，唤醒等待其 `cluster_ready` 的核。
+- 如果其他核已进入 HWTS 硬件屏障或 HSCB WaitSpr 等待，软件中止信号无法直接唤醒它们，可能需要设备超时或平台恢复。在确认各核退出前，运行时保留相关资源，避免过早复用。

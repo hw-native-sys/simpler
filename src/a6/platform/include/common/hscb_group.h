@@ -14,16 +14,15 @@
 
 namespace simpler::hscb {
 
-// dav_9201 GroupSync reserves a distinct notification range per ACSQ.
-// Calendar allocation budget per queue. Only the groups used by this launch are reset.
-inline constexpr uint32_t GROUP_COUNT = 32;
+// dav_9201 GroupSync assigns each ACSQ a contiguous range of notification IDs.
 inline constexpr uint32_t QUEUE_COUNT = 128;
 inline constexpr uint64_t NOTIFY_BASE = 77824;
 inline constexpr uint64_t QUEUE_STRIDE = 160;
+// Calendar can use the full range. Group QUEUE_STRIDE would alias the next ACSQ.
+inline constexpr uint32_t GROUP_COUNT = QUEUE_STRIDE;
 inline constexpr uint64_t CLEAR = 1ULL << 22;
 inline constexpr uint64_t SCB0 = 8ULL << 17;
-static_assert(GROUP_COUNT <= QUEUE_STRIDE);
-static_assert(NOTIFY_BASE + (QUEUE_COUNT - 1) * QUEUE_STRIDE + GROUP_COUNT <= (1ULL << 17));
+static_assert(NOTIFY_BASE + QUEUE_COUNT * QUEUE_STRIDE <= (1ULL << 17));
 
 #if defined(__CCE_AICORE__)
 __aicore__

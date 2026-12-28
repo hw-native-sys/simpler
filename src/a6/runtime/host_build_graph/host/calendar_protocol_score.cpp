@@ -11,6 +11,8 @@
 
 #include "calendar_protocol_score.h"
 
+#include <algorithm>
+
 #include "calendar_phases.h"
 #include "calendar_template.h"
 
@@ -34,6 +36,9 @@ bool evaluate_calendar_protocol(
         prepared = &fallback;
     }
     const auto &layout = prepared->layout;
+    const bool plain_run = std::none_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+        return task.timing_slot != TASK_TIMING_SLOT_NONE;
+    });
 
     std::vector<CalendarRowProtocol> rows(plan.rows.size());
     const uint32_t workers = clusters * calendar_detail::lane_count;
@@ -62,6 +67,12 @@ bool evaluate_calendar_protocol(
                 }
             }
             protocol.exit_barrier = (row.flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0;
+            if (protocol.exit_barrier && plain_run && layout.plain_workers[worker] && i + 1 < end) {
+                const auto tag = (packed >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK;
+                const auto next = prepared->row(i + 1);
+                protocol.late_exit_acquire = calendar_decode_barrier(tag, cube, false) == CalendarBarrierKind::Mix &&
+                                             calendar_can_delay_mix_wait(next.flags, next.wait_count);
+            }
         }
     }
     const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};

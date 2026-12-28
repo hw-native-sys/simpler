@@ -297,6 +297,7 @@ bool assemble_range_calendar(
     uint32_t shared_bindings = 0;
     uint32_t shared_replica_stride = 0;
     if (has_graph) {
+        std::vector<CalendarBarrierKind> barriers;
         for (uint32_t p = 0; p < inputs.size(); ++p) {
             const auto &input = inputs[p];
             if (input.phase == nullptr || input.plan == nullptr) return false;
@@ -322,6 +323,10 @@ bool assemble_range_calendar(
                 layout = &entry->second;
                 rows_offset = layout->rows_offset;
             }
+            // A cached template can occur several times. Include every invocation in execution order.
+            const auto &schedule = layout->barrier_schedule;
+            if (schedule.size() > UINT32_MAX - barriers.size()) return false;
+            barriers.insert(barriers.end(), schedule.begin(), schedule.end());
             phase_templates[p] = layout;
             phase_rows_offsets[p] = rows_offset;
             const size_t lines = (size_t{layout->binding_count} + 1) / 2;
@@ -332,6 +337,11 @@ bool assemble_range_calendar(
                     UINT32_MAX / sizeof(CalendarDispatchLine) / CALENDAR_DISPATCH_REPLICAS - reserved_lines)
                 return false;
             total_binding_lines += reserved_lines;
+        }
+        if (!barriers.empty()) {
+            image.barrier_kinds_offset = image.append_table(barriers);
+            if (image.barrier_kinds_offset == 0) return false;
+            image.barrier_count = static_cast<uint32_t>(barriers.size());
         }
         shared_bindings =
             image.allocate<CalendarDispatchLine>(static_cast<size_t>(total_binding_lines) * CALENDAR_DISPATCH_REPLICAS);
@@ -383,9 +393,8 @@ bool assemble_range_calendar(
         }
         const auto &tmpl = *layout;
         const auto &waits = tmpl.barrier_waits;
-        if (!tmpl.barrier_schedule.empty()) {
-            // A synchronous A6 submission contains one ordinary phase.
-            if (has_graph || tmpl.barrier_schedule.size() > UINT32_MAX) return false;
+        if (!has_graph && !tmpl.barrier_schedule.empty()) {
+            if (tmpl.barrier_schedule.size() > UINT32_MAX) return false;
             image.barrier_kinds_offset = image.append_table(tmpl.barrier_schedule);
             if (image.barrier_kinds_offset == 0) return false;
             image.barrier_count = static_cast<uint32_t>(tmpl.barrier_schedule.size());
@@ -628,11 +637,10 @@ bool assemble_range_calendar(
     const uint64_t slots = uint64_t{image.completion.slot_count} + has_graph;
     if (slots > UINT32_MAX) return false;
     const uint32_t notify_slots = image.allocate<uint64_t>(slots);
-    const uint32_t arrivals = image.allocate<uint64_t>(boundary_count);
     const uint32_t boundary_graphs_offset = boundary_count != 0 ? image.append_table(boundary_graphs) : 0;
     const uint32_t graph_order_offset = has_graph ? image.append_table(graph_order) : 0;
     if (worker_offset == 0 || ranges_offset == 0 || lane_table == 0 || (sampled && sample_indexes == 0) ||
-        (slots != 0 && notify_slots == 0) || (boundary_count != 0 && (arrivals == 0 || boundary_graphs_offset == 0)) ||
+        (slots != 0 && notify_slots == 0) || (boundary_count != 0 && boundary_graphs_offset == 0) ||
         (has_graph && graph_order_offset == 0))
         return false;
     CalendarRangeHeader header{
@@ -650,7 +658,6 @@ bool assemble_range_calendar(
     };
     header.lanes_offset = lane_table;
     header.boundary_count = boundary_count;
-    header.boundary_arrivals_offset = arrivals;
     header.boundary_graphs_offset = boundary_graphs_offset;
     header.graph_order_offset = graph_order_offset;
     header.initial_graph_invocation = initial_graph_invocation;

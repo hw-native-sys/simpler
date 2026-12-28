@@ -30,7 +30,7 @@ struct CalendarPhase {
 
     // Ordinary phases carry outer task IDs; Graph phases carry body task IDs.
     int32_t invocation{-1};
-    bool allow_cross_group_handoffs{false};
+    bool allow_cross_group_handoffs{true};
     // Every phase in a calendar containing a Graph ends at a rendezvous,
     // including ordinary work on either side of the invocation.
     bool phase_exit_sync{false};
@@ -118,6 +118,7 @@ make_graph_body_task_input(const HostBodyTask &src, uint8_t core_type, TaskPlace
     task.subtask_count = subtasks;
     task.sync_start = src.sync_start;
     task.has_predicate = src.has_predicate;
+    task.barrier_resources_available = true;
     task.may_defer = src.may_defer;
     task.phase_anchor = src.phase_anchor;
     task.active_mask = src.active_mask;
@@ -421,9 +422,11 @@ inline bool plan_calendar_phases_impl(
 
     size_t phase_cursor = 0;
     const auto next_phase = [&]() -> CalendarPhase & {
-        if (phase_cursor < out->size()) return (*out)[phase_cursor++];
-        ++phase_cursor;
-        return out->emplace_back();
+        if (phase_cursor == out->size()) out->emplace_back();
+        auto &phase = (*out)[phase_cursor++];
+        // Reused phases must have the same handoff policy as newly planned phases.
+        phase.allow_cross_group_handoffs = true;
+        return phase;
     };
     const auto emit_ordinary = [&](const std::vector<uint32_t> &ids, bool phase_exit_sync) -> bool {
         if (ids.empty()) return true;
