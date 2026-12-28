@@ -208,6 +208,41 @@ int main() {
         const auto &right = calendar.rows[i + 2];
         if (left.task != i || right.task != i || left.tick != right.tick || left.block == right.block) return 1;
     }
+    // The two writes serialize on Core 0. The first reader need not wait for the second
+    // write, and a third Block has no input. A control successor must still join all three.
+    std::vector<wse::CalendarTask> fanout{{{0, 0}, {}}, {{1, 2, 3}, {}}, {{4}, {1}}};
+    const std::vector<WseTensorNotify> outputs{{0, 0, 0, {1, 0}, 512}, {0, 1, 0, {2, 0}, 512}};
+    const std::vector<WseTensorWait> inputs{{1, 0, 0}, {1, 1, 1}};
+    auto check_ticks = [&](std::array<uint32_t, 6> ticks) {
+        if (!wse::build_core_calendar(fanout, 5, calendar, outputs, inputs) || calendar.rows.size() != ticks.size())
+            return false;
+        for (size_t i = 0; i < ticks.size(); ++i)
+            if (calendar.rows[i].tick != ticks[i]) return false;
+        return true;
+    };
+    if (!check_ticks({0, 1, 1, 2, 0, 3})) return 1;
+    fanout[1].waits = {0};
+    if (!check_ticks({0, 1, 2, 2, 2, 3})) return 1;
+    if (wse::build_core_calendar(fanout, 5, calendar, outputs, {{1, 3, 0}})) return 1;
+
+    // A completion successor cannot take the Core needed by its predecessor's barrier peer.
+    // Task 1 writes two slices on Core 2. Task 4 needs both its own slice and Task 2's completion.
+    std::vector<wse::CalendarTask> barrier{{{0}, {}}, {{2, 2}, {}}, {{1}, {}}, {{0}, {}}, {{0, 0}, {2}}};
+    barrier[2].uses_group = barrier[3].uses_group = true;
+    const std::vector<WseTensorNotify> slices{{1, 0, 0, {0, 0}, 512}, {1, 1, 0, {0, 1}, 512}};
+    const std::vector<WseTensorWait> reads{{4, 0, 0}, {4, 1, 1}};
+    if (!wse::build_core_calendar(barrier, 3, calendar, slices, reads, {{2, 3}})) return 1;
+    if (calendar.indices[1] != 4 || calendar.rows[1].task != 3 || calendar.rows[2].task != 4 ||
+        calendar.rows[2].block != 0)
+        return 1;
+
+    // A Group member can publish its output before the barrier. Its reader
+    // must still run between that member and the peer waiting for the reader.
+    std::vector<wse::CalendarTask> handoff{{{0}, {}}, {{1}, {}}, {{2}, {1}}};
+    handoff[0].uses_group = handoff[2].uses_group = true;
+    if (!wse::build_core_calendar(handoff, 3, calendar, {outputs[0]}, {inputs[0]}, {{0, 2}})) return 1;
+    if (calendar.rows[0].tick >= calendar.rows[1].tick || calendar.rows[1].tick >= calendar.rows[2].tick) return 1;
+
     // A control has no row, but its successor must inherit the producer's finish tick.
     const std::vector<wse::CalendarTask> chain{{{0}, {}}, {{}, {0}}, {{1}, {1}}};
     const std::vector<std::vector<WseBlockPlan>> blocks{{{0, 1, {0}}}, {}, {{1, 1, {0}}}};

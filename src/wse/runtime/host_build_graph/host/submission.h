@@ -36,6 +36,7 @@ struct WseKernelLaunch {
     std::vector<wse::CollectiveMember> collective_peers;
 };
 struct WseLaunchRecords {
+    uint32_t device_id{};
     std::vector<WsePoolPlan> pools;
     std::vector<WseStoragePlan> storage;
     std::vector<WseTensorNotify> notifications;
@@ -53,11 +54,11 @@ struct WseLaunchState {
     ) :
         global_windows(windows),
         sync_windows(sync),
-        device_id(device),
-        sram(local_windows, device, boundary, accepted, pool_count) {}
+        sram(local_windows, device, boundary, accepted, pool_count) {
+        launches.device_id = device;
+    }
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
     const std::vector<wse::KernelSyncWindow> &sync_windows;
-    uint32_t device_id;
     std::mutex launches_mutex;
     WseLaunchRecords launches;
     wse::AutoSram sram;

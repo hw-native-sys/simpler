@@ -350,6 +350,26 @@ only for the right counter. The Host rejects overlapping outputs and
 reads with uncovered bytes. It never substitutes writer completion for
 a missing notification.
 
+With `WseLaunchSpec::block_args`, each ordinary Block waits only for
+deliveries intersecting its own inputs. Blocks on different Cores can
+start independently. Blocks on one Core check their own inputs and run in
+calendar order, even when they use different PEs. If Block 0
+reads the right half above and Block 1 reads all of `x`, the right write
+alone can release Block 0. Repeated uses of one delivery count once per
+Block. A shared argument list or `set_require_sync_start(true)` gives
+all Blocks the same set of input waits. An explicit task dependency or
+an ordinary input still gates the entire task.
+
+For a launch with explicit Groups, the Host orders the required writer rows
+before the first Block of the launch. In graphs with Tensor waits, a Group
+round can span several Tasks. The Host matches the nth placement of each
+local member and schedules external prerequisites ahead of the participants.
+A Task waiting for a member's completion is scheduled after all local
+participants in that round so it cannot block a peer at the head of a
+Core queue. A Tensor reader can still consume data published before the
+barrier. These calendar constraints add no runtime completion waits and
+do not require a synchronized start.
+
 Each output view has one producing Block. Its final writes must cover
 each byte of the view exactly once. Use the helper for every such write
 and exclude intermediate operations. A total byte count
@@ -653,6 +673,14 @@ Tensor and scalar descriptors reside with the Core that executes it. When
 `block_args` is empty, the invocation arguments are relocated once per Task
 and Core and shared read-only by its Blocks. Explicit per-Block descriptors
 remain independent. Task records reference predecessor completion signals.
+
+The 72-byte Block row references its data-driven conditions in the Core's
+`dependencies` section. Within one Task and Core, Blocks with the same
+set of notifications share a read-only condition array even when their
+input order or output views differ. Only the lookup key is sorted. The
+first Block determines the runtime check order, and each calendar row retains
+its original input order. Each distinct set costs 16 bytes per condition in
+64-bit WSEsim. These arrays count against the Runtime reserve.
 
 Core executors publish one contribution per retired Block to the task's
 completion word in the chip-shared runtime sync range when one is allocated.

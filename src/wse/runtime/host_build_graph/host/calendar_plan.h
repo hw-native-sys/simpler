@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <map>
 #include <queue>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -27,7 +28,11 @@ struct CalendarTask {
     std::vector<uint32_t> waits;
     bool sync_start{false};
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
+    bool uses_group{false};
 };
+
+// Each list contains the distinct local Tasks in one Group use, in submission order.
+using CalendarGroupUses = std::vector<std::vector<uint32_t>>;
 
 struct CoreCalendar {
     std::vector<uint32_t> indices;
@@ -85,19 +90,102 @@ struct CalendarCore {
     }
 };
 
+struct BlockState {
+    std::vector<std::pair<uint32_t, uint32_t>> readers;
+    uint32_t pending{0}, data_ready{0};
+};
+
 struct TaskState {
     std::vector<uint32_t> successors;
+    std::vector<BlockState> bindings;  // Only tasks participating in Block-specific Tensor edges.
     uint32_t pending_waits{0}, pending_blocks{0};
     uint32_t data_ready{0}, finish{0}, priority{0};
 };
+
+// A member may publish data before its barrier. Never move a dependent
+// writer (possibly through intermediate Tasks) ahead of that member.
+inline bool reaches(const std::vector<TaskState> &states, uint32_t member, uint32_t producer) {
+    std::vector<uint32_t> pending{member};
+    std::set<uint32_t> seen;
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        if (id == producer) return true;
+        // A barrier peer can have a higher Task ID than the successor it protects.
+        if (!seen.insert(id).second) continue;
+        const auto &state = states[id];
+        pending.insert(pending.end(), state.successors.begin(), state.successors.end());
+        for (const auto &block : state.bindings)
+            for (const auto &reader : block.readers)
+                pending.push_back(reader.first);
+    }
+    return false;
+}
+
+// Keep a barrier round between its prerequisites and completion successors.
+// Only the calendar changes. Runtime predecessors still belong to each Task.
+inline bool order_group_tasks(
+    const std::vector<CalendarTask> &tasks, std::vector<TaskState> &states, const CalendarGroupUses &uses
+) {
+    std::map<uint32_t, std::vector<const CalendarGroupUses::value_type *>> memberships;
+    for (const auto &use : uses)
+        for (auto task : use) {
+            if (task >= states.size()) return false;
+            memberships[task].push_back(&use);
+        }
+
+    // A reader waiting for a member to finish must not occupy a Core needed by a peer.
+    // Use only real completion waits here: a Tensor may be published before the barrier.
+    for (uint32_t reader = 0; reader < tasks.size(); ++reader) {
+        const auto &waits = tasks[reader].waits;
+        std::set<uint32_t> peers;
+        for (auto producer : waits) {
+            const auto groups = memberships.find(producer);
+            if (groups == memberships.end()) continue;
+            for (const auto *use : groups->second)
+                peers.insert(use->begin(), use->end());
+        }
+        if (peers.empty()) continue;
+        for (auto producer : waits)
+            peers.erase(producer);
+        for (auto peer : peers) {
+            if (states[reader].pending_waits == UINT32_MAX) return false;
+            states[peer].successors.push_back(reader);
+            ++states[reader].pending_waits;
+        }
+    }
+
+    // Order external prerequisites before members of the same round.
+    for (uint32_t producer = 0; producer < states.size(); ++producer) {
+        auto &successors = states[producer].successors;
+        std::set<uint32_t> extra;
+        for (auto reader : successors) {
+            const auto groups = memberships.find(reader);
+            if (groups == memberships.end()) continue;
+            for (const auto *use : groups->second)
+                if (!std::binary_search(use->begin(), use->end(), producer)) extra.insert(use->begin(), use->end());
+        }
+        if (extra.empty()) continue;
+        for (auto reader : successors)
+            extra.erase(reader);
+        for (auto member : extra) {
+            if (member >= states.size() || states[member].pending_waits == UINT32_MAX) return false;
+            if (reaches(states, member, producer)) continue;
+            successors.push_back(member);
+            ++states[member].pending_waits;
+        }
+    }
+    return true;
+}
 }  // namespace calendar_detail
 
 // Select the earliest runnable Block across Core calendars, breaking ties by
 // the longest remaining dependency path. One unit occupies its assigned Core
-// for the entire Block. A successor's data is ready after the final Block.
+// for the entire Block. Completion dependencies still join every Block of a task.
 inline bool build_core_calendar(
     const std::vector<CalendarTask> &tasks, uint32_t core_count, CoreCalendar &out,
-    const std::vector<WseTensorNotify> &notifications = {}, const std::vector<WseTensorWait> &tensor_waits = {}
+    const std::vector<WseTensorNotify> &notifications = {}, const std::vector<WseTensorWait> &tensor_waits = {},
+    const CalendarGroupUses &uses = {}
 ) {
     using namespace calendar_detail;
     if (!core_count || core_count > MAX_CORE_COUNT || tasks.size() > INT32_MAX) return false;
@@ -129,17 +217,38 @@ inline bool build_core_calendar(
     // arrival does not prove completion for Group or storage reuse.
     for (const auto &wait : tensor_waits) {
         if (wait.notify_index >= notifications.size() || wait.consumer >= states.size()) return false;
-        const auto writer = notifications[wait.notify_index].producer;
-        if (writer >= wait.consumer || states[wait.consumer].pending_waits == UINT32_MAX) return false;
-        states[writer].successors.push_back(wait.consumer);
-        ++states[wait.consumer].pending_waits;
+        const auto &writer = notifications[wait.notify_index];
+        if (writer.producer >= wait.consumer || writer.block >= tasks[writer.producer].block_cores.size()) return false;
+        auto &source = states[writer.producer];
+        auto &reader = states[wait.consumer];
+        const bool shared = wait.block == WseTensorWait::ALL_BLOCKS;
+        if (!shared && (wait.block >= reader.pending_blocks || tasks[wait.consumer].sync_start)) return false;
+        // A Group member can hold its Core at a barrier, blocking a later writer needed by a peer.
+        // Order the writers before the entire launch here. Runtime waits remain Block-specific.
+        if (shared || tasks[wait.consumer].uses_group) {
+            if (!reader.pending_blocks || reader.pending_waits == UINT32_MAX) return false;
+            source.successors.push_back(wait.consumer);
+            ++reader.pending_waits;
+        } else {
+            if (source.bindings.empty()) source.bindings.resize(source.pending_blocks);
+            if (reader.bindings.empty()) reader.bindings.resize(reader.pending_blocks);
+            auto &pending = reader.bindings[wait.block].pending;
+            if (pending == UINT32_MAX) return false;
+            ++pending;
+            source.bindings[writer.block].readers.emplace_back(wait.consumer, wait.block);
+        }
     }
     for (size_t id = tasks.size(); id-- > 0;) {
         uint32_t tail = 0;
         for (uint32_t successor : states[id].successors)
             tail = std::max(tail, states[successor].priority);
+        for (const auto &block : states[id].bindings)
+            for (const auto &reader : block.readers)
+                tail = std::max(tail, states[reader.first].priority);
         states[id].priority += tail;
     }
+
+    if (!uses.empty() && !order_group_tasks(tasks, states, uses)) return false;
 
     std::vector<CalendarCore> cores(core_count);
     // Equal Core sets have the same resource availability, regardless of Block ID order.
@@ -154,6 +263,17 @@ inline bool build_core_calendar(
             state.data_ready = std::max(state.data_ready, states[id].finish);
             if (--state.pending_waits == 0) ready.push(successor);
         }
+    };
+
+    auto enqueue_block = [&](uint32_t id, uint32_t block) {
+        const auto &state = states[id];
+        uint32_t tick = state.data_ready;
+        if (!state.bindings.empty()) {
+            const auto &binding = state.bindings[block];
+            if (binding.pending) return;
+            tick = std::max(tick, binding.data_ready);
+        }
+        cores[tasks[id].block_cores[block]].ordinary.future.push({id, block, tick, state.priority});
     };
 
     uint32_t scheduled = 0;
@@ -174,7 +294,7 @@ inline bool build_core_calendar(
                 sync_queues[std::move(core_set)].future.push({id, 0, state.data_ready, state.priority});
             } else {
                 for (uint32_t block = 0; block < placements.size(); ++block)
-                    cores[placements[block]].ordinary.future.push({id, block, state.data_ready, state.priority});
+                    enqueue_block(id, block);
             }
         }
         if (scheduled == row_count) break;
@@ -214,6 +334,17 @@ inline bool build_core_calendar(
             cores[placements[chosen.block]].append(chosen.task, chosen.block, tick);
         }
         auto &state = states[chosen.task];
+        // Visit Tensor edges before releasing the whole task. A reader waiting for both
+        // this Block and the task completion will then be enqueued only by the latter.
+        if (!state.bindings.empty()) {
+            for (uint32_t i = 0; i < placed; ++i) {
+                for (auto [reader, block] : state.bindings[chosen.block + i].readers) {
+                    auto &target = states[reader].bindings[block];
+                    target.data_ready = std::max(target.data_ready, tick + 1);
+                    if (--target.pending == 0 && !states[reader].pending_waits) enqueue_block(reader, block);
+                }
+            }
+        }
         state.finish = std::max(state.finish, tick + 1);
         state.pending_blocks -= placed;
         if (!state.pending_blocks) release_successors(chosen.task);
