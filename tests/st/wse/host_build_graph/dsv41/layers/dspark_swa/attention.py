@@ -85,7 +85,18 @@ def _legacy_tail(batch, front, params, visible, placement):
     return attention, mixed
 
 
-def prepare(batch, x, pre_mix, c, n, params, *, rows, placement=None):
+def prepare_tables(batch, cores):
+    """Keep the two sets of eight window indices separate from the writable KV replicas."""
+    tables = mla.deployment.delivery_storage(batch, cores)
+    owners = tuple(tables["query"])
+    memory = batch.worker.device_memory()
+    slots = memory.alloc_local(owners, shape=(16,), dtype=DataType.UINT32)
+    batch.callback(memory.free_local, slots)
+    tables["slots"] = dict(zip(owners, slots, strict=True))
+    return tables
+
+
+def prepare(batch, x, pre_mix, c, n, params, *, rows, placement=None, tables=None):
     """Bind the current layer's cache once. Both branches reference the same 80 windows."""
     n = valid_length(n)
     cores = placement_override(placement) or DEFAULT_CORE_IDS
@@ -103,19 +114,26 @@ def prepare(batch, x, pre_mix, c, n, params, *, rows, placement=None):
         or np.any(slots >= 256)
     ):
         raise ValueError("Draft requires 23 distinct physical window slots")
+    if tables is None:
+        tables = prepare_tables(batch, cores)
     physical = np.concatenate((slots[: 8 + n], slots[16:]))
     visible = sparse.draft_visibility(rows.visible, physical)
 
     def projection(positions):
         return dict(params["qkv"], rotation=params["rotation"][np.maximum(positions, 0)])
 
-    def cache(positions):
+    def cache(positions, offset):
         return dict(
-            gamma=params["kv_gamma"], window=params["initial"], slots=physical[np.maximum(positions, 0)].astype("<u4")
+            gamma=params["kv_gamma"],
+            window=params["initial"],
+            slots=physical[np.maximum(positions, 0)].astype("<u4"),
+            slot_storage={core: address + offset for core, address in tables["slots"].items()},
         )
 
-    history = mla.prepare_context_kv(batch, projection(rows.history), cache(rows.history), valid_rows=n, core_ids=cores)
-    current = cache(rows.query)
+    history = mla.prepare_context_kv(
+        batch, projection(rows.history), cache(rows.history, 0), valid_rows=n, core_ids=cores
+    )
+    current = cache(rows.query, 32)
     current["shared_window"] = history["cache"]["outputs"]["window"]
     incoming = tuple(dict(endpoints=tuple(field), completion=None) for field in (x, pre_mix))
     inputs = dict(
@@ -123,6 +141,7 @@ def prepare(batch, x, pre_mix, c, n, params, *, rows, placement=None):
         resident_batch=batch,
         qkv=projection(rows.query),
         cache=current,
+        delivery_tables=tables,
         valid_rows=7,
     )
     front = mla.prepare(
@@ -173,7 +192,25 @@ def collect(worker, binding, *, diagnostics=False):
     return output
 
 
-def generate(binding, folder, index):
+def _static_scalars(name, record):
+    scalars = record["scalars"]
+    # The last window-cache scalar is supplied by the outer entry at run time.
+    return scalars[:-1] if name == "history_cache" else scalars
+
+
+def layout_signature(binding):
+    """Compare the stationary legacy operands without retaining the retired batch."""
+    return (
+        tuple((item.core, item.offset, item.nbytes) for item in binding["history"]["workspace"]),
+        tuple(
+            (name, record["tensors"], _static_scalars(name, record))
+            for stage in ("history", "front")
+            for name, record in binding[stage]["bindings"].records.items()
+        ),
+    )
+
+
+def generate(binding, folder, index, *, regions=None):
     """Emit the adapter for the legacy operators' immutable, preflighted views."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -182,15 +219,33 @@ def generate(binding, folder, index):
     includes = []
     decode = []
     captures = []
+
+    def rebase(key, record):
+        fields = []
+        for tensor in record["tensors"]:
+            core = binding["cores"][tensor["window"]]
+            slot, offset = regions(core, tensor["offset"])
+            fields.append(dict(tensor, window=slot, offset=offset))
+        return dict(tensors=fields, scalars=_static_scalars(key, record))
+
     for stage in ("history", "front"):
         abi = binding[stage]["bindings"]
-        header = abi.generate(folder, namespace=prefix)
+        header = abi.generate(folder, namespace=prefix, bind_record=rebase if regions is not None else None)
         includes.append(f'#include "{header.relative_to(folder)}"')
         for key in abi.records:
             decode.append(f"auto {key}={name}::{key}(root);")
+            if key == "history_cache" and regions is not None:
+                decode.append("history_cache->value.add_scalar(n);")
             captures.append(f"{key}=std::move({key})")
     workspace = binding["history"]["workspace"]
-    starts = ",".join(str(item.offset) for item in workspace)
+    locations = (
+        [regions(item.core, item.offset, item.nbytes) for item in workspace]
+        if regions is not None
+        else [(interleaved_owner(r), item.offset) for r, item in enumerate(workspace)]
+    )
+    slots = ",".join(str(slot) for slot, _ in locations)
+    starts = ",".join(str(offset) for _, offset in locations)
+    length_arg = ", unsigned n" if regions is not None else ""
     cores = ",".join(str(item.core) for item in workspace)
     size = workspace[0].nbytes
     path = folder / f"attention{index}.h"
@@ -199,22 +254,24 @@ def generate(binding, folder, index):
 {chr(10).join(includes)}
 namespace dsv41::dspark_swa {{
 inline auto preflight{index}(const ChipTaskArgs &root,const Activations &x,
-    const Activations &pre_mix,const Activations &c){{
+    const Activations &pre_mix,const Activations &c,
+    const Activations &post_z,const Activations &xffn,const Activations &ffn_coeff{length_arg}){{
     {chr(10).join(decode)}
+    constexpr std::array<unsigned,120> slots={{{slots}}};
     constexpr std::array<unsigned,120> offsets={{{starts}}};
     constexpr std::array<unsigned,120> placement={{{cores}}};
     std::array<Tensor,120> workspace;
     for (unsigned r=0;r<120;++r)
-        workspace[r]=root.tensor(interleaved_owner(r)).ref().slice(0,offsets[r],offsets[r]+{size});
+        workspace[r]=root.tensor(slots[r]).ref().slice(0,offsets[r],offsets[r]+{size});
     const auto output=hidden_outputs(history_qkv->value);
     validate_activations(x,pre_mix,c,placement);
     mla_prolog::preflight_context(c,output,workspace,placement);
     window_cache::prepare_exchange(history_cache->value);
     window_cache::prepare_exchange(cache->value);
-    return [root_ptr=&root,x,pre_mix,c,workspace,output,placement,{",".join(captures)}]
+    return [x,pre_mix,c,post_z,xffn,ffn_coeff,workspace,output,placement,{",".join(captures)}]
         (orchestration::Composition &legacy) {{
         mla_prolog::deliver_context(c,output,workspace,placement);
-        legacy_attention(legacy,*root_ptr,x,pre_mix,history_qkv->value,history_cache->value,
+        legacy_attention(legacy,x,pre_mix,post_z,xffn,ffn_coeff,history_qkv->value,history_cache->value,
             {{hc->value,qa->value,qkv->value,cache->value,hidden->value,qr->value,query->value}},
             swa->value,packets->value,wo->value,ffn->value);
     }};
@@ -230,7 +287,12 @@ def build(binding, x, pre_mix, c, *, kernels, build_dir):
     generate(binding, root, 0)
     memory = binding["front"]["worker"].device_memory()
     lines = ["namespace dsv41::dspark_swa {"]
-    for name, endpoints in (("x", x), ("pre_mix", pre_mix), ("c", c)):
+    for name, endpoints in (
+        ("x", x),
+        ("pre_mix", pre_mix),
+        ("c", c),
+        *((key, binding[key]) for key in ("post_z", "xffn", "ffn_coeff")),
+    ):
         size = endpoints[0].nbytes
         offsets = ",".join(str(ep.address.base - memory.get_base_addr(coreid=ep.core).base) for ep in endpoints)
         lines.extend(

@@ -46,21 +46,22 @@ inline void validate_activations(
 
 // The original MLA and WO operators still use explicit completion for their indirect SRAM readers.
 inline void legacy_attention(
-    orchestration::Composition &graph, const ChipTaskArgs &root, const Activations &x, const Activations &pre_mix,
-    const ChipTaskArgs &history_qkv, const ChipTaskArgs &history_cache, const mla_prolog::Arguments &front,
-    const ChipTaskArgs &swa, const ChipTaskArgs &packets, const ChipTaskArgs &wo, const ChipTaskArgs &ffn
+    orchestration::Composition &graph, const Activations &x, const Activations &pre_mix, const Activations &post_z,
+    const Activations &xffn, const Activations &ffn_coeff, const ChipTaskArgs &history_qkv,
+    const ChipTaskArgs &history_cache, const mla_prolog::Arguments &front, const ChipTaskArgs &swa,
+    const ChipTaskArgs &packets, const ChipTaskArgs &wo, const ChipTaskArgs &ffn
 ) {
     const auto kv = graph.call(history_qkv, window_qkv::deploy_context_kv);
     const auto computed = graph.call(history_cache, window_cache::deploy_compute, kv);
-    const auto written = graph.call(history_cache, window_cache::deploy_replicas, computed);
-    const auto [ready, query] = mla_prolog::deploy(graph, front, written, &x, &pre_mix);
+    const auto written = graph.call(history_cache, window_cache::submit_replicas, computed);
+    const auto [ready, query] = mla_prolog::deploy(graph, front, written, &x, &pre_mix, window_cache::submit_replicas);
     const auto attended = graph.call(swa, sparse_attn::deploy_with_query, ready, query);
     const auto packed = graph.call(packets, wo_input::deploy, attended);
     const auto projected = graph.call(wo, wo_projection::deploy, packed);
     graph.call(
         ffn,
-        [&root](const ChipTaskArgs &args) {
-            hc_ffn::deploy_results(args, &root);
+        [&](const ChipTaskArgs &args) {
+            hc_ffn::deploy_results(args, post_z, xffn, ffn_coeff);
         },
         projected
     );

@@ -21,7 +21,9 @@ namespace dsv41::hc_ffn {
 #include "layout.h"
 inline constexpr unsigned Owners = 80, Tensors = 5 * Owners;
 
-inline void deploy_results(const ChipTaskArgs &args, const ChipTaskArgs *root) {
+using Shards = std::array<Tensor, Owners>;
+inline void
+deploy_results(const ChipTaskArgs &args, const Shards &post_z, const Shards &xffn, const Shards &ffn_coeff) {
     if (args.tensor_count() != Tensors || args.scalar_count() != 1 + Owners)
         throw std::invalid_argument("invalid HC FFN arguments");
     const auto device = rt_wse_device_id(), id = args.scalar<unsigned>(0);
@@ -68,13 +70,15 @@ inline void deploy_results(const ChipTaskArgs &args, const ChipTaskArgs *root) {
         const auto io = v[0];
         v[0] = io.slice(0, 0, layout::Z);
         constexpr unsigned offsets[] = {layout::Z, layout::NORM, layout::FFN_COEFF};
+        v[5] = post_z[rank];
+        v[6] = xffn[rank];
+        v[7] = ffn_coeff[rank];
         for (unsigned field = 0; field < 3; ++field) {
-            const auto &base = root ? root->tensor(interleaved_owner(rank)).ref() : io;
-            const auto start = io.buffer.addr + io.start_offset + offsets[field] - base.buffer.addr - base.start_offset;
-            if (start > base.nbytes() || layout::ACTIVATION_BYTES[field] > base.nbytes() - start)
-                throw std::invalid_argument("HC output outside SRAM");
-            v[5 + field] = base.slice(0, start, start + layout::ACTIVATION_BYTES[field]);
-            v[5 + field].manual_dep = !root;
+            const auto &output = v[5 + field];
+            if (!output.is_contiguous || output.dtype != DataType::UINT8 ||
+                output.nbytes() != layout::ACTIVATION_BYTES[field] ||
+                output.buffer.addr + output.start_offset != io.buffer.addr + io.start_offset + offsets[field])
+                throw std::invalid_argument("HC output differs from the activation view");
         }
         block.add_input(v[0]);
         block.add_inout(v[1]);
@@ -95,5 +99,18 @@ inline void deploy_results(const ChipTaskArgs &args, const ChipTaskArgs *root) {
     orchestration::submit(234, invocation, launch);
 }
 
-inline void deploy(const ChipTaskArgs &args) { deploy_results(args, nullptr); }
+inline void deploy(const ChipTaskArgs &args) {
+    if (args.tensor_count() != Tensors) throw std::invalid_argument("invalid HC FFN tensors");
+    Shards post_z, xffn, ffn_coeff;
+    for (unsigned rank = 0; rank < Owners; ++rank) {
+        const auto &io = args.tensor(rank).ref();
+        if (io.nbytes() != layout::IO_BYTES || io.dtype != DataType::UINT8 || !io.is_contiguous)
+            throw std::invalid_argument("invalid HC FFN storage");
+        post_z[rank] = io.slice(0, layout::Z, layout::FFN_COEFF);
+        xffn[rank] = io.slice(0, layout::NORM, layout::IO_BYTES);
+        ffn_coeff[rank] = io.slice(0, layout::FFN_COEFF, layout::NORM);
+        post_z[rank].manual_dep = xffn[rank].manual_dep = ffn_coeff[rank].manual_dep = true;
+    }
+    deploy_results(args, post_z, xffn, ffn_coeff);
+}
 }  // namespace dsv41::hc_ffn

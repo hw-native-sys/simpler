@@ -129,6 +129,22 @@ def _bind_root(result):
     result["bindings"] = native
 
 
+def delivery_storage(batch, core_ids):
+    """Reserve the read-only peer tables for a standard MLA placement."""
+    memory = batch.worker.device_memory()
+    tables = {}
+    for name, owners, width in (
+        ("hidden", range(20, 30), 2),
+        ("qr", range(16), 80),
+        ("query", [i for i in range(30) if i % 3 != 2], 32),
+    ):
+        cores = tuple(core_ids[region_owner(shard, i)] for shard in range(4) for i in owners)
+        addresses = memory.alloc_local(cores, shape=(40 * width,), dtype=DataType.UINT8)
+        batch.callback(memory.free_local, addresses)
+        tables[name] = dict(zip(cores, addresses, strict=True))
+    return tables
+
+
 def prepare(
     batch,
     inputs,
@@ -228,11 +244,15 @@ def prepare(
                 views[shard][core] = target
         compact.update(windows=tuple({k: v.tensor for k, v in row.items()} for row in views), operands=views)
     delivery = {}
+    delivery_tables = inputs.get("delivery_tables")
 
     def gather(name, rows, sources, targets, width, starts):
         nbytes = 40 * width
-        addresses, release = allocate(rows, nbytes)
-        cleanup.callback(release.pop_all().close)
+        if delivery_tables is None:
+            addresses, release = allocate(rows, nbytes)
+            cleanup.callback(release.pop_all().close)
+        else:
+            addresses = tuple(tuple(delivery_tables[name][core] for core in row) for row in rows)
         tables = []
         groups = {}
         for rank, first in enumerate(starts):

@@ -72,8 +72,40 @@ def build(*, build_dir):
     )
 
 
-def prepare(batch, post_z, xffn, ffn_coeff, *, inputs, placement=None):
-    """Bind resident HC outputs, public weight shards, and separate Gate/FFN workspace budgets."""
+def _bind_shards(batch, binding, root):
+    worker = batch.worker
+    device = device_id(worker)
+    memory = worker.device_memory()
+    cores = binding["cores"]
+
+    # Adjacent public operands share one standalone Root argument. Each block receives
+    # its exact slice, also used directly when this segment is part of a larger graph.
+    def bind(names, sizes, role, payload=None):
+        parts = []
+        for first, last in ((0, 24), (24, 60), (60, SHARDS)):
+            lengths = sizes(first) if callable(sizes) else sizes
+            total = sum(lengths)
+            addresses = memory.alloc_local(cores[first:last], shape=(total,), dtype=DataType.UINT8)
+            batch.callback(memory.free_local, addresses)
+            storage.allocated(worker, addresses)
+            for rank, address in enumerate(addresses, first):
+                ep = Endpoint(address, total, 0, cores[rank], device)
+                data = payload(rank) if callable(payload) else payload
+                role(ep.tensor(), address=address, child=0, core=ep.core, data=data)
+                parts.append(ep)
+                offset = 0
+                for name, length in zip(names, lengths, strict=True):
+                    binding.setdefault(name, []).append(ep.slice(offset, length))
+                    offset += length
+        root.append(tuple(parts))
+        for name in names:
+            binding[name] = tuple(binding[name])
+
+    return bind
+
+
+def prepare_inputs(batch, inputs, *, placement=None):
+    """Bind immutable weight and EP inputs before allocating any output workspace."""
     local = inputs["local_expert"]
     q, s = inputs["external"]
     ids = inputs["remote_ids"]
@@ -106,35 +138,35 @@ def prepare(batch, post_z, xffn, ffn_coeff, *, inputs, placement=None):
         if len(np.unique(row[row >= 0])) != np.count_nonzero(row >= 0):
             raise ValueError("duplicate remote expert for a Draft token")
     cores = cores_for(SHARDS, placement)
-    worker = batch.worker
-    device = device_id(worker)
-    memory = worker.device_memory()
     binding = dict(cores=cores, local=local, requests=len(q), _ids=ids)
     root = []
+    bind = _bind_shards(batch, binding, root)
+    bias = inputs["bias"].astype("<f4", copy=False).tobytes()
+    external = q.tobytes() + s.tobytes() if len(q) else bytes(5280)
+    bind(
+        ("gate_w", "bias", "external"),
+        (64 * 128 * 2, 512, 5280),
+        batch.input,
+        lambda r: encode_bf16(inputs["gate_weight"][:, r * 64 : (r + 1) * 64].T) + bias + external,
+    )
+    weights = ffn.draft_weight_shards(inputs)
+    bind(("up_w", "down_w"), lambda r: tuple(map(len, weights[r])), batch.input, lambda r: b"".join(weights[r]))
+    bind(
+        ("remote", "remote_ids"),
+        (3 * 1024, 96),
+        batch.input,
+        lambda r: encode_bf16(inputs["remote"][:, :, r * 64 : (r + 1) * 64]) + ids.tobytes(),
+    )
+    binding["inputs"] = tuple(root)
+    return binding
 
-    # Adjacent public operands share one standalone Root argument. Each block receives
-    # its exact slice, also used directly when this segment is part of a larger graph.
-    def bind(names, sizes, role, payload=None):
-        parts = []
-        for first, last in ((0, 24), (24, 60), (60, SHARDS)):
-            lengths = sizes(first) if callable(sizes) else sizes
-            total = sum(lengths)
-            addresses = memory.alloc_local(cores[first:last], shape=(total,), dtype=DataType.UINT8)
-            batch.callback(memory.free_local, addresses)
-            storage.allocated(worker, addresses)
-            for rank, address in enumerate(addresses, first):
-                ep = Endpoint(address, total, 0, cores[rank], device)
-                data = payload(rank) if callable(payload) else payload
-                role(ep.tensor(), address=address, child=0, core=ep.core, data=data)
-                parts.append(ep)
-                offset = 0
-                for name, length in zip(names, lengths, strict=True):
-                    binding.setdefault(name, []).append(ep.slice(offset, length))
-                    offset += length
-        root.append(tuple(parts))
-        for name in names:
-            binding[name] = tuple(binding[name])
 
+def prepare(batch, post_z, xffn, ffn_coeff, binding):
+    """Join public HC outputs to this layer's Gate and FFN workspaces."""
+    cores = binding["cores"]
+    device = device_id(batch.worker)
+    root = []
+    bind = _bind_shards(batch, binding, root)
     bind(("selected", "dispatch"), (8 * 24, 40), batch.output)
     bind(("packed",), lambda r: (8 * 5280 if r < 60 else 64,), batch.output)
     bind(("hidden", "down"), (2 * 8 * (2304 + 72), 2 * 1024), batch.output)
@@ -160,23 +192,7 @@ def prepare(batch, post_z, xffn, ffn_coeff, *, inputs, placement=None):
             bind((name,), (size,), batch.input, value.astype("<f4", copy=False).tobytes())
         else:
             bind((name,), (size,), batch.input, lambda r, v=value: encode_bf16(v[..., 64 * r : 64 * (r + 1)]))
-    bias = inputs["bias"].astype("<f4", copy=False).tobytes()
-    external = q.tobytes() + s.tobytes() if len(q) else bytes(5280)
-    bind(
-        ("gate_w", "bias", "external"),
-        (64 * 128 * 2, 512, 5280),
-        batch.input,
-        lambda r: encode_bf16(inputs["gate_weight"][:, r * 64 : (r + 1) * 64].T) + bias + external,
-    )
-    weights = ffn.draft_weight_shards(inputs)
-    bind(("up_w", "down_w"), lambda r: tuple(map(len, weights[r])), batch.input, lambda r: b"".join(weights[r]))
-    bind(
-        ("remote", "remote_ids"),
-        (3 * 1024, 96),
-        batch.input,
-        lambda r: encode_bf16(inputs["remote"][:, :, r * 64 : (r + 1) * 64]) + ids.tobytes(),
-    )
-    binding["root"] = tuple(root)
+    binding["root"] = (*root, *binding["inputs"])
     return binding
 
 
@@ -233,7 +249,7 @@ def arguments(binding):
 def run(worker, program, post_z, xffn, ffn_coeff, *, inputs, observe=False, config=None, placement=None):
     calls = Calls(worker)
     with preparation(worker) as batch:
-        binding = prepare(batch, post_z, xffn, ffn_coeff, inputs=inputs, placement=placement)
+        binding = prepare(batch, post_z, xffn, ffn_coeff, prepare_inputs(batch, inputs, placement=placement))
         args = arguments(binding)
         handle = worker.register(program)
         calls.batch_registration(batch, handle)

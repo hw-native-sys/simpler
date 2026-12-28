@@ -77,6 +77,7 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, seal=True, **kwargs)
         qa_gamma=encode_bf16(gamma),
         qkv=qkv,
         cache=cache,
+        delivery_tables=inputs.get("delivery_tables"),
         valid_rows=inputs.get("valid_rows", 8),
         compensated_wq_b=inputs.get("compensated_wq_b", False),
         dependencies=deps,

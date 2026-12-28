@@ -131,15 +131,19 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_
     windows = [{} for _ in receivers]
     initial = inputs["window"].tobytes()
     updates_bytes = inputs["slots"].astype("<u4", copy=False).tobytes()
-    replicas, release = allocate(receivers, 32 if shared is not None else 32 + WINDOW_BYTES)
-    cleanup.callback(release.pop_all().close)
+    slot_storage = inputs.get("slot_storage")
+    size = (0 if shared is not None else WINDOW_BYTES) + (0 if slot_storage is not None else 32)
+    if size:
+        replicas, release = allocate(receivers, size)
+        cleanup.callback(release.pop_all().close)
     for shard, row in enumerate(receivers):
-        for core, base in zip(row, replicas[shard], strict=True):
-            slot = base if shared is not None else base + WINDOW_BYTES
+        for index, core in enumerate(row):
+            slot_offset = 0 if shared is not None else WINDOW_BYTES
+            slot = slot_storage[core] if slot_storage is not None else replicas[shard][index] + slot_offset
             slots.append(slot.tensor((8,), DataType.UINT32))
             static.write(batch.view(slots[-1], address=slot, child=0, core=core), updates_bytes)
             if shared is None:
-                start = base
+                start = replicas[shard][index]
                 window = batch.output(
                     start.tensor((256, 544), DataType.UINT8), address=start, child=0, core=core, data=initial
                 )

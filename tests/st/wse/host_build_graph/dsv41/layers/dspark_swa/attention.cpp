@@ -16,7 +16,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41::dspark_swa;
     if (root.tensor_count() != 120 || root.scalar_count() != 0)
         throw std::invalid_argument("invalid Draft layer arguments");
-    auto submit = preflight0(root, inputs_x(root), inputs_pre_mix(root), inputs_c(root));
+    auto submit = preflight0(
+        root, inputs_x(root), inputs_pre_mix(root), inputs_c(root), inputs_post_z(root), inputs_xffn(root),
+        inputs_ffn_coeff(root)
+    );
     dsv41::orchestration::Composition legacy;
     submit(legacy);
 }

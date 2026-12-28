@@ -137,8 +137,7 @@ inline void prepare_exchange(const ChipTaskArgs &args) {
     }
 }
 
-inline void deploy_replicas(const ChipTaskArgs &args) {
-    prepare_exchange(args);
+inline void submit_replicas(const ChipTaskArgs &args) {
     const auto device = rt_wse_device_id();
     const auto group = args.scalar<unsigned>(1);
     std::vector<CoreTaskArgs> replicas(120);
@@ -175,5 +174,10 @@ inline void deploy_replicas(const ChipTaskArgs &args) {
     replicate.launch_spec.set_require_sync_start(true);
     orchestration::define_group(group, members, true);
     orchestration::submit(ReplicaKernel, replicate, launch);
+}
+
+inline void deploy_replicas(const ChipTaskArgs &args) {
+    prepare_exchange(args);
+    submit_replicas(args);
 }
 }  // namespace dsv41::window_cache

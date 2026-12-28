@@ -83,7 +83,7 @@ def _prepare(batch, gamma, w, *, placement, x=None, pre_mix=None, target=False):
     cores = cores_for(CORES, placement)
     views = {}
     # Fixed-size HC operands use the first 80 physical vocabulary owners.
-    sizes = {"gamma": 128, "h": 1024, "z": 1024, "workspace": (192 if resident else 96) * 1024}
+    sizes = {"h": 1024, "z": 1024, "workspace": (192 if resident else 96) * 1024, "gamma": 128}
     if not resident:
         sizes.update(x=4096, pre_mix=128, replicas=lm.deploy.X_BYTES)
     for name, size in sizes.items():

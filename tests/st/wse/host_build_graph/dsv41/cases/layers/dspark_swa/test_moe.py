@@ -84,7 +84,7 @@ def _check_draft(actual, inputs, expected):
 
 def _check_empty_replay(worker, program, post_z, xffn, coeff, inputs, previous):
     with preparation(worker) as batch:
-        binding = moe.prepare(batch, post_z, xffn, coeff, inputs=inputs)
+        binding = moe.prepare(batch, post_z, xffn, coeff, moe.prepare_inputs(batch, inputs))
         args = moe.arguments(binding)
         handle = worker.register(program)
         batch.callback(worker.unregister, handle)

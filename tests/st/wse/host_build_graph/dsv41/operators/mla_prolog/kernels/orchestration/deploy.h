@@ -99,7 +99,8 @@ struct Arguments {
 };
 inline auto deploy(
     orchestration::Composition &graph, const Arguments &args, const orchestration::Tasks &dependencies = {},
-    const std::array<Tensor, 80> *x = nullptr, const std::array<Tensor, 80> *pre_mix = nullptr
+    const std::array<Tensor, 80> *x = nullptr, const std::array<Tensor, 80> *pre_mix = nullptr,
+    void (*replicas)(const ChipTaskArgs &) = window_cache::deploy_replicas
 ) {
     std::vector<Tensor> hidden, qr, query;
     const auto norm = graph.call(
@@ -118,7 +119,7 @@ inline auto deploy(
     const auto qr_tasks = graph.call(args.qr, deploy_qr, qa_tasks, qr);
     const auto q = graph.call(args.qkv, window_qkv::project_query, qr_tasks, qr);
     const auto query_tasks = graph.call(args.query, deploy_query, q, query);
-    const auto window = graph.call(args.cache, window_cache::deploy_replicas, cache_prepared);
+    const auto window = graph.call(args.cache, replicas, cache_prepared);
     return std::pair{orchestration::joined(query_tasks, window), std::move(query)};
 }
 }  // namespace dsv41::mla_prolog
