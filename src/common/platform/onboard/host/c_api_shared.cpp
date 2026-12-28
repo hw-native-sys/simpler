@@ -1683,6 +1683,12 @@ emit_overlap_storage_marks(OnboardNativeRunContext *state, const PipelineContrac
     STRACE_HOST_SPAN_AT_A("chip.run.bind.overlap", STRACE_NOW_NS(), 0, 1, attrs);
 }
 
+static void mark_prepare_retry(char (&attrs)[sizeof(OnboardNativeRunContext::trace_attrs)]) {
+    constexpr char marker[] = " retry=1";
+    const size_t used = std::strlen(attrs);
+    if (used + sizeof(marker) <= sizeof(attrs)) std::memcpy(attrs + used, marker, sizeof(marker));
+}
+
 /**
  * Stand a prepare down without ending its run, because the resources it still
  * needs are held by a consumer this context will finish.
@@ -1726,6 +1732,7 @@ static int park_prepare(OnboardNativeRunContext *state, int wait_rc) {
     state->runner->release_native_run_observation(state);
     state->host_api.urma.retire_queues();
     destroy_native_run_context(state);
+    mark_prepare_retry(trace_attrs);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
     return wait_rc;
 }
@@ -1735,6 +1742,7 @@ static bool is_resource_wait(int rc) { return rc == SIMPLER_RUNTIME_ERR_RESOURCE
 
 static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_rc, bool thread_attached) {
     DeviceRunnerBase *const runner = state->runner;
+    const bool incompatible = !state->caller_prepared && execution_rc == PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE;
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
     const long long trace_start_ns = state->trace_start_ns;
@@ -1809,6 +1817,8 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
             reclaim_rc = PTO_RUNTIME_ERR_INTERNAL;
         }
     }
+    if (incompatible && no_device_submission && validation_rc == 0 && resources_rc == 0)
+        mark_prepare_retry(trace_attrs);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
     if (validation_rc != 0) return validation_rc;
     if (resources_rc != 0) return resources_rc;

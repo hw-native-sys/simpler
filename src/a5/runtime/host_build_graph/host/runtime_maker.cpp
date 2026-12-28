@@ -97,6 +97,7 @@
 #include "common/host_log_binding.h"
 #include "common/host_phase_kind.h"
 #include "common/platform_config.h"
+#include "common/strace.h"
 #include "common/unified_log.h"
 #include "host_log.h"
 #include "host/platform_compile_info.h"
@@ -864,9 +865,14 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     );
     static_assert(DeviceArena::kDefaultBaseAlign % PACKED_OUTPUT_ALIGN == 0);
     always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
+    // The image uses the granted heap base. Each attempt ends before returning to the resource queue.
+    STRACE_A("chip.run.bind.orch", "part=image");
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
-    if (const int rc = create_scheduler_state(runtime, api, host_sm_handle, plan, heap_rebase); rc != 0) return rc;
+    {
+        STRACE_DETAIL("chip.run.bind.calendar");
+        if (const int rc = create_scheduler_state(runtime, api, host_sm_handle, plan, heap_rebase); rc != 0) return rc;
+    }
     for (const auto &input : plan.indirect_inputs) {
         *input.slot = sm_layout::rebased_heap_addr(input.view_address, heap_rebase);
     }
@@ -1013,6 +1019,8 @@ int32_t run_host_orchestration(
         entry_points->bind(nullptr);
     });
 
+    // Graph construction, binding and heap planning finish before this plan can park.
+    STRACE_A("chip.run.bind.orch", "part=graph");
     const BindPhaseMark orch_phase = bind_phase_begin();
     {
         // Recorder jobs borrow this build's state and execute code from its SO.
@@ -1105,11 +1113,14 @@ int32_t run_host_orchestration(
         if (!record.calendar.resources.empty()) plan.graph_contracts.emplace(key, std::move(record.calendar));
     }
 
-    if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
-        )) {
-        LOG_ERROR("host-orch: failed to plan the tensor heap");
-        return PTO_RUNTIME_ERR_INTERNAL;
+    {
+        STRACE_DETAIL("chip.run.bind.orch.heap_plan");
+        if (!simpler::hbg::plan_and_rewrite_host_heap(
+                orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
+            )) {
+            LOG_ERROR("host-orch: failed to plan the tensor heap");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
     }
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
 

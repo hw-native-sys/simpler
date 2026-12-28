@@ -34,6 +34,7 @@
 #include "common/host_build_graph/hbg_graph_image_test_support.h"
 #include "common/host_build_graph/hbg_urma_shutdown_fixture.h"
 #include "common/native_invocation_evidence.h"
+#include "common/runtime_phase.h"
 #include "host_build_graph/shared_memory.h"
 #include "runtime_status/kernel_validation_log.h"
 #include "scheduler/wire_types.h"
@@ -51,11 +52,13 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace {
 
 thread_local bool g_is_non_leader_peer = false;
 thread_local std::function<uint64_t()> g_run_clock;
+uint64_t g_phase_base = 0;
 
 struct ClockHookState {
     std::function<uint64_t()> failed_init_clock;
@@ -103,7 +106,7 @@ uint64_t get_sys_cnt_aicpu() {
 }
 
 int32_t platform_aicpu_affinity_thread_idx() { return -1; }
-extern "C" uint64_t get_platform_phase_base() { return 0; }
+extern "C" uint64_t get_platform_phase_base() { return g_phase_base; }
 
 class AicoreLifecycleTestPeer {
 public:
@@ -1539,6 +1542,7 @@ protected:
 
     void TearDown() override {
         g_run_clock = {};
+        g_phase_base = 0;
         set_platform_regs(0);
     }
 
@@ -2018,6 +2022,55 @@ TEST_F(SupervisorDeferredProgress, NoRegistrationKeepsOriginalDeadline) {
     EXPECT_EQ(now, kBudget);
 }
 
+TEST_F(OneshotRun, SchedMeasuresEachMonitorUntilItsAckIndependentlyOfCoreWork) {
+    DevicePhaseBufferStorage<PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH> buffer{};
+    reset_device_phase_buffer(&buffer, PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH);
+    g_phase_base = reinterpret_cast<uint64_t>(&buffer);
+    ASSERT_NO_FATAL_FAILURE(start(2));
+    constexpr auto sched = static_cast<int>(device_phase::Sched);
+    ASSERT_EQ(buffer.phases[sched].start_cycle, kPhaseUnset);
+    ack_all();
+    for (int role = 0; role < 2; ++role) {
+        const uint64_t entry = 1000 + 100 * role;
+        g_run_clock = [&, first = true]() mutable {
+            if (runtime.get_teardown_gates()[role].post_close_release != 0) return entry + 90;
+            if (std::exchange(first, false)) return entry;
+            return entry + 40;
+        };
+        ASSERT_EQ(executor.run(&runtime), 0);
+        g_run_clock = {};
+        const auto &window = buffer.phases[role * NUM_AICPU_PHASES + sched];
+        EXPECT_EQ(window.start_cycle, entry);
+        EXPECT_EQ(window.end_cycle, entry + 40);
+    }
+    EXPECT_EQ(buffer.header.aicore_work.start_cycle, 100u);
+    EXPECT_EQ(buffer.header.aicore_work.end_cycle, 252u);
+    EXPECT_EQ(finish(0).state, DeviceRunTerminalState::Succeeded);
+}
+
+TEST_F(OneshotRun, SupervisorAndHelpersReportSchedBeforeRetirement) {
+    DevicePhaseBufferStorage<2> buffer{};
+    reset_device_phase_buffer(&buffer, 2);
+    g_phase_base = reinterpret_cast<uint64_t>(&buffer);
+    prepare(2);
+    executor.aicpu_thread_num_ = 2;
+    image.control.sink_count = 0;
+    uint64_t tick = 100;
+    g_run_clock = [&] {
+        return ++tick;
+    };
+    ASSERT_EQ(executor.supervise(&runtime, 1), 0);
+    constexpr auto sched = static_cast<int>(device_phase::Sched);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + sched].start_cycle, 101u);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + sched].end_cycle, tick);
+    executor.shutdown_ready_.store(true);
+    const auto helper_start = tick + 1;
+    executor.await_shutdown(&runtime, 0);
+    EXPECT_EQ(buffer.phases[sched].start_cycle, helper_start);
+    EXPECT_EQ(buffer.phases[sched].end_cycle, tick);
+    EXPECT_GT(tick, helper_start);
+}
+
 TEST_F(OneshotRun, OneshotNormalRunRetiresWithoutBroadcastingExit) {
     ASSERT_NO_FATAL_FAILURE(start(2));
     ack_all();
@@ -2117,6 +2170,9 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
         EXPECT_EQ(percounter_task_published(sink), done >= target);
     };
 
+    DevicePhaseBufferStorage<2> buffer{};
+    reset_device_phase_buffer(&buffer, 2);
+    g_phase_base = reinterpret_cast<uint64_t>(&buffer);
     uint32_t first_done = 99;
     ASSERT_NO_FATAL_FAILURE(submit(first, 2, 17, first_done, 1));
     first_done = 1;
@@ -2146,8 +2202,9 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
         ack(2);
     });
     auto peer = std::async(std::launch::async, [&] {
-        g_run_clock = [deadline] {
-            return deadline + 1;
+        g_run_clock = [&, first = true]() mutable {
+            if (release_word(1) == exit_word) return deadline + 2;
+            return std::exchange(first, false) ? deadline : deadline + 1;
         };
         const int rc = executor.run(&runtime);
         EXPECT_TRUE(executor.aicore_lifecycle_.cores_retired());
@@ -2161,6 +2218,9 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
     __atomic_store_n(first.arguments, 0, __ATOMIC_RELEASE);
     reader.get();
     EXPECT_EQ(peer.get(), owner_rc);
+    const auto &sched = buffer.phases[NUM_AICPU_PHASES + static_cast<int>(device_phase::Sched)];
+    EXPECT_EQ(sched.start_cycle, deadline);
+    EXPECT_EQ(sched.end_cycle, deadline + 1);
     EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(device_run_result_terminal(region).code, owner_rc);
 

@@ -29,6 +29,5 @@ when interpreting scene timings or comparing runs.
    `python <example>/test_<name>.py -p <platform> -d $TASK_DEVICE --rounds 10 --skip-golden`,
    find the new log, parse timing, report results.
 7. Print only [captured metrics](../benchmark/SKILL.md#step-6-report-results).
-   TMR can report Host, Device, Effective, Orch and Sched. HBG reports Host
-   and Device plus Sched on A2/A3 or Calendar on A5/A6. Include AICore when
-   present. Omit missing metrics. Include average, trimmed average and pass/fail.
+   Both runtimes report Host, Device, Orch, Sched and AICore when available.
+   Include averages, trimmed averages and pass/fail.

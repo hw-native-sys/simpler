@@ -161,8 +161,9 @@ int32_t platform_retire_aicore_group(
 
 int32_t platform_retire_calendar_handshake_group(
     const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
-    bool *released, AicoreHandshakeRetirePollFn poll_fn, void *poll_context, uint64_t *last_ack_cycle
+    bool *released, AicoreHandshakeRetirePollFn poll_fn, void *poll_context, uint64_t *poll_end_cycle
 ) {
+    if (poll_end_cycle != nullptr) *poll_end_cycle = 0;
     if (released != nullptr) {
         const size_t reportable = count < PLATFORM_MAX_CORES ? count : PLATFORM_MAX_CORES;
         for (size_t i = 0; i < reportable; ++i)
@@ -182,14 +183,20 @@ int32_t platform_retire_calendar_handshake_group(
             if (__atomic_load_n(targets[i].retired_lifecycle, __ATOMIC_RELAXED) == expected_exit_signal) {
                 acknowledged[i] = true;
                 if (--remaining == 0) {
-                    if (last_ack_cycle != nullptr) *last_ack_cycle = get_sys_cnt_aicpu();
+                    if (poll_end_cycle != nullptr) *poll_end_cycle = get_sys_cnt_aicpu();
                     break;
                 }
             }
         }
         if (remaining == 0) break;
         if (poll_fn != nullptr) deadline = poll_fn(poll_context, remaining, deadline);
-        if (deadline != UINT64_MAX && get_sys_cnt_aicpu() > deadline) break;
+        if (deadline != UINT64_MAX) {
+            const uint64_t now = get_sys_cnt_aicpu();
+            if (now > deadline) {
+                if (poll_end_cycle != nullptr) *poll_end_cycle = now;
+                break;
+            }
+        }
         SPIN_WAIT_HINT();
     }
     // Acquire before reading handshake data; release before post_close_release stores.

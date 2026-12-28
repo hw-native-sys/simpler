@@ -50,8 +50,7 @@ check time containment within one invocation. Only ancestors on the same
 track enclose a rendered slice.
 Missing parents, duplicate IDs, intervals outside a parent and overlapping
 siblings on a serial track prevent placement. The original measurements
-remain in the log. The rounds table excludes invalid phases from averages
-and computes Effective only for rounds with valid Orch and Sched windows.
+remain in the log. The rounds table excludes invalid phases from averages.
 
 ### Entry, execute and exit
 
@@ -78,16 +77,19 @@ Overlapping subphases such as `orch` and `sched` must be counted only once.
 | ------- | ------ | ---------- |
 | TMR | `device_wall.sched` | First scheduler entering dispatch through the last scheduler finishing dispatch and completion. |
 | A2/A3 HBG | `device_wall.sched` | First scheduling loop entry through the last loop exit across dispatchers, the completion resolver and any graph materializer. Initialization and core retirement lie outside the window. |
-| A5/A6 HBG | `device_wall.calendar` | AICPU publication of Calendar START through the last successful retirement acknowledgement observed by a nonempty partition. |
+| A5/A6 HBG | `device_wall.sched` | First AICPU role entering supervision or one-shot monitoring through the last role leaving its service loop. |
 
-These are elapsed windows. Calendar includes AICore execution and the exit
-handshake. Its endpoint precedes the release writes that follow the last
-acknowledgement. A late acknowledgement still counts if the partition
-recovers after a timeout. The timeout error remains visible to the caller.
-The completion owner publishes the window only after all cores
-have retired. [AICore Wall](host-trace.md#span-tree) measures the separate
-business-kernel window. HBG builds the graph on the Host, where
-`chip.run.bind.host_orch` records orchestration when bind detail is enabled.
+In supervised mode the A5/A6 roles supervise the Calendar, materialize
+pending Graphs and service requests until shutdown. In one-shot mode they
+prepare Graphs and monitor progress while polling for completion. Each
+partition stops timing at its final acknowledgement or polling failure.
+Late-reader retries, report processing and the final URMA drain are outside
+that interval.
+
+Sched measures elapsed AICPU time, including polls while kernels execute.
+[AICore Wall](host-trace.md#span-tree) independently measures business-kernel
+work. [Host Orch](hbg-bind-phases.md#host-orchestration-time) includes the
+A5/A6 Calendar planning work before launch.
 
 ### Buffer layout & flow
 
@@ -151,7 +153,7 @@ without device timing. Both Host and device markers require a build with
 
 Both onboard and simulation pass a null timing base when disabled. Onboard
 also skips timing transfers in both directions. Basic phase timing, including
-TMR Orch and Sched, works with `SIMPLER_DFX=0`. Detailed Chip Swimlane events
+TMR Orch and both runtimes’ Sched, works with `SIMPLER_DFX=0`. Detailed Chip Swimlane events
 and per-thread profiling logs keep their own controls.
 
 ### Reading the phases
@@ -174,9 +176,8 @@ RunWall
 ```
 
 Use the [rounds table](l2-timing.md) to compare overlapping roles.
-It computes Effective as the earliest start through the latest end of Orch
-and Sched only when both exist. Adding their durations double-counts overlap.
-HBG reports Sched or Calendar under Execute and has no device Orch phase.
+Adding the durations would double-count overlap. HBG reports Sched under
+Execute and Orch under the Host bind.
 
 ### Sim
 

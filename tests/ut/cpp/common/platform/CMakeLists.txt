@@ -1019,6 +1019,7 @@ set(NATIVE_ADMISSION_INCLUDES
 hbg_case(test_native_admission.cpp
     ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${NATIVE_ADMISSION_SOURCES}
+        ${SIMPLER_LOG_DIR}/unified_log_host.cpp
         ${CMAKE_SOURCE_DIR}/support/native_admission/hbg_preparation.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/test_native_admission_hbg.cpp
         ${SIMPLER_SRC}/@arch@/runtime/host_build_graph/host/runtime_maker.cpp

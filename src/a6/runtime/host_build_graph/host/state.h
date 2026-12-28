@@ -443,7 +443,7 @@ inline int publish_calendar_state(
     }
     const auto callable_id = runtime->get_active_callable_id();
     {
-        STRACE("chip.run.bind.calendar.plan");
+        STRACE_DETAIL("chip.run.bind.calendar.plan");
         const auto pgo_mode = api->calendar_pgo_mode();
         // All modes share published plans and in-flight seeds. Worker and
         // Callable opt-outs return no cache. The mode only governs misses.
@@ -692,7 +692,7 @@ inline int publish_calendar_state(
                         outer_event = CalendarEvent{"REUSE", seed_id, seed_rows, outer_hash};
                     }
                 } else {
-                    STRACE("chip.run.bind.calendar.outer_seed");
+                    STRACE_DETAIL("chip.run.bind.calendar.outer_seed");
                     const bool whole_calendar = phases.size() == 1 && graph_plan.invocation_count == 0;
                     std::vector<std::shared_ptr<const CalendarPlan>> seeds;
                     seeds.reserve(ordinary_phase_positions.size());
@@ -834,7 +834,7 @@ inline int publish_calendar_state(
                     continue;
                 }
             }
-            STRACE("chip.run.bind.calendar.graph_seed");
+            STRACE_DETAIL("chip.run.bind.calendar.graph_seed");
             if (!calendar_phase_detail::materialize_calendar_phase(phase, inputs, graph_plan)) {
                 phase_build_ok = false;
                 break;
@@ -870,7 +870,7 @@ inline int publish_calendar_state(
             entry.sample = true;
             graph_training[n] = std::move(sample);
         }
-        STRACE("chip.run.bind.calendar.assemble");
+        STRACE_DETAIL("chip.run.bind.calendar.assemble");
         const SchedulerTaskMetadata *pmu_outer = api->pmu_enabled() ? task_metadata.data() : nullptr;
         const RangeCalendarLookupStatus lookup_status =
             !phase_build_ok ? RangeCalendarLookupStatus::ERROR :

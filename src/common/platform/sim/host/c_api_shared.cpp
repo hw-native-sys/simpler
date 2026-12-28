@@ -39,6 +39,7 @@
 
 #include <dlfcn.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
@@ -48,6 +49,7 @@
 #include <vector>
 
 #include "common/device_phase.h"
+#include "common/host_span_scope.h"
 #include "host/device_phase_request.h"
 #include "common/module_thread_value.h"
 #include "common/strace.h"
@@ -1028,17 +1030,24 @@ static SimNativeRunContext *native_run_context(DeviceContextHandle ctx, RuntimeH
 }
 
 static void emit_native_run_host_wall(uint64_t trace_inv, uint64_t trace_hid, long long trace_start_ns) {
+    if (!simpler::host_trace::enabled()) return;
     const long long end_ns = STRACE_NOW_NS();
     STRACE_CONTEXT(trace_inv, trace_hid, 0);
-    STRACE_HOST_SPAN_AT("chip.run", trace_start_ns, end_ns - trace_start_ns, 0);
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+    std::snprintf(attrs, sizeof(attrs), "ht=Host_Call hi=c%llx", static_cast<unsigned long long>(trace_inv));
+    STRACE_HOST_SPAN_AT_A("chip.run", trace_start_ns, end_ns - trace_start_ns, 0, attrs);
 }
 
 static void emit_native_run_runner_wall(SimNativeRunContext *state) {
     if (state->runner_trace_start_ns == 0) return;
+    const long long start_ns = state->runner_trace_start_ns;
+    state->runner_trace_start_ns = 0;
+    if (!simpler::host_trace::enabled()) return;
     const long long end_ns = STRACE_NOW_NS();
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
-    STRACE_HOST_SPAN_AT("chip.run.runner_run", state->runner_trace_start_ns, end_ns - state->runner_trace_start_ns, 1);
-    state->runner_trace_start_ns = 0;
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+    std::snprintf(attrs, sizeof(attrs), "ht=Host_Call hp=c%llx", static_cast<unsigned long long>(state->trace_inv));
+    STRACE_HOST_SPAN_AT_A("chip.run.runner_run", start_ns, end_ns - start_ns, 1, attrs);
 }
 
 static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) {

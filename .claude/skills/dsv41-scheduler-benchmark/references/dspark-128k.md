@@ -249,7 +249,9 @@ The native benchmark above uses Lib orchestration as generated. Verify the
 actual Graph invocation and ordinary-phase counts for the pinned Lib revision.
 PyPTO-Lib [#2222](https://github.com/hw-native-sys/pypto-lib/pull/2222) flattened
 the remaining four decode Graph scopes. Each rank plans its own calendar.
-Use the `chip.run.bind.calendar.plan` span for planning through image assembly.
+At Host trace level 2, use `chip.run.bind.calendar` for scheduler state
+construction through image assembly and `chip.run.bind.calendar.plan` for
+its planning interval.
 Report `outer_seed` and the sum of `graph_seed` spans separately for each rank.
 
 For a separate EP2/B8/TP1 experiment, [the adapter](../scripts/dspark_calendar_hash.py) detects

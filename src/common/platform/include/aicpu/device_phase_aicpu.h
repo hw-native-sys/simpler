@@ -88,6 +88,8 @@ public:
         enabled_ = slot_ != nullptr || profiling;
     }
 
+    bool enabled() const { return enabled_; }
+
     void start(uint64_t tick) {
         if (enabled_) window_.start_cycle = tick;
     }

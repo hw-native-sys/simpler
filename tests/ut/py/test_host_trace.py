@@ -273,21 +273,21 @@ def test_run_wall_boundaries_nest_on_the_device_stream_without_changing_the_gap(
     assert [s["name"] for s in trace["unalignedDeviceSpans"]] == [wall + ".sched"]
 
 
-@pytest.mark.parametrize(
-    ("runtime", "marker", "track", "label"),
-    [
-        ("tensormap_and_ringbuffer", "orch", "AICPU_Orchestrator", "AICPU_Orch"),
-        ("host_build_graph", "calendar", "AICPU_Stream", "Calendar_Window"),
-    ],
-)
-def test_run_wall_shows_entry_execute_and_exit_with_schedule_inside_execute(runtime, marker, track, label):
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_run_wall_shows_entry_execute_and_exit_with_schedule_inside_execute(runtime):
     spans = captured_spans() + [
-        _phase(marker, 150_000, 1_600_000, f"di={marker} dp=execute dt={track} dl={label}"),
         _phase("exit", 1_900_000, 100_000),
         _phase("sched", 200_000, 1_500_000),
         _phase("entry", 0, 100_000),
         _phase("execute", 100_000, 1_800_000),
     ]
+    if runtime == "host_build_graph":
+        spans += [
+            Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2020000, 30000, "part=graph"),
+            Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2090000, 10000, "part=image"),
+        ]
+    else:
+        spans.append(_phase("orch", 150_000, 1_600_000, "di=orch dp=execute dt=AICPU_Orchestrator dl=AICPU_Orch"))
     trace = build_host_trace(spans, runtime=runtime)
     first, second = [e for e in trace["traceEvents"] if e.get("cat") == "host_device_execution"]
     phases = {e["args"]["di"]: e for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"}
@@ -299,13 +299,17 @@ def test_run_wall_shows_entry_execute_and_exit_with_schedule_inside_execute(runt
         "run7 AICPU Exit",
     ]
     assert {event["tid"] for event in (first, entry, execute, exit_, second)} == {first["tid"]}
-    role = phases[marker]
-    assert role["args"]["dp"] == "execute"
-    assert sched["tid"] not in {first["tid"], role["tid"]}
-    if marker == "calendar":
-        assert role["tid"] == first["tid"] and role["args"]["hp"] == execute["args"]["hi"]
+    assert sched["tid"] != first["tid"]
+    if runtime == "host_build_graph":
+        assert "orch" not in phases
+        orch = [e for e in trace["traceEvents"] if e["name"] == "run7 Host Orch"]
+        assert [(e["args"]["part"], e["dur"]) for e in orch] == [("graph", 30), ("image", 10)]
+        assert orch[1]["ts"] - orch[0]["ts"] == 70
+        assert all(e["tid"] not in {first["tid"], sched["tid"]} for e in orch)
     else:
-        assert role["tid"] != first["tid"] and "hp" not in role["args"]
+        role = phases["orch"]
+        assert role["args"]["dp"] == "execute"
+        assert role["tid"] not in {first["tid"], sched["tid"]} and "hp" not in role["args"]
     assert entry["args"]["hp"] == execute["args"]["hp"] == exit_["args"]["hp"] == first["args"]["hi"]
     assert sched["args"]["dp"] == execute["args"]["di"] and "hp" not in sched["args"]
     assert [(event["ts"] - first["ts"], event["dur"]) for event in (entry, execute, sched, exit_)] == [
@@ -316,6 +320,39 @@ def test_run_wall_shows_entry_execute_and_exit_with_schedule_inside_execute(runt
     ]
     assert second["args"]["previous_device_gap_ns"] == 1_000_000
     assert not trace["unalignedDeviceSpans"]
+
+
+def test_direct_host_orch_uses_the_same_invocation_label_as_run_wall():
+    spans = [s for s in captured_spans() if s.pid == 200 and s.inv == 7]
+    spans[0].attrs = spans[0].attrs.replace("run_id=7 dispatch_id=70", "run_id=0 dispatch_id=0")
+    spans.append(Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2020000, 30000, "part=graph"))
+    names = {e["name"] for e in build_host_trace(spans)["traceEvents"]}
+    assert {"inv7 Host Orch", "inv7 AICPU RunWall"} <= names
+
+
+def test_calendar_plan_is_one_part_of_scheduler_state_build():
+    spans = [s for s in captured_spans() if s.pid == 200 and s.inv == 7]
+    spans += [
+        Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2_020_000, 30_000, "part=graph"),
+        Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2_060_000, 40_000, "part=image"),
+        Span(200, 200, 7, "0", 3, "chip.run.bind.calendar", 2_061_000, 35_000, ""),
+        Span(200, 200, 7, "0", 4, "chip.run.bind.calendar.plan", 2_062_000, 15_000, ""),
+    ]
+    trace = build_host_trace(spans, runtime="host_build_graph")
+    events = {e["name"]: e for e in trace["traceEvents"]}
+    build = events["run7 Scheduler State Build"]
+    plan = events["run7 Calendar Plan"]
+    assert build["tid"] == plan["tid"]
+    assert (build["dur"], plan["dur"]) == (35, 15)
+
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations(spans)), stream=output)
+    lines = [line.rsplit(None, 2) for line in output.getvalue().splitlines() if line.endswith(" us")]
+    assert lines[2:5] == [
+        ["    Host Orch", "70.0", "us"],
+        ["      Scheduler State Build", "35.0", "us"],
+        ["        Calendar Plan", "15.0", "us"],
+    ]
 
 
 def test_run_wall_identifies_unplaced_records_without_guessing_undeclared_phases():

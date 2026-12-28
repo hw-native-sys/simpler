@@ -1,6 +1,6 @@
 ---
 name: dfx-analyze
-description: Analyze an onboard run's performance/scheduling/dependency/dump data using simpler's BUILT-IN DFX tools (simpler_setup.tools.*) instead of hand-rolling instrumentation. Use AFTER an onboard run when you need per-run device timing (Total/Orch/Sched), AICPU scheduler-overhead / Tail-OH breakdown, the task dependency graph, scope ring-fill peaks, or to inspect args dumps. These are simpler's own tools (shipped in the wheel), distinct from any cross-repo workload. Reach for this before writing custom timing/logging into the runtime.
+description: Analyze an onboard run's performance/scheduling/dependency/dump data using simpler's BUILT-IN DFX tools (simpler_setup.tools.*) instead of hand-rolling instrumentation. Use AFTER an onboard run when you need per-run timing (Host/Device/Orch/Sched/AICore), AICPU scheduler-overhead / Tail-OH breakdown, the task dependency graph, scope ring-fill peaks, or to inspect args dumps. These are simpler's own tools (shipped in the wheel), distinct from any cross-repo workload. Reach for this before writing custom timing/logging into the runtime.
 ---
 
 # Analyze DFX data (simpler's own tools)
@@ -15,7 +15,7 @@ Per-DFX docs: `docs/dfx/` (`l2-timing.md`, `sched-overhead-model.md`,
 
 | You want… | Tool | Needs |
 | --------- | ---- | ----- |
-| Per-run **Host / Device / Effective / Orch / Sched** timing | `strace_timing --rounds-table` | Set `SIMPLER_DEVICE_STRACE_ENABLE=1` in the measured process to include device timing. Host spans remain enabled by default. |
+| Per-run **Host / Device / Orch / Sched / AICore** timing | `strace_timing --rounds-table` | Set `SIMPLER_DEVICE_STRACE_ENABLE=1` in the measured process to include device timing. Host spans remain enabled by default. |
 | AICPU **scheduler overhead / Tail-OH / critical-path** breakdown | `sched_overhead_analysis` | a `--enable-chip-swimlane` (level≥3) run + `--enable-dep-gen` run |
 | Swimlane → **Perfetto** Chrome trace | `swimlane_converter` | `--enable-chip-swimlane` run (`--overhead` track needs deps.json too) |
 | Task **dependency graph** (text / HTML) | `deps_viewer` | `--enable-dep-gen` run → `deps.json` |
@@ -30,10 +30,9 @@ To answer "where did the time go / is this AICPU-orchestration bound", you do
 ```bash
 SIMPLER_DEVICE_STRACE_ENABLE=1 python test_*.py -p <platform> -d <device> --rounds N --skip-golden > run.log 2>&1
 python -m simpler_setup.tools.strace_timing run.log --rounds-table
-# prints per-round Host / Device / Effective / Orch / Sched (us);
-# Orch≈Sched≈Effective ⇒ AICPU-bound. (Effective = orch∪sched window.)
-# --tree instead shows the nested span tree (device_wall → preamble/so_load/
-#   graph_build → config_validate/arena_wire/sm_reset prep + orch/sched → post_orch).
+# Per-round Host / Device / Orch / Sched / AICore in microseconds, when available.
+# Orch runs on the Host for HBG and on the AICPU for TMR. Sched runs on the AICPU.
+# Use --tree for nested Host phases and AICPU RunWall (entry, execute, exit).
 # Omit the flag for normal Host timing. Chip swimlane can request clock alignment itself.
 ```
 

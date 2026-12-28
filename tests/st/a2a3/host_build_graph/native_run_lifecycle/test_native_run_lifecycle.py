@@ -109,6 +109,12 @@ class TestNativeRunLifecycle(SceneTestCase):
                 assert by_name[name].depth == depth
 
             root = by_name["chip.run"]
+            assert "ht=Host_Call" in root.attrs.split()
+            assert f"hi=c{invocation.inv:x}" in root.attrs.split()
+            if "chip.run.runner_run" in by_name:
+                runner = by_name["chip.run.runner_run"]
+                assert "ht=Host_Call" in runner.attrs.split()
+                assert f"hp=c{invocation.inv:x}" in runner.attrs.split()
             root_end = root.ts + root.dur
             for name in expected_depths.keys() - {"chip.run", "chip.run.runner_run.device_wall"}:
                 stage = by_name[name]

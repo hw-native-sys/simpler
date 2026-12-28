@@ -43,6 +43,8 @@
 #include "host/kernel_pipeline_contract.h"
 #include "common/host_api.h"
 #include "common/launch_entry_args.h"
+#include "common/strace.h"
+#include "host_log.h"
 #include "host_build_graph/graph_execution.h"
 #include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
@@ -71,7 +73,6 @@
 #include "calendar_costs.h"
 #include "calendar_image.h"
 #include "../../a5/runtime/host_build_graph/calendar_test_builder.h"
-#include "host_log.h"
 
 namespace {
 const simpler::percounter::PercounterControl *calendar_control(const Runtime &runtime) {
@@ -5977,6 +5978,11 @@ protected:
     template <class Bind>
     void expect_rejection(Bind attempt, const char *scope, const char *reason) {
         auto &log = HostLogger::get_instance();
+        const auto saved_level = static_cast<simpler::log::LogLevel>(log.level());
+        auto restore = RAIIScopeGuard([&] {
+            log.set_level(saved_level, true);
+        });
+        log.set_level(simpler::log::LogLevel::ERROR, true);
         ASSERT_TRUE(log.flush());
         testing::internal::CaptureStderr();
         const int status = attempt();
@@ -7347,6 +7353,55 @@ TEST_F(HbgBindLedgerTest, CalendarCounterWaitResumesBuiltPlanAndPublishesOnce) {
     EXPECT_EQ(fake_.orchestration_count, 1u);
     EXPECT_EQ(publish_run_image_impl(&resumed, &api_), 0);
 }
+
+#if SIMPLER_HOST_STRACE
+TEST_F(HbgBindLedgerTest, OrchSpansExcludeParkedPreparation) {
+    using simpler::log::LogLevel;
+    auto &log = HostLogger::get_instance();
+    const auto saved_level = static_cast<LogLevel>(log.level());
+    auto restore = RAIIScopeGuard([&] {
+        log.set_level(saved_level, true);
+    });
+    log.set_level(LogLevel::TIMING, true);
+    ASSERT_TRUE(log.flush());
+
+    auto ops = fake_ops();
+    ops.host_phase_pool_arm = nullptr;
+    api_ = HostApi(nullptr, 0, 0, &ops);
+    fake_.retain_plan = true;
+    eps_ = {recording_orch_entry, capture_orch_bind};
+    ChipStorageTaskArgs args;
+    const auto bind_attempt = [&](Runtime &runtime, std::string_view part) {
+        STRACE_CONTEXT(STRACE_ALLOC_INV(), 0x42, 2);
+        testing::internal::CaptureStderr();
+        const int rc = bind(runtime, args);
+        EXPECT_TRUE(log.flush());
+        std::istringstream messages(testing::internal::GetCapturedStderr());
+        int count = 0;
+        for (std::string line; std::getline(messages, line);) {
+            if (line.find("name=chip.run.bind.orch ") == std::string::npos) continue;
+            ++count;
+            EXPECT_NE(line.find(part), std::string::npos) << line;
+        }
+        EXPECT_EQ(count, part.empty() ? 0 : 1) << messages.str();
+        return rc;
+    };
+
+    fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    for (const char *part : {"part=graph", ""}) {
+        Runtime attempt;
+        init_runtime(attempt);
+        ASSERT_EQ(bind_attempt(attempt, part), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    }
+    fake_.arena_status = 0;
+    Runtime resumed;
+    init_runtime(resumed);
+    auto cleanup = cleanup_runtime(resumed);
+    ASSERT_EQ(bind_attempt(resumed, "part=image"), 0);
+    EXPECT_EQ(fake_.orchestration_count, 1u);
+    EXPECT_EQ(publish_run_image_impl(&resumed, &api_), 0);
+}
+#endif
 
 TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAndPublishesOnce) {
     fake_.retain_plan = true;

@@ -453,7 +453,7 @@ python -m simpler_setup.tools.sched_overhead_analysis \
 ```
 
 > `deps.json` is topology-invariant — capture it once per graph and reuse it for
-> any number of swimlane runs. For Host / Device / Effective / Orch / Sched timing
+> any number of swimlane runs. For Host / Device / Orch / Sched / AICore timing
 > from a plain run, use [`strace_timing --rounds-table`](#strace_timing) instead.
 
 ### Command-Line Options
@@ -512,14 +512,12 @@ qwen3 decode, where the pypto-serving profile warmup dispatches a tiny-KV step
 (seq_len≈257, ~28 ms) before the real 3.5k-context steps (~40 ms); a
 single-invocation tree would report the warmup value.
 
-`--rounds-table` renders one row per invocation of the busiest `hid` —
-**Host** always, plus every device column whose marker is present, in the format
-`tools/benchmark_rounds.sh` parses. TMR normally supplies Device / Effective /
-Orch / Sched. HBG supplies Device and either Sched (A2/A3) or Calendar (A5/A6).
-AICore reports business-kernel work when measured. `Effective` is the TMR orch∪sched merged
-window (`max(orch_end,sched_end) − min(orch_start,sched_start)`, the old
-device-log "Total"), recomputed from the orch/sched markers' `ts`+`dur` — no
-device log needed. The scene test only *emits* the markers to stderr; tee a run
+`--rounds-table` reports Host, Device, Orch, Sched and AICore for the busiest
+`hid`. [Orch](../../docs/dfx/l2-timing.md#column-meanings) measures Host graph
+and image preparation for HBG and AICPU orchestration for TMR. Sched measures
+AICPU scheduling for both runtimes. AICore reports the separate kernel window.
+`tools/benchmark_rounds.sh` uses the same columns and skips missing measurements.
+The scene test only *emits* the markers to stderr; tee a run
 to a file (`python test_*.py … --rounds N > run.log 2>&1`) and pass `run.log`
 here. Because grouping is per `(pid, inv)`, this captures **L3 multi-round**
 (every chip-child invocation), not just round 0.
