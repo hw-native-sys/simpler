@@ -12,10 +12,15 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -24,14 +29,14 @@
 // The submission template owns its sources. The shared representation contains only values.
 struct GroupTaskArgs {
     struct TensorSlot {
-        std::vector<Tensor> sources;
+        std::pmr::vector<Tensor> sources;
         // A one-element sequence is still rank-indexed and requires a group of one.
         bool per_rank;
         TensorArgType tag;
         std::optional<TensorTransfer> transfer;
         int64_t offset_bytes;
         int64_t rank_stride_bytes;
-        std::string name;
+        std::pmr::string name;
         bool no_dep{false};
 
         Tensor view(size_t rank, size_t count, TensorTransfer *request = nullptr) const;
@@ -50,6 +55,42 @@ struct GroupTaskArgs {
 
     Tensor checked_tensor(size_t index, size_t rank, int32_t worker, size_t count, TensorTransfer *request) const;
     TaskArgs resolve(size_t rank, const std::vector<int32_t> &workers, const Contexts &contexts) const;
+};
+
+// Writers serialize edits. A live snapshot keeps its plan and arena across later edits.
+struct GroupTaskArgsEditor {
+    // The arena outlives all columns, including those held by native snapshots.
+    struct Storage {
+        Storage() = default;
+        Storage(const Storage &other);
+        std::pmr::monotonic_buffer_resource arena;
+        GroupTaskArgs plan;
+    };
+    std::shared_ptr<Storage> storage = std::make_shared<Storage>();
+
+    const GroupTaskArgs &plan() const { return storage->plan; }
+    std::shared_ptr<const GroupTaskArgs> snapshot() const { return {storage, &storage->plan}; }
+
+    GroupTaskArgs &edit() {
+        if (!storage.unique()) storage = std::make_shared<Storage>(*storage);
+        return storage->plan;
+    }
+
+    template <class Fill>
+    void add_tensor(
+        bool per_rank, TensorArgType tag, std::optional<TensorTransfer> transfer, int64_t offset_bytes,
+        int64_t rank_stride_bytes, std::string_view name, bool no_dep, Fill fill
+    ) {
+        if (!plan().scalars.empty()) throw std::logic_error("GroupTaskArgs: cannot add tensor after scalar");
+        auto &args = edit();
+        auto *arena = &storage->arena;
+        GroupTaskArgs::TensorSlot slot{
+            std::pmr::vector<Tensor>(arena), per_rank, tag, transfer, offset_bytes, rank_stride_bytes,
+            std::pmr::string(name, arena),   no_dep
+        };
+        fill(slot.sources);
+        args.tensors.push_back(std::move(slot));
+    }
 };
 
 // All workers share one column image. The reader takes the exact image size and
