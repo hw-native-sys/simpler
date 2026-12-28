@@ -1021,7 +1021,7 @@ def prepare(repo: str, event: dict[str, Any]) -> None:
 
 def runner_proxy_defaults() -> None:
     """Use only local Network1 proxy settings, scoped to this process and its Git children."""
-    if COMMAND != "a3-network1":
+    if COMMAND not in {"a3-network1", "a5-network1"}:
         return
     # The runner service normally exports .env itself. A custom machine file
     # may only be loaded later, after the target checkout.

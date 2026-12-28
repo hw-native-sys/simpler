@@ -110,13 +110,13 @@ def harness(progress, monkeypatch, event):
     return run, pr, jobs, writes, checks
 
 
-@pytest.mark.parametrize("progress", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("progress", ["a3-network1", "a5-network1"], indirect=True)
 @pytest.mark.parametrize("conclusion,state", [("success", "success"), ("skipped", "error"), ("neutral", "error")])
 def test_network1_completion_reports_only_the_requested_suite_on_a_shared_head(
     progress, event, harness, conclusion, state
 ):
     run, _, jobs, writes, checks = harness
-    suite = "st-network1-onboard-a2a3"
+    (suite,) = progress.control.CONFIG["jobs"]
     checks.append({"context": "ci/run/a5 / ut-a5", "id": 200, "state": "pending"})
     run["status"] = "completed"
     jobs[0].update(name=f"{suite} / {suite}", status="completed", conclusion=conclusion)
@@ -124,8 +124,8 @@ def test_network1_completion_reports_only_the_requested_suite_on_a_shared_head(
     progress.monitor(REPO, event)
     (write,) = writes
     assert write[1] == {
-        "context": f"ci/run/a3-network1 / {suite}",
-        "description": f"A3 Network1 CI 50 attempt 1 (workflow 99 #8): {conclusion.capitalize()}",
+        "context": f"{progress.control.STATUS_CONTEXT} / {suite}",
+        "description": f"{progress.control.LABEL} CI 50 attempt 1 (workflow 99 #8): {conclusion.capitalize()}",
         "state": state,
         "target_url": f"https://github.com/{REPO}/actions/runs/50/job/101",
     }
@@ -755,19 +755,19 @@ def test_denied_manual_run_cannot_publish_suite_results(progress, monkeypatch, e
     assert not writes
 
 
-@pytest.mark.parametrize("progress", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("progress", ["a3-network1", "a5-network1"], indirect=True)
 def test_delay_cannot_overwrite_newer_suite_when_aggregate_lags(progress, monkeypatch, event, harness):
     old, _, jobs, writes, checks = harness
-    suite = "st-network1-onboard-a2a3"
+    (suite,) = progress.control.CONFIG["jobs"]
     old["status"] = "completed"
     jobs[0].update(name=f"{suite} / {suite}", status="completed", conclusion="success")
     newer = {**old, "id": 51, "run_number": old["run_number"] + 1, "conclusion": "failure"}
     prior = {
         "id": 100,
-        "context": f"ci/run/a3-network1 / {suite}",
+        "context": f"{progress.control.STATUS_CONTEXT} / {suite}",
         "state": "failure",
         "target_url": f"https://github.com/{REPO}/actions/runs/51/job/111",
-        "description": "A3 Network1 CI 51 attempt 1 (workflow 99 #9): Failure",
+        "description": f"{progress.control.LABEL} CI 51 attempt 1 (workflow 99 #9): Failure",
     }
     checks.append(prior)
     original = progress.control.api
@@ -783,11 +783,11 @@ def test_delay_cannot_overwrite_newer_suite_when_aggregate_lags(progress, monkey
     assert checks == [prior]
 
 
-@pytest.mark.parametrize("progress", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("progress", ["a3-network1", "a5-network1"], indirect=True)
 @pytest.mark.parametrize("proof", ["sequence", "timestamp", "ambiguous", "unbound", "service-error", "newer"])
 def test_deleted_suite_owner_requires_order_and_current_binding(progress, monkeypatch, event, harness, proof):
     run, _, jobs, writes, checks = harness
-    suite = "st-network1-onboard-a2a3"
+    (suite,) = progress.control.CONFIG["jobs"]
     run.update(status="completed", conclusion="failure", created_at="2026-11-01T10:00:00Z")
     jobs[0].update(name=f"{suite} / {suite}", status="completed", conclusion="failure")
     order = " (workflow 99 #7)" if proof in {"sequence", "unbound", "service-error"} else ""
@@ -805,7 +805,7 @@ def test_deleted_suite_owner_requires_order_and_current_binding(progress, monkey
                 "context": f"{progress.control.STATUS_CONTEXT} / {suite}",
                 "id": 110,
                 "state": "success",
-                "description": f"A3 Network1 CI 49 attempt 1{order}: Success",
+                "description": f"{progress.control.LABEL} CI 49 attempt 1{order}: Success",
                 "target_url": f"https://github.com/{REPO}/actions/runs/49/job/77",
                 "created_at": "2026-11-01T09:59:59Z" if proof == "timestamp" else run["created_at"],
             },

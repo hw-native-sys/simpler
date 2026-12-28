@@ -5,9 +5,10 @@ On an open PR targeting this repository's `main`, post one command:
 | Command | Hardware tests | Aggregate check |
 | ------- | -------------- | --------------- |
 | `/run a3-network1` or `/run-a3-network1` | Daily's A3 two-machine Network1 suite | `ci/run/a3-network1` |
+| `/run a5-network1` or `/run-a5-network1` | [A5 two-machine Direct MPI peer reads](../ci.md#multi-machine-network1-jobs) | `ci/run/a5-network1` |
 
 A5 UT and onboard scene tests run in automatic PR CI on affected changes.
-The A5 comment command is disabled. Its UT and onboard workflows share
+The general `/run a5` command stays disabled. Its UT and onboard workflows share
 the same revision checks as Network1 when called from the command workflow.
 Automatic PR CI uses the merge from its own event. Daily uses the revision
 selected for that run. Neither passes a command PR number to the test jobs.
@@ -18,6 +19,11 @@ or close it with `abandon <request-id>`. Edited comments and unrecognized
 arguments do not admit tests. A substring prefilter may start the small hosted router when
 someone quotes an alias; the Python controller checks the complete command
 before any dispatch or status write.
+
+Before authorizing a run, inspect any PR changes to the tests, local actions
+and verification tools. They run from the approved merge. The status
+publisher checks the workflow and job results without independently
+validating the test artifacts.
 
 ## Execution and feedback
 
@@ -55,12 +61,18 @@ branch and request Network1 again after automatic CI starts.
    the PR and retry. Git commands share a three-minute budget per check.
    A timeout leaves mergeability unverified. The check never changes the
    tested commit.
-   The workflow calls `_st-network1.yml` with platform `a2a3` on the Daily
-   runner pool. Before checking out the test merge, the runner rechecks the
+   Both commands call `_st-network1.yml`. A3 uses platform `a2a3` on the
+   Daily runner pool. A5 uses platform `a5` on `a5pod`.
+   Before checking out the test merge, the runner rechecks the
    PR state, target and head. If `main` moved during queueing, it repeats the
    Git conflict check against the new tip. The runner has six minutes for
    this step, including API retries and the three-minute Git budget.
-   The two-machine suite must pass.
+   After checkout, A5 checks that the pinned merge contains the peer
+   launcher, verifier and matching Network1 actions before installing
+   dependencies or reserving devices. If the merge predates A5 support,
+   update the PR branch from `main`, wait for a new automatic CI run and
+   post `/run a5-network1` again. Repeating the command on the old snapshot
+   cannot supply the missing files. The two-machine suite must pass.
 4. `ci-command-status.yml` publishes the selected command’s aggregate check.
    `ci-command-progress.yml` directly mirrors suite progress under
    `ci/run/<command> / <suite>` with job-log links. Skipped and neutral suites report an error with the original conclusion.

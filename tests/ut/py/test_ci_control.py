@@ -157,14 +157,17 @@ def test_a5_dispatch_binds_pending_before_tests_and_progress(controller, event, 
     assert writes[3][0].endswith("/ci-command-progress.yml/dispatches")
 
 
-@pytest.mark.parametrize("controller", ["a3-network1"], indirect=True)
-def test_network1_routes_only_its_command_and_reports_the_tested_merge(controller, event, a5_api):
+@pytest.mark.parametrize("controller", ["a3-network1", "a5-network1"], indirect=True)
+@pytest.mark.parametrize("separator", [" ", "-"])
+def test_network1_routes_only_its_command_and_reports_the_tested_merge(controller, event, a5_api, separator):
     access, _, _, calls, _, _ = a5_api
-    for comment in ("/run a5", "please /run a3-network1", "/run a3-network1 extra"):
+    command = controller.COMMAND
+    other = "a3-network1" if command == "a5-network1" else "a5-network1"
+    for comment in ("/run a5", f"/run {other}", f"please /run {command}", f"/run {command} extra"):
         event["comment"]["body"] = comment
         controller.dispatch(REPO, event)
     assert not calls
-    event["comment"]["body"] = "/run a3-network1"
+    event["comment"]["body"] = f"/run{separator}{command}"
     access.update(permission="write", role_name="write")
     with pytest.raises(ValueError, match="maintain or admin"):
         controller.dispatch(REPO, event)
@@ -172,14 +175,15 @@ def test_network1_routes_only_its_command_and_reports_the_tested_merge(controlle
     access.update(role_name="maintain")
     controller.dispatch(REPO, event)
     pending, hardware, bound, progress = [(path, payload) for path, payload in calls if payload]
-    assert pending[1]["context"] == bound[1]["context"] == "ci/run/a3-network1"
-    assert hardware[0].endswith("/ci-a3-network1.yml/dispatches")
+    assert pending[1]["context"] == bound[1]["context"] == f"ci/run/{command}"
+    assert hardware[0].endswith(f"/ci-{command}.yml/dispatches")
     assert hardware[1]["inputs"]["merge_sha"] == MERGE
-    assert progress[1]["inputs"] == {"run_id": "50", "command": "a3-network1"}
-    needs = {"prepare": {"result": "success"}, "st-network1-onboard-a2a3": {"result": "success"}}
+    assert progress[1]["inputs"] == {"run_id": "50", "command": command}
+    suite = "st-network1-onboard-a5" if command == "a5-network1" else "st-network1-onboard-a2a3"
+    needs = {"prepare": {"result": "success"}, suite: {"result": "success"}}
     controller.aggregate(needs)
-    needs["st-network1-onboard-a2a3"]["result"] = "skipped"
-    with pytest.raises(ValueError, match="st-network1-onboard-a2a3"):
+    needs[suite]["result"] = "skipped"
+    with pytest.raises(ValueError, match=suite):
         controller.aggregate(needs)
 
 
@@ -616,7 +620,7 @@ def publication(control, monkeypatch, pr):
     return run, jobs, candidates, writes
 
 
-@pytest.mark.parametrize("controller", ["a5", "a3-network1"], indirect=True)
+@pytest.mark.parametrize("controller", ["a5", "a3-network1", "a5-network1"], indirect=True)
 def test_native_rerun_updates_original_head(control, publication):
     _, _, _, writes = publication
     control.publish(REPO, {"workflow_run": {"id": 50}})
@@ -1716,9 +1720,9 @@ def test_denied_manual_dispatch_cannot_supersede_or_publish(control, monkeypatch
     assert [payload["state"] for _, payload in writes] == ["success"]
 
 
-@pytest.mark.parametrize("controller", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("controller", ["a3-network1", "a5-network1"], indirect=True)
 def test_current_conflict_rejects_an_existing_ci_merge(controller, pr, event, a5_api):
-    event["comment"]["body"] = "/run a3-network1"
+    event["comment"]["body"] = f"/run {controller.COMMAND}"
     pr["mergeable"] = False
     with pytest.raises(ValueError, match="GitHub reports merge conflicts.*retry"):
         controller.command_route(REPO, event)
@@ -1787,7 +1791,7 @@ def test_repeated_comment_dispatch_count(controller, monkeypatch, pr, event, a5_
     assert sum(path.endswith("/ci-a5-comment.yml/dispatches") for path, _ in calls) == posts
 
 
-@pytest.mark.parametrize("controller", ["a5", "a3-network1"], indirect=True)
+@pytest.mark.parametrize("controller", ["a5", "a3-network1", "a5-network1"], indirect=True)
 @pytest.mark.parametrize("previous_base", [BASE, "d" * 40])
 @pytest.mark.parametrize("indexed", [False, True])
 def test_newer_ci_cannot_displace_an_unbound_request(
@@ -1848,7 +1852,7 @@ def test_completed_or_foreign_request_does_not_block_a_new_snapshot(control, pub
     assert not control.already_running_or_passed(REPO, pr, BASE, "43")
 
 
-@pytest.mark.parametrize("controller", ["a5", "a3-network1"], indirect=True)
+@pytest.mark.parametrize("controller", ["a5", "a3-network1", "a5-network1"], indirect=True)
 @pytest.mark.parametrize("child_first", [False, True])
 def test_recover_terminated_command_admits_only_one_hardware_run(controller, monkeypatch, event, a5_api, child_first):
     _, parent, jobs, calls, _, _ = a5_api
@@ -1952,7 +1956,7 @@ def pending_command(controller, monkeypatch, event, a5_api):
     return history
 
 
-@pytest.mark.parametrize("controller", ["a5", "a3-network1"], indirect=True)
+@pytest.mark.parametrize("controller", ["a5", "a3-network1", "a5-network1"], indirect=True)
 def test_abandon_deleted_ci_unblocks_new_snapshot_and_excludes_late_child(
     controller, monkeypatch, event, a5_api, pending_command
 ):
@@ -2053,10 +2057,10 @@ def test_abandon_requires_confirmed_unbound_owner(
     assert not any(payload for _, payload in calls)
 
 
-@pytest.mark.parametrize("controller", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("controller", ["a3-network1", "a5-network1"], indirect=True)
 def test_network1_uses_original_ci_merge_after_github_refresh(controller, monkeypatch, event, pr, a5_api):
     """The live merge can change after ordinary CI even with the same PR head."""
-    event["comment"]["body"] = "/run a3-network1"
+    event["comment"]["body"] = f"/run {controller.COMMAND}"
     pr["merge_commit_sha"] = "d" * 40
     pr["mergeable"] = None
     original = controller.api
@@ -2297,7 +2301,7 @@ def test_dispatch_blocks_a_conflict_when_main_advances_during_queueing(controlle
 
 
 @pytest.mark.parametrize("state", ["clean", "closed", "conflict", "push", "retarget", "deleted", "advanced", "stale"])
-@pytest.mark.parametrize("controller", ["a3-network1", "a5"], indirect=True)
+@pytest.mark.parametrize("controller", ["a3-network1", "a5-network1", "a5"], indirect=True)
 def test_command_rechecks_queued_pr_on_the_runner(controller, monkeypatch, pr, state):
     monkeypatch.setenv("CI_PR_NUMBER", "123")
     monkeypatch.setenv("CI_HEAD_SHA", HEAD)
@@ -2420,7 +2424,7 @@ def test_runner_read_reports_public_causes_without_credentials(
     assert merge_clock == ([1] if code in {None, 502} else [])
 
 
-@pytest.mark.parametrize("controller", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("controller", ["a3-network1", "a5-network1"], indirect=True)
 @pytest.mark.parametrize("custom", [False, True])
 def test_preflight_uses_only_local_proxy_defaults(controller, monkeypatch, tmp_path, custom):
     config = tmp_path / ("runner.env" if custom else ".env")

@@ -41,6 +41,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 60
     env:
+      NETWORK1_PLATFORM: ${{ inputs.platform }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
@@ -71,7 +72,7 @@ jobs:
         if: inputs.pr_number != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_COMMAND: a3-network1
+          CI_COMMAND: ${{ inputs.platform == 'a5' && 'a5-network1' || 'a3-network1' }}
           CI_PR_NUMBER: ${{ inputs.pr_number }}
           CI_HEAD_SHA: ${{ inputs.head_sha }}
           CI_CHECKOUT_SHA: ${{ inputs.ref }}
@@ -85,6 +86,22 @@ jobs:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+
+      - name: Verify A5 Network1 checkout
+        if: inputs.platform == 'a5'
+        run: |
+          # The workflow comes from main, but the actions and tools come from the pinned merge.
+          stage=.github/actions/network1-stage/action.yml
+          run=.github/actions/network1-run-pytest/action.yml
+          if [[ ! -s tools/ci/network1_hydra.py || ! -s tools/ci/verify_a5_network1.py ]] ||
+             ! grep -Fq 'tools/ci/network1_hydra.py' "$stage" ||
+             ! grep -Fq 'pins.sha256' "$stage" ||
+             ! grep -Fq 'tools/ci/network1_hydra.py --serve' "$run" ||
+             ! grep -Fq -- '--environment-receipts' "$run" ||
+             ! grep -Fq -- '--junitxml' "$run"; then
+            echo "::error::The pinned merge lacks A5 Network1 support. Please update the PR branch from main, wait for a new automatic CI run, then post /run a5-network1 again."
+            exit 1
+          fi
 
       # Each network1 machine carries one .env describing itself and its peer, so
       # this job never has to work out which machine it landed on.
@@ -199,6 +216,12 @@ jobs:
             exit 1
           fi
 
+          # The A5 peer matrix uses one card per host, including on a larger pool.
+          if [[ "$NETWORK1_PLATFORM" == a5 ]]; then
+            NETWORK1_LOCAL_DEVICES=${NETWORK1_LOCAL_DEVICES%%,*}
+            NETWORK1_REMOTE_DEVICES=${NETWORK1_REMOTE_DEVICES%%,*}
+          fi
+
           for key in NETWORK1_MACHINE NETWORK1_LOCAL_IP NETWORK1_LOCAL_DEVICES \
                      NETWORK1_REMOTE_MACHINE NETWORK1_REMOTE_HOST NETWORK1_REMOTE_DEVICES \
                      NETWORK1_REMOTE_USER NETWORK1_REMOTE_SSH_PORT \
@@ -239,7 +262,7 @@ jobs:
         uses: ./.github/actions/network1-run-pytest
         with:
           pytest-args: >-
-            examples tests/st
+            ${{ inputs.platform == 'a5' && 'tests/st/a2a3/host_build_graph/worker_async_fifo/test_mpi_retained_peer.py::test_mpi_same_domain_peer_network1 --manual include' || 'examples tests/st' }}
             --level 4
             --platform ${{ inputs.platform }}
             --device ${{ env.NETWORK1_LOCAL_DEVICES }}
@@ -247,6 +270,12 @@ jobs:
             -v
             --require-pto-isa
             --pto-session-timeout 1200
+
+      - name: Verify A5 Network1 results
+        if: inputs.platform == 'a5'
+        run: |
+          set -eo pipefail
+          .venv/bin/python -m tools.ci.verify_a5_network1 "$RUN_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Clear the network1 staging tree
         if: always() && steps.checkout.outcome == 'success' && steps.stage.outcome != 'skipped'
@@ -267,7 +296,7 @@ jobs:
           persist-credentials: false
 
       - name: Upload logs
-        if: (failure() || cancelled()) && steps.diagnostics.outcome == 'success'
+        if: always() && (inputs.platform == 'a5' || failure() || cancelled()) && steps.diagnostics.outcome == 'success'
         continue-on-error: true
         uses: ./.ci-support/.github/actions/upload-diagnostics
         with:

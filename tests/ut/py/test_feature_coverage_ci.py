@@ -617,11 +617,9 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
             assert "--exclude-level" not in args
 
 
-@pytest.mark.parametrize(("elapsed", "remaining"), [(120, 3390), (3509, 1), (3510, 0)])
-def test_network1_counts_checkout_and_preflight_against_the_job_timeout(tmp_path, elapsed, remaining):
+def _network1_peer_request(tmp_path, elapsed, platform):
     workflow = yaml.load((ROOT / ".github/workflows/_st-network1.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["run"]
-    assert elapsed + remaining + 90 == int(job["timeout-minutes"]) * 60
     timer = job["steps"][0]
     assert timer["name"] == "Record Network1 job start"
     action = yaml.load((ROOT / ".github/actions/network1-run-pytest/action.yml").read_text(), Loader=yaml.BaseLoader)
@@ -629,7 +627,7 @@ def test_network1_counts_checkout_and_preflight_against_the_job_timeout(tmp_path
 
     # Stop at the first peer request without reserving any devices.
     helper = tmp_path / "ssh.sh"
-    helper.write_text('network1_ssh() { echo "$1" > "$RUN_DIR/request"; return 42; }\n')
+    helper.write_text('network1_ssh() { printf "%s\\n" "$1" > "$RUN_DIR/request"; return 42; }\n')
     script = f"""date() {{ echo "$now"; }}
 now=1000
 {timer["run"]}
@@ -644,7 +642,8 @@ now=$((now + {elapsed}))
             "RUNNER_TEMP": str(tmp_path),
             "RUN_DIR": str(tmp_path),
             "NETWORK1_SSH_HELPER": str(helper),
-            "REMOTE_WORKDIR": "/peer",
+            "REMOTE_WORKDIR": str(tmp_path),
+            "NETWORK1_PLATFORM": platform,
             "NETWORK1_REMOTE_DEVICES": "0",
             "GITHUB_RUN_ID": "1",
             "GITHUB_RUN_ATTEMPT": "1",
@@ -653,7 +652,13 @@ now=$((now + {elapsed}))
         capture_output=True,
         text=True,
     )
-    request = tmp_path / "request"
+    return result, tmp_path / "request", int(job["timeout-minutes"]) * 60
+
+
+@pytest.mark.parametrize(("elapsed", "remaining"), [(120, 3390), (3509, 1), (3510, 0)])
+def test_network1_counts_checkout_and_preflight_against_the_job_timeout(tmp_path, elapsed, remaining):
+    result, request, budget = _network1_peer_request(tmp_path, elapsed, "a2a3")
+    assert elapsed + remaining + 90 == budget
     if remaining:
         assert result.returncode == 42, result.stderr
         assert f"--max-time {remaining} " in request.read_text()
@@ -661,6 +666,164 @@ now=$((now + {elapsed}))
         assert result.returncode == 1
         assert "network1 job time expired before task submission" in result.stderr
         assert not request.exists()
+
+
+@pytest.mark.parametrize(("platform", "mode"), [("a2a3", "--hold"), ("a5", "--serve")])
+@pytest.mark.parametrize("queued", [180, 300, 301])
+def test_network1_peer_timeout_includes_queue_wait(tmp_path, queued, platform, mode):
+    result, request, _ = _network1_peer_request(tmp_path, 3210, platform)
+    assert result.returncode == 42, result.stderr
+    assert "--max-time 300 " in request.read_text()
+
+    # Replay the captured task-submit and bash -lc arguments on a simulated peer.
+    timeout = tmp_path / "timeout"
+    timeout.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > timeout-args\n')
+    timeout.chmod(0o700)
+    peer = """
+date() { echo "$NOW"; }
+npu-smi() { :; }
+task-submit() { eval "$5"; }
+bash() { eval "$2"; }
+"""
+    result = subprocess.run(
+        ["/bin/bash", "-e", "-c", peer + request.read_text()],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "NOW": str(1000 + 3210 + queued),
+            "TASKQUEUE_TASK_ID": "task_1",
+            "TASK_DEVICE": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    args = tmp_path / "timeout-args"
+    if queued >= 300:
+        assert result.returncode == 124, result.stderr
+        assert not args.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        command = args.read_text().splitlines()
+        assert command[-4:] == ["120s", ".venv/bin/python", "tools/ci/network1_hydra.py", mode]
+        assert "--kill-after=10s" in command
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+@pytest.mark.parametrize(
+    ("scenario", "run_exit", "cleanup_exit"),
+    [
+        ("peer_timeout", 1, 1),
+        ("exit_before_stop", 0, 1),
+        ("exit_at_kill", 0, 1),
+        ("no_ack", 0, 1),
+        ("graceful", 0, 0),
+        ("timeout_at_stop", 0, 1),
+        ("deadline", 1, 0),
+        ("local_error", 7, 0),
+        ("log_failure", 0, 1),
+        ("stop", 0, 0),
+    ],
+)
+def test_network1_final_poll_and_peer_retirement(tmp_path, platform, scenario, run_exit, cleanup_exit):
+    action = yaml.load((ROOT / ".github/actions/network1-run-pytest/action.yml").read_text(), Loader=yaml.BaseLoader)
+    run, cleanup = action["runs"]["steps"][-2:]
+    assert cleanup["if"] == "always()"
+    (tmp_path / "network1-job-start").write_text("1000")
+    helper = tmp_path / "ssh.sh"
+    # Both tasks run through the first poll. Advance the queue between polls without running either payload.
+    helper.write_text(
+        """
+RUNNER_TEMP=$RUN_DIR GITHUB_WORKSPACE=$RUN_DIR GITHUB_RUN_ID=1 GITHUB_RUN_ATTEMPT=1
+NETWORK1_LOCAL_DEVICES=0 NETWORK1_REMOTE_DEVICES=0 NETWORK1_MACHINE=local NETWORK1_REMOTE_HOST=peer
+NETWORK1_LOCAL_IP=local NETWORK1_MPI_PYTHON=dummy NETWORK1_L3_SESSION_TIMEOUT_S=1 NETWORK1_CANN_ENV=dummy
+SIMPLER_SCHEDULER_TIMEOUT_MS=1 SIMPLER_OP_EXECUTE_TIMEOUT_US=1 SIMPLER_STREAM_SYNC_TIMEOUT_MS=1
+REMOTE_TARGET=peer REMOTE_WORKDIR=/peer RSYNC_SSH=ssh PYTEST_ARGS=dummy
+
+sleep() { touch final; }
+date() { if [[ -e final && $SCENARIO == deadline ]]; then echo 4510; else echo 1000; fi; }
+task-submit() {
+  case "$1" in
+    --device) echo task_1 ;;
+    --status)
+      if [[ ! -e final ]]; then echo running
+      elif [[ "$2" == task_1 ]]; then
+        if [[ $SCENARIO == local_error ]]; then echo 'completed (exit=7)'; else echo 'completed (exit=0)'; fi
+      elif [[ $SCENARIO == peer_timeout || ($SCENARIO == timeout_at_stop && -e stopped) ]]; then
+        echo 'completed (exit=124)'
+      elif [[ $SCENARIO == graceful && -e stopped ]]; then
+        echo 'completed (exit=0)'
+      elif [[ -e exited ]]; then
+        echo 'completed (exit=143)'
+      elif [[ -e stopped || ($SCENARIO == exit_before_stop && -e cleanup) ]]; then
+        echo 'completed (exit=130)'
+      else echo running; fi ;;
+    --kill)
+      touch kill_attempted
+      if [[ $SCENARIO == exit_at_kill ]]; then
+        # The task completed after --status. The queue returns success without sending a signal.
+        touch exited
+        return 0
+      fi
+      touch stopped ;;
+    --log) : ;;
+    *) return 42 ;;
+  esac
+}
+network1_ssh() {
+  case "$1" in
+    "task-submit --device "*) echo task_2 ;;
+    "task-submit "*) set -- $1; shift; task-submit "$@" ;;
+    *"network1_hydra.py --stop task_2")
+      if [[ $SCENARIO == exit_at_kill || $SCENARIO == no_ack ]]; then return 1; fi
+      touch stopped ;;
+    "grep -Fxq "*) : ;;
+    "test -d "*) [[ $NETWORK1_PLATFORM == a2a3 ]] ;;  # A5 must copy logs even if the probe fails.
+    *) return 42 ;;
+  esac
+}
+rsync() { touch copy_attempted; [[ $SCENARIO != log_failure ]]; }
+"""
+    )
+    env = {
+        "RUN_DIR": str(tmp_path),
+        "NETWORK1_SSH_HELPER": str(helper),
+        "NETWORK1_PLATFORM": platform,
+        "SCENARIO": scenario,
+    }
+
+    def execute(step):
+        return subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", step["run"]],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+
+    result = execute(run)
+    (tmp_path / "cleanup").touch()
+    retired = execute(cleanup)
+    assert result.returncode == run_exit, result.stderr
+    assert retired.returncode == cleanup_exit, retired.stderr
+    assert (tmp_path / "kill_attempted").exists() == (scenario in ("exit_at_kill", "no_ack"))
+    assert (tmp_path / "stopped").exists() == (scenario not in ("peer_timeout", "exit_before_stop", "exit_at_kill"))
+    assert (tmp_path / "copy_attempted").exists()
+    assert json.loads((tmp_path / "cleanup.json").read_text()) == {"complete": scenario != "log_failure"}
+    if scenario == "peer_timeout":
+        assert "exit=124" in result.stderr
+    elif scenario == "exit_at_kill":
+        assert (tmp_path / "exited").exists()
+        assert "exit=143" in retired.stderr
+    elif scenario == "no_ack":
+        assert "exit=130" in retired.stderr
+    elif scenario == "deadline":
+        assert "job time expired" in result.stderr
+    elif scenario == "stop":
+        assert "remote task task_2: completed (exit=130)" in retired.stdout
 
 
 def test_network1_prepares_selected_scenes_before_reserving_either_host(tmp_path):

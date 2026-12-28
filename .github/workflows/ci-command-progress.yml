@@ -6,20 +6,23 @@ on:
       command:
         description: Command that started the run
         type: choice
-        options: [a5, a3-network1]
+        options: [a5, a3-network1, a5-network1]
         default: a5
       run_id:
         description: Existing command CI run to monitor (does not rerun tests)
         type: string
         required: true
   workflow_run:
-    workflows: [CI A5 Comment, CI A3 Network1]
+    workflows: [CI A5 Comment, CI A3 Network1, CI A5 Network1]
     types: [in_progress, completed]
 
 permissions: {}
 
 env:
-  CI_COMMAND: ${{ inputs.command || (github.event.workflow_run.name == 'CI A3 Network1' && 'a3-network1' || 'a5') }}
+  CI_COMMAND: >-
+    ${{ inputs.command ||
+        (github.event.workflow_run.name == 'CI A5 Network1' && 'a5-network1') ||
+        (github.event.workflow_run.name == 'CI A3 Network1' && 'a3-network1') || 'a5' }}
 
 jobs:
   route:

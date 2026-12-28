@@ -97,7 +97,7 @@ runs:
 
         {
           echo '#!/usr/bin/env bash'
-          declare -p SSH_OPTS REMOTE_TARGET NETWORK1_LOCAL_IP NETWORK1_REMOTE_HOST REMOTE_WORKDIR
+          declare -p SSH_OPTS REMOTE_TARGET NETWORK1_LOCAL_IP NETWORK1_REMOTE_HOST REMOTE_WORKDIR NETWORK1_PLATFORM
           cat <<'LAUNCHER'
         set -euo pipefail
         # Hydra sends [-x|-X] host "path/to/hydra_pmi_proxy" proxy-args.
@@ -109,6 +109,10 @@ runs:
           "$NETWORK1_LOCAL_IP"|localhost|127.0.0.1)
             exec "${proxy%\"}" "$@" ;;
           "$NETWORK1_REMOTE_HOST")
+            if [[ "$NETWORK1_PLATFORM" == a5 ]]; then
+              printf -v args ' %q' "$@"
+              exec ssh -x "${SSH_OPTS[@]}" "$REMOTE_TARGET" "cd '$REMOTE_WORKDIR' && exec .venv/bin/python tools/ci/network1_hydra.py$args"
+            fi
             exec ssh -x "${SSH_OPTS[@]}" "$REMOTE_TARGET" "'$REMOTE_WORKDIR/.venv/bin/hydra_pmi_proxy'" "$@" ;;
           *) echo "Unexpected Network1 Hydra host: $host" >&2; exit 2 ;;
         esac
@@ -119,6 +123,17 @@ runs:
         rsync -a --delete -e "$RSYNC_SSH" \
           --exclude .git --exclude .venv --exclude build --exclude output \
           "$GITHUB_WORKSPACE/" "$REMOTE_TARGET:$REMOTE_WORKDIR/"
+
+        if [[ "$NETWORK1_PLATFORM" == a5 ]]; then
+          # The peer receives the checked-out tree without .git. Keep the revision
+          # and the exact build pins with the logs on each host.
+          git rev-parse HEAD > "$RUN_DIR/revision.txt"
+          sha256sum pto_isa.pin tools/ci/direct-mpi-requirements.txt > "$RUN_DIR/pins.sha256"
+          network1_ssh "cd '$REMOTE_WORKDIR' && sha256sum -c -" < "$RUN_DIR/pins.sha256"
+          network1_ssh "mkdir -p '$REMOTE_WORKDIR/output/network1-ci'"
+          rsync -a -e "$RSYNC_SSH" "$RUN_DIR/revision.txt" "$RUN_DIR/pins.sha256" "$REMOTE_TARGET:$REMOTE_WORKDIR/output/network1-ci/"
+          echo "Network1 tested commit \`$(cat "$RUN_DIR/revision.txt")\`, PTO-ISA \`$(cat pto_isa.pin)\`" >> "$GITHUB_STEP_SUMMARY"
+        fi
 
         # The script goes to `bash -s` on stdin rather than to the peer's
         # default shell. The setup uses Bash features such as `pipefail`, and
