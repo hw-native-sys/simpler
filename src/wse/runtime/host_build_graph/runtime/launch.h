@@ -17,6 +17,7 @@
 #include "calendar_sync.h"
 #include "../common/kernel_mode.h"
 #include "wse/dma_types.h"
+#include "wse/urma_types.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
 
@@ -141,6 +142,8 @@ struct WseGraphDescriptor {
     uint64_t calendar_indices_offset, calendar_rows_offset;
     uint32_t group_count;
     uint64_t groups_offset;
+    // Descriptor-relative table of local wse::UrmaRegistration entries.
+    uint64_t urma_offset, urma_count;
 
     // Admission checks table bounds and the dense indices before this lookup.
     const WseCommPlan &communication(const WseNodePlan &node) const {
@@ -258,7 +261,8 @@ WseRun *wse_create_run_with_gm_windows(
     uint32_t devices_per_gm_domain, const wse::SramAllocation *, uint32_t allocation_count,
     const WseCalendarBinding *sync, uint32_t swimlane_level, char *error, size_t error_size,
     const wse::DmaPort *dma_ports = nullptr, const wse::GlobalMemoryWindow *global_windows = nullptr,
-    size_t global_window_count = 0, const wse::GroupPort *groups = nullptr, const wse::BarrierTracePort *trace = nullptr
+    size_t global_window_count = 0, const wse::GroupPort *groups = nullptr,
+    const wse::BarrierTracePort *trace = nullptr, const wse::UrmaPort *urma = nullptr
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);

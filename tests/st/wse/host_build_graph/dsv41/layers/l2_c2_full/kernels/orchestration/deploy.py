@@ -357,7 +357,13 @@ def seal(binding, sources, cache, index, placement, options):
         indexer_qw.index_quant_mode(options),
     )
     scan, attended = binding.stages["retrieval"], binding.stages["attention"]
-    held = hold_frames(sources, scan, attended, (*binding.bindings.allocation_tensors, *index.allocations))
+    # A graph-owned exchange buffer is not a published C2 result. Its batch
+    # holds the allocation across all layers; Combine still preflights every write.
+    tensors = binding.bindings.allocation_tensors
+    combine = binding.stages.get("combine")
+    if combine is not None and combine.graph_workspace_ids:
+        tensors = tuple(t for t in tensors if t.buffer.identity not in combine.graph_workspace_ids)
+    held = hold_frames(sources, scan, attended, (*tensors, *index.allocations))
     layer = PreparedLayer(binding.batch, producer, scan, attended, tasks, held, placement.remapped)
     binding.stages["scan_attention"] = layer
     binding.scan_producer = producer

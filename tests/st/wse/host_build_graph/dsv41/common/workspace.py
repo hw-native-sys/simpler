@@ -18,26 +18,6 @@ def require_device_order(worker, device_ids):
     return (device_id(worker, device_ids),)
 
 
-def _available_bytes(worker, window):
-    """Find the largest contiguous range usable by alloc_local in this application window."""
-    # Read the same reservations as alloc_local, including borrowed root inputs.
-    # The allocator remains responsible for the actual reservation and validation.
-    with worker._fixed_memory_lock:
-        occupied = [
-            (offset, size)
-            for _, origin, offset, size in worker._fixed_allocations.values()
-            if origin == window.identity
-        ]
-        occupied.extend(
-            (offset, size) for origin, offset, size in worker._fixed_input_ranges if origin == window.identity
-        )
-    cursor = largest = 0
-    for offset, size in sorted(occupied) + [(window.nbytes, 0)]:
-        largest = max(largest, offset - cursor)
-        cursor = (max(cursor, offset + size) + 127) // 128 * 128
-    return largest // 128 * 128
-
-
 def allocate_workspaces(batch, *stages, bytes_per_stage=None):
     """Split free SRAM by default, or reserve a fixed share for each stage in a multi-layer batch."""
     from simpler.task_interface import DataType  # noqa: PLC0415
@@ -67,12 +47,14 @@ def allocate_workspaces(batch, *stages, bytes_per_stage=None):
         if bytes_per_stage is not None:
             sizes.append(bytes_per_stage * len(requests[core]))
             continue
-        size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core))
+        size = memory.largest_local_block(core)
         if size < 128 * len(requests[core]):
             raise MemoryError(f"No aligned workspace on Core {core}")
         sizes.append(size)
     addresses, _ = allocate_frames(batch, cores, sizes)
-    for core, address in zip(cores, addresses, strict=True):
+    if len(cores) != len(addresses):
+        raise ValueError("expected one workspace allocation per Core")
+    for core, address in zip(cores, addresses):
         users = requests[core]
         units, extra = divmod(address.nbytes // 128, len(users))
         start = 0

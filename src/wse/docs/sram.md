@@ -630,6 +630,178 @@ of the same page. After `dma_wait_source`, it loads the staged page from local S
 The scene checks both outputs against the original KV values. In the report,
 the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
+## Cross-domain URMA reads and writes
+
+Use `submit_next_level_group` within one Worker. The Host registers disjoint
+local application SRAM or home GM windows during orchestration, outside Graph
+recording. A GM registration must use the Device's home GM mapping, excluding
+imported foreign GM views. Only Devices with registrations start a service
+thread. The shared control queue carries descriptors and acknowledgements.
+A readable registration publishes its offset within its Core's application
+SRAM or home GM. No process address is exchanged.
+
+For both Write and Read the destination service copies each row directly
+from a read-only view of the source backing into its local registered
+destination. The service maps each source window on first use and retains
+the view for this invocation. The OS mapping covers whole pages, but every
+transfer is checked against the exact registered byte range. These internal
+views do not enter the application's SRAM, GM import or DMA window tables.
+DMA and hardware Group membership remain local to each GM domain.
+Only PE workers in a `MULTI_THREAD` Block can issue URMA operations. A PE
+must release every ticket before returning control to its Core.
+
+Each endpoint uses a physical Device and Core ID, a nonzero window ID unique
+within that Core, a nonzero generation, and the memory space. The default
+space is `UrmaMemory::Sram`. For `UrmaMemory::Global` the Core identifies
+the service/submission endpoint; GM is shared by the domain's Devices.
+Both source and destination may independently be SRAM or GM. A notification
+uses application SRAM belonging to the destination endpoint Core, including
+when the payload lands in GM. The caller must coordinate access to aliased
+GM ranges registered through different Devices.
+
+In a managed SRAM graph, a registered window must stay outside private
+graph pools. A window in an explicit SRAM or GM argument must fit within
+one occupied byte range of that view. The service can read sources before
+the first task and clears notification words at startup. Use `IN` or
+`INOUT` for `Read`, `OUT` or `INOUT` for `Write` and `Notify`, and `INOUT`
+for `ReadWrite`. Independent home GM ranges retain their mapping checks.
+
+Use `UrmaAccess::Read` for a source, `Write` for a destination, or
+`ReadWrite` for a data window that serves both roles. These are distinct
+modes. A `ReadWrite` window does not grant notification access or order
+conflicting operations. Keep notification words in a disjoint `Notify`
+window. Source rows may overlap. A source stride of zero reads the same
+row repeatedly. Destination rows must be disjoint.
+
+For a write from Device 3 Core 2 to Device 7 Core 8 in two four-Device
+domains, bind the Tensors and register their byte ranges.
+
+```cpp
+// Host orchestration, using orchestration_api.h
+if (rt_wse_device_id() == 3) {
+    rt_wse_register_urma_window({2, 1, 1, wse::UrmaAccess::Read, src_addr, 4096});
+}
+if (rt_wse_device_id() == 7) {
+    rt_wse_register_urma_window({8, 2, 1, wse::UrmaAccess::Write, dst_addr, 4096});
+    rt_wse_register_urma_window({8, 3, 1, wse::UrmaAccess::Notify, ready_addr, 4});
+}
+```
+
+In a kernel including `wse/urma.h`:
+
+```cpp
+const wse::UrmaWindow src{3, 2, 1, 1}, dst{7, 8, 2, 1}, ready{7, 8, 3, 1};
+// Sending PE on D3:C2
+auto event = wse::urma_submit(args, {src, dst, 0, 0, 1, 4096, 0, 0, ready, 0, 1});
+wse::urma_wait(args, event);
+wse::urma_release(args, event);
+```
+
+```cpp
+// Receiving PE on D7:C8
+wse::urma_wait_notify(args, {7, 8, 3, 1}, 0, 1);
+// All 4096 bytes are visible to this PE.
+```
+
+For a pull from remote GM to local GM, register the source and destination
+using `UrmaAccess::Read` and `UrmaAccess::Write` with
+`UrmaMemory::Global` in both registrations. The destination PE issues the
+same transfer descriptor with the Read operation:
+
+```cpp
+const wse::UrmaWindow src{3, 2, 1, 1, wse::UrmaMemory::Global};
+const wse::UrmaWindow dst{7, 8, 2, 1, wse::UrmaMemory::Global};
+// Issuing PE on D7:C8. No source PE needs to submit a corresponding write.
+auto event = wse::urma_submit(args, {src, dst, 0, 0, 1, 4096, 0, 0,
+                                    {}, 0, 0, wse::UrmaOperation::Read});
+wse::urma_wait(args, event);
+wse::urma_release(args, event);
+```
+
+For a Write the destination acknowledges the request after it copies the
+data and publishes any requested notification. For a Read the source service
+validates the request in sequence and grants access. The requester completes
+the Event only after the local copy and optional notification. It holds later
+requests to the same peer until the copy finishes, so a following Write cannot
+overwrite the source during the Read. Other peers can continue independently.
+
+| Operation | Contract |
+| --------- | -------- |
+| `urma_submit` | Two outstanding tickets per PE. Write is issued by the source Core; Read by the destination Core. Specify source and destination offsets, rows, bytes per row and both byte strides. Keep the source stable until completion, and the destination reserved until its consumer finishes. |
+| `urma_test` / `urma_wait` | A successful result means all rows reached destination memory and the optional notification was published. Errors raise exceptions. Both waits default to 30 seconds. |
+| `urma_release` | The issuing PE releases each completed ticket exactly once before kernel return. |
+| `urma_wait_notify` | The destination PE acquires the exact nonzero epoch from an aligned 32-bit SRAM word. Each word starts at zero per invocation. Use increasing epochs and keep the data and epoch stable until consumed. |
+
+The application is responsible for publishing source readiness before issuing
+a Read and preventing source reuse until the requester's completion is
+known. URMA completion does not imply that a consumer has finished reading
+the destination. Omit the notification fields for a plain transfer. An
+empty batch requires zero rows, zero row bytes and a valid notification.
+A notification carries an epoch for a single transfer.
+
+Events can complete out of order across peers. Always wait for and
+release each Event, even for requests to one peer. The last Event or notification alone
+cannot establish completion of an entire batch.
+
+For example, the [KV page test](../../../tests/st/wse/host_build_graph/urma/kernels/kv_exchange.cpp)
+registers a `ReadWrite` GM pool and one separate SRAM notification word
+on each side. Each round reuses those windows.
+
+1. The producer domain fills its pages, synchronizes its local group and
+   sends a zero-byte Write with the ready epoch.
+2. The requester waits for that epoch, pulls three noncontiguous 40 KiB
+   pages by byte offset and completes each Event. Its group synchronizes
+   before other Devices inspect the local GM pool.
+3. After local validation the requester writes back one page from the same
+   pool, waits for completion and sends a zero-byte acknowledgement.
+   Only then may the producer observing the acknowledgement reuse the pages.
+
+Zero-byte operations still check the source and destination data windows.
+The two `ReadWrite` pools allow signalling in either direction. The
+acknowledgement is an application convention, separate from ticket release.
+
+The simulator supports up to 1024 windows and eight outgoing descriptor slots
+per participating Device, with up to 256 KiB of payload per request.
+An invalid request escaping the kernel, a leaked ticket, a blocking wait
+timeout or a failed peer aborts the invocation. Catching a timeout does
+not undo the cancellation. A false result from `urma_test` is nonfatal.
+
+Each Device keeps servicing requests after its local PEs finish, until all
+participating Devices have released their tickets and finished submitting.
+This drain observes run cancellation and peer liveness without imposing a
+separate limit on the difference between Device completion times.
+
+Rebuild the Host, PE executor, orchestration and kernels together after an
+ABI change. See
+[the cross-domain tests](../../../tests/st/wse/host_build_graph/urma/test_urma.py)
+for SRAM writes across two single-Device domains and all four SRAM/GM
+endpoint combinations in an eight-Device submission.
+
+### Optional URMA event log
+
+Set `SIMPLER_WSE_URMA_TRACE` to a local JSON Lines file before starting
+the Worker. Each participating Device appends to this file. The default
+is off. Sort by `monotonic_ns` across processes. These timestamps measure
+simulator wall time. No application payloads are logged.
+
+| Events | Correlation fields |
+| ------ | ------------------ |
+| `submit`, `ipc_ready`, `wait_done`, `release` | `run`, `engine`, `ticket` |
+| `ipc_ready`, optional `read_response`, `rx_write`, optional `notify`, `commit` | `run`, `op`, `src`, `dst`, `seq` |
+| `notify`, `consume` | `run`, `dst`, `dst_core`, `notify`, `notify_generation`, `offset`, `epoch` |
+
+Transfer records include `op` (read or write), `src_memory` and `dst_memory`
+(sram or gm), `src_offset`, `dst_offset`, `rows`, `row_bytes`,
+`src_stride_bytes` and `dst_stride_bytes`. Data offsets are relative to the
+registered windows. The separate `offset` refers to the notification word.
+A Read's `read_response` records the source service's grant. Its `commit`
+records the requester's completed copy and optional notification.
+A `timeout` identifies the waiting worker and either the ticket or the
+notification word with its `expected` and `observed` epochs.
+
+`consume` marks the successful PE acquire. The consumer may still be
+reading the payload. A failed run may end with a `cancel` event.
+
 ## Lifetime
 
 The Worker owns the fixed windows. `malloc` and `free` are unsupported on

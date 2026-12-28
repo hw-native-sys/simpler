@@ -11,15 +11,10 @@
 #include "group_service.h"
 #include "wse/host/barrier.h"
 #include "barrier_trace.h"
-#include <signal.h>
-#if defined(__linux__)
-#include <poll.h>
-#include <sys/syscall.h>
-#endif
+#include "peer_liveness.h"
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -70,23 +65,6 @@ struct GroupService::Header {
     uint32_t owner_valid, owner_device;
 };
 namespace {
-bool process_exited(pid_t pid) noexcept {
-    if (pid == getpid()) return false;
-#if defined(__linux__) && defined(SYS_pidfd_open)
-    // An unreaped child still answers kill(pid, 0), but its pidfd is readable at exit.
-    const int fd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
-    if (fd >= 0) {
-        pollfd peer{fd, POLLIN, 0};
-        const bool exited = poll(&peer, 1, 0) > 0 && (peer.revents & (POLLIN | POLLHUP));
-        close(fd);
-        return exited;
-    }
-#endif
-    siginfo_t info{};
-    if (waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid) return true;
-    return kill(pid, 0) == -1 && errno == ESRCH;
-}
-
 constexpr uint64_t Magic = 0x5753454752500006ull;
 timespec deadline() {
     timespec t{};

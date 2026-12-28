@@ -92,6 +92,9 @@ class Reference:
             self.cache["ids"] = result["ids"]
         if remote is None:
             remote = remote_expert_outputs(logical, result)
+        elif callable(remote):
+            # EP2 must recompute peer rows from this pass's dispatch input.
+            remote = remote(result)
         tail = layer_math.recipes_moe_tail(logical, result, remote_outputs=remote)
         x, pre = tail["layer_output"], result["ffn_coeff"][:, :4]
         self.boundary = x, pre

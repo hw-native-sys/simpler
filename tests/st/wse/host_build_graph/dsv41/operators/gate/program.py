@@ -99,7 +99,10 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None):
 def _header(binding, *, group_ids):
     if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
         raise ValueError("Gate requires two distinct groups")
-    return (group_ids[0] + 8 * group_ids[1], binding["capacity"], binding["external_rows"])
+    # Keep the low word for the single-rank external row count, including when peer == 0.
+    config = binding.get("ep2_config")
+    control = binding["external_rows"] | ((config.peer << 32) if config is not None else 0)
+    return (group_ids[0] + 8 * group_ids[1], binding["capacity"], control)
 
 
 def stage_views(binding, *, group_ids):

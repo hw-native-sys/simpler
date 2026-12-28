@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 #include "layout.h"
+#include "wse/urma_types.h"
 #include "../../../../common/orchestration/composition.h"
 #include <algorithm>
 #include <array>
@@ -24,7 +25,9 @@ inline void deploy(const ChipTaskArgs &root) {
     if (unsigned(root.tensor_count()) < Blocks || unsigned(root.scalar_count()) != Header + Blocks)
         throw std::invalid_argument("invalid gate root arguments");
     const auto device = rt_wse_device_id(), groups = root.scalar<unsigned>(0);
-    const unsigned capacity = root.scalar<unsigned>(1), extra = root.scalar<unsigned>(2);
+    const unsigned capacity = root.scalar<unsigned>(1);
+    const auto control = root.scalar<uint64_t>(2);
+    const unsigned peer = control >> 32;
     const unsigned score_group = groups & 7, dispatch_group = groups >> 3;
     if (!capacity || capacity % 8 || score_group >= WSE_GROUP_COUNT || dispatch_group >= WSE_GROUP_COUNT ||
         score_group == dispatch_group)
@@ -41,7 +44,7 @@ inline void deploy(const ChipTaskArgs &root) {
         const uint64_t word = root.scalar<uint64_t>(Header + rank);
         const unsigned slot = static_cast<unsigned>((word >> 16) & 7u);
         if (slot > 4) throw std::invalid_argument("invalid gate role slot");
-        if (word >> 42) throw std::invalid_argument("invalid gate role word");
+        const auto layer_tag = word >> 42;
         const unsigned core = static_cast<unsigned>(word & 255u);
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid gate owner");
         seen[core] = true;
@@ -54,9 +57,20 @@ inline void deploy(const ChipTaskArgs &root) {
         v.manual_dep = true;
         if (!v.is_contiguous || v.dtype != DataType::UINT8 || v.nbytes() < sizeof(Layout))
             throw std::invalid_argument("invalid gate frame");
+        if (layer_tag) {
+            if (layer_tag > 40 || !slot || slot > 3 || ((word >> 19) & 0x7fffff) || peer == device || capacity != 24 ||
+                v.nbytes() < sizeof(Layout) + ExchangeBytes)
+                throw std::invalid_argument("invalid gate EP2 root");
+            const unsigned id = window_base(layer_tag - 1, slot - 1);
+            const auto tx = v.buffer.addr + v.start_offset + v.nbytes() - ExchangeBytes;
+            const auto rx = tx + PacketBytes;
+            rt_wse_register_urma_window({core, id, 1, wse::UrmaAccess::Read, tx, PacketBytes});
+            rt_wse_register_urma_window({core, id + 1, 1, wse::UrmaAccess::Write, rx, PacketBytes});
+            rt_wse_register_urma_window({core, id + 2, 1, wse::UrmaAccess::Notify, rx + PacketBytes, 4});
+        }
         auto &block = blocks[rank];
         block.add_inout(v);
-        block.add_scalar(capacity, extra, device, word, groups);
+        block.add_scalar(capacity, control, device, word, groups);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }

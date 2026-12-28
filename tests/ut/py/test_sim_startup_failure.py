@@ -86,6 +86,10 @@ def _run_scene(arch, runtime, library):
         "--pto-session-timeout",
         "60",
     ]
+    return _run_startup_process(command, env)
+
+
+def _run_startup_process(command, env):
     with subprocess.Popen(
         command,
         cwd=_ROOT,

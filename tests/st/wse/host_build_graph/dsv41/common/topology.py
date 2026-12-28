@@ -64,7 +64,7 @@ def device_id(worker, selected=None):
         if len(selected) != 1:
             raise ValueError("DSv4.1 accepts exactly one Device")
         selected = selected[0]
-    actual = worker._config.get("device_id", 0)
+    actual = worker.topology.device_id
     if selected is not None and int(selected) != actual:
         raise ValueError("DSv4.1 placement must use the L2 Worker's executing Device")
     return actual

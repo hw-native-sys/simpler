@@ -108,6 +108,18 @@ void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint>
     }
 }
 
+void register_urma_window(OrchContext *ctx, const wse::UrmaRegistration &region) {
+    auto &state = launch_state(ctx);
+    try {
+        if (active_graph_recording(ctx->orchestrator))
+            throw std::invalid_argument("WSE URMA windows cannot be registered during Graph recording");
+        std::lock_guard lock(state.launches_mutex);
+        state.launches.urma_windows.push_back(region);
+    } catch (const std::exception &e) {
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+    }
+}
+
 void require_auto(OrchContext *ctx) {
     if (active_graph_recording(ctx->orchestrator) || ctx->orchestrator->in_manual_scope())
         throw std::invalid_argument("managed WSE SRAM requires direct Auto Scope submission");
@@ -432,6 +444,7 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     ops.submit_wse = submit;
     ops.submit_comm = submit_comm;
     ops.bind_sram = bind_sram;
+    ops.register_urma_window = register_urma_window;
     ops.tensor = create_tensor;
     ops.launch_state = &state;
     ctx->ops = &ops;

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <stdexcept>
+#include <string>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,6 +44,43 @@ void faulted(F fn) {
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
+void check_transfer_source(wse::SramStorage &peer, wse::SramStorage &target, int32_t core) {
+    const auto window = peer.window(core);
+    const auto count = target.allocations().size();
+    // The unaligned range crosses a page and ends at the final application byte.
+    constexpr uint64_t bytes = 4097;
+    const auto offset = window.bytes - bytes;
+    auto *data = reinterpret_cast<volatile std::byte *>(window.base + offset);
+    data[0] = std::byte{17};
+    data[bytes - 1] = std::byte{71};
+    const auto view = target.map_transfer_source(3, core, offset, bytes);
+    const volatile std::byte *alias = view.get();
+    assert(alias[0] == std::byte{17} && alias[bytes - 1] == std::byte{71});
+    data[1] = std::byte{29};
+    assert(alias[1] == std::byte{29});
+    faulted([&] {
+        *const_cast<volatile std::byte *>(alias) = std::byte{99};
+    });
+    assert(target.global_memory_windows().size() == 1 && target.allocations().size() == count);
+    refused([&] {
+        target.check_application(reinterpret_cast<uint64_t>(alias), 1);
+    });
+    refused([&] {
+        target.map_transfer_source(3, core, offset, bytes + 1);
+    });
+    refused([&] {
+        target.map_transfer_source(3, core, UINT64_MAX, 1);
+    });
+    refused([&] {
+        target.map_transfer_source(3, core, 0, 0);
+    });
+    refused([&] {
+        target.map_transfer_source(4, core, 0, 1);
+    });
+    refused([&] {
+        target.map_transfer_source(2, core, 0, 1);
+    });
+}
 int main(int argc, char **argv) {
     rlimit limit{0, 0};
     assert(setrlimit(RLIMIT_CORE, &limit) == 0);
@@ -54,13 +92,25 @@ int main(int argc, char **argv) {
     target.bind_group_memory(4);
     target.initialize(4);
     assert(source.global_memory_windows().size() == 1 && target.global_memory_windows().size() == 1);
+    wse::SramStorage peer({argv[1], ids, 3});
+    peer.bind_group_memory(3);
+    peer.initialize(3);
+    check_transfer_source(peer, target, 1);
+    const auto sram = std::filesystem::path(argv[1]) / ("sram-" + std::to_string(3 / wse::DEVICES_PER_GM_DOMAIN));
+    const auto original = std::filesystem::path(argv[1]) / "sram.saved";
+    std::filesystem::rename(sram, original);
+    std::filesystem::copy_file(original, sram);
+    refused([&] {
+        target.map_transfer_source(3, 1, 0, 1);
+    });
+    std::filesystem::rename(original, sram);
     if (!wse::DEFAULT_GLOBAL_MEMORY_BYTES) {
         assert(!source.window(wse::GLOBAL_MEMORY).bytes && !target.window(wse::GLOBAL_MEMORY).bytes);
         const auto local = source.window(0);
         *reinterpret_cast<uint32_t *>(local.base) = 42;
-        wse::SramStorage peer({argv[1], ids, 3});
-        peer.bind_group_memory(3);
-        peer.initialize(3);
+        refused([&] {
+            target.map_transfer_source(3, wse::GLOBAL_MEMORY, 0, 1);
+        });
         assert(peer.window(0, 0).base == local.base);
         assert(*reinterpret_cast<uint32_t *>(peer.window(0, 0).base) == 42);
         refused([&] {
@@ -68,6 +118,7 @@ int main(int argc, char **argv) {
         });
         return 0;
     }
+    check_transfer_source(peer, target, wse::GLOBAL_MEMORY);
     const auto home = source.window(wse::GLOBAL_MEMORY);
     assert(home.base != target.window(wse::GLOBAL_MEMORY).base);
     auto *data = reinterpret_cast<uint32_t *>(home.base + 4096);
@@ -171,6 +222,9 @@ int main(int argc, char **argv) {
     assert(close(replacement) == 0);
     refused([&] {
         target.import_gm(29, 0, 4096, 4096);
+    });
+    refused([&] {
+        target.map_transfer_source(3, wse::GLOBAL_MEMORY, 0, 1);
     });
     assert(*data == 71);
     std::filesystem::remove(backing);

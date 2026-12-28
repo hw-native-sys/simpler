@@ -295,21 +295,23 @@ static void project_entry(const Expert *experts, unsigned pe, unsigned capacity)
     }
 }
 
-// Preserve the full Down shard for the EP output. The combine exchange
-// reads only the eight local rows, packed in token order by one PE per slot.
-static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
+// EP2 Gate already places both origins in order. Validate before publishing the Down view.
+static void pack_local(const Expert &e, unsigned width, unsigned capacity, bool ep2) {
     constexpr unsigned tokens = 8;
     const auto count = *e.count;
-    if (count > capacity) __builtin_trap();
+    if (count > capacity || (ep2 && count != 2 * tokens)) __builtin_trap();
     unsigned seen = 0;
     for (unsigned row = 0; row < count; ++row) {
         const auto origin = e.origins[row];
-        if (origin.rank != 0) continue;
-        if (origin.token >= tokens || (seen & (1u << origin.token))) __builtin_trap();
-        seen |= 1u << origin.token;
-        peer::copy_bytes(e.output + origin.token * width, e.local + row * width, width * sizeof(BF));
+        if (!ep2 && origin.rank != 0) continue;
+        if (origin.rank > 1 || origin.token >= tokens) __builtin_trap();
+        const unsigned index = origin.rank * tokens + origin.token;
+        if (ep2 && index != row) __builtin_trap();
+        if (seen & (1u << index)) __builtin_trap();
+        seen |= 1u << index;
+        if (!ep2) peer::copy_bytes(e.output + index * width, e.local + row * width, width * sizeof(BF));
     }
-    if (seen != (1u << tokens) - 1) __builtin_trap();
+    if (seen != (1u << (ep2 ? 2 * tokens : tokens)) - 1) __builtin_trap();
 }
 
 static void publish_rows(const Expert &e, unsigned pe, unsigned capacity, unsigned width, const peer::Endpoint *table) {
@@ -353,6 +355,7 @@ void ffn_entry(int64_t *args) {
         phase.sync();
         uint8_t *inputs[4]{};
         const uint64_t *counts[4]{};
+        const bool ep2 = args[2] & 2;
         for (unsigned i = 0; i < 4; ++i) {
             const auto &d = layout.slots[i];
             if (!d.local && slot != i + 1) continue;
@@ -362,7 +365,8 @@ void ffn_entry(int64_t *args) {
                 auto *src = reinterpret_cast<uint8_t *>(source.sram);
                 if (!d.input) input = src;
                 else {
-                    const unsigned length = (slot == i + 1 ? capacity * 5280 : 0) + 8 + (d.packed ? capacity * 8 : 0);
+                    const bool origins = d.packed || (ep2 && d.local);
+                    const unsigned length = (slot == i + 1 ? capacity * 5280 : 0) + 8 + (origins ? capacity * 8 : 0);
                     exchange::gather_input(pe, source, input, length);
                 }
             }
@@ -390,7 +394,7 @@ void ffn_entry(int64_t *args) {
             e.count = counts[i];
             const unsigned rows = *e.count, width = i == 3 ? 64 : 96;
             if (rows > capacity) __builtin_trap();
-            if (d.packed) e.origins = reinterpret_cast<const down::Origin *>(e.count + 1);
+            if (d.packed || ep2) e.origins = reinterpret_cast<const down::Origin *>(e.count + 1);
             e.q = reinterpret_cast<F8 *>(a + d.q);
             e.s = reinterpret_cast<E8 *>(a + d.s);
             e.w = a + d.w;
@@ -430,8 +434,9 @@ void ffn_entry(int64_t *args) {
         phase.sync();
         if (args[2]) {
             if (experts[pe].local) {
-                experts[pe].output = reinterpret_cast<BF *>(a + layout.slots[pe].packed);
-                down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity);
+                const bool ordered = pe < 3 && ep2;
+                if (!ordered) experts[pe].output = reinterpret_cast<BF *>(a + layout.slots[pe].packed);
+                down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity, ordered);
             }
             pipe_sync();
             phase.sync();

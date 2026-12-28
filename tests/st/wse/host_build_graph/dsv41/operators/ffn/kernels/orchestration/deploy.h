@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 #include "layout.h"
+#include "wse/urma_types.h"
 #include "../../../../common/orchestration/composition.h"
 #include <algorithm>
 #include <array>
@@ -21,20 +22,42 @@
 
 namespace dsv41::ffn {
 inline void bind_combine_block(
-    const ChipTaskArgs &args, unsigned index, unsigned rank, unsigned device, unsigned group, CoreTaskArgs &block,
-    Tensor &frame, Tensor &table
+    const ChipTaskArgs &args, unsigned index, unsigned rank, unsigned device, uint64_t control, CoreTaskArgs &block,
+    Tensor &frame, Tensor &table, unsigned core, Tensor &workspace
 ) {
     frame = args.tensor(index).ref();
     table = args.tensor(index + 1).ref();
+    const unsigned round = epoch(control);
+    const auto bytes = round ? OutputBytes : CombineFrameBytes;
     if (args.tag(index) != TensorArgType::INOUT || args.tag(index + 1) != TensorArgType::INPUT || frame.ndims != 1 ||
         table.ndims != 1 || !frame.is_contiguous || !table.is_contiguous || frame.dtype != DataType::UINT8 ||
-        table.dtype != DataType::UINT8 || table.nbytes() != sizeof(CombineSources) ||
-        (frame.nbytes() != CombineFrameBytes && frame.nbytes() != CombineFrameBytes + CoefficientScratch))
+        table.dtype != DataType::UINT8 || table.nbytes() != table_bytes(round != 0) ||
+        (frame.nbytes() != bytes && frame.nbytes() != bytes + CoefficientScratch))
         throw std::invalid_argument("Combine frame or source table");
-    frame.manual_dep = table.manual_dep = true;
+    if (round) {
+        workspace = args.tensor(index + 2).ref();
+        if (args.tag(index + 2) != TensorArgType::INOUT || workspace.ndims != 1 || !workspace.is_contiguous ||
+            workspace.dtype != DataType::UINT8 || workspace.nbytes() != SharedScratch + ExchangeBytes)
+            throw std::invalid_argument("invalid EP2 Combine workspace");
+    } else {
+        // Preserve the single-rank stage ABI; its shared scratch is the frame's suffix.
+        const unsigned split = frame.nbytes() - SharedScratch;
+        workspace = frame.slice(0, split, frame.nbytes());
+        frame = frame.slice(0, 0, split);
+    }
+    frame.manual_dep = table.manual_dep = workspace.manual_dep = true;
     block.add_inout(frame);
+    block.add_inout(workspace);
     block.add_input(table);
-    block.add_scalar(rank, device, group);
+    if (round == 1) {
+        using wse::UrmaAccess;
+        const auto exchange = workspace.buffer.addr + workspace.start_offset + SharedScratch;
+        const unsigned id = window_id(rank);
+        rt_wse_register_urma_window({core, id, 1, UrmaAccess::Read, exchange, ReturnBytes});
+        rt_wse_register_urma_window({core, id + 1, 1, UrmaAccess::Write, exchange + ReturnBytes, ReturnBytes});
+        rt_wse_register_urma_window({core, id + 2, 1, UrmaAccess::Notify, exchange + 2 * ReturnBytes, 8});
+    }
+    block.add_scalar((uint64_t(device) << 32) | rank, control);
 }
 
 inline void deploy(const ChipTaskArgs &root) {
@@ -80,12 +103,17 @@ inline void deploy(const ChipTaskArgs &root) {
 
 inline void deploy_combine(const ChipTaskArgs &args) {
     constexpr unsigned Blocks = 80;
-    if (unsigned(args.tensor_count()) != 2 * Blocks || unsigned(args.scalar_count()) != 1)
-        throw std::invalid_argument("invalid Combine arguments");
-    const auto device = rt_wse_device_id(), group = args.scalar<unsigned>(0);
-    if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid Combine Group");
+    if (unsigned(args.scalar_count()) != 1) throw std::invalid_argument("invalid Combine arguments");
+    const auto device = rt_wse_device_id();
+    const auto control = args.scalar<uint64_t>(0);
+    const unsigned group = control & 7, round = epoch(control);
+    if (group >= WSE_GROUP_COUNT || control >> 41 || round > 40 || (!round && peer_device(control)) ||
+        (round && peer_device(control) == device))
+        throw std::invalid_argument("invalid Combine Group or EP2 configuration");
+    const unsigned stride = round ? 3 : 2;
+    if (unsigned(args.tensor_count()) != stride * Blocks) throw std::invalid_argument("invalid Combine tensors");
     std::vector<CoreTaskArgs> tasks(Blocks);
-    std::vector<std::array<Tensor, 2>> views(Blocks);
+    std::vector<std::array<Tensor, 3>> views(Blocks);
     std::vector<wse::GroupEndpoint> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -94,7 +122,10 @@ inline void deploy_combine(const ChipTaskArgs &args) {
         const auto core = physical_core_id(interleaved_owner(rank));
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, core, pe});
-        bind_combine_block(args, 2 * rank, rank, device, group, tasks[rank], views[rank][0], views[rank][1]);
+        bind_combine_block(
+            args, stride * rank, rank, device, control, tasks[rank], views[rank][0], views[rank][1], core,
+            views[rank][2]
+        );
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&tasks[rank]);
     }

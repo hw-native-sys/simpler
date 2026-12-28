@@ -41,6 +41,7 @@ struct WseLaunchRecords {
     std::vector<WseTensorNotify> notifications;
     std::vector<WseTensorWait> tensor_waits;
     std::vector<WseGroupDefinition> groups;
+    std::vector<wse::UrmaRegistration> urma_windows;
     std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> graphs;
