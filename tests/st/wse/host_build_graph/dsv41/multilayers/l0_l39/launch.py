@@ -10,9 +10,11 @@
 """One native group containing every device's backbone tasks."""
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, TaskArgs
+from simpler.task_interface import TaskArgs
+from simpler.wse._arena import build_hbg_callable
 
 from ...common import fixed_global_regions as storage
+from ...common.host_binding import window_tensor
 from ...layers.l0_swa import program as swa
 from ...layers.l2_c2_full.kernels.orchestration import cache_producers
 from ...operators.sparse_attn import program as attention
@@ -32,18 +34,18 @@ def _compile(model, batch):
     root_args = TaskArgs()
     base = first.arguments()[0]
     for i in range(120):
-        root_args.add_tensor(base.tensor(i), base.tag(i))
+        root_args.add_tensor(window_tensor(model.windows[i], reserve=model.receiver_bytes), base.tag(i))
     for step, owner in zip(steps, layers, strict=True):
         if step.layer not in model.caches:
             continue
         args = owner.bindings.arguments()[0]
         root_args.add_tensor(args.tensor(120), args.tag(120))
-    Table().write(model.root, steps, model.devices, data)
+    Table(len(model.windows), root_args).write(model.root, steps, model.devices, data)
     kernels = children(model)
     platform = swa._descriptor(layers[0].built).platform
     binary = compile_root(model.root, platform=platform)
-    program = ChipCallable.build(
-        platform=platform,
+    program = build_hbg_callable(
+        pools=[(core, model.receiver_bytes) for core in model.cores],
         signature=first.signature()[:120] + [D.INOUT] * len(model.caches),
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",

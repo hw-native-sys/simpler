@@ -27,7 +27,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history impor
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference, make_inputs
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.sram import audit_sram
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.sram import audit_receivers, audit_sram
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.golden import nrms
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
@@ -291,14 +291,18 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     start = monotonic()
     with (
         patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit,
-        deploy(worker, samples(), device_ids=st_device_ids, build_dir=root / "build") as model,
+        deploy(
+            worker, samples(), device_ids=st_device_ids, build_dir=root / "build", dispatch_dir=root / "dispatch"
+        ) as model,
     ):
         assert model.run.finalized
         submit.assert_called_once()
         assert len(model.layers) == 40 and len(model.peak_bytes) == 120
         assert set(model.caches) == {2, 8, 14, 20}
         assert set(model.scans) == {2, 8, 14, 20, 24, 28, 32, 36}
+        receivers = audit_receivers(root / "dispatch", model)
         summary = dict(
+            receivers=receivers,
             submissions=submit.call_count,
             elapsed=monotonic() - start,
             sram_bound=max(model.peak_bytes.values()),

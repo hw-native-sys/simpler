@@ -23,8 +23,10 @@ PHYSICAL_CORES = 144
 CORES_PER_WORD = 64 // PHYSICAL_CORE_BITS
 
 
-def window_tensor(window):
-    size = window.nbytes
+def window_tensor(window, *, reserve=0):
+    if not 0 <= reserve < window.nbytes:
+        raise MemoryError("invalid SRAM pool reservation")
+    size = window.nbytes - reserve
     if size <= 0xFFFFFFFF:
         shape = (size,)
     elif size % 4096 == 0 and size // 4096 <= 0xFFFFFFFF:

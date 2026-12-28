@@ -324,11 +324,12 @@ uint8_t *bytes(int64_t value) {
 template <bool Compensated>
 void project_window_q(int64_t *args) {
     auto *local = bytes(args[0]);
+    auto *input = bytes(args[1]);
     QProjectionArgs a{
-        {reinterpret_cast<F8 *>(local + layout::QR_INPUT), reinterpret_cast<E8 *>(local + layout::QR_SCALES),
-         reinterpret_cast<F8 *>(local + layout::WQ), reinterpret_cast<E8 *>(local + layout::SQ)},
-        reinterpret_cast<float *>(local + layout::ROTATION),
-        reinterpret_cast<BF *>(local + layout::QUERY)
+        {reinterpret_cast<F8 *>(input + layout::QR_INPUT), reinterpret_cast<E8 *>(input + layout::QR_SCALES),
+         reinterpret_cast<F8 *>(local), reinterpret_cast<E8 *>(local + (layout::SQ - layout::WQ))},
+        reinterpret_cast<float *>(local + (layout::ROTATION - layout::WQ)),
+        reinterpret_cast<BF *>(local + (layout::QUERY - layout::WQ))
     };
     const unsigned pe = get_pe_id();
     if constexpr (Compensated) project_query<QueryAccumulator>(pe, a);
@@ -338,14 +339,13 @@ void project_window_q(int64_t *args) {
 void project_window_kv(int64_t *args) {
     auto *local = bytes(args[0]);
     auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
-    const unsigned rank = args[2], device = args[3], group_id = args[4], pe = get_pe_id();
+    const unsigned rank = args[3], device = args[4], group_id = args[5], pe = get_pe_id();
     KvProjectionArgs a{
-        reinterpret_cast<BF *>(local),
-        {reinterpret_cast<F8 *>(local + (layout::KV_CODES - layout::HIDDEN)),
-         reinterpret_cast<E8 *>(local + (layout::KV_SCALES - layout::HIDDEN)),
-         reinterpret_cast<F8 *>(local + (layout::WKV - layout::HIDDEN)),
-         reinterpret_cast<E8 *>(local + (layout::SKV - layout::HIDDEN))},
-        reinterpret_cast<float *>(local + (layout::KV_SUM - layout::HIDDEN))
+        reinterpret_cast<BF *>(bytes(args[2])),
+        {reinterpret_cast<F8 *>(local), reinterpret_cast<E8 *>(local + (layout::KV_SCALES - layout::KV_CODES)),
+         reinterpret_cast<F8 *>(local + (layout::WKV - layout::KV_CODES)),
+         reinterpret_cast<E8 *>(local + (layout::SKV - layout::KV_CODES))},
+        reinterpret_cast<float *>(local + (layout::KV_SUM - layout::KV_CODES))
     };
     constexpr unsigned RowBytes = HeadCols * sizeof(float);
     constexpr unsigned SumBytes = TokenRows * RowBytes;

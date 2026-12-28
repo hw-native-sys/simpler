@@ -10,6 +10,7 @@
 """Reconstruct the live SRAM intervals independently of the backbone planner."""
 
 import json
+from collections import Counter
 
 
 def _usage(ranges, capacity, reserve):
@@ -87,7 +88,7 @@ def audit_sram(model, config=None):
         capacity = model.windows[0].nbytes
         reserve = 0
     assert len(windows) == 120 and all(w.nbytes + reserve == capacity for w in windows.values())
-    spans = {key: [] for key in windows}
+    spans = {key: [(model.application_bytes, model.receiver_bytes, "receivers")] for key in windows}
     for buffer, origin, offset, size in model.worker._fixed_allocations.values():
         assert buffer.base == windows[origin].base + offset and 0 < buffer.nbytes <= size
         spans[origin].append((offset, size, "allocation"))
@@ -113,3 +114,71 @@ def audit_sram(model, config=None):
         _usage(ranges, capacity, reserve)
     used = [_usage(spans[w.identity], capacity, reserve) for w in model.windows]
     return dict(cores=used, peak_bytes=max(used), min_free_bytes=capacity - max(used), reserve_bytes=reserve)
+
+
+def audit_reuse(values, calendar):
+    """Prove each overlapping reuse follows every prior user in the completion DAG."""
+    ancestors = []
+    for task, waits in enumerate(calendar["waits"]):
+        parents = set(waits)
+        for parent in waits:
+            assert 0 <= parent < task, (task, parent)
+            parents.update(ancestors[parent])
+        ancestors.append(parents)
+
+    # Both QR slices retain the root base, including the scale view at byte 10240.
+    accesses = {v["address"]: set() for v in values}
+    for task in calendar["bindings"]:
+        for block in task["blocks"]:
+            for view in block["views"]:
+                if view["base"] in accesses:
+                    accesses[view["base"]].add(task["task"])
+
+    slots = {}
+    for v in sorted(values, key=lambda item: item["first_task"]):
+        first, last = v["first_task"], v["last_task"]
+        remaining = accesses[v["address"]]
+        users = {task for task in remaining if first <= task <= last}
+        assert first < last and {first, last} <= users, (v, users)
+        remaining.difference_update(users)
+        prior = slots.setdefault(v["core"], [])
+        for other, readers in prior:
+            if other["offset"] < v["offset"] + v["reserved"] and v["offset"] < other["offset"] + other["reserved"]:
+                missing = readers - ancestors[first]
+                assert not missing, f"Core {v['core']} task {first} reuses SRAM before tasks {sorted(missing)} complete"
+        prior.append((v, users))
+    assert not any(accesses.values()), "receiver access outside its recorded lifetime"
+
+
+def audit_receivers(directory, model):
+    """Match each physical allocation to a planned MLA destination."""
+    trace = json.loads((directory / "wse_sram.json").read_bytes())
+    pools = {p["core"]: p for p in trace["hbg_pools"]}
+    assert set(pools) == set(model.cores)
+    values = trace["intermediates"]
+    if not model.receiver_bytes:
+        assert not values
+        return dict(count=0, reused=0, peak=0)
+    expected = Counter()
+    for layer in model.layers:
+        front = layer.stages["front"]
+        for name, cores, size in (
+            ("hidden", front["qkv"]["kv_cores"], 2048),
+            ("qr", front["qkv"]["query_cores"], 10560),
+            ("query", front["outputs"]["query"]["cores"], 32768),
+        ):
+            targets, tables = front["delivery"][name]
+            assert not targets
+            owners = [core for row in cores for core in row] if name == "query" else cores
+            assert len(tables) == len(owners) == {"hidden": 40, "qr": 64, "query": 80}[name]
+            expected.update((core, size) for core in owners)
+    assert Counter((v["core"], v["bytes"]) for v in values) == expected
+    for v in values:
+        p = pools[v["core"]]
+        assert p["bytes"] == model.receiver_bytes
+        assert v["address"] == p["base"] + v["offset"]
+        assert 0 <= v["offset"] and v["offset"] + v["reserved"] <= model.receiver_bytes
+    audit_reuse(values, json.loads((directory / "calendar.json").read_bytes()))
+    reused = sum(bool(v["reused_from"]) for v in values)
+    assert reused > 0
+    return dict(count=len(values), reused=reused, peak=max(v["peak"] for v in values))

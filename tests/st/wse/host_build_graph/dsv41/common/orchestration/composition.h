@@ -52,6 +52,18 @@ public:
         return call.terminal.empty() ? call.dependencies : joined({}, call.terminal);
     }
 
+    // Forward logical tensors between operators in the same orchestration.
+    template <class Entry, class T>
+    Tasks call(const ChipTaskArgs &args, Entry entry, const Tasks &dependencies, T &tensors) {
+        return call(
+            args,
+            [&](const ChipTaskArgs &stage) {
+                entry(stage, tensors);
+            },
+            dependencies
+        );
+    }
+
 private:
     struct Call {
         Composition &graph;

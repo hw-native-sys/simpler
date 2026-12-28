@@ -34,12 +34,14 @@ def _values(items):
 
 
 class Table:
-    def __init__(self):
+    def __init__(self, sram_windows, root_args):
+        self.sram_windows = sram_windows
+        self.root_args = root_args
         self.layouts = {}
         self.fields = []
         self.scalars = []
 
-    def record(self, args, home, *, sram_windows=120):
+    def record(self, args, home):
         tensors, scalars = args["tensors"], args["scalars"]
         first, scalar = len(self.fields), len(self.scalars)
         words = [len(tensors), len(scalars)]
@@ -48,8 +50,12 @@ class Table:
             shape, stride = t["shapes"], t["strides"]
             passthrough = t.get("passthrough", False)
             window = home if passthrough else t["window"]
-            if passthrough and (window is None or t["window"] != sram_windows):
+            if passthrough and (window is None or t["window"] != self.sram_windows):
                 raise ValueError("unexpected external backbone tensor")
+            # Nested stage records carry the original Core window. The single
+            # backbone root also excludes its graph-managed receiver pool.
+            if t.get("carrier"):
+                shape = self.root_args.tensor(window).shapes
             layout = (dtype, tag, tuple(shape), tuple(stride), passthrough)
             slot = self.layouts.setdefault(layout, len(self.layouts))
             self.fields.append(f"{{{window},{slot},{offset}}}")
@@ -60,7 +66,8 @@ class Table:
             signature = ((signature ^ word) * 0x100000001B3) & ((1 << 64) - 1)
         return _values((first, len(tensors), scalar, len(scalars), f"0x{signature:x}ull"))
 
-    def write(self, path, steps, devices, layers, *, sram_windows=120):
+    def write(self, path, steps, devices, layers):
+        sram_windows = self.sram_windows
         headers = ["#pragma once"]
         rows = []
         homes = {s.layer: sram_windows + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
@@ -79,7 +86,7 @@ class Table:
                     if records is None:
                         rows.append("{}")
                     else:
-                        rows.append(self.record(records, homes.get(step.cache), sram_windows=sram_windows))
+                        rows.append(self.record(records, homes.get(step.cache)))
             if group == 1:
                 headers.append(f"inline constexpr unsigned SignatureSize = {sram_windows};")
             headers.append("}")

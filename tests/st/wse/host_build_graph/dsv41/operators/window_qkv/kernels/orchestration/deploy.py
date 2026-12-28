@@ -41,6 +41,7 @@ def prepare(  # noqa: PLR0912
     group_id=5,
     compensated=False,
     core_ids=None,
+    graph_inputs=False,
 ):
     worker = batch.worker
     devices = (device_id(worker, device_ids),)
@@ -56,6 +57,10 @@ def prepare(  # noqa: PLR0912
     kv = tuple(physical_core_id(region_owner(rank % 4, kv_rows[rank % 4][rank // 4]), core_ids) for rank in range(40))
     cores = query + kv
     sizes = (QUERY_BYTES,) * 64 + (KV_BYTES + 1600,) * 32 + (KV_BYTES - 2048 + 1600,) * 8
+    # Standalone invocations still receive preloaded Q/KV inputs. The backbone
+    # keeps only the weights, local work and persistent outputs in these frames.
+    prefix = {c: (10560 if i < 64 else 2048) if graph_inputs else 0 for i, c in enumerate(cores)}
+    sizes = tuple(n - prefix[c] for c, n in zip(cores, sizes, strict=True))
     flat, cleanup = allocate_frames(batch, cores, sizes)
     initial = FrameInputs(batch)
     allocations = dict(zip(cores, flat, strict=True))
@@ -70,15 +75,19 @@ def prepare(  # noqa: PLR0912
         index = rank if is_q else rank - 64
 
         def view(offset, size, dtype=DataType.UINT8, a=base, k=core):
-            start = a + offset
+            start = a + (offset - prefix[k])
             return batch.view(
                 start.tensor(size if isinstance(size, tuple) else (size,), dtype), address=start, child=0, core=k
             )
 
-        length = QUERY_BYTES if is_q else KV_BYTES - (2048 if index >= 32 else 0)
+        length = (QUERY_BYTES if is_q else KV_BYTES - (2048 if index >= 32 else 0)) - prefix[core]
         windows[core] = base.tensor((length,), DataType.UINT8)
         names = ("qr_input", "qr_scales", "wq", "sq", "rotation") if is_q else ("hidden", "wkv", "skv")
         for name in names:
+            if graph_inputs and name in activations:
+                if name in inputs:
+                    raise ValueError("graph inputs must have a producer")
+                continue
             field = view(*FIELDS[name])
             if name in activations:
                 activations[name].append(field)
@@ -105,7 +114,7 @@ def prepare(  # noqa: PLR0912
             for name in ("kv_codes", "kv_scales", "kv_sum"):
                 batch.output(view(*FIELDS[name]))
             partials.append(view(FIELDS["kv_sum"][0], (8, 512), DataType.FLOAT32))
-            tables.append(view(length, 1600))
+            tables.append(view(length + prefix[core], 1600))
             if index >= 32:
                 continue
         rotation = view(FIELDS["rotation" if is_q else "kv_rotation"][0], (8, 32, 2), DataType.FLOAT32)
@@ -123,7 +132,12 @@ def prepare(  # noqa: PLR0912
         ("kv_scales", (8, 4), DataType.UINT8, kv),
     ):
         outputs[name] = dict(
-            windows=({core: (allocations[core] + FIELDS[name][0]).tensor(shape, dtype) for core in selected},),
+            windows=(
+                {
+                    core: (allocations[core] + (FIELDS[name][0] - prefix[core])).tensor(shape, dtype)
+                    for core in selected
+                },
+            ),
             cores=(selected,),
             device_ids=devices,
             layout="qkv_rank_4local_plus_child",
@@ -140,6 +154,7 @@ def prepare(  # noqa: PLR0912
         rotations=replicas,
         windows=windows,
         allocations=allocations,
+        prefix=prefix,
         outputs=outputs,
         query_cores=query,
         kv_cores=kv,
