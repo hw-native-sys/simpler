@@ -814,6 +814,8 @@ _CLOSE_CANCEL_UNWIND_TIMEOUT_S = 60.0
 # terminal state and notifying), a parked waiter re-observes that state within
 # this interval instead of blocking forever.
 _RUN_HANDLE_WAIT_RECHECK_S = 1.0
+# Bound ordinary enqueue work even when the host queue stops consuming callbacks.
+_KERNEL_POLLS_PER_ENQUEUE = 8
 
 
 def _strided_byte_span(shapes: Sequence[int], strides: Sequence[int], itemsize: int) -> int:
@@ -5653,14 +5655,24 @@ class _CloseAttempt:
     likewise leaves the native tree intact for a later attempt.
     """
 
-    __slots__ = ("_outcome", "draining_chip_runs", "framework_run_error", "transferred_run_error")
+    __slots__ = (
+        "_outcome",
+        "draining_chip_runs",
+        "framework_run_cancelled",
+        "framework_run_error",
+        "owner_thread_id",
+        "transferred_run_error",
+    )
 
     def __init__(self) -> None:
+        self.owner_thread_id = threading.get_ident()
         self._outcome: _CloseOutcome | None = None
         # Error-delivery fact retained across retries once close takes these
         # runs. Their completion still requires each actual fence.
         self.draining_chip_runs = False
         self.framework_run_error: BaseException | None = None
+        # A delayed submit failure can supersede a queue cancellation on retry.
+        self.framework_run_cancelled = False
         # A transferred ticket's cleanup proof is independent of the first error.
         self.transferred_run_error = False
 
@@ -6454,11 +6466,15 @@ class PreparedSubmission(RunHandle):
             raise RuntimeError("framework-owned submission cannot be publicly observed")
         super().wait(timeout)
 
-    def _claim_framework_observation(
-        self, stream_owner: object, binding_identity: tuple[int, int, int, int], resolve_stream: Callable[[], int]
-    ) -> None:
-        """Privately move this unexported token's observation to its existing Worker."""
-        self._worker._claim_framework_observation(self, stream_owner, binding_identity, resolve_stream)
+    def _claim_framework(self) -> None:
+        """Transfer private retirement to this worker before the capsule leaves Python."""
+        try:
+            self._native_submission._claim_framework()
+            self._framework_claimed = True
+        except BaseException:
+            # An interrupt can arrive after native ownership has changed.
+            self._framework_claimed = self._native_submission._framework_claimed
+            raise
 
     def _retire_framework(self, *, wait_for_own_completion: bool = False) -> bool:
         return self._framework_progress(wait_for_own_completion=wait_for_own_completion)
@@ -6503,10 +6519,25 @@ class PreparedSubmission(RunHandle):
         error = None
         try:
             safe = self._progress_framework_native(wait_for_own_completion, explicit_wait, deadline)
-        except ExecutionContextRefused:
-            # Context validation precedes observation and preserves the carrier.
-            raise
         except BaseException as exc:  # noqa: BLE001
+            if self._native_submission._framework_submit_failed:
+                # Submission settled without a run to poll. A partial launch
+                # is possible, so use ordinary L2 abandonment and keep every
+                # source and external owner until successful native teardown.
+                assert self._run_id is not None
+                try:
+                    self._worker._finalize_run_handle(self, self._run_id, exc)
+                    self._publish_terminal(exc)
+                except BaseException:
+                    self._recover_and_publish_terminal(exc)
+                raise
+            if isinstance(exc, ExecutionContextRefused):
+                # A refused poll preserves the carrier for the original context.
+                raise
+            if isinstance(exc, RunPreparationRefused) and self._native_submission._framework_cancelled:
+                # Native retirement changes Cancelled to Retired. Remember
+                # which refusals came from discarded queue entries first.
+                self._framework_cancelled = True
             error = exc
             # A known no-publication refusal or an actual native destruction
             # fact permits per-call cleanup even when error delivery failed.
@@ -6543,7 +6574,7 @@ class PreparedSubmission(RunHandle):
         except RuntimeError as primary:
             if (
                 self._error is primary
-                and not self.safe_to_release
+                and not self._terminal
                 and not self._framework_source_release_unknown
                 and _monotonic() < deadline
             ):
@@ -6586,11 +6617,12 @@ class PreparedSubmission(RunHandle):
     def cancel(self) -> bool:
         """Cancel before native submit starts and attempt retirement.
 
-        True means submission was cancelled, not that cleanup succeeded. Check
-        safe_to_release before dropping owners; failed retirement retains them
-        for Worker.close(). False means the token was already consumed/cancelled.
-        An exception is not proof that cancellation did not take effect: keep
-        tracking the ticket until safe retirement or successful owner close.
+        True confirms cancellation. Check safe_to_release before dropping
+        owners. A consumed, already cancelled or model-owned token returns
+        False. For a registered graph, done and wait remain pending until
+        model destruction and checked resource release, even if the token
+        went unused or submission failed before launch. If cancellation
+        raises, keep tracking the ticket until safe retirement.
         """
         if not self._native_submission.cancel():
             return False
@@ -7046,6 +7078,8 @@ class Worker:
         # L2 handles are installed before the submission lease ends. Retirement
         # follows fence-owned cleanup, so close() drains the exact accepted set.
         self._accepted_run_handles: set[RunHandle] = set()
+        # Eager subset in round-robin poll order, under the same lifecycle lock.
+        self._pending_kernels: OrderedDict[PreparedSubmission, None] = OrderedDict()
         # A nonterminal cancellation or ambiguous finalization boundary has no
         # fence-owned cleanup Python can safely replay. Keep that run's callback
         # and resource references alive outside close()'s drain set; whole-tree
@@ -7089,10 +7123,6 @@ class Worker:
         # is the admission authority and holds its own FIFO; this only maps a
         # handle back to its run so waiting and finalization can find it.
         self._chip_runs: dict[int, Any] = {}
-        # Original stream owners survive per-call retirement until an explicit
-        # successful observation acknowledges every binding in the native ledger.
-        self._framework_observation_roots: dict[tuple[int, int, int, int], tuple[object, Callable[[], int]]] = {}
-        self._framework_observation_error: BaseException | None = None
         self._chip_run_callable_ids: dict[int, int] = {}
         self._chip_run_seq: int = 0
         # Mirrors _chip_runs' own lifecycle so release_buffer() sees the actual
@@ -9054,8 +9084,11 @@ class Worker:
                 with self._registry_lock:
                     handle, _is_new = self._install_registration_locked(reg)
                 return handle
-        with self._operation_lease("register"), self._callable_transaction_lock(reg.digest):
-            return self._post_start_register_l2(reg, reg.target)
+        with self._operation_lease("register"):
+            # Native registration rejects fresh callables while kernels still hold reservations.
+            self._reap_kernels()
+            with self._callable_transaction_lock(reg.digest):
+                return self._post_start_register_l2(reg, reg.target)
 
     def _registration_transaction(self, program: _CallableRegistration | CallableHandle, *, unregister=False):
         if program.target_namespace == "LOCAL_PYTHON" and self._python_unregister_pending(program.digest):
@@ -9211,6 +9244,7 @@ class Worker:
         with self._operation_lease("unregister"):
             if not isinstance(handle_or_slot, CallableHandle):
                 raise TypeError("Worker.unregister expects a CallableHandle returned by Worker.register")
+            self._reap_kernels()
             with self._callable_transaction_lock(handle_or_slot.digest), self._registry_lock:
                 _, _, state = self._coerce_handle_state(handle_or_slot)
                 if state.ref_count == 1:
@@ -16803,6 +16837,8 @@ class Worker:
                 if owner is not buffer:
                     raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
         if not buffer.closed:
+            if self.level == 2:
+                self._reap_kernels(for_buffer_release=True)
             # Exclusive, not shared: `shared()` would already exclude admission and so
             # satisfy the "never mid-callback" argument above, but this keeps the
             # ordering identical to the plain lock this used to be, and buffer release
@@ -17123,36 +17159,150 @@ class Worker:
         stream = _nonzero_uint64(caller_stream, "caller_stream")
         owners = tuple(keepalive)
         with self._operation_lease("prepare_submission"):
-            cfg = config if config is not None else CallConfig()
-            state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
-            if self._local_program_for(callable) is not None:
-                raise ValueError("run-local storage requires direct submit")
-            if self._config.get("platform") == "wsesim":
-                raise NotImplementedError("wsesim does not support caller_stream for prepare_submission")
-            self._validate_chip_submit_config(cfg)
-            if getattr(cfg, "output_prefix", ""):
-                _bind_host_log_session_directory()
-            run_id, args, chip_args, values, _ = self._prepare_l2_args(
-                state.slot_id, args, caller_stream=stream, original_handle=callable, snapshot_only=True
+            return self._prepare_submission_locked(callable, args, config, stream, owners)
+
+    def enqueue_kernel(
+        self,
+        callable: CallableHandle,
+        args=None,
+        config=None,
+        *,
+        caller_stream: int,
+        enqueue: Callable[[object], object],
+        keepalive: tuple[Any, ...] = (),
+    ) -> None:
+        """Enqueue one eager DEVICE/NONE kernel on a borrowed framework stream.
+
+        The caller stream must use ACL_STOP_ON_FAILURE outside capture.
+        Disable diagnostics. ``enqueue(capsule)`` must submit immediately
+        or retain the native submission reference in the queue. It can raise or return
+        a nonzero integer to reject the enqueue. Keep the caller stream and
+        external storage alive with ``keepalive``. The framework owns stream
+        ordering and async device errors. Later enqueues poll a rotating batch.
+        Registration, unregistration and buffer release check all pending kernels.
+        Close drains outstanding calls. These operations report deferred failures.
+        Use prepare_submission for graph capture and model-owned lifetimes.
+        """
+        self._require_application_root()
+        if self.level != 2:
+            raise ValueError("enqueue_kernel requires a direct L2 Worker")
+        stream = _nonzero_uint64(caller_stream, "caller_stream")
+        owners = tuple(keepalive)
+        with self._operation_lease("enqueue_kernel"):
+            self._reap_kernels(bounded=True)
+            handle = self._prepare_submission_locked(callable, args, config, stream, owners)
+            try:
+                handle._claim_framework()
+                # Retain the capsule until a synchronous queue refusal has
+                # been handled, even if the adapter never took a reference.
+                capsule = handle.native_handle
+                result = enqueue(capsule)
+                if isinstance(result, int) and result != 0:
+                    raise RuntimeError(f"kernel enqueue failed with status {result}")
+                self._track_enqueued_kernel(handle)
+            except BaseException as primary:
+                try:
+                    if not handle.cancel():
+                        # The queue may already have started native submit.
+                        self._track_enqueued_kernel(handle)
+                except BaseException as cleanup_error:
+                    raise primary from cleanup_error
+                raise
+
+    def _track_enqueued_kernel(self, handle: PreparedSubmission) -> None:
+        with self._hierarchical_start_cv:
+            if handle in self._accepted_run_handles:
+                self._pending_kernels[handle] = None
+
+    def _ordered_accepted_runs_locked(self) -> tuple[RunHandle, ...]:
+        """Keep eager failures in admission order regardless of set iteration."""
+        handles = tuple(self._accepted_run_handles)
+        if self.level == 2 and self._pending_kernels:
+            return tuple(sorted(handles, key=lambda handle: handle._run_id or 0))
+        return handles
+
+    def _reap_kernels(self, *, bounded: bool = False, for_buffer_release: bool = False) -> None:
+        """Poll prior eager calls without holding the lifecycle lock across native code."""
+        with self._hierarchical_start_cv:
+            if for_buffer_release and self._lifecycle is not _Lifecycle.READY:
+                return
+            if bounded:
+                pending = tuple(itertools.islice(self._pending_kernels, _KERNEL_POLLS_PER_ENQUEUE))
+                # Rotate before dropping the lock. Another operation can retire
+                # any of these calls while the native poll releases the GIL.
+                for handle in pending:
+                    self._pending_kernels.move_to_end(handle)
+            else:
+                pending = tuple(self._pending_kernels)
+        if not pending:
+            return
+
+        failures: list[tuple[PreparedSubmission, Exception]] = []
+
+        def poll(batch):
+            for handle in batch:
+                try:
+                    handle._retire_framework()
+                except Exception as exc:  # noqa: BLE001
+                    failures.append((handle, exc))
+
+        # release_buffer also serves detached Host buffers and has no outer
+        # lease. Pin the live tree only if it needs to poll a kernel.
+        lease = self._operation_lease("release_buffer") if for_buffer_release else contextlib.nullcontext()
+        with lease:
+            poll(pending)
+            if not failures:
+                return
+            # A discarded callback can be in a different batch from its
+            # original submit failure. Settle the rest before choosing an error.
+            if bounded:
+                with self._hierarchical_start_cv:
+                    remaining = tuple(h for h in self._pending_kernels if h not in pending)
+                poll(remaining)
+            failures.sort(
+                key=lambda item: (
+                    item[0]._framework_cancelled and isinstance(item[1], RunPreparationRefused),
+                    item[0]._run_id,
+                )
             )
-            assert self._chip_worker is not None
-            try:
-                native = self._chip_worker._prepare_chip_submission(state.slot_id, values, cfg, caller_stream=stream)
-            except BaseException:
-                self._discard_l2_reservation(run_id, safe=True)
-                raise
-            handle = None
-            try:
-                owners = (state.slot_id, args, cfg, chip_args, values, *owners)
-                handle = PreparedSubmission(self, run_id, owners)
-                handle._native_submission = native
-                handle._framework_caller_stream = stream
-                _native_submission_roots[handle] = (self, owners)
-                self._accept_l2_run(run_id, native, handle)
-            except BaseException:
-                self._rollback_unpublished_submission(run_id, native, handle)
-                raise
-            return handle
+            with self._hierarchical_start_cv:
+                for handle, _ in reversed(failures):
+                    if handle in self._pending_kernels:
+                        self._pending_kernels.move_to_end(handle, last=False)
+            raise failures[0][1]
+
+    def _prepare_submission_locked(
+        self, callable, args, config, stream: int, owners: tuple[Any, ...]
+    ) -> PreparedSubmission:
+        cfg = config if config is not None else CallConfig()
+        state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
+        if self._local_program_for(callable) is not None:
+            raise ValueError("run-local storage requires direct submit")
+        if self._config.get("platform") == "wsesim":
+            raise NotImplementedError("wsesim does not support caller_stream for prepare_submission")
+        self._validate_chip_submit_config(cfg)
+        if getattr(cfg, "output_prefix", ""):
+            _bind_host_log_session_directory()
+        run_id, args, chip_args, values, _ = self._prepare_l2_args(
+            state.slot_id, args, caller_stream=stream, original_handle=callable, snapshot_only=True
+        )
+        assert self._chip_worker is not None
+        try:
+            native = self._chip_worker._prepare_chip_submission(state.slot_id, values, cfg, caller_stream=stream)
+        except BaseException:
+            self._discard_l2_reservation(run_id, safe=True)
+            raise
+        handle = None
+        try:
+            owners = (state.slot_id, args, cfg, chip_args, values, *owners)
+            handle = PreparedSubmission(self, run_id, owners)
+            handle._native_submission = native
+            _native_submission_roots[handle] = (self, owners)
+            self._accept_l2_run(run_id, native, handle)
+        except BaseException:
+            self._rollback_unpublished_submission(run_id, native, handle)
+            raise
+        return handle
 
     def run(self, callable: CallableHandle, args=None, config=None, *, caller_stream: int | None = None) -> None:
         """Execute one task or DAG synchronously as ``submit(...).wait()``.
@@ -17733,45 +17883,6 @@ class Worker:
         handle._native_submission._retire()
         _native_submission_roots.pop(handle, None)
 
-    def _claim_framework_observation(
-        self,
-        handle: PreparedSubmission,
-        stream_owner: object,
-        binding_identity: tuple[int, int, int, int],
-        resolve_stream: Callable[[], int],
-    ) -> None:
-        if not callable(resolve_stream) or stream_owner is None:
-            raise ValueError("framework observation requires its original stream owner and resolver")
-        identity = tuple(operator.index(value) for value in binding_identity)
-        if len(identity) != 4 or any(value < 0 for value in identity):
-            raise ValueError("framework stream identity must contain four nonnegative integers")
-        environment = self._chip_worker._execution_environment if self._chip_worker is not None else None
-        if (
-            environment is None
-            or not environment[4]
-            or identity[:2] != (environment[2], environment[3])
-            or identity[3] != handle._framework_caller_stream
-            or operator.index(resolve_stream()) != identity[3]
-        ):
-            raise ExecutionContextRefused("framework stream identity no longer matches its borrowed context")
-        with self._registry_lock:
-            previous = self._framework_observation_roots.get(identity)
-            if previous is not None and previous[0] is not stream_owner:
-                raise ExecutionContextRefused("framework stream identity belongs to another stream owner")
-            try:
-                self._framework_observation_roots[identity] = (stream_owner, resolve_stream)
-                handle._framework_binding_identity = identity
-                handle._framework_claimed = True
-                handle._native_submission._claim_framework()
-            except BaseException:
-                handle._framework_claimed = handle._native_submission._framework_claimed
-                if not handle._framework_claimed:
-                    if previous is None:
-                        self._framework_observation_roots.pop(identity, None)
-                    else:
-                        self._framework_observation_roots[identity] = previous
-                raise
-
     def _finish_framework_submission(self, handle: PreparedSubmission) -> None:
         """Commit source cleanup before discarding the per-call ownership record."""
         if handle._framework_source_release_unknown:
@@ -17808,52 +17919,9 @@ class Worker:
             self._chip_runs.pop(run_id, None)
             self._forget_l2_use_locked(run_id)
         with self._hierarchical_start_cv:
-            handle._cleanup_published = True
-            self._accepted_run_handles.discard(handle)
-            self._hierarchical_start_cv.notify_all()
+            self._publish_cleanup_locked(handle)
         handle._publish_terminal(handle._error)
         _native_submission_roots.pop(handle, None)
-
-    def _observe_framework_submissions(self) -> None:
-        """Observe original bindings, retaining active or unproven roots and the first error."""
-        with self._registry_lock:
-            roots = tuple(self._framework_observation_roots.items())
-            if not roots:
-                if self._framework_observation_error is not None:
-                    raise self._framework_observation_error
-                return
-            active_before = {
-                item._framework_binding_identity
-                for item in tuple(_native_submission_roots)
-                if item._worker is self and item._framework_claimed and not item._terminal
-            }
-        try:
-            environment = self._chip_worker._execution_environment if self._chip_worker is not None else None
-            for identity, (_, resolve_stream) in roots:
-                if (
-                    environment is None
-                    or identity[:2] != (environment[2], environment[3])
-                    or operator.index(resolve_stream()) != identity[3]
-                ):
-                    raise ExecutionContextRefused("framework original stream mapping changed before observation")
-            assert self._chip_worker is not None
-            rc, all_observed = self._chip_worker._observe_framework_submissions()
-            if all_observed:
-                # This is binding-debt proof only, never proof for active tokens.
-                with self._registry_lock:
-                    for identity, root in roots:
-                        # An earlier active ticket may transfer after the native
-                        # observation, and a new claim installs a fresh root tuple.
-                        if identity not in active_before and self._framework_observation_roots.get(identity) is root:
-                            self._framework_observation_roots.pop(identity, None)
-            if rc != 0:
-                raise RuntimeError(f"framework original stream observation failed: {rc}")
-        except BaseException as exc:  # noqa: BLE001
-            if self._framework_observation_error is None:
-                self._framework_observation_error = exc
-            raise self._framework_observation_error
-        if self._framework_observation_error is not None:
-            raise self._framework_observation_error
 
     def _submit_l2_locked(
         self,
@@ -18146,6 +18214,8 @@ class Worker:
 
     def _publish_cleanup_locked(self, handle: RunHandle) -> None:
         handle._cleanup_published = True
+        if isinstance(handle, PreparedSubmission):
+            self._pending_kernels.pop(handle, None)
         self._accepted_run_handles.discard(handle)
         self._hierarchical_start_cv.notify_all()
 
@@ -18364,9 +18434,7 @@ class Worker:
                 self._publish_abandoned_run(handle, native_error)
                 return native_error
             with self._hierarchical_start_cv:
-                handle._cleanup_published = True
-                self._accepted_run_handles.discard(handle)
-                self._hierarchical_start_cv.notify_all()
+                self._publish_cleanup_locked(handle)
             return native_error
 
         # Two different failures, deliberately not merged. A task that failed is
@@ -18646,7 +18714,8 @@ class Worker:
         continue until teardown. Put the call in a ``finally`` — a worker that is
         never closed keeps its device held.
 
-        - Reentrant ``close()`` from inside a leased operation is rejected.
+        - Reentrant ``close()`` from inside a leased operation or the same
+          thread's unfinished ``close()`` is rejected.
         - Live Host-domain CPU exports reject close with ``BufferError`` before
           the claim. Drop arrays and release memoryviews, then retry. If an
           admitted run leaves a live export during drain, teardown is deferred
@@ -18681,7 +18750,7 @@ class Worker:
     def _close_impl(self) -> _CloseOutcome:  # noqa: PLR0912, PLR0915 -- one owner linearizes close, drain, teardown and immutable publication
         # close() is a permanent commitment against a resource, not a reversible
         # attempt: CLOSED fences new work and never reverts to READY. Contract:
-        #   - reentrant close() (from inside a leased op) is rejected;
+        #   - reentry from a leased op or the closing thread is rejected;
         #   - close() while init() is INITIALIZING latches a cancel token and
         #     waits (bounded) for the init thread to unwind the epoch;
         #     closing from the init-owner thread is rejected;
@@ -18716,6 +18785,7 @@ class Worker:
         drain_deadline_expired = False
         import_timeout: TimeoutError | None = None
         prior_framework_error: BaseException | None = None
+        discarded_kernel: BaseException | None = None
         forwarded_retirement_error: RuntimeError | None = None
         handles_to_drain: tuple[RunHandle, ...] = ()
         try:
@@ -18766,6 +18836,9 @@ class Worker:
                 # teardown). Only a fresh entry (below) may retry a drain-timeout.
                 joined = self._close_completion
                 if joined is not None and not joined.done:
+                    # Retiring a kernel can run a keepalive finalizer inline.
+                    if joined.owner_thread_id == tid:
+                        raise RuntimeError("Worker.close(): reentrant close on the same thread")
                     # Bounded re-check so a skipped notify (async exception
                     # between publishing `done` and notify_all()) cannot block a
                     # joiner forever — it re-observes `done` within the interval.
@@ -18816,7 +18889,9 @@ class Worker:
                 attempt.draining_chip_runs = prior is not None and prior.draining_chip_runs
                 if prior is not None:
                     attempt.transferred_run_error = prior.transferred_run_error
-                    if prior.error is prior.framework_run_error:
+                    if prior.framework_run_cancelled:
+                        discarded_kernel = prior.framework_run_error
+                    elif prior.error is prior.framework_run_error:
                         prior_framework_error = attempt.framework_run_error = prior.framework_run_error
                 self._close_completion = attempt
                 self._hierarchical_start_cv.notify_all()
@@ -18843,7 +18918,7 @@ class Worker:
                             f"({_ROLLBACK_GRACEFUL_TIMEOUT_S}s); teardown deferred (worker stays CLOSED)"
                         )
                 if result is None:
-                    handles_to_drain = tuple(self._accepted_run_handles)
+                    handles_to_drain = self._ordered_accepted_runs_locked()
                     attempt.draining_chip_runs = attempt.draining_chip_runs or (
                         self.level == 2 and bool(handles_to_drain)
                     )
@@ -18873,9 +18948,8 @@ class Worker:
                         remaining = min(remaining, quantum)
                     try:
                         if isinstance(handle, PreparedSubmission) and handle._framework_claimed:
-                            # One close operation observes stream debt only at
-                            # the final Worker-owned observer, never once per
-                            # claimed ticket before that pass.
+                            # Only wait for this call's native retirement. The
+                            # framework owns stream errors and synchronization.
                             deadline = min(drain_deadline, now + remaining) if rotate else drain_deadline
                             if not handle._drain_framework_for_close(deadline):
                                 primary = handle._error
@@ -18889,6 +18963,14 @@ class Worker:
                         else:
                             handle.wait(remaining)
                     except BaseException as exc:  # noqa: BLE001
+                        if (
+                            isinstance(handle, PreparedSubmission)
+                            and handle._framework_cancelled
+                            and isinstance(exc, RunPreparationRefused)
+                        ):
+                            if discarded_kernel is None:
+                                discarded_kernel = exc
+                            continue
                         if rotate and isinstance(exc, TimeoutError):
                             # Only retry an expired slice. A terminal TimeoutError
                             # is cached on the handle and must reach the caller.
@@ -18921,6 +19003,9 @@ class Worker:
                         if isinstance(exc, TimeoutError) and _monotonic() >= drain_deadline:
                             drain_deadline_expired = True
                             break
+                if attempt.framework_run_error is None and discarded_kernel is not None:
+                    attempt.framework_run_error = discarded_kernel
+                    attempt.framework_run_cancelled = True
                 with self._hierarchical_start_cv:
                     if self._accepted_run_handles:
                         # A timeout or asynchronous interruption left at least
@@ -18987,18 +19072,11 @@ class Worker:
                     deferred_native_cleanup_error = self._consume_worker_host_mapped_cleanup_error("close")
                     if result is None and deferred_native_cleanup_error is not None:
                         result = deferred_native_cleanup_error
-                    # A retained journal action can outlive the attempt whose
-                    # local error list it captured. The original stream verdict
-                    # therefore belongs to this owner, independently of whether
-                    # a later attempt actually discharged its cleanup debt.
+                    # A cleanup retry must preserve the first retirement error.
                     if prior_framework_error is not None:
                         result = prior_framework_error
                     elif result is None and attempt.framework_run_error is not None:
                         result = attempt.framework_run_error
-                    elif self._framework_observation_error is not None and (
-                        result is None or not attempt.transferred_run_error
-                    ):
-                        result = self._framework_observation_error
                     if result is None and import_timeout is not None:
                         result = import_timeout
                     # A successful tree teardown is the reclamation boundary
@@ -19145,7 +19223,6 @@ class Worker:
                 return False
         if self._has_live_resources() or any(
             (
-                self._framework_observation_roots,
                 self._active_remote_slot_refs,
                 self._pending_remote_import_release_states,
                 self._fork_tensor_handles,
@@ -19542,11 +19619,6 @@ class Worker:
                             if not recovering_abandoned_runs:
                                 raise
                             lane_error = exc
-                    try:
-                        self._observe_framework_submissions()
-                    except BaseException as exc:  # noqa: BLE001
-                        if self._framework_observation_roots or exc is not self._framework_observation_error:
-                            raise
                     registry = self._chip_import_registry
                     if registry is not None and registry.host_mappings is not None:
                         registry.host_mappings.close_idle()
@@ -19569,9 +19641,6 @@ class Worker:
                     self._chip_worker = None
                     if lane_error is not None:
                         errors.append(lane_error)
-                    # Observation errors remain in the original owner's sticky
-                    # result. They do not skip the journal's retirement tail
-                    # after every native cleanup above actually succeeds.
 
             # Abandoned run owners keep backing alive until native close. The
             # native owner classifies fatal Program recovery; a borrowed or

@@ -13,6 +13,11 @@
 #include <cstdint>
 using aclError = int;
 using aclrtStream = void *;
+constexpr uint64_t ACL_STOP_ON_FAILURE = 1;
+enum aclrtStreamAttr { ACL_STREAM_ATTR_FAILURE_MODE = 1 };
+union aclrtStreamAttrValue {
+    uint64_t failureMode;
+};
 using aclrtContext = void *;
 using aclrtEvent = void *;
 using aclrtNotify = void *;
@@ -57,6 +62,7 @@ int aclrtResetDevice(int32_t);
 int aclrtResetDeviceForce(int32_t);
 int aclrtSynchronizeDeviceWithTimeout(int32_t);
 int aclrtStreamAbort(aclrtStream);
+int aclrtGetStreamAttribute(aclrtStream, aclrtStreamAttr, aclrtStreamAttrValue *);
 int aclrtGetThreadLastTaskId(uint32_t *);
 int aclrtGetDevice(int32_t *);
 int aclrtGetCurrentContext(aclrtContext *out);

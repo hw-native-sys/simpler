@@ -47,8 +47,9 @@ public:
     bool done();
     bool wait_until(ChipRun::Deadline deadline);
     void claim_framework();
-    void note_export();
     bool framework_claimed();
+    bool framework_cancelled();
+    bool framework_submit_failed();
     bool framework_transferred();
     bool retire_framework(bool wait_for_own_completion, ChipRun::Deadline deadline);
     bool wait_framework_until(ChipRun::Deadline deadline);
@@ -56,6 +57,7 @@ public:
     void retire();
 
 private:
+    friend struct NativeSubmissionCapsule;
     struct Backing;
     std::unique_ptr<Backing> backing_;
 
@@ -69,6 +71,7 @@ private:
 // neither its callbacks nor its final destruction need a Python owner/caster.
 struct NativeSubmissionCapsule {
     explicit NativeSubmissionCapsule(std::shared_ptr<NativeSubmissionState> state);
+    ~NativeSubmissionCapsule() noexcept;
     static void retain(void *) noexcept;
     static void release(void *) noexcept;
     static int submit(void *, char *, size_t) noexcept;
@@ -76,4 +79,5 @@ struct NativeSubmissionCapsule {
     SimplerNativeSubmission api{};
     std::atomic<size_t> references{1};
     std::shared_ptr<NativeSubmissionState> state;
+    const bool framework_owned;
 };

@@ -29,7 +29,8 @@
  *                   simpler_poll_run, simpler_wait_run,
  *                   simpler_finalize_run_with_detail, simpler_finalize_run,
  *                   simpler_run, simpler_launch_run_on_stream,
- *                   simpler_validate_caller_stream, simpler_validate_execution_context,
+ *                   simpler_validate_caller_stream, simpler_validate_kernel_operator,
+ *                   simpler_validate_execution_context,
  *                   simpler_unregister_callable,
  *                   get_aicpu_dlopen_count, get_host_dlopen_count,
  *                   get_run_stream_set_create_count
@@ -264,6 +265,8 @@ typedef struct NativeRunDescriptor {
     NativeRunProvenance provenance;
     /** Size in bytes of the caller's argument object. Required on WSE, ignored on other platforms. */
     uint32_t chip_args_size;
+    /** Eager operator whose framework owns the asynchronous result. Never set for tickets or capture. */
+    uint32_t framework_operator;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;
     /**
@@ -1198,6 +1201,10 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  */
 int simpler_validate_caller_stream(DeviceContextHandle ctx, void *caller_stream);
 
+/** Require an eager Kernel caller with STOP_ON_FAILURE before handing submission
+ *  to a framework queue. Never change the borrowed Context's failure policy. */
+int simpler_validate_kernel_operator(DeviceContextHandle ctx, void *caller_stream);
+
 /**
  * Validate the current borrowed RTS context before changing host run state.
  * Owned/unclaimed contexts impose no current-context requirement. This call
@@ -1359,12 +1366,10 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  */
 int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
 
-// Internal same-build framework owner operations. Transfer requires independently
-// retired eager DEVICE/NONE work without requested diagnostics/model references.
-// Observation acknowledges a stored original pair only on a returned zero.
-// A prior error remains the return verdict even after all_observed becomes one.
+// Retire eager DEVICE/NONE work once physical completion and cleanup are proven.
+// The framework owns asynchronous error observation on its caller stream.
+// Diagnostics and model references require their own finalization paths.
 int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle runtime);
-int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_observed);
 
 /**
  * Committed GM heap base of one arena bank, or 0 when that bank has never been

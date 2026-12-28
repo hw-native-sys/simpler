@@ -49,6 +49,14 @@ inline void bind_native_submission(nanobind::module_ &m) {
             nanobind::call_guard<nanobind::gil_scoped_release>()
         )
         .def_prop_ro(
+            "_framework_cancelled", &NativeSubmissionState::framework_cancelled,
+            nanobind::call_guard<nanobind::gil_scoped_release>()
+        )
+        .def_prop_ro(
+            "_framework_submit_failed", &NativeSubmissionState::framework_submit_failed,
+            nanobind::call_guard<nanobind::gil_scoped_release>()
+        )
+        .def_prop_ro(
             "_framework_transferred", &NativeSubmissionState::framework_transferred,
             nanobind::call_guard<nanobind::gil_scoped_release>()
         )
@@ -105,7 +113,6 @@ inline void bind_native_submission(nanobind::module_ &m) {
             // The control block comes from make_shared, never nanobind's
             // Python-owner shared_ptr caster (whose deleter acquires GIL).
             auto holder = std::make_unique<NativeSubmissionCapsule>(self.shared_from_this());
-            self.note_export();
             auto capsule =
                 nanobind::capsule(&holder->api, SIMPLER_NATIVE_SUBMISSION_CAPSULE, [](void *pointer) noexcept {
                     auto *api = static_cast<SimplerNativeSubmission *>(pointer);

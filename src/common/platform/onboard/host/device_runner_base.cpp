@@ -5200,7 +5200,7 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
             aclrtSynchronizeStreamWithTimeout(prepared.caller_stream, timeout_config_.stream_sync_timeout_ms);
     if (rc != 0) return rc;
     auto &storage = *prepared.prepared_use->resources()->submission_;
-    int retire_rc = storage.caller_order->end_external_use(prepared.identity);
+    int retire_rc = storage.caller_order->confirm_caller_drained(prepared.identity);
     if (retire_rc == 0) retire_rc = storage.caller_order->retire(prepared.identity);
     if (retire_rc == 0) retire_rc = storage.fence->retire(prepared.identity);
     if (retire_rc == 0) note_prepared_waits_consumed(prepared.prepared_use);
@@ -5935,7 +5935,10 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
     const std::optional<int> caller_rc =
         cooperative ?
             caller_order.progress_discharge(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
-            std::optional<int>(caller_order.discharge(prepared.identity, timeout_ms, true, false));
+            std::optional<int>(caller_order.discharge(
+                prepared.identity, timeout_ms, /*boundaries_complete=*/true,
+                /*allow_stream_sync=*/active.progress == LaunchProgress::Partial
+            ));
     if (!caller_rc || *caller_rc != 0) return caller_rc;
     const std::optional<int> wait_rc =
         cooperative ?
@@ -6122,9 +6125,16 @@ int DeviceRunnerBase::poll_boundary_waits(const PreparedExecution &prepared) {
 }
 
 int DeviceRunnerBase::discharge_boundary_waits(const PreparedExecution &prepared, bool boundaries_complete) {
-    const int caller_rc = submission_storage_[prepared.pipeline_slot]->caller_order->discharge(
-        prepared.identity, timeout_config_.stream_sync_timeout_ms, boundaries_complete
-    );
+    auto &caller_order = *submission_storage_[prepared.pipeline_slot]->caller_order;
+    // An unfenced launch can reach this point with complete boundaries
+    // only through a successful stream drain. On A3 it covered the caller too.
+    const bool caller_drained = boundaries_complete && prepared.physical_complete &&
+                                prepared.boundary_completion == RunCompletionFence::Completion::Unfenced &&
+                                prepared.caller_stream && prepared.caller_stream == prepared.streams.aicpu;
+    const int caller_rc =
+        caller_drained ?
+            caller_order.confirm_caller_drained(prepared.identity) :
+            caller_order.discharge(prepared.identity, timeout_config_.stream_sync_timeout_ms, boundaries_complete);
     if (caller_rc != 0) {
         recover_device_or_mark_unusable(caller_rc);
         return caller_rc;
@@ -7209,9 +7219,7 @@ bool DeviceRunnerBase::try_reserve_native_run(
 
     for (NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == nullptr) {
-            native_run_observations_.insert(
-                NativeRunObservation{NativeRunObservation::Kind::RunOwner, owner, {}, independent_preparation}
-            );
+            native_run_observations_.emplace(owner, independent_preparation);
             reservation = NativeRunReservation{
                 owner, pipeline_slot, arena_bank, allow_prepared_successor, independent_preparation
             };
@@ -7273,13 +7281,12 @@ void DeviceRunnerBase::release_native_run_reservation(const void *owner) {
 
 void DeviceRunnerBase::release_native_run_observation(const void *owner) {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    native_run_observations_.erase(NativeRunObservation{NativeRunObservation::Kind::RunOwner, owner, {}});
+    native_run_observations_.erase(owner);
 }
 
 bool DeviceRunnerBase::owns_native_run_observation(const void *owner) const {
     std::lock_guard<std::mutex> lock(native_run_mu_);
-    return native_run_observations_.find(NativeRunObservation{NativeRunObservation::Kind::RunOwner, owner, {}}) !=
-           native_run_observations_.end();
+    return native_run_observations_.count(owner) != 0;
 }
 
 bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const {
@@ -7290,8 +7297,8 @@ bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const 
         // An ended eager run retains its observation until result collection. Capture and
         // caller-owned leases have no retirement that the eager lane can drive.
         return std::any_of(native_run_observations_.begin(), native_run_observations_.end(), [&](const auto &row) {
-            return row.kind == NativeRunObservation::Kind::RunOwner && !row.caller_owned &&
-                   row.owner != reservation.owner;
+            const auto &[owner, caller_owned] = row;
+            return !caller_owned && owner != reservation.owner;
         });
     }
     return false;
@@ -7299,8 +7306,8 @@ bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const 
 
 bool DeviceRunnerBase::native_runs_outstanding(bool include_caller_owners) const {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    for (const auto &observation : native_run_observations_) {
-        if (include_caller_owners || !observation.caller_owned) return true;
+    for (const auto &[owner, caller_owned] : native_run_observations_) {
+        if (include_caller_owners || !caller_owned) return true;
     }
     for (const NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == nullptr) continue;
@@ -7315,80 +7322,14 @@ bool DeviceRunnerBase::native_runs_outstanding(bool include_caller_owners) const
 }
 
 bool DeviceRunnerBase::fresh_callable_addition_allowed() const {
-    const auto control = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
-    bool bindings = false;
-    {
-        std::lock_guard<std::mutex> lock(native_run_mu_);
-        for (const auto &row : native_run_observations_) {
-            if (row.caller_owned) continue;
-            if (row.kind == NativeRunObservation::Kind::RunOwner) return false;
-            bindings = true;
-            // Registration may wait its own control task, never an old caller pair.
-            if (row.streams.aicpu == control || row.streams.aicore == control) return false;
-        }
-        for (const auto &reservation : native_run_reservations_)
-            if (reservation.owner != nullptr) return false;
-        if (bindings && active_native_run_count_ != 0) return false;
-    }
-    if (!bindings) return true;
-    return execution_mode_latch_.is_kernel() && kernel_exec_state_.accepts_dispatch() && accepts_new_run() &&
-           !prepared_storage_in_use();
-}
-
-void DeviceRunnerBase::retain_framework_observation(const RunStreams &streams) {
     std::lock_guard<std::mutex> lock(native_run_mu_);
-    native_run_observations_.insert(
-        NativeRunObservation{NativeRunObservation::Kind::FrameworkBinding, nullptr, streams}
-    );
-}
-
-int DeviceRunnerBase::observe_framework_submissions(int *all_observed) {
-    if (all_observed == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    *all_observed = 0;
-    if (!execution_mode_latch_.is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    const int context_rc = validate_current_context();
-    if (context_rc != 0) {
-        kernel_exec_state_.poison(context_rc);
-        return kernel_exec_state_.last_runtime_error();
+    for (const auto &[owner, caller_owned] : native_run_observations_) {
+        if (!caller_owned) return false;
     }
-    try {
-        std::vector<RunStreams> bindings;
-        {
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            for (const auto &row : native_run_observations_)
-                if (row.kind == NativeRunObservation::Kind::FrameworkBinding) bindings.push_back(row.streams);
-        }
-        // The caller serializes this pass with launch/transfer. A nonzero raw
-        // return is not a terminal-error classifier or permission to clear debt.
-        for (const auto &streams : bindings) {
-            int rc = PTO_RUNTIME_ERR_INTERNAL;
-            try {
-                rc = sync_stream_pair(streams.aicpu, streams.aicore);
-            } catch (...) {}
-            if (rc != 0) {
-                kernel_exec_state_.poison(rc);
-                continue;
-            }
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            native_run_observations_.erase(
-                NativeRunObservation{NativeRunObservation::Kind::FrameworkBinding, nullptr, streams}
-            );
-        }
-        {
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            *all_observed = std::none_of(
-                                native_run_observations_.begin(), native_run_observations_.end(),
-                                [](const auto &row) {
-                                    return row.kind == NativeRunObservation::Kind::FrameworkBinding;
-                                }
-                            ) ?
-                                1 :
-                                0;
-        }
-    } catch (...) {
-        kernel_exec_state_.poison(PTO_RUNTIME_ERR_INTERNAL);
+    for (const auto &reservation : native_run_reservations_) {
+        if (reservation.owner != nullptr) return false;
     }
-    return kernel_exec_state_.last_runtime_error();
+    return true;
 }
 
 void DeviceRunnerBase::install_credit_release_notifiers() {

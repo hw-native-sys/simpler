@@ -258,10 +258,14 @@ TEST_F(CallerOrderTest, FailedExitWaitOrTailRecordStillPinsTheBoundary) {
         EXPECT_EQ(order.join(kRun, fence), -77);
         EXPECT_NE(fence.retire(kRun), 0);
         sync_error = -88;
-        EXPECT_EQ(order.discharge(kRun, 100), -88);
+        trace.clear();
+        EXPECT_EQ(order.discharge(kRun, 100, /*boundaries_complete=*/true), -88);
+        EXPECT_EQ(trace, (std::vector<std::string>{"sync caller"}));
         EXPECT_NE(fence.retire(kRun), 0);
         sync_error = 0;
-        EXPECT_EQ(order.discharge(kRun, 100), 0);
+        trace.clear();
+        EXPECT_EQ(order.discharge(kRun, 100, /*boundaries_complete=*/true), 0);
+        EXPECT_EQ(trace, (std::vector<std::string>{"sync caller"}));
         EXPECT_EQ(order.retire(kRun), 0);
         EXPECT_EQ(fence.retire(kRun), 0);
     }
@@ -544,9 +548,9 @@ TEST_F(CallerOrderTest, RecordingKeepsEventsUntilExternalUseEndsWithoutWaitingFo
     const auto recording_trace = trace;
     EXPECT_NE(order.retire(kRun), 0);
     EXPECT_NE(order.release(), 0);
-    EXPECT_NE(order.end_external_use(kNext), 0);
+    EXPECT_NE(order.confirm_caller_drained(kNext), 0);
     EXPECT_EQ(destroyed, 0);
-    ASSERT_EQ(order.end_external_use(kRun), 0);
+    ASSERT_EQ(order.confirm_caller_drained(kRun), 0);
     ASSERT_EQ(order.retire(kRun), 0);
     EXPECT_EQ(trace, recording_trace);
     EXPECT_EQ(order.release(), 0);
@@ -567,7 +571,7 @@ TEST_F(CallerOrderTest, ExternalRecordingEndDoesNotDischargeAnEagerCallerReferen
     );
     publish_whole_boundary();
     ASSERT_EQ(order.join(kRun, fence), 0);
-    EXPECT_NE(order.end_external_use(kRun), 0);
+    EXPECT_NE(order.confirm_caller_drained(kRun), 0);
     EXPECT_NE(order.retire(kRun), 0);
     EXPECT_EQ(destroyed, 0);
 }

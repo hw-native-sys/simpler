@@ -16,77 +16,468 @@ from types import SimpleNamespace
 
 import pytest
 from simpler import worker as worker_module
-from simpler.buffer import _DeviceBufferSource
+from simpler.buffer import Buffer, _DeviceBufferSource
 from simpler.task_interface import (
     ArgDirection,
     ChipCallable,
     DataType,
     ExecutionContextRefused,
+    RunPreparationRefused,
     TaskArgs,
     TensorTransfer,
 )
 
 from . import test_native_submission
+from .test_l2_argument_binding import arguments
 
 prepared = test_native_submission.prepared
 chip_fixture = test_native_submission.chip_fixture
 
 
 @pytest.fixture
-def transferred(prepared, monkeypatch, request):
+def eager(prepared, monkeypatch):
     chip, pending = prepared
-    env = chip.impl._execution_environment
-    chip.impl._execution_environment = (*env[:4], True)
-    state = SimpleNamespace(complete=False, transfers=0, own_waits=0, observe_rc=0, all_observed=True, observes=0)
-    state.control_buffer = None
+    chip.impl._execution_environment = (*chip.impl._execution_environment[:4], True)
+    prepare = chip.impl._prepare_chip_submission
+
+    def prepare_kernel(*args, **kwargs):
+        native = prepare(*args, **kwargs)
+        native._framework_claimed = False
+        native._framework_transferred = False
+        native._framework_submit_failed = False
+        native._framework_cancelled = False
+        state = native.progress = SimpleNamespace(complete=False, transfers=0, own_waits=0)
+        native._wait_framework = native.wait
+
+        def claim():
+            if native._framework_claimed or native.ready.is_set():
+                raise RuntimeError("already consumed")
+            if not chip.impl._execution_environment[4]:
+                raise RunPreparationRefused("borrowed Kernel required")
+            native._framework_claimed = True
+
+        def retire(wait_for_own_completion, timeout=-1):
+            if native._framework_transferred:
+                return True
+            if wait_for_own_completion:
+                state.own_waits += 1
+            if native.error:
+                raise native.error
+            if not native.ready.is_set() or not state.complete:
+                return False
+            state.transfers += 1
+            native._framework_transferred = True
+            chip.live.discard(native.run)
+            native.recovery_required = False
+            return True
+
+        native._claim_framework = claim
+        native._retire_framework = retire
+        return native
+
+    monkeypatch.setattr(chip.impl, "_prepare_chip_submission", prepare_kernel)
+    return chip, pending
+
+
+def test_enqueue_kernel_releases_completed_owners_on_next_enqueue_without_waiting(eager):
+    chip, pending = eager
+    stream = threading.Event()
+    owner = weakref.ref(stream)
+    queue = []
+    assert (
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append, keepalive=(stream,)) is None
+    )
+    del stream
+    gc.collect()
+    assert owner() is not None
+    assert not chip.runs
+    queue.pop().submit()
+    pending[0].progress.complete = True
+    chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+    gc.collect()
+    assert owner() is None
+    assert pending[0].retired and not pending[0].entered_wait.is_set()
+    queue.pop().submit()
+    pending[1].progress.complete = True
+    chip.worker.close()
+    assert pending[1].retired and not pending[1].entered_wait.is_set()
+    assert chip.impl.finalized
+
+
+def test_close_rejects_reentry_from_last_kernel_keepalive_finalizer(eager, monkeypatch):
+    chip, pending = eager
+    errors = []
+
+    class Owner:
+        def __del__(self):
+            try:
+                chip.worker.close()
+            except Exception as exc:
+                errors.append(exc)
+
+    chip.worker.enqueue_kernel(
+        chip.callable, caller_stream=123, enqueue=lambda capsule: capsule.submit(), keepalive=(Owner(),)
+    )
+    pending[0].progress.complete = True
+    assert not errors
+
+    # A self-join would otherwise wait forever for this finalizer to return.
+    def unexpected_wait(timeout):
+        raise AssertionError("close tried to join its own attempt")
+
+    monkeypatch.setattr(chip.worker._hierarchical_start_cv, "wait", unexpected_wait)
+    chip.worker.close()
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert "reentrant" in str(errors[0])
+    assert pending[0].retired and chip.impl.finalized
+    chip.worker.close()
+
+
+@pytest.mark.parametrize("try_in_flight", [False, True])
+def test_register_fresh_callable_reaps_completed_kernel_without_waiting(eager, try_in_flight):
+    chip, pending = eager
+    fresh = ChipCallable.build(signature=[], func_name="fresh", binary=b"\x01", children=[])
+
+    # The recording transport mirrors the native registry's outstanding-run gate.
+    def register_callable(_cid, _target):
+        if chip.live:
+            raise RuntimeError("native run must be finalized")
+
+    chip.impl.register_callable = register_callable
+    chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=lambda capsule: capsule.submit())
+    native = pending[0]
+    if try_in_flight:
+        with pytest.raises(RuntimeError, match="native run must be finalized"):
+            chip.worker.register(fresh)
+        assert not native.retired
+
+    native.progress.complete = True
+    handle = chip.worker.register(fresh)
+    assert handle.digest != chip.callable.digest
+    assert native.retired and not native.entered_wait.is_set() and native.progress.own_waits == 0
+    chip.worker.unregister(handle)
+
+
+def test_enqueue_kernel_bounds_polling_and_rotates_past_a_stalled_queue(eager, monkeypatch):
+    chip, queue = eager
+    polls = 0
+    retire = worker_module.PreparedSubmission._retire_framework
+
+    def counted(handle, **kwargs):
+        nonlocal polls
+        polls += 1
+        return retire(handle, **kwargs)
+
+    monkeypatch.setattr(worker_module.PreparedSubmission, "_retire_framework", counted)
+
+    def enqueue():
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=lambda _: None)
+
+    for _ in range(512):
+        enqueue()
+    assert polls <= 8 * len(queue), polls
+    later = queue[-1]
+    later.submit()
+    later.progress.complete = True
+    for _ in range(len(queue)):
+        before = polls
+        enqueue()
+        assert polls - before <= 8
+        if later.retired:
+            break
+    assert later.retired and not queue[0].retired
+    for capsule in queue:
+        if not capsule.ready.is_set():
+            capsule.submit()
+            capsule.progress.complete = True
+    chip.worker.close()
+    assert all(item.retired and not item.entered_wait.is_set() for item in queue)
+
+
+def test_rotating_poll_prefers_earliest_error_and_retries_a_live_failure(eager):
+    chip, queue = eager
+    for _ in range(33):
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=lambda _: None)
+
+    primary = RuntimeError("original transfer failure")
+    queue[0].error = primary
+    queue[0].ready.set()
+    for capsule in queue[1::2]:
+        capsule.error = RunPreparationRefused("discarded")
+        capsule._framework_cancelled = True
+        capsule.ready.set()
+    for _ in range(2):
+        with pytest.raises(RuntimeError) as failure:
+            chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=lambda _: None)
+        assert failure.value is primary
+    assert len(queue) == 33 and all(item.retired for item in queue[1::2])
+    queue[0].error = None
+    queue[0].progress.complete = True
+    for capsule in queue[2::2]:
+        capsule.submit()
+        capsule.progress.complete = True
+    with pytest.raises(RuntimeError, match="original transfer failure"):
+        chip.worker.close()
+    assert all(item.retired for item in queue)
+
+
+def test_enqueue_kernel_preflight_refusal_never_exports_a_program_token(eager):
+    chip, pending = eager
+    chip.impl._execution_environment = (*chip.impl._execution_environment[:4], False)
+    queue = []
+    with pytest.raises(RunPreparationRefused, match="borrowed Kernel required"):
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+    assert not queue and not chip.runs and pending[0].retired
+    chip.worker.unregister(chip.callable)
+    chip.worker.close()
+
+
+def test_close_keeps_owners_if_kernel_queue_still_holds_a_live_callback(eager):
+    chip, pending = eager
+    queue = []
+    stream = threading.Event()
+    owner = weakref.ref(stream)
+    chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append, keepalive=(stream,))
+    del stream
+    with pytest.raises(TimeoutError):
+        chip.worker.close()
+    assert owner() is not None and not pending[0].retired and not chip.impl.finalized
+    queue.pop().submit()
+    pending[0].progress.complete = True
+    chip.worker.close()
+    gc.collect()
+    assert owner() is None and pending[0].retired and chip.impl.finalized
+
+
+@pytest.mark.parametrize("resource", ["buffer", "callable"])
+def test_release_after_last_enqueue_polls_only_ready_kernels(eager, resource):
+    chip, pending = eager
+    buf = Buffer.wrap(address=0x8000, nbytes=64, location=chip.worker.device_location)
+    chip.worker.enqueue_kernel(
+        chip.callable, arguments(buf), caller_stream=123, enqueue=lambda capsule: capsule.submit()
+    )
+    with pytest.raises(RuntimeError, match="in-flight|unretired"):
+        if resource == "buffer":
+            chip.worker.release_buffer(buf)
+        else:
+            chip.worker.unregister(chip.callable)
+    pending[0].progress.complete = True
+    if resource == "buffer":
+        chip.worker.release_buffer(buf)
+        chip.worker.unregister(chip.callable)
+    else:
+        chip.worker.unregister(chip.callable)
+        chip.worker.release_buffer(buf)
+    assert buf.closed and pending[0].retired and not pending[0].entered_wait.is_set()
+    chip.worker.close()
+
+
+@pytest.mark.parametrize("failure", ["status", "exception", "after_submit"])
+def test_enqueue_kernel_rejection_discharges_only_unconsumed_calls(eager, failure):
+    chip, pending = eager
+
+    def reject(capsule):
+        if failure == "status":
+            return -27
+        if failure == "after_submit":
+            capsule.submit()
+        raise RuntimeError("queue refused with status -27")
+
+    with pytest.raises(RuntimeError, match="-27"):
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=reject)
+    if failure == "after_submit":
+        assert not pending[0].retired
+        with pytest.raises(RuntimeError, match="unretired"):
+            chip.worker.unregister(chip.callable)
+        pending[0].progress.complete = True
+    else:
+        assert pending[0].retired and not chip.runs
+    chip.worker.unregister(chip.callable)
+    chip.worker.close()
+    assert pending[0].retired
+
+
+@pytest.mark.parametrize("observer", ["next_enqueue", "close"])
+@pytest.mark.parametrize("reason", ["queue dropped kernel", "native submit failed"])
+def test_enqueue_kernel_propagates_deferred_host_failure_without_external_ticket(eager, observer, reason):
+    chip, pending = eager
+    queue = []
+    chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+    # The native queue publishes a refusal only after it knows no work was launched.
+    capsule = queue.pop()
+    capsule.error = RunPreparationRefused(reason)
+    capsule._framework_cancelled = reason == "queue dropped kernel"
+    capsule.ready.set()
+    with pytest.raises(RunPreparationRefused, match=reason):
+        if observer == "next_enqueue":
+            chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+        else:
+            chip.worker.close()
+    assert not queue and not chip.runs and len(pending) == 1 and capsule.retired
+    if observer == "next_enqueue":
+        chip.worker.unregister(chip.callable)
+        chip.worker.close()
+    assert chip.impl.finalized
+
+
+@pytest.mark.parametrize("observer", ["next_enqueue", "close"])
+@pytest.mark.parametrize("error_type", [RunPreparationRefused, RuntimeError])
+def test_enqueue_kernel_prefers_first_submit_failure_over_dropped_callbacks(eager, monkeypatch, observer, error_type):
+    chip, pending = eager
+    queue = []
+    for _ in range(4):
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+
+    # The accepted set need not iterate in submission order. Simulate two
+    # failed queues with a discarded callback before and after the failures.
+    class ReverseOrder(set):
+        def __iter__(self):
+            return iter(sorted(super().__iter__(), key=lambda handle: handle._run_id, reverse=True))
+
+    monkeypatch.setattr(chip.worker, "_accepted_run_handles", ReverseOrder(chip.worker._accepted_run_handles))
+    primary = error_type("first real submission failure")
+    queue[1].error = primary
+    queue[2].error = error_type("second real submission failure")
+    for index, capsule in enumerate(queue):
+        if index in (0, 3):
+            capsule.error = RunPreparationRefused("queue dropped kernel")
+            capsule._framework_cancelled = True
+        else:
+            capsule._framework_submit_failed = error_type is RuntimeError
+        capsule.ready.set()
+
+    with pytest.raises(error_type) as failure:
+        if observer == "next_enqueue":
+            chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+        else:
+            chip.worker.close()
+    assert failure.value is primary
+    if observer == "next_enqueue":
+        chip.worker.close()
+    else:
+        assert chip.worker._close_framework() is primary
+    assert len(pending) == 4 and all(item.retired for item in pending)
+    assert chip.impl.finalized
+
+
+@pytest.mark.parametrize("observer", ["next_enqueue", "close"])
+@pytest.mark.parametrize("error_type", [RuntimeError, ExecutionContextRefused, TimeoutError])
+def test_failed_submit_without_run_keeps_kernel_owners_until_native_close(eager, monkeypatch, observer, error_type):
+    chip, pending = eager
+    buf = Buffer.wrap(address=0x8000, nbytes=64, location=chip.worker.device_location)
+    stream = threading.Event()
+    owner = weakref.ref(stream)
+    queue = []
+    chip.worker.enqueue_kernel(
+        chip.callable, arguments(buf), caller_stream=123, enqueue=queue.append, keepalive=(stream,)
+    )
+    del stream
+    # The callback failed after a possible partial launch. It returned no
+    # native run on which the Worker could ever establish completion.
+    native = queue.pop()
+    primary = native.error = error_type("kernel submit failed during launch")
+    native._framework_submit_failed = True
+    native.ready.set()
+    attempts = []
+    original_finalize = chip.impl.finalize
+
+    def finalize():
+        attempts.append(True)
+        assert owner() is not None and not native.retired
+        assert chip.worker._chip_source_uses and not buf.closed
+        if len(attempts) == 1:
+            raise RuntimeError("owner close refused")
+        original_finalize()
+
+    monkeypatch.setattr(chip.impl, "finalize", finalize)
+    if observer == "next_enqueue":
+        with pytest.raises(error_type) as failure:
+            chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+        assert failure.value is primary
+        with pytest.raises(RuntimeError, match="ordered cleanup"):
+            chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+        with pytest.raises(RuntimeError, match="owner close refused"):
+            chip.worker.close()
+    else:
+        with pytest.raises(error_type) as failure:
+            chip.worker.close()
+        assert failure.value is primary
+
+    assert len(attempts) == 1 and not chip.impl.finalized
+    assert owner() is not None and not native.retired and not queue and len(pending) == 1
+    with pytest.raises(RuntimeError, match="in-flight"):
+        buf.close()
+    assert chip.worker._close_framework() is (primary if observer == "close" else None)
+    gc.collect()
+    assert owner() is None and native.retired and chip.impl.finalized
+    assert len(attempts) == 2
+    buf.close()
+
+
+@pytest.mark.parametrize("submit_failed", [False, True])
+def test_close_retry_reports_dropped_kernel_unless_a_real_failure_arrives(eager, submit_failed):
+    chip, _ = eager
+    queue = []
+    for _ in range(2):
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+    discarded, live = queue
+    discarded.error = RunPreparationRefused("queue dropped kernel")
+    discarded._framework_cancelled = True
+    discarded.ready.set()
+    with pytest.raises(TimeoutError):
+        chip.worker.close()
+    assert discarded.retired and not live.retired and not chip.impl.finalized
+    if submit_failed:
+        live.error = RunPreparationRefused("submit failed")
+        live.ready.set()
+    else:
+        live.submit()
+        live.progress.complete = True
+    with pytest.raises(RunPreparationRefused) as failure:
+        chip.worker.close()
+    assert failure.value is (live.error if submit_failed else discarded.error)
+    assert live.retired and chip.impl.finalized
+
+
+def test_enqueue_kernel_ignores_ordinary_prepared_tickets_and_keeps_incomplete_owners(eager):
+    chip, pending = eager
+    ticket = chip.worker.prepare_submission(chip.callable, caller_stream=123)
+    queue = []
+    for _ in range(2):
+        chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+    queue[1].submit()
+    queue[1].progress.complete = True
+    chip.worker.enqueue_kernel(chip.callable, caller_stream=123, enqueue=queue.append)
+    assert not pending[0].retired and not queue[0].retired and queue[1].retired
+    assert not any(item.entered_wait.is_set() for item in pending)
+    assert ticket.cancel()
+    for capsule in (queue[0], queue[2]):
+        capsule.submit()
+        capsule.progress.complete = True
+    chip.worker.close()
+    assert all(item.retired for item in pending)
+
+
+@pytest.fixture
+def transferred(eager, request):
+    chip, pending = eager
+    control_buffer = None
     args = None
     if getattr(request, "param", False):
-        state.control_buffer = chip.worker.create_buffer(64)
+        control_buffer = chip.worker.create_buffer(64)
         chip.callable = chip.worker.register(
             ChipCallable.build(signature=[ArgDirection.IN], func_name="host_control", binary=b"\0", children=[])
         )
         args = TaskArgs()
-        args.add_tensor(state.control_buffer.tensor((4,), DataType.INT32), transfer=TensorTransfer.NONE)
+        args.add_tensor(control_buffer.tensor((4,), DataType.INT32), transfer=TensorTransfer.NONE)
 
-    class Stream:
-        raw = 123
-
-    stream = Stream()
     handle = chip.worker.prepare_submission(chip.callable, args, caller_stream=123)
-    state.run_id = handle._run_id
     native = pending[0]
-    native._framework_claimed = False
-    native._framework_transferred = False
-
-    def claim():
-        if native._framework_claimed or native.ready.is_set():
-            raise RuntimeError("already consumed")
-        native._framework_claimed = True
-
-    def retire(wait_for_own_completion, timeout=-1):
-        if native._framework_transferred:
-            return True
-        if wait_for_own_completion:
-            state.own_waits += 1
-        if not native.ready.is_set() or not state.complete:
-            return False
-        state.transfers += 1
-        native._framework_transferred = True
-        chip.live.discard(native.run)
-        native.recovery_required = False
-        return True
-
-    def observe():
-        state.observes += 1
-        return state.observe_rc, state.all_observed
-
-    monkeypatch.setattr(native, "_claim_framework", claim, raising=False)
-    monkeypatch.setattr(native, "_retire_framework", retire, raising=False)
-    monkeypatch.setattr(native, "_wait_framework", native.wait, raising=False)
-    monkeypatch.setattr(chip.impl, "_observe_framework_submissions", observe, raising=False)
-    identity = (env[2], env[3], 0, 123)
-    handle._claim_framework_observation(stream, identity, lambda: stream.raw)
-    yield chip, handle, native, state, stream, identity
+    state = native.progress
+    state.control_buffer = control_buffer
+    state.run_id = handle._run_id
+    handle._claim_framework()
+    yield chip, handle, native, state
     if handle._framework_source_release_unknown:
         # This fixture has no device/native carrier. Discard its deliberately
         # quarantined recording state after assertions so it cannot escape into
@@ -104,14 +495,12 @@ def transferred(prepared, monkeypatch, request):
         chip.worker._accepted_run_handles.discard(handle)
         worker_module._native_submission_roots.pop(handle, None)
         handle._publish_terminal(handle._error)
-    state.observe_rc, state.all_observed, stream.raw = 0, True, 123
     try:
         if not handle._terminal:
             handle.cancel()
             if native.run is not None:
                 state.complete = True
                 handle._retire_framework()
-        chip.worker._observe_framework_submissions()
     except Exception:
         pass
     # Recording transport cleanup only, after assertions; no native work exists.
@@ -124,7 +513,7 @@ def transferred(prepared, monkeypatch, request):
 @pytest.mark.parametrize("transferred", [True], indirect=True)
 @pytest.mark.parametrize("completion", ["retire", "wait", "cancel", "close"])
 def test_framework_host_control_releases_uses_after_proven_completion(transferred, completion):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     buffer = state.control_buffer
     run_id = state.run_id
     registry = chip.worker._chip_import_registry.host_mappings
@@ -156,7 +545,7 @@ def test_framework_host_control_releases_uses_after_proven_completion(transferre
 
 @pytest.mark.parametrize("transferred", [True], indirect=True)
 def test_framework_host_control_retains_uses_when_completion_is_unknown(transferred, monkeypatch):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     native.submit()
     run_id = state.run_id
     registry = chip.worker._chip_import_registry.host_mappings
@@ -183,7 +572,7 @@ def test_framework_host_control_retains_uses_when_completion_is_unknown(transfer
 @pytest.mark.parametrize("transferred", [True], indirect=True)
 @pytest.mark.parametrize("released_before_error", [False, True])
 def test_framework_host_release_retry_does_not_repeat_device_decrement(transferred, monkeypatch, released_before_error):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     native.submit()
     state.complete = True
     run_id = handle._run_id
@@ -220,7 +609,7 @@ def test_framework_host_release_retry_does_not_repeat_device_decrement(transferr
 
 
 def test_private_retirement_does_not_call_public_wait_and_releases_call_roots(transferred):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     assert not handle._retire_framework()
     native.submit()
     assert not handle._retire_framework()
@@ -234,13 +623,10 @@ def test_private_retirement_does_not_call_public_wait_and_releases_call_roots(tr
     assert not native.entered_wait.is_set()
     assert handle not in worker_module._native_submission_roots
     assert not chip.worker._chip_runs
-    assert chip.worker._framework_observation_roots
-    chip.worker._observe_framework_submissions()
-    assert not chip.worker._framework_observation_roots
 
 
 def test_source_release_failure_keeps_records_without_replaying_an_unknown_decrement(transferred):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     native.submit()
     state.complete = True
     run_id = handle._run_id
@@ -270,48 +656,8 @@ def test_source_release_failure_keeps_records_without_replaying_an_unknown_decre
     chip.worker._device_buffer_source = None
 
 
-def test_empty_ticket_observation_retains_unknown_pair_and_clears_fact_before_error(transferred):
-    chip, handle, native, state, _, _ = transferred
-    native.submit()
-    state.complete = True
-    assert handle._retire_framework()
-    assert not chip.worker._accepted_run_handles
-    state.observe_rc, state.all_observed = -901, False
-    with pytest.raises(RuntimeError, match="-901"):
-        chip.worker._observe_framework_submissions()
-    assert chip.worker._framework_observation_roots
-    state.observe_rc, state.all_observed = -901, True
-    with pytest.raises(RuntimeError, match="-901"):
-        chip.worker._observe_framework_submissions()
-    assert not chip.worker._framework_observation_roots
-    with pytest.raises(RuntimeError, match="-901"):
-        chip.worker.close()
-    assert chip.impl.finalized
-
-
-def test_binding_ack_cannot_drop_pending_token_stream_owner(transferred):
-    chip, handle, _, state, stream, identity = transferred
-    weak = weakref.ref(stream)
-    chip.worker._observe_framework_submissions()
-    assert state.observes == 1 and identity in chip.worker._framework_observation_roots
-    gc.collect()
-    assert weak() is not None
-    assert handle.cancel()
-    assert handle.safe_to_release
-    chip.worker._observe_framework_submissions()
-    assert identity not in chip.worker._framework_observation_roots
-
-
-def test_changed_mapping_refuses_native_observation_and_preserves_roots(transferred):
-    chip, _, _, state, stream, identity = transferred
-    stream.raw = 999
-    with pytest.raises(ExecutionContextRefused, match="mapping changed"):
-        chip.worker._observe_framework_submissions()
-    assert state.observes == 0 and identity in chip.worker._framework_observation_roots
-
-
 def test_destroyed_with_cleanup_error_retires_roots_but_preserves_first_error(transferred, monkeypatch):
-    _, handle, native, state, _, _ = transferred
+    _, handle, native, state = transferred
     native.submit()
     state.complete = True
     retire = native._retire_framework
@@ -331,7 +677,7 @@ def test_destroyed_with_cleanup_error_retires_roots_but_preserves_first_error(tr
 
 @pytest.mark.parametrize("transferred", [False, True], indirect=True)
 def test_actual_two_identity_partial_release_is_never_replayed(transferred):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     native.submit()
     state.complete = True
     run_id = handle._run_id
@@ -356,7 +702,7 @@ def test_actual_two_identity_partial_release_is_never_replayed(transferred):
         with pytest.raises(KeyError):
             chip.worker._close_framework()
         assert not chip.worker._close_completion._outcome.cleanup_complete
-    assert source._records["first"].uses == 0 and state.observes == 0
+    assert source._records["first"].uses == 0
     assert not handle.safe_to_release and handle in worker_module._native_submission_roots
     if state.control_buffer is not None:
         assert run_id in chip.worker._chip_import_registry.host_mappings._uses
@@ -366,93 +712,19 @@ def test_actual_two_identity_partial_release_is_never_replayed(transferred):
     chip.worker._device_buffer_source = None
 
 
-def test_close_performs_own_retirement_then_one_owner_observation(transferred):
-    chip, handle, native, state, _, _ = transferred
+def test_close_only_waits_for_native_retirement(transferred):
+    chip, handle, native, state = transferred
     native.submit()
     state.complete = True
     chip.worker.close()
     assert handle.safe_to_release and native.retired
-    assert state.own_waits == 1 and state.observes == 1
+    assert state.own_waits == 1
     assert not native.entered_wait.is_set()
     assert chip.impl.finalized
 
 
-def test_failed_close_does_not_retry_its_original_pair_inside_the_same_operation(transferred):
-    chip, handle, native, state, _, _ = transferred
-    native.submit()
-    state.complete = True
-    state.observe_rc, state.all_observed = -904, False
-    with pytest.raises(RuntimeError, match="-904"):
-        chip.worker.close()
-    assert state.observes == 1 and state.own_waits == 1
-    assert not native.entered_wait.is_set()
-    assert not chip.impl.finalized and chip.worker._framework_observation_roots
-    assert handle.safe_to_release
-    state.observe_rc, state.all_observed = 0, True
-    with pytest.raises(RuntimeError, match="-904"):
-        chip.worker.close()
-    assert state.observes == 2 and chip.impl.finalized
-    assert not chip.worker._framework_observation_roots
-
-
-@pytest.mark.parametrize("fault_type", [MemoryError, KeyboardInterrupt])
-def test_uncached_observer_failure_without_roots_keeps_native_journal(transferred, monkeypatch, fault_type):
-    chip, handle, native, state, _, _ = transferred
-    native.submit()
-    state.complete = True
-    assert handle._retire_framework()
-    original_observe = chip.worker._observe_framework_submissions
-    original_observe()
-    assert not chip.worker._framework_observation_roots
-    assert chip.worker._framework_observation_error is None
-    fault = fault_type("observer failed before its error was cached")
-
-    def fail_before_cache():
-        raise fault
-
-    monkeypatch.setattr(chip.worker, "_observe_framework_submissions", fail_before_cache)
-    try:
-        with pytest.raises(fault_type) as failure:
-            chip.worker._close_framework()
-        assert failure.value is fault
-        assert not chip.impl.finalized and chip.worker._chip_worker is chip.impl
-        assert not chip.worker._cleanup_journal.empty
-        assert not chip.worker._close_completion._outcome.cleanup_complete
-        assert chip.worker._framework_observation_error is None
-    finally:
-        monkeypatch.setattr(chip.worker, "_observe_framework_submissions", original_observe)
-    assert chip.worker._close_framework() is None
-    assert chip.impl.finalized and chip.worker._cleanup_journal.empty
-    assert chip.worker._close_completion._outcome.cleanup_complete
-
-
-def test_private_close_separates_recovered_cleanup_from_the_same_first_error(transferred):
-    chip, _, native, state, _, _ = transferred
-    native.submit()
-    state.complete = True
-    state.observe_rc, state.all_observed = -904, False
-    with pytest.raises(RuntimeError, match="-904") as first:
-        chip.worker._close_framework()
-    original = first.value
-    first_attempt = chip.worker._close_completion
-    assert not first_attempt._outcome.cleanup_complete
-    assert chip.worker._framework_observation_roots and not chip.impl.finalized
-    tail = []
-    chip.worker._cleanup_journal.add("domain-retirement", "confirmed tail", lambda: tail.append(True))
-    state.observe_rc, state.all_observed = 0, True
-    assert chip.worker._close_framework() is original
-    assert chip.impl.finalized and not chip.worker._framework_observation_roots
-    assert tail == [True] and chip.worker._cleanup_journal.empty
-    assert chip.worker._close_completion._outcome.cleanup_complete
-    assert chip.worker._close_completion is not first_attempt
-    with pytest.raises(RuntimeError) as public:
-        chip.worker.close()
-    assert public.value is original
-    assert chip.worker._close_framework() is original
-
-
 def test_private_close_refuses_an_unconfirmed_domain_tail(transferred):
-    chip, _, native, state, _, _ = transferred
+    chip, _, native, state = transferred
     native.submit()
     state.complete = True
     fault = RuntimeError("domain retirement remains unproved")
@@ -498,8 +770,7 @@ def test_private_close_does_not_infer_cleanup_from_an_absent_native_tree():
 
 def test_private_close_pins_the_joined_attempt_when_a_real_retry_finishes_first(monkeypatch):
     worker = worker_module.Worker(worker_module.WorkerSpec(3))
-    fault = RuntimeError("original stream verdict")
-    worker._framework_observation_error = fault
+    fault = RuntimeError("domain retirement failed")
     entered = threading.Event()
     release = threading.Event()
     joiner_waiting = threading.Event()
@@ -563,15 +834,13 @@ def test_private_close_pins_the_joined_attempt_when_a_real_retry_finishes_first(
         joiner.join(5)
         assert not owner.is_alive() and not joiner.is_alive()
         assert results == [("raised", fault), ("raised", fault)]
-        assert nested == [fault] and len(created) == 2
+        assert nested == [None] and len(created) == 2
         assert worker._close_completion is created[1]
         assert not created[0]._outcome.cleanup_complete
         assert created[1]._outcome.cleanup_complete
-        assert created[0].error is created[1].error is fault
-        assert worker._close_framework() is fault
-        with pytest.raises(RuntimeError) as public:
-            worker.close()
-        assert public.value is fault
+        assert created[0].error is fault and created[1].error is None
+        assert worker._close_framework() is None
+        worker.close()
     finally:
         release.set()
         owner.join(5)
@@ -580,7 +849,7 @@ def test_private_close_pins_the_joined_attempt_when_a_real_retry_finishes_first(
 
 
 def test_interrupted_framework_election_releases_only_its_own_wait(transferred, monkeypatch):
-    _, handle, native, state, _, _ = transferred
+    _, handle, native, state = transferred
     native.submit()
     state.complete = True
     cv = handle._cv
@@ -612,7 +881,7 @@ def test_interrupted_framework_election_releases_only_its_own_wait(transferred, 
 
 
 def test_interrupted_framework_waiter_does_not_clear_another_election(transferred, monkeypatch):
-    _, handle, _, _, _, _ = transferred
+    _, handle, _, _ = transferred
 
     def interrupt_wait(_):
         raise KeyboardInterrupt("interrupted before election")
@@ -629,7 +898,7 @@ def test_interrupted_framework_waiter_does_not_clear_another_election(transferre
 
 
 def test_framework_wait_expiry_keeps_ownership_without_querying_the_lane(transferred, monkeypatch):
-    chip, handle, native, _, _, _ = transferred
+    chip, handle, native, _ = transferred
     native.submit()
     chip.state.completes = False
 
@@ -648,7 +917,7 @@ def test_framework_wait_expiry_keeps_ownership_without_querying_the_lane(transfe
 
 
 def test_framework_wait_expiry_preserves_a_prior_native_error(transferred):
-    chip, handle, native, _, _, _ = transferred
+    chip, handle, native, _ = transferred
     native.submit()
     chip.state.error = RuntimeError("native observation failed")
     with pytest.raises(RuntimeError, match="native observation failed"):
@@ -666,7 +935,7 @@ def test_framework_wait_expiry_preserves_a_prior_native_error(transferred):
 
 
 def test_framework_context_refusal_can_retry_without_caching_run_error(transferred, monkeypatch):
-    _, handle, native, state, _, _ = transferred
+    _, handle, native, state = transferred
     native.submit()
     state.complete = True
     refusal = ExecutionContextRefused("wrong execution context")
@@ -685,79 +954,9 @@ def test_framework_context_refusal_can_retry_without_caching_run_error(transferr
     handle._wait_framework()
 
 
-def test_framework_unregistration_refusal_preserves_last_handle(transferred, monkeypatch):
-    chip, handle, native, state, _, _ = transferred
-    native.submit()
-    state.complete = True
-    assert handle._retire_framework()
-    calls = []
-    unregister = chip.impl.unregister_callable
-
-    def refuse_while_binding_is_owed(cid):
-        calls.append(cid)
-        if chip.worker._framework_observation_roots:
-            raise RuntimeError("original stream binding remains")
-        unregister(cid)
-
-    monkeypatch.setattr(chip.impl, "unregister_callable", refuse_while_binding_is_owed)
-    with pytest.raises(RuntimeError, match="original stream binding remains"):
-        chip.worker.unregister(chip.callable)
-    handle_id, _, registration = chip.worker._coerce_handle_state(chip.callable)
-    assert handle_id in chip.worker._live_handles and registration.ref_count == 1
-    chip.worker._observe_framework_submissions()
-    chip.worker.unregister(chip.callable)
-    assert calls == [registration.slot_id, registration.slot_id]
-
-
-@pytest.mark.parametrize("claim_during_observation", [False, True])
-def test_binding_root_outlives_observation_racing_transfer(
-    transferred, prepared, monkeypatch, claim_during_observation
-):
-    chip, handle, native, state, stream, identity = transferred
-    native.submit()
-    state.complete = True
-    observe = chip.impl._observe_framework_submissions
-    if claim_during_observation:
-        assert handle._retire_framework()
-
-    def observe_then_transfer():
-        outcome = observe()
-        if claim_during_observation:
-            later = chip.worker.prepare_submission(chip.callable, caller_stream=123)
-            later_native = prepared[1][-1]
-
-            def retire_later(*_):
-                assert later_native.ready.is_set()
-                chip.live.discard(later_native.run)
-                return True
-
-            monkeypatch.setattr(later_native, "_framework_claimed", False, raising=False)
-            monkeypatch.setattr(
-                later_native,
-                "_claim_framework",
-                lambda: setattr(later_native, "_framework_claimed", True),
-                raising=False,
-            )
-            monkeypatch.setattr(later_native, "_retire_framework", retire_later, raising=False)
-            later._claim_framework_observation(stream, identity, lambda: stream.raw)
-            later_native.submit()
-            assert later._retire_framework()
-        else:
-            assert handle._retire_framework()
-        return outcome
-
-    with monkeypatch.context() as patch:
-        patch.setattr(chip.impl, "_observe_framework_submissions", observe_then_transfer)
-        chip.worker._observe_framework_submissions()
-    assert not chip.worker._accepted_run_handles
-    assert identity in chip.worker._framework_observation_roots
-    chip.worker._observe_framework_submissions()
-    assert identity not in chip.worker._framework_observation_roots
-
-
 @pytest.mark.parametrize("failure_stage", ["destroyed", "poll_transient", "poll_persistent"])
 def test_close_recovers_framework_carrier_and_retains_first_error(transferred, monkeypatch, failure_stage):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     native.submit()
     state.complete = True
     primary = RuntimeError("framework transfer" if failure_stage == "destroyed" else "framework completion poll")
@@ -791,14 +990,14 @@ def test_close_recovers_framework_carrier_and_retains_first_error(transferred, m
         assert failed.value is primary
         assert not chip.worker._close_completion._outcome.cleanup_complete
         assert not handle.safe_to_release and handle in worker_module._native_submission_roots
-        assert not chip.impl.finalized and state.observes == 0
+        assert not chip.impl.finalized
         assert len(attempts) == 2 and attempts[1] <= attempts[0]
         allow_recovery = True
 
     assert chip.worker._close_framework() is primary
     assert chip.worker._close_completion._outcome.cleanup_complete
     assert handle.safe_to_release and native.retired
-    assert state.transfers == state.observes == 1
+    assert state.transfers == 1
     assert chip.impl.finalized and not native.entered_wait.is_set()
     assert len(attempts) == {"destroyed": 1, "poll_transient": 2, "poll_persistent": 3}[failure_stage]
 
@@ -807,14 +1006,14 @@ def test_close_recovers_framework_carrier_and_retains_first_error(transferred, m
 def test_close_retry_preserves_first_error_when_later_ticket_is_already_safe(
     transferred, prepared, monkeypatch, recover_between_attempts
 ):
-    chip, original, native, state, stream, identity = transferred
+    chip, original, native, state = transferred
     later = chip.worker.prepare_submission(chip.callable, caller_stream=123)
     later_native = prepared[1][-1]
     monkeypatch.setattr(later_native, "_framework_claimed", False, raising=False)
     monkeypatch.setattr(
         later_native, "_claim_framework", lambda: setattr(later_native, "_framework_claimed", True), raising=False
     )
-    later._claim_framework_observation(stream, identity, lambda: stream.raw)
+    later._claim_framework()
     native.submit()
     later_native.submit()
     native_by_handle = {original: native, later: later_native}
@@ -854,7 +1053,6 @@ def test_close_retry_preserves_first_error_when_later_ticket_is_already_safe(
     assert first_close.value is first_error
     assert not chip.worker._close_completion._outcome.cleanup_complete
     assert not first.safe_to_release and second.safe_to_release
-    assert state.observes == 0
 
     allow_first = True
     if recover_between_attempts:
@@ -864,11 +1062,11 @@ def test_close_retry_preserves_first_error_when_later_ticket_is_already_safe(
     assert chip.worker._close_framework() is first_error
     assert chip.worker._close_completion._outcome.cleanup_complete
     assert first.safe_to_release and second.safe_to_release
-    assert state.observes == 1 and chip.impl.finalized
+    assert chip.impl.finalized
 
 
 def test_close_journal_retries_keep_selected_framework_error(transferred, monkeypatch):
-    chip, handle, native, state, _, _ = transferred
+    chip, handle, native, state = transferred
     native.submit()
     state.complete = True
     primary = RuntimeError("framework transfer result")
@@ -909,12 +1107,12 @@ def test_close_journal_retries_keep_selected_framework_error(transferred, monkey
     assert chip.worker._close_framework() is primary
     assert finalize_calls == 3
     assert chip.impl.finalized and chip.worker._close_completion._outcome.cleanup_complete
-    assert state.observes == state.transfers == 1
+    assert state.transfers == 1
 
 
 @pytest.mark.parametrize("cached_error", [False, True])
 def test_mixed_close_rotates_framework_successor_before_failed_predecessor(transferred, monkeypatch, cached_error):
-    chip, successor, native, state, _, _ = transferred
+    chip, successor, native, state = transferred
     predecessor = chip.worker.submit(chip.callable, caller_stream=123)
     earlier = chip.runs[-1]
     native.submit()
@@ -957,5 +1155,5 @@ def test_mixed_close_rotates_framework_successor_before_failed_predecessor(trans
     assert caught.value is (transfer_error if cached_error else predecessor_error)
     assert visits == ["successor", "predecessor", "successor"]
     assert successor.safe_to_release and not chip.worker._accepted_run_handles
-    assert state.transfers == state.observes == 1
+    assert state.transfers == 1
     assert not chip.live and chip.impl.finalized
