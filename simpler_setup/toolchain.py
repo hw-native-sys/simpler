@@ -185,7 +185,9 @@ class CCECToolchain(Toolchain):
         flags = [
             "-c",
             "-O3",
-            "-g",
+            # Use line tables instead of full -g to avoid intermittent BiSheng
+            # frontend crashes under -O3 while preserving .debug_line mappings.
+            "-gline-tables-only",
             "-x",
             "cce",
             "-Wall",
