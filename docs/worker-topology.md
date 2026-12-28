@@ -66,15 +66,29 @@ all ranks first, then places displaced ranks on the nearest available
 nodes. Ranks without hints share the remaining capacity in local
 L2 slot order. A node's ranks share its cores as evenly as possible.
 
-To keep submission and recording threads on the same L3 cache, the planner
-then checks the unified L3 sharing lists in Linux sysfs only for CPUs
-assigned to a rank by the initial plan. It narrows each
-rank's mask only if every rank can keep a whole L3 group within its initial
-mask. The groups must have equal physical core counts, each with at least
-three cores and more than half of its rank's initial cores. For example,
-a 12-core mask covering one complete 8-core L3 group and half of another
-can shrink to the complete group. If any rank fails these checks or cache
-information is missing or inconsistent, all ranks keep the initial plan.
+The planner then reads the unified L3 sharing lists for the assigned CPUs.
+Each local L3 Worker plans for the chip processes it forks. For example,
+an EP64 job can start one independent local L3 Worker on each of eight
+hosts. If each Worker forks eight chip processes, each plans for eight ranks.
+Two L3 Workers on one host that each fork four chip processes plan separately
+for four ranks each. Their CPU masks can overlap.
+
+A single Worker tree spanning multiple hosts uses Direct MPI. Its L2
+executors start as MPI ranks and bypass this fork-time planner.
+
+When each initial mask contains a complete L3 group, the planner picks the
+largest group size available to every rank, with at least three physical
+cores. Ties go to the group with the lowest CPU number. A 48-core rank on
+a node with six 8-core caches therefore uses one 8-core group.
+
+If the initial masks cut through cache groups, a complete, uniform L3
+topology allows the planner to redistribute cores within each NUMA node.
+Ranks use distinct caches first, then disjoint sets of physical cores in
+each cache. When fewer than three cores would fit, the planner assigns
+cache-local triples first and combines the remaining cores on the same
+node. For example, 64 local ranks on four 48-core nodes with 8-core caches
+get three physical cores each. Of those ranks, 48 fit in a single cache.
+Missing or inconsistent cache information keeps the original NUMA plan.
 
 Only the device file lookup translates logical indices through
 `ASCEND_RT_VISIBLE_DEVICES`. Each child still initializes the original
