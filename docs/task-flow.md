@@ -276,6 +276,22 @@ record H2D spans from pinned snapshots during binding or input staging.
 A parked HBG graph keeps those spans with its bound addresses until resume or
 cancellation. Borrowed inputs and temporary packs are copied synchronously.
 
+For a local A5 HBG Program, the Worker owns a shared input pool for each
+chip. Each child registers its pool once at startup. The parent reserves a
+range per task and copies ready H2D inputs to their final IN offsets before
+publication. The mailbox carries the rank's byte offset in the pool.
+Recycling a request frame does not release the range. The child checks
+prefilled slices against the same IN and INOUT layout as the parent.
+At native preparation it fills only the remaining slices. Even a task
+with all reads pending can reserve its range before those reads become
+legal. A retry reuses this pack. A compact heap snapshot without a registered
+destination uses direct synchronous copies to avoid packing those inputs twice.
+After all members report completion, successful members release their ranges
+even when a consumer still holds a reference to the task's outputs.
+The scheduler records each failed member before aggregating Group status.
+Its range stays reserved until Worker shutdown. If the remaining pool is
+full, subsequent submissions can still use synchronous staging.
+
 At launch, the AICPU stream enqueues the uploads after any explicit execution
 gate and before a cross-run wait. A successor can therefore upload into its
 own device slots while a predecessor computes. Stream order protects the

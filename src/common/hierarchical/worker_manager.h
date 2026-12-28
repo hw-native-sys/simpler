@@ -208,6 +208,8 @@ struct MailboxRunEntry {
        (0 -> 1). The child acknowledges successful device submission (1 -> 2).
        Both nonzero values preserve the grant until the entry is retired. */
     int32_t enqueue_before_success;
+    /* Parent publishes the byte offset of this rank's input lease, or -1. */
+    int32_t input_pack_offset;
 };
 static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,

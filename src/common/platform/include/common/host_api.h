@@ -411,6 +411,7 @@ public:
     }
     // Indexed by tensor position. Writable destinations stay in the original arguments.
     void set_program_inputs(const void *const *inputs) { program_inputs_ = inputs; }
+    bool has_program_input_plan() const { return program_inputs_ != nullptr; }
     const void *program_input(size_t index) const { return program_inputs_ ? program_inputs_[index] : nullptr; }
 
     using RetainProgramInput = std::shared_ptr<const void> (*)(void *, const void *, size_t);

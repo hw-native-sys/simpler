@@ -167,7 +167,7 @@ def test_a_reintroduced_interval_line_is_caught(tmp_path):
 
 def test_program_input_enqueue_renders_inside_launch():
     source = (_SOURCE_ROOT / "common/platform/onboard/host/device_runner_base.cpp").read_text(encoding="utf-8")
-    names = re.findall(r'\bSTRACE\("([^"\n]*\.enqueue_program_inputs)"\)', source)
+    names = re.findall(r'\bSTRACE_A\(\s*"([^"\n]*\.enqueue_program_inputs)"\s*,', source)
     assert len(names) == 1
     records = [
         ("chip.run", 0, 100, 100_000),
@@ -178,6 +178,7 @@ def test_program_input_enqueue_renders_inside_launch():
         f"[STRACE] v=1 pid=1 tid=1 inv=1 hid=abc depth={depth} name={name} ts={start} dur={duration}"
         for name, depth, start, duration in records
     ]
+    lines[-1] += " h2d_count=1 h2d_bytes=2052 shared_pool=1"
     output = StringIO()
     print_tree(bucket_by_hid(group_invocations(parse_spans(lines))), stream=output)
     rows = [line for line in output.getvalue().splitlines() if line.strip()]

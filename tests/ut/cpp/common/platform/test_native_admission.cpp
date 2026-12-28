@@ -2392,6 +2392,42 @@ TEST_F(NativeAdmissionTest, ProgramInputPrecedesPredecessorWaitAndBothConsumersI
     }
 }
 
+TEST_F(NativeAdmissionTest, RegisteredMailboxUsesOneAsyncUploadAndUnregistersAtFinalize) {
+    FencedCompletionRunner runner;
+    runner.use_input_argument();
+    alignas(1024) uint8_t pool[4096]{};
+    auto release = [](void *ptr) -> int {
+        ++*static_cast<uint8_t *>(ptr);
+        return 0;
+    };
+    runner.attach_program_input_pool(pool, sizeof(pool), release);
+    EXPECT_THROW(runner.attach_program_input_pool(pool, sizeof(pool), release), std::logic_error);
+    EXPECT_FALSE(runner.retain_program_input(pool + sizeof(pool) - 1, 2));
+    EXPECT_TRUE(runner.retain_program_input(pool + sizeof(pool) - 1, 1));
+    {
+        Attempt active(runner, 0, 1);
+        ASSERT_LE(active.bytes.size(), sizeof(pool) - 1024);
+        std::memset(pool + 1024, 5, active.bytes.size());
+        const void *inputs[] = {pool + 1024};
+        active.descriptor.program_inputs = inputs;
+        ASSERT_EQ(active.prepare(), 0);
+        control().defer_async_copies = true;
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+        const auto &requests = control().deferred_copies;
+        ASSERT_FALSE(requests.empty());
+        EXPECT_EQ(requests.front().source, pool + 1024);
+        EXPECT_EQ(requests.front().bytes, active.bytes.size());
+        EXPECT_EQ(requests.front().kind, RT_MEMCPY_HOST_TO_DEVICE);
+        for (const auto &copy : requests)
+            std::memcpy(copy.destination, copy.source, copy.bytes);
+        ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+        EXPECT_EQ(pool[0], 0);
+    }
+    ASSERT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(pool[0], 1);
+    EXPECT_FALSE(runner.retain_program_input(pool, 1));
+}
+
 TEST_F(NativeAdmissionTest, ProgramInputUploadsSnapshotAtLaunchOnTheRunStream) {
     FencedCompletionRunner runner;
     Attempt active(runner, 0, 1);

@@ -50,6 +50,7 @@
  * when a caller requests it:
  *   - registration: simpler_register_callable_v2
  *   - calendar:     simpler_a5_calendar_host_contract_version
+ *   - pinned input: simpler_register_program_input_pool (A5 Program)
  *
  * WSE also exports get_chip_args_size() for its fixed argument snapshot.
  *
@@ -85,6 +86,11 @@ extern "C" {
 typedef void *RuntimeHandle;
 /** Opaque simpler runner handle, not an ACL/RTS current-context handle. */
 typedef void *DeviceContextHandle;
+
+/** Attach the child's shared input mapping through runner teardown. An unpinned pool is never published. */
+int simpler_register_program_input_pool(
+    DeviceContextHandle ctx, int device, void *base, size_t bytes, unsigned *pinned
+);
 
 #ifdef __cplusplus
 /** Onboard pinned input lease. Only handle destruction may outlive the runner. */

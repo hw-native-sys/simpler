@@ -1583,6 +1583,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     entry->admissible_run_resource_sets = 0;
     entry->prepare_ordered = 0;
     entry->enqueue_before_success = 0;
+    const auto *pack = state.input_packs.empty() ? nullptr : state.input_packs[group_index].get();
+    entry->input_pack_offset = pack ? static_cast<int32_t>(pack->begin) : -1;
     entry->preparation_disposition = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
     std::memset(entry->error_text, 0, MAILBOX_ERROR_MSG_SIZE);
     entry->run_id = state.run_id;

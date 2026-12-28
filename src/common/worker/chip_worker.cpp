@@ -1043,6 +1043,8 @@ void ChipWorker::finalize() {
 
 void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     allocate_program_input_ = nullptr;
+    program_pool_base_ = nullptr;
+    program_pool_bytes_ = 0;
     quiesce_host_uses_fn_ = nullptr;
     simpler_init_fn_ = nullptr;
     destroy_device_context_fn_ = nullptr;
@@ -1649,14 +1651,19 @@ void ChipWorker::capture_program_inputs(int32_t callable_id, NativeCallArguments
     const auto found = callable_artifacts_.find(callable_id);
     if (found == callable_artifacts_.end()) return;
     try {
-        call.capture_inputs(found->second.signature, [this, &call](size_t bytes) -> std::shared_ptr<void> {
-            if (!allocate_program_input_) return {std::malloc(bytes), &std::free};
-            call.module = runtime_module_;
-            std::shared_ptr<void> lease;
-            const int rc = allocate_program_input_(device_ctx_, bytes, RetainedTempBump::kAlignment, &lease);
-            if (rc != 0) throw RunPreparationRefused("Program input allocation failed with code " + std::to_string(rc));
-            return lease;
-        });
+        call.capture_inputs(
+            found->second.signature,
+            [this, &call](size_t bytes) -> std::shared_ptr<void> {
+                if (!allocate_program_input_) return {std::malloc(bytes), &std::free};
+                call.module = runtime_module_;
+                std::shared_ptr<void> lease;
+                const int rc = allocate_program_input_(device_ctx_, bytes, RetainedTempBump::kAlignment, &lease);
+                if (rc != 0)
+                    throw RunPreparationRefused("Program input allocation failed with code " + std::to_string(rc));
+                return lease;
+            },
+            program_pool_base_, program_pool_bytes_
+        );
     } catch (const std::bad_alloc &) {
         throw RunPreparationRefused("Program input snapshot allocation failed");
     } catch (const std::invalid_argument &e) {
@@ -2996,6 +3003,24 @@ void ChipWorker::validate_new_memory_request() const {
     // A caller may still hold a window address. Keep cleanup and in-flight completion paths available.
     if (comm_cleanup_unconfirmed_) require_comm_cleanup_confirmed();
     validate_execution_context();
+}
+
+bool ChipWorker::register_program_input_pool(uint64_t host, size_t bytes) {
+    validate_new_memory_request();
+    if (program_pool_base_) throw std::runtime_error("Program input pool already registered");
+    if (!host || !bytes || host > UINTPTR_MAX - bytes)
+        throw std::invalid_argument("Program input pool requires a nonempty address range");
+    auto attach = runtime_module_->required<decltype(&simpler_register_program_input_pool)>(
+        "simpler_register_program_input_pool"
+    );
+    auto *base = reinterpret_cast<void *>(host);
+    unsigned pinned = 0;
+    const int rc = attach(device_ctx_, device_id_, base, bytes, &pinned);
+    if (rc != 0) throw std::runtime_error("Program input pool setup failed: " + std::to_string(rc));
+    // A compact parent snapshot is already immutable even if pinning failed.
+    program_pool_base_ = base;
+    program_pool_bytes_ = pinned ? bytes : 0;
+    return pinned != 0;
 }
 
 uint64_t ChipWorker::map_host_ddr(uint64_t host, uint64_t bytes) {

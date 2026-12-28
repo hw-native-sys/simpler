@@ -1196,8 +1196,10 @@ class _FakeNativeRunImpl:
         task_slot=0,
         group_index=0,
         group_size=0,
+        input_pack_offset=-1,
     ):
         submission = SimpleNamespace(
+            input_pack_offset=input_pack_offset,
             cid=cid,
             args=args,
             config=config,
@@ -1950,6 +1952,25 @@ def test_two_frame_success_survives_successor_poison_during_recursive_progress(m
         offset = harness._entry_offset(1) + worker_mod._OFF_ENTRY_ERROR_TEXT
         message = bytes(harness.buf[offset : offset + worker_mod.MAILBOX_ERROR_MSG_SIZE])
         assert b"successor finalize failed" in message
+    finally:
+        harness.close()
+
+
+def test_mailbox_preserves_input_pool_offset_through_staging(monkeypatch):
+    from unittest.mock import Mock
+
+    harness = _TwoFrameLoopHarness(chip_runtime="host_build_graph", chip_platform="a5")
+    submit = Mock(wraps=harness.cw._submit_chip_run_materialized)
+    monkeypatch.setattr(harness.cw, "_submit_chip_run_materialized", submit)
+    try:
+        harness.cw.completed[0].set()
+        harness.publish(0, 1)
+        _mailbox_store_i32(
+            harness.mailbox_addr + harness._entry_offset(0) + worker_mod._OFF_ENTRY_INPUT_PACK_OFFSET, 2048
+        )
+        harness.start()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        assert submit.call_args.kwargs["input_pack_offset"] == 2048
     finally:
         harness.close()
 

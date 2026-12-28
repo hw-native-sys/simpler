@@ -426,6 +426,138 @@ TEST_F(OrchestratorFixture, BroadcastGroupSharesHostAndUploadValueUntilDispatch)
     check(second, 9);
 }
 
+TEST_F(OrchestratorFixture, MailboxSnapshotLeavesPendingAndInoutSlotsForTheChild) {
+    alignas(1024) uint8_t pool[3072];
+    std::memset(pool, 0xff, sizeof(pool));
+    auto id = identity_for(55);
+    id.generation = 1;
+    orch.set_program_input_pool(0, reinterpret_cast<uintptr_t>(pool), sizeof(pool), id);
+    uint8_t values[] = {7, 8, 9};
+    auto first = host_byte(values[0], 1);
+    auto ready = host_byte(values[1], 2);
+    auto state = host_byte(values[2], 3);
+    TaskArgs writes;
+    writes.add_tensor(first, TensorArgType::OUTPUT_EXISTING);
+    orch.submit_next_level(C(1), writes, cfg, 0);
+    TaskArgs args;
+    args.add_tensor(state, TensorArgType::INOUT);
+    args.add_tensor(first, TensorArgType::INPUT);
+    args.add_tensor(ready, TensorArgType::INPUT);
+    const auto task = orch.submit_next_level(C(2), args, cfg, 0, {}, {}, {}, host_inputs());
+    values[1] = 11;
+    const auto &slot = S(task.task_slot);
+    EXPECT_EQ(slot.state.load(), TaskState::PENDING);
+    EXPECT_EQ(slot.task_args.tensor(0).buffer, state.buffer);
+    EXPECT_EQ(slot.task_args.tensor(1).buffer, first.buffer);
+    const auto &snapshot = slot.task_args.tensor(2);
+    EXPECT_EQ(snapshot.buffer.identity, id);
+    EXPECT_EQ(snapshot.byte_offset, 1024u);
+    EXPECT_EQ(pool[1024], 8);
+    EXPECT_EQ(pool[1025], 0);
+    EXPECT_EQ(pool[2047], 0);
+    // The INOUT after the read-only band is still part of this reservation.
+    TaskArgs next;
+    next.add_tensor(ready);
+    const auto other = orch.submit_next_level(C(3), next, cfg, 0, {}, {}, {}, host_inputs());
+    EXPECT_FALSE(S(other.task_slot).task_args.tensor(0).buffer.identity == id);
+}
+
+TEST_F(OrchestratorFixture, MailboxDistinguishesAllPendingInputsFromCompactSnapshotsPerRank) {
+    alignas(1024) uint8_t pools[2][1024]{};
+    for (int worker : {0, 1}) {
+        auto id = identity_for(70 + worker);
+        id.generation = 1;
+        orch.set_program_input_pool(worker, reinterpret_cast<uintptr_t>(pools[worker]), sizeof(pools[worker]), id);
+    }
+    uint8_t values[] = {7, 8};
+    TaskArgs ready, pending, writer;
+    ready.add_tensor(host_byte(values[0], 1));
+    pending.add_tensor(host_byte(values[1], 2));
+    writer.add_tensor(host_byte(values[1], 2), TensorArgType::OUTPUT_EXISTING);
+    // Occupy worker 0's pool so its next INPUT goes into a compact snapshot.
+    orch.submit_next_level(C(1), ready, cfg, 0, {}, {}, {}, host_inputs());
+    orch.submit_next_level(C(2), writer, cfg, 1);
+    const auto group = orch.submit_next_level_group(C(3), {pending, ready}, cfg, {1, 0}, {}, {}, {}, host_inputs());
+    auto &state = S(group.task_slot);
+    EXPECT_EQ(state.task_args_list[0].tensor(0).buffer, pending.tensor(0).buffer);
+    EXPECT_TRUE(allocator.owns_heap(state.task_args_list[1].tensor(0).buffer));
+    state.pipeline_lease = {0, 0, 1};
+    for (int rank : {0, 1}) {
+        std::vector<char> mailbox(mailbox_size(1));
+        LocalMailboxEndpoint endpoint(1 - rank, mailbox.data(), mailbox.size(), -1, 1);
+        endpoint.submit_progress(&allocator, WorkerDispatch{group.task_slot, rank, 1, false});
+        EXPECT_EQ(mailbox_run_entry(mailbox.data(), 0)->input_pack_offset, rank == 0 ? 0 : -1);
+    }
+}
+
+TEST_F(OrchestratorFixture, GroupSnapshotsFollowWorkerOrderAndRecycleOnlyAfterConsumption) {
+    alignas(1024) uint8_t pools[2][4096]{};
+    for (int worker : {0, 1}) {
+        auto id = identity_for(70 + worker);
+        id.generation = 1;
+        orch.set_program_input_pool(worker, reinterpret_cast<uintptr_t>(pools[worker]), sizeof(pools[worker]), id);
+    }
+    uint8_t shared = 10, rows[] = {7, 8};
+    auto row = host_byte(rows[0], 2);
+    row.buffer.nbytes = sizeof(rows);
+    GroupTaskArgs plan;
+    plan.tensors.push_back({{host_byte(shared)}, false, TensorArgType::INPUT, std::nullopt, 0, 0, "shared"});
+    plan.tensors.push_back({{row}, false, TensorArgType::INPUT, std::nullopt, 0, 1, "row"});
+    const auto prepared = LocalGroupTemplate::prepare(plan, {1, 0}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    auto submit = [&] {
+        return orch.submit_next_level_group(C(1), *prepared, cfg, {}, {}, host_inputs()).task_slot;
+    };
+    auto check = [&](size_t offset, uint8_t expected) {
+        for (size_t rank : {0u, 1u}) {
+            const auto worker = 1 - rank;
+            EXPECT_EQ(pools[worker][offset], expected);
+            EXPECT_EQ(pools[worker][offset + 1024], rows[rank]);
+        }
+    };
+    orch.scope_begin();
+    const auto first = submit();
+    ++shared;
+    const auto second = submit();
+    ++shared;
+    const auto before = allocator.heap_top(scope.current_depth());
+    const auto overflow = submit();
+    check(0, 10);
+    check(2048, 11);
+    EXPECT_GT(allocator.heap_top(scope.current_depth()), before);
+    finish_group(first);
+    finish_group(second);
+    finish_group(overflow);
+    orch.scope_end();
+
+    orch.scope_begin();
+    const auto next = submit();
+    check(0, 12);
+    finish_group(next);
+    orch.scope_end();
+}
+
+TEST_F(OrchestratorFixture, CancelledUploadReleasesItsProgramInputRange) {
+    alignas(1024) uint8_t pool[1024]{};
+    auto id = identity_for(55);
+    id.generation = 1;
+    orch.set_program_input_pool(0, reinterpret_cast<uintptr_t>(pool), sizeof(pool), id);
+    uint8_t value = 11;
+    TaskArgs args;
+    args.add_tensor(host_byte(value));
+    auto submit = [&] {
+        return orch.submit_next_level(C(1), args, cfg, 0, {}, {}, {}, host_inputs()).task_slot;
+    };
+    EXPECT_EQ(S(submit()).task_args.tensor(0).buffer.identity, id);
+    orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("cancel")));
+    EXPECT_TRUE(orch.run_failed(run_id));
+    orch.release_run(run_id);
+    run_id = orch.begin_run();
+    ++value;
+    EXPECT_EQ(S(submit()).task_args.tensor(0).buffer.identity, id);
+    EXPECT_EQ(pool[0], 12);
+}
+
 TEST_F(OrchestratorFixture, MixedHostAndUploadAliasOnlyRebindsTheReader) {
     uint8_t values[] = {7, 7, 7, 7};
     for (int variant = 0; variant < 4; ++variant) {

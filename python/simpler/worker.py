@@ -493,6 +493,9 @@ _PIPELINE_LEASE_FMT = struct.Struct("=IIQ")
 _CHIP_STARTUP_FMT = struct.Struct("=I4xQ")
 assert _CHIP_STARTUP_FMT.size == _PIPELINE_LEASE_FMT.size
 _CHIP_FIXED_MEMORY_WINDOWS = 1
+_CHIP_PINNED_INPUTS = 1 << 1
+# Two maximum-sized coalesced uploads. Capacity never limits task admission.
+_CHIP_INPUT_POOL_BYTES = 32 * 1024 * 1024
 _OFF_PIPELINE_LEASE = (_OFF_CONFIG + _CFG_FMT.size + 7) & ~7
 _OFF_ARGS = (_OFF_PIPELINE_LEASE + _PIPELINE_LEASE_FMT.size + 7) & ~7
 assert _OFF_ARGS % 8 == 0, "_OFF_ARGS must be 8-aligned for Tensor.data"
@@ -540,7 +543,8 @@ _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
 _OFF_ENTRY_PEER_CANCEL_REQUESTED = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
 _OFF_ENTRY_PREPARE_ORDERED = _OFF_ENTRY_PEER_CANCEL_REQUESTED + 4
 _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS = _OFF_ENTRY_PREPARE_ORDERED + 4
-_ENTRY_BYTES = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 4
+_OFF_ENTRY_INPUT_PACK_OFFSET = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 4
+_ENTRY_BYTES = _OFF_ENTRY_INPUT_PACK_OFFSET + 4
 _HELD_ENQUEUED = 2  # Child acknowledgement on the separate enqueue grant word.
 # Mirrors MAILBOX_OFF_SHUTDOWN / MAILBOX_SHUTDOWN_REQUESTED: termination is a
 # sticky one-way word on the control frame, not a MailboxState. _OFF_STATE has
@@ -701,6 +705,7 @@ def _assert_mailbox_wire_constants() -> None:
             _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS,
             MAILBOX_RUN_ENTRY_OFFSETS["enqueue_before_success"],
         ),
+        "entry.input_pack_offset": (_OFF_ENTRY_INPUT_PACK_OFFSET, MAILBOX_RUN_ENTRY_OFFSETS["input_pack_offset"]),
         # And the request frame's header, which binds a payload to its entry.
         "frame.entry_index": (_OFF_FRAME_ENTRY_INDEX, MAILBOX_REQUEST_FRAME_OFFSETS["entry_index"]),
         "frame.entry_generation": (
@@ -3959,6 +3964,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             provenance: _DispatchProvenance
             activated: bool
             digest: bytes
+            input_pack_offset: int | None
             prepare_front: bool = False
             chip_run: Any = None
             launched_published: bool = False
@@ -4146,6 +4152,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     provenance=staged_provenance,
                     activated=frame_state in (_TASK_READY, _ACTIVATE),
                     digest=digest,
+                    input_pack_offset=(
+                        _mailbox_load_i32(entry_addr + _OFF_ENTRY_INPUT_PACK_OFFSET)
+                        if chip_platform == "a5" and chip_runtime == "host_build_graph"
+                        else None
+                    ),
                     prepare_front=frame_state == _ACTIVE_PREPARE_READY,
                 )
                 staged.pending_args = args  # type: ignore[attr-defined]
@@ -4219,6 +4230,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     staged.entry_addr + _OFF_ENTRY_ACCEPTED,
                     _TASK_ACCEPTED,
                     False,
+                    input_pack_offset=staged.input_pack_offset,
                     **staged.provenance._asdict(),
                 )
                 staged.pending_args = None  # type: ignore[attr-defined]
@@ -4978,6 +4990,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     device_group: tuple[str, Sequence[int]] | None = None,
+    input_pool: mmap.mmap | None = None,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 
@@ -5020,6 +5033,9 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
         granted_sets = int(cw._run_slot_grant)
         if granted_sets < 1 or _chip_mailbox_layout(granted_sets, platform)[0] > len(buf):
             raise ValueError(f"invalid chip run-slot grant {granted_sets} for a {len(buf)}-byte mailbox")
+        pinned_inputs = input_pool is not None and cw._register_program_input_pool(
+            _buffer_field_addr(input_pool, 0), len(input_pool)
+        )
     except Exception as e:
         _tb.print_exc()
         _write_error(buf, 1, _format_exc(f"chip_process dev={device_id} prepare", e))
@@ -5062,6 +5078,8 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     # per-rank host-side stream sync budget only covers actual op execution
     # rather than absorbing peer-rank init skew.
     capabilities = _CHIP_FIXED_MEMORY_WINDOWS if getattr(cw, "has_fixed_memory_windows", False) is True else 0
+    if pinned_inputs:
+        capabilities |= _CHIP_PINNED_INPUTS
     _CHIP_STARTUP_FMT.pack_into(buf, _OFF_PIPELINE_LEASE, granted_sets, capabilities)
     _mailbox_store_i32(state_addr, _INIT_READY)
     sys.stderr.write(f"[chip_process pid={os.getpid()} dev={device_id}] ready\n")
@@ -7089,6 +7107,7 @@ class Worker:
         self._run_retirement_error: _RunRetirementError | None = None
         self._orch: Orchestrator | None = None
         self._chip_shms: list[SharedMemory] = []
+        self._chip_input_pools: dict[int, mmap.mmap] = {}
         self._chip_pids: list[int] = []
         self._child_reap_timeouts: dict[int, float] = {}
         # Run-slot grant published by each initialized chip, in device order.
@@ -9689,6 +9708,10 @@ class Worker:
             from .chip_process import launch_chip  # noqa: PLC0415
 
             return launch_chip(self, idx, dev_id, chip_log_level, deadline)
+        if self._config["platform"] == "a5" and self._config["runtime"] == "host_build_graph":
+            # The child pins its inherited mapping. Without a pool, this rank uses ordinary staging.
+            with contextlib.suppress(OSError):
+                self._chip_input_pools[idx] = mmap.mmap(-1, _CHIP_INPUT_POOL_BYTES, flags=mmap.MAP_SHARED)
         return os.fork()
 
     def _start_hierarchical(self, group_directory: str | None = None) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
@@ -9806,6 +9829,7 @@ class Worker:
                             chip_rank=idx,
                             chip_count=len(device_ids),
                             shared_heap_files=self._shared_heap_files,
+                            input_pool=self._chip_input_pools.get(idx),
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
                             disable_pgo=self._disable_pgo,
                             automatic_admission=self._automatic_admission_requested,
@@ -9960,6 +9984,9 @@ class Worker:
 
         # Start Scheduler + WorkerThreads (C++ threads start here, after fork)
         dw.init()
+
+        for worker_id, pool in self._chip_input_pools.items():
+            dw._set_program_input_pool(worker_id, _buffer_field_addr(pool, 0), len(pool), self._burn_buffer_identity())
 
         self._orch = Orchestrator(dw.get_orchestrator(), self)
 
@@ -17436,7 +17463,7 @@ class Worker:
                 held.discard(id(self))
 
     def _read_chip_startup_grants(self) -> tuple[list[int], set[int]]:
-        """Read each ready child's run-slot grant and memory capability from its base frame."""
+        """Read run-slot grants and retain only the pools pinned by their chip child."""
         grants: list[int] = []
         fixed_memory_chips: set[int] = set()
         for worker_id, shm in enumerate(self._chip_shms):
@@ -17451,6 +17478,11 @@ class Worker:
             grants.append(granted_sets)
             if capabilities & _CHIP_FIXED_MEMORY_WINDOWS:
                 fixed_memory_chips.add(worker_id)
+            if capabilities & _CHIP_PINNED_INPUTS:
+                if worker_id not in self._chip_input_pools:
+                    raise RuntimeError(f"unexpected pinned input pool for chip worker {worker_id}")
+            elif worker_id in self._chip_input_pools:
+                self._chip_input_pools.pop(worker_id).close()
         return grants, fixed_memory_chips
 
     @property
@@ -18567,6 +18599,7 @@ class Worker:
             or self._comm_generation is not None
             or bool(self._sub_pids or self._chip_pids or self._next_level_pids)
             or bool(self._sub_shms or self._chip_shms or self._next_level_shms)
+            or bool(self._chip_input_pools)
             or bool(self._region_instance_registry._instances)
             or bool(self._live_domains)
             or bool(self._live_global_domains)
@@ -18587,6 +18620,8 @@ class Worker:
         n_shms = len(self._sub_shms) + len(self._chip_shms) + len(self._next_level_shms)
         if n_shms:
             parts.append(f"{n_shms} child shm(s)")
+        if self._chip_input_pools:
+            parts.append(f"{len(self._chip_input_pools)} Program input pool(s)")
         n_instances = len(self._region_instance_registry._instances)
         if n_instances:
             parts.append(f"{n_instances} region instance(s)")
@@ -19431,6 +19466,10 @@ class Worker:
         self._sub_shms.clear()
         self._chip_shms.clear()
         self._next_level_shms.clear()
+        # Native submission has stopped. A surviving child retains its own mapping through device teardown.
+        for pool in self._chip_input_pools.values():
+            pool.close()
+        self._chip_input_pools.clear()
 
         namespace_cleanup = [
             (f"startup namespace {self._shm_token[:8]}", lambda: self._unlink_shm_namespace(protected_names)),

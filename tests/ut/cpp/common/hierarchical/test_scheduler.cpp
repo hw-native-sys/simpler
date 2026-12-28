@@ -8007,6 +8007,136 @@ TEST_F(ProgressSchedulerFixture, GroupCompletionObservedInsideOneOpenRun) {
     orchestrator.release_run(run);
 }
 
+TEST_F(ProgressSchedulerFixture, ReuseUploadOnlyAfterAllRanksReturnWhileScopeRemainsOpen) {
+    alignas(1024) uint8_t pools[2][1024]{};
+    for (int worker = 0; worker < 2; ++worker) {
+        orchestrator.set_program_input_pool(
+            worker, reinterpret_cast<uintptr_t>(pools[worker]), sizeof(pools[worker]),
+            wire_tensor(10 + worker).buffer.identity
+        );
+    }
+    uint8_t value = 1;
+    ProgramHostInputs host{
+        [](int32_t ring) {
+            return wire_tensor(20 + ring).buffer.identity;
+        },
+        [&](const Tensor &, void *dst, size_t bytes) {
+            std::memset(dst, value, bytes);
+        }
+    };
+    auto submit = [&] {
+        auto result = std::make_shared<TaskCompletion>();
+        auto args = single_tensor_args(1, TensorArgType::INPUT);
+        orchestrator.submit_next_level_group(C(1), {args, args}, config, {0, 1}, {}, {}, result, host);
+        return result;
+    };
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    auto first = submit();
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(1));
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
+        scheduler.notify_ready();
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    EXPECT_FALSE(first->done());
+    value = 2;
+    auto second = submit();
+    for (auto &pool : pools)
+        EXPECT_EQ(pool[0], 1);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted()[0]);
+    ASSERT_TRUE(first->wait(3.0));
+    value = 3;
+    auto third = submit();
+    for (auto &pool : pools)
+        EXPECT_EQ(pool[0], 3);
+    for (size_t index : {1u, 2u}) {
+        for (auto *ep : endpoints) {
+            ASSERT_TRUE(ep->wait_submitted(index + 1));
+            ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[index]);
+        }
+    }
+    ASSERT_TRUE(second->wait(3.0));
+    ASSERT_TRUE(third->wait(3.0));
+    orchestrator.scope_end();
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, MixedGroupReusesOnlySuccessfulInputRangeWhileScopeRemainsOpen) {
+    alignas(1024) uint8_t pools[2][2048]{};
+    for (int worker : {0, 1}) {
+        orchestrator.set_program_input_pool(
+            worker, reinterpret_cast<uintptr_t>(pools[worker]), sizeof(pools[worker]),
+            wire_tensor(10 + worker).buffer.identity
+        );
+    }
+    uint8_t value = 1;
+    ProgramHostInputs host{
+        [](int32_t ring) {
+            return wire_tensor(20 + ring).buffer.identity;
+        },
+        [&](const Tensor &, void *dst, size_t bytes) {
+            std::memset(dst, value, bytes);
+        }
+    };
+    auto submit = [&] {
+        auto done = std::make_shared<TaskCompletion>();
+        auto args = single_tensor_args(1, TensorArgType::INPUT);
+        orchestrator.submit_next_level_group(C(1), {args, args}, config, {0, 1}, {}, {}, done, host);
+        return done;
+    };
+    const auto run = orchestrator.begin_run();
+    orchestrator.scope_begin();
+    const auto first = submit();
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(1));
+    // A CCU child can hand back the failed frame before its peers have stopped.
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        endpoint1->emit_failure(endpoint1->submitted()[0], "peer cleanup pending");
+        scheduler.notify_ready();
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    ASSERT_GT(task_failed_count.load(), 0u);
+    EXPECT_FALSE(first->done());
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
+    ASSERT_THROW((void)first->wait(3.0), std::runtime_error);
+
+    auto check_reuse = [&](uint8_t step) {
+        value = step;
+        const auto next = submit();
+        EXPECT_EQ(pools[0][0], step);
+        EXPECT_EQ(pools[1][0], 1);
+        EXPECT_EQ(pools[1][1024], step);
+        for (auto *ep : endpoints) {
+            ASSERT_TRUE(ep->wait_submitted(step));
+            ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[step - 1]);
+        }
+        ASSERT_TRUE(next->wait(3.0));
+    };
+    // The scope still holds the failed task. Only rank 0 may reuse its first range.
+    check_reuse(2);
+    orchestrator.scope_end();
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    orchestrator.release_run(run);
+
+    // Dropping the last task reference must not lift rank 1's quarantine.
+    const auto later = orchestrator.begin_run();
+    check_reuse(3);
+    orchestrator.close_run_submission(later);
+    ASSERT_TRUE(orchestrator.wait_run_for(later, 3.0));
+    orchestrator.release_run(later);
+}
+
 TEST_F(ProgressSchedulerFixture, IndependentGroupsQueueBeforeCompletionWithoutDAGDependencies) {
     const auto run = orchestrator.begin_run();
     auto first_done = std::make_shared<TaskCompletion>();

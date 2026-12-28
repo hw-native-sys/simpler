@@ -1795,9 +1795,24 @@ int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std
     return rc;
 }
 
+void DeviceRunnerBase::attach_program_input_pool(void *base, size_t bytes, int (*unregister_pool)(void *)) {
+    if (!base || !bytes || !unregister_pool || reinterpret_cast<uintptr_t>(base) > UINTPTR_MAX - bytes)
+        throw std::invalid_argument("invalid Program input pool");
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    if (program_input_pool_) throw std::logic_error("Program input pool already attached");
+    // The Worker owns the mapping. Only the runner may unregister it after drain.
+    program_input_pool_ = std::shared_ptr<void>(base, [](void *) {});
+    program_input_pool_bytes_ = bytes;
+    unregister_program_pool_ = unregister_pool;
+}
+
 std::shared_ptr<const void> DeviceRunnerBase::retain_program_input(const void *src, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(src);
     std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    const auto pool = reinterpret_cast<uintptr_t>(program_input_pool_.get());
+    if (pool && address >= pool && bytes <= program_input_pool_bytes_ &&
+        address - pool <= program_input_pool_bytes_ - bytes)
+        return std::shared_ptr<const void>(program_input_pool_, src);
     for (const auto &storage : program_input_storage_) {
         if (!storage || storage.use_count() == 1 || bytes > storage->pinned_capacity) continue;
         const auto base = reinterpret_cast<uintptr_t>(storage->pinned_storage);
@@ -4085,6 +4100,15 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // on the healthy path so teardown never grows retired_pinned_host_storage_.
     {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        if (program_input_pool_) {
+            if (!abandon_device_resources) {
+                if (program_input_pool_.use_count() != 1) return PTO_RUNTIME_ERR_INVALID_STATE;
+                if (const int rc = unregister_program_pool_(program_input_pool_.get()); rc != 0) return rc;
+            }
+            program_input_pool_.reset();
+            program_input_pool_bytes_ = 0;
+            unregister_program_pool_ = nullptr;
+        }
         // Late destruction of a host lease must never call RTS on a closed context.
         for (auto &storage : program_input_storage_) {
             if (!storage) continue;
@@ -5185,7 +5209,21 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
 
 int DeviceRunnerBase::queue_program_inputs(const PreparedExecution &prepared, LaunchProgressSink &sink) {
     if (prepared.program_uploads.empty()) return 0;
-    STRACE("chip.run.launch.enqueue_program_inputs");
+#if SIMPLER_HOST_STRACE
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY]{};
+    if (unified_log_host_span_enabled()) {
+        size_t bytes = 0;
+        bool shared = true;
+        for (const auto &part : prepared.program_uploads) {
+            bytes += part.bytes;
+            shared &= !part.source.owner_before(program_input_pool_) && !program_input_pool_.owner_before(part.source);
+        }
+        simpler::host_trace::format_attributes(
+            attrs, "h2d_count=", prepared.program_uploads.size(), " h2d_bytes=", bytes, " shared_pool=", int(shared)
+        );
+    }
+    STRACE_A("chip.run.launch.enqueue_program_inputs", attrs);
+#endif
     // Run-private inputs can overlap the predecessor. AICPU consumes them in
     // stream order and queue_run_entry forks AICore after these submissions.
     // Even a failed enqueue may have reached the device and requires a drain.
