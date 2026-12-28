@@ -72,9 +72,18 @@ def _check_reuse(model, step, layer):
         readers = set()
         for (token, half, lane), row in fa["plans"].bindings.items():
             source = row["source"]
-            if source is not None:
-                assert source is scan.selection[token][source.child, source.core], (step, token, half, lane)
-                readers.add(token)
+            if source is None:
+                continue
+            expected = scan.outputs["selection_fa"][token, half, lane]
+            # K134 binds the live prefix of the published header, so compare spans instead of object identity.
+            live = 4 * (scan.frames[token, 0].count + 1)
+            assert (source.device_id, source.child, source.core) == (
+                expected.device_id,
+                expected.child,
+                expected.core,
+            ), (step, token, half, lane)
+            assert (source.address.base, source.nbytes) == (expected.address.base, live), (step, token, half, lane)
+            readers.add(token)
         assert readers == set(range(8)), step
 
 

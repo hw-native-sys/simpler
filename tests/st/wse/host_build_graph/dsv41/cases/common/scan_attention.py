@@ -23,19 +23,12 @@ def unpack(words, count):
     return tuple(result)
 
 
-def _placement_cost(scan, sites, attention, requested, primary, *, pinned):
+def _placement_cost(scan, sites, *, pinned):
     """Enumerate each merger and its local stripe. The largest remaining stripes get the free K/S slots."""
-    widths = [max(0, min(128, scan["count"] - 128 * i)) for i in range(4)]
     local = set(range(8)) if scan["root"].child == 0 else set()
     root = scan["root"].core
     rows = [p[2] for p in scan["parts"]]
     takes = [p[3] for p in scan["parts"]]
-
-    def ids(m):
-        sources = {root, m}
-        if requested is None:
-            return sum(sorted(widths, reverse=True)[len(sources.intersection(attention)) :])
-        return sum(n for i, n in enumerate(widths, 1) if not sources.intersection((attention[i], attention[i + 5])))
 
     def fixed(m, s):
         return 6 * (sum(takes) - takes[s]) + 4 * (scan["count"] + 1) * (m != root)
@@ -47,14 +40,13 @@ def _placement_cost(scan, sites, attention, requested, primary, *, pinned):
             if pinned:
                 if sites[s] == m:
                     charged = sum(n for x, n in zip(sites, rows, strict=True) if x not in local)
-                    best.append(fixed(m, s) + 68 * charged + 4 * ids(m))
+                    best.append(fixed(m, s) + 68 * charged)
                 continue
             other = sorted(rows[:s] + rows[s + 1 :], reverse=True)
             remote = n * (m not in local) + sum(other[room:])
-            best.append(fixed(m, s) + 68 * remote + 4 * ids(m))
+            best.append(fixed(m, s) + 68 * remote)
     m = scan["merge"].core
     moved = sum(n for x, n in zip(sites, rows, strict=True) if x not in local)
-    actual = sum(widths[i - 1] for i, x in primary.items() if x not in {root, m})
-    cost = fixed(m, sites.index(m)) + 68 * moved + 4 * actual
+    cost = fixed(m, sites.index(m)) + 68 * moved
     assert cost == min(best)
     return cost

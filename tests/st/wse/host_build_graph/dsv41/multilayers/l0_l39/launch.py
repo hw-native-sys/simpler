@@ -72,8 +72,9 @@ def execute(model, batch):
 
     def before_submit():
         for scan in model.scans.values():
-            if scan.fixed_writes:
-                storage.begin_writes(worker, scan.fixed_writes)
+            writes = scan.writable_writes()
+            if writes:
+                storage.begin_writes(worker, writes)
 
     run = None
     try:

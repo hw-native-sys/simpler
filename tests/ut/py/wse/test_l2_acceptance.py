@@ -46,7 +46,6 @@ def test_only_requested_roles_constrain_the_physical_domain(request_layout, scan
     assert plan.receiver_core_ids == attention
     assert plan.slots == expected_slots
     assert plan.receivers == expected_receivers
-    assert plan.fixed_receivers == (attention is not None)
     assert all(set(sites) == set(slots) for sites, slots in zip(plan.sites, plan.slots, strict=True))
     if scan is not None:
         assert plan.sites == plan.slots
