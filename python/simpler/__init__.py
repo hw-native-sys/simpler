@@ -16,11 +16,10 @@ shared state; each host module contains its own logger implementation and binds
 to that state immediately after it is loaded. Onboard `simpler_init` also maps
 the threshold onto CANN's coarser dlog ladder.
 
-`Worker` and the `task_interface` and `trace` submodules resolve on first
-attribute access rather than at import time: they pull in the `_task_interface`
-extension, so eager imports here would make `import simpler` fail wherever that
-extension is missing or stale, including for callers that only want the logging
-helpers.
+`Worker` and the `causal_sim`, `task_interface`, and `trace` submodules resolve
+on first attribute access rather than at import time: keeping them lazy avoids
+pulling in the `_task_interface` extension at `import simpler` time, including
+for callers that only want the logging helpers.
 """
 
 import importlib
@@ -55,6 +54,7 @@ __all__ = [
     "TIMING",
     "get_current_config",
     "get_logger",
+    "causal_sim",
     "comm_endpoints",
     "task_interface",
     "trace",
@@ -66,7 +66,7 @@ _LAZY_ATTRS = {
     "WorkerRef": (f"{__name__}._registration_scope", "WorkerRef"),
     "RuntimeEnv": (f"{__name__}.task_interface", "RuntimeEnv"),
 }
-_LAZY_SUBMODULES = ("comm_endpoints", "task_interface", "trace")
+_LAZY_SUBMODULES = ("causal_sim", "comm_endpoints", "task_interface", "trace")
 
 
 def __getattr__(name: str) -> Any:
