@@ -453,8 +453,8 @@ private:
     struct ProgramInputPool {
         BufferDescriptor descriptor{};
         uint8_t *base{};
-        std::vector<std::shared_ptr<ProgramInputLease>> active;
-        std::shared_ptr<ProgramInputLease> reserve(size_t bytes);
+        std::vector<std::shared_ptr<ProgramInputRange>> active;
+        ProgramInputLease reserve(size_t bytes);
     };
     std::unordered_map<int32_t, ProgramInputPool> input_pools_;
     TensorMap *tensormap_ = nullptr;

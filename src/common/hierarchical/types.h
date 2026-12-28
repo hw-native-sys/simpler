@@ -42,6 +42,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../task_interface/call_config.h"
@@ -541,15 +542,62 @@ private:
 // dispatch carrier struct — the slot itself is the dispatch state.
 
 // A range in a child worker's shared H2D source mapping.
-struct ProgramInputLease {
-    ProgramInputLease(size_t first, size_t limit) :
+struct ProgramInputRange {
+    ProgramInputRange(size_t first, size_t limit) :
         begin(first),
         end(limit) {}
 
     const size_t begin;
     const size_t end;
-    // A failed endpoint may return its frame before native readers have stopped.
-    std::atomic<bool> quarantined{false};
+
+    bool reusable() const noexcept { return state_.load(std::memory_order_acquire) == State::REUSABLE; }
+
+private:
+    friend class ProgramInputLease;
+    enum class State { ACTIVE, REUSABLE, QUARANTINED };
+    std::atomic<State> state_{State::ACTIVE};
+};
+
+// The task's sole lease publishes reclamation when its owner drops it. The
+// pool retains the range independently, including failed native readers.
+class ProgramInputLease {
+public:
+    ProgramInputLease() noexcept = default;
+    explicit ProgramInputLease(std::shared_ptr<ProgramInputRange> range) noexcept :
+        range_(std::move(range)) {}
+    ~ProgramInputLease() { release(); }
+
+    ProgramInputLease(const ProgramInputLease &) = delete;
+    ProgramInputLease &operator=(const ProgramInputLease &) = delete;
+    ProgramInputLease(ProgramInputLease &&) noexcept = default;
+    ProgramInputLease &operator=(ProgramInputLease &&other) noexcept {
+        if (this != &other) {
+            release();
+            range_ = std::move(other.range_);
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return static_cast<bool>(range_); }
+    size_t begin() const noexcept { return range_->begin; }
+
+    void quarantine() noexcept {
+        // A failed endpoint may return before native readers have stopped.
+        if (range_) range_->state_.store(ProgramInputRange::State::QUARANTINED, std::memory_order_release);
+    }
+
+private:
+    void release() noexcept {
+        if (!range_) return;
+        auto expected = ProgramInputRange::State::ACTIVE;
+        // The allocator's acquire read observes last use only for successful
+        // completion or an unpublished task. Quarantined ranges stay pinned.
+        range_->state_.compare_exchange_strong(
+            expected, ProgramInputRange::State::REUSABLE, std::memory_order_release, std::memory_order_relaxed
+        );
+    }
+
+    std::shared_ptr<ProgramInputRange> range_;
 };
 
 // Filled once in the reserved ring node, then transferred by id. Dispatch
@@ -574,7 +622,7 @@ struct TaskSubmission {
     // carry a single TaskArgs or one explicit TaskArgs per group member.
     std::shared_ptr<PosixShmHolder> group_payload;
     // Empty or indexed by logical rank, independently of physical worker id.
-    std::vector<std::shared_ptr<ProgramInputLease>> input_packs;
+    std::vector<ProgramInputLease> input_packs;
     TaskArgs task_args;
     std::vector<TaskArgs> task_args_list;
     bool is_group_{false};
