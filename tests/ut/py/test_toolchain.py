@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Tests for host toolchain CMake argument generation."""
+"""Tests for toolchain compile flags and CMake argument generation."""
 
 import pytest
 
@@ -185,3 +185,26 @@ class TestShlexJoinSafety:
         flags_arg = next(a for a in args if a.startswith("-DCMAKE_C_FLAGS="))
         # shlex.join must re-quote the path so CMake re-parses it as one token.
         assert "'/opt/my compilers/compat'" in flags_arg
+
+
+class TestCCECToolchainCompileFlags:
+    """Verify hardware CCEC flags emit line tables without full -g."""
+
+    @pytest.mark.parametrize("platform", ["a2a3", "a5", "a6"])
+    @pytest.mark.parametrize("core_type", ["aic", "aiv"])
+    def test_uses_line_tables_only(self, tmp_path, monkeypatch, platform, core_type):
+        from simpler_setup.toolchain import CCECToolchain  # noqa: PLC0415
+
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "ccec").write_text("")
+        (bin_dir / "ld.lld").write_text("")
+        monkeypatch.setattr(
+            "simpler_setup.toolchain.env_manager.get",
+            lambda key, default=None: str(tmp_path) if key == "ASCEND_HOME_PATH" else default,
+        )
+
+        toolchain = CCECToolchain(platform=platform)
+        flags = toolchain.get_compile_flags(core_type=core_type)
+        assert "-gline-tables-only" in flags
+        assert "-g" not in flags
