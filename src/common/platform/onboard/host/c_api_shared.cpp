@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "common/host_span.h"
+#include "common/host_span_attributes.h"
 #include "common/platform_config.h"
 #include "common/host_span_scope.h"
 #include "common/strace.h"
@@ -1435,11 +1436,9 @@ static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipelin
     const DeviceRunnerBase::DeviceRunTiming &timing = runner->device_run_timing(pipeline_slot);
     if (timing.aicore_wall_ns != 0) {
         char attrs[192];
-        std::snprintf(
-            attrs, sizeof(attrs),
-            "clk=dev clock_source=aicore aicore_start_cycle=%llu aicore_end_cycle=%llu aicore_cnt_hz=%llu",
-            static_cast<unsigned long long>(timing.aicore_start_cycle),
-            static_cast<unsigned long long>(timing.aicore_end_cycle), static_cast<unsigned long long>(timing.sys_cnt_hz)
+        simpler::host_trace::format_attributes(
+            attrs, "clk=dev clock_source=aicore aicore_start_cycle=", timing.aicore_start_cycle,
+            " aicore_end_cycle=", timing.aicore_end_cycle, " aicore_cnt_hz=", timing.sys_cnt_hz
         );
         STRACE_DEV_SPAN_AT_A(
             "chip.run.runner_run.aicore_wall", 0, static_cast<long long>(timing.aicore_wall_ns), 2, attrs
@@ -1456,12 +1455,10 @@ static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipelin
         // `dev_start_cycle(N+1) - dev_end_cycle(N)`, differenced as integers and
         // converted with `dev_cnt_hz` afterwards.
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        std::snprintf(
-            attrs, sizeof(attrs), "%s dev_id=%d dev_start_cycle=%llu dev_end_cycle=%llu dev_cnt_hz=%llu",
-            simpler::device_trace::kWallAttributes, timing.device_id,
-            static_cast<unsigned long long>(timing.run_wall_start_cycles),
-            static_cast<unsigned long long>(timing.run_wall_end_cycles),
-            static_cast<unsigned long long>(timing.sys_cnt_hz)
+        simpler::host_trace::format_attributes(
+            attrs, simpler::device_trace::kWallAttributes, " dev_id=", timing.device_id,
+            " dev_start_cycle=", timing.run_wall_start_cycles, " dev_end_cycle=", timing.run_wall_end_cycles,
+            " dev_cnt_hz=", timing.sys_cnt_hz
         );
         STRACE_DEV_SPAN_AT_A(simpler::device_trace::kWallName, 0, static_cast<long long>(run_wall_ns), 2, attrs);
         constexpr int executor = static_cast<int>(AicpuPhase::Executor);
@@ -1508,8 +1505,9 @@ emit_native_run_host_wall(uint64_t trace_inv, uint64_t trace_hid, long long trac
     // A call can outlive its submitting thread. Its lifetime must never
     // become a frame on the thread that happens to destroy the carrier.
     char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-    std::snprintf(
-        attrs, sizeof(attrs), "ht=Host_Call hi=c%llx %.150s", static_cast<unsigned long long>(trace_inv), trace_attrs
+    simpler::host_trace::format_attributes(
+        attrs, "ht=Host_Call hi=c", simpler::host_trace::Hex{trace_inv}, " ",
+        std::string_view(trace_attrs, strnlen(trace_attrs, 150))
     );
     STRACE_HOST_SPAN_AT_A("chip.run", trace_start_ns, end_ns - trace_start_ns, 0, attrs);
 }
@@ -1522,7 +1520,7 @@ static void emit_native_run_runner_wall(OnboardNativeRunContext *state) {
     if (!simpler::host_trace::enabled()) return;
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
     char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-    std::snprintf(attrs, sizeof(attrs), "ht=Host_Call hp=c%llx", static_cast<unsigned long long>(state->trace_inv));
+    simpler::host_trace::format_attributes(attrs, "ht=Host_Call hp=c", simpler::host_trace::Hex{state->trace_inv});
     STRACE_HOST_SPAN_AT_A("chip.run.runner_run", start_ns, end_ns - start_ns, 1, attrs);
 }
 

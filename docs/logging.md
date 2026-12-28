@@ -131,6 +131,17 @@ a dropped record and increments `dropped_record_count`. An immediately-unlinked
 named semaphore provides the writer wakeup because unnamed semaphores are not
 available on every supported host OS.
 
+A notification covers all records published before the writer takes the
+batch count. A slot reserved earlier can still be missing. In that case
+the writer keeps its unused count and sleeps until the next publication.
+This also covers a producer filling a gap in a nonempty queue. Flush and
+fork still wait for accepted records and active producers to drain.
+Before using the queue, the writer callback checks process ownership.
+Where supported, a private page marked `MADV_WIPEONFORK` holds the owner
+PID and reads as zero in the child. A child rejects the inherited writer
+before touching queue pages omitted by `MADV_DONTFORK`. If the mapping or
+advice fails, the callback checks the current PID directly.
+
 Any ordinary human-readable record whose formatted envelope and body exceed
 512 bytes is truncated to that fixed size and ends in `~\n`. This keeps one
 record to one atomic pipe write when several forked processes share captured
@@ -220,9 +231,10 @@ The process owner initializes one STRACE pthread key when it seeds the log
 level or adopts externally supplied state. `trace_key_plus_one` publishes that
 key to bound consumers; zero leaves tracing disabled. Consumers never create or
 delete it. The key intentionally lives until process exit, independently of
-writer stop/restart and business-module unload. Its values contain only the
-invocation ID, depth and callable hash, are allocated with `calloc`, and are
-freed at thread exit by libc `free`. No callback points into an unloadable
+writer stop/restart and business-module unload. Each value holds the
+invocation context and cached process and thread IDs. A change of process
+refreshes the thread ID. Allocation uses `calloc` and thread exit frees
+the value with libc `free`. No callback points into an unloadable
 consumer. The process owner must remain resident, as it already must for the
 shared logger state. A transient module must bind rather than seed its own state.
 
@@ -465,6 +477,13 @@ therefore wins over the Python logger.
 | `warn` | WARN |
 | `error` | ERROR |
 | `null` | NUL |
+
+Lowering the threshold must preserve every previously enabled severity in
+each module. Switching from WARN (30) to TIMING (25) adds timing records
+while keeping warnings and errors visible. Both map to CANN WARN (2).
+Do not raise a module threshold to reduce tracing cost. The AICPU
+separately enables timing from the Simpler threshold at startup and
+sends tagged timing messages through the CANN WARN channel.
 
 The AICPU samples CANN during its init kernel and latches the result. Configure
 `ASCEND_GLOBAL_LOG_LEVEL` before `Worker.init()` if direct CANN control is
