@@ -18,6 +18,21 @@ The native input remains a `SharedTile<SharedMatrixRight<BF16,8,64>>` loaded wit
 
 ## Placement and lifetime
 
-All 120 ranks participate. The application retains the original 80 K64 groups, weight order, strided stores and logical output mapping. One grouped submission dispatches one Task with 30 Blocks per Device. The only shared-memory broadcast is local to a Core. No device task constructs a static replica.
+All 120 ranks participate. The application retains the original 80 K64 groups, weight order, strided stores and logical output mapping. One submission dispatches one Task with 120 Blocks on one Device. The only shared-memory broadcast is local to a Core. No device task constructs a static replica.
 
-The initial batch uploads 1,323,827,200 B of weights, 9,830,400 B of X and 4,800 B of local Endpoint records. The output occupies 2,068,480 B of runtime storage. Each Core reserves one aligned activation and output frame plus its own weight allocation, at most 11,240,576 B. A remapped resident invocation transfers the original allocation ownership and initializes only the 240 X and directory fields. Replay reuses that binding without initialization.
+The initial batch uploads 1,323,827,200 B of weights, 9,830,400 B of X and 4,800 B of local Endpoint records. The output occupies 2,068,480 B of runtime storage. Each Core reserves one aligned activation and output frame plus its own weight allocation, at most 11,240,488 B before allocator alignment. A remapped resident invocation transfers the original allocation ownership and initializes only the 240 X and directory fields. Replay reuses that binding without initialization.
+
+## Connected projection
+
+The [combined output head](../layers/lm_head/tensor-shapes.md) binds the
+resident z replica as X. Standalone, Draft and Target all convert the
+final FP32 register tile to BF16 before the strided store. Orchestration validates
+the exact output size per rank before launch. The connected K2 has three
+separate views for z, partial and W, and takes the vocabulary rank as its
+only scalar. The local Shared panel source comes directly from K255's output
+address. The BF16 partial occupies 16N bytes on its own allocation.
+The byte offset within the partial is 2 × (t × N + v − b(i)).
+
+The full BF16 output occupies 2,068,480 B on the 120 vocabulary Cores.
+Target passes those views to [sampling](../sampling/tensor-shapes.md)
+after K2 completion. Draft returns the base scores directly.

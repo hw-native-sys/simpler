@@ -8,12 +8,16 @@
 # -----------------------------------------------------------------------------------------------------------
 """Whole LM head on one Device."""
 
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head import application
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head.runner import run_case
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head import program
+from tests.st.wse.host_build_graph.dsv41.operators.lm_head.kernels.orchestration import deploy
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -31,3 +35,17 @@ def test_lm_head(case, tmp_path, st_platform, st_device_ids):
 def test_lm_head_placement_remapped(tmp_path, st_platform, st_device_ids):
     cores = tuple(physical_core_id(owner) for owner in range(CORES))
     run_case("full_vocabulary", tmp_path, st_platform, st_device_ids, program=program, placement=(143, *cores[1:]))
+
+
+def test_vocabulary_boundaries():
+    """All C++ consumers and the Python upload slicing must agree at every N16 boundary."""
+    assert len(deploy.BOUNDARIES) == 121
+    checks = "\n".join(
+        f"static_assert(dsv41::vocab::boundary({rank}) == {edge});" for rank, edge in enumerate(deploy.BOUNDARIES)
+    )
+    subprocess.run(
+        ["c++", "-std=c++17", "-x", "c++", "-fsyntax-only", "-I", str(Path(deploy.__file__).parent), "-"],
+        input='#include "vocabulary.h"\n' + checks,
+        text=True,
+        check=True,
+    )

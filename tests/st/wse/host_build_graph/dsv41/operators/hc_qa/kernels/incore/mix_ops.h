@@ -38,7 +38,7 @@ static float sum(Vector<float, C> &v, float *scratch) {
     return *reinterpret_cast<volatile float *>(scratch);
 }
 
-template <int C>
+template <int C, bool CollectInputNorm = true>
 static void mix_chunk(BF *x, unsigned width, const float *pre, BF *y, float *scratch, float &x2, float &y2) {
     Vector<BF, C> raw0, raw1, raw2, raw3, rounded;
     Vector<float, C> a, b, c, d, wa, wb, wc, wd, ab, abc, mixed, yr, ysq;
@@ -63,6 +63,7 @@ static void mix_chunk(BF *x, unsigned width, const float *pre, BF *y, float *scr
     TCVT(yr, rounded);
     TMUL(ysq, yr, yr);
     y2 += sum(ysq, scratch);
+    if constexpr (!CollectInputNorm) return;
     Vector<float, C> aa, bb, cc, dd, s1, s2, s3;
     TMUL(aa, a, a);
     TMUL(bb, b, b);
@@ -72,6 +73,20 @@ static void mix_chunk(BF *x, unsigned width, const float *pre, BF *y, float *scr
     TADD(s2, cc, dd);
     TADD(s3, s1, s2);
     x2 += sum(s3, scratch);
+}
+
+inline void normalize32(BF *y, BF *gamma, float inv, BF *out, Vector<BF, 32> &norm) {
+    Memory<BF, 32> my(y), mg(gamma), mn(out);
+    Vector<BF, 32> yb, gb;
+    Vector<float, 32> yf, gf, unit, weighted;
+    TLOAD(yb, my);
+    TLOAD(gb, mg);
+    TCVT(yf, yb);
+    TCVT(gf, gb);
+    TMULS(unit, yf, inv);
+    TMUL(weighted, unit, gf);
+    TCVT(norm, weighted);
+    TSTORE(mn, norm);
 }
 
 // Two consecutive tokens occupy one PE. Each 4x4 FP32 matrix uses 16 lanes of

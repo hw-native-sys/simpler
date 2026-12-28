@@ -18,7 +18,10 @@
 namespace dsv41::hc_qa {
 inline constexpr unsigned Owners = 80, Projection = 1, Norm = 201;
 
-inline void deploy_phase(const ChipTaskArgs &args, bool normalizing) {
+inline void deploy_phase(
+    const ChipTaskArgs &args, bool normalizing, const std::array<Tensor, 80> *x = nullptr,
+    const std::array<Tensor, 80> *pre_mix = nullptr
+) {
     if (args.scalar_count() != 3 + Owners / 8) throw std::invalid_argument("invalid HC QA arguments");
     const auto device = rt_wse_device_id();
     const auto group = args.scalar<unsigned>(0), mask = args.scalar<unsigned>(2);
@@ -46,7 +49,11 @@ inline void deploy_phase(const ChipTaskArgs &args, bool normalizing) {
         if (normalizing) {
             v[2] = (mask & 1u) ? args.tensor(operand++).ref() : v[0].slice(0, 0, 4096);
             v[3] = (mask & 2u) ? args.tensor(operand++).ref() : v[0].slice(0, 4096, 4224);
-            v[2].manual_dep = v[3].manual_dep = true;
+            if (x && pre_mix) {
+                v[2] = (*x)[rank];
+                v[3] = (*pre_mix)[rank];
+            }
+            v[2].manual_dep = v[3].manual_dep = !x;
             block.add_input(v[2], v[3]);
             block.add_scalar(rank, device, group, args.scalar<uint32_t>(1), mask);
         } else {
