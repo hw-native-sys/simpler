@@ -36,7 +36,7 @@ Passing the declaration to `Worker` makes the resolved tree available as
 Worker(spec, *, platform="a2a3", runtime="tensormap_and_ringbuffer",
        transport="auto", startup_timeout_s=120, session_timeout_s=30,
        disable_pgo=False, bind_numa_memory=False, collect_across_runs=None,
-       comm_profile=None, startup_hook=None, startup_artifacts=(), **config)
+       comm_profile=None, startup_artifacts=(), **config)
 ```
 
 A `WorkerSpec` declares every child, device, logical ID and host. Pass only

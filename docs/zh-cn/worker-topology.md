@@ -132,7 +132,7 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
 | 独立 L2 | 在当前进程运行，只接受 `transport="auto"`。 |
 | 单机 L3 至 L6 | `"mailbox"` 使用本地子进程。支持的平台也可以用 `"mpi"` 选择 [Direct MPI](direct-mpi.md)。 |
 | 单机 `"auto"` | 在 Linux 上，带设备的 A2/A3 L3 在两种受支持的运行时均默认使用 MPI。纯 CPU 的 L3 仅在显式指定 A2/A3 平台时采用该默认值。其他本地树使用 Mailbox。 |
-| 跨机、MPI 启动准备或指定 `mpi_python_executable` | 整棵树必须使用 Direct MPI，`"auto"` 会选择它。 |
+| 跨机、非空 `startup_artifacts`或指定 `mpi_python_executable` | 整棵树必须使用 Direct MPI，`"auto"` 会选择它。 |
 
 根节点统一配置，默认值为 `platform="a2a3"`、`runtime="tensormap_and_ringbuffer"`、`transport="auto"`、`startup_timeout_s=120` 和 `session_timeout_s=30`。超时以秒为单位，会话超时适用于 MPI。Direct MPI 使用平台默认的 `comm_profile`。各级调度节点继承根节点的 `heap_ring_size` 和 `py_control_timeout_s`。芯片启动时继承 `collect_across_runs`、适用于 A5 host_build_graph 的 `disable_pgo` 和传给 `init()` 的 `runtime_env`。在 A2/A3 和 A5 真机上，每个自主管理上下文的设备节点都会准备 [SDMA 工作区](../comm-domain.md#sdma-workspace-and-peer-access)。
 
@@ -144,7 +144,7 @@ Direct MPI 用 `health_timeout_s` 限制等待对端心跳的时间，默认沿�
 
 `py_control_timeout_s` 限制等待 Mailbox 或 MPI SubWorker 控制回复的时间，单位为秒，默认为 30，必须是有限正数。启动时，Mailbox 注册取该值和剩余启动时间中的较小值。调度器向 MPI SubWorker 发出注册请求后，仍按 `py_control_timeout_s` 等待回复，因为等待超时会关闭回滚所需的共享 MPI 通道。
 
-使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列，`startup_hook` 接收 `simpler.startup_preparation` 中的 `NodeStartupHook`。每个非根调度节点先安装归档，再执行一次准备函数。根节点、芯片和 SubWorker 跳过准备。准备函数可返回带 `close()` 方法的对象，用于释放资源。
+使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列。只有非根调度节点会安装这些[源码归档](direct-mpi.md)，树中必须至少有一个这样的节点。
 
 使用 Direct MPI 时，`worker.init()` 启动内部 Supervisor，由它拉起所有非根 rank 并协调启动和清理。应用进程持有根 Worker，在合并后的通信域中担任 rank 0。根进程一次性确定逻辑 ID、主机、全局设备序号、配置和路由。每个非根调度节点、芯片和 SubWorker 各占一个 rank，按根下发的子树在本次会话中准备本地资源。
 
@@ -161,7 +161,7 @@ entry_l3 = l3.register(l3_orch, kind="orch")
 cpu = worker.register(postprocess, kind="sub", level=2)
 ```
 
-L4 编排通过 `TaskArgs.add_handle()` 依次传入 `chip` 和 `cpu`，将 `entry_l3` 派发到选定的 L3。L3 执行可导入的 `l3_orch`，用 `args.handle(0)` 和 `args.handle(1)` 取出句柄，分别向直属 L2 和 SubWorker 派发任务。启动钩子负责准备本地资源，可通过 `task_scope` 将资源提供给收到的编排，退出时通过 `close()` 释放。通信域仍由编排调用 `orch.allocate_domain()` 创建，可跨次运行复用。
+L4 编排通过 `TaskArgs.add_handle()` 依次传入 `chip` 和 `cpu`，将 `entry_l3` 派发到选定的 L3。L3 执行可导入的 `l3_orch`，用 `args.handle(0)` 和 `args.handle(1)` 取出句柄，分别向直属 L2 和 SubWorker 派发任务。L3 可通过 `orch.allocate_domain(..., retain_after_run=True)` 建域，在后续 Run 中通过 `orch.get_domain(name)` 复用，最后调用 `orch.release_domain(domain)` 释放。根负责安排共享缓冲区上冲突读写的执行顺序。
 
 ## 向同一个 L3 连续提交两次
 

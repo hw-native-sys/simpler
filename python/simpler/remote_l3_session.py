@@ -1067,13 +1067,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     inner_worker: Worker,
     *,
     dispatch_registry: dict[bytes, Callable[..., Any]] | None = None,
-    task_completed: Callable[[], None] | None = None,
     cleanup_errors: list[BaseException] | None = None,
     run_task: Callable[..., None] | None = None,
     before_fatal_close: Callable[[BaseException], None] | None = None,
     cancellation: SessionCancellation | None = None,
     forward_mapped_host: bool = False,
-    task_scope: Callable[[TaskArgs], contextlib.AbstractContextManager[Any]] | None = None,
     poll_staging: bool = False,
     defer_early_launch: Callable[[int], bool] | None = None,
 ) -> None:
@@ -1112,7 +1110,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         if registry == RemoteRegistryTarget.WORKER_SUBTREE:
             inner_worker._unregister_subtree(digest, handle)  # noqa: SLF001
         elif handle is not None:
-            inner_worker.unregister(handle)
+            inner_worker._unregister_direct(handle)  # noqa: SLF001
         if handle is None:
             return
         handles.pop()
@@ -1697,7 +1695,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             if registry == RemoteRegistryTarget.WORKER_SUBTREE:
                                 handle = inner_worker._install_subtree(digest, target, received_at=received_at)  # noqa: SLF001
                             elif registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER:
-                                handle = inner_worker.register(target)
+                                handle = inner_worker._register_direct(target)  # noqa: SLF001
                             else:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE unsupported inner callable kind")
                             inner_handles.setdefault(key, []).append(handle)
@@ -2352,21 +2350,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                 if refs
                                 else {}
                             )
-                            with (
-                                borrow_arguments(inner_worker, task_args, refs, installed),
-                                task_scope(task_args) if task_scope is not None else contextlib.nullcontext(),
-                            ):
-                                if isinstance(orch_fn, CallableHandle):
-                                    inner_worker.run(orch_fn, task_args, task.config)
-                                else:
-                                    inner_worker._run_dispatched(orch_fn, task_args, task.config)  # noqa: SLF001
+                            with borrow_arguments(inner_worker, task_args, refs, installed):
+                                inner_worker._run_dispatched(orch_fn, task_args, task.config)  # noqa: SLF001
                     task_returned = True
                     trace_task("execute_returned", header.sequence)
-                    # Hook-owned invocation state can outlive the Python graph
-                    # callback. Retire it only after Worker.run drains the DAG;
-                    # a failed/uncertain run retains it until worker shutdown.
-                    if task_completed is not None:
-                        task_completed()
                     host_writeback = b"".join(
                         ctypes.string_at(backing.base, backing.nbytes) for backing in prepared.writebacks
                     )

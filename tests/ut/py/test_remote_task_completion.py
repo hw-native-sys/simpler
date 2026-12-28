@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A node hook retires invocation state only after the real command loop drains."""
+"""Direct MPI task staging, ordered completion and cleanup."""
 
 import contextlib
 import ctypes
@@ -14,7 +14,6 @@ import socket
 import struct
 import threading
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -234,72 +233,6 @@ def _check_nested_events(outcome, events, replies, cleanup_errors):
     )
 
 
-@pytest.mark.parametrize("failure", [None, "native", "callback"])
-def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure):
-    events = []
-    digest = bytes.fromhex("ab" * 32)
-    frames = iter(
-        [
-            Frame(FrameHeader(FrameType.TASK, 1, 3, 1), digest),
-            Frame(FrameHeader(FrameType.TASK, 1, 3, 2), digest),
-            Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 3), b""),
-        ]
-    )
-    replies = []
-
-    class Connection:
-        def receive_frame(self):
-            return next(frames)
-
-        def send_frame(self, header, payload):
-            reply = Frame(header, payload)
-            replies.append(reply)
-            if reply.header.frame_type == FrameType.COMPLETION:
-                events.append("reply")
-
-    class InnerWorker:
-        level = 3
-
-        def _run_dispatched(self, fn, args, config):
-            events.append("entry")
-            fn(None, args, config)
-            if failure == "native":
-                raise RuntimeError("native DAG failed")
-            events.append("drained")
-
-    def completed():
-        events.append("retire")
-        if failure == "callback":
-            raise RuntimeError("retirement failed")
-
-    monkeypatch.setattr(
-        remote_l3_session,
-        "decode_task_payload",
-        lambda data: SimpleNamespace(
-            callable_digest=digest,
-            args=SimpleNamespace(callable_refs=()),
-            config=CallConfig(),
-        ),
-    )
-    monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *a, **k: (TaskArgs(), []))
-    monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, worker: prefix)
-    remote_l3_session._run_command_loop(
-        cast(mpi_direct_runtime._ExecutorChannel, Connection()),
-        {"session_id": 1, "worker_id": 3},
-        cast(Worker, InnerWorker()),
-        dispatch_registry={digest: lambda *args: None},
-        task_completed=completed,
-    )
-    task_replies = [reply for reply in replies if reply.header.frame_type == FrameType.COMPLETION]
-    assert len(task_replies) == 2
-    expected = ["entry", "reply"] if failure == "native" else ["entry", "drained", "retire", "reply"]
-    assert events == expected * 2
-    assert [struct.unpack_from("<Qi", reply.payload)[1] for reply in task_replies] == [
-        int(failure is not None),
-        int(failure is not None),
-    ]
-
-
 @pytest.mark.parametrize("fatal, protected", [(False, None), (True, None), (True, "export"), (True, "native")])
 def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
     digest = _mock_chip_registration(monkeypatch)
@@ -319,7 +252,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
         _buffer_exports={1: object()} if protected == "export" else {},
     )
     if fatal:
-        worker.run.side_effect = RuntimeError("device execution failed")
+        worker._run_dispatched.side_effect = RuntimeError("device execution failed")
 
     def read():
         frame = next(frames)
@@ -362,7 +295,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
         if protected:
             assert b"device execution failed" in replies[1].payload
             assert b"task admission is closed" in replies[2].payload
-    worker.run.assert_called_once()
+    worker._run_dispatched.assert_called_once()
 
 
 @pytest.mark.parametrize(

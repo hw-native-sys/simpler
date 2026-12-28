@@ -75,25 +75,20 @@ publish registrations -------------------------> install on selected targets
 init() returns <-------------------------------- acknowledge
 ```
 
-如果调度节点在加入 MPI 前需要加载 Python 模块或准备进程资源，可以在根 Worker 上设置 `startup_artifacts` 或 `startup_hook`。Supervisor 读取归档，所有非根调度节点在报告就绪前安装同一组归档，再各自调用一次钩子。根、L2 和 SubWorker 跳过这一步。例如，在两个 L3 都能导入的模块里定义 `my_app.prepare`。
+根 Worker 通过 `startup_artifacts` 向非根调度节点分发 Python 源码。Supervisor 只读取每个归档一次。非根调度节点在加入 MPI 前校验并安装同一组归档，根、L2 和 SubWorker 跳过安装。安装只让模块可供导入，不执行源码。
+
+例如，将定义了 `dispatch(orch, args, cfg)` 的 `entry.py` 放在 USTAR 归档的根目录下。`expected_sha256` 是归档的预期 SHA-256 摘要。指定前缀 `my_app` 后，各 L3 都可以导入 `my_app.entry`。
 
 ```python
-# my_app.py
-def prepare(context):
-    stage = context.inner_worker.topology
-    print(context.parameters["job"], stage.name, context.rank)
-```
+from simpler.startup_artifacts import StartupArtifactSpec
 
-```python
-from simpler.startup_preparation import NodeStartupHook
-
-hook = NodeStartupHook("my_app:prepare", {"job": "demo"})
-with Worker(pod, platform="a2a3sim", startup_hook=hook) as worker:
-    dispatch = worker.register("my_app:dispatch", kind="orch", level=3)
+archive = StartupArtifactSpec("tasks.tar.gz", expected_sha256, "my_app")
+with Worker(pod, platform="a2a3sim", startup_artifacts=[archive]) as worker:
+    dispatch = worker.register("my_app.entry:dispatch", kind="orch", level=3)
     worker.init()
 ```
 
-`context.rank` 是调度节点在父节点下的逻辑 ID，`context.artifact_roots` 将归档摘要映射到安装目录。钩子可以返回带 `close()` 的资源对象。执行进程确认 Worker 已完成清理后，才会关闭该对象。程序由应用进程调用 `register()` 统一登记，启动时和运行时都使用相同的 [MPI 控制协议](../direct-mpi/protocol.md#control-payload)逐层下发。
+[应用根](design/callable-identity-registration.md)统一注册程序并发起运行。启动时和运行时的注册共用同一套 [MPI 控制协议](../direct-mpi/protocol.md#control-payload)。需要准备本地资源时，根可以向目标调度节点下发编排。例如，L3 首次执行时创建可跨 Run 保留的[通信域](../comm-domain.md)，后续执行时按名称获取该域。
 
 `close()` 停止接收新任务，等待在途任务结束，再关闭各进程。每个执行进程都要确认收到关闭命令，所有 rank 都要确认清理成功。缺少最终报告或清理失败时，即使启动器正常退出，`close()` 也会报错。如果 Supervisor 在关闭期间以非零状态退出，即使本地 MPI 已成功断开，也要先检查各 rank 的清理报告并重启应用，才能再次启动 MPI Worker。
 
