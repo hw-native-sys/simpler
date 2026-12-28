@@ -3093,6 +3093,9 @@ protected:
     /** Index of `owner` among the claim holders, or the array size when absent. */
     size_t native_run_claim_index(const void *owner) const;
 
+    // Program reservations execute exclusively or behind the newest run's whole-operator boundary.
+    bool has_ordered_calendar_reservation(uint32_t pipeline_slot) const;
+
     // ---- State shared by both a2a3 and a5 ---------------------------------
     //
     // Which device this context is on — not a claim of ownership, which the

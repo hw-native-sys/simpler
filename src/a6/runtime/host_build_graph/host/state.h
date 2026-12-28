@@ -1040,22 +1040,22 @@ inline int publish_calendar_state(
     const int lease_rc =
         api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
     if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
-    if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
-        scheduler_soc_sram_add_address(notifications.addresses.back()) == 0) {
+    if (lease_rc != 0 || notifications.addresses().size() != requested || notifications.owner == nullptr ||
+        scheduler_soc_sram_add_address(notifications.addresses().back()) == 0) {
         LOG_ERROR(
             "A6 calendar: complete SoC SRAM lease required (requested=%zu, received=%zu, status=%d)", requested,
-            notifications.addresses.size(), lease_rc
+            notifications.addresses().size(), lease_rc
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const uint64_t lifecycle_notify = notifications.addresses.back();
+    const uint64_t lifecycle_notify = notifications.addresses().back();
     std::vector<uint64_t> progress;
     progress.reserve(calendar_header.notify_slots_count);
     const uint64_t base = device_base + calendar_offset + calendar.exit_progress_offset;
     for (size_t i = 0; i < slots; ++i)
         progress.push_back(base + i * sizeof(CalendarExitProgress));
     if (has_graph) {
-        const uint64_t graph_progress = notifications.addresses[requested - 2];
+        const uint64_t graph_progress = notifications.addresses()[requested - 2];
         if (graph_progress == lifecycle_notify) return PTO_RUNTIME_ERR_INTERNAL;
         progress.push_back(graph_progress);
     }

@@ -517,16 +517,15 @@ static int acquire_scheduler_notifications(
     void *, uint32_t, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
 ) {
     if (purpose != SchedulerNotificationPurpose::CALENDAR_COUNTER) {
-        *out = {std::vector<uint64_t>(count), std::vector<uint64_t>(count), {}};
+        *out = {std::vector<uint64_t>(count), {}};
         return 0;
     }
     auto slots = std::make_shared<std::vector<SimCalendarSlot>>(count);
-    SchedulerDoneNotifications lease{std::vector<uint64_t>(count), std::vector<uint64_t>(count), slots};
+    std::vector<uint64_t> addresses(count);
     for (size_t index = 0; index < count; ++index) {
-        lease.addresses[index] = reinterpret_cast<uint64_t>(&(*slots)[index].value);
-        lease.add_addresses[index] = lease.addresses[index] + 8;
+        addresses[index] = reinterpret_cast<uint64_t>(&(*slots)[index].value);
     }
-    *out = std::move(lease);
+    *out = {std::move(addresses), std::move(slots)};
     return 0;
 }
 

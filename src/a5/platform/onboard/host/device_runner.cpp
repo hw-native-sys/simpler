@@ -122,7 +122,7 @@ int DeviceRunner::capture_owned_context(int device_id) {
         return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     owned_context_ = context;
-    return 0;
+    return scheduler_notifications_.reopen();
 }
 
 int DeviceRunner::bind_current_thread(int device_id) {
@@ -272,6 +272,14 @@ int DeviceRunner::acquire_scheduler_notifications(
     aclrtContext context = nullptr;
     const auto rc = aclrtGetCurrentContext(&context);
     if (rc != ACL_SUCCESS) return rc;
+    if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_ordered_calendar_reservation(slot)) {
+        // Automatic admission sizes a directory of potential slots. Only the
+        // initial run and its joined successor need fresh pairs at bootstrap.
+        const auto pairs = std::min<size_t>(run_resource_grant(), kDefaultRunResourceSets);
+        return scheduler_notifications_.acquire_ordered(
+            context, count, pairs, make_scheduler_notification_storage, out
+        );
+    }
     const bool can_wait = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
     return scheduler_notifications_.acquire(
         slot, purpose, context, count, make_scheduler_notification_storage, out, can_wait

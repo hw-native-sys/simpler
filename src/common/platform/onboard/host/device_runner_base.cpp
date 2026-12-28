@@ -7297,6 +7297,15 @@ bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const 
     return false;
 }
 
+bool DeviceRunnerBase::has_ordered_calendar_reservation(uint32_t pipeline_slot) const {
+    if (execution_mode_latch_.latched_mode() != SIMPLER_MODE_PROGRAM) return false;
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    return std::any_of(native_run_reservations_.begin(), native_run_reservations_.end(), [&](const auto &reservation) {
+        return reservation.owner != nullptr && reservation.pipeline_slot == pipeline_slot &&
+               !reservation.independent_preparation;
+    });
+}
+
 bool DeviceRunnerBase::native_runs_outstanding(bool include_caller_owners) const {
     std::lock_guard<std::mutex> lk(native_run_mu_);
     for (const auto &observation : native_run_observations_) {

@@ -4109,9 +4109,11 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         auto &p = *static_cast<Probe *>(ctx);
         const int rc = scheduler_test::acquire_notifications(purpose, count, out);
         if (rc != 0) return rc;
-        for (size_t i = 0; i < out->addresses.size(); ++i)
-            out->addresses[i] = p.notify_base + static_cast<uint64_t>(i) * 0x40ULL;
-        p.last_notifications = out->addresses;
+        auto mapping = std::make_shared<std::vector<uint64_t>>(count);
+        for (size_t i = 0; i < mapping->size(); ++i)
+            (*mapping)[i] = p.notify_base + static_cast<uint64_t>(i) * 0x40ULL;
+        out->mapping = std::move(mapping);
+        p.last_notifications = out->addresses();
         return 0;
     };
 
@@ -4216,7 +4218,7 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         snap.progress_notify = dev_hdr.progress_notify;
         EXPECT_EQ(
             snap.progress_notify,
-            snap.lease_notifications.at(reference_image->completion.slot_count + reference_image->fanin_slot_count)
+            snap.lease_notifications.at(1 + reference_image->completion.slot_count + reference_image->fanin_slot_count)
         );
 
         // The Host publishes one private argument interval, not a per-task address table.
@@ -4267,7 +4269,7 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
                     snap.inline_wait_offsets.push_back(dispatch.waits_offset);
                     EXPECT_EQ(
                         dispatch.inline_wait.read_cmd,
-                        snap.lease_notifications.at(writer.task(0).slot) | CALENDAR_WAIT_NOTIFY
+                        snap.lease_notifications.at(1 + writer.task(0).slot) | CALENDAR_WAIT_NOTIFY
                     );
                     EXPECT_EQ(dispatch.inline_wait.target, writer.task(0).target);
                     snap.waits.push_back(dispatch.inline_wait);
@@ -4878,9 +4880,11 @@ struct IsolatedBindBank {
                 const int rc = scheduler_test::acquire_notifications(purpose, count, out);
                 if (rc != 0) return rc;
             }
-            for (size_t i = 0; i < out->addresses.size(); ++i)
-                out->addresses[i] = b.notify_base + static_cast<uint64_t>(i) * 0x40ULL;
-            b.last_notifications = out->addresses;
+            auto mapping = std::make_shared<std::vector<uint64_t>>(count);
+            for (size_t i = 0; i < mapping->size(); ++i)
+                (*mapping)[i] = b.notify_base + static_cast<uint64_t>(i) * 0x40ULL;
+            out->mapping = std::move(mapping);
+            b.last_notifications = out->addresses();
             return 0;
         };
         r.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
@@ -5232,7 +5236,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
             ASSERT_EQ(bank.last_notifications.size(), static_cast<size_t>(hdr.notify_slots_count) + 1);
             const auto *slot_table = reinterpret_cast<const uint64_t *>(dev_calendar + hdr.notify_slots_offset);
             for (uint32_t i = 0; i < hdr.notify_slots_count; ++i) {
-                EXPECT_EQ(slot_table[i], bank.notify_base + static_cast<uint64_t>(i) * 0x40ULL);
+                EXPECT_EQ(slot_table[i], bank.notify_base + static_cast<uint64_t>(i + 1) * 0x40ULL);
             }
 
             const auto cache = std::static_pointer_cast<CalendarCache>(bank.cache);
@@ -5243,8 +5247,8 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
             ASSERT_EQ(img->completion.tasks.size(), expected_tasks);
 
             const auto is_own_notify = [&](uint64_t addr) {
-                return addr >= bank.notify_base &&
-                       addr < bank.notify_base + static_cast<uint64_t>(hdr.notify_slots_count) * 0x40ULL &&
+                return addr >= bank.notify_base + 0x40ULL &&
+                       addr < bank.notify_base + static_cast<uint64_t>(hdr.notify_slots_count + 1) * 0x40ULL &&
                        ((addr - bank.notify_base) % 0x40ULL) == 0;
             };
 

@@ -1049,22 +1049,22 @@ inline int publish_calendar_state(
     }
 
     SchedulerDoneNotifications notifications{};
-    // The last SET slot is a run-wide lifecycle word. Keep it out of the
+    // The first SET slot is a run-wide lifecycle word. Keep it out of the
     // calendar slot table: lanes sample the previous generation before discovery.
     const size_t requested = static_cast<size_t>(calendar_header.notify_slots_count) + 1;
     const int lease_rc =
         api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
     if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
-    if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
-        a5_soc_sram_add_address(notifications.addresses.back()) == 0) {
+    const auto &notify_addresses = notifications.addresses();
+    if (lease_rc != 0 || notify_addresses.size() < requested || notifications.owner == nullptr ||
+        a5_soc_sram_add_address(notify_addresses.front()) == 0) {
         LOG_ERROR(
             "A5 calendar: complete SoC SRAM lease required (requested=%zu, received=%zu, status=%d)", requested,
-            notifications.addresses.size(), lease_rc
+            notify_addresses.size(), lease_rc
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const uint64_t lifecycle_notify = notifications.addresses.back();
-    notifications.addresses.pop_back();
+    const uint64_t lifecycle_notify = notify_addresses.front();
 
     ExternalAddresses external{};
     external.graph_storage = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) + device_segments.storage;
@@ -1246,7 +1246,7 @@ inline int publish_calendar_state(
             );
         }
         if (!bind_calendar_to_buffer(
-                calendar, layout, host_base, host_calendar, calendar_upload, notifications.addresses
+                calendar, layout, host_base, host_calendar, calendar_upload, notify_addresses, 1
             )) {
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return PTO_RUNTIME_ERR_INTERNAL;

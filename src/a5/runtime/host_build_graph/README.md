@@ -336,7 +336,53 @@ atomically. ADD and OR have no return value. A consumer observes the resulting
 word with a separate load from SET. The kernel output fence precedes either
 completion command on the producer.
 
-The Host leases all required SoC SRAM words for DONE, fan-in and Graph-run progress. Quota exhaustion fails bind before launch. This makes the
+For ordinary Program runs, the first calendar preparation queries the driver's
+available CntNotify count. SDK events use the same resource. The first event on
+each fresh AICPU or AICore stream needs one counter. Preparation leaves room for
+both streams of the first run and both streams of its joined successor (four
+counters, or two for a single-slot context). An automatic admission directory
+can name many more slots than this initial pair of runs.
+
+The calendar targets three quarters of the available count, rounded down.
+It raises that target when the first request needs more and caps it at the
+capacity left after accounting for stream events. The shared snapshot may
+overstate what a virtual device can allocate. Preparation therefore creates
+handles for the target and the stream allowance together. A quota error from
+handle creation can reduce the grant. The runtime returns the stream allowance
+unmapped and maps only the calendar handles. For example, with twelve available
+counters the two-slot grant is eight. A five-word request needs at least nine
+available counters for two slots or seven for one slot.
+
+If the first request and stream allowance cannot both fit, preparation fails
+before launch. Query, non-quota creation, ID, mapping and validation failures
+also publish no table. The runtime releases any partial allocation and keeps
+failed cleanup retryable. A subsequent preparation can retry. The returned
+stream capacity is shared, so concurrent allocation by another user or extra
+streams retained beyond this initial depth can still exhaust the SDK pool.
+
+A successful grant stays fixed for the context lifetime. One word is reserved
+for START/EXIT and every round can use all remaining business words for DONE,
+fan-in and Graph-run progress. Further preparations share the immutable SET
+address table, even while an earlier result retains its lease. Binding derives
+ADD aliases from the aligned SET addresses and performs no physical allocation
+or mapping. A request larger than the published grant fails bind with the
+requested and granted counts. Close and reinitialize the Worker to obtain a
+different grant.
+
+The native-run admission contract serializes these Program runs. A joined
+successor queues the predecessor's whole-operator completion wait before its
+own entry and AICore launch, including when using a caller-provided Stream.
+Host preparation only binds addresses. Device initialization clears this round's
+business words after that wait. The lifecycle word has fixed index zero and is
+excluded from the business table regardless of this round's demand.
+
+Independent Kernel preparations and captured/replayable calendars keep separate
+leases; Program capture is unsupported. Active run and replay owners prevent
+physical release. Close stops further acquisition and releases only unleased
+resources; a failed release remains retryable. Device reset abandons old handles
+without SDK release calls, and a new context explicitly reopens the cache.
+
+Quota exhaustion in isolated preparations also fails bind before launch. This makes the
 counter demand visible at the point of failure so it can be investigated.
 The `complete SoC SRAM lease required` error reports `requested`, `received`
 and `status`. Check the requested slot count and the SDK allocation error in
