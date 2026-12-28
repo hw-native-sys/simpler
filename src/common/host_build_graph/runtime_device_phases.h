@@ -11,7 +11,4 @@
 #pragma once
 
 // Phase, parent, track, optional display label. Row order assigns slots.
-// A2/A3 measure scheduler loops. A5/A6 observe Calendar START through retirement.
-#define SIMPLER_RUNTIME_PHASES(X) \
-    X(Sched, Execute, Scheduler)  \
-    X(Calendar, Execute, Stream, "Calendar_Window")
+#define SIMPLER_RUNTIME_PHASES(X) X(Sched, Execute, Scheduler)

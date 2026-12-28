@@ -208,6 +208,7 @@ execution can overlap preparation of another invocation.
 | `chip.run` | Native preparation through final cleanup, including elapsed time between API calls. |
 | `chip.run.native_prepare` | Native preparation including binding, Image publication, input staging and preparation of launch data when required. |
 | `chip.run.bind` | Build current bindings. TMR can include `args` and `prebuilt`. HBG can add [bind phases](hbg-bind-phases.md). |
+| `chip.run.bind.orch` | HBG prepares the graph and execution image in separate timed intervals, excluding resource waits and H2D. |
 | `chip.run.launch` | Host work to launch the prepared execution. |
 | `chip.run.runner_run` | Elapsed runner lifetime from submission through drain. Its parent on the logical Host Call track is `chip.run`. |
 | `chip.run.runner_run.device_wall` | AICPU RunWall, measured in device time. |
@@ -244,10 +245,12 @@ The Host emits `clk=dev` with a [phase declaration](device-phases.md#fixed-phase
 on RunWall and each measured child. Both `--tree` and the Host timeline use
 the declared parent and label. The timeline projects each child's offset
 from its own RunWall onto its declared track. TMR can run Orch and Sched
-concurrently on separate tracks. HBG builds its graph on the Host and
-reports [Sched on A2/A3 or Calendar on A5/A6](device-phases.md#scheduler-window).
+concurrently on separate tracks. Both runtimes report
+[Sched on the AICPU](device-phases.md#scheduler-window). HBG shows
+[Host Orch](hbg-bind-phases.md#host-orchestration-time) on the preparing
+thread. Each interval retains its own start and duration.
 
-With device timing enabled, A5 HBG also emits
+With device timing enabled, A5/A6 HBG also emits
 `chip.run.runner_run.aicore_wall`, shown
 as `AICore` by `strace_timing --rounds-table`, independently of Chip Swimlane collection.
 Each core records its first actual business-kernel begin and its latest
@@ -506,9 +509,9 @@ measured hardware execution. The same rules apply at every Worker level.
 | ----- | ---------------- | -------------- |
 | OS thread | A measured call, wait or instant on its real PID and TID | Nested intervals share the thread. A parent includes its children. Time also includes descheduling. |
 | Child dispatch, per worker | Start of parent `dispatch` to start of matching `complete` | Several tasks can be in flight. The interval includes queueing, child work and the return to the Scheduler. |
-| Host Call | Native `chip.run` lifetime with `chip.run.runner_run` nested inside | A later invocation can begin while another still holds a result. |
-| AICPU Stream | AICPU RunWall on each device, with measured Entry, Execute and Exit inside it | Compare the previous RunWall end to the next RunWall start. Calendar appears inside Execute on A5/A6 HBG. |
-| Runtime tracks | Measured phases on the declared tracks, including AICPU Scheduler | Compare overlapping role windows within the same Execute interval. |
+| Host Call | Native `chip.run` lifetime with `chip.run.runner_run` nested inside on both hardware and simulation | The caller can wait for a result while execution is still in progress. |
+| AICPU Stream | AICPU RunWall on each device, with measured Entry, Execute and Exit inside it | Compare the previous RunWall end to the next RunWall start. |
+| Runtime tracks | AICPU Scheduler for TMR and HBG, plus AICPU Orchestrator for TMR | Compare overlapping role windows within the same Execute interval. |
 | AICore Stream | First recorded kernel start to last recorded output fence, including internal gaps | Compare successive AICore windows on the same device. Use Chip Swimlane for internal detail. |
 
 A thread has one lane. A crossing pair of thread scopes is a capture error.
@@ -559,8 +562,9 @@ alone do not create an arrow.
 L2 keeps the same L1 boundaries and adds nested detail on the thread
 performing each operation. It can separate `chip.check_arguments` from
 `chip.resolve_addresses` and split a busy Scheduler pass into phases.
-A5 HBG can also expose `chip.run.bind.calendar.*` stages for planning,
-layout and assembly. A phase absent from this execution path has no interval.
+On A5/A6 HBG, Scheduler State Build (`chip.run.bind.calendar`) contains
+Calendar Plan (`chip.run.bind.calendar.plan`) and the detailed stages for
+the selected execution path. A phase absent from that path has no interval.
 
 For additional HBG records set `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`
 and use a unique output prefix per rank and invocation. Keep TIMING
@@ -705,7 +709,12 @@ mixed sources of order within a worker.
 python -m simpler_setup.tools.strace_timing path/to/log --assert-native-overlap
 ```
 
-For each adjacent pair, `bind(N+1)` must overlap `runner_run(N)`.
+For each adjacent pair, at least one `bind(N+1)` interval must overlap
+`runner_run(N)`. The check groups attempts marked `retry=1` with the final
+call on the same dispatch and slot lease. Only actual Bind intervals can
+prove overlap. A wait between attempts or a refusal before Bind contributes
+no overlap. With `--require-hidden-prepare`, the last Bind must also finish
+by the end of the predecessor's device window.
 For a joined launch the check matches the two invocations, slots and dispatch
 IDs. The post-submission query must succeed (`observed=1 rc=0`). Only
 `unfired=1` proves that submission finished while the predecessor was still

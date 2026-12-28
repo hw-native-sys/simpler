@@ -358,7 +358,7 @@ def _check_joined_launch(output, arch, runtime):
     runs = _native_dispatches(spans)
     assert len(runs) == 3 and len({(run.pid, run.ctx) for run in runs}) == 1, output
     _, predecessor, successor = sorted(runs, key=lambda run: run.sequence)
-    first, second = runs[predecessor], runs[successor]
+    first, second = runs[predecessor].by_name(), runs[successor].by_name()
     assert check_joined_launch(first["chip.run"], second["chip.run"], joins[0]), output
     assert_device_wall_order(first["chip.run.runner_run.device_wall"], second["chip.run.runner_run.device_wall"])
     if requires_aicore_wall(arch, runtime):

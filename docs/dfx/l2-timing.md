@@ -30,10 +30,10 @@ For both onboard runtimes, [`device_wall.entry`, `device_wall.execute` and
 `device_wall.exit`](device-phases.md#entry-execute-and-exit) describe the three
 parts of RunWall around and inside `aicpu_execute`.
 
-TMR records Orch and Sched under Execute on separate tracks. HBG builds
-its graph on the Host and measures [Sched on A2/A3 and Calendar on
-A5/A6](device-phases.md#scheduler-window). Basic device markers are available
-with `SIMPLER_DFX=0`.
+Both runtimes record [AICPU Sched](device-phases.md#scheduler-window)
+under Execute. TMR records AICPU Orch on a separate track. HBG records
+[Host Orch](hbg-bind-phases.md#host-orchestration-time) during bind.
+Basic markers are available with `SIMPLER_DFX=0`.
 
 Onboard `device_wall` includes the entry gate, AICPU initialization and
 completion cleanup. Platform launch and return overhead outside the Simpler
@@ -62,34 +62,33 @@ python -m simpler_setup.tools.strace_timing run.log --rounds-table
 ```
 
 ```text
-  Round     Host (us)   Device (us)  Effective (us)     Orch (us)    Sched (us)
-  -----------------------------------------------------------------------------
-  0          470000.0        9050.0          931.0         540.0         930.0
-  ...
-  Avg Host: 468000.0 us  |  Avg Device: 9010.0 us [100/100]  |  Avg Effective: 930.0 us  |  Avg Orch: 539.0 us  |  Avg Sched: 928.0 us  (100 rounds)
+  Round      Host (us)   Device (us)     Orch (us)    Sched (us)   AICore (us)
+  ----------------------------------------------------------------------------
+  0            19436.8        4553.2         434.1        1375.4        1373.9
+  Avg Host: 19436.8 us  |  Avg Device: 4553.2 us [1/1]  |  Avg Orch: 434.1 us  |  Avg Sched: 1375.4 us  |  Avg AICore: 1373.9 us  (1 rounds)
 ```
 
-**Host** is always shown. The other columns depend on the captured markers.
-**Effective** requires both the Orch and Sched markers. **AICore** measures
-the AICore work window. A column is hidden when every round reads 0.
-Because the offline tool groups markers by `(pid, inv)`,
-this works for **L3 multi-round too** (each chip-child's `simpler_run` is its own
-invocation).
+**Host** is always shown. Other columns appear when at least one round has
+a positive measurement. A dash marks a missing sample. Each average uses
+only measured rounds and shows the sample count when coverage is partial.
 
 ### Column meanings
 
 | Column | Definition |
 | ------ | ---------- |
-| **Host** | `chip.run` span — host wall incl. Python/dispatch overhead. |
-| **Device** | `device_wall` span — AICPU RunWall. |
-| **Effective** | Elapsed time from the earlier start through the later end of TMR Orch and Sched. Requires both markers. |
-| **Orch** | TMR orchestration window (`device_wall.orch`). |
-| **Sched** | AICPU scheduling window for TMR and A2/A3 HBG (`device_wall.sched`). |
-| **Calendar** | A5/A6 HBG START through the last retirement acknowledgement, including AICore execution (`device_wall.calendar`). |
-| **AICore** | `…runner_run.aicore_wall` span from first business-kernel start to the last business-kernel output barrier. |
+| **Host** | `chip.run` Host wall around the call. |
+| **Device** | `device_wall` AICPU RunWall. |
+| **Orch** | TMR uses the AICPU `device_wall.orch` window. HBG sums the Host `chip.run.bind.orch` intervals for graph and execution image preparation. |
+| **Sched** | AICPU scheduling window for both runtimes on all supported Ascend architectures (`device_wall.sched`). |
+| **AICore** | When collected, `…runner_run.aicore_wall` runs from the first business-kernel start to the last business-kernel output barrier. |
 
-For TMR, use Orch/Sched/Effective to compare graph building and scheduling.
-These role-based windows can overlap within `device_wall`.
+The windows can overlap. Compare each role independently. HBG Orch uses the
+Host clock and can run concurrently with a preceding invocation on the device.
+The reader groups records by `(pid, inv)` for each chip child. It attaches
+work from retryable prepares to the resumed round with the same dispatch and
+slot lease. The Host column retains the final call's own duration. HBG Orch
+requires graph work and the final attempt's image interval. The benchmark
+prints a warning if it detects a partial sample.
 
 `tools/benchmark_rounds.sh` runs this tool for you across a set of examples (it
 tees each run and renders the table, then builds a cross-example summary).

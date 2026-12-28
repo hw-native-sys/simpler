@@ -4023,6 +4023,12 @@ TEST_F(NativeAdmissionTest, RetiredProgramCallKeepsItsOutputAndIdentityAcrossBin
 }
 
 TEST_F(NativeAdmissionTest, LateErrorsReadEachCallsRecordAfterTheSharedArenaIsReused) {
+    auto &logger = HostLogger::get_instance();
+    const auto previous = static_cast<simpler::log::LogLevel>(logger.level());
+    auto restore = RAIIScopeGuard([&] {
+        logger.set_level(previous, true);
+    });
+    logger.set_level(simpler::log::LogLevel::WARN, true);
     FencedCompletionRunner runner;
     std::vector<std::unique_ptr<Attempt>> calls;
     std::vector<const void *> records;

@@ -14,6 +14,41 @@ See [Host Swimlane](../../.claude/skills/host-swimlane/SKILL.md) for capture and
 export. The [phase parser](../../simpler_setup/tools/hbg/bind_phases.py) produces
 the multi-round statistics described below.
 
+## Host orchestration time
+
+On A2/A3, A5 and A6, Host TIMING emits `chip.run.bind.orch` without
+the bind breakdown or per-task record pool. The Host Swimlane shows each
+interval on the preparing thread. The [rounds table](l2-timing.md) and
+`--tree` sum the intervals for the current run.
+
+| Interval | Work included |
+| -------- | ------------- |
+| `part=graph` | Run the user entry, submit tasks, resolve dependencies and finish recording. Pack and bind Graphs, plan the tensor heap and lay out the task image. A2/A3 also sizes the ready queues here. |
+| `part=image` | After the arena and heap grants, rebase addresses and construct the execution image. A2/A3 compacts the live task data. A5/A6 look up or generate the Calendar and serialize scheduler state. |
+
+When a prepare waits for resources or the worker must retry an incompatible
+early prepare, the attempt closes with `retry=1` on its `chip.run` record.
+The next attempt gets a fresh invocation ID. The report matches the process,
+callable, context, dispatch, run and slot lease to count work across attempts
+once. Waits between attempts, argument staging, arena acquisition, image
+publication and H2D stay outside Orch.
+
+A complete Host Orch sample requires a graph interval and an image interval
+from the final attempt. Earlier image intervals also count toward the total.
+If either required interval is missing, the report excludes the incomplete
+sample from Orch statistics and keeps the other measurements for that run.
+The swimlane still shows each captured interval at its original time.
+
+With `SIMPLER_HOST_TRACE_LEVEL=2`, `orch.heap_plan` shows heap planning in
+the graph interval. On A5/A6, `chip.run.bind.calendar` (Scheduler State
+Build) covers scheduler state construction in the image interval, including
+SRAM counter allocation and image assembly. Its `calendar.plan` child
+(Calendar Plan) measures the planning scope.
+
+The optional `host_orch` (Graph Build) and `graph_pack` breakdown segments
+below are also included in the graph interval. Adding them to the Orch
+total would count that work twice.
+
 ## What the segments are
 
 `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` makes the runtime emit one depth-2
@@ -41,9 +76,9 @@ caller's data is in place" and "the device can start". `bind_recorded_graphs`
 runs after the `BindHostOrch` span ends. Graph task binding falls outside all
 three segments. `graph_pack` includes staging growth and, on A2/A3 and A5,
 header writes and spill copies. On WSE it includes building the templates.
-The A5/A2A3 tensor heap planner and A5 resident scheduler
-preparation and publication also have no dedicated segment. These costs still
-exist; the subtotal does not measure them. The < 1 ms target for the complete
+The subtotal excludes heap planning and A5/A6 scheduler preparation.
+Use the Host Orch intervals above to include this work.
+The < 1 ms target for the complete
 control plane cannot be accepted from this subtotal alone.
 
 `args` scales with caller tensor bytes and is excluded from the subtotal.

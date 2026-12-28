@@ -183,9 +183,7 @@ hbg_case(test_hbg_bind_ledger.cpp
         ${HBG_HOST_DIR}/host_tensor_access.cpp
         ${SIMPLER_SRC}/common/platform/shared/host/platform_compile_info.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/args_dump_aicpu.cpp
-        # support/unified_log_stubs.cpp already defines unified_log_*; only
-        # HostLogger is missing, so this takes host_log.cpp for that alone.
-        ${SIMPLER_SRC}/common/log/host_log.cpp)
+        ${HOST_LOG_TEST_SOURCES})
 
 if(TARGET test_a5_hbg_bind_ledger)
     target_include_directories(test_a5_hbg_bind_ledger PRIVATE ${A5_HBG_DIR})

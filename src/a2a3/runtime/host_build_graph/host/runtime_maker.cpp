@@ -83,6 +83,7 @@
 #include "common/host_log_binding.h"
 #include "common/host_phase_kind.h"
 #include "common/platform_config.h"
+#include "common/strace.h"
 #include "common/unified_log.h"
 #include "host_log.h"
 #include "host/raii_scope_guard.h"
@@ -671,6 +672,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         "a sub-task's storage alignment must be covered by the heap region's base alignment"
     );
     always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
+    // The image uses the granted heap base. Each attempt ends before returning to the resource queue.
+    STRACE_A("chip.run.bind.orch", "part=image");
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
     // The publication contains the runtime header followed by the compact SM
@@ -857,6 +860,8 @@ int32_t run_host_orchestration(
         entry_points->bind(nullptr);
     });
 
+    // Graph construction, binding and heap planning finish before this plan can park.
+    STRACE_A("chip.run.bind.orch", "part=graph");
     const BindPhaseMark orch_phase = bind_phase_begin();
     {
         // Recorder jobs borrow this build's state and execute code from its SO.
@@ -933,12 +938,15 @@ int32_t run_host_orchestration(
     // Test the raw fallback against the same span bind will commit.
     const uint64_t raw_required_bytes = required_heap_span(orchestrator.task_allocator.heap_used_bytes());
     simpler::hbg::HeapPlanStats heap_stats;
-    if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, simpler::hbg::HeapPlanOptions::for_bind(raw_required_bytes, heap_capacity),
-            &heap_stats
-        )) {
-        LOG_ERROR("host-orch: failed to plan the tensor heap");
-        return PTO_RUNTIME_ERR_INTERNAL;
+    {
+        STRACE_DETAIL("chip.run.bind.orch.heap_plan");
+        if (!simpler::hbg::plan_and_rewrite_host_heap(
+                orchestrator, total_tasks, simpler::hbg::HeapPlanOptions::for_bind(raw_required_bytes, heap_capacity),
+                &heap_stats
+            )) {
+            LOG_ERROR("host-orch: failed to plan the tensor heap");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
     }
     {
         char attrs[kBindAttrsCapacity];

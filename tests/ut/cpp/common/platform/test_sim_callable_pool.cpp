@@ -302,10 +302,7 @@ TEST(SimDeviceTiming, RuntimeSlotsMapToTraceNamesTracksAndParents) {
     EXPECT_STREQ(sched.label, "AICPU_Sched");
     EXPECT_EQ(sched.parent, AicpuPhase::Executor);
     if (std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph") {
-        const auto &calendar = phases.at("calendar");
-        EXPECT_STREQ(calendar.track, "AICPU_Stream");
-        EXPECT_STREQ(calendar.label, "Calendar_Window");
-        EXPECT_EQ(calendar.parent, AicpuPhase::Executor);
+        EXPECT_EQ(phases.size(), 1u);
     } else {
         const auto &build = phases.at("graph_build");
         EXPECT_EQ(build.parent, AicpuPhase::Executor);

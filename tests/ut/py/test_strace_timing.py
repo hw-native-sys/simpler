@@ -740,7 +740,7 @@ def test_tree_never_borrows_missing_device_parent_from_another_invocation():
     assert sched.endswith(" 1.0 us")
 
 
-def test_rounds_table_omits_tmr_only_columns_when_only_host_and_device_exist():
+def test_rounds_table_omits_unmeasured_roles_when_only_host_and_device_exist():
     lines = []
     for inv, host_dur, device_dur in ((1, 100_000, 20_000), (2, 120_000, 24_000)):
         lines.append(
@@ -783,42 +783,101 @@ def test_rounds_table_reports_aicore_wall_separately_from_device_wall():
     assert "Avg Device: 750.0 us [1/1]" in output.getvalue()
 
 
-@pytest.mark.parametrize(
-    ("marker", "fields", "start", "dur", "label", "expected", "absent"),
-    [
-        ("orch", "dt=AICPU_Orchestrator dl=AICPU_Orch", 50_000, 300_000, "AICPU Orch", "Effective: 475.0", "Calendar"),
-        (
-            "calendar",
-            "dt=AICPU_Stream dl=Calendar_Window",
-            30_000,
-            600_000,
-            "Calendar Window",
-            "Calendar: 600.0",
-            "Effective",
-        ),
-    ],
-)
-def test_tree_shows_measured_phases_and_rounds_derive_effective_only_with_orch(
-    marker, fields, start, dur, label, expected, absent
-):
+@pytest.mark.parametrize("host_graph", [False, True], ids=["tmr", "hbg"])
+def test_rounds_and_tree_measure_orch_and_sched_on_their_own_clocks(host_graph):
     wall = "chip.run.runner_run.device_wall"
     records = [
         _record(1, 1, "chip.run", dur=900_000),
         _record(1, 1, wall, "clk=dev di=wall dt=AICPU_Stream dl=AICPU_RunWall", ts=0, dur=750_000),
-        _record(1, 1, wall + "." + marker, f"clk=dev di={marker} dp=wall {fields}", ts=start, dur=dur),
+        _record(1, 1, wall + ".execute", "clk=dev di=exec dp=wall dt=AICPU_Stream dl=AICPU_Execute", ts=0, dur=700_000),
         _record(
-            1, 1, wall + ".sched", "clk=dev di=sched dp=wall dt=AICPU_Scheduler dl=AICPU_Sched", ts=100_000, dur=425_000
+            1, 1, wall + ".sched", "clk=dev di=sched dp=exec dt=AICPU_Scheduler dl=AICPU_Sched", ts=100_000, dur=425_000
         ),
     ]
+    if host_graph:
+        build = _record(1, 1, "chip.run.bind.orch", "part=graph", ts=1_000, dur=250_000)
+        records += [
+            _record(1, 1, "chip.run.bind", ts=200, dur=850_000),
+            _record(1, 1, "chip.run.bind.orch", "part=image", ts=700_000, dur=50_000),
+            build,
+            build,
+            _record(1, 1, "chip.run.bind.host_orch", ts=2_000, dur=90_000),
+            _record(1, 1, "chip.run.bind.graph_pack", ts=95_000, dur=30_000),
+            _record(1, 1, "chip.run.bind.image_stage", ts=800_000, dur=20_000),
+        ]
+    else:
+        records.append(
+            _record(
+                1,
+                1,
+                wall + ".orch",
+                "clk=dev di=orch dp=exec dt=AICPU_Orchestrator dl=AICPU_Orch",
+                ts=50_000,
+                dur=300_000,
+            )
+        )
     buckets = bucket_by_hid(group_invocations(parse_spans(records)))
     tree, rounds = StringIO(), StringIO()
     print_tree(buckets, stream=tree)
     print_rounds_table(buckets, stream=rounds)
-    assert "Effective" not in tree.getvalue()
-    assert label in tree.getvalue() and "AICPU Sched" in tree.getvalue()
+    assert "AICPU Sched" in tree.getvalue()
+    label = "Host Orch" if host_graph else "AICPU Orch"
+    [line] = [line for line in tree.getvalue().splitlines() if label in line]
+    assert line.endswith("300.0 us")
+    if host_graph:
+        assert "      Graph Build" in tree.getvalue() and "      Graph Pack" in tree.getvalue()
+    assert "Avg Orch: 300.0 us" in rounds.getvalue()
     assert "Avg Sched: 425.0 us" in rounds.getvalue()
-    assert f"Avg {expected} us" in rounds.getvalue()
-    assert absent not in rounds.getvalue()
+    for output in (tree, rounds):
+        assert "Effective" not in output.getvalue() and "Calendar" not in output.getvalue()
+
+
+def _retried_prepare_records():
+    identity = "run_id=9 dispatch_id=3 slot_id=0 generation=2 ctx=0x42"
+    return [
+        _record(1, 1, "chip.run", identity + " retry=1", ts=0, dur=200_000),
+        _record(1, 1, "chip.run.bind.orch", "part=graph", ts=1_000, dur=100_000),
+        _record(1, 2, "chip.run", identity + " retry=1", ts=300_000, dur=30_000),
+        _record(1, 2, "chip.run.bind.orch", "part=image", ts=305_000, dur=10_000),
+        _record(2, 1, "chip.run", identity + " retry=1", ts=0, dur=100_000),
+        _record(2, 1, "chip.run.bind.orch", "part=graph", ts=1_000, dur=60_000),
+        _record(1, 3, "chip.run", identity, ts=900_000, dur=400_000),
+        _record(1, 3, "chip.run.bind.orch", "part=image", ts=950_000, dur=25_000),
+    ]
+
+
+def test_retried_prepare_contributes_work_to_the_resumed_run_only():
+    records = _retried_prepare_records()
+    buckets = bucket_by_hid(group_invocations(parse_spans(records)))
+    output = StringIO()
+    print_rounds_table(buckets, stream=output)
+    assert "Avg Orch: 135.0 us" in output.getvalue()
+    assert "(1 rounds)" in output.getvalue()
+
+
+@pytest.mark.parametrize("missing", ["graph", "final_image"])
+def test_incomplete_host_orch_is_excluded_from_all_aggregates(missing, capsys):
+    records = _retried_prepare_records()
+    marker = "inv=1 " if missing == "graph" else "inv=3 "
+    records = [r for r in records if not ("pid=1 " in r and marker in r and "name=chip.run.bind.orch " in r)]
+    records.extend(
+        [
+            _record(1, 4, "chip.run", ts=2_000_000, dur=600_000),
+            _record(1, 4, "chip.run.bind.orch", "part=graph", ts=2_001_000, dur=200_000),
+            _record(1, 4, "chip.run.bind.orch", "part=image", ts=2_400_000, dur=50_000),
+        ]
+    )
+    buckets = bucket_by_hid(group_invocations(parse_spans(records)))
+    rounds, tree, tpot = StringIO(), StringIO(), StringIO()
+    print_rounds_table(buckets, stream=rounds)
+    assert "incomplete Host Orch" in capsys.readouterr().err
+    assert rounds.getvalue().splitlines()[2].split() == ["0", "400.0", "-"]
+    assert "Avg Host: 500.0 us  |  Avg Orch: 250.0 us" in rounds.getvalue()
+    print_tree(buckets, stream=tree)
+    [orch] = [line for line in tree.getvalue().splitlines() if "Host Orch" in line]
+    assert orch.endswith("250.0 us")
+    print_tpot_table(buckets, stream=tpot)
+    assert "chip.run.bind.orch: mean=250.0us (n=1)" in tpot.getvalue()
 
 
 def _run_records(
@@ -862,6 +921,47 @@ def test_native_overlap_reads_identity_from_the_invocation_root():
 
     assert len(checks) == 1
     assert (checks[0].predecessor.sequence, checks[0].successor.sequence) == (1, 2)
+
+
+@pytest.mark.parametrize("first_bind", [(140, 20), (60, 20), None], ids=["overlap", "wait_only", "refused"])
+def test_native_overlap_uses_separate_bind_intervals_across_retries(first_bind):
+    lines = _run_records(generation=1, prepare=(50, 20), device=(100, 100), release=200)
+    identity = "run_id=0 dispatch_id=0 slot_id=0 generation=2 ctx=0x42"
+    lines += [
+        _record(7, 0, "chip.direct_submit", "slot_id=0 generation=2 ctx=0x42", ts=54, dur=0),
+        _record(7, 2, "chip.run", identity + " retry=1", ts=55, dur=110),
+    ]
+    if first_bind:
+        lines.append(_record(7, 2, "chip.run.bind", ts=first_bind[0], dur=first_bind[1]))
+    final = _run_records(generation=2, inv=3, prepare=(210, 20), device=(240, 100), release=340)
+    lines.extend(final[1:])  # A retry reuses the original direct submission.
+    if first_bind == (140, 20):
+        assert len(assert_native_overlap(parse_spans(lines))) == 1
+        with pytest.raises(NativeOverlapError, match="not fully hidden"):
+            assert_native_overlap(parse_spans(lines), require_hidden=True)
+    else:
+        with pytest.raises(NativeOverlapError, match="did not overlap"):
+            assert_native_overlap(parse_spans(lines))
+
+
+def test_native_overlap_rejects_two_executions_with_the_same_identity():
+    lines = _run_records(generation=1, dispatch_id=1, prepare=(50, 20), device=(100, 100), release=200)
+    lines += _run_records(generation=1, dispatch_id=1, inv=2, prepare=(150, 30), device=(240, 100), release=340)
+    with pytest.raises(NativeOverlapError, match="duplicate identity"):
+        assert_native_overlap(parse_spans(lines))
+
+
+def test_native_overlap_requires_bind_on_the_final_attempt():
+    lines = _run_records(generation=1, dispatch_id=1, prepare=(50, 20), device=(100, 100), release=200)
+    identity = "run_id=0 dispatch_id=2 slot_id=0 generation=2 ctx=0x42"
+    lines += [
+        _record(7, 2, "chip.run", identity + " retry=1", ts=130, dur=30),
+        _record(7, 2, "chip.run.bind", ts=135, dur=10),
+    ]
+    final = _run_records(generation=2, dispatch_id=2, inv=3, prepare=(180, 10), device=(240, 100), release=340)
+    lines.extend(line for line in final if "name=chip.run.bind " not in line)
+    with pytest.raises(NativeOverlapError, match="missing span.*chip.run.bind"):
+        assert_native_overlap(parse_spans(lines))
 
 
 def test_thread_scopes_do_not_shadow_the_host_call():

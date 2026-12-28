@@ -30,11 +30,10 @@ task-submit --device auto --device-num 1 --timeout 3600 --max-time 3600 \
     ./tools/benchmark_rounds.sh -p a2a3 -d \$TASK_DEVICE -n 20 -r host_build_graph"
 ```
 
-`strace_timing --rounds-table` reports Host and Device. TMR also reports
-Orch and Sched and derives Effective when both windows are valid in the
-same round. HBG reports Sched on A2/A3 or Calendar on A5/A6. AICore appears
-when measured. See [device phases](../docs/dfx/device-phases.md#scheduler-window)
-for the timing boundaries.
+`strace_timing --rounds-table` reports Host, Device, Orch, Sched and AICore
+when measured. TMR records Orch on the AICPU. HBG sums Host graph construction
+and image preparation, excluding resource waits and H2D. Both runtimes measure
+[Sched on the AICPU](../docs/dfx/device-phases.md#scheduler-window).
 
 The four architecture/runtime corpus lists at the top of the script independently
 control a2a3 + TMR, a2a3 + HBG, a5 + TMR, and a5 + HBG. Every corpus includes

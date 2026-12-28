@@ -14,13 +14,13 @@ from collections import defaultdict
 from typing import Any
 
 from .host_correlation import step_run_label
-from .strace_timing import external_producer, node_span_leaf
+from .strace_timing import HOST_ORCH_LABELS, external_producer, node_span_leaf
 
 PHASE_LABELS = {
     "args": "Arguments",
     "arena_build": "Arena Build",
     "runtime_init": "Runtime Setup",
-    "host_orch": "Host Orch",
+    "host_orch": "Graph Build",
     "alloc_tensors": "Allocate Tensors",
     "submit_task": "Submit Task",
     "submit_admit": "Admit Graph",
@@ -54,6 +54,7 @@ LOG_LABELS = {
     "node.dispatch": "Dispatch",
     "node.frame_submit": "Publish Frame",
     "node.activate": "Activate",
+    **HOST_ORCH_LABELS,
     "chip.run": "Host call",
     "chip.run.runner_run": "Host runner",
     "chip.run.bind": "Native Prepare",
@@ -190,6 +191,8 @@ def _present(event, role, resident_runs):
         if node_span_leaf(name) == "register_dependencies" and "state" in args:
             label = f"Register Dependencies {args['state']}"
         prefix = f"run{args['run_id']} " if args.get("run_id") is not None else ""
+        if args.get("run_id") == 0 and args.get("host_invocation") and name.startswith("chip.run."):
+            prefix = f"inv{args['host_invocation']} "
         if not prefix:
             step = args.get("step_id") if args.get("step_id") is not None else args.get("step")
             prefix = f"step{step} " if step is not None else ""

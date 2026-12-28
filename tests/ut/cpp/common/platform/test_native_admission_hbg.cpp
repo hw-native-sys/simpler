@@ -25,6 +25,7 @@
 #include "aicpu/runtime_launch_view.h"
 #include "host/platform_compile_info.h"
 #include "fixture.h"
+#include "host_log.h"
 #include "kernel_platform_ops.h"
 #include "host/raii_scope_guard.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
@@ -604,6 +605,28 @@ TEST_F(NativeAdmissionTest, AnotherThreadCanPrepareADifferentContextWhileTheCall
     EXPECT_EQ(other_runner.workspace_live_consumers(), 0u);
 }
 
+static int trace_refused_prepare(Attempt &attempt, bool retry) {
+    using simpler::log::LogLevel;
+    auto &logger = HostLogger::get_instance();
+    const auto previous = static_cast<LogLevel>(logger.level());
+    auto restore = RAIIScopeGuard([&] {
+        logger.set_level(previous, true);
+    });
+    logger.set_level(LogLevel::TIMING, true);
+    testing::internal::CaptureStderr();
+    const int rc = attempt.prepare();
+    EXPECT_TRUE(logger.flush());
+    const auto records = testing::internal::GetCapturedStderr();
+    const auto root = records.find(" name=chip.run ");
+    EXPECT_NE(root, std::string::npos) << records;
+    if (root != std::string::npos) {
+        const auto line = records.substr(root, records.find('\n', root) - root);
+        EXPECT_NE(line.find(" dispatch_id=" + std::to_string(attempt.descriptor.dispatch_id)), std::string::npos);
+        EXPECT_EQ(line.find(" retry=1") != std::string::npos, retry) << line;
+    }
+    return rc;
+}
+
 TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactlyOnce) {
     Runner runner;
     ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
@@ -611,7 +634,7 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactl
     refuse_after_callback = true;
     Attempt candidate(runner, 1, 20);
     diagnostics(candidate);
-    ASSERT_EQ(candidate.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    ASSERT_EQ(trace_refused_prepare(candidate, true), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     ASSERT_EQ(callbacks, 1);
     ASSERT_TRUE(candidate.empty());
     const auto records_before = runner.phases(1).total_records();
@@ -675,7 +698,7 @@ TEST_F(NativeAdmissionTest, UrmaAcquireRefusalsUseHostPrepareCodesAndReleaseCarr
         refused.args.tensor(0).address_space = AddressSpace::DEVICE;
         refused.args.tensor(0).transfer = TensorTransfer::NONE;
         refused.args.add_scalar(uint64_t{0x10000});
-        EXPECT_EQ(refused.prepare(), c.prepare_rc);
+        EXPECT_EQ(trace_refused_prepare(refused, c.prepare_rc == PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE), c.prepare_rc);
         EXPECT_EQ(probe.calls, 1);
         EXPECT_TRUE(refused.consume_release());
 

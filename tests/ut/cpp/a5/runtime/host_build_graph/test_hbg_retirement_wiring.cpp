@@ -134,12 +134,12 @@ int32_t platform_retire_aicore_group(
 
 int32_t platform_retire_calendar_handshake_group(
     const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
-    bool *released, AicoreHandshakeRetirePollFn poll_fn, void *, uint64_t *last_ack_cycle
+    bool *released, AicoreHandshakeRetirePollFn poll_fn, void *, uint64_t *poll_end_cycle
 ) {
     const bool retry_acked = released == nullptr && retry_ack_cycle != 0;
     const int32_t rc = retry_acked ? 0 : handshake_retirement_result;
     if (retry_acked) phase_clock = retry_ack_cycle;
-    if (rc == 0 && count != 0 && last_ack_cycle != nullptr) *last_ack_cycle = get_sys_cnt_aicpu();
+    if (poll_end_cycle != nullptr) *poll_end_cycle = rc == 0 && count != 0 ? get_sys_cnt_aicpu() : 0;
     HandshakeRetireCall call;
     call.expected_exit_signal = expected_exit_signal;
     call.deadline = deadline;
@@ -422,7 +422,7 @@ TEST_F(HbgRetirementWiring, CoreSwimlaneUsesReportedPhysicalIdsBeforeStartAndSna
     EXPECT_EQ(core_swimlane_snapshots, 1);
 }
 
-TEST_F(HbgRetirementWiring, CalendarWindowSpansStartThroughTheLastRetirementAck) {
+TEST_F(HbgRetirementWiring, LifecycleDoesNotTimeSupervisedRetirementAsScheduling) {
     constexpr int32_t kPartitions = 2;
     DevicePhaseBufferStorage<kPartitions> buffer{};
     reset_device_phase_buffer(&buffer, kPartitions);
@@ -445,24 +445,13 @@ TEST_F(HbgRetirementWiring, CalendarWindowSpansStartThroughTheLastRetirementAck)
     phase_base = reinterpret_cast<uint64_t>(&buffer);
     phase_clock = 100;
     lifecycle.publish_lifecycle_start();
-    // The partition with the earlier ACK finishes its release last.
-    phase_clock = 140;
-    release_cycle = 210;
     ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
-    phase_clock = 190;
-    release_cycle = 200;
     ASSERT_EQ(lifecycle.finish_shutdown_partition(1, runtime.get()), 0);
-
-    uint64_t starts[NUM_AICPU_PHASES]{}, spans[NUM_AICPU_PHASES]{};
-    reduce_aicpu_phase_windows(buffer.phases, kPartitions, starts, spans);
-    constexpr auto calendar = static_cast<int>(device_phase::Calendar);
-    EXPECT_EQ(starts[calendar], kPhaseUnset);
-    phase_clock = 220;
     ASSERT_TRUE(lifecycle.settle_run_diagnostics(runtime.get(), true));
-    reduce_aicpu_phase_windows(buffer.phases, kPartitions, starts, spans);
-    EXPECT_EQ(starts[calendar], 100u);
-    EXPECT_EQ(spans[calendar], 90u);
-    EXPECT_EQ(phase_clock_reads, 3);
+    constexpr auto sched = static_cast<int>(device_phase::Sched);
+    EXPECT_EQ(buffer.phases[sched].start_cycle, kPhaseUnset);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + sched].start_cycle, kPhaseUnset);
+    EXPECT_EQ(phase_clock_reads, 0);
 }
 
 TEST_F(HbgRetirementWiring, MissingReportsLeaveRetirementUnknownWithoutOpeningAWindow) {
@@ -767,7 +756,11 @@ TEST_F(HbgRetirementWiring, RetainsPacketForOnlyUnacknowledgedReadersAfterStart)
     release_cycle = 210;
     handshake_retirement_result = -1;
     handshake_released_despite_failure = &runtime->get_workers()[1].retired_lifecycle;
-    EXPECT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), -1);
+    uint64_t poll_end = 0;
+    auto monitor = [](void *, size_t, uint64_t deadline) {
+        return deadline;
+    };
+    EXPECT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get(), monitor, nullptr, &poll_end), -1);
     EXPECT_EQ(AicoreLifecycleTestPeer::retired_cores(lifecycle), 3);
     ASSERT_EQ(handshake_retire_calls.size(), 2U);
     EXPECT_EQ(
@@ -781,9 +774,8 @@ TEST_F(HbgRetirementWiring, RetainsPacketForOnlyUnacknowledgedReadersAfterStart)
 
     phase_clock = 220;
     ASSERT_TRUE(lifecycle.settle_run_diagnostics(runtime.get(), /*graph_completed=*/false));
-    const auto &calendar = buffer.phases[static_cast<int>(device_phase::Calendar)];
-    EXPECT_EQ(calendar.start_cycle, 100u);
-    EXPECT_EQ(calendar.end_cycle, 190u);
+    EXPECT_EQ(poll_end, 140u);
+    EXPECT_EQ(phase_clock_reads, 1);
 }
 
 TEST_F(HbgRetirementWiring, UsesHandshakeRetirementInCalendarModeAndIsolatesSilentCores) {
