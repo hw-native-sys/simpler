@@ -70,12 +70,12 @@ class Deployment:
     next_global_offset: int
     frames: dict
     arenas: dict
-    selection: dict
     cache_sources: dict
     pool_upload: PoolUpload | None
     candidate_publication: object
     fixed_regions: tuple
     fixed_writes: tuple
+    frame_writes: tuple
     candidate_inputs: object
     images: tuple
     page_operands: tuple = ()
@@ -114,9 +114,13 @@ class Deployment:
                 raise ValueError("Scan candidate source changed before submission")
         if self.signature != self._signature():
             raise ValueError("Scan changed its physical task operands")
-        storage.preflight(self.batch.worker, self.fixed_writes, permit=permit)
+        storage.preflight(self.batch.worker, self.writable_writes(), permit=permit)
         if permit is not None:
             permit.expect(self.fixed_writes)
+
+    def writable_writes(self):
+        frame_writes = set(self.frame_writes)
+        return tuple(region for region in self.fixed_writes if region not in frame_writes)
 
 
 @dataclass(frozen=True)
@@ -463,7 +467,7 @@ def _panel(frame, table):
             frame.tail = rows % 128
 
 
-def _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers):
+def _token_sites(plan, t, fragments, cache_sites):
     slots = plan.slots[t]
     if plan.projection is not None:
         layout = plan.projection.layout
@@ -492,9 +496,7 @@ def _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers):
             cache_sites,
             pinned=plan.inputs.get("observe_scores")
             or plan.inputs.get("scope_owners") is not None
-            or (plan.context is None and receivers is None),
-            receivers=receivers,
-            fixed_receivers=fixed_receivers,
+            or plan.context is None,
         )
     return sites, merge
 
@@ -521,14 +523,26 @@ def _plan_headers(plan, frame, receiver):
         frame.reserve("header", 4 * (1 + frame.count), 4)
 
 
-def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
+def _copy_targets(sites, receivers):
+    # Reuse the consumer itself for local gathers. Independently remapped
+    # receivers can be on the other query's cores of the same Device.
+    targets = {site: key for site, key in receivers.items() if site in sites}
+    available = (site for site in sites if site not in receivers)
+    for site, key in receivers.items():
+        if site not in sites:
+            targets[next(available)] = key
+    return targets
+
+
+def _plan_token(plan, t, cache_sites, fa_sites):
     inputs = plan.inputs
     v = (inputs["start"] + t + 1) // inputs["ratio"]
     slots = plan.slots[t]
     fragments = L.partition(v, rescan=plan.rescan)
     observe = bool(inputs.get("observe_scores"))
     blocks = inputs["ratio"] == 1 and not plan.rescan
-    sites, merge = _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers)
+    sites, merge = _token_sites(plan, t, fragments, cache_sites)
+    copies = _copy_targets(sites, {site: key for site, key in fa_sites.items() if key[0] == t})
     root = slots[0]
     total = min(v, L.STRIPES * (SELECTION - 1)) if plan.rescan else sum(f.take for f in fragments)
     block_total = (v + 7) // 8 if blocks else 0
@@ -553,7 +567,7 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
             | L.LOCAL_CACHE * (x in cache_sites)
             | L.OBSERVE * observe
             | L.CANDIDATES * blocks
-            | L.FA_REPLICA * (plan.c1 and 0 < receiver < 10)
+            | L.FA_REPLICA * ((0 < receiver < 10) if plan.c1 else x in copies)
             | L.POOL_REPLICA * (bool(plan.pool) and receiver != 0)
         )
         pages = (
@@ -573,10 +587,13 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
             pages.stop - pages.start if f.rows else 0,
             rows,
             f.end - f.first if blocks else 0,
+            selection_copy=copies.get(x),
         )
-        full = flags & (L.ACTIVE | L.MERGE | L.ROOT | L.C1 | L.OBSERVE)
+        full = flags & (L.ACTIVE | L.MERGE | L.ROOT | L.C1 | L.OBSERVE | L.FA_REPLICA)
         frame.reserve("meta", 128 if full else 16, 8)
         _plan_headers(plan, frame, receiver)
+        if x in fa_sites:
+            frame.reserve("fa_output", 4 * SELECTION, 4)
         if f.rows:
             frame.reserve("cache", 80, 8)
         score_rows = score_count if observe else f.rows
@@ -591,7 +608,10 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
             _panel(frame, plan.split_table)
         if x == merge:
             frame.reserve("summaries", 40 * summaries, 8)
-            frame.reserve("return", 40 * (root != merge), 8)
+        # The C2 return directory carries the existing terminal target, if
+        # present, followed by the ordered destination/source pair for FA.
+        frame.reserve("return", 40 * (x == merge and root != merge) + 80 * (x in copies), 8)
+        if x == merge:
             frame.reserve("compact_ids", 4 * (total + block_total), 4)
             frame.reserve("compact_scores", 2 * (total + block_total), 2)
             if f.rows:
@@ -626,17 +646,22 @@ def _frame_outputs(plan, frame, arena):
         locate(plan.candidates, LI_GROUPS[token][0], "candidate_out")
 
 
-def _reserve_outputs(batch, plan):
-    regions, writes = [], []
+def _reserve_outputs(batch, plan, frame_outputs):
+    regions, writes, frame_writes = [], [], []
+    frame_endpoints = {id(plan.selection_fa[key]) for key in frame_outputs}
     for name, e, live in plan.fixed_outputs():
-        regions.append(storage.region(name, e.address, e.nbytes))
-        writes.append(storage.region(name, e.address, live))
+        region = storage.region(name, e.address, e.nbytes)
+        write = storage.region(name, e.address, live)
+        regions.append(region)
+        writes.append(write)
+        if name == "selection_fa" and id(e) in frame_endpoints:
+            frame_writes.append(write)
         batch.indirect_input(_operand(batch, e, write=True))
         batch.output(_operand(batch, e.slice(0, live), write=True))
         if live < e.nbytes:
             tail = _operand(batch, e.slice(live, e.nbytes - live), write=True)
             batch.input(tail, data=b"\xff" * tail.nbytes)
-    return tuple(regions), tuple(writes)
+    return tuple(regions), tuple(writes), tuple(frame_writes)
 
 
 def _allocate(plan, cleanup, site, n):
@@ -729,7 +754,7 @@ def _initialize(batch, frame, arena, stride, immutable):
     meta = np.asarray(frame.words(stride), "<u4")
     batch.input(stable(0, meta.nbytes), data=meta.tobytes())
     for name, (start, n) in frame.slots.items():
-        if name in ("meta", "cache", "summaries", "return", "selection_out", "candidate_out"):
+        if name in ("meta", "cache", "summaries", "return", "selection_out", "candidate_out", "fa_output"):
             continue
         if name in ("ids", "values") and frame.flags & L.MERGE:
             continue
@@ -782,8 +807,7 @@ def _remote_packets(batch, t, token, merger, arenas):
     return packets
 
 
-def _directories(batch, plan, frames, arenas, views, addresses, immutable):
-    selection = {}
+def _directories(batch, plan, frames, arenas, views, addresses, immutable, selection_fa):
     actual = {}
     replicas = {(v.child, v.core): rank for rank, v in views["split_k"].items()}
     placement = plan.inputs.get("core_ids")
@@ -807,10 +831,7 @@ def _directories(batch, plan, frames, arenas, views, addresses, immutable):
                 )
         addresses["selected_positions"][group[0]] = header
         live = 4 * (token[0].count + 1)
-        selection[t] = {token[0].root: _operand(batch, header.slice(0, live), write=True)}
-        if root != merger:
-            src = arenas[t, merger].slice(token[merger].offset("header"), live)
-            selection[t][token[0].merge] = _operand(batch, src, write=True)
+        root_header = _operand(batch, header.slice(0, live), write=True)
         for x in token:
             s = x.stripe
             a = arenas[t, s]
@@ -831,13 +852,17 @@ def _directories(batch, plan, frames, arenas, views, addresses, immutable):
             if "summaries" in x.slots:
                 table("summaries", _remote_packets(batch, t, token, merger, arenas))
             if "return" in x.slots:
-                table("return", [selection[t][x.root]])
+                targets = [root_header] if s == merger and root != merger else []
+                if x.selection_copy is not None:
+                    target = selection_fa[x.selection_copy].slice(0, live)
+                    targets.extend((_operand(batch, target, write=True), root_header))
+                table("return", targets)
             receiver = plan.slots[t].index(x.site)
             if plan.c1 and receiver < 10:
                 local = plan.selection_fa[t, receiver // 5, receiver % 5]
                 out = [_operand(batch, local.slice(0, live), write=True)]
                 if receiver:
-                    out.append(selection[t][x.root])
+                    out.append(root_header)
                 table("header", out)
             if plan.c1 and "block" in x.slots:
                 size = L.header_bytes(x.visible, blocks=True)
@@ -845,7 +870,7 @@ def _directories(batch, plan, frames, arenas, views, addresses, immutable):
                 if receiver:
                     out.insert(0, _operand(batch, plan.pool[group[receiver]].slice(0, size), write=True))
                 table("block", out)
-    return selection, actual
+    return actual
 
 
 def _collect_outputs(plan, outputs, addresses, frames, arenas):
@@ -925,7 +950,22 @@ def _prepare_frame(batch, plan, frame, owner, cleanup, local_pages, addresses, i
     return arena, inputs
 
 
-def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_receivers=False):
+def _fa_sites(plan):
+    if plan.c1:
+        return {}
+    sites = {}
+    for token, slots in plan.slots.items():
+        destination = slots[:10]
+        if plan.projection is not None:
+            panel, local = divmod(token, 2)
+            cores = plan.projection.layout.receivers[panel][10 * local : 10 * (local + 1)]
+            destination = tuple((0, core) for core in cores)
+        for lane, site in enumerate(destination):
+            sites[site] = token, lane // 5, lane % 5
+    return sites
+
+
+def prepare(batch, plan: ScanPlan, *, global_offset=0):
     """Bind every argument and future output in the caller's initialization transaction."""
     if batch.worker is not plan.worker:
         raise ValueError("Scan plan belongs to another Worker")
@@ -956,27 +996,38 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         # The cache writer publishes the images after successful initialization
         # and owns them through the terminal wait, including any replay.
         images = ()
-    if plan.c1:
-        outputs["selection_fa"] = plan.selection_fa
-        if plan.pool:
-            outputs["cand_pool"] = plan.pool
+    if plan.pool:
+        outputs["cand_pool"] = plan.pool
     addresses = {key: {} for key in ("selected_positions", "candidate_blocks", "scan_weights", "scan_scores")}
     frames, arenas, fields = {}, {}, {}
     immutable = []
+    frame_outputs = set()
     cache_sites = {(v.child, v.core) for v in views["split_k"].values()}
-    for t in range(8):
-        receiver = None if receivers is None else receivers[t]
-        for x in _plan_token(plan, t, cache_sites, receivers=receiver, fixed_receivers=fixed_receivers):
-            key = t, x.stripe
-            owner = terminals if x.flags & L.ROOT and not plan.c1 else cleanup
-            a, fields[key] = _prepare_frame(batch, plan, x, owner, cleanup, local_pages, addresses, immutable)
-            frames[key], arenas[key] = x, a
-            if x.flags & L.OBSERVE:
-                start, n = x.slots["scores"]
-                addresses["scan_scores"][LI_GROUPS[t][x.stripe]] = a.slice(start, n)
-    fixed_regions, fixed_writes = _reserve_outputs(batch, plan)
+    fa_sites = _fa_sites(plan)
+    selection_fa = plan.selection_fa if plan.c1 else {}
+    outputs["selection_fa"] = selection_fa
+    planned = [x for t in range(8) for x in _plan_token(plan, t, cache_sites, fa_sites)]
+    frame_sites = {x.site for x in planned}
+    for site, fa in fa_sites.items():
+        if site not in frame_sites:
+            selection_fa[fa] = _allocate(plan, cleanup, site, 4 * SELECTION)
+    for x in planned:
+        key = x.token, x.stripe
+        owner = terminals if x.flags & L.ROOT and not plan.c1 else cleanup
+        a, fields[key] = _prepare_frame(batch, plan, x, owner, cleanup, local_pages, addresses, immutable)
+        frames[key], arenas[key] = x, a
+        if "fa_output" in x.slots:
+            ep = a.slice(*x.slots["fa_output"])
+            fa = fa_sites[x.site]
+            selection_fa[fa] = ep
+            frame_outputs.add(fa)
+        if x.flags & L.OBSERVE:
+            start, n = x.slots["scores"]
+            addresses["scan_scores"][LI_GROUPS[x.token][x.stripe]] = a.slice(start, n)
+    plan.selection_fa = selection_fa
+    fixed_regions, fixed_writes, frame_writes = _reserve_outputs(batch, plan, frame_outputs)
     tails = storage.stable_parts(fixed_regions, fixed_writes)
-    selection, actual = _directories(batch, plan, frames, arenas, views, addresses, immutable)
+    actual = _directories(batch, plan, frames, arenas, views, addresses, immutable, selection_fa)
     # Keep static fields separate from runtime writes, including on in-graph cache paths.
     static = [storage.region("Scan input", v.address, v.nbytes) for v in immutable]
     images = (*images, storage.Image(batch.worker, (*static, *tails), batch=batch))
@@ -993,12 +1044,12 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         global_offset,
         frames,
         arenas,
-        selection,
         actual,
         upload,
         publication,
         fixed_regions,
         fixed_writes,
+        frame_writes,
         plan.inputs if publication is not None else None,
         tuple((image, image.revision) for image in images),
         tuple(cache_operand(batch, pages, rank) for pages, rank in local_pages.values())

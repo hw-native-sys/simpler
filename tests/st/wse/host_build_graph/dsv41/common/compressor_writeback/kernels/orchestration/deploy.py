@@ -129,6 +129,9 @@ def _prepare_scan(batch, inputs, scope, cache):
         batch, inputs["query"], fused_q=True, device_ids=devices, scope_owners=scope, group_ids=(3, 4)
     )
     slots = tuple(tuple((0, physical_core_id(scope[owner])) for owner in group) for group in LI_GROUPS)
+    receivers = tuple(
+        tuple(core for token in range(2 * panel, 2 * panel + 2) for _, core in slots[token][:10]) for panel in range(4)
+    )
     rows = tuple(tuple(f.rows for f in partition((start + t + 1) // 2)) for t in range(8))
     layout = SimpleNamespace(
         start=start,
@@ -137,6 +140,7 @@ def _prepare_scan(batch, inputs, scope, cache):
         rows=rows,
         merges=tuple(row[0] for row in slots),
         cache_sites=frozenset(cache.index["split_k"]["owner_placement"].values()),
+        receivers=receivers,
     )
 
     def active(views):

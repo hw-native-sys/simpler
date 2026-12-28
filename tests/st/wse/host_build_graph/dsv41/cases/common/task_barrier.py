@@ -201,7 +201,7 @@ def _layer_groups(binding, orders):
     attention = stages["attention"]
     for token in range(8):
         flags = scan.frames[token, 0].flags
-        rounds = 2 * bool(flags & scan_layout.GATHER) + 2 * bool(flags & scan_layout.RETURN)
+        rounds = 2 + 2 * bool(flags & scan_layout.GATHER) + 2 * bool(flags & scan_layout.RETURN)
         add(138, 8 + token, rounds, orders[138][15 * token : 15 * (token + 1)])
         roles = attention["plans"].roles[token // 2]
         paired = [orders[134][token * 10 + lane] for lane in range(10) if roles & (1 << (10 * (token % 2) + lane))]

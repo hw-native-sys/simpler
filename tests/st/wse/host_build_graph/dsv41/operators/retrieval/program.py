@@ -109,7 +109,7 @@ def _launch_direct(scan, handle, config):
         handle,
         scan.root_args[0],
         config,
-        before_submit=lambda: storage.begin_writes(scan.batch.worker, scan.fixed_writes),
+        before_submit=lambda: storage.begin_writes(scan.batch.worker, scan.writable_writes()),
     )
 
 

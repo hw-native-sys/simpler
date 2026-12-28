@@ -117,10 +117,6 @@ def partition(visible, *, rescan=False):
     return tuple(Stripe(a, b, min(visible, 8 * b) - 8 * a) for a, b in zip(starts[:-1], starts[1:], strict=True))
 
 
-def lane_count(n, lane):
-    return min(128, max(0, n - 128 * (lane - 1)))
-
-
 def _candidate_rows(visible, stripe, header):
     # This Host header has already been validated. The device still partitions its own live copy.
     n = int(header[0])
@@ -194,26 +190,14 @@ def full_sites(slots, fragments, cache_sites):
     return min(choices)[2]
 
 
-def choose_sites(slots, fragments, cache_sites, *, pinned, receivers=None, fixed_receivers=False):
-    """Minimize combined split-cache, ID, merge and terminal-return payloads."""
+def choose_sites(slots, fragments, cache_sites, *, pinned):
+    """Minimize split-cache, merge and terminal-return payloads."""
     root = slots[0]
     counts = tuple(f.rows for f in fragments)
     n = min(512, sum(counts))
-    widths = tuple(lane_count(n, lane) for lane in range(1, 5))
     options = []
     for merge in slots:
-        sources = {merge, root}
         link = (merge != root) * (4 + 4 * n)
-        if receivers is not None:
-            if fixed_receivers:
-                saved = sum(
-                    width
-                    for lane, width in enumerate(widths, 1)
-                    if sources.intersection((receivers[lane], receivers[lane + 5]))
-                )
-            else:
-                saved = sum(widths[: len(sources.intersection(receivers))])
-            link += 4 * (n - saved)
         assignments = (
             (slots,) if pinned else (_assign(slots, counts, cache_sites, merge, stripe) for stripe in range(STRIPES))
         )
@@ -243,6 +227,7 @@ class Frame:
     page_count: int
     cache_rows: int
     block_capacity: int
+    selection_copy: tuple | None = None
     slots: dict = field(default_factory=dict)
     length: int = 0
     capacity: int = 0
@@ -279,7 +264,7 @@ class Frame:
             self.slots["scratch"] = pos, size
 
     def words(self, stride):
-        if self.length == 16:
+        if self.slots["meta"][1] == 16:
             return self.token, self.stripe, self.flags, self.visible
         off = self.offset
         f = self.fragment

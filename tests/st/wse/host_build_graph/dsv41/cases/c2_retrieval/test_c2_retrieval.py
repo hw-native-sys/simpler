@@ -20,7 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_retrieval,
     verify_scan_sources,
 )
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, LI_GROUPS, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
 
@@ -51,6 +51,15 @@ def test_c2_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monke
                 program.prepare(worker, dict(inputs, start=131064), mode=RetrievalMode.C2)
         scan = program.prepare(worker, inputs, mode=RetrievalMode.C2)
         try:
+            assert len(scan.outputs["selection_fa"]) == 80
+            expected_cores = tuple(physical_core_id(owner, inputs.get("core_ids")) for owner in range(CORES))
+            for (token, half, lane), endpoint in scan.outputs["selection_fa"].items():
+                owner = LI_GROUPS[token][5 * half + lane]
+                assert (endpoint.child, endpoint.core, endpoint.device_id) == (
+                    0,
+                    expected_cores[owner],
+                    scan.device_ids[0],
+                )
             handle = worker.register(program.build_program(scan, tmp_path / "build"))
             previous = None
             with patch.object(worker, "copy_to", side_effect=AssertionError("Scan replay uploaded SRAM")):
