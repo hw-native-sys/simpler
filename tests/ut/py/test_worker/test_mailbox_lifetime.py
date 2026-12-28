@@ -8,15 +8,71 @@
 # -----------------------------------------------------------------------------------------------------------
 """Native mailbox and control payload lifetimes across Worker processes."""
 
+import ctypes
+import mmap
 import subprocess
 import sys
 import textwrap
 from multiprocessing.shared_memory import SharedMemory
+from types import SimpleNamespace
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import Worker, WorkerSpec
 from simpler.worker import _OFF_SHUTDOWN, _mailbox_addr, _mailbox_extent, _mailbox_load_i32, _Worker, mailbox_size
 from simpler.wse import chip_arg_limits as limits
+
+from ._harness import _FakeChipImpl, install_fake_chip
+
+
+@pytest.fixture
+def forked_chips(monkeypatch):
+    install_fake_chip(monkeypatch)
+    monkeypatch.setattr(worker_mod, "plan_chip_affinity", lambda *_args, **_kwargs: ())
+    bins = SimpleNamespace(host_path="host.so", aicpu_path="aicpu.so", aicore_path="aicore.bin")
+    monkeypatch.setattr(
+        "simpler_setup.runtime_builder.RuntimeBuilder",
+        lambda _platform: SimpleNamespace(get_binaries=lambda _runtime: bins),
+    )
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        platform="a5",
+        runtime="host_build_graph",
+        transport="mailbox",
+        startup_timeout_s=10,
+    ) as worker:
+        yield worker
+
+
+def test_program_input_pool_is_inherited_separately_from_mailbox(monkeypatch, forked_chips):
+    def pin(chip, address, size):
+        assert size == 32 * 1024 * 1024
+        assert address % mmap.PAGESIZE == 0
+        ctypes.c_uint64.from_address(address).value = address
+        return chip._execution_environment[3] == 1
+
+    monkeypatch.setattr(_FakeChipImpl, "_register_program_input_pool", pin)
+    worker = forked_chips
+    worker.init()
+    for shm in worker._chip_shms:
+        assert shm.size == mailbox_size(worker._mailbox_granted_sets)
+    assert set(worker._chip_input_pools) == {1}
+    pool = worker._chip_input_pools[1]
+    assert ctypes.c_uint64.from_buffer_copy(pool).value == ctypes.addressof(ctypes.c_char.from_buffer(pool))
+    worker.close()
+    assert pool.closed
+    assert not worker._chip_input_pools
+
+
+def test_chip_startup_failure_reclaims_program_input_pools(monkeypatch, forked_chips):
+    def fail_pin(_chip, _address, _size):
+        raise RuntimeError("failed to attach input pool")
+
+    monkeypatch.setattr(_FakeChipImpl, "_register_program_input_pool", fail_pin)
+    with pytest.raises(RuntimeError, match="failed to attach input pool"):
+        forked_chips.init()
+    assert not forked_chips._chip_input_pools
+    assert not forked_chips._chip_pids
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a2a3sim", "a5", "a5sim", "a6"])

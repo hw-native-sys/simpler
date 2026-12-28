@@ -59,7 +59,7 @@ class WorkerManager;
 class Scheduler;
 
 // Borrowed only for synchronous graph construction. A task owns its packed
-// bytes in the same shared heap as other scheduler-managed Host allocations.
+// bytes in the worker's H2D mapping or the scheduler-managed Host heap.
 struct ProgramHostInputs {
     std::function<CanonicalIdentity(int32_t)> heap_identity;
     std::function<void(const Tensor &, void *, size_t)> copy;
@@ -435,6 +435,9 @@ public:
 
     GroupTemplatePool &group_pool() { return group_pool_; }
 
+    // Initialization only. The parent and forked chip worker share this mapping.
+    void set_program_input_pool(int32_t worker_id, uint64_t address, size_t bytes, const CanonicalIdentity &identity);
+
     void set_test_hook(std::function<void(OrchestratorTestPoint)> hook) { test_hook_ = std::move(hook); }
 
     // Deterministic observation seam for tests that must issue another submit
@@ -447,6 +450,13 @@ private:
 
     const int32_t level_;
     GroupTemplatePool group_pool_;
+    struct ProgramInputPool {
+        BufferDescriptor descriptor{};
+        uint8_t *base{};
+        std::vector<std::shared_ptr<ProgramInputLease>> active;
+        std::shared_ptr<ProgramInputLease> reserve(size_t bytes);
+    };
+    std::unordered_map<int32_t, ProgramInputPool> input_pools_;
     TensorMap *tensormap_ = nullptr;
     Ring *allocator_ = nullptr;
     Scope *scope_ = nullptr;
@@ -601,7 +611,7 @@ private:
     static uint64_t output_alloc_bytes(const ChipTensor &t);
 
     struct HostSnapshot;
-    HostSnapshot plan_host_snapshot(const Inputs &inputs) const;
+    HostSnapshot plan_host_snapshot(const Inputs &inputs, const std::vector<int32_t> *local_targets);
 
     bool assign_group_lease(RunState &run, TaskSlotState &next, const TaskSlotState &prev, bool device_edge);
 

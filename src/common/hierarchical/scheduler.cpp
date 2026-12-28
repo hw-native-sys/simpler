@@ -180,6 +180,18 @@ void Scheduler::worker_done(WorkerCompletion completion) {
 void Scheduler::finish_member(WorkerCompletion completion) {
     TaskSlotState &s = *cfg_.ring->slot_state(completion.task_slot);
     bool failure_reported = is_failure(completion.outcome);
+    // A failed mailbox frame can precede peer-coordinated CCU teardown.
+    // Preserve each affected source before the Group folds member outcomes.
+    if (!s.input_packs.empty()) {
+        const auto member = static_cast<size_t>(completion.group_index);
+        if (member >= s.input_packs.size()) {
+            for (const auto &lease : s.input_packs)
+                if (lease) lease->quarantined.store(true, std::memory_order_release);
+        } else if (failure_reported || completion.execution_unconfirmed) {
+            const auto &lease = s.input_packs[member];
+            if (lease) lease->quarantined.store(true, std::memory_order_release);
+        }
+    }
     // A consumed slot retains its failure reason for late dependency registration.
     if (failure_reported && completion.error_message.empty()) completion.error_message = "worker task failed";
     if (failure_reported && cfg_.on_task_failed_cb) {
@@ -488,6 +500,10 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
     TaskSlot slot = completion.task_slot;
     TaskSlotState &s = *cfg_.ring->slot_state(slot);
     bool failed = is_failure(completion.outcome);
+
+    // All members have returned. The pool retains quarantined ranges independently
+    // of task references, even if delivery of the result waits for a predecessor.
+    s.input_packs.clear();
 
     // Device FIFO ordering is sufficient to start work. A successful result
     // also needs the retained producer's final status, even after physical END.

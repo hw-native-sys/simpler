@@ -489,6 +489,8 @@ public:
 
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
+    // Attached once during Worker initialization, before accepting runs.
+    void attach_program_input_pool(void *base, size_t bytes, int (*unregister_pool)(void *));
     int allocate_program_input(size_t bytes, size_t alignment, std::shared_ptr<void> &out);
     std::shared_ptr<const void> retain_program_input(const void *src, size_t bytes);
     int stage_launch_metadata(
@@ -3251,6 +3253,9 @@ protected:
     RunResourceSlots<HostTransferStagingSlot> host_transfer_staging_;
     // Admission precedes slot selection. Each pending call leases one distinct block.
     std::vector<std::shared_ptr<AlignedImageStorage>> program_input_storage_;
+    std::shared_ptr<void> program_input_pool_;
+    size_t program_input_pool_bytes_{0};
+    int (*unregister_program_pool_)(void *){nullptr};
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
     CalendarSampleService calendar_samples_;
     std::mutex calendar_feedback_mutex_;

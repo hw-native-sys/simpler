@@ -5142,8 +5142,10 @@ NB_MODULE(_task_interface, m) {
             [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config, uint32_t slot_id,
                uint64_t generation, uint64_t run_id, uint64_t dispatch_id, uint64_t accepted_state_addr,
                int32_t accepted_value, bool activated, nb::bytes owner_instance_id, uint32_t chip_rank,
-               uint32_t capture_index, uint32_t task_slot, uint32_t group_index, uint32_t group_size) {
-                const auto args = chip_args_view(raw_args);
+               uint32_t capture_index, uint32_t task_slot, uint32_t group_index, uint32_t group_size,
+               std::optional<int32_t> input_pack_offset) {
+                auto args = chip_args_view(raw_args);
+                args.input_pack_offset = input_pack_offset;
                 const NativeRunProvenance provenance = make_run_provenance(
                     owner_instance_id, chip_rank, capture_index, task_slot, group_index, group_size
                 );
@@ -5157,7 +5159,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("run_id"), nb::arg("dispatch_id"), nb::arg("accepted_state_addr"), nb::arg("accepted_value"),
             nb::arg("activated"), nb::arg("owner_instance_id") = nb::bytes(""), nb::arg("chip_rank") = 0,
             nb::arg("capture_index") = 0, nb::arg("task_slot") = 0, nb::arg("group_index") = 0,
-            nb::arg("group_size") = 0,
+            nb::arg("group_size") = 0, nb::arg("input_pack_offset") = nb::none(),
             "Submit materialized task args to the chip native-run lane. The provenance arguments name the "
             "submission a diagnostic artifact belongs to; an empty owner_instance_id states none. The nonce is "
             "copied into the POD under the GIL, which the submission itself then releases."
@@ -5418,6 +5420,10 @@ NB_MODULE(_task_interface, m) {
             "Whether non-diagnostic native preparation may overlap one active run in another slot."
         )
         .def_prop_ro("_host_ddr_mapping_supported", &ChipWorker::host_ddr_mapping_supported)
+        .def(
+            "_register_program_input_pool", &ChipWorker::register_program_input_pool,
+            nb::call_guard<nb::gil_scoped_release>()
+        )
         .def("_map_host_ddr", &ChipWorker::map_host_ddr, nb::call_guard<nb::gil_scoped_release>())
         .def("_unmap_host_ddr", &ChipWorker::unmap_host_ddr, nb::call_guard<nb::gil_scoped_release>())
         .def("_quiesce_host_uses", &ChipWorker::quiesce_host_uses, nb::call_guard<nb::gil_scoped_release>())

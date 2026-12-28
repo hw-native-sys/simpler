@@ -404,6 +404,21 @@ struct ChipRunLaneState {
     }
 
     void prepare(const std::shared_ptr<ChipRunState> &run) {
+        if (run->pipeline_leased && run->call->args.input_pack_offset && !run->call->program_inputs()) {
+            // A dispatched run can arrive before its producers finish.
+            // Preparation grants the same Host reads as native bind.
+            const auto begin = STRACE_NOW_NS();
+            worker->capture_program_inputs(run->callable_id, *run->call);
+            if (SIMPLER_HOST_STRACE && unified_log_host_span_enabled()) {
+                char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+                if (simpler::host_trace::format_attributes(
+                        attrs, "run=", run->run_id, " disp=", run->dispatch_id, " copied=", run->call->copied_count,
+                        " prefilled=", run->call->prefilled_count
+                    )) {
+                    STRACE_HOST_SPAN_AT_A("chip.run.capture_program_inputs", begin, STRACE_NOW_NS() - begin, 1, attrs);
+                }
+            }
+        }
         run->native_run = worker->prepare_native_run_on_slot(
             run->callable_id, run->call, run->config, run->lease, run->run_id, run->dispatch_id, run->accepted_state,
             run->accepted_value, run->pipeline_leased, run->provenance,

@@ -540,6 +540,18 @@ private:
 // write_blob; the child decodes with read_blob. There is no separate
 // dispatch carrier struct — the slot itself is the dispatch state.
 
+// A range in a child worker's shared H2D source mapping.
+struct ProgramInputLease {
+    ProgramInputLease(size_t first, size_t limit) :
+        begin(first),
+        end(limit) {}
+
+    const size_t begin;
+    const size_t end;
+    // A failed endpoint may return its frame before native readers have stopped.
+    std::atomic<bool> quarantined{false};
+};
+
 // Filled once in the reserved ring node, then transferred by id. Dispatch
 // borrows these arguments until every published endpoint has drained.
 struct TaskSubmission {
@@ -561,6 +573,8 @@ struct TaskSubmission {
     // Local CHIP templates share one immutable payload. Other submissions
     // carry a single TaskArgs or one explicit TaskArgs per group member.
     std::shared_ptr<PosixShmHolder> group_payload;
+    // Empty or indexed by logical rank, independently of physical worker id.
+    std::vector<std::shared_ptr<ProgramInputLease>> input_packs;
     TaskArgs task_args;
     std::vector<TaskArgs> task_args_list;
     bool is_group_{false};

@@ -748,11 +748,17 @@ write anywhere in the copied byte span, including gaps in a strided view,
 defers the read to dispatch. This applies even to writes with `no_dep=True`.
 Use `add_dep` or another producer edge to order those accesses.
 
-L3 stores a task's ready read-only inputs in one allocation from the
-Worker's shared heap. Ranks that broadcast the same range share its copy.
-Allow space for these inputs alongside any live outputs in each ring.
-Submission fails if the heap is disabled or the allocation exceeds
-`heap_ring_size`. Child dispatch still uses its existing transport.
+Local A5 HBG Program workers reserve 32 MiB of shared memory per chip for
+small H2D inputs. A worker registers that memory once at startup. With a
+ready external input and a free range, L3 packs those inputs once per
+destination chip. L2 completes the pack with any remaining inputs. A pack
+of up to 16 MiB including alignment gaps can use one asynchronous upload.
+
+L3 uses the Worker's shared heap for other ready reads, including Host
+controls and fallback when registration or pool space is unavailable.
+Ranks that broadcast the same range share its heap copy. Allow space for
+these inputs alongside any live outputs in each ring. Submission fails if
+the required heap allocation exceeds `heap_ring_size`.
 
 Wait for completion before changing larger H2D inputs, mapped storage,
 `OUT` or `INOUT` ranges, including aliases of those ranges. An `INOUT`

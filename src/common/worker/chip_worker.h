@@ -414,6 +414,7 @@ public:
     void copy_from(uint64_t dst, uint64_t src, size_t size);
 
     bool host_ddr_mapping_supported() const noexcept;
+    bool register_program_input_pool(uint64_t host, size_t bytes);
     uint64_t map_host_ddr(uint64_t host, uint64_t bytes);
     void unmap_host_ddr(uint64_t host);
     /// Terminally stop admission and prove Host last use without unregistering
@@ -1285,6 +1286,9 @@ private:
     };
     mutable std::mutex host_ddr_mutex_;
     std::unordered_map<uint64_t, HostDdrMapping> host_ddr_mappings_;
+    // The child owns this mapping through runner teardown. It is never a device-visible Host window.
+    void *program_pool_base_{nullptr};
+    size_t program_pool_bytes_{0};
     int (*quiesce_host_uses_fn_)(void *) = nullptr;
     bool host_uses_quiesced_ = false;
     int device_id_ = -1;

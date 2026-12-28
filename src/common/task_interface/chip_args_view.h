@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <optional>
 #include <stdexcept>
 #include "task_args.h"
 
@@ -35,4 +36,7 @@ struct ChipArgsView {
     const ChipTensor *tensors;
     const uint64_t *scalars;
     int32_t nt, ns;
+    // Only local Program mailboxes supply a plan. -1 selects the compact
+    // parent snapshot even if no shared mapping could be allocated.
+    std::optional<int32_t> input_pack_offset;
 };

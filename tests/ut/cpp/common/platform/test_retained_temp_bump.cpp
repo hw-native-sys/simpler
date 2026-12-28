@@ -43,6 +43,7 @@
 #include "common/host_api.h"
 
 #include "utils/host_tensor_transfers.h"
+#include "utils/program_input_layout.h"
 #include "utils/program_tensor_args.h"
 #include "utils/retained_temp_bump.h"
 #include "utils/retained_temp_transfer.h"
@@ -1009,6 +1010,44 @@ TEST(RetainedTempTransferTest, ReusedDirtyStagingBufferStillZeroesAlignmentGaps)
         EXPECT_EQ(pad[p], 0u);
 }
 
+TEST(RetainedTempTransferTest, OutputBudgetCannotSplitPackedProgramInputs) {
+    TransferFixture fx;
+    HostApi api = fx.api();
+    constexpr size_t kChunk = simpler::host_transfer::kCoalesceMaxTensorBytes;
+    uint32_t in = 0, inout = 0;
+    alignas(kAlign) uint32_t snapshot[kAlign / sizeof(uint32_t) + 1]{};
+    snapshot[0] = 7;
+    snapshot[kAlign / sizeof(uint32_t)] = 29;
+    const void *inputs[] = {snapshot, nullptr, nullptr, nullptr, nullptr, snapshot + kAlign / sizeof(uint32_t)};
+    api.set_program_inputs(inputs);
+
+    // Four OUTs fill the entire readback budget before the final INOUT.
+    std::vector<uint8_t> output(kChunk);
+    std::vector<simpler::host_transfer::StagedTempArg> args{{0, &in, nullptr, sizeof(in), true, false}};
+    for (int i = 1; i <= 4; ++i)
+        args.push_back({i, output.data(), nullptr, kChunk, false, true});
+    args.push_back({5, &inout, nullptr, sizeof(inout), true, true});
+
+    RetainedTempBump bump;
+    ASSERT_EQ(bump.begin_status(&api, 4 * kChunk + 2 * kAlign), 0);
+    ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+    ASSERT_EQ(fx.h2d_calls, 1);
+    EXPECT_EQ(fx.h2d_records[0].src, snapshot);
+    EXPECT_EQ(fx.h2d_records[0].bytes, kAlign + sizeof(inout));
+    EXPECT_EQ(*static_cast<uint32_t *>(args.front().dev_ptr), 7u);
+    EXPECT_EQ(*static_cast<uint32_t *>(args.back().dev_ptr), 29u);
+
+    for (int i = 1; i <= 4; ++i)
+        *static_cast<uint8_t *>(args[i].dev_ptr) = static_cast<uint8_t>(i);
+    *static_cast<uint32_t *>(args.back().dev_ptr) = 31;
+    ASSERT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size), 0);
+    EXPECT_EQ(output.front(), 4);  // Aliasing OUTs are still delivered in argument order.
+    EXPECT_EQ(inout, 31u);
+    EXPECT_EQ(fx.d2h_calls, 2);
+    for (const auto &copy : fx.d2h_records)
+        EXPECT_LE(copy.bytes, simpler::host_transfer::kCoalesceMaxSpanBytes);
+}
+
 TEST(RetainedTempTransferTest, SpanCapSplitsCoalescedBatchAndFallsBackDirectForOverflow) {
     TransferFixture fx;
     HostApi api = fx.api();
@@ -1718,6 +1757,35 @@ TEST(ProgramInputSnapshot, CopyErrorStopsBeforeNextSource) {
     EXPECT_EQ(device[1], 0);
 }
 
+TEST(ProgramInputLayout, InputOffsetsAreStableRegardlessOfWhenInoutsAreSeen) {
+    ProgramInputLayout layout;
+    EXPECT_EQ(layout.add(ArgDirection::INOUT, 3), 0u);
+    EXPECT_EQ(layout.add(ArgDirection::IN, 1025), 0u);
+    EXPECT_FALSE(layout.add(ArgDirection::IN, kProgramInputMaxTensorBytes + 1));
+    EXPECT_EQ(layout.add(ArgDirection::IN, 4), 2048u);
+    EXPECT_EQ(layout.add(ArgDirection::INOUT, 5), 1024u);
+    EXPECT_EQ(layout.span(), 5120u);
+    auto cursor = layout.cursor();
+    EXPECT_EQ(cursor.take(ArgDirection::INOUT, 3), 3072u);
+    EXPECT_EQ(cursor.take(ArgDirection::IN, 1025), 0u);
+    EXPECT_EQ(cursor.take(ArgDirection::IN, 4), 2048u);
+    EXPECT_EQ(cursor.take(ArgDirection::INOUT, 5), 4096u);
+}
+
+TEST(ProgramInputLayout, PrivateSingleUsesPayloadAndSharedLimitIncludesPadding) {
+    ProgramInputLayout layout;
+    ASSERT_TRUE(layout.add(ArgDirection::INOUT, 13));
+    EXPECT_EQ(layout.allocation_bytes(), 13u);
+    EXPECT_EQ(layout.span(), 1024u);
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(layout.add(ArgDirection::IN, kProgramInputMaxTensorBytes));
+    ASSERT_TRUE(layout.add(ArgDirection::IN, kProgramInputMaxTensorBytes - 1024));
+    EXPECT_EQ(layout.allocation_bytes(), kProgramInputMaxSpanBytes);
+    EXPECT_TRUE(layout.fits_shared());
+    ASSERT_TRUE(layout.add(ArgDirection::IN, 1));
+    EXPECT_FALSE(layout.fits_shared());
+}
+
 TEST(ProgramInputSnapshot, SparseLargeArgumentListKeepsTensorIndices) {
     int32_t originals[17]{};
     originals[16] = 7;
@@ -1774,6 +1842,167 @@ TEST(ProgramInputSnapshot, ImmutablePackSurvivesRetryAndLeavesDestinationsIntact
         EXPECT_EQ(*static_cast<int32_t *>(staged[2].dev_ptr), 7);
         EXPECT_EQ(static_cast<uint8_t *>(staged[2].dev_ptr)[sizeof(in)], 0);
     }
+}
+
+TEST(ProgramInputSnapshot, MailboxFillsOnlyMissingBandsBeforeOneTransfer) {
+    alignas(kAlign) int32_t pool[4 * kAlign / sizeof(int32_t)]{};
+    auto &ready = pool[2 * kAlign / sizeof(int32_t)];
+    ready = 17;
+    int32_t inout = 29, in = 13, out = 3;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(inout, TensorArgType::INOUT));
+    args.add_tensor(program_input(in));
+    args.add_tensor(program_input(out, TensorArgType::OUTPUT_EXISTING));
+    args.add_tensor(program_input(ready));
+    ChipArgsView view(args);
+    view.input_pack_offset = kAlign;
+    NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    call.capture_inputs(
+        {},
+        [](size_t) -> std::shared_ptr<void> {
+            return {};
+        },
+        pool, sizeof(pool)
+    );
+    auto *first = reinterpret_cast<uint8_t *>(pool) + kAlign;
+    ASSERT_NE(call.program_inputs(), nullptr);
+    EXPECT_EQ(call.program_inputs()[0], first + 2 * kAlign);
+    EXPECT_EQ(call.program_inputs()[1], first);
+    EXPECT_EQ(call.program_inputs()[2], nullptr);
+    EXPECT_EQ(call.program_inputs()[3], &ready);
+    EXPECT_EQ(call.args.tensors[0].data_as<void>(), &inout);
+    EXPECT_EQ(call.args.tensors[2].data_as<void>(), &out);
+    EXPECT_EQ(call.prefilled_count, 1u);
+    EXPECT_EQ(call.copied_count, 2u);
+    in = inout = -1;
+    TransferFixture fx;
+    HostApi api = fx.api();
+    api.set_program_inputs(call.program_inputs());
+    std::vector<simpler::host_transfer::StagedTempArg> staged{
+        {0, &inout, nullptr, sizeof(inout), true, true},
+        {1, &in, nullptr, sizeof(in), true, false},
+        {2, &out, nullptr, sizeof(out), false, true},
+        {3, &ready, nullptr, sizeof(ready), true, false}
+    };
+    RetainedTempBump bump;
+    ASSERT_EQ(bump.begin_status(&api, 4 * kAlign), 0);
+    ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, staged), 0);
+    ASSERT_EQ(fx.h2d_calls, 1);
+    EXPECT_EQ(fx.h2d_records.back().src, first);
+    EXPECT_EQ(fx.staging_acquires.load(), 0);
+    EXPECT_EQ(*static_cast<int32_t *>(staged[0].dev_ptr), 29);
+    EXPECT_EQ(*static_cast<int32_t *>(staged[1].dev_ptr), 13);
+    EXPECT_EQ(*static_cast<int32_t *>(staged[3].dev_ptr), 17);
+}
+
+TEST(ProgramInputSnapshot, PendingInputsFillTheReservedRangeAtPrepare) {
+    alignas(kAlign) uint8_t pool[2 * kAlign]{};
+    int32_t a = 0, b = 0;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(a));
+    args.add_tensor(program_input(b));
+    ChipArgsView view(args);
+    view.input_pack_offset = 0;
+    NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    a = 13;
+    b = 19;
+    call.capture_inputs(
+        {},
+        [](size_t) -> std::shared_ptr<void> {
+            return {};
+        },
+        pool, sizeof(pool)
+    );
+    EXPECT_EQ(call.prefilled_count, 0u);
+    EXPECT_EQ(call.copied_count, 2u);
+    ASSERT_NE(call.program_inputs(), nullptr);
+    ASSERT_EQ(call.storage, nullptr);
+    TransferFixture fx;
+    HostApi api = fx.api();
+    api.set_program_inputs(call.program_inputs());
+    std::vector<simpler::host_transfer::StagedTempArg> staged{
+        {0, &a, nullptr, sizeof(a), true, false}, {1, &b, nullptr, sizeof(b), true, false}
+    };
+    RetainedTempBump bump;
+    ASSERT_EQ(bump.begin_status(&api, 2 * kAlign), 0);
+    ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, staged), 0);
+    EXPECT_EQ(fx.staging_acquires.load(), 0);
+    ASSERT_EQ(fx.h2d_calls, 1);
+    EXPECT_EQ(fx.h2d_records[0].src, pool);
+    EXPECT_EQ(*static_cast<int32_t *>(staged[0].dev_ptr), 13);
+    EXPECT_EQ(*static_cast<int32_t *>(staged[1].dev_ptr), 19);
+}
+
+TEST(ProgramInputSnapshot, InoutWithoutASharedRangeDoesNotRequirePrivatePinnedMemory) {
+    alignas(kAlign) uint8_t pool[kAlign]{};
+    int32_t value = 19;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(value, TensorArgType::INOUT));
+    ChipArgsView view(args);
+    view.input_pack_offset = -1;
+    NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    auto refuse = [](size_t) -> std::shared_ptr<void> {
+        return {};
+    };
+    ASSERT_NO_THROW(call.capture_inputs({}, refuse, pool, sizeof(pool)));
+    EXPECT_EQ(call.copied_count, 0u);
+    EXPECT_EQ(call.args.tensors[0].data_as<void>(), &value);
+    ASSERT_NE(call.program_inputs(), nullptr);
+    EXPECT_EQ(call.program_inputs()[0], nullptr);
+}
+
+TEST(ProgramInputSnapshot, CompactMailboxFallbackNeverRestagesHeapInputsWithoutMapping) {
+    int32_t a = 13, b = 19;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(a));
+    args.add_tensor(program_input(b));
+    ChipArgsView view(args);
+    view.input_pack_offset = -1;
+    NativeCallArguments call(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    call.capture_inputs({}, [](size_t) -> std::shared_ptr<void> {
+        return {};
+    });
+    EXPECT_EQ(call.copied_count, 0u);
+    EXPECT_EQ(call.prefilled_count, 0u);
+    TransferFixture fx;
+    HostApi api = fx.api();
+    api.set_program_inputs(call.program_inputs());
+    std::vector<simpler::host_transfer::StagedTempArg> staged{
+        {0, &a, nullptr, sizeof(a), true, false}, {1, &b, nullptr, sizeof(b), true, false}
+    };
+    RetainedTempBump bump;
+    ASSERT_EQ(bump.begin_status(&api, 2 * kAlign), 0);
+    ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, staged), 0);
+    EXPECT_EQ(fx.staging_acquires.load(), 0);
+    ASSERT_EQ(fx.h2d_calls, 2);
+    EXPECT_EQ(fx.h2d_records[0].src, &a);
+    EXPECT_EQ(fx.h2d_records[1].src, &b);
+}
+
+TEST(ProgramInputSnapshot, RejectsInconsistentMailboxLayoutBeforeWriting) {
+    alignas(kAlign) int32_t pool[3 * kAlign / sizeof(int32_t)]{};
+    auto refuse = [](size_t) -> std::shared_ptr<void> {
+        return {};
+    };
+    int32_t missing = 9;
+    ChipStorageTaskArgs args;
+    args.add_tensor(program_input(missing));
+    args.add_tensor(program_input(pool[kAlign / sizeof(int32_t)]));
+    args.add_tensor(program_input(pool[0]));
+    ChipArgsView view(args);
+    view.input_pack_offset = 0;
+    NativeCallArguments wrong(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    EXPECT_THROW(wrong.capture_inputs({}, refuse, pool, sizeof(pool)), std::invalid_argument);
+    args.tensor(2) = program_input(missing);
+    NativeCallArguments truncated(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    EXPECT_THROW(truncated.capture_inputs({}, refuse, pool, 2 * kAlign), std::invalid_argument);
+    view.input_pack_offset = 1;
+    NativeCallArguments unaligned(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    EXPECT_THROW(unaligned.capture_inputs({}, refuse, pool, sizeof(pool)), std::invalid_argument);
+    view.input_pack_offset = sizeof(pool);
+    NativeCallArguments past_end(ChipRunArgs::capture<ChipStorageTaskArgs>(view));
+    EXPECT_THROW(past_end.capture_inputs({}, refuse, pool, sizeof(pool)), std::invalid_argument);
+    EXPECT_EQ(pool[0], 0);
 }
 
 TEST(ProgramInputSnapshot, FailedAllocationRefusesCaptureAndNeverReadsAnOutput) {

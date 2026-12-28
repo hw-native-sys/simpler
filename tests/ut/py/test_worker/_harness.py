@@ -281,6 +281,9 @@ class _FakeChipImpl(FakeWorkspaceAccounting):
     def set_exported_device_regions_live(self, live: bool) -> None:
         self.exported_device_regions_live = bool(live)
 
+    def _register_program_input_pool(self, address: int, size: int) -> bool:
+        return False
+
     def register_callable(self, _cid, _target) -> None:
         if self._register_error is not None:
             raise RuntimeError(self._register_error)
