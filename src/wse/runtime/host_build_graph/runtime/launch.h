@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "wse/barrier_trace.h"
+#include "wse/sa_types.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -37,12 +38,6 @@ struct WseBlockPlan {
 static_assert(std::is_trivially_copyable_v<WseBlockPlan> && std::is_standard_layout_v<WseBlockPlan>);
 
 enum class WseCommKind : uint32_t { NONE, ALIAS, LOCAL_COPY, WRITE_WITH_NOTIFY };
-
-// IDs are local to a destination Core and one submission. ID zero is valid.
-struct WseCounterRef {
-    uint32_t core;
-    uint32_t id{UINT32_MAX};
-};
 
 struct WseCommPlan {
     WseCommKind kind;
@@ -316,7 +311,8 @@ WseRun *wse_create_run_with_gm_windows(
     uint32_t devices_per_gm_domain, const wse::SramAllocation *, uint32_t allocation_count,
     const WseCalendarBinding *sync, uint32_t swimlane_level, char *error, size_t error_size,
     const wse::DmaPort *dma_ports = nullptr, const wse::GlobalMemoryWindow *global_windows = nullptr,
-    size_t global_window_count = 0, const wse::GroupPort *groups = nullptr, const wse::BarrierTracePort *trace = nullptr
+    size_t global_window_count = 0, const wse::GroupPort *groups = nullptr,
+    const wse::BarrierTracePort *trace = nullptr, const wse::SaPort *sa = nullptr
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);

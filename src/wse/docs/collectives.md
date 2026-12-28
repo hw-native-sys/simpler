@@ -137,6 +137,106 @@ FP32 reduction uses 32 valid rows followed by one. Neither path pads the
 last store.
 Only remote writes contribute to notification counters.
 
+## Scalar publication after TSTORE
+
+On one Device, the WSE Sync Agent (SA) lets a producer publish completed
+stores and a consumer wait for an arrival count. Include
+[`<wse/sa.h>`](../platform/include/wse/sa.h) in the kernel. A producer and
+consumer can run in different tasks, even if the producer has already exited.
+
+For example, schedule two ordinary single-Block tasks with an explicit
+dependency. Both use the default launch policy.
+
+```cpp
+CoreTaskArgs producer, consumer;
+const auto id = rt_submit_wse_task(0, producer, {.placement = {{2}}}).task_id();
+consumer.set_dependencies(&id, 1);
+rt_submit_wse_task(1, consumer, {.placement = {{6}}});
+```
+
+The kernels use the same aligned address in the Device's kernel sync region.
+
+```cpp
+// Task A, kernel 0
+const auto sa = wse::bind_sa(args);
+const auto key = get_kernel_sync_region(args).at(0, 8, 8);
+sa.init(key);
+sa.publish(key);  // After the first TSTORE.
+sa.publish(key);  // After the second TSTORE.
+```
+
+```cpp
+// Task B, kernel 1
+const auto sa = wse::bind_sa(args);
+const auto key = get_kernel_sync_region(args).at(0, 8, 8);
+sa.subscribe(key, 2, 6);
+sa.wait(6);  // Both arrivals still count. The consumer can now TLOAD.
+```
+
+`bind_sa` borrows the Device port from `GlobalContext` and the task and
+physical Core IDs from `LocalContext`. Keep the handle within that kernel
+invocation. Build the kernel, executor and Platform together.
+[Sync start](deployment.md#core-and-pe-placement) remains an explicit launch
+choice. SA creates no scheduling dependencies and does not enable sync start.
+For concurrent tasks, make sure every producer can run while consumers wait.
+A waiter would block a producer scheduled on a later row of the same Core.
+
+| Kernel call | Effect |
+| ----------- | ------ |
+| `sa.init(key, initial_arrival = 0)` | Set the uint32 arrival count. Have one coordinator initialize before any use. Reset only after all producers finish and all subscribers consume their events. |
+| `sa.publish(key, arrival_count = 1)` | Release earlier stores and add arrivals. Overflow raises an error without changing the count. |
+| `sa.subscribe(key, expected, event_id)` | Arm a Core-local event for an absolute cumulative target. Earlier publications count toward the target. |
+| `sa.wait(event_id)` | Wait for the count to reach or exceed the target, acquire the stores and consume the event. The counter retains its value. |
+
+The Platform owns one [`SyncAgent`](../platform/include/wse/host/sync_agent.h)
+per Device Run. It exposes the port to the executor, applies the wait timeout
+and checks departing tasks. Its [`NotificationState`](../platform/include/wse/host/notification_state.h)
+binds a new key to a [`WseCounterRef`](../platform/include/common/hardware_spec.h)
+containing the first initializer's Core ID and a counter ID local to that Core.
+`publish(key)` looks up this pair and increments the count on the owning Core.
+Multiple Cores can subscribe to that same remote counter. For example, each
+AllGather sender publishes once per round and all four receivers observe
+the same cumulative count through their own local events.
+
+Keys are opaque 8-byte-aligned addresses at or above 4096. The simulator
+never dereferences them. A second `init` resets the shared count in place
+and fails while any subscription is live. Use distinct keys for independent
+protocols. Another Device or a new Run starts with independent state.
+The simulator protects key bindings, counts and subscriptions with one
+mutex so that a reset cannot race a subscription. Each owning Core has a
+separate condition variable. A publication wakes waiters for that Core's
+counters, and each waiter rechecks its own threshold.
+
+Event IDs 0 through 6 are available. ID 7 is reserved. PEs on one Core share
+the slots. Only the subscribing task can consume its event on that Core.
+Until consumption, the Core cannot reuse the slot or subscribe again to the
+same counter. Different Cores can use the same event ID concurrently. The
+executor checks for unconsumed events when the task finishes its last Block
+on each Core. This check leaves other tasks' subscriptions and shared counts
+intact. Run cancellation wakes all SA waiters. An unsatisfied wait times out
+after 15 seconds and leaves the event claimed until Run teardown.
+
+The [teaching kernels](../../../examples/wse/host_build_graph/sa_collectives/kernels/collectives.cpp)
+use an [explicit Group](groups-and-peer-dma.md) with one PE on each of four
+Cores. Core 3 initializes the keys. All members call `group.sync()` before
+any publication or subscription. In the two-producer example, each producer
+stores a sum in its own slot and publishes once. Core 2 waits for two
+arrivals before loading both sums.
+
+The two AllGather rounds wait for 4 and 8 arrivals respectively. These
+counts establish when stores are visible. After reading the slots, all
+members call `group.sync()` so that the next round can safely overwrite them.
+ReduceSum counts the three non-root contributions. All-to-All uses one
+counter per destination and counts all four senders, including the
+destination itself. SA arrivals are independent of DMA byte notifications.
+Finish any asynchronous DMA separately before publishing its results.
+
+Run the examples from the repository root after building `wsesim`.
+
+```bash
+python examples/wse/host_build_graph/sa_collectives/run.py
+```
+
 ## Butterfly AllReduce
 
 ### 1. Choose the logical group and plan each SRAM window at compile time

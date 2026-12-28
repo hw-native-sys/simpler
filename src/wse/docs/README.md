@@ -20,6 +20,8 @@ result record. The scheduler and Group services keep their own execution
 identity for graph validation and coordination.
 
 See [same-domain collectives](collectives.md) for static SRAM layouts and per-stage notifications.
+To share completed `TSTORE` writes across Cores and tasks in one Device Run,
+see [scalar publication](collectives.md#scalar-publication-after-tstore).
 
 ## Build and test
 
