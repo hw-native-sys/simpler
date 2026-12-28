@@ -204,6 +204,7 @@ def prepare(
         device_ids=device_ids,
         group_id=group_ids[1],
         rms_epsilon=window_rms_epsilon,
+        valid_rows=inputs["valid_rows"],
         cores=core_ids,
         compute_cores=tuple(qkv["kv_cores"][shard::4][:8] for shard in range(4)),
     )
@@ -431,3 +432,31 @@ def output_bindings(binding):
             for owner, child, core in locations
         }
     return result
+
+
+def prepare_context_kv(batch, projection, window, *, device, cores, valid_rows):
+    """Only K18 and the cache use the legacy argument format."""
+    devices = (device,)
+    qkv = window_qkv.prepare(batch, projection, device_ids=devices, core_ids=cores, kv_only=True, group_id=7)
+    cache = window_cache.prepare(
+        batch,
+        dict(window, kv_sum=qkv["outputs"]["kv_sum"], rotation=qkv["outputs"]["kv_rotation"]),
+        device_ids=devices,
+        cores=cores,
+        group_id=4,
+        rms_epsilon=1e-20,
+        valid_rows=valid_rows,
+    )
+    bindings = NativeBindings(batch.worker, devices, core_ids=cores)
+    bindings.add("history_qkv", window_qkv.arguments(qkv))
+    bindings.add("history_cache", window_cache.arguments(cache))
+    bindings.seal(batch)
+    members = tuple(physical_core_id(region_owner(rank % 4, rank // 4), cores) for rank in range(120))
+    memory = batch.worker.device_memory()
+    buffers = memory.alloc_local(members, shape=(2048,), dtype=DataType.UINT8)
+    batch.callback(memory.free_local, buffers)
+    workspace = tuple(
+        batch.workspace(base.tensor((base.nbytes,), DataType.UINT8), address=base, child=0, core=core, data=0)
+        for core, base in zip(members, buffers, strict=True)
+    )
+    return dict(bindings=bindings, qkv=qkv, cache=cache, workspace=workspace)

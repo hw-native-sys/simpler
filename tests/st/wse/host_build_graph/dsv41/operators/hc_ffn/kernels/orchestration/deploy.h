@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <array>
+#include "../../../../common/core_map.h"
 #include <wse/collective_requirements.h>
 #include <stdexcept>
 #include <vector>
@@ -20,14 +21,14 @@ namespace dsv41::hc_ffn {
 #include "layout.h"
 inline constexpr unsigned Owners = 80, Tensors = 5 * Owners;
 
-inline void deploy(const ChipTaskArgs &args) {
+inline void deploy_results(const ChipTaskArgs &args, const ChipTaskArgs *root) {
     if (args.tensor_count() != Tensors || args.scalar_count() != 1 + Owners)
         throw std::invalid_argument("invalid HC FFN arguments");
     const auto device = rt_wse_device_id(), id = args.scalar<unsigned>(0);
     if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid HC FFN Group");
     std::vector<wse::GroupEndpoint> members;
     std::vector<CoreTaskArgs> blocks(Owners);
-    std::vector<std::array<Tensor, 5>> views(Owners);
+    std::vector<std::array<Tensor, 8>> views(Owners);
     std::array<bool, 144> seen{};
     std::array<orchestration::Placement, layout::RANKS> placement{};
     std::array<uint8_t *, layout::RANKS> frames{};
@@ -64,9 +65,22 @@ inline void deploy(const ChipTaskArgs &args) {
         for (auto &field : v)
             field.manual_dep = true;
         auto &block = blocks[rank];
-        block.add_inout(v[0]);
+        const auto io = v[0];
+        v[0] = io.slice(0, 0, layout::Z);
+        constexpr unsigned offsets[] = {layout::Z, layout::NORM, layout::FFN_COEFF};
+        for (unsigned field = 0; field < 3; ++field) {
+            const auto &base = root ? root->tensor(interleaved_owner(rank)).ref() : io;
+            const auto start = io.buffer.addr + io.start_offset + offsets[field] - base.buffer.addr - base.start_offset;
+            if (start > base.nbytes() || layout::ACTIVATION_BYTES[field] > base.nbytes() - start)
+                throw std::invalid_argument("HC output outside SRAM");
+            v[5 + field] = base.slice(0, start, start + layout::ACTIVATION_BYTES[field]);
+            v[5 + field].manual_dep = !root;
+        }
+        block.add_input(v[0]);
         block.add_inout(v[1]);
         block.add_input(v[2], v[3], v[4]);
+        for (unsigned i = 5; i < 8; ++i)
+            block.add_output(v[i]);
         block.add_scalar(rank, id, mask);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
@@ -81,4 +95,5 @@ inline void deploy(const ChipTaskArgs &args) {
     orchestration::submit(234, invocation, launch);
 }
 
+inline void deploy(const ChipTaskArgs &args) { deploy_results(args, nullptr); }
 }  // namespace dsv41::hc_ffn

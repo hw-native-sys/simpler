@@ -38,10 +38,10 @@ FIELDS = ("gate_w", "gate_s", "up_w", "up_s", "hidden") + tuple(
 )
 
 
-def _weights(payload):
+def weight_matrices(payload, *, slots=range(4)):
     cursor = 0
     matrices = []
-    for slot in range(4):
+    for slot in slots:
         pack = 1 if slot == 3 else 2
         fields = []
         for rows, cols in ((5120, 2304), (5120, 2304), (2304, 5120)):
@@ -109,7 +109,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
         raise ValueError("Gate belongs to another Device mapping")
     owners = expert_owners(placement=placement, remapped=inputs.get("options", {}).get("remapped", False))
     keep = bool(inputs.get("keep_down_shards", False))
-    matrices = _weights(payload)
+    matrices = weight_matrices(payload)
     plans = tuple(Frame(FIELDS) for _ in owners)
     sources = [{} for _ in owners]
     words = list(owners)

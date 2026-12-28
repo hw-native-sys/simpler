@@ -49,8 +49,8 @@ inline void project_query(const ChipTaskArgs &root, const std::vector<Tensor> &d
 }
 
 inline void deploy_query(const ChipTaskArgs &root) { project_query(root, {}); }
-inline void project_kv(const ChipTaskArgs &root, const std::vector<Tensor> &delivered) {
-    validate(root);
+inline void submit_kv(const ChipTaskArgs &root, const std::vector<Tensor> &delivered, bool history) {
+    const unsigned first = history ? 0 : 64, placement = history ? 1 : 2;
     const auto device = rt_wse_device_id();
     const auto group = root.scalar<unsigned>(0);
     std::vector<CoreTaskArgs> blocks(40);
@@ -60,18 +60,20 @@ inline void project_kv(const ChipTaskArgs &root, const std::vector<Tensor> &deli
     launch.thread_num = 4;
     launch.group_ids = {group};
     for (unsigned rank = 0; rank < 40; ++rank) {
-        const auto core =
-            physical_core_id(root, 2, 64 + rank, region_owner(rank % ReticleCount, 20 + rank / ReticleCount));
+        const auto core = physical_core_id(
+            root, placement, first + rank, region_owner(rank % ReticleCount, 20 + rank / ReticleCount)
+        );
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, core, pe});
-        const auto &frame = root.tensor(64 + rank).ref();
-        if (delivered.empty()) packed[rank] = frame.slice(0, 0, layout::KV_CODES, 1, true);
+        const auto &frame = root.tensor(first + rank).ref();
+        // K231 writes the packed History prefix. Track its dependency on the same view.
+        if (delivered.empty()) packed[rank] = frame.slice(0, 0, layout::KV_CODES, 1, !history);
         const auto &input = delivered.empty() ? packed[rank] : delivered.at(rank);
         keys[rank] = !delivered.empty() ? frame : frame.slice(0, layout::KV_CODES, frame.nbytes());
         if (input.nbytes() != layout::KV_CODES ||
             keys[rank].nbytes() != (rank < 32 ? layout::KV_BYTES : layout::KV_ROTATION) - layout::KV_CODES)
             throw std::invalid_argument("invalid KV frame split");
-        tables[rank] = root.tensor(104 + rank).ref();
+        tables[rank] = root.tensor(first + 40 + rank).ref();
         keys[rank].manual_dep = tables[rank].manual_dep = true;
         blocks[rank].add_inout(keys[rank]);
         blocks[rank].add_input(tables[rank]);
@@ -87,5 +89,16 @@ inline void project_kv(const ChipTaskArgs &root, const std::vector<Tensor> &deli
     orchestration::submit(KvKernel, args, launch);
 }
 
+inline void project_kv(const ChipTaskArgs &root, const std::vector<Tensor> &delivered) {
+    validate(root);
+    submit_kv(root, delivered, false);
+}
+
 inline void deploy_kv(const ChipTaskArgs &root) { project_kv(root, {}); }
+
+inline void deploy_context_kv(const ChipTaskArgs &root) {
+    if (root.tensor_count() != 80 || root.scalar_count() != 6 || root.scalar<unsigned>(0) >= WSE_GROUP_COUNT)
+        throw std::invalid_argument("invalid history KV arguments");
+    submit_kv(root, {}, true);
+}
 }  // namespace dsv41::window_qkv

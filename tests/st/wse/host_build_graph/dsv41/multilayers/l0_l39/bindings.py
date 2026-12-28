@@ -14,6 +14,7 @@ from pathlib import Path
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...layers.l0_swa import program as swa
+from ...operators.dspark_target_hidden import program as hidden
 
 # Child IDs are shared by the entire submission. Give distinct binaries their own ID.
 _FLASH_GATE = {14: 246, 238: 252}
@@ -66,9 +67,11 @@ class Table:
             signature = ((signature ^ word) * 0x100000001B3) & ((1 << 64) - 1)
         return _values((first, len(tensors), scalar, len(scalars), f"0x{signature:x}ull"))
 
-    def write(self, path, steps, devices, layers):
+    def write(self, path, steps, devices, layers, *, features=None):
         sram_windows = self.sram_windows
-        headers = ["#pragma once"]
+        features = features or {}
+        taps = [1 + hidden.FEATURE_LAYERS.index(step.layer) if step.layer in features else 0 for step in steps]
+        headers = ["#pragma once", f"#define DSV41_TARGET_HIDDEN {int(any(taps))}"]
         rows = []
         homes = {s.layer: sram_windows + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
         for group, namespace in enumerate(
@@ -114,6 +117,12 @@ class Table:
                 for kernel, child in variants.items():
                     print(f"{{Family::{family}, {kernel}, {child}}},", file=out)
             print("};", file=out)
+            if features:
+                print("constexpr unsigned FeatureOffsets[][80][4] = {", file=out)
+                for index in hidden.FEATURE_LAYERS:
+                    print(_values(_values(row) for row in features[index]), ",", file=out)
+                print("};", file=out)
+                print("constexpr unsigned Capture[] =", _values(taps), ";", file=out)
             print("constexpr bool Engram[] =", _values(int("engram" in data[0]) for data in layers), ";", file=out)
             print("inline const Layout Layouts[] = {", file=out)
             for dtype, tag, shape, stride, ref in self.layouts:
@@ -150,6 +159,8 @@ def children(model):
             kernels = swa.compile_children(swa._descriptor(built), include_front=True)
         variants = KERNEL_VARIANTS.get(family, {})
         result.extend((variants.get(kid, kid), child) for kid, child in kernels)
+    if model.features:
+        result.append(hidden.child(model.root / "target_hidden"))
     feature_layer = next((x for x in model.layers if "engram" in x.bindings.records), model.layers[0])
     return swa.layer_children(
         swa._descriptor(feature_layer.built), feature_layer.bindings, model.root / "bindings.h", result

@@ -6,7 +6,14 @@ The Host rounds original cos/sin to BF16 using round-to-nearest-even, then write
 
 Q uses 64 Cores, each projecting one 512-dimensional head, with 128 columns per PE. Each of the 40 KV Cores holds K128, with four PEs partitioning N128; 40 partial sums of [8,512] are added and delivered to window normalization.
 
-The standalone and MLA entries share [Q and KV deployment](../../operators/window_qkv/kernels/orchestration/deploy.h). Each Device runs one 16-Block Q task and one 10-Block KV task. A local 1600-byte table on each KV Core identifies all 40 partial-sum views before launch. Kernel 18 loads its operands, quantizes, projects and performs the ordered Reduce and Gather in one task.
+The standalone and MLA entries share [Q and KV deployment](../../operators/window_qkv/kernels/orchestration/deploy.h). One Device runs a 64-Block Q task and a 40-Block KV task across four reticles. A local 1600-byte table on each KV Core identifies all 40 partial-sum views before launch. Kernel 18 loads its operands, quantizes, projects and performs the ordered Reduce and Gather in one task.
+
+Draft history uses the same K18 projection and reduction without a Q task.
+Each K18 Block has an explicit 2048-byte hidden input matching the K231
+receiver output. The history projection subcall has 40 writable KV frames, 40 read-only peer tables, a Group ID
+and five packed physical Core words. A full QKV call adds 64 Q frames,
+the Q projection selector and eight placement words. Per-layer weights are
+shared by both calls. Distinct RoPE tables select history and query positions.
 
 ## Inputs, shards and delivery
 
@@ -69,7 +76,7 @@ on one Device. The MLA case checks the independence of the QA/Query and
 KV branches using the recorded dependencies.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/test_{window_qkv,window_cache,mla}_single_device.py \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/{window_qkv,window_cache,mla_prolog} \
     --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --require-pto-isa --manual include
 ```
 

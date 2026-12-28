@@ -15,6 +15,7 @@
 #include "../../../qa_norm/kernels/orchestration/deploy.h"
 #include "../../../window_qkv/kernels/orchestration/deploy.h"
 #include "../../../window_cache/kernels/orchestration/deploy.h"
+#include <array>
 #include <vector>
 namespace dsv41::mla_prolog {
 // Standalone launches supply packed targets followed by peer tables. The
@@ -96,10 +97,18 @@ inline void deploy_query(const ChipTaskArgs &args, std::vector<Tensor> &query) {
 struct Arguments {
     const ChipTaskArgs &hc, &qa, &qkv, &cache, &hidden, &qr, &query;
 };
-inline auto
-deploy(orchestration::Composition &graph, const Arguments &args, const orchestration::Tasks &dependencies = {}) {
+inline auto deploy(
+    orchestration::Composition &graph, const Arguments &args, const orchestration::Tasks &dependencies = {},
+    const std::array<Tensor, 80> *x = nullptr, const std::array<Tensor, 80> *pre_mix = nullptr
+) {
     std::vector<Tensor> hidden, qr, query;
-    const auto norm = graph.call(args.hc, hc_qa::deploy_norm, dependencies);
+    const auto norm = graph.call(
+        args.hc,
+        [=](const ChipTaskArgs &hc) {
+            hc_qa::deploy_phase(hc, true, x, pre_mix);
+        },
+        dependencies
+    );
     const auto delivered = graph.call(args.hidden, deploy_hidden, norm, hidden);
     // K1 reads local CUBE_A/CUBE_AS from K201 and does not consume the gathered Hidden.
     const auto front = graph.call(args.hc, hc_qa::deploy_projection, norm);

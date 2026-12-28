@@ -9,6 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "../../../../common/exchange/rows.h"
+#include "../orchestration/layout.h"
+#include <wse/collective.h>
 #include "intrinsic.h"
 #include "tensor.h"
 
@@ -22,27 +24,32 @@ extern "C" void kernel_entry(int64_t *args) {
         return *reinterpret_cast<const Tensor *>(args[index]);
     };
     const unsigned pe = get_pe_id(args);
-    auto group = wse::init_group(args, args[3]);
+    auto group = wse::init_group(args, args[4]);
     pipe_sync();
     group.sync();
-    if (args[4]) {
+    const unsigned role = args[5];
+    auto &state = *reinterpret_cast<dsv41::window_cache::ReplicaScratch *>(address(tensor(3)));
+    if (pe == 0) wse::alltoallv(args, state.group, state.sends.data(), state.count, state.receive);
+    wse::init_block_group(args).sync();
+    if (role == 1) {
         auto *window = address(tensor(0));
         const auto &slots = tensor(1);
         auto *slot_data = reinterpret_cast<const uint32_t *>(address(slots));
-        auto *sources = reinterpret_cast<const peer::Endpoint *>(address(tensor(2)));
+        auto *sources = state.staging[0];
+        const unsigned valid_rows = args[6];
         unsigned written[8];
-        for (unsigned token = 0; token < 8; ++token) {
+        for (unsigned token = 0; token < valid_rows; ++token) {
             written[token] = slot_data[token * slots.strides[0]];
             if (written[token] >= 256) __builtin_trap();
         }
-        for (unsigned token = 0; token < 8; ++token) {
+        for (unsigned token = 0; token < valid_rows; ++token) {
             bool latest = true;
-            for (unsigned next = token + 1; next < 8; ++next)
+            for (unsigned next = token + 1; next < valid_rows; ++next)
                 if (written[next] == written[token]) latest = false;
             if (!latest) continue;
             auto *record = window + written[token] * 544;
             auto codes = [&](unsigned chunk, uint64_t) {
-                return reinterpret_cast<const uint8_t *>(sources[4 * token + chunk].sram);
+                return sources + (4 * token + chunk) * 136;
             };
             auto scales = [&](unsigned chunk, uint64_t bytes) {
                 return codes(chunk, bytes) + 128;

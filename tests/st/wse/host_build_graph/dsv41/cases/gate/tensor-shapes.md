@@ -34,8 +34,7 @@ PYTHONPATH="$WSE_REPO:$PWD" python -m tests.st.wse.host_build_graph.dsv41.cases.
 ```
 
 The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
-The `placement` rows map the logical owners on each Worker child to 30
-distinct physical Core IDs. The 80 score owners synchronize on their own
+The `placement` tuple maps 120 logical owners to distinct physical Cores on one Device. The 80 score owners synchronize on their own
 Group. The 120 dispatch owners synchronize before and after the roots gather
 through the X and selection tables, then again around the expert input exchange.
 
@@ -68,3 +67,35 @@ through the X and selection tables, then again around the expert input exchange.
 [Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/gate/kernels/orchestration/deploy.py)
 
 Local activations are partitioned into 40 MX32 groups per PE. Each iteration reads 8×32 BF16 values (512 B) from SRAM, generates an independent scale per row in an M16 Tile, and writes 256 B of codes and 8 B of E8M0; each PE performs five iterations in total. Already encoded remote routed payloads are moved directly using the same grouping.
+
+## Draft EP128
+
+Each Draft layer runs K238, K244 and K136 on 80 interleaved hidden owners.
+The [binding](../../layers/dspark_swa/moe.py) uses the same ordered physical
+placement for SRAM allocation, Block launches and collective membership.
+The standalone root carries ten packed Core ID words and two business scalars,
+the local expert ID and request count.
+
+K238 reads the HC FFN output BF16 xffn [8,64], BF16 weights [64,128],
+FP32 bias [128] and one optional encoded MX32 request. One PE per Core issues
+the FP32 AllReduce of [8,128] logits and the AllGather of xffn. Ranks 0
+through 6 perform four-PE radix selection on the complete rows. Bias affects
+only the order. The three unbiased scores sum to 1.5 after normalization.
+Rank 7 supplies three IDs of -1 and zero weights. AllGatherV distributes
+eight 24-byte selections. Each contains three INT32 IDs and three FP32 weights.
+The Target Top6 path uses its own larger records.
+
+The local routed expert receives at most one prequantized external request,
+then zero to seven local hits. Dispatch stores a UINT64 count and INT32
+row map [8] with -1 for nonlocal and PAD rows. Every PE gathers four H64
+slices directly into eight 32-element BF16 groups. Ranks 0 through 23 write
+upward-rounded MX32 panels for routed rows. Ranks 24 through 59 use OCP MX32
+for all seven shared rows in input order. Each panel holds UINT8 [8,5120]
+codes and [8,160] scales. The last 20 ranks publish a zero 64-byte empty
+panel and participate in all five Block synchronizations.
+
+K238 writes selected, dispatch and packed as separate output views. Its
+private read/write workspace holds the collective tables, counters and
+intermediates. K244 reads dispatch and packed, and K136 reads selected and
+dispatch. The Host checks each layer's selections against the EP returns
+after the final wait. See the [FFN handoff](../ffn/tensor-shapes.md#draft-ep128).

@@ -24,12 +24,26 @@ from .bindings import Table, children, compile_root
 def _compile(model, batch):
     layers, steps = model.layers, model.steps
     data = []
+    taps = {}
     for layer, step in zip(layers, steps, strict=True):
         abi = layer.bindings
         abi.require_live(batch, abi.arguments())
         front = layer.stages["front"]["bindings"]
         sparse = layer.stages["swa"]["bindings"].records if step.family == "swa" else None
-        data.append((abi.records, front.records, sparse))
+        stages = abi.records
+        if step.layer in model.features:
+            # Use the actual producer's Core and keep both views until the backbone retires.
+            taps[step.layer] = []
+            for x, y in zip(layer.outputs["x"], model.features[step.layer], strict=True):
+                slot = model.core_index[x.core]
+                window = model.windows[slot]
+                if x.core != y.core or any(
+                    ep.address.base < window.base or ep.address.base + ep.nbytes > window.base + window.nbytes
+                    for ep in (x, y)
+                ):
+                    raise ValueError("feature output must reside beside its source")
+                taps[step.layer].append((slot, x.core, x.address.base - window.base, y.address.base - window.base))
+        data.append((stages, front.records, sparse))
     first = layers[0].bindings
     root_args = TaskArgs()
     base = first.arguments()[0]
@@ -40,7 +54,7 @@ def _compile(model, batch):
             continue
         args = owner.bindings.arguments()[0]
         root_args.add_tensor(args.tensor(120), args.tag(120))
-    Table(len(model.windows), root_args).write(model.root, steps, model.devices, data)
+    Table(len(model.windows), root_args).write(model.root, steps, model.devices, data, features=taps)
     kernels = children(model)
     platform = swa._descriptor(layers[0].built).platform
     binary = compile_root(model.root, platform=platform)

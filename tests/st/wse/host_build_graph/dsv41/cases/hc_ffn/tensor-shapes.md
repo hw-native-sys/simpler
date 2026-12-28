@@ -42,6 +42,12 @@ the local rank, 80 ordered Device and Core pairs and 80 complete buffer records.
 residual, 1,024 for attention and 768 for coefficients when present.
 Local resident inputs use their original allocations.
 
+Each K234 Block takes the weight region as input, the workspace as INOUT
+and three activation inputs. It publishes separate `post_z` (4096 bytes),
+`xffn` (1024 bytes) and `ffn_coeff` (768 bytes) outputs. Draft uses slices
+of the same physical Core windows for these outputs and the downstream
+K238 and K136 inputs.
+
 Each rank needs a 64-byte workspace header. Statistics, scratch for computation,
 pre-normalization values and AllReduce resources occupy 15,680 bytes.
 C++ orchestration reserves another 5,888 bytes for three remote input slots,

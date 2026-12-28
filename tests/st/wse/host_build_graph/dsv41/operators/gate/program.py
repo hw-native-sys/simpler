@@ -53,6 +53,24 @@ class Program:
         return [(238, self.core)]
 
 
+def draft_children(*, build_dir):
+    """Build the Draft gate variant with its own block signature."""
+    compiler = KernelCompiler("wsesim")
+    root = Path(__file__).parent / "kernels/incore"
+    target = Path(build_dir) / "238"
+    target.mkdir(parents=True, exist_ok=True)
+    gate = CoreCallable.build(
+        signature=[D.IN] * 4 + [D.OUT] * 3 + [D.INOUT] + [D.SCALAR] * 2,
+        binary=compiler.compile_incore(
+            str(root / "draft.cpp"),
+            core_type="",
+            build_dir=target,
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+        ),
+    )
+    return [(238, gate)]
+
+
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)

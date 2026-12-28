@@ -30,7 +30,7 @@ Any missing replica arrives via a peer transfer before the Block barrier.
 Down consumers receive only the count and, when packing for Combine, origins
 unless they also need that slot’s codes and scales for Up. Gate and
 FFN can map a rank to different physical Cores. Each operator's `placement`
-contains four rows of 30 Core IDs in local logical order. Ranks 0–79 compute
+contains 120 distinct Core IDs in logical owner order. Ranks 0–79 compute
 the three routed Down experts and ranks 80–119 compute the shared expert.
 The four `gather_rows` peer tables retain 24/24/24/36 members in Up column
 order, including all producers. Only 80/80/80/40 Down consumers receive H.
@@ -45,7 +45,7 @@ rows in token order.
 
 When a layer publishes its output, K136 follows K244 in the same graph.
 K244 drains the packed Down writes and synchronizes across all 120 Cores
-before returning. K136 rank `r` executes on child `r % 4`, Core `r // 4`.
+before returning. K136 rank `r` executes on physical Core `36 * (r % 4) + r // 4` on the same Device.
 Each Combine Core receives a 600-byte SRAM table in the layer initialization batch.
 It names three routed `[8,64]` shards, shared shard `r // 2` of shape
 `[8,128]`, eight ordered Gate selections, the HC residual, HC coefficients
@@ -73,3 +73,36 @@ zero Tile in M16 layout (512 B). The standalone test reads complete H views on
 the first 20 Up Cores of each expert for comparison with the exact reference.
 
 The six named local scenarios and six backbone layers share the [caller-specific projection modes](README.md#gate-and-up-projection). Numerical accuracy thresholds, output shapes of the four experts, dtypes and root Cores remain unchanged.
+
+## Draft EP128
+
+The [Draft Gate](../gate/tensor-shapes.md#draft-ep128) and K244 use the same
+activation replicas. K244 reads dispatch, packed and the two weight shards,
+with no business scalars. Up uses 24 routed ranks with 96 columns and 36 shared
+ranks with 64 columns. K244 issues one AllGatherV of the packed M8 hidden
+panels. Each Core receives 24 blocks of 792 bytes and 36 blocks of 528
+bytes. The other 20 ranks have no Up payload and still run both Down
+projections. Each participant computes [8,64] BF16 Down shards for both
+experts. The synthetic checkpoint uses routed FP4 and shared FP8 weights
+with E8M0 scales. Each PE loads four code panels at a time using strided
+4×96 or 4×64 tiles, and twelve scale panels with 12×3 or 12×2 tiles.
+Contiguous stores reconstruct two hidden matrices of [8,2304] codes and
+[8,72] scales, including zero-filled tails. The hidden diagnostics and
+Down results are separate outputs. K244 has its own read/write workspace
+with the collective table, counters and hidden panels.
+
+K136 waits for all 80 K244 Blocks and reads both Down shards locally. Its
+only business scalar is the local expert ID. It reads the Top3 selection,
+dispatch map, HC post_z [8,4,64] and FP32 coefficients [8,24]. The Host supplies unweighted synthetic
+remote returns in BF16 [8,3,64] per Core with an INT32 [8,3] lookup table
+of expert IDs. Unused entries are -1. Each token gathers its local Down row by
+the dispatch map and the other returns by ID. The three FP32 weighted terms
+accumulate in Gate order. Round once to BF16 before adding shared, then again
+before HC Post. Each Core publishes separate BF16 X [8,4,64] and FP32
+pre_mix [8,4] outputs. Each PE copies the first four coefficients of its
+valid tokens, and the PAD owner writes a zero row in both outputs. The next
+layer consumes the resident outputs. The caller rejects any mismatch between
+device routes and remote IDs after the final wait.
+
+Run [the Draft expert test](../layers/dspark_swa/test_moe.py) with
+`--platform wsesim --manual include`.

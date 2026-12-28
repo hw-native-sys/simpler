@@ -4,6 +4,12 @@
 
 Each of the 8 queries has Q [64,512]. Each query is split into two groups of 32 heads, each using 5 Cores to partition the sequence; the 128 window positions are split as 26,26,26,25,25. Each PE computes 8 heads, and the group root delivers [32,512].
 
+Draft uses the same K134 reduction with a noncausal visibility table. The first
+seven rows each reference the eight original records, n incremental records,
+and seven temporary records in that order. The final row has no visible
+records. Its two half-head groups still synchronize. In the composed Draft
+graph, groups 32 through 47 each reduce 19 times and Group 2 publishes once.
+
 ## Inputs, shards and delivery
 
 | Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |

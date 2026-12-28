@@ -10,6 +10,7 @@
 
 import json
 
+import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
@@ -50,3 +51,41 @@ def test_window_cache(case, tmp_path, st_platform, st_device_ids, monkeypatch):
         assert {job["task"] for row in calendar["cores"] for job in row} == {0, 1}
         assert sum(bool(row) for row in calendar["cores"]) == 120
         binding["batch"].close()
+
+
+def test_prefix_slots(tmp_path, st_platform, st_device_ids):
+    """Only the last valid writer wins a duplicate slot, even with a colliding padded tail."""
+    rng = np.random.default_rng(859)
+    initial = np.full((256, 544), 0xA5, dtype="u1")
+    slots = np.array([5, 220, 5, 67, 67, -1, 256, 5])
+    kv = rng.standard_normal((8, 512), dtype=np.float32)
+    gamma = np.ones(512, dtype=np.float32)
+    rotation = np.zeros((8, 32, 2), dtype=np.float32)
+    rotation[:, :, 0] = 1
+    inputs = dict(kv_sum=kv, slots=slots, rotation=rotation, window=initial, gamma=gamma)
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        with pytest.raises(ValueError, match="slots"):
+            program.prepare(worker, inputs)
+        for n in (-1, 9, True):
+            with pytest.raises(ValueError, match="valid_rows"):
+                program.prepare(worker, inputs, valid_rows=n)
+        handle = worker.register(program.build(st_platform, build_dir=tmp_path / "build"))
+        for n in (1, 4):
+            binding = program.prepare(worker, inputs, valid_rows=n)
+            try:
+                (args,) = binding["root_args"]
+                assert (args.tensor_count(), args.scalar_count(), args.scalar(21)) == (408, 22, n)
+                expected = golden.window_cache(kv, gamma, *rotation.transpose(2, 0, 1), initial, slots[:n])
+                endpoints = binding.output_endpoints
+                senders = {endpoints["shard"][i].core for i in range(4 * n)}
+                for run in (1, 2):
+                    binding["batch"].wait(program.launch(worker, handle, binding, CallConfig()), timeout=180)
+                    for endpoint in endpoints["window"].values():
+                        np.testing.assert_array_equal(read(worker, endpoint, "u1", (256, 544)), expected)
+                        # Framework counters track remote bytes only, accumulating on replay.
+                        counter = binding["workspace"][endpoint.core]
+                        incoming = (4 * n - int(endpoint.core in senders)) * 136 * run
+                        np.testing.assert_array_equal(read(worker, counter, "<u4", (-1,))[:2], (incoming, incoming))
+            finally:
+                binding["batch"].close()

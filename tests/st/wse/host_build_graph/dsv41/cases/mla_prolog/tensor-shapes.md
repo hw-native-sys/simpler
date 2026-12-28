@@ -4,11 +4,11 @@ Run the entire eight-token operator on one WSE Device from the repository root.
 The test creates its own fixtures and requires no predecessor layer.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/test_mla_single_device.py \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/mla_prolog/test_mla_prolog.py \
     --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --require-pto-isa --manual include
 ```
 
-[The system test](../../test_mla_single_device.py) runs the component
+[The system test](test_mla_prolog.py) runs the component
 chain and checks the outputs against the original reference. It reads the
 actual 120-Core calendar and verifies that KV projection and cache
 preparation stay independent of QA and Query computation. Shared gathers
@@ -22,6 +22,20 @@ weights and normalization parameters generated with seed 41080. The
 RoPE angles, KV normalization weights and initial window. All CPU stages consume
 CPU results. QA normalization uses ordered K64 projection sums for the QR bytes.
 The standalone HC and QA RMS epsilon is `1e-6` and the window RMS epsilon is `1e-20`.
+
+## Draft incremental history
+
+The dedicated entry accepts normalized BF16 C[8,5120] and one layer's
+projection, RoPE, gamma and cache. The graph is K231 → K18 → K20 → K221.
+Each K231 source Core issues WSE AllToAllV with one 1024-byte H64 shard.
+Source `2r` writes offset 0 and `2r+1` writes offset 1024 into receiver
+`r`'s K128 input. Every offset is relative to the actual physical Core window.
+Each of the 40 receivers waits for 2048 remote bytes and publishes the
+complete output view as a K18 input. The history branch computes no queries.
+K221 writes the accepted prefix into 80 resident windows. The query branch
+uses K229 for hidden delivery and appends seven temporary records to the
+same windows in the same graph. Draft RMSNorm uses `1e-20` and mHC mixing
+uses `1e-6`.
 
 ## Resident outputs
 

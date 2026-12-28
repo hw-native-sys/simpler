@@ -3,7 +3,7 @@
 Run the standalone FFN case using the standard single-Device profile.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/test_experts_single_device.py -k ffn \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/ffn/test_ffn.py \
   --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --require-pto-isa --manual include
 ```
 
@@ -18,13 +18,14 @@ Final BF16 outputs use the PyPTO-Lib expert comparison
 | Caller | Projection entry file | Round to BF16 before SwiGLU | Gate Recipes dispatch |
 | ------ | --------------------- | --------------------------- | --------------------- |
 | Standalone FFN | `standard.cpp` | Yes | No Gate stage |
+| Draft EP128 | `draft.cpp` | Yes | Top3 |
 | L0 and L1 (Engram) | `standard.cpp` | Yes | Yes |
 | L2, L3 and the L14 Engram case | `standard.cpp` | Yes | Yes |
 | Standalone L20 and L24 | `compensated.cpp` | Yes | Yes |
 | Standalone L25 | `standard.cpp` | Yes | Yes |
 | Resident L20, L24 and L25 | `compensated.cpp` | Yes | Yes |
 
-Both entry files instantiate the same implementation in `kernel.cpp`.
+All three entry files instantiate the same implementation in `kernel.cpp`.
 Gate and Up each process 40 K128 panels. Routed FP4 weights use
 `TMATMUL_MX_ACC`. Shared FP8 weights use `panel_dot` and round each panel
 to FP32 before adding the previous sum, since LINX CPU seeds the

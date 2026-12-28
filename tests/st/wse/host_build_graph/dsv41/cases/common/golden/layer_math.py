@@ -30,9 +30,9 @@ from .gate import gate_reference, select_from_logits
 from .index_encoding import fp4_pack
 from .index_projection import fused_query_packet, latent, norm
 from .index_search import dequant, main_cache_encoding, position_scores
-from .mix import attention_coefficients, hc_results
+from .mix import attention_coefficients, hc_results, owner_norm
 from .numerics import bf16, mx_decode, mx_quantize, rms_norm
-from .projection import recipes_mx_dot
+from .projection import qa_projection, recipes_mx_dot
 from .quant import quantize
 
 
@@ -462,7 +462,7 @@ def _recipes_select_ids(cfg, qr, hidden, sample, split_k, split_s, split_pages, 
     return ids
 
 
-def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observations=None):
+def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, owner_front=False, observations=None):
     """End-to-end Recipes evaluation for C2 Full and Reuse, C1 Full and C1 Reindex."""
     cfg = inputs.options
     layer = cfg["layer"]
@@ -471,8 +471,16 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
     family, _, _ = layer_sources(layer)
     reuse = family == "c2_reuse"
     mix = _recipes_hc_pre_rms(x, pre, fn, gamma, scale, bias, a5_mhc=a5_mhc)
-    encoded = mx_decode(*quantize(mix["norm"], "ocp_e4m3")).astype(np.float64)
-    qa = bf16((encoded @ mx_decode(w, ws).astype(np.float64).T).astype(np.float32))
+    if owner_front:
+        # K201 and K1 both reduce 80 independent K64 contributions in rank order.
+        # Rounding once after a dense projection can change the next MX32 group.
+        mix["norm"] = owner_norm(mix["y"], gamma)
+        qa = qa_projection(*quantize(mix["norm"], "ocp_e4m3"), w, ws)
+        if observations is not None:
+            observations.update(attn_norm=mix["norm"], qa=qa)
+    else:
+        encoded = mx_decode(*quantize(mix["norm"], "ocp_e4m3")).astype(np.float64)
+        qa = bf16((encoded @ mx_decode(w, ws).astype(np.float64).T).astype(np.float32))
     qr = rms_norm(qa, inputs.front[1], eps=RMS_NORM_EPS)
     q, kv, cs, sn = _recipes_window_projection(cfg, qr, mix["norm"])
     window = _recipes_update_window(
@@ -800,7 +808,7 @@ def check_layer_precision(
     return errors, sum(res["elements"] for res in results.values())
 
 
-def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observations=None):
+def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, owner_front=False, observations=None):
     layer = inp.options["layer"]
     inp, engram_y = engram.apply_to_layer(inp)
     family = layer_sources(layer)[0]
@@ -812,6 +820,7 @@ def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observati
             a5_mla=a5_mla,
             a5_mhc=a5_mhc,
             wse_mhc=wse_mhc,
+            owner_front=owner_front,
             observations=observations,
         )
     else:

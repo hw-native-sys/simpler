@@ -274,6 +274,14 @@ In `cases/layers/c1_recipes.py`, `execute` forwards the attention type and FFN
 normalization parameters. `index_replay` and `reuse_mla` share the A5 mixed-quant
 sparse MLA invocation and `index_retrieval` provides the CPU reference.
 
+The changed-X rebind case sets `owner_front=True`. K201 sums the squares of
+two 32-lane halves per Core, then adds the 80 FP32 subtotals in rank order.
+K1 accumulates the 80 FP32 K64 contributions in the same order. Either
+reduction can move a result across a BF16 midpoint before MX32 quantization.
+The CPU reference computes both from the original operands. The test checks
+all 80 Norm shards [8,64] and QA replicas [8,1280] exactly on both the
+rebound and fresh Workers. The final layer checks retain their tolerances.
+
 A5 Full sets `a5_mhc=True` to model FP32 accumulation rounding in K16 blocks.
 With the FP64 reference, all four expert outputs exceeded tolerance in
 `cross_page_top512`, including 960 of 81920 elements in `slot0_result`.

@@ -15,7 +15,6 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames
 from .....common.host_binding import physical_core_words
 from .....common.host_binding import tensor_endpoint as endpoint
-from .....common.peer_binding import prepare_sram_peers
 from .....common.topology import device_id, physical_core_id, region_owner
 from .layout import ARENA_BYTES, FIELDS, WINDOW_BYTES
 
@@ -62,7 +61,24 @@ def _sources(batch, inputs, placement):
     return resident, sizes
 
 
-def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_cores=None):
+def check_valid_rows(valid_rows):
+    if type(valid_rows) is not int or not 1 <= valid_rows <= 8:
+        raise ValueError("cache valid_rows must be in [1, 8]")
+
+
+def validate_slots(slots, valid_rows):
+    check_valid_rows(valid_rows)
+    if (
+        slots.shape != (8,)
+        or slots.dtype.kind not in "iu"
+        or np.any(slots[:valid_rows] < 0)
+        or np.any(slots[:valid_rows] >= 256)
+    ):
+        raise ValueError("cache requires eight integer slots with valid prefix entries in [0,256)")
+
+
+def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_cores=None, valid_rows=8):
+    validate_slots(inputs["slots"], valid_rows)
     worker = batch.worker
     devices = (device_id(worker, device_ids),)
     selected = tuple(tuple(physical_core_id(region_owner(shard, k), cores) for k in range(30)) for shard in range(4))
@@ -108,41 +124,38 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_
             static.write(batch.view(tensor, address=start, child=child, core=core), data.tobytes())
             bound[shard][name].append(tensor)
     receivers = tuple(tuple(row[i] for i in range(30) if i % 3 != 2) for row in selected)
-    replicas, release = allocate(receivers, WINDOW_BYTES + 32 + 1280)
-    cleanup.callback(release.pop_all().close)
+    shared = inputs.get("shared_window")
+    if shared is not None and shared["cores"] != receivers:
+        raise ValueError("history and query must share all window owners")
+    slots = []
     windows = [{} for _ in receivers]
-    tables, slots = [], []
-    # Every reader shares this exact initial image and ordered update stream.
     initial = inputs["window"].tobytes()
-    updates_bytes = inputs["slots"].tobytes()
-    updates = sorted(set(np.frombuffer(updates_bytes, "<u4").tolist()))
+    updates_bytes = inputs["slots"].astype("<u4", copy=False).tobytes()
+    replicas, release = allocate(receivers, 32 if shared is not None else 32 + WINDOW_BYTES)
+    cleanup.callback(release.pop_all().close)
     for shard, row in enumerate(receivers):
-        child = 0
         for core, base in zip(row, replicas[shard], strict=True):
-            windows[shard][core] = batch.view(
-                base.tensor((256, 544), DataType.UINT8), address=base, child=child, core=core
-            )
-            first = 0
-            for last in (*updates, 256):
-                if last > first:
-                    start = base + first * 544
-                    target = batch.view(
-                        start.tensor((last - first, 544), DataType.UINT8), address=start, child=child, core=core
-                    )
-                    static.write(target, initial[first * 544 : last * 544])
-                if last < 256:
-                    start = base + last * 544
-                    batch.output(
-                        batch.view(start.tensor((544,), DataType.UINT8), address=start, child=child, core=core)
-                    )
-                first = last + 1
-            start = base + WINDOW_BYTES
-            slots.append(start.tensor((8,), DataType.UINT32))
-            static.write(batch.view(slots[-1], address=start, child=child, core=core), updates_bytes)
-            start = start + 32
-            tables.append(batch.view(start.tensor((1280,), DataType.UINT8), address=start, child=child, core=core))
-    peers = prepare_sram_peers(batch, name="cache", sources=shards, targets=tables)
-    static.retain(cleanup, tables)
+            slot = base if shared is not None else base + WINDOW_BYTES
+            slots.append(slot.tensor((8,), DataType.UINT32))
+            static.write(batch.view(slots[-1], address=slot, child=0, core=core), updates_bytes)
+            if shared is None:
+                start = base
+                window = batch.output(
+                    start.tensor((256, 544), DataType.UINT8), address=start, child=0, core=core, data=initial
+                )
+            else:
+                window = shared["operands"][shard][core]
+                batch.indirect_input(window)
+            windows[shard][core] = window
+    static.retain(cleanup)
+    members = tuple(core for row in selected for core in row)
+    memory = worker.device_memory()
+    buffers = memory.alloc_local(members, shape=(8192,), dtype=DataType.UINT8)
+    cleanup.callback(memory.free_local, buffers)
+    workspace = {
+        core: batch.workspace(base.tensor((base.nbytes,), DataType.UINT8), child=0, core=core, address=base, data=0)
+        for core, base in zip(members, buffers, strict=True)
+    }
     outputs = {}
     for name, views, rows, layout in (
         ("shard", [{s.core: s for s in shards[c::4]} for c in range(4)], placement, "cache_rank_4local_plus_child"),
@@ -165,12 +178,18 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_
         inputs=bound,
         outputs=outputs,
         slots=slots,
-        tables=peers.endpoints,
+        workspace=workspace,
+        arenas=(
+            *(address.tensor((136,), DataType.UINT8) for row in frames for address in row),
+            *(view.tensor for row in windows for view in row.values()),
+            *(view.tensor for view in workspace.values()),
+        ),
         device_ids=devices,
         cores=placement,
         selected_cores=selected,
         resident=resident,
         group_id=group_id,
+        valid_rows=valid_rows,
         rms_epsilon_bits=epsilon.view("<u4").item(),
     )
 
@@ -228,17 +247,14 @@ class Binding(dict):
 def arguments(binding):
     """Build native Chip arguments for Window Cache."""
     args = TaskArgs()
-    for name in ("shard", "window"):
-        for shard in range(4):
-            for tensor in binding["outputs"][name]["windows"][shard].values():
-                args.add_tensor(tensor, TensorArgType.INOUT)
+    for tensor in binding["arenas"]:
+        args.add_tensor(tensor, TensorArgType.INOUT)
     for field in binding["inputs"][0]:
         for shard in range(4):
             for tensor in binding["inputs"][shard][field]:
                 args.add_tensor(tensor, TensorArgType.INPUT)
-    for name in ("slots", "tables"):
-        for tensor in binding[name]:
-            args.add_tensor(tensor, TensorArgType.INPUT)
+    for tensor in binding["slots"]:
+        args.add_tensor(tensor, TensorArgType.INPUT)
     selected = tuple(core for row in binding["selected_cores"] for core in row)
     compute = tuple(core for row in binding["cores"] for core in row)
     for scalar in (
@@ -246,6 +262,7 @@ def arguments(binding):
         binding["group_id"],
         *physical_core_words(selected),
         *physical_core_words(compute),
+        binding["valid_rows"],
     ):
         args.add_scalar(scalar)
     return args
