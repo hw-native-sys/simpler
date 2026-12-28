@@ -110,11 +110,14 @@ bool write_calendar(
                     << ",\"counter\":" << counters.address(producer.counter()) << ",\"target\":" << producer.target
                     << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
             }
-            const auto *first =
-                std::lower_bound(tensor_waits, tensor_end, row.task, [](const WseTensorWait &wait, uint32_t task) {
-                    return wait.consumer < task;
-                });
-            for (auto *wait = first; wait != tensor_end && wait->consumer == row.task; ++wait) {
+            const auto *first = std::lower_bound(
+                tensor_waits, tensor_end, row, [](const WseTensorWait &wait, const wse::CalendarRow &key) {
+                    return wait.consumer != key.task ? wait.consumer < key.task : wait.block < key.block;
+                }
+            );
+            for (auto *wait = first; wait != tensor_end && wait->consumer == row.task &&
+                                     (wait->block == row.block || wait->block == WseTensorWait::ALL_BLOCKS);
+                 ++wait) {
                 const auto &n = notifications[wait->notify_index];
                 out << (wait == first ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
                     << ",\"block\":" << n.block << ",\"slot\":" << n.slot << ",\"core\":" << n.counter.core

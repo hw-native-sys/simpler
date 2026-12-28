@@ -452,10 +452,38 @@ bool groups_ordered(
     return true;
 }
 
+// Match GroupRun::bind_tasks: the nth placement of each local member belongs
+// to the nth use of this declaration. A later use can have different Tasks.
+void collect_group_uses(
+    uint32_t device, const WseGroupDefinition &group, const std::vector<uint32_t> &users,
+    const std::vector<const WseKernelLaunch *> &launches, wse::CalendarGroupUses &uses
+) {
+    std::map<std::pair<uint32_t, uint32_t>, size_t> next_use;
+    for (const auto &member : group.members)
+        if (member.device_id == device) next_use.emplace(std::make_pair(member.core_id, member.pe_id), 0);
+    wse::CalendarGroupUses rounds;
+    for (auto task : users) {
+        for (const auto &block : launches[task]->blocks) {
+            const auto &plan = block.plan;
+            for (uint32_t i = 0; i < plan.thread_num; ++i) {
+                const auto member = next_use.find({plan.core_id, plan.thread_pes[i]});
+                if (member == next_use.end()) continue;
+                const auto use = member->second++;
+                if (use == rounds.size()) rounds.emplace_back();
+                auto &round = rounds[use];
+                if (round.empty() || round.back() != task) round.push_back(task);
+            }
+        }
+    }
+    for (auto &round : rounds)
+        if (round.size() > 1) uses.push_back(std::move(round));
+}
+
 bool allocate_group_slots(
     const std::vector<wse::CalendarTask> &tasks, const std::vector<const WseKernelLaunch *> &launches,
-    const std::vector<WseGroupDefinition> &definitions, std::vector<WseGroupPlan> &plans
+    const WseLaunchRecords &records, std::vector<WseGroupPlan> &plans, wse::CalendarGroupUses &uses
 ) {
+    const auto &definitions = records.groups;
     std::vector<std::vector<uint32_t>> users(plans.size());
     std::vector<uint32_t> order;
     for (uint32_t task = 0; task < tasks.size(); ++task) {
@@ -472,6 +500,8 @@ bool allocate_group_slots(
     std::array<bool, WSE_GROUP_COUNT> reserved{};
     std::vector<bool> shared(plans.size());
     for (auto index : order) {
+        if (!records.tensor_waits.empty() && users[index].size() > 1)
+            collect_group_uses(records.device_id, definitions[index], users[index], launches, uses);
         const auto &members = definitions[index].members;
         shared[index] = std::any_of(members.begin(), members.end(), [&](const auto &member) {
             return member.device_id != members.front().device_id;
@@ -768,6 +798,7 @@ bool create_scheduler_state(
             if (!plan.host_done && !plans[producer].host_done) task.waits.push_back(producer);
         }
         if (launches[ref] && !launches[ref]->groups.empty()) {
+            task.uses_group = true;
             plan.group_count = launches[ref]->groups.size();
             plan.groups_offset = reserve(plan.group_count * sizeof(uint32_t), alignof(uint32_t));
         }
@@ -779,10 +810,10 @@ bool create_scheduler_state(
         plan.waits_offset = task.waits.empty() ? 0 : reserve(task.waits.size() * sizeof(uint32_t), alignof(uint32_t));
         expected += !plan.host_done;
     }
-    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records.groups, group_plans))
-        return false;
+    wse::CalendarGroupUses uses;
+    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records, group_plans, uses)) return false;
     wse::CoreCalendar calendar;
-    if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits) ||
+    if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits, uses) ||
         !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
         LOG_ERROR("WSE failed to plan the Core calendar");
         return false;

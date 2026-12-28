@@ -188,7 +188,7 @@ TaskOutputTensors submit_impl(
         if (!launch.collective_peers.empty()) {
             std::set<std::pair<uint32_t, uint32_t>> unique;
             for (const auto &peer : launch.collective_peers) {
-                if (peer.device_id == state.device_id || peer.core_id >= uint32_t(orch.total_cluster_count) ||
+                if (peer.device_id == state.launches.device_id || peer.core_id >= uint32_t(orch.total_cluster_count) ||
                     !unique.emplace(peer.device_id, peer.core_id).second)
                     throw std::invalid_argument("Invalid or duplicate remote collective Core");
             }
@@ -306,8 +306,8 @@ TaskOutputTensors submit_impl(
             }
             if (managed && collect_accesses)
                 state.sram.track_block(
-                    *input, captured.comm, orch.task_allocator.active_count(), b, !per_block && count > 1, deps,
-                    state.launches
+                    *input, captured.comm, orch.task_allocator.active_count(),
+                    !per_block && count > 1 ? WseTensorWait::ALL_BLOCKS : b, sync_start, deps, state.launches
                 );
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());
@@ -425,7 +425,7 @@ TaskOutputTensors submit_comm(OrchContext *ctx, const CoreTaskArgs &args, const 
 
 void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     static_cast<OrchOps &>(ops) = *ctx->ops;
-    ops.device_id = state.device_id;
+    ops.device_id = state.launches.device_id;
     ops.global_tensor = global_tensor;
     ops.kernel_sync_address = kernel_sync_address;
     ops.define_group = define_group;

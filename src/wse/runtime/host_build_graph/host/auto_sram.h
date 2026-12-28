@@ -39,7 +39,7 @@ public:
     std::pair<uint32_t, WseCommPlan>
     communication(const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records);
     void track_block(
-        const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, uint32_t block_id, bool shared_blocks,
+        const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, uint32_t block_id, bool sync_start,
         std::vector<TaskId> &deps, WseLaunchRecords &records
     );
     void finalize(OrchestratorState &orch, WseLaunchRecords &records, int32_t count);
@@ -59,7 +59,7 @@ private:
     struct Delivery {
         uint64_t begin, end;
         uint32_t notify_index;
-        uint32_t last_consumer{UINT32_MAX};
+        uint32_t last_consumer{UINT32_MAX}, last_block{UINT32_MAX};
     };
     struct Root {
         uint32_t core;

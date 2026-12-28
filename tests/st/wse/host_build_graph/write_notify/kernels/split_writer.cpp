@@ -26,5 +26,5 @@ extern "C" void kernel_entry(int64_t *args) {
     if (args[2]) wait_gate(args[2]);
     const auto src = input.buffer.addr + input.start_offset;
     wse::dma_wait_source(args, wse::write_with_notify(args, output, src, 512));
-    wait_gate(args[3]);
+    if (args[3]) wait_gate(args[3]);
 }
