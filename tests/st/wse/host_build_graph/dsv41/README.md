@@ -29,6 +29,41 @@ flags=(--platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 
 python -m pytest "$cases" --ignore="$cases/cases/multilayers" "${flags[@]}"
 ```
 
+## Graph-managed MLA inputs
+
+The single-Device backbone uses one graph Tensor per layer, receiving
+Core and delivery. The Core owns the following logical inputs.
+
+| Delivery | Receivers per layer | Bytes per receiver | Readers |
+| -------- | ------------------- | ------------------ | ------- |
+| K229 Hidden | 40 | 2,048 | KV projection |
+| K226 QR | 64 | 10,560 | Q projection and the Indexer on layers that compute selections |
+| K216 Query | 80 | 32,768 | Window or paged Attention |
+
+The C++ orchestration creates a logical Tensor with `rt_wse_tensor` on
+each receiving Core and passes it directly to the consuming operators.
+KV projection reads Hidden. Q projection and the Indexer share the same
+QR Tensor, with the Indexer reading slices for 10,240 code bytes and
+320 scale bytes. Attention selects the Query Tensor by producer rank.
+The host supplies peer tables and placement. Simpler assigns SRAM addresses
+and tracks the lifetime of each Tensor across all readers. Weight frames,
+producer buffers, peer directories and cross-layer cache storage keep
+their original ownership.
+
+The L0 through L39 submission reserves 43,392 bytes on each of its 120
+Cores for the graph allocator. Each Core can have one Query and at most
+one of Hidden and QR in a layer. The existing Group tasks and their
+dependencies order layer transitions. Blocks that only join a Group
+barrier have no receiver to write.
+
+Check `l0_l39/summary.json` for the logical count, number of reused
+allocations and peak bytes. The test checks all 7,360 receivers against
+`dispatch/wse_sram.json` for Core placement, size and pool bounds. For
+overlapping allocations it uses the bound views and completion edges in
+`dispatch/calendar.json` to verify that every previous user completes
+before the next writer. Standalone operator and layer calls can still
+supply packed activation frames.
+
 ## Resident L20, L24 and L25 chain
 
 The chain plans all three layers in one SRAM binding and submits one combined

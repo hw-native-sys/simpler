@@ -23,11 +23,12 @@ inline Tasks deploy_weights(Composition &graph, const ChipTaskArgs &args, const 
     return graph.call(args, weights::submit, norm);
 }
 
-inline Tasks deploy_qb(Composition &graph, const ChipTaskArgs &args, const Tasks &qr) {
-    if (qr.empty() || args.scalar<unsigned>(0) != 64 || args.scalar<unsigned>(1) != 1 ||
+inline Tasks
+deploy_qb(Composition &graph, const ChipTaskArgs &args, const std::vector<Tensor> &qr, const Tasks &ready) {
+    if (ready.empty() || args.scalar<unsigned>(0) != 64 || args.scalar<unsigned>(1) != 1 ||
         args.scalar<unsigned>(2) != 130)
         throw std::invalid_argument("Indexer projection requires the QR delivery");
-    return graph.call(args, q::deploy, qr);
+    return graph.call(args, q::deploy_with_qr, ready, qr);
 }
 
 inline Tasks deploy_post(

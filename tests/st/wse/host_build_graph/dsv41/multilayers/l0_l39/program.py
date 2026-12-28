@@ -91,7 +91,9 @@ class Backbone:
         self.cores = tuple(physical_core_id(owner) for owner in range(CORES))
         self.core_index = {core: index for index, core in enumerate(self.cores)}
         self.windows = tuple(memory.get_base_addr(coreid=core) for core in self.cores)
-        self.application_bytes = min(window.nbytes for window in self.windows)
+        # Each Core can hold Query plus either the QR packet or Hidden.
+        self.receiver_bytes = 32768 + ((10560 + 127) // 128) * 128
+        self.application_bytes = min(window.nbytes for window in self.windows) - self.receiver_bytes
         self.peak_bytes = {}
 
     def _check_sram(self):
@@ -115,7 +117,7 @@ class Backbone:
         root = self.root / step.family
         if step.family not in self.built:
             self.built[step.family] = self.programs[step.family].build(build_dir=root, publish_layer_output=True)
-        inputs = dict(vars(sample), publish_layer_output=True, remote_expert_outputs=remote)
+        inputs = dict(vars(sample), graph_inputs=True, publish_layer_output=True, remote_expert_outputs=remote)
         if self.layers:
             previous = self.layers[-1]
             inputs["previous_layer"] = previous
@@ -178,7 +180,7 @@ class Backbone:
 
 
 @contextmanager
-def deploy(worker, samples, *, device_ids, build_dir):
+def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None):
     """Use one transaction for static writes and retain all owners through the readback."""
     model = Backbone(worker, device_ids, build_dir)
     batch = None
@@ -186,6 +188,8 @@ def deploy(worker, samples, *, device_ids, build_dir):
         with SramBinding(worker) as batch:
             for step, (inputs, remote) in zip(model.steps, samples, strict=True):
                 model.plan(batch, step, inputs, remote)
+        if dispatch_dir is not None:
+            model.layers[0].config.output_prefix = str(dispatch_dir)
         model.run = execute(model, batch)
         yield model
     finally:

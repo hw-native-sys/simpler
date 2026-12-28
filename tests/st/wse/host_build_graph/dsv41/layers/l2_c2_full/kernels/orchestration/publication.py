@@ -32,6 +32,8 @@ def _allocation(tensor):
 def _front_operands(front):
     for name in ("query", "window"):
         descriptor = front["outputs"][name]
+        if "ranks" in descriptor:
+            continue
         for child, cores in enumerate(descriptor["cores"]):
             for core in cores:
                 yield descriptor["operands"][child][core]

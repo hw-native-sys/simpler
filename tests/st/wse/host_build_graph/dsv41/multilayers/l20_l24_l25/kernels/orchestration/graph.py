@@ -55,7 +55,8 @@ def _shared_root(layers):
 
 
 def _headers(layers):
-    root = layers[20].build_dir / "chain"
+    first = layers[20]
+    root = first.build_dir / "chain"
     root.mkdir(parents=True, exist_ok=True)
     steps = schedule()
     data = []
@@ -63,13 +64,13 @@ def _headers(layers):
         binding = layers[layer]
         front = binding.stages["front"]["bindings"]
         data.append((binding.bindings.records, front.records, None))
-    sram_windows = len(layers[20].bindings.windows)
-    Table().write(root, [steps[n] for n in LAYERS], layers[20].device_ids, data, sram_windows=sram_windows)
+    table = Table(len(first.bindings.windows), first.chain_tasks[0])
+    table.write(root, [steps[n] for n in LAYERS], first.device_ids, data)
     return root / "bindings.h"
 
 
 def compile_chain(layers):
-    """Return one ChipCallable and its four original writer-root TaskArgs, without registering or launching."""
+    """Return one ChipCallable and its shared single-Device root arguments."""
     if set(layers) != set(LAYERS):
         raise ValueError("the resident chain requires L20, L24 and L25")
     tasks = _shared_root(layers)

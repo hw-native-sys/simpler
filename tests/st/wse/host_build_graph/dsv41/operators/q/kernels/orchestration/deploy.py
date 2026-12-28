@@ -552,13 +552,14 @@ def _operand(batch, ep, *, shapes=None, dtype=DataType.UINT8):
     return batch.view(ep.tensor(shapes=shapes, dtype=dtype), child=ep.child, core=ep.core, address=ep.address)
 
 
-def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=None, fused_q=False):
+def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=None, fused_q=False, qr_cores=()):
     """Reserve the shared producer/consumer fields selected by the real QR and Scan roles."""
     devices = tuple(device_ids)
     mode = inputs["quant_mode"]
     transform = mode != 2
-    ranks = {(x.child, x.core): i for i, (x, _) in enumerate(qr)}
-    if len(qr) != len(ranks) or len(qr) != 64:
+    sites_qr = [(x.child, x.core) for x, _ in qr] if qr else [(0, core) for core in qr_cores]
+    ranks = {site: i for i, site in enumerate(sites_qr)}
+    if len(sites_qr) != len(ranks) or len(sites_qr) != 64:
         raise ValueError("Q requires exactly 64 physical QR receivers")
     sites = {site: key for key, site in active.items()}
     if len(sites) != len(active):
@@ -589,8 +590,8 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
 
     projecting = []
     halves = []
-    for j, (x, sx) in enumerate(qr):
-        f = frames[x.child, x.core]
+    for j, site in enumerate(sites_qr):
+        f = frames[site]
         halves.append(f)
         write(f, "qb_ctl", f.projection_control())
         write(f, "weight", inputs["weight_payload"][64 * j : 64 * (j + 1)].tobytes())
@@ -598,7 +599,8 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         if j % 2 and not fused_q:
             for name in ("sine", "cosine"):
                 write(f, name, inputs[name][:16].tobytes())
-        projecting.append((x.core, f.arena.slice(0, f.qb_extent).tensor(), x.tensor, sx.tensor))
+        operands = tuple(v.tensor for v in qr[j]) if qr else ()
+        projecting.append((site[1], f.arena.slice(0, f.qb_extent).tensor(), *operands))
 
     tables = {}
     endpoints = {"scan_q": {}, "scan_weights": {}}

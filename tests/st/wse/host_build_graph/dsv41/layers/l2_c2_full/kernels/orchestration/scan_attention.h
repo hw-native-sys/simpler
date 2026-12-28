@@ -17,13 +17,16 @@
 namespace dsv41::l2_c2_full {
 inline orchestration::Tasks deploy_scan_attention(
     orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &stored,
-    const orchestration::Tasks &post, const orchestration::Tasks &visible, const orchestration::Tasks &window
+    const orchestration::Tasks &post, const orchestration::Tasks &visible, const orchestration::Tasks &window,
+    const std::vector<Tensor> &query
 ) {
     using orchestration::joined;
     namespace b = l2_bindings;
     const auto scan = b::scan(root);
     const auto selected = graph.call(scan->value, retrieval::deploy<true>, joined(stored, post));
     const auto attention = b::attention(root);
-    return graph.call(attention->value, sparse_attn::deploy<true>, joined(selected, joined(visible, window)));
+    return graph.call(
+        attention->value, sparse_attn::deploy_with_query, joined(selected, joined(visible, window)), query
+    );
 }
 }  // namespace dsv41::l2_c2_full

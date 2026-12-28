@@ -11,6 +11,7 @@
 #pragma once
 #include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
+#include "layout.h"
 #include <array>
 #include <vector>
 
@@ -23,16 +24,22 @@ inline void validate(const ChipTaskArgs &root) {
         throw std::invalid_argument("invalid QKV root arguments");
 }
 
-inline void deploy_query(const ChipTaskArgs &root) {
+inline void project_query(const ChipTaskArgs &root, const std::vector<Tensor> &delivered) {
     validate(root);
     std::vector<CoreTaskArgs> blocks(64);
-    std::vector<Tensor> queries(64);
+    std::vector<Tensor> queries(64), packed(delivered.empty() ? 64 : 0);
     WseLaunchSpec launch;
     launch.thread_num = 4;
     for (unsigned rank = 0; rank < 64; ++rank) {
-        queries[rank] = root.tensor(rank).ref();
+        const auto &frame = root.tensor(rank).ref();
+        if (delivered.empty()) packed[rank] = frame.slice(0, 0, layout::WQ, 1, true);
+        const auto &input = delivered.empty() ? packed[rank] : delivered.at(rank);
+        queries[rank] = !delivered.empty() ? frame : frame.slice(0, layout::WQ, frame.nbytes());
+        if (input.nbytes() != layout::WQ || queries[rank].nbytes() != layout::QUERY + 8192 - layout::WQ)
+            throw std::invalid_argument("invalid Q frame split");
         queries[rank].manual_dep = true;
         blocks[rank].add_inout(queries[rank]);
+        blocks[rank].add_input(input);
         launch.placement.emplace_back(physical_core_id(root, 2, rank, interleaved_owner(rank)));
         launch.block_args.push_back(&blocks[rank]);
     }
@@ -41,12 +48,13 @@ inline void deploy_query(const ChipTaskArgs &root) {
     orchestration::submit(root.scalar<unsigned>(1) ? CompensatedKernel : QueryKernel, args, launch);
 }
 
-inline void deploy_kv(const ChipTaskArgs &root) {
+inline void deploy_query(const ChipTaskArgs &root) { project_query(root, {}); }
+inline void project_kv(const ChipTaskArgs &root, const std::vector<Tensor> &delivered) {
     validate(root);
     const auto device = rt_wse_device_id();
     const auto group = root.scalar<unsigned>(0);
     std::vector<CoreTaskArgs> blocks(40);
-    std::vector<Tensor> keys(40), tables(40);
+    std::vector<Tensor> keys(40), tables(40), packed(delivered.empty() ? 40 : 0);
     std::vector<wse::GroupEndpoint> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -56,11 +64,18 @@ inline void deploy_kv(const ChipTaskArgs &root) {
             physical_core_id(root, 2, 64 + rank, region_owner(rank % ReticleCount, 20 + rank / ReticleCount));
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, core, pe});
-        keys[rank] = root.tensor(64 + rank).ref();
+        const auto &frame = root.tensor(64 + rank).ref();
+        if (delivered.empty()) packed[rank] = frame.slice(0, 0, layout::KV_CODES, 1, true);
+        const auto &input = delivered.empty() ? packed[rank] : delivered.at(rank);
+        keys[rank] = !delivered.empty() ? frame : frame.slice(0, layout::KV_CODES, frame.nbytes());
+        if (input.nbytes() != layout::KV_CODES ||
+            keys[rank].nbytes() != (rank < 32 ? layout::KV_BYTES : layout::KV_ROTATION) - layout::KV_CODES)
+            throw std::invalid_argument("invalid KV frame split");
         tables[rank] = root.tensor(104 + rank).ref();
         keys[rank].manual_dep = tables[rank].manual_dep = true;
         blocks[rank].add_inout(keys[rank]);
         blocks[rank].add_input(tables[rank]);
+        blocks[rank].add_input(input);
         blocks[rank].add_scalar(rank, device, group);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[rank]);
@@ -72,4 +87,5 @@ inline void deploy_kv(const ChipTaskArgs &root) {
     orchestration::submit(KvKernel, args, launch);
 }
 
+inline void deploy_kv(const ChipTaskArgs &root) { project_kv(root, {}); }
 }  // namespace dsv41::window_qkv

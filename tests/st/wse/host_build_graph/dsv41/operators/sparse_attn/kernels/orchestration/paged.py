@@ -68,6 +68,8 @@ def _sources(batch, front, devices, name, shape, dtype):
         or tuple(descriptor["device_ids"]) != devices
     ):
         raise ValueError("attention producer belongs to another Worker or mapping")
+    if "ranks" in descriptor:
+        return {(0, core): rank for core, rank in descriptor["ranks"].items()}
     sources = {}
     for group in FA_GROUPS:
         for owner in group:
@@ -88,7 +90,7 @@ def _sources(batch, front, devices, name, shape, dtype):
                 raise ValueError(f"invalid completed {name} replica")
             # This is the actual in-graph writer, not a second borrowed input.
             batch.indirect_input(source)
-            sources[0, core] = source
+            sources[0, core] = source.tensor if name == "query" else source
     return sources
 
 
@@ -164,7 +166,7 @@ def _plan(batch, inputs, devices, cores):
                     size=size,
                     root=0,
                     extra=extra,
-                    query=query.tensor,
+                    query=query,
                     metadata=(1, 1, 2, words, slots, count, role, len(unique)),
                     window=window.get(site, window[group[0]]).tensor if not lane else None,
                     visible=slots_in_lane,

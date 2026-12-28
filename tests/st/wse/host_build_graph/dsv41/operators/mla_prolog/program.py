@@ -55,6 +55,7 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
     fields = dict(
         hc=front,
         pending_x=pending_x,
+        graph_inputs=inputs.get("graph_inputs", False),
         qa_gamma=encode_bf16(gamma),
         qkv=qkv,
         cache=cache,

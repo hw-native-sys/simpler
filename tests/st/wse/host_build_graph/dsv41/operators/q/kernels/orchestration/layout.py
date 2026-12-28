@@ -45,10 +45,10 @@ def arguments(stages, kernel):
             raise ValueError("Q accepts only projection and postprocessing stages")
         args = TaskArgs()
         flat = tuple(blocks)
-        for _, output, first, second in flat:
+        for _, output, *operands in flat:
             args.add_tensor(output, TensorArgType.INOUT)
-            args.add_tensor(first, TensorArgType.INPUT)
-            args.add_tensor(second, TensorArgType.INPUT)
+            for tensor in operands:
+                args.add_tensor(tensor, TensorArgType.INPUT)
         if flat:
             for value in (len(flat), stage, kernel, *physical_core_words(core for core, *_ in flat)):
                 args.add_scalar(value)

@@ -36,6 +36,9 @@ from .layout import (
     WORKSPACE_BYTES,
 )
 
+# K216 interleaves reticles within each head and lane. Attention visits lanes first.
+_DEFAULT_QUERY_RANKS = [4 * (4 * lane + head) + shard for shard in range(4) for head in range(4) for lane in range(5)]
+
 
 @dataclass
 class Deployment:
@@ -60,6 +63,7 @@ def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
     outputs = {}
     endpoints = []
     flat_cores = []
+    query_ranks = []
     for shard in range(4):
         child = 0
         for token in range(2 * shard, 2 * shard + 2):
@@ -74,6 +78,9 @@ def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
                     native = dict(fields)
                     native["workspace"] = workspace.tensor(shapes=(size,), dtype=DataType.UINT8)
                     for name in slots:
+                        if name == "query" and isinstance(native[name], int):
+                            query_ranks.append(native[name])
+                            continue
                         direction = TensorArgType.INOUT if name == "workspace" else TensorArgType.INPUT
                         if name not in native:
                             native[name] = workspace.tensor((1,), unused[name])
@@ -87,8 +94,14 @@ def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
     if paged is not None:
         stage.add_tensor(paged.pool[0], TensorArgType.INPUT)
     baseline = tuple(physical_core_id(o) for owners in FA_GROUPS for o in owners)
-    words = () if tuple(flat_cores) == baseline else physical_core_words(flat_cores)
     role_words = tuple(paged.roles) if paged is not None else ()
+    if query_ranks and len(query_ranks) != len(flat_cores):
+        raise ValueError("incomplete graph Query routing")
+    # An explicit Query map always follows the Core map, even when only the source changed.
+    routed = query_ranks and query_ranks != _DEFAULT_QUERY_RANKS
+    words = physical_core_words(flat_cores) if routed or tuple(flat_cores) != baseline else ()
+    if routed:
+        words += physical_core_words(query_ranks, distinct=False)
     for value in (group, *role_words, *words):
         stage.add_scalar(value)
     return Deployment(stage, outputs, tuple(endpoints), dict(workspaces), device_ids)
@@ -121,6 +134,8 @@ def _resident(batch, source, devices, owner, shape, dtype):
     core = physical_core_id(owner, source.get("physical_cores"))
     if source["layout"] != "fa_source_owner_order" or tuple(source["device_ids"]) != devices:
         raise ValueError("attention requires actual FA producer owners")
+    if "ranks" in source:
+        return source["ranks"][core]
     view = source["operands"][shard][core]
     child = 0
     if (
@@ -320,7 +335,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement, publish=False):
             padded[:, :8] = query[token, half * 32 : (half + 1) * 32].reshape(4, 8, 512)
             q_tensor = static(QUERY, padded.reshape(64, 512), DataType.BFLOAT16)
         else:
-            q_tensor = q.tensor
+            q_tensor = q if isinstance(q, int) else q.tensor
         valid = np.zeros(128, bool)
         valid[: len(positions)] = positions >= 0
         _workspace(batch, field, initialized, compact=q is not None, root=not lane)
