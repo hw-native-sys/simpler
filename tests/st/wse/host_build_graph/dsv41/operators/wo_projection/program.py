@@ -31,7 +31,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensa
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 7 + [D.SCALAR] * 4,
+        signature=[D.INOUT] + [D.IN] * 6 + [D.SCALAR] * 8,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore" / ("compensated.cpp" if compensated_wo_a else "standard.cpp")),
             core_type="",
@@ -90,8 +90,6 @@ def arguments(binding, *, group_id):
     args = TaskArgs()
     for tensor in binding["arenas"]:
         args.add_tensor(tensor, TensorArgType.INOUT)
-    for tensor in binding["tables"]:
-        args.add_tensor(tensor, TensorArgType.INPUT)
     mask_lo = mask_hi = 0
     ranks = []
     for slot, (rank, fields) in enumerate(zip(binding["projections"], binding["operands"], strict=True)):
@@ -123,7 +121,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
         platform=platform,
-        signature=[D.INOUT] * 80 + [D.IN] * 464 + [D.SCALAR] * 22,
+        signature=[D.INOUT] * 80 + [D.IN] * 384 + [D.SCALAR] * 22,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=KernelCompiler(platform).compile_orchestration(

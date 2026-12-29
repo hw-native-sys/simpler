@@ -365,7 +365,7 @@ def verify_indexer(binding):
     counts = Counter()
     check_qw_tables(binding.worker, index, counts)
     assert len(weights.inputs) == len(weights.placement) == len(weights.partials) == 80
-    assert len(weights.reduced) == 8 and len(weights.tables) == 9
+    assert len(weights.reduced) == 8 and all(ep.core == weights.weight.core for ep in weights.reduced)
     for rank, (ep, site) in enumerate(zip(weights.inputs, weights.placement, strict=True)):
         assert (ep.child, ep.core) == site and ep.nbytes == 1024
         assert same_span(ep, binding.stages["front"].outputs["norm"][rank])

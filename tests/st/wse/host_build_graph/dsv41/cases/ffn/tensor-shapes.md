@@ -32,41 +32,39 @@ unless they also need that slot’s codes and scales for Up. Gate and
 FFN can map a rank to different physical Cores. Each operator's `placement`
 contains 120 distinct Core IDs in logical owner order. Ranks 0–79 compute
 the three routed Down experts and ranks 80–119 compute the shared expert.
-The four `gather_rows` peer tables retain 24/24/24/36 members in Up column
-order, including all producers. Only 80/80/80/40 Down consumers receive H.
-Producer-only members participate in the barriers with zero payload.
+The four Up→Down transfers use `wse::allgather(24/36)` over each Up group (24/24/24/36 members, fixed strides `RoutedPackStride = 100 B` / `SharedPackStride = 68 B`) followed by concurrent `wse::broadcast` from `Up ∩ Down` intersection cores to the 80/80/80/40 Down consumers.
 
 Root-only output uses root-first column order. Retaining Down shards
 for Combine uses ascending logical rank order. Each lane supplies
-one contiguous column interval to the root through `gather_rows`. Resident
+one contiguous column interval to the root through `wse::gather(80/40)`. Resident
 Down shards retain all C rows. For Combine,
 one PE per expert reads the Gate origin map once and packs the eight local
 rows in token order.
 
 When a layer publishes its output, K136 follows K244 in the same graph.
 K244 drains the packed Down writes and synchronizes across all 120 Cores
-before returning. K136 rank `r` executes on physical Core `36 * (r % 4) + r // 4` on the same Device.
-Each Combine Core receives a 600-byte SRAM table in the layer initialization batch.
-It names three routed `[8,64]` shards, shared shard `r // 2` of shape
-`[8,128]`, eight ordered Gate selections, the HC residual, HC coefficients
-and the caller's `[8,3,64]` EP returns. Gate roots hold a complete gathered
-selection table. HC produces identical coefficients at every AllReduce
-participant. Each receiver uses its local replicas when present.
+before returning. The 80 hidden owners execute K136 in interleaved region order. Additional
+source Cores participate only in delivery. Each receiver has a 600-byte
+input directory describing three routed shards, one shared shard, eight
+selections, the HC residual, coefficients and EP returns. Orchestration
+resolves physical addresses and prepares an AllToAllV plan. Each owner has
+a separate 32 KiB communication arena for the plans and received fields.
 
-K136 uses `gather_segments` to bring half `r % 2` of each shared row into
-a dedicated 1 KiB SRAM region on the consumer Core. Each PE gathers
-tokens `pe` and `pe + 4` and calls `pipe_sync()` before consuming those rows.
-For the routed sum and HC residual, each PE reads local rows directly
-and uses indexed transfers into its unpublished output row for peer rows.
-A Core without a local HC coefficient replica also needs a 96-byte row per
-PE until the residual computation finishes. Host EP returns occupy 3072
+AllToAllV delivers the three routed shards and the eight alternating
+128-byte shared rows for each destination. The shared rows land in the
+1 KiB output-frame scratch. The kernel consumes local fields directly.
+When all eight Gate selection records (48 B each) reside within the 80 Combine
+cores, K136 collects them via `wse::gather(8/9, 48 B)` onto the root and then
+distributes all 384 B via `wse::broadcast(80, 384 B)` (otherwise the root stages
+the external records before broadcasting).
+Host EP returns occupy 3072
 bytes per Core. Resident returns keep their original views. The published
 outputs are contiguous BF16 `x[8,4,64]` and FP32 `pre_mix[8,4]` on each
 of the 80 hidden owners. K136 joins the dense HC QA Group once at exit,
 after draining those writes.
 
-The four H gathers read immutable Up shards and write separate expert fields.
-Together they cover all 480 PEs, as do the four Down publications. Each set of
+The four H `allgather` + `broadcast` exchanges read immutable Up shards and write separate expert fields.
+Together they cover all 480 PEs, as do the four Down `gather` publications. Each set of
 transfers shares one ready barrier and one completion barrier on the 120-Core
 Group. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16
 zero Tile in M16 layout (512 B). The standalone test reads complete H views on

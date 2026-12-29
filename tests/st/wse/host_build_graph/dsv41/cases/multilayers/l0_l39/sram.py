@@ -170,10 +170,11 @@ def audit_receivers(directory, model):
             ("qr", front["qkv"]["query_cores"], 10560),
             ("query", front["outputs"]["query"]["cores"], 32768),
         ):
-            targets, tables = front["delivery"][name]
+            targets, sources = front["delivery"][name]
             assert not targets
             owners = [core for row in cores for core in row] if name == "query" else cores
-            assert len(tables) == len(owners) == {"hidden": 40, "qr": 64, "query": 80}[name]
+            assert len(owners) == {"hidden": 40, "qr": 64, "query": 80}[name]
+            assert len(sources) == {"hidden": 80, "qr": 80, "query": 64}[name]
             expected.update((core, size) for core in owners)
     assert Counter((v["core"], v["bytes"]) for v in values) == expected
     for v in values:

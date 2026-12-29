@@ -11,7 +11,6 @@
 import json
 import os
 import selectors
-from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
@@ -22,7 +21,6 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common import peer_binding, tensor_transfer
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.shared_gm.test_gm_grants import read
@@ -481,160 +479,3 @@ def test_cached_direct_tables_reject_reallocated_source_identity(tmp_path, st_pl
         assert read(worker, target, size) == bytes([37]) * size
     finally:
         worker.close()
-
-
-def _exchange_plan(worker, memories, devices, sources, receivers, kind, barriers):
-    options = dict(device_ids=devices, global_offset=8192, local_barriers=barriers)
-    if kind == "regions":
-        regions = [peer_binding.Region(i, 96, source) for i, source in enumerate(sources)]
-        return native.prepare_regions(worker, regions, receivers, memories, members=len(sources), **options)
-    group = dict(kind=kind, sources=sources, receivers=receivers, rows=1)
-    groups = [group]
-    if kind == "segments" and not barriers:
-        # Each group is safe in isolation. Only a plan-wide check sees the swap.
-        groups = [dict(group, receivers=[receiver]) for receiver in receivers]
-    return native.prepare(worker, groups, memories, **options)
-
-
-@pytest.mark.parametrize("kind", ["segments", "regions", "rows"])
-@pytest.mark.parametrize("barriers", [False, True])
-def test_native_exchange_preserves_unread_sources(st_platform, st_device_ids, kind, barriers):
-    devices = [st_device_ids[i] for i in (0, 3, 1, 2)]
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
-    try:
-        handles = native.build(st_platform).register(worker, [2 if barriers else 1])
-        worker.init()
-        memories = [worker.device_memory(worker_id=i) for i in range(4)]
-        locations = [(0, 2), (1, 6)]
-        if barriers:
-            locations.extend([(0, 3), (1, 7)])
-        sources = [
-            Endpoint(memories[child].get_base_addr(coreid=core) + 4096, 1024, child, core, devices[child])
-            for child, core in locations
-        ]
-        for rank, source in enumerate(sources):
-            upload(worker, source.address, np.full(1024, 10 + rank, dtype=np.uint8))
-
-        def prepare(shift):
-            receivers = []
-            for rank, source in enumerate(sources):
-                if kind == "rows":
-                    data = tuple(512 if rank < 2 and i > 1 - rank else 0 for i in range(len(sources) + 1))
-                else:
-                    data = [(1 - rank, 96 if kind == "regions" else 0, 0, 512)] if rank < 2 else []
-                receivers.append((rank, source, source.slice(shift, 512), data))
-            return _exchange_plan(worker, memories, devices, sources, receivers, kind, barriers)
-
-        for shift in (0, 256):
-            with pytest.raises(ValueError, match="overlap"):
-                prepare(shift)
-        for rank, source in enumerate(sources):
-            assert read(worker, source.address, 1024) == bytes([10 + rank]) * 1024
-        plan = prepare(512)
-        assert not plan.publications
-
-        def root(orch, _args, config):
-            plan.launch(orch, handles, config)
-
-        worker.submit(worker.register(root, kind="orch")).wait(timeout=90)
-        for rank, source in enumerate(sources):
-            second = 11 - rank if rank < 2 else 10 + rank
-            assert read(worker, source.address, 1024) == bytes([10 + rank]) * 512 + bytes([second]) * 512
-    finally:
-        worker.close()
-
-
-@pytest.mark.parametrize("kind", ["segments", "regions", "window-first", "allocation-first"])
-def test_native_exchange_retains_indirect_source(st_platform, st_device_ids, kind):
-    devices = [st_device_ids[i] for i in (0, 3, 1, 2)]
-    with ExitStack() as stack:
-
-        def pipe():
-            pair = os.pipe()
-            for fd in pair:
-                stack.callback(os.close, fd)
-            return pair
-
-        report, gate = pipe(), pipe()
-        worker = Worker(
-            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
-            platform=st_platform,
-            runtime="host_build_graph",
-        )
-        stack.callback(worker.close)
-        handles = native.build(st_platform).register(worker, [1])
-        signature = [D.IN, D.INOUT] + [D.SCALAR] * 3
-        pause = worker.register(
-            build_callable(
-                st_platform,
-                Path(__file__).parent / "kernels",
-                "reuse_orchestration.cpp",
-                signature,
-                [("reuse_copy.cpp", signature)],
-            )
-        )
-        worker.init()
-        memories = [worker.device_memory(worker_id=i) for i in range(4)]
-        original = memories[0].alloc_local([2], shape=(512,), dtype=DataType.UINT8)[0]
-        upload(worker, original, np.full(512, 37, dtype=np.uint8))
-        source = Endpoint(original, 512, 0, 2, devices[0])
-        dst = Endpoint(memories[1].get_base_addr(coreid=6) + 4096, 512, 1, 6, devices[1])
-        # Only the endpoint table mentions the source. All explicit operands live on D3.
-        receivers = [(0, dst, dst, [(0, 0 if kind == "segments" else 96, 0, 512)])]
-        if kind in ("window-first", "allocation-first"):
-            window = Endpoint(memories[0].get_base_addr(coreid=2), 512, 0, 2, devices[0])
-            assert window.address.base == original.base and window.address.identity != original.identity
-            aliases = (window, source) if kind == "window-first" else (source, window)
-            regions = [peer_binding.Region(0, 96, endpoint) for endpoint in aliases]
-            plan = native.prepare_regions(
-                worker,
-                regions,
-                receivers,
-                memories,
-                members=1,
-                device_ids=devices,
-                global_offset=8192,
-                local_barriers=False,
-            )
-            assert len(plan.region_binding.regions) == 1
-        else:
-            plan = _exchange_plan(worker, memories, devices, [source], receivers, kind, False)
-        args = TaskArgs()
-        for offset, tag in ((8192, TensorArgType.INPUT), (8704, TensorArgType.INOUT)):
-            address = memories[1].get_base_addr(coreid=6) + offset
-            args.add_tensor(address.tensor(shapes=(128,), dtype=DataType.FLOAT32), tag)
-        for value in (report[1], gate[0], 2):
-            args.add_scalar(value)
-
-        def gated(orch, _args, config):
-            first = orch.submit_next_level(pause, args, config, worker=1)
-            plan.launch(orch, handles, config, dependencies=(first,))
-
-        handle = worker.submit(worker.register(gated, kind="orch"))
-        try:
-            with selectors.DefaultSelector() as poller:
-                poller.register(report[0], selectors.EVENT_READ)
-                assert poller.select(30), "exchange predecessor did not reach the gate"
-            assert len(os.read(report[0], 16)) == 16
-            with pytest.raises(RuntimeError, match="in-flight"):
-                memories[0].free_local([original])
-        finally:
-            os.write(gate[1], b"x")
-            handle.wait(timeout=90)
-        assert read(worker, dst.address, 512) == bytes([37]) * 512
-        old_base, old_identity = original.base, original.identity
-        memories[0].free_local([original])
-        replacement = memories[0].alloc_local([2], shape=(512,), dtype=DataType.UINT8)[0]
-        assert replacement.base == old_base and replacement.identity != old_identity
-        upload(worker, replacement, np.full(512, 99, dtype=np.uint8))
-
-        def replay(orch, _args, config):
-            plan.launch(orch, handles, config)
-
-        with pytest.raises((ValueError, RuntimeError), match="live|released|closed|revoked"):
-            worker.submit(worker.register(replay, kind="orch")).wait(timeout=90)
-        assert read(worker, dst.address, 512) == bytes([37]) * 512

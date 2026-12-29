@@ -102,21 +102,7 @@ class Binding:
                 raise ValueError("C1 main cache changed after preparation")
 
 
-def _directories(plan, targets, view, table):
-    fields = plan.fields
-    for b in range(plan.batches):
-        partials = [view(fields.get((r, f"partial{b}"), fields[r, "partial0"])) for r in range(80)]
-        for r in plan.roots:
-            if (r, f"table{b}") in fields:
-                table("C1 partial", partials, fields[r, f"table{b}"])
-        if plan.mode == L.CACHE:
-            rows = tuple(view(fields[r, f"row{b}"]) for r in range(8))
-            for j, root in enumerate(plan.roots):
-                peers = (*rows, targets[8 + j]) if b else rows
-                table("C1 K64", peers, fields[root, f"peers{b}"])
-
-
-def _bind(plan, sources, weight, gamma, rotation, slots, targets):
+def _bind(plan, sources, weight, gamma, rotation, slots, targets):  # noqa: PLR0912
     fields, batch = plan.fields, plan.batch
     operands, writes, fixed = {}, [], []
 
@@ -140,6 +126,7 @@ def _bind(plan, sources, weight, gamma, rotation, slots, targets):
         row = layout.row
         for name, (offset, size) in layout.fields.items():
             fields[rank, name] = frame.slice(offset, size)
+        batch.workspace(view(fields[rank, "exchange"]), data=0)
         selected = [0, 0]
         if plan.mode == L.CACHE and row != L.MISSING:
             selected[: plan.batches] = map(int, slots[row::8])
@@ -150,6 +137,8 @@ def _bind(plan, sources, weight, gamma, rotation, slots, targets):
                 fields[row, f"row{b}"] = e
                 runtime(e)
                 target = targets[8 * b + row]
+                if b:
+                    table("C1 following prefix", (target,), fields[rank, "next_prefix"])
                 prefix = Endpoint(target.address, 1024, target.child, target.core, target.device)
                 fields[row, f"k_prefix{b}"] = prefix
             fields[row, "normalized"] = fields[row, "row0"]
@@ -181,7 +170,6 @@ def _bind(plan, sources, weight, gamma, rotation, slots, targets):
                     x = view(dst)
             operands[b, rank] = x.tensor
 
-    _directories(plan, targets, view, table)
     plan.writes = tuple(writes)
     return operands, fixed
 

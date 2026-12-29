@@ -12,7 +12,6 @@
 from simpler.task_interface import DataType
 
 from .....common.deployment import FrameInputs, allocate_frames
-from .....common.peer_binding import prepare_sram_peers
 from .....common.topology import device_id, physical_core_id, region_owner
 from . import layout as L
 
@@ -97,12 +96,12 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
     ]
     payload = L.WEIGHT_BYTES + (0 if pairs else L.ACTIVATION)
     sizes = [
-        length + L.TABLE_BYTES + (payload if projection is not None else 0)
+        length + L.WORKSPACE_BYTES + (payload if projection is not None else 0)
         for projection, length in zip(projections, writable, strict=True)
     ]
     windows, cleanup = allocate_frames(batch, tuple(core for _, core in slots), sizes)
     initial = FrameInputs(batch)
-    partials, tables, operands, arenas, outputs = [None] * 64, [], [], [], []
+    operands, arenas, outputs = [], [], []
     for rank, (child, core) in enumerate(slots):
         address = windows[rank]
 
@@ -111,18 +110,17 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
             return batch.view(start.tensor(shape, dtype), address=start, child=c, core=k)
 
         length = writable[rank]
-        arenas.append(address.tensor((length,), DataType.UINT8))
+        arenas.append(address.tensor((length + L.WORKSPACE_BYTES,), DataType.UINT8))
         outputs.append(field(L.OUT, (8, 64), DataType.BFLOAT16))
         batch.output(outputs[-1])
-        tables.append(field(length, (L.TABLE_BYTES,)))
+        batch.workspace(field(length, (L.WORKSPACE_BYTES,)), data=0)
         projection = projections[rank]
         if projection is None:
             operands.append(None)
             continue
         partial = field(L.PARTIAL, (8, 5120), DataType.FLOAT32)
         batch.workspace(partial)
-        partials[projection] = partial
-        cursor = length + L.TABLE_BYTES
+        cursor = length + L.WORKSPACE_BYTES
         values = []
         for name, shape in L.WEIGHTS:
             view = field(cursor, shape)
@@ -144,8 +142,6 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         if cursor != sizes[rank]:
             raise ValueError("WO frame layout mismatch")
         operands.append((*activation, *values))
-    directory = prepare_sram_peers(batch, name="WO partials", sources=partials, targets=tables)
-    initial.retain(cleanup, tables)
     return dict(
         worker=worker,
         batch=batch,
@@ -158,7 +154,6 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         exchange=bool(remote),
         windows=windows,
         arenas=arenas,
-        tables=directory.endpoints,
         operands=operands,
         sources=pairs,
     )

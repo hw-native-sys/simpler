@@ -20,7 +20,7 @@ namespace dsv41::dspark_swa {
 using Activations = std::array<Tensor, 80>;
 
 inline std::array<Tensor, 40> hidden_outputs(const ChipTaskArgs &qkv) {
-    if (qkv.tensor_count() != 80 || qkv.scalar_count() != 6)
+    if (qkv.tensor_count() != 40 || qkv.scalar_count() != 6)
         throw std::invalid_argument("invalid history KV arguments");
     std::array<Tensor, 40> result;
     for (unsigned i = 0; i < 40; ++i) {

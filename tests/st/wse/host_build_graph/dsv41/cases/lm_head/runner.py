@@ -35,7 +35,7 @@ def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
 
 def check_operands(binding):
     args = binding.root_args
-    roles = [TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.INPUT, TensorArgType.INPUT] * 120
+    roles = [TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.INPUT] * 120
     assert (args.tensor_count(), args.scalar_count()) == (len(roles), 15)
     for index, expected in enumerate(roles):
         assert args.tag(index) == expected and args.transfer(index) == TensorTransfer.NONE
@@ -43,11 +43,10 @@ def check_operands(binding):
     for rank in range(120):
         first, end = (16 * (8080 * i // 120) for i in (rank, rank + 1))
         assert binding.widths[rank] == end - first
-        source, output, directory = (binding.fields[rank, name] for name in ("source", "partial", "directory"))
+        source, output = (binding.fields[rank, name] for name in ("source", "partial"))
         assert output.nbytes == 16 * (end - first)
         assert output.address.base == source.address.base + source.nbytes
-        assert directory.address.base == output.address.base + output.nbytes
-        assert output.core == source.core == directory.core == binding.placement[rank][1]
+        assert output.core == source.core == binding.placement[rank][1]
 
 
 def run_case(case, tmp_path, st_platform, st_device_ids, *, program, placement=None):

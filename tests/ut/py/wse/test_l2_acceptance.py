@@ -15,8 +15,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import Segment
 from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.deploy import plan_layout
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.single_device import deploy_device
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import check_scan_groups
 
 OPTIONS = {"index_ratio": 2, "index_start": 1}
 DEFAULT = tuple(physical_core_id(i) for i in range(120))
@@ -77,13 +76,9 @@ def test_scan_rejects_ninth_cross_region_group_before_touching_worker(cross_regi
 
 
 def test_full_scan_checks_all_four_pe_groups_before_allocating(cross_region_scan_placement):
-    class WorkerWithoutMemory:
-        level = 2
-
+    token_sites = tuple(tuple((0, cross_region_scan_placement[owner]) for owner in group) for group in LI_GROUPS)
     with pytest.raises(ValueError, match="K138 needs 32 cross-region Group slots, capacity 8"):
-        deploy_device(
-            WorkerWithoutMemory(), {}, mode=RetrievalMode.C1, device_id=0, core_ids=cross_region_scan_placement
-        )
+        check_scan_groups(token_sites, lanes=4)
 
 
 def _transfer(offset, data, owner="fa"):

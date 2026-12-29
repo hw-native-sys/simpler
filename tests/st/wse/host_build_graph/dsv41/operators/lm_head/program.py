@@ -37,7 +37,7 @@ class Program:
     def register_device(self, binding, build_dir=None):
         chip = ChipCallable.build(
             platform=self.platform,
-            signature=[D.IN, D.INOUT, D.IN, D.IN] * CORES + [D.SCALAR] * 15,
+            signature=[D.IN, D.INOUT, D.IN] * CORES + [D.SCALAR] * 15,
             func_name="aicpu_orchestration_entry",
             config_name="aicpu_orchestration_config",
             binary=KernelCompiler(self.platform).compile_orchestration(
@@ -145,7 +145,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     binaries = []
     binaries.append(
         CoreCallable.build(
-            signature=[D.IN, D.INOUT, D.IN, D.IN] + [D.SCALAR] * 2,
+            signature=[D.IN, D.INOUT, D.IN, D.SCALAR],
             binary=compiler.compile_incore(
                 str(root / "incore/kernel.cpp"),
                 core_type="",

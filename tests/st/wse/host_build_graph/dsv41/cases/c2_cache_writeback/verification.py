@@ -106,7 +106,12 @@ def _check_probe(plan, stage, probe, batch):
             _check_writer(plan, key["tensors"], 16 + 3 * rank, site, by_site[site])
             if core != records.core:
                 remote.append(site)
-                _table(worker, stage.fields[rank, "record_peer"], (records,))
+                replica = stage.fields[rank, "records"]
+                assert replica.core == core and replica.nbytes == records.nbytes
+                assert (
+                    read(worker, replica, "u1", (replica.nbytes,)).tobytes()
+                    == read(worker, records, "u1", (records.nbytes,)).tobytes()
+                )
     else:
         assert len(probe.writers) == 8 and probe.writers.keys() == by_site.keys()
         for site, src in probe.writers.items():
@@ -162,8 +167,7 @@ def _handoff(plan, stage, batch, ledger):
             assert source.address.base == target.base and source.address.identity == target.address.identity
             if batch:
                 if stage.rows == 8:
-                    sources = tuple(comp.fields[t, "row1"] for t in range(8))
-                    _table(worker, comp.fields[comp.roots[rank], "peers1"], (*sources, source))
+                    _table(worker, comp.fields[comp.roots[rank], "next_prefix"], (source,))
                 else:
                     owner = comp.placement.index((ep.child, ep.core))
                     _table(worker, comp.fields[owner, "next_prefix"], (source,))

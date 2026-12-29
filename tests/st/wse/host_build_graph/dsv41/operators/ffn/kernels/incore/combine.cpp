@@ -14,8 +14,9 @@
 #include "sram_args.h"
 #include "../orchestration/layout.h"
 #include "combine_math.h"
-#include "../../../../common/exchange/indexed_rows.h"
-#include "../../../../common/exchange/segments.cpp"
+#include <wse/collective.h>
+#include <wse/pipe_sync.h>
+#include "../../../../common/peer.h"
 #include "../../../../common/linx_core_context.h"
 
 using namespace pto;
@@ -30,37 +31,17 @@ struct Selection {
 };
 static_assert(sizeof(Selection) == 48);
 
-struct Receiver {
-    unsigned device, core;
-
-    bool local(const peer::Endpoint &ep) const { return ep.device_id == device && ep.core_id == core; }
-
-    template <typename T>
-    T *row(const peer::Endpoint &ep, unsigned index, unsigned count, uint8_t *landing) const {
-        const unsigned bytes = count * sizeof(T);
-        if (local(ep)) return reinterpret_cast<T *>(exchange::range(ep, uint64_t(index) * bytes, bytes));
-        // The previous use of this PE's unpublished row drains before another indexed transfer.
-        pipe_sync();
-        exchange::read_indexed_row(ep, index, bytes, 1, landing);
-        pipe_sync();
-        return reinterpret_cast<T *>(landing);
-    }
-};
-
 void combine_expert_residual(
-    const dsv41::ffn::CombineSources &sources, const Receiver &receiver, BF *shared_rows, unsigned pe, uint8_t *frame
+    const dsv41::ffn::CombineInputs &sources, const Selection *selections, BF *shared_rows, unsigned pe, uint8_t *frame
 ) {
-    using dsv41::ffn::OutputBytes;
     auto *pre_mix = reinterpret_cast<float *>(frame + dsv41::ffn::XBytes);
-    auto *scratch = receiver.local(sources.coefficients) ? nullptr : frame + OutputBytes + pe * 24 * sizeof(float);
     for (unsigned token = pe; token < tokens; token += 4) {
-        // The future x row is private to this PE. A routed row and its selection occupy disjoint intervals.
         auto *pending = frame + token * streams * width * sizeof(BF);
         auto *output = reinterpret_cast<BF *>(pending);
         Vec low, high;
         TEXPANDS(low, 0.0f);
         TEXPANDS(high, 0.0f);
-        const auto &choice = *receiver.row<Selection>(sources.selection[token], 0, 1, pending + width * sizeof(BF));
+        const auto &choice = selections[token];
         unsigned seen = 0;
         for (unsigned k = 0; k < top_k; ++k) {
             const auto expert = static_cast<unsigned>(choice.ids[k]);
@@ -69,10 +50,10 @@ void combine_expert_residual(
 
             BF *values;
             if (expert < local_experts) {
-                values = receiver.row<BF>(sources.packed[expert], token, width, pending);
+                values = reinterpret_cast<BF *>(sources.packed[expert]) + token * width;
             } else {
                 const auto row = token * (top_k - local_experts) + expert - local_experts;
-                values = receiver.row<BF>(sources.remote, row, width, pending);
+                values = reinterpret_cast<BF *>(sources.remote) + row * width;
             }
             Vec low_values, high_values;
             load_bf16(low_values, values);
@@ -88,8 +69,8 @@ void combine_expert_residual(
         Vec shared_low, shared_high;
         load_bf16(shared_low, shared);
         load_bf16(shared_high, shared + tile_width);
-        auto *post_z = receiver.row<BF>(sources.post_z, token, streams * width, pending);
-        const auto *coeff = receiver.row<float>(sources.coefficients, token, 24, scratch);
+        auto *post_z = reinterpret_cast<BF *>(sources.post_z) + token * streams * width;
+        const auto *coeff = reinterpret_cast<const float *>(sources.coefficients) + token * 24;
         VecTileM32<float, 1, streams> mix;
         global_tensor<const float, RowMajor<1, streams>> source(coeff);
         global_tensor<float, RowMajor<1, streams>> dest(pre_mix + token * streams);
@@ -103,32 +84,111 @@ void combine_expert_residual(
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    const unsigned rank = args[2], device = args[3], core = get_core_id(args);
-    const Receiver receiver{device, core};
-    wse::SramView frame, table;
-    if (rank >= 80 || !wse::make_sram_view(args, *reinterpret_cast<const Tensor *>(args[0]), frame, core) ||
-        !wse::make_sram_view(args, *reinterpret_cast<const Tensor *>(args[1]), table, core) ||
-        table.bytes != sizeof(dsv41::ffn::CombineSources))
-        __builtin_trap();
-    const auto &sources = *reinterpret_cast<const dsv41::ffn::CombineSources *>(table.address);
-    const auto scratch = receiver.local(sources.coefficients) ? 0 : dsv41::ffn::CoefficientScratch;
-    if (frame.bytes != dsv41::ffn::CombineFrameBytes + scratch) __builtin_trap();
+    const unsigned rank = args[2], pe = get_pe_id();
+    const uint64_t dev_core = static_cast<uint64_t>(args[3]);
+    const uint32_t device = static_cast<uint32_t>(dev_core);
+    const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
     operator_linx::invoke(args, [&] {
-        auto group = wse::init_group(args, args[4]);
-        auto *local = reinterpret_cast<uint8_t *>(frame.address);
-        constexpr unsigned row_bytes = width * sizeof(BF);
-        const unsigned landing = dsv41::ffn::OutputBytes + scratch;
-        const unsigned pe = get_pe_id();
-        const auto &shared = sources.packed[local_experts];
-        // K244 drains the packed Down writes and joins the full-die Group before returning.
-        // TODO(sync issue #33): Subscribe to the source owner when producer-level readiness is available.
-        const auto lane = peer::mixed_group(local, frame.bytes, 0, 1, &shared, device);
-        exchange::gather_segments(lane, pe, tokens, [&](unsigned token) {
-            return exchange::Segment{0, (2 * token + rank % 2) * row_bytes, landing + token * row_bytes, row_bytes};
-        });
-        // Gather segments and the weighted sum assign the same token rows to each PE.
+        if (rank >= 80) {
+            if (!pe) {
+                const unsigned count = args[5];
+                for (unsigned i = 0; i < count; ++i) {
+                    const uint64_t s0 = static_cast<uint64_t>(args[6 + 2 * i]);
+                    const uint64_t s1 = static_cast<uint64_t>(args[7 + 2 * i]);
+                    const uint32_t src_off = static_cast<uint32_t>(s0 & 0xffffffffu);
+                    const uint32_t dst_off = static_cast<uint32_t>(s0 >> 32);
+                    const uint32_t bytes = static_cast<uint32_t>(s1 & 0xffffffu);
+                    const uint32_t notify_off = static_cast<uint32_t>((s1 >> 24) & 0x7ffffffu);
+                    const uint32_t dst_core = static_cast<uint32_t>(s1 >> 51);
+                    wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
+                    wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
+                    wse::alltoallv(args, pair, &send, 1u, {0u, 0u});
+                }
+            }
+            pipe_sync();
+            return;
+        }
+        const auto *arena = reinterpret_cast<const uint8_t *>(static_cast<uint64_t>(args[6]));
+        auto *arena_mut = const_cast<uint8_t *>(arena);
+        if (!pe) {
+            const auto &ext = *reinterpret_cast<const dsv41::ffn::ExtRecvTable *>(arena + dsv41::ffn::ExtInfoOffset);
+            for (unsigned i = 0; i < ext.count; ++i) {
+                const auto &e = ext.entries[i];
+                wse::CollectiveGroup<2> pair{1u, {{{device, e.src_core}, {device, local_core}}}};
+                wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
+            }
+            const auto *plan = reinterpret_cast<const uint8_t *>(static_cast<uint64_t>(args[5]));
+            const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<80> *>(plan);
+            const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
+            const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4);
+            const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12);
+            wse::alltoallv(args, hdr, sends, send_count, recv);
+        }
         pipe_sync();
-        combine_expert_residual(sources, receiver, reinterpret_cast<BF *>(local + landing), pe, local);
+        auto group = wse::init_group(args, args[4]);
+        group.sync();
+        const auto &sel_hdr =
+            *reinterpret_cast<const dsv41::ffn::SelGatherHeader *>(arena + dsv41::ffn::SelGatherHdrOff);
+        if (!pe && sel_hdr.gather_n) {
+            const uint8_t *tbl = arena + dsv41::ffn::SelGatherTblOff;
+            auto run_sg = [&](auto tag) {
+                const auto &g = *reinterpret_cast<const dsv41::ffn::Table<decltype(tag)::value> *>(tbl);
+                wse::gather(args, g.group, g.buffers, 48u);
+            };
+            switch (sel_hdr.gather_n) {
+            case 2u:
+                run_sg(std::integral_constant<size_t, 2>{});
+                break;
+            case 3u:
+                run_sg(std::integral_constant<size_t, 3>{});
+                break;
+            case 4u:
+                run_sg(std::integral_constant<size_t, 4>{});
+                break;
+            case 5u:
+                run_sg(std::integral_constant<size_t, 5>{});
+                break;
+            case 6u:
+                run_sg(std::integral_constant<size_t, 6>{});
+                break;
+            case 7u:
+                run_sg(std::integral_constant<size_t, 7>{});
+                break;
+            case 8u:
+                run_sg(std::integral_constant<size_t, 8>{});
+                break;
+            case 9u:
+                run_sg(std::integral_constant<size_t, 9>{});
+                break;
+            default:
+                __builtin_trap();
+            }
+        }
+        pipe_sync();
+        group.sync();
+        if (!pe && sel_hdr.is_root) {
+            for (unsigned t = 0; t < 8; ++t)
+                peer::copy_bytes(
+                    arena_mut + dsv41::ffn::GatherOffset + t * 48u,
+                    arena_mut + dsv41::ffn::SelGatherDstOff + sel_hdr.perm[t] * 48u, 48u
+                );
+            pipe_sync();
+        }
+        const auto &sources = *reinterpret_cast<const dsv41::ffn::CombineInputs *>(arena);
+        if (!pe) {
+            const auto *bcast = arena + dsv41::ffn::BroadcastOffset;
+            const auto &bgroup = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bcast);
+            constexpr size_t BufOff = (sizeof(wse::CollectiveGroup<80>) + 3u) & ~3u;
+            const auto &bbufs = *reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(bcast + BufOff);
+            wse::broadcast(args, bgroup, bbufs, dsv41::ffn::SelectionBytes);
+        }
+        pipe_sync();
+        wse::init_block_group(args).sync();
+        const auto *selections = reinterpret_cast<const Selection *>(arena + dsv41::ffn::SelectionOffset);
+        const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
+        auto *local = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
+        const unsigned landing = frame.nbytes() - dsv41::ffn::SharedScratch;
+        combine_expert_residual(sources, selections, reinterpret_cast<BF *>(local + landing), pe, local);
         pipe_sync();
         group.sync();
     });

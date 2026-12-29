@@ -16,7 +16,10 @@ import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.combine import check_directory, check_reservation
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import _check_packed_down
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import (
+    _check_packed_down,
+    _ffn_group_round_count,
+)
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
 
@@ -85,14 +88,16 @@ def test_combine_rejects_missing_packed_down_sync():
     devices = (0,)
     cores = tuple(physical_core_id(owner) for owner in range(CORES))
     members = [(device, core, pe) for device in devices for core in cores for pe in range(4)]
+    expected = _ffn_group_round_count(True)
     rounds = []
-    for epoch in range(14, 20):
+    for epoch in range(14, 14 + expected):
         arrivals = {
             rank: dict(device_id=device, core_id=core, pe_id=pe, epoch=epoch, monotonic_ns=epoch * 1000 + rank)
             for rank, (device, core, pe) in enumerate(members)
         }
         rounds.append(dict(arrivals=arrivals, last=arrivals[len(members) - 1]))
 
-    _check_packed_down(rounds, devices, keep_down_shards=True, first_combine=20_000)
-    with pytest.raises(AssertionError, match="K244 expected 6 complete Group rounds, got 5"):
-        _check_packed_down(rounds[:-1], devices, keep_down_shards=True, first_combine=20_000)
+    first_combine = (14 + expected) * 1000
+    _check_packed_down(rounds, devices, keep_down_shards=True, first_combine=first_combine)
+    with pytest.raises(AssertionError, match=f"K244 expected {expected} complete Group rounds, got {expected - 1}"):
+        _check_packed_down(rounds[:-1], devices, keep_down_shards=True, first_combine=first_combine)

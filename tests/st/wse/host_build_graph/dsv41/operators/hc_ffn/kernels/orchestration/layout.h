@@ -41,7 +41,9 @@ constexpr unsigned NOTIFY = SCRATCH + SCRATCH_STRIDE;
 constexpr unsigned COUNTERS = REQ.counter_count;
 constexpr unsigned READY = 0;
 constexpr unsigned END = NOTIFY + wse::collective_counter_bytes(COUNTERS);
-constexpr unsigned REQUIRED = (END + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned EXCHANGE = (END + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned EXCHANGE_BYTES = 64;
+constexpr unsigned REQUIRED = EXCHANGE + EXCHANGE_BYTES;
 static_assert(ALIGNMENT % REQ.alignment == 0 && SCRATCH % ALIGNMENT == 0 && PAYLOAD % ALIGNMENT == 0);
 
 constexpr wse::CollectiveBuffer buffer(uint32_t base) {

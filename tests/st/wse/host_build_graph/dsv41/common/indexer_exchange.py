@@ -30,7 +30,7 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[D.SCALAR] * 6,
+        signature=[D.INOUT, D.SCALAR, D.SCALAR],
         binary=compiler.compile_incore(
             str(Path(__file__).with_suffix(".cpp")),
             core_type="",
@@ -123,6 +123,13 @@ def prepare(batch, moves, *, device_ids, kernel, group, members=None):
     for dst in targets:
         batch.workspace(view(dst))
     task = TaskArgs()
+    # Fixed per-Core resource budget; C++ orchestration owns all plan layout and bounds checks.
+    workspace_budget = 32768
+    frames, _ = allocate_frames(batch, cores, (workspace_budget,) * len(cores))
+    for core, addr in zip(cores, frames, strict=True):
+        workspace = view(Endpoint(addr, workspace_budget, 0, core, devices[0]))
+        batch.workspace(workspace, data=0)
+        task.add_tensor(workspace.tensor, TensorArgType.INOUT)
     mask = 0
     for k, addr, size in zip(active, allocations, sizes, strict=True):
         mask |= 1 << cores.index(k)

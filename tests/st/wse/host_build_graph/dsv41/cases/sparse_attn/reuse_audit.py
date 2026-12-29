@@ -207,7 +207,7 @@ def _check_publication(worker, arena, target, root, field, live, offset):
         assert arena.address.base == window.base and offset >= 128
         assert offset + target.nbytes <= arena.nbytes
         assert all(int(words[i]) >= offset + target.nbytes for i in (*range(13, 20), 21, 22, 23, 24, 26, 30))
-    expected = [target] if target is root else [target, root]
+    expected = [target]
     size = 40 * len(expected)
     raw = read(worker, arena.slice(int(words[field]), size), "u1", (size,))
     for i, ep in enumerate(expected):

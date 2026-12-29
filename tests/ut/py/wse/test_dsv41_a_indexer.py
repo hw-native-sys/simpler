@@ -119,6 +119,7 @@ def test_indexer_exchange_decode_matches_three_word_mask_layout():
     mask_words = ((mask >> 0) & ((1 << 64) - 1), (mask >> 64) & ((1 << 64) - 1), (mask >> 128) & ((1 << 64) - 1))
     scalars = [1, 3, 2, len(cores), *mask_words, *physical_core_words(cores)]
     tensors = [
+        *(dict(window=core, tag=2, offset=128, shapes=[32768]) for core in cores),
         dict(window=5, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
         dict(window=143, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
     ]

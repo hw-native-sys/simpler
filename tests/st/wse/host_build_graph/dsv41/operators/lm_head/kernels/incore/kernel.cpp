@@ -12,10 +12,8 @@
 #include "tensor.h"
 #include "intrinsic.h"
 #include "../orchestration/vocabulary.h"
-#include "../../../../common/exchange/broadcast.h"
 #include "../../../../common/linx_core_context.h"
 using BF = __bf16;
-using Input = exchange::BroadcastPanels<BF, 8, 5120, 64>;
 using Right = pto::SharedTile<pto::SharedMatrixRight<BF, 8, 64>>;
 using Sum = pto::CubeAccumulatorM32<float, 16, 8>;
 struct Sums {
@@ -34,9 +32,10 @@ __attribute__((always_inline)) static inline void update_group(BF *weight, Right
 }
 template <bool First>
 __attribute__((always_inline)) static inline void
-project_panel(const Input &input, unsigned k, BF *weight, unsigned pe, unsigned width, Sums &sums) {
+project_panel(BF *input, unsigned k, BF *weight, unsigned pe, unsigned width, Sums &sums) {
     Right right;
-    input.load(right, k);
+    pto::global_tensor<BF, pto::RowMajor<8, 5120>> panel(input + k);
+    pto::TLOAD<8>(right, panel);
     for (unsigned group = 0; group < 9; ++group) {
         update_group<First, true>(weight + (group * 64 + pe * 16) * 5120, right, sums.u[group]);
     }
@@ -68,18 +67,8 @@ static T *pointer(int64_t value) {
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
 }
 extern "C" void vocab_project(int64_t *args) {
-    const unsigned pe = get_pe_id();
-#ifdef DSV41_LOCAL_HEAD
-    const unsigned rank = args[3];
-    auto *local = pointer<uint8_t>(args[0]);
-    const uint64_t base = reinterpret_cast<uint64_t>(local);
-    peer::Group group{local, 8 * 5120 * 2, 0, 1, &base};
-#else
-    const unsigned rank = args[4], device = args[5];
-    auto group =
-        peer::mixed_group(pointer<uint8_t>(args[0]), 8 * 5120 * 2, 0, 1, pointer<peer::Endpoint>(args[3]), device);
-#endif
-    Input input(group, pointer<BF>(args[0]));
+    const unsigned pe = get_pe_id(), rank = args[3];
+    auto *input = pointer<BF>(args[0]);
     auto *weights = pointer<BF>(args[2]);
     const unsigned width = dsv41::vocab::boundary(rank + 1) - dsv41::vocab::boundary(rank);
     Sums sums;

@@ -12,13 +12,13 @@
 import struct
 from dataclasses import dataclass
 
-from .....common.peer_binding import ENDPOINT_BYTES
-
 RANKS = 80
 ROWS = 8
-CONTROL = struct.Struct("<11I20x")
+ROW_BYTES = 128
+WORKSPACE_BYTES = 16384
+CONTROL = struct.Struct("<12I16x")
 BLOCKS = RANKS // 4
-SCALARS = 20
+SCALARS = 2 + RANKS // 8
 
 
 @dataclass(frozen=True)
@@ -42,15 +42,16 @@ class Frame:
             self.offsets.get("partial", 0),
             self.offsets.get("result", 0),
             self.row,
-            self.offsets.get("reduction", 0),
-            self.offsets.get("gather", 0),
+            self.offsets.get("workspace", 0),
+            self.offsets.get("reduced", 0),
+            0,
             self.size,
         )
 
     def reduced_offset(self):
-        if self.row >= ROWS:
-            raise ValueError("weights rank does not reduce a row")
-        return self.offsets["partial"] + (128 * self.row if self.projection else 0)
+        if self.rank != self.owner:
+            raise ValueError("weights rank does not own reduced output")
+        return self.offsets["reduced"]
 
 
 def frame(rank, owner, device, *, projection, input_bytes):
@@ -60,24 +61,19 @@ def frame(rank, owner, device, *, projection, input_bytes):
 
     def reserve(name, n):
         nonlocal cursor
+        cursor = (cursor + 63) // 64 * 64
         offsets[name] = cursor
         cursor += n
 
     if projection:
         reserve("wt", 4096)
-    if projection or rank == owner:
         reserve("partial", 1024)
-    elif row < ROWS:
-        reserve("partial", 128)
     if rank == owner:
         reserve("result", 512)
-    if row < ROWS:
-        reserve("reduction", RANKS * ENDPOINT_BYTES)
-    if rank == owner:
-        reserve("gather", (ROWS - 1) * ENDPOINT_BYTES)
+        reserve("reduced", 1024)
+    reserve("workspace", WORKSPACE_BYTES)
     size = cursor
     if input_bytes:
-        cursor = (cursor + 63) // 64 * 64
         reserve("input", 1024)
     return Frame(rank, owner, device, projection, row, offsets, size, cursor)
 

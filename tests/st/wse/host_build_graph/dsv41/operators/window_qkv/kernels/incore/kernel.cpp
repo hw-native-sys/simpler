@@ -8,15 +8,17 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <algorithm>
+#include <array>
 #include <utility>
+#include <wse/collective.h>
 #include <wse/group.h>
+#include <wse/pipe_sync.h>
 #include "tensor.h"
 #include "intrinsic.h"
 #include "../../../../common/peer.h"
 #include "../../../../common/indices.h"
 #include "../orchestration/layout.h"
-
-#include "../../../../common/allreduce/inplace.h"
 
 #include "../../../../common/mx_tile.h"
 
@@ -338,32 +340,37 @@ void project_window_q(int64_t *args) {
 
 void project_window_kv(int64_t *args) {
     auto *local = bytes(args[0]);
-    auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
-    const unsigned rank = args[3], device = args[4], group_id = args[5], pe = get_pe_id();
+    const unsigned rank = args[2], group_id = args[4], pe = get_pe_id();
+    auto *comm = local + ((rank < 32 ? layout::KV_BYTES : layout::KV_ROTATION) - layout::KV_CODES);
     KvProjectionArgs a{
-        reinterpret_cast<BF *>(bytes(args[2])),
+        reinterpret_cast<BF *>(bytes(args[1])),
         {reinterpret_cast<F8 *>(local), reinterpret_cast<E8 *>(local + (layout::KV_SCALES - layout::KV_CODES)),
          reinterpret_cast<F8 *>(local + (layout::WKV - layout::KV_CODES)),
          reinterpret_cast<E8 *>(local + (layout::SKV - layout::KV_CODES))},
         reinterpret_cast<float *>(local + (layout::KV_SUM - layout::KV_CODES))
     };
-    constexpr unsigned RowBytes = HeadCols * sizeof(float);
-    constexpr unsigned SumBytes = TokenRows * RowBytes;
 
+    const auto group = wse::init_group(args, group_id);
+    pipe_sync();
+    group.sync();
     quantize_kv(pe, a);
     pipe_sync();
-    wse::init_block_group(args).sync();
+    auto block = wse::init_block_group(args);
+    block.sync();
     project_kv(pe, a);
     pipe_sync();
+    block.sync();
 
-    auto barrier = wse::init_group(args, group_id);
-    auto lane = peer::mixed_group(
-        reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device, &barrier
-    );
-    allreduce::Fp32View<2, HeadCols, HeadCols> v{a.partial + 2 * HeadCols * pe};
-    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(lane, v, allreduce::Phase::Reduce);
-    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(lane, v, allreduce::Phase::Gather);
+    const auto &table = *reinterpret_cast<const layout::Table<KvBlocks> *>(comm + layout::KV_TABLE);
+    if (!pe) wse::allreduce<float>(args, table.group, table.buffers, layout::KV_PAYLOAD, wse::ReduceOp::SUM);
     pipe_sync();
+    block.sync();
+    peer::copy_bytes(
+        reinterpret_cast<uint8_t *>(a.partial) + pe * (layout::KV_PAYLOAD / 4),
+        comm + layout::KV_DST + pe * (layout::KV_PAYLOAD / 4), layout::KV_PAYLOAD / 4
+    );
+    pipe_sync();
+    block.sync();
 }
 }  // namespace
 

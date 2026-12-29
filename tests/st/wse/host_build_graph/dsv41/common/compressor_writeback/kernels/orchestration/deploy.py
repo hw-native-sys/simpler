@@ -109,6 +109,12 @@ def _probe(batch, memories, cache, producer, start, site):
             entries.append(here[1] | (int(local) << 8))
     task.add_tensor(directory.tensor(), TensorArgType.INPUT)
     task.add_tensor(result.tensor(), TensorArgType.INOUT)
+    cores = tuple(physical_core_id(i) for i in range(CORES))
+    frames, _ = allocate_frames(batch, cores, 5120)
+    for core, addr in zip(cores, frames, strict=True):
+        ep = Endpoint(addr, 5120, 0, core, devices[0])
+        batch.workspace(_view(batch, ep), data=0)
+        task.add_tensor(ep.tensor(), TensorArgType.INOUT)
     for value in (
         0 if producer.targets else rows,
         start % 128,

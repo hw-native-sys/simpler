@@ -147,7 +147,8 @@ def _plan(batch, inputs, devices, cores):
                 ep = selection[key]
                 if (ep.child, ep.core, ep.device_id, ep.nbytes) != (child, core, devices[child], 2052):
                     raise ValueError("attention needs the exact local Scan selection header")
-                query = q[site] if site in group else q[group[0]]
+                query_site = site if site in group else group[0]
+                query = q[query_site]
                 start = 128 * (lane - 1) if lane else 0
                 count = max(0, min(128, f.count - start)) if lane else 128
                 reader = primary.get(lane) == h
@@ -167,8 +168,10 @@ def _plan(batch, inputs, devices, cores):
                     root=0,
                     extra=extra,
                     query=query,
+                    query_core=None if isinstance(query, int) else query_site[1],
                     metadata=(1, 1, 2, words, slots, count, role, len(unique)),
                     window=window.get(site, window[group[0]]).tensor if not lane else None,
+                    window_core=window.get(site, window[group[0]]).core if not lane else None,
                     visible=slots_in_lane,
                     unique=unique,
                     source=ep.slice(0, 4 * (f.count + 1)) if reader else None,
@@ -296,4 +299,12 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, p
             ),
             targets=(directory,),
         )
-    return PagedFields(rows, frames, cleanup, workspaces, plans, roles, main["pool"]["home_tensors"])
+    return PagedFields(
+        rows,
+        frames,
+        cleanup,
+        workspaces,
+        plans,
+        roles,
+        main["pool"]["home_tensors"],
+    )

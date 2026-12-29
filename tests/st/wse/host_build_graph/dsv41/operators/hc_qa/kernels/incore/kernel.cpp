@@ -9,6 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "frame.h"
+#include <wse/collective.h>
+#include "../../../../common/peer.h"
 
 static void project_qa_columns(uint8_t *local, unsigned pe) {
     // All ten output panels use the same eight K128 activation rows.
@@ -66,13 +68,23 @@ static void finalize(uint8_t *local, unsigned pe) {
 
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = address(args[0]);
-    const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(address(args[1]));
-    const unsigned rank = args[2], device = args[3], pe = get_pe_id(args);
-    auto barrier = wse::init_group(args, args[4]);
-    const auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, FrontMembers, endpoints, device, &barrier);
+    auto *temp = local + args[4];
+    const unsigned pe = get_pe_id(args);
+    auto group = wse::init_group(args, args[3]);
+    auto block = wse::init_block_group(args);
+    synchronize_inputs(group);
     operator_linx::invoke(args, [&] {
         project_qa_columns(local, pe);
-        reduce<1280>(local, pe, layout::PACKED, lane);
+        pipe_sync();
+        block.sync();
+        const auto &table = *reinterpret_cast<const layout::Table<FrontMembers> *>(local + layout::PACKED_TABLE_OFF);
+        if (!pe) wse::allreduce<float>(args, table.group, table.buffers, layout::QA_PAYLOAD, wse::ReduceOp::SUM);
+        pipe_sync();
+        block.sync();
+        constexpr uint32_t chunk = layout::QA_PAYLOAD / 4;
+        peer::copy_bytes(local + layout::PACKED + pe * chunk, temp + layout::COMM_DST + pe * chunk, chunk);
+        pipe_sync();
+        block.sync();
         finalize(local, pe);
         pipe_sync();
     });

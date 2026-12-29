@@ -21,12 +21,12 @@ FIELDS = (
     "source",
     "weight",
     "scores",
-    "score_peers",
+    "reduced",
+    "collective",
+    "collective_table",
     "bias",
     "scratch",
     "selection",
-    "x_peers",
-    "selection_peers",
     "full",
     "selected",
     "requests",
@@ -34,8 +34,7 @@ FIELDS = (
     "external_s",
     "pair",
     "dispatch",
-    "root",
-    "shared",
+    "workspace",
 )
 ROLES = {rank: (slot, lane) for slot, members in enumerate(EXPERT_UP) for lane, rank in enumerate(members)}
 
@@ -56,13 +55,9 @@ def _dispatch(plan, slot, lane, cap, routes, q, s):
     plan.output("dispatch", 8 + cap * 5288)
     if slot == 3 or not lane:
         plan.sizes["full"] = 81920
-    if not lane:
-        plan.table("x_peers", 80)
     rows = routes[slot]
     if slot == 3:
         # The shared row order is preset and independent of score selection.
-        if lane:
-            plan.table("shared", 1)
         plan.initialize_range("dispatch", 8 * 5120, bytes((cap - 8) * 5120))
         plan.initialize_range(
             "dispatch",
@@ -74,9 +69,7 @@ def _dispatch(plan, slot, lane, cap, routes, q, s):
         )
         return role
     if lane:
-        plan.table("root", 1)
         return role
-    plan.table("selection_peers", 8)
     plan.output("selected", 384)
     plan.output("pair", cap * 8)
     if rows:
@@ -123,6 +116,12 @@ def prepare(batch, inputs, device_ids, placement, pending):
     plans = tuple(Frame(FIELDS) for _ in owners)
     words = list(owners)
     for rank, plan in enumerate(plans):
+        ws_bytes = 18432
+        if rank in ROLES and ROLES[rank][1] == 0:
+            slot = ROLES[rank][0]
+            disp_bytes = 81920 if slot == 3 else 8 + cap * 5288
+            ws_bytes = (144320 + disp_bytes + 63) // 64 * 64
+        plan.output("workspace", ws_bytes)
         score = scores.index(rank) if rank in scores else 127
         words[rank] |= score << 8
         if score < 80:
@@ -135,7 +134,9 @@ def prepare(batch, inputs, device_ids, placement, pending):
                 plan.put("x", local[:, col].tobytes())
             plan.put("weight", inputs["weights"][col].tobytes())
             plan.sizes["scores"] = 12288
-            plan.table("score_peers", 80)
+            plan.output("reduced", 12288)
+            plan.output("collective", 24576)
+            plan.output("collective_table", 3264)
             if score < 8:
                 plan.put("bias", inputs["bias"])
                 plan.sizes["scratch"] = 6464
@@ -143,7 +144,8 @@ def prepare(batch, inputs, device_ids, placement, pending):
         if rank in ROLES:
             words[rank] |= _dispatch(plan, *ROLES[rank], cap, routes, q, s)
     result, static = reserve(batch, devices, owners, plans)
-    _tables(plans, scores, sources)
+    for i, source in enumerate(sources):
+        plans[scores[i]].peers("source", [source])
     static.retain(result["cleanup"])
     result.update(
         capacity=cap,
@@ -153,25 +155,3 @@ def prepare(batch, inputs, device_ids, placement, pending):
         sources=sources,
     )
     return result
-
-
-def _tables(plans, scores, sources):
-    score_plans = [plans[r] for r in scores]
-    xs = []
-    for i, plan in enumerate(score_plans):
-        if sources:
-            plan.peers("source", [sources[i]])
-        xs.append(plan.view("x") if "x" in plan.sizes else sources[i])
-    partials = [p.view("scores") for p in score_plans]
-    for p in score_plans:
-        p.peers("score_peers", partials)
-    for slot, members in enumerate(EXPERT_UP):
-        root = plans[members[0]]
-        root.peers("x_peers", xs)
-        if slot != 3:
-            root.peers("selection_peers", [p.view("selection") for p in score_plans[:8]])
-        for rank in members[1:]:
-            if slot == 3:
-                plans[rank].peers("shared", [root.view("full")])
-            else:
-                plans[rank].peers("root", [root.view("dispatch")])

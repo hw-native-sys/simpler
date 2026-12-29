@@ -8,22 +8,39 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "delivery.h"
+#include "tensor.h"
+#include "intrinsic.h"
+#include <wse/collective.h>
+#include <wse/group.h>
+#include <wse/pipe_sync.h>
+
 extern "C" void kernel_entry(int64_t *args) {
-    const unsigned pe = get_pe_id(args);
-    auto barrier = wse::init_group(args, args[2]);
-    const auto *sources = reinterpret_cast<const peer::Endpoint *>(mla_address(args[1]));
+    auto group = wse::init_group(args, args[2]);
+    auto block = wse::init_block_group(args);
+    const unsigned pe = get_pe_id();
     pipe_sync();
-    barrier.sync();
-    // Each KV receiver reads two consecutive 1024-byte QA NORM shards.
-    // K201 publishes those shards at HC offset 182720; K1 later writes PACKED/QA and leaves NORM intact.
-    auto *target = mla_address(args[0]);
-    auto hidden = [&](unsigned shard, uint64_t bytes) {
-        const auto &source = sources[shard];
-        if (!source.sram_visible || source.extent < bytes) __builtin_trap();
-        return reinterpret_cast<const uint8_t *>(source.sram);
-    };
-    exchange::gather_rows(pe, 1, 2, exchange::UniformColumns{1024}, hidden, target);
+    group.sync();
+    const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
+    auto *ws = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
+    if (pe == 0) {
+        const auto *plan = ws + 64u;
+        const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<120> *>(plan);
+        const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
+        const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4u);
+        const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12u);
+        if (send_count || recv.remote_bytes) wse::alltoallv(args, hdr, sends, send_count, recv);
+    }
     pipe_sync();
-    barrier.sync();
+    block.sync();
+    const uint32_t managed_copy = *reinterpret_cast<const uint32_t *>(ws + 56u);
+    if (managed_copy) {
+        const auto &out = *reinterpret_cast<const Tensor *>(args[1]);
+        constexpr uint32_t Chunk = 2048u / 4u;
+        wse::detail::tile_copy(
+            out.buffer.addr + out.start_offset + pe * Chunk, reinterpret_cast<uint64_t>(ws + 2048u + pe * Chunk), Chunk
+        );
+    }
+    pipe_sync();
+    block.sync();
+    group.sync();
 }

@@ -19,46 +19,57 @@ using BFVec = VecTileM32<BF, 1, 32>;
 using BFMem = global_tensor<BF, RowMajor<1, 32>>;
 
 static void merge_sparse_attn(
-    float *all_stats, float *partial_o, float *gathered_o, BF *output, unsigned root, bool split_window,
+    float *all_stats, float *gathered_o, BF *output, unsigned root, bool split_window,
     sparse_attn_op::ThreadGroups *groups
 ) {
     const unsigned pe = get_pe_id();
-    const auto &lane = groups[pe].lane;
-    constexpr unsigned bytes = 4 * 512 * sizeof(float);
-    for (unsigned first = 0; first < 32; first += 4) {
-        const unsigned row = (first / 8) * 16 + first % 8;
-        exchange::begin_gather_others(
-            lane, pe, reinterpret_cast<const uint8_t *>(partial_o + row * 512), reinterpret_cast<uint8_t *>(gathered_o),
-            bytes, root
-        );
-        if (first + 4 < 32) {
-            lane.sync();
-        } else if (lane.rank() == root) {
-            // Each PE gathered one rank. All four ranks are needed before the last four rows can merge.
-            groups[pe].block.sync();
-        }
-        if (lane.rank() != root) continue;
-        Vec denominator;
-        TEXPANDS(denominator, all_stats[first + pe]);
-        for (unsigned k = 0; k < 512; k += 32) {
-            Vec total;
-            TEXPANDS(total, 0.0f);
-            for (unsigned rank = 0; rank < 5; ++rank) {
-                auto *contribution =
-                    rank == root ? partial_o + row * 512 : gathered_o + (rank < root ? rank : rank - 1) * 4 * 512;
-                Mem src(contribution + pe * 512 + k);
-                Vec part;
-                TLOAD(part, src);
-                if (!split_window && rank) TMULS(total, total, all_stats[rank * 32 + first + pe]);
-                TADD(total, total, part);
+    const auto &tg = groups[pe];
+    const auto &table = tg.table;
+    // Publish PV completion before reusing the relay rows.
+    if (pe == 0) wse::allgather(tg.args, table.sync.group, table.sync.buffers, 4u);
+    pipe_sync();
+    tg.block.sync();
+
+    for (unsigned rd = 0; rd < 8; ++rd) {
+        const unsigned first = 4 * rd;
+        if (pe == 0)
+            wse::gather(tg.args, table.output[rd].group, table.output[rd].buffers, sparse_attn_layout::ROUND_BYTES);
+        pipe_sync();
+        tg.group.sync();
+        if (tg.rank == root) {
+            Vec denominator;
+            TEXPANDS(denominator, all_stats[first + pe]);
+            for (unsigned k = 0; k < 512; k += 32) {
+                Vec total;
+                TEXPANDS(total, 0.0f);
+                for (unsigned rank = 0; rank < 5; ++rank) {
+                    const unsigned lr = table.gathered_rank[rank];
+                    auto *contribution = gathered_o + lr * 4 * 512;
+                    Mem src(contribution + pe * 512 + k);
+                    Vec part;
+                    TLOAD(part, src);
+                    if (!split_window && rank) TMULS(total, total, all_stats[rank * 32 + first + pe]);
+                    TADD(total, total, part);
+                }
+                TDIV(total, total, denominator);
+                BFVec result;
+                TCVT(result, total);
+                BFMem dest(output + (first + pe) * 512 + k);
+                TSTORE(dest, result);
             }
-            TDIV(total, total, denominator);
-            BFVec result;
-            TCVT(result, total);
-            BFMem dest(output + (first + pe) * 512 + k);
-            TSTORE(dest, result);
+        }
+        if (rd + 1 < 8) {
+            pipe_sync();
+            tg.group.sync();
+            if (pe == 0) {
+                // Reuse the gather landing only after all four root PEs have consumed it.
+                wse::broadcast(tg.args, table.release.group, table.release.buffers, 4u);
+            }
+            pipe_sync();
+            tg.block.sync();
         }
     }
+    pipe_sync();
 }
 
 static void execute(
@@ -69,26 +80,24 @@ static void execute(
 ) {
     const unsigned pe = get_pe_id();
     if (query_src) {
-        // Transfer just the eight live rows per PE into the Shared QK layout.
+        // Expand the compact query in local SRAM.
+        const uint64_t a = 8192ull * pe / 4, b = 8192ull * (pe + 1) / 4;
         for (unsigned group = 0; group < 4; ++group) {
-            exchange::gather_rows(
-                pe, 1, 1, exchange::UniformColumns{8192},
-                [&](unsigned, uint64_t) {
-                    return reinterpret_cast<const uint8_t *>(query_src + group * 8 * 512);
-                },
-                reinterpret_cast<uint8_t *>(query + group * 16 * 512)
+            peer::copy_bytes(
+                reinterpret_cast<uint8_t *>(query + group * 16 * 512) + a,
+                reinterpret_cast<const uint8_t *>(query_src + group * 8 * 512) + a, b - a
             );
         }
         pipe_sync();
         groups[pe].block.sync();
     }
-    auto *local_stat = all_stats + groups[pe].lane.rank() * 32;
+    auto *local_stat = reinterpret_cast<float *>(groups[pe].workspace + sparse_attn_layout::STAT_SRC);
     sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
         local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, cache_pool, positions, count, mode,
         sink + 8 * pe, groups, root, mask_row, split_window
     );
     pipe_sync();
     groups[pe].block.sync();
-    merge_sparse_attn(all_stats, partial_o, gathered_o, output, root, split_window, groups);
+    merge_sparse_attn(all_stats, gathered_o, output, root, split_window, groups);
     pipe_sync();
 }

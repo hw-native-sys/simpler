@@ -58,7 +58,7 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None, flash_norm=Fals
     source = Path(__file__).parent / "kernels/incore/kernel.cpp"
     compiler = flash_norm_compiler(platform, flash_norm=flash_norm)
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN] + [D.SCALAR] * 8,
+        signature=[D.INOUT, D.IN] + [D.SCALAR] * 9,
         binary=compiler.compile_incore(
             str(source),
             core_type="",

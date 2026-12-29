@@ -53,7 +53,7 @@ the externally observed score range occupy separate storage.
 The L20 Compressor writes the main KV pool. The K pipeline publishes index
 pages before Scan. The original selection and candidate owners retain
 their fixed terminal storage. All fifteen stripes join the publication
-barriers in [publish_selection_fa](../../common/selection_fa.h). Rank
+barriers in [C1 publication](../../operators/retrieval/kernels/incore/kernel.cpp). Rank
 zero supplies its own header and ranks 1 through 9 gather the count and
 up to 512 valid IDs. Preparation places the static `-1` tail directly at
 each destination. The complete public extent stays 2052 bytes.

@@ -104,7 +104,7 @@ def test_resident_fields(tmp_path, st_platform, st_device_ids):
         retained_source = source["cleanup"].pop_all()
         handles = {}
         try:
-            for mask, count in ((1, 240), (2, 240), (3, 320)):
+            for mask, count in ((1, 160), (2, 160), (3, 240)):
                 values = dict(inputs)
                 for i, name in enumerate(("x", "pre_mix")):
                     if mask & (1 << i):

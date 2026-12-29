@@ -81,8 +81,8 @@ def assert_front_branch_independence(deps_path, *, separate_attention=False):
     """Validate one Device's real depgen graph and return JSON-ready evidence.
 
     K201 feeds both K1 and K229. K229 feeds K18. QA14 feeds Q17/137 through
-    explicit task edges. QA/Q and the K229 to K18 to K20 branch share no
-    ancestor path, including K1 and K229. They can join at Query delivery
+    explicit task edges. QA/Q and K18 to K20 share no
+    ancestor path after K229 releases the QA senders. They can join at Query delivery
     (K216). Task IDs remain exact strings, independent of task order and
     numeric width.
     """
@@ -140,7 +140,7 @@ def _task_graph(document):
 def _front_graph(document, *, separate_attention=False):
     graph, explicit, roles, explicit_edges = _task_graph(document)
     qa_branch = roles["projection"] | roles["qa"] | roles["q"]
-    kv_branch = roles["hidden"] | roles["kv"] | roles["cache"]
+    kv_branch = roles["kv"] | roles["cache"]
     _independent(graph, qa_branch, kv_branch)
     _require_paths(explicit, roles["norm"], roles["projection"], "explicit K201 to K1")
     _require_paths(explicit, roles["norm"], roles["hidden"], "explicit K201 to K229")

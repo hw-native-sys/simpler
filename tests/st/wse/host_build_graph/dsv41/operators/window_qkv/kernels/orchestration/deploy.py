@@ -14,10 +14,9 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from .....common.deployment import FrameInputs, allocate_frames, logical_core_rows
 from .....common.host_binding import physical_core_words
 from .....common.host_binding import tensor_endpoint as endpoint
-from .....common.peer_binding import prepare_sram_peers
 from .....common.rotation import RotationReplica
 from .....common.topology import device_id, physical_core_id, region_owner
-from .layout import FIELDS, KV_BYTES, QUERY_BYTES
+from .layout import FIELDS, KV_BYTES, KV_WORKSPACE_BYTES, QUERY_BYTES
 
 SPECS = {
     "qr_input": ((8, 1280), DataType.UINT8),
@@ -59,7 +58,11 @@ def prepare(  # noqa: PLR0912
     if kv_only:
         query = ()
     cores = query + kv
-    sizes = (QUERY_BYTES,) * len(query) + (KV_BYTES + 1600,) * 32 + (KV_BYTES - 2048 + 1600,) * 8
+    sizes = (
+        (QUERY_BYTES,) * len(query)
+        + (KV_BYTES + KV_WORKSPACE_BYTES,) * 32
+        + (KV_BYTES - 2048 + KV_WORKSPACE_BYTES,) * 8
+    )
     # Standalone invocations still receive preloaded Q/KV inputs. The backbone
     # keeps only the weights, local work and persistent outputs in these frames.
     prefix = {c: (10560 if i < len(query) else 2048) if graph_inputs else 0 for i, c in enumerate(cores)}
@@ -68,7 +71,7 @@ def prepare(  # noqa: PLR0912
     initial = FrameInputs(batch)
     allocations = dict(zip(cores, flat, strict=True))
     windows = {}
-    partials, tables = [], []
+    partials = []
     activations = {name: [] for name in ("qr_input", "qr_scales", "hidden")}
     rotations = []
     replicas = []
@@ -84,7 +87,7 @@ def prepare(  # noqa: PLR0912
             )
 
         length = (QUERY_BYTES if is_q else KV_BYTES - (2048 if index >= 32 else 0)) - prefix[core]
-        windows[core] = base.tensor((length,), DataType.UINT8)
+        windows[core] = base.tensor((length if is_q else length + KV_WORKSPACE_BYTES,), DataType.UINT8)
         names = ("qr_input", "qr_scales", "wq", "sq", "rotation") if is_q else ("hidden", "wkv", "skv")
         for name in names:
             if graph_inputs and name in activations:
@@ -117,14 +120,13 @@ def prepare(  # noqa: PLR0912
             for name in ("kv_codes", "kv_scales", "kv_sum"):
                 batch.output(view(*FIELDS[name]))
             partials.append(view(FIELDS["kv_sum"][0], (8, 512), DataType.FLOAT32))
-            tables.append(view(length + prefix[core], 1600))
+            batch.workspace(view(length + prefix[core], KV_WORKSPACE_BYTES), data=0)
             if index >= 32:
                 continue
         rotation = view(FIELDS["rotation" if is_q else "kv_rotation"][0], (8, 32, 2), DataType.FLOAT32)
         rotations.append(rotation)
         replicas.append(RotationReplica(batch, rotation, coefficients))
-    peers = prepare_sram_peers(batch, name="KV", sources=partials, targets=tables)
-    initial.retain(cleanup, tables)
+    initial.retain(cleanup)
     outputs = {}
     for name, shape, dtype, selected in (
         ("query", (8, 512), DataType.BFLOAT16, query),
@@ -156,7 +158,6 @@ def prepare(  # noqa: PLR0912
         worker=worker,
         batch=batch,
         cleanup=cleanup,
-        tables=peers.endpoints,
         activations=activations,
         rotations=replicas,
         windows=windows,
@@ -204,8 +205,6 @@ def arguments(binding):
     args = TaskArgs()
     for core in cores:
         args.add_tensor(binding["windows"][core], TensorArgType.INOUT)
-    for table in binding["tables"]:
-        args.add_tensor(table, TensorArgType.INPUT)
     args.add_scalar(binding["group_id"])
     if binding["query_cores"]:
         args.add_scalar(int(binding["compensated"]))
