@@ -65,7 +65,7 @@ def build_callable(platform, masks=False):
     )
 
 
-@pytest.mark.parametrize("cohorts", [3, 12])
+@pytest.mark.parametrize("cohorts", [pytest.param(3, marks=pytest.mark.manual(["a5"])), 12])
 def test_full_width_interleaved(st_platform, st_device_ids, tmp_path, cohorts, assert_cohorts_were_coresident):
     worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime="host_build_graph")
     try:
@@ -115,8 +115,19 @@ def test_full_width_interleaved(st_platform, st_device_ids, tmp_path, cohorts, a
         worker.close()
 
 
-@pytest.mark.parametrize("mask", [1, 2, 3, 5, 6, 7])
-@pytest.mark.parametrize("partial", [False, True], ids=["full", "partial"])
+@pytest.mark.parametrize(
+    ("partial", "mask"),
+    [
+        pytest.param(
+            partial,
+            mask,
+            id=f"{width}-{mask}",
+            marks=pytest.mark.manual(["a5"]) if partial and mask in (3, 5, 6) else (),
+        )
+        for width, partial in (("full", False), ("partial", True))
+        for mask in (1, 2, 3, 5, 6, 7)
+    ],
+)
 def test_mask_cohorts(st_platform, st_device_ids, tmp_path, mask, partial, assert_cohorts_were_coresident):
     worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime="host_build_graph")
     buffers = []

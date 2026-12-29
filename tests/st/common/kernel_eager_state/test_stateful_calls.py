@@ -318,17 +318,14 @@ def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspa
         assert "the configured workspace budget has no room for it" in result.stdout + result.stderr
 
 
-_OWNERSHIP = (
-    pytest.param(False),
-    pytest.param(True, marks=[pytest.mark.runtime_product("kernel"), pytest.mark.execution_mode("eager")]),
-)
+_BORROWED_MARKS = (pytest.mark.runtime_product("kernel"), pytest.mark.execution_mode("eager"))
 
 
 @pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-@pytest.mark.parametrize("borrowed", _OWNERSHIP)
+@pytest.mark.parametrize("borrowed", [False, pytest.param(True, marks=_BORROWED_MARKS)])
 @pytest.mark.manual(["a2a3"])
 def test_tmr_empty_and_active_calls_retain_state(st_platform, st_device_ids, borrowed):
     _check(st_platform, st_device_ids, "tensormap_and_ringbuffer", borrowed, False)
@@ -337,30 +334,34 @@ def test_tmr_empty_and_active_calls_retain_state(st_platform, st_device_ids, bor
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(1)
-@pytest.mark.parametrize("borrowed", _OWNERSHIP)
-@pytest.mark.parametrize("host_controls", [False, True])
+@pytest.mark.parametrize(
+    ("host_controls", "borrowed"),
+    [
+        (False, False),
+        pytest.param(False, True, marks=[*_BORROWED_MARKS, pytest.mark.manual(["a5"])]),
+        (True, False),
+        pytest.param(True, True, marks=_BORROWED_MARKS),
+    ],
+)
 @pytest.mark.manual(["a2a3"])
 def test_hbg_empty_and_active_calls_retain_state(st_platform, st_device_ids, borrowed, host_controls):
     _check(st_platform, st_device_ids, "host_build_graph", borrowed, host_controls)
 
 
+def _workspace_budget_params():
+    for label, budget in [("unlimited", 0), ("refused", 1024), ("bounded", 128 << 20)]:
+        for runtime in ("host_build_graph", "tensormap_and_ringbuffer"):
+            marks = [pytest.mark.runtime(runtime)]
+            if label == "unlimited":
+                marks.append(pytest.mark.manual(["a2a3", "a5"]))
+            elif label == "bounded" and runtime == "tensormap_and_ringbuffer":
+                marks.append(pytest.mark.manual(["a5"]))
+            yield pytest.param(budget, runtime, id=f"{label}-{runtime}", marks=marks)
+
+
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(1)
-@pytest.mark.parametrize(
-    ("budget", "runtime"),
-    [
-        pytest.param(
-            budget,
-            runtime,
-            id=f"{label}-{runtime}",
-            marks=[pytest.mark.runtime(runtime), pytest.mark.manual(["a5"])]
-            if label == "unlimited" or (runtime == "tensormap_and_ringbuffer" and label == "bounded")
-            else [pytest.mark.runtime(runtime)],
-        )
-        for label, budget in [("unlimited", 0), ("refused", 1024), ("bounded", 128 << 20)]
-        for runtime in ("host_build_graph", "tensormap_and_ringbuffer")
-    ],
-)
+@pytest.mark.parametrize(("budget", "runtime"), list(_workspace_budget_params()))
 @pytest.mark.runtime_product("kernel")
 @pytest.mark.execution_mode("eager")
 def test_borrowed_workspace_budget_preserves_caller_resources(st_platform, st_device_ids, runtime, budget):

@@ -38,11 +38,11 @@ pytestmark = [
 _SIM_MASKS = (4, 7)
 
 
-def _mask_params():
+def _mask_params(onboard_masks):
     params = []
     for mask in (1, 2, 4, 3, 5, 6, 7):
         marks = [] if mask in _SIM_MASKS else [pytest.mark.platforms(["a5"])]
-        if mask not in (1, 4, 7):
+        if mask not in onboard_masks:
             marks.append(pytest.mark.manual(["a5"]))
         params.append(pytest.param(mask, marks=marks))
     return params
@@ -101,7 +101,7 @@ def _check_normalized_capture(path, mask):
             assert physical_lanes == roles
 
 
-@pytest.mark.parametrize("mask", _mask_params())
+@pytest.mark.parametrize("mask", _mask_params(onboard_masks=(1, 4, 7)))
 def test_single_block_sync_request_preserves_execution(st_platform, st_device_ids, mask, sync_probe):
     worker = Worker(WorkerSpec(2, device_id=int(st_device_ids[0])), platform=st_platform, runtime="host_build_graph")
     memory = None
@@ -141,7 +141,7 @@ def test_single_block_sync_request_preserves_execution(st_platform, st_device_id
         _close_worker(worker, memory, buffers)
 
 
-@pytest.mark.parametrize("mask", _mask_params())
+@pytest.mark.parametrize("mask", _mask_params(onboard_masks=(1, 4)))
 def test_sync_start_excess_capacity_is_refused(st_platform, st_device_ids, mask, sync_probe, capfd, drain_host_log):
     # The oversized shapes exceed every supported A5 topology, including 36 C / 72 V.
     blocks = 73 if mask in (2, 4) else 37

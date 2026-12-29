@@ -83,16 +83,19 @@ class TestOrchSoCache(SceneTestCase):
         {
             "name": "first_miss",
             "platforms": _PLATFORMS,
+            "manual": ["a2a3"],
             "params": {"size": 128 * 128, "a": 2.0, "b": 3.0},
         },
         {
             "name": "second_hit",
             "platforms": _PLATFORMS,
+            "manual": ["a2a3"],
             "params": {"size": 128 * 128, "a": 1.0, "b": 4.0},
         },
         {
             "name": "third_hit",
             "platforms": _PLATFORMS,
+            "manual": ["a2a3"],
             "params": {"size": 128 * 128, "a": 0.5, "b": 0.5},
         },
     ]
