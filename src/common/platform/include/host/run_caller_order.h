@@ -33,6 +33,7 @@ public:
     using StreamSync = std::function<int(void *, int)>;
     using Completion = RunCompletionFence::Completion;
     using Role = RunCompletionFence::StreamRole;
+    using EventCacheState = RunCompletionFence::EventCacheState;
 
     RunCallerOrder(RunCompletionFence::DeviceEventOps ops, StreamWait stream_wait, StreamSync sync) :
         ops_(std::move(ops)),
@@ -161,6 +162,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (!active_) return 0;
         if (!owns(id) || reference_.valid() || (submitted_ && !consumed_)) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (submitted_) event_cache_ = EventCacheState::Recorded;
         active_ = submitted_ = tail_recorded_ = consumed_ = false;
         streams_ = {};
         fence_ = nullptr;
@@ -170,14 +172,16 @@ public:
     int release() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (active_) return PTO_RUNTIME_ERR_INVALID_STATE;
-        int first = 0;
-        for (void *&event : events_) {
-            if (event == nullptr) continue;
-            int rc = ops_.destroy(event);
-            if (rc == 0) event = nullptr;
-            else if (first == 0) first = rc;
-        }
-        return first;
+        return release_locked();
+    }
+
+    int release_idle_events(bool &released) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return 0;
+        if (active_ || event_cache_ == EventCacheState::Unbound) return 0;
+        const int rc = release_locked();
+        if (rc == 0) released = true;
+        return rc;
     }
 
     // No device calls: the caller has ended or quarantined the generation.
@@ -186,11 +190,24 @@ public:
         events_ = {};
         streams_ = {};
         active_ = submitted_ = tail_recorded_ = consumed_ = false;
+        event_cache_ = EventCacheState::Unbound;
         if (fence_ != nullptr) fence_->discard_stale_wait_reference(reference_);
         fence_ = nullptr;
     }
 
 private:
+    int release_locked() {
+        int first = 0;
+        for (void *&event : events_) {
+            if (event == nullptr) continue;
+            int rc = ops_.destroy(event);
+            if (rc == 0) event = nullptr;
+            else if (first == 0) first = rc;
+        }
+        event_cache_ = first == 0 ? EventCacheState::Unbound : EventCacheState::ReleasePending;
+        return first;
+    }
+
     // No timeout means query-only: never wait, arm a budget or synchronize.
     // A supplied timeout with now selects cooperative rather than blocking wait.
     std::optional<int> discharge_locked(
@@ -244,6 +261,10 @@ private:
     }
 
     int prepare_resources_locked(bool has_caller, bool aliases_aicpu) {
+        if (event_cache_ == EventCacheState::ReleasePending) {
+            const int rc = release_locked();
+            if (rc != 0) return rc;
+        }
         for (size_t i = 0; i < events_.size(); ++i) {
             if (!has_caller && i != Fork) continue;
             if (aliases_aicpu && i == Start) continue;
@@ -270,6 +291,7 @@ private:
     RunCompletionFence::WaitReference reference_;
     EventObservationBudget tail_observation_budget_;
     bool active_{false};
+    EventCacheState event_cache_{EventCacheState::Unbound};
     bool submitted_{false};
     bool tail_recorded_{false};
     bool consumed_{false};

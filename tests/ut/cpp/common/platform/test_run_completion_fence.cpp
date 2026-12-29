@@ -231,6 +231,9 @@ TEST(RunCompletionFenceTest, ColdPreparationDoesNotArmOrSubmitAndArmReusesEvents
     FakeDevice device;
     RunCompletionFence fence(device.ops());
     ASSERT_EQ(fence.prepare_resources(), 0);
+    bool released = false;
+    EXPECT_EQ(fence.release_idle_events(released), 0);
+    EXPECT_FALSE(released);
     EXPECT_EQ(device.live_events(), 2U);
     EXPECT_EQ(device.queued(device.aicpu_stream()), 0U);
     EXPECT_EQ(device.queued(device.aicore_stream()), 0U);
@@ -569,6 +572,35 @@ TEST(RunCompletionFenceTest, SlotReuseKeepsTheEventsAndDropsThePreviousFacts) {
     device.complete_next(device.aicore_stream(), 2);
     device.complete_next(device.aicpu_stream(), 2);
     EXPECT_EQ(fence.poll(kRunB), Completion::Complete);
+}
+
+TEST(RunCompletionFenceTest, IdleReleaseReclaimsPreviousRecordsAfterAnUnsubmittedRunRetires) {
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    ASSERT_EQ(fence.wait(kRunA, kTimeoutMs), 0);
+    ASSERT_EQ(fence.retire(kRunA), 0);
+
+    ASSERT_EQ(fence.arm(kRunB), 0);
+    bool released = false;
+    EXPECT_EQ(fence.release_idle_events(released), 0);
+    EXPECT_FALSE(released);
+    EXPECT_EQ(device.live_events(), 2u);
+    ASSERT_EQ(fence.retire(kRunB), 0);
+
+    device.fail_next_destroys(3);
+    EXPECT_EQ(fence.release_idle_events(released), -105);
+    EXPECT_EQ(fence.arm(kRunB), -105);
+    EXPECT_FALSE(fence.armed());
+    EXPECT_EQ(device.live_events(), 1u);
+    released = false;
+    EXPECT_EQ(fence.release_idle_events(released), 0);
+    EXPECT_TRUE(released);
+    EXPECT_EQ(device.live_events(), 0u);
+
+    launch(fence, device, kRunB);
+    EXPECT_EQ(device.live_events(), 2u);
+    EXPECT_EQ(fence.wait(kRunB, kTimeoutMs), 0);
 }
 
 TEST(RunCompletionFenceTest, RetireAndReleaseAreRepeatable) {
@@ -916,6 +948,9 @@ TEST(RunCompletionFenceTest, ReleaseRefusesWhileAReferenceIsOutstanding) {
     ASSERT_EQ(fence.reserve_wait_reference(kRunA, StreamRole::Aicpu, StreamRole::Aicore, &committed), 0);
     ASSERT_EQ(fence.commit_wait_reference(committed), 0);
 
+    bool released = false;
+    EXPECT_EQ(fence.release_idle_events(released), 0);
+    EXPECT_FALSE(released);
     EXPECT_EQ(fence.release(), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_EQ(device.live_events(), 2u);
     EXPECT_EQ(fence.committed_wait_count(StreamRole::Aicpu), 1u);

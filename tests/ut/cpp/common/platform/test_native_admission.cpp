@@ -40,6 +40,8 @@
 #include "aicpu_topology_probe.h"
 #ifndef CONTEXT_ARCH_A5
 #include "common/hbg_thread_plan.h"
+#else
+#include "kernel_platform_ops.h"
 #endif
 #include "common/host_api.h"
 #include "context_preparation.h"
@@ -4726,6 +4728,188 @@ TEST_F(NativeAdmissionTest, OrderedCalendarLeavesEnoughQuotaForJoinedStreamPairs
 TEST_F(NativeAdmissionTest, OrderedCalendarRefusesThirdStreamPairBeforeSubmissionAndReusesIdlePairs) {
     check_joined_calendar_quota(168, 18, 4, true);
 }
+
+#ifdef CONTEXT_ARCH_A5
+class CalendarStreamRunner : public ProgramUploadLaunchRunner {
+public:
+    std::shared_ptr<const void> retain_submission(uint32_t slot) { return submission_storage_[slot]; }
+
+    void initialize(size_t capacity, size_t depth) {
+        ASSERT_TRUE(set_run_resource_grant(depth));
+        ASSERT_EQ(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        ASSERT_EQ(attach_current_thread(0), 0);
+        ASSERT_EQ(rtStreamCreate(&stream_aicpu_, 0), 0);
+        ASSERT_EQ(rtStreamCreate(&stream_aicore_, 0), 0);
+        control().cnt_notify_capacity = capacity;
+        control().cnt_notify_shared_with_stream_events = true;
+        control().events_complete = true;
+        control().aicore_launch = [](void *) {
+            return 0;
+        };
+        control().aicpu_payload = [](void *, void *, size_t, const std::string &) {
+            return 0;
+        };
+    }
+
+    void run_calendar(uint64_t generation, uint32_t slot = 0, aclrtStream caller = nullptr, int expected_rc = 0) {
+        SCOPED_TRACE(generation);
+        Runtime runtime;
+        const NativeRunIdentity id{generation, generation, slot};
+        const bool joinable = run_resource_grant() > 1;
+        ASSERT_TRUE(
+            try_reserve_native_run(&runtime, slot, native_admission_test::arena_bank(slot), joinable, false, id)
+        );
+        auto release = RAIIScopeGuard([&] {
+            release_native_run(&runtime);
+            release_native_run_reservation(&runtime);
+            release_native_run_observation(&runtime);
+        });
+        ASSERT_EQ(prepare_run_storage(slot, false), 0);
+        SchedulerDoneNotifications calendar;
+        ASSERT_EQ(
+            acquire_scheduler_notifications(slot, SchedulerNotificationPurpose::CALENDAR_COUNTER, 3, &calendar), 0
+        );
+        auto prepared = std::make_unique<PreparedExecution>(id, runtime, CallConfig{}, slot);
+        ASSERT_EQ(prepare_launch(*prepared), 0);
+        prepared->joinable_boundary = joinable;
+        prepared->scheduler_runtime_mode = SCHEDULER_RUNTIME_MODE_CALENDAR;
+        prepared->caller_stream = caller;
+        LaunchPermit permit;
+        ASSERT_TRUE(try_acquire_native_run(&runtime, id, &permit));
+        control().trace_stream_events = true;
+        control().stream_events.clear();
+        auto outcome = launch_execution(std::move(prepared), std::move(permit));
+        EXPECT_EQ(outcome.rc, expected_rc);
+        EXPECT_TRUE(can_accept_run());
+        if (expected_rc != 0) {
+            EXPECT_EQ(outcome.progress, LaunchProgress::NotStarted);
+            EXPECT_EQ(outcome.active, nullptr);
+            for (const auto &event : control().stream_events)
+                EXPECT_EQ(event.op, native_admission_transport::StreamEvent::Op::Record);
+            return;
+        }
+        ASSERT_EQ(outcome.progress, LaunchProgress::Complete);
+        ASSERT_NE(outcome.active, nullptr);
+        auto &run = *outcome.active->prepared;
+        if (caller) EXPECT_EQ(run.streams.aicpu, caller);
+        ASSERT_EQ(poll_run_fence(run), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        ASSERT_EQ(discharge_boundary_waits(run, true), 0);
+        if (run.stream_owner) ASSERT_EQ(run.stream_owner->retire(RunStreamPair::CompletionStatus::Complete, &run), 0);
+        retire_run_fence(run);
+    }
+};
+
+TEST_F(NativeAdmissionTest, SingleSlotCalendarRefusesBeforeEitherKernelAndRetriesWithTwoCounters) {
+    CalendarStreamRunner runner;
+    ASSERT_NO_FATAL_FAILURE(runner.initialize(4, 1));
+    runner.run_calendar(1, 0, nullptr, ACL_ERROR_RT_RESOURCE_ALLOC_FAIL);
+    control().cnt_notify_capacity = 5;
+    runner.run_calendar(2);
+    const auto creates = control().event_create_calls;
+    runner.run_calendar(3);
+    EXPECT_EQ(control().event_create_calls, creates);
+    EXPECT_EQ(control().cnt_notify_map_calls, 3u);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_TRUE(control().event_cnt_notify_refs.empty());
+}
+
+TEST_F(NativeAdmissionTest, CallerStreamCalendarRefusesBeforeEitherKernelAndRetriesWithTwoCounters) {
+    CalendarStreamRunner runner;
+    ASSERT_NO_FATAL_FAILURE(runner.initialize(4, 2));
+    aclrtStream caller = nullptr;
+    ASSERT_EQ(aclrtCreateStream(&caller), 0);
+    runner.run_calendar(1, 0, caller, ACL_ERROR_RT_RESOURCE_ALLOC_FAIL);
+    control().cnt_notify_capacity = 5;
+    runner.run_calendar(2, 0, caller);
+    EXPECT_EQ(control().cnt_notify_map_calls, 3u);
+    EXPECT_EQ(aclrtDestroyStream(caller), 0);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_TRUE(control().event_cnt_notify_refs.empty());
+}
+
+TEST_F(NativeAdmissionTest, RetiredCallerEventsDoNotBlockTheNextCallerStreamAtFullQuota) {
+    CalendarStreamRunner runner;
+    ASSERT_NO_FATAL_FAILURE(runner.initialize(5, 2));
+    aclrtStream first = nullptr, next = nullptr;
+    ASSERT_EQ(aclrtCreateStream(&first), 0);
+    ASSERT_EQ(aclrtCreateStream(&next), 0);
+    runner.run_calendar(1, 0, first);
+    ASSERT_EQ(aclrtDestroyStream(first), 0);
+    runner.run_calendar(2, 0, next);
+    // A retained result forces the slot to take a different backing on reuse.
+    auto result = runner.retain_submission(0);
+    aclrtStream third = nullptr;
+    ASSERT_EQ(aclrtCreateStream(&third), 0);
+    ASSERT_EQ(aclrtDestroyStream(next), 0);
+    runner.run_calendar(3, 0, third);
+    result.reset();
+    EXPECT_EQ(aclrtDestroyStream(third), 0);
+    EXPECT_EQ(control().cnt_notify_map_calls, 3u);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_TRUE(control().event_cnt_notify_refs.empty());
+}
+
+TEST_F(NativeAdmissionTest, CallerOnAnotherSlotRetriesOnceTheFirstStreamReleasesItsCounter) {
+    CalendarStreamRunner runner;
+    ASSERT_NO_FATAL_FAILURE(runner.initialize(5, 2));
+    aclrtStream first = nullptr, next = nullptr;
+    ASSERT_EQ(aclrtCreateStream(&first), 0);
+    ASSERT_EQ(aclrtCreateStream(&next), 0);
+    runner.run_calendar(1, 0, first);
+    const auto live_streams = control().event_cnt_notify_streams;
+    ASSERT_EQ(live_streams.count(first), 1u);
+    runner.run_calendar(2, 1, next, ACL_ERROR_RT_RESOURCE_ALLOC_FAIL);
+    EXPECT_EQ(control().event_cnt_notify_streams, live_streams);
+    ASSERT_EQ(aclrtDestroyStream(first), 0);
+    runner.run_calendar(3, 1, next);
+    EXPECT_EQ(aclrtDestroyStream(next), 0);
+    EXPECT_EQ(control().cnt_notify_map_calls, 3u);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_TRUE(control().event_cnt_notify_refs.empty());
+}
+
+TEST_F(NativeAdmissionTest, RetiredCompletionEventsDoNotBlockAicoreReplacementAtFullQuota) {
+    CalendarStreamRunner runner;
+    ASSERT_NO_FATAL_FAILURE(runner.initialize(8, 2));
+    runner.run_calendar(1);
+    runner.run_calendar(2);
+    ASSERT_FALSE(runner.native_runs_outstanding());
+    ASSERT_EQ(runner.queued_boundary_wait_count(), 0u);
+    runner.mark_run_streams_stale();
+    runner.run_calendar(3);
+    EXPECT_EQ(control().cnt_notify_map_calls, 6u);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_TRUE(control().event_cnt_notify_refs.empty());
+}
+
+TEST_F(NativeAdmissionTest, FailedKernelCalendarBindReturnsPartialQuotaToExternalStreams) {
+    ProgramUploadLaunchRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+    ASSERT_EQ(runner.kernel_execution_state().initialize(0, make_onboard_kernel_context_ops()), 0);
+    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+    control().cnt_notify_capacity = 7;
+    control().cnt_notify_shared_with_stream_events = true;
+    SchedulerDoneNotifications calendar;
+    int owner;
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, arena_bank(0), true, true));
+    EXPECT_THROW(
+        runner.acquire_scheduler_notifications(0, SchedulerNotificationPurpose::CALENDAR_COUNTER, 8, &calendar),
+        SchedulerNotificationQuotaExceeded
+    );
+    runner.release_native_run_reservation(&owner);
+    runner.release_native_run_observation(&owner);
+    EXPECT_FALSE(calendar.owner);
+    EXPECT_TRUE(control().cnt_notify_slots.empty());
+    aclrtStream caller = nullptr;
+    aclrtEvent event = nullptr;
+    ASSERT_EQ(aclrtCreateStream(&caller), 0);
+    ASSERT_EQ(aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC), 0);
+    EXPECT_EQ(aclrtRecordEvent(event, caller), 0);
+    EXPECT_EQ(aclrtDestroyEvent(event), 0);
+    EXPECT_EQ(aclrtDestroyStream(caller), 0);
+    EXPECT_EQ(runner.finalize(), 0);
+}
+#endif
 
 TEST_F(NativeAdmissionTest, OrderedCalendarChecksFirstStreamPairEvenWhenTheEntireGrantWasAvailable) {
     if (std::string_view(SIMPLER_PLATFORM_NAME) != "a5" && std::string_view(SIMPLER_PLATFORM_NAME) != "a5sim")

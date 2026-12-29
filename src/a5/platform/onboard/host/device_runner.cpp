@@ -281,23 +281,56 @@ int DeviceRunner::acquire_scheduler_notifications(
     );
 }
 
-int DeviceRunner::initialize_exclusive_streams(void *aicpu, void *aicore) {
+int DeviceRunner::release_idle_stream_events(bool &released) {
+    // A retained result can move the previous slot backing into retirement.
+    // Its events have their own lifetime, guarded by arm and retire.
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    const auto release_idle = [&](const auto &slots) {
+        for (const auto &storage : slots) {
+            if (int rc = storage->caller_order->release_idle_events(released); rc != 0) return rc;
+            if (int rc = storage->fence->release_idle_events(released); rc != 0) return rc;
+        }
+        return 0;
+    };
+    if (int rc = release_idle(submission_storage_); rc != 0) return rc;
+    if (int rc = release_idle(retired_submission_storage_); rc != 0) return rc;
+    return queued_waits_->release_idle_events(released);
+}
+
+int DeviceRunner::admit_program_streams(void *aicpu, void *aicore) {
+    std::lock_guard<std::mutex> lock(stream_admission_mu_);
+    // Only the runner owns the lifetime of both default streams. A new
+    // caller stream can reuse the address of one the caller destroyed.
+    const bool default_pair = aicpu == stream_aicpu_ && aicore == stream_aicore_;
+    if (default_pair && default_streams_admitted_) return 0;
     // Retry any failed destruction before acquiring another event.
     const int retry_rc = release_stream_admission_event();
     if (retry_rc != 0) return retry_rc;
     aclrtEvent event = nullptr;
-    auto rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
+    int rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
     if (rc != ACL_SUCCESS) return rc;
     stream_admission_event_ = event;
-    rc = aclrtRecordEvent(event, aicpu);
-    if (rc == ACL_SUCCESS) rc = aclrtRecordEvent(event, aicore);
+    // Check our own stream before touching a caller's queue. Only an SDK
+    // record shortage can benefit from dropping retired event bindings.
+    bool released = false;
+    for (void *stream : {aicore, aicpu}) {
+        rc = aclrtRecordEvent(event, stream);
+        if (!released && (rc == ACL_ERROR_RT_RESOURCE_ALLOC_FAIL || rc == ACL_ERROR_RT_NO_NOTIFY_RESOURCE)) {
+            const int reclaim_rc = release_idle_stream_events(released);
+            if (reclaim_rc != 0) rc = reclaim_rc;
+            else if (released) rc = aclrtRecordEvent(event, stream);
+        }
+        if (rc != ACL_SUCCESS) break;
+    }
     // This event has no waiters. Its last successful record can hold a
     // counter even after a refused pair's streams have been destroyed.
     const int destroy_rc = release_stream_admission_event();
     if (destroy_rc != 0 && rc != ACL_SUCCESS) {
         LOG_ERROR("A5 stream admission record failed (%d) and event cleanup failed (%d)", rc, destroy_rc);
     }
-    return destroy_rc != 0 ? destroy_rc : rc;
+    if (destroy_rc != 0) return destroy_rc;
+    if (rc == ACL_SUCCESS && default_pair) default_streams_admitted_ = true;
+    return rc;
 }
 
 int DeviceRunner::release_stream_admission_event() {
@@ -308,6 +341,7 @@ int DeviceRunner::release_stream_admission_event() {
 }
 
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {
+    default_streams_admitted_ = false;
     if (abandon_device_resources) {
         run_streams_.abandon();
         stream_admission_event_ = nullptr;
@@ -741,6 +775,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         if (rc != 0) {
             return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
         }
+    }
+    if (prepared.stream_owner == nullptr && !prepared.caller_owns_submission &&
+        execution_mode_latch_.latched_mode() == SIMPLER_MODE_PROGRAM) {
+        const int rc = admit_program_streams(streams.aicpu, streams.aicore);
+        if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
     Runtime &runtime = *prepared.runtime;

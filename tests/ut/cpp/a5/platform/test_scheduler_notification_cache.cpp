@@ -209,11 +209,34 @@ TEST(SchedulerNotificationCache, CalendarQuotaWaitsForLivePredecessorAndRetriesA
     EXPECT_EQ(f.counts.allocated, 3u);
     // A replay lease has no eager predecessor to retire.
     EXPECT_THROW(f.acquire(successor, 4, calendar, 1, false), SchedulerNotificationQuotaExceeded);
+    EXPECT_EQ(f.counts.allocated, 3u);
     predecessor = {};
     ASSERT_EQ(f.acquire(successor, 4, calendar, 1), 0);
     successor = {};
     EXPECT_THROW(f.acquire(successor, 5, calendar, 1), SchedulerNotificationQuotaExceeded);
+    EXPECT_EQ(f.counts.allocated, 0u);
     EXPECT_EQ(f.cache.release(), 0);
+}
+
+TEST(SchedulerNotificationCache, FailedCalendarCleanupPreservesQuotaErrorAndRetriesBeforeReuse) {
+    Fixture f;
+    f.counts.capacity_limit = 2;
+    f.counts.fail_release = true;
+    const auto calendar = SchedulerNotificationPurpose::CALENDAR_COUNTER;
+    SchedulerDoneNotifications lease;
+    EXPECT_THROW(f.acquire(lease, 4, calendar), SchedulerNotificationQuotaExceeded);
+    EXPECT_FALSE(lease.owner);
+    EXPECT_EQ(f.counts.released, 1);
+    EXPECT_EQ(f.counts.allocated, 2u);
+    EXPECT_EQ(f.acquire(lease, 2, calendar), -7);
+    EXPECT_FALSE(lease.owner);
+    EXPECT_EQ(f.counts.prepared, 1);
+    f.counts.fail_release = false;
+    ASSERT_EQ(f.acquire(lease, 2, calendar), 0);
+    EXPECT_EQ(f.counts.created, 2);
+    lease = {};
+    EXPECT_EQ(f.cache.release(), 0);
+    EXPECT_EQ(f.counts.allocated, 0u);
 }
 
 TEST(SchedulerNotificationCache, CalendarReclaimsCollectedResultsPoolWhilePredecessorIsActive) {
@@ -323,6 +346,7 @@ TEST(SchedulerNotificationCache, FailedHbgAllocationRetiresThePartialPoolAndCanB
         EXPECT_THROW(f.acquire(lease, 4, purpose), std::runtime_error);
         EXPECT_EQ(lease.owner, nullptr);
         EXPECT_TRUE(lease.addresses().empty());
+        EXPECT_EQ(f.counts.allocated, 0u);
         f.counts.capacity_limit = 4;
         ASSERT_EQ(f.acquire(lease, 4, purpose), 0);
         EXPECT_EQ(f.counts.released, 1);
@@ -353,7 +377,8 @@ TEST(SchedulerNotificationCache, LargerGraphReclaimsIdleOptionalPoolsButPreserve
         SchedulerNotificationQuotaExceeded
     );
     EXPECT_EQ(required.owner, nullptr);
-    EXPECT_EQ(f.counts.released, 2);
+    EXPECT_EQ(f.counts.released, 3);
+    EXPECT_EQ(f.counts.allocated, 2u);
     replay.reset();
     ASSERT_EQ(f.acquire(required, 7, SchedulerNotificationPurpose::HBG_REQUIRED_COMPLETION_COUNTER), 0);
     required = {};
@@ -373,6 +398,7 @@ TEST(SchedulerNotificationCache, FailedOptionalReclaimRetainsResourcesForRetry) 
     f.counts.fail_release = true;
     EXPECT_EQ(f.acquire(lease, 4, SchedulerNotificationPurpose::HBG_REQUIRED_TASK_STATE), -7);
     EXPECT_EQ(lease.owner, nullptr);
+    EXPECT_EQ(f.counts.released, 2);
     EXPECT_EQ(f.counts.allocated, 4u);
     f.counts.fail_release = false;
     ASSERT_EQ(f.acquire(lease, 4, SchedulerNotificationPurpose::HBG_REQUIRED_TASK_STATE), 0);
