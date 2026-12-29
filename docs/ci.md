@@ -516,8 +516,10 @@ sync-start stress, concurrent-prepare stress, longer early-enqueue sequences and
 their diagnostic variants. Softmax preparation keeps four boundary shapes in Per-PR.
 Daily runs the full matrix.
 The existing TMR TPUSH/TPOP attention and 4D unroll cases retain their
-Per-PR selection, as does the dependency-chain test. The dependency-chain main
-sweep checks compute results; exported-edge validation requires `--enable-dep-gen`.
+Per-PR selection. On both A2/A3 and A5, the Per-PR onboard sweep excludes
+`TestDepGenChain`. The main Daily onboard sweep checks its numerical results.
+The dedicated simulation tests use `--enable-dep-gen` to verify the exported
+dependency edges.
 Timing and strace markers, joined-launch attribution, diagnostic export and
 collector checks also run in Daily on A2/A3 onboard. L3 callable isolation keeps
 same-callable reuse and alternating callables in Per-PR; Daily adds the single,
@@ -874,11 +876,13 @@ them across `examples tests/st` with `--test-environment torch_npu`; it does
 not enumerate directories or cases. Ordinary sweeps and compile warm-up select
 the implicit `default` environment, including in Daily. Framework dependencies
 live only in `.venv-framework`, separate from the Program/fork sweep's `.venv`.
-Environment selection is independent of `manual`. The reusable job accepts the
-same `manual_mode` contract as other scene-test jobs: PR callers default
-to `exclude`, while Daily passes `include`. The existing
-framework cases are automated, but a future manual case in this environment is
-discovered and included by Daily without another workflow edit.
+Environment selection is independent of `manual`. Framework PR jobs default
+to `manual_mode: exclude` and run asynchronous diagnostics
+(`TASK_QUEUE_ENABLE=1`) for both TMR and HBG. Daily sets `manual_mode: include`
+and adds six cases per platform. Four cover ScopeStats across both runtimes
+and both queue modes. Two cover synchronous diagnostics (`TASK_QUEUE_ENABLE=0`),
+one per runtime. Pass `--manual include` to pytest to reproduce the full
+Daily framework matrix.
 
 The dedicated environment uses `--system-site-packages` and installs local,
 pinned wheels for CPU Torch 2.7.1 and torch_npu 2.7.1.post4. CPU Torch comes
