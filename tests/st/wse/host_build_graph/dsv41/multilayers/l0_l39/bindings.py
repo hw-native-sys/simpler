@@ -84,6 +84,12 @@ class Table:
                     raise ValueError("EP2 ranks must use the same layer stages")
         return ranks
 
+    def _stage_rows(self, ranks, steps, homes, group, name):
+        for rank, root in zip(ranks, self.roots, strict=True):
+            for step, data in zip(steps, rank, strict=True):
+                records = (data[group] or {}).get(name)
+                yield "{}" if records is None else self.record(records, homes.get(step.cache), root)
+
     def write(self, path, steps, devices, layers, *, features=None, peer_layers=None):
         sram_windows = self.sram_windows
         ranks = self._ranks(devices, layers, peer_layers)
@@ -111,13 +117,7 @@ class Table:
                 headers.append(
                     f"inline auto {name}(const ChipTaskArgs &root) {{ return dsv41::backbone::bind(root,{index}); }}"
                 )
-                for rank, root in zip(ranks, self.roots, strict=True):
-                    for step, data in zip(steps, rank, strict=True):
-                        records = (data[group] or {}).get(name)
-                        if records is None:
-                            rows.append("{}")
-                        else:
-                            rows.append(self.record(records, homes.get(step.cache), root))
+                rows.extend(self._stage_rows(ranks, steps, homes, group, name))
             if group == 1:
                 headers.append(f"inline constexpr unsigned SignatureSize = {sram_windows};")
             headers.append("}")
