@@ -486,9 +486,10 @@ a task that may defer.
 1. After the output barrier, an execution with no registered signal issues a
    DONE ADD in SoC SRAM. A barrier-only row publishes completion through its
    hardware barrier. The scheduler can take the DONE ADD path after observing
-   that a single monotonic counter wait is already satisfied. A pending
-   deferred execution publishes one record in GM and sets its task's defer bit
-   in SoC SRAM.
+   that a single monotonic counter wait is already satisfied. A final AIV
+   dispatch can keep one exclusive URMA request on the issuing lane as
+   described below. Other pending executions publish one record in GM and
+   set their task's defer bit in SoC SRAM.
 2. A successor reads the DONE word in SRAM. It checks the count first. If the
    count is short and the task's defer bit is set, it visits the task's
    registration records in GM and can claim any unowned record with a CAS.
@@ -591,6 +592,27 @@ and final SQ block, then fences the doorbell and SQ tail before publishing
 the CQ tail to the external tail reader. A second fence covers the CQ tail
 and any timing sample before DONE. The observer clears the intent after
 DONE, before publishing settlement and arriving at SyncAll.
+
+A final AIV dispatch can retire its single exclusive URMA request on the
+issuing lane. This requires a DONE command, no completion barrier, no
+exit waits and no Graph retirement credits. The kernel has returned and
+no other dispatch needs this lane. An input-only capture still runs its
+return boundary before polling. Output capture rejects deferred submission
+before the kernel posts work.
+
+At seal, the lane validates the token and live queue state, arms the
+exclusive recovery intent and releases its registration scratch. It keeps
+the probe local to this row without publishing a shared record or defer
+bit. Both local and shared requests increment `async_registered` at seal
+and `async_settled` after successful retirement. This lets both watchdogs
+observe progress. In a list-only calendar, the local request consumes
+its reserved index without linking it into the list.
+The lane polls until completion, error or a supervisor exit request.
+A valid CQE advances the queue tails before one DONE contribution. A CQE
+error leaves the recovery intent armed. EXIT while pending clears the
+intent without writing any tails, so shutdown can drain the posted prefix.
+Neither failure path contributes DONE. Calendar training records the
+kernel end and communication completion separately.
 
 An observer with a pending exclusive probe skips up to two opportunities
 to claim an unowned bitmap record. An idle lane can take it immediately.
