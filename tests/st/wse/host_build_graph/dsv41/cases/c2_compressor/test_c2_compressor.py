@@ -17,7 +17,8 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor import runner as c1_runner
 from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor import application as c2_case
 from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor import runner as c2_runner
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
+from tests.st.wse.host_build_graph.dsv41.common.topology import interleaved_owner
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
 
 pytestmark = [
@@ -33,7 +34,7 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     compiled = c2.build(build_dir=tmp_path / "build")
     remapped = case == "fixed_batch-remapped"
-    placement = (143, *(physical_core_id(i) for i in range(1, CORES))) if remapped else None
+    placement = SWAPPED_CORE_IDS if remapped else None
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
 
@@ -63,5 +64,5 @@ def test_resident_whole_operator(case, remapped, tmp_path, st_platform, st_devic
     from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.resident import run_resident_case  # noqa: PLC0415
 
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    placement = (143, *(physical_core_id(i) for i in range(1, CORES))) if remapped else None
+    placement = SWAPPED_CORE_IDS if remapped else None
     run_resident_case(case, tmp_path, platform=st_platform, device_ids=st_device_ids, placement=placement)

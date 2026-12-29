@@ -20,12 +20,25 @@ from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.platform_info import load_build_config
 from simpler_setup.runtime_builder import RuntimeBuilder
 
-L25_CONFIG = Path(__file__).parent / "configs/l25_c1_reuse_30core.json"
-L0_L39_CONFIG = Path(__file__).parent / "configs/dsv41_l0_l39_144core.json"
+DEFAULT_CONFIG = PROJECT_ROOT / "src/wse/platform/config/default_simulation.json"
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def shared_domain_spec():
+    spec = json.loads(DEFAULT_CONFIG.read_text())
+    spec["hardware"].update(core_count=30, devices_per_gm_domain=4)
+    return spec
+
+
+def build_shared_profile(build_root, *, cache_dir=None):
+    build_root = Path(build_root)
+    build_root.mkdir(parents=True, exist_ok=True)
+    config = build_root / "shared_domain.json"
+    config.write_text(json.dumps(shared_domain_spec(), indent=2) + "\n")
+    return build_profile(config, build_root, cache_dir=cache_dir)
 
 
 def build_profile(config, build_root, *, cache_dir=None):
@@ -90,7 +103,7 @@ def probe(config, lib_dir=None, device_id=0):
             assert memory.get_base_addr(coreid=core).nbytes > 0
         try:
             memory.get_base_addr(coreid=count)
-        except (ValueError, RuntimeError):
+        except (ValueError, RuntimeError, IndexError):
             pass
         else:
             raise AssertionError("Runtime exposes a Core outside the selected model")

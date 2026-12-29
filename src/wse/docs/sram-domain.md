@@ -1,7 +1,7 @@
 # Same-domain SRAM addressing
 
 Each default Device has its own GM domain. A single L2 can address all
-144 local Core windows. With two Devices, reading another Device's KV page
+120 local Core windows. With two Devices, reading another Device's KV page
 requires an [explicit GM grant](sram.md). SRAM, synchronization words, Groups
 and DMA stay within each Device.
 

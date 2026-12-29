@@ -562,7 +562,7 @@ int DeviceRunner::prepare_execution(
     wse::BarrierTracePort trace_port{};
     const char *sync_capture = std::getenv("SIMPLER_WSE_CAPTURE_SYNC");
     if (sync_capture && std::string_view(sync_capture) == "1" && std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID")) {
-        run->trace = std::make_unique<wse::BarrierTrace>(config.output_prefix, native, device_id_);
+        run->trace = std::make_unique<wse::BarrierTrace>(config.output_prefix, native, device_id_, sram_.core_count());
         trace_port = run->trace->port();
     }
     try {

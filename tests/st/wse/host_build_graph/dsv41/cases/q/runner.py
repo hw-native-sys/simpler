@@ -7,20 +7,8 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-import json
-import os
-from pathlib import Path
 
 import numpy as np
-
-from simpler_setup.runtime_builder import RuntimeBuilder
-
-
-def _profile(profile):
-    profile = Path(profile or os.environ["DSV41_PROFILE"])
-    manifest = json.loads(profile.read_text())
-    RuntimeBuilder._LIB_DIR = Path(manifest["lib_dir"])
-    return manifest
 
 
 def compare_exact(actual, expected, *, exact=False):

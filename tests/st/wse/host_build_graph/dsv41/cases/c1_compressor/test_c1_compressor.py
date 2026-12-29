@@ -34,8 +34,8 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
     build_dir = tmp_path / "build"
     compiled = c1.build(build_dir=build_dir)
     observed = {}
-    placement = list(range(30)) + list(range(36, 66)) + list(range(72, 102)) + list(range(108, 138))
-    placement[0] = 143
+    placement = list(range(120))
+    placement[0], placement[-1] = placement[-1], placement[0]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
 

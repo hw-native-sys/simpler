@@ -14,11 +14,15 @@
 #include <type_traits>
 namespace wse {
 inline constexpr uint32_t GROUP_WAIT_SECONDS = 15;
-inline constexpr uint32_t GROUP_REGION_CORES = 36;
+inline constexpr uint32_t GROUP_REGION_COUNT = 4;
 inline constexpr uint32_t LOCAL_GROUPS_PER_REGION = 16;
 inline constexpr uint32_t CROSS_GROUP_COUNT = 8;
-static_assert(MAX_CORE_COUNT % GROUP_REGION_CORES == 0);
-inline constexpr uint32_t LOCAL_GROUP_COUNT = MAX_CORE_COUNT / GROUP_REGION_CORES * LOCAL_GROUPS_PER_REGION;
+inline constexpr uint32_t LOCAL_GROUP_COUNT = GROUP_REGION_COUNT * LOCAL_GROUPS_PER_REGION;
+
+// The 120-Core profile exposes four compact regions. Other profiles retain the full-width numbering.
+constexpr uint32_t group_region_cores(uint32_t core_count) {
+    return core_count == 120 ? core_count / GROUP_REGION_COUNT : MAX_CORE_COUNT / GROUP_REGION_COUNT;
+}
 }  // namespace wse
 // Logical IDs are independent of physical slot numbers.
 inline constexpr uint32_t WSE_GROUP_COUNT = wse::LOCAL_GROUP_COUNT + wse::CROSS_GROUP_COUNT;
@@ -37,10 +41,11 @@ static_assert(std::is_trivially_copyable_v<GroupEndpoint> && std::is_standard_la
 struct GroupPool {
     uint32_t begin, count;
 };
-inline GroupPool group_pool(const GroupEndpoint *members, uint32_t count) {
-    const auto region = members[0].core_id / GROUP_REGION_CORES;
+inline GroupPool group_pool(const GroupEndpoint *members, uint32_t count, uint32_t core_count) {
+    const auto width = group_region_cores(core_count);
+    const auto region = members[0].core_id / width;
     for (uint32_t i = 1; i < count; ++i) {
-        if (members[i].device_id != members[0].device_id || members[i].core_id / GROUP_REGION_CORES != region)
+        if (members[i].device_id != members[0].device_id || members[i].core_id / width != region)
             return {LOCAL_GROUP_COUNT, CROSS_GROUP_COUNT};
     }
     return {region * LOCAL_GROUPS_PER_REGION, LOCAL_GROUPS_PER_REGION};

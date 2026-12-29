@@ -146,7 +146,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, compensated_projec
             ),
         )
 
-    compute = core("compensated" if compensated_projection else "standard", [D.INOUT, D.IN] + [D.SCALAR] * 14)
+    compute = core("compensated" if compensated_projection else "standard", [D.INOUT] + [D.SCALAR] * 4)
     source = root / "orchestration/orchestration.cpp"
     orchestration = compiler.compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return Program(compute, orchestration, platform)

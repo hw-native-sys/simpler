@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "../../../../common/core_map.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -58,12 +59,12 @@ inline void deploy(const ChipTaskArgs &root) {
         return orchestration::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
     };
 
-    std::vector<CoreTaskArgs> blocks(144);
-    unsigned next_block = Blocks;
+    std::vector<CoreTaskArgs> blocks(PhysicalCoreCount);
+    static_assert(Blocks == PhysicalCoreCount);
     std::array<Tensor, Blocks> views;
     std::vector<wse::GroupEndpoint> members, scoring;
-    std::array<bool, 144> seen{};
-    std::array<int, 144> core_to_rank;
+    std::array<bool, PhysicalCoreCount> seen{};
+    std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -79,8 +80,6 @@ inline void deploy(const ChipTaskArgs &root) {
     std::array<CommHeader, Blocks> comm_hdrs{};
     std::array<InputPhase, Blocks> in_phases{};
     std::array<std::vector<PeerSend>, Blocks> in_sends;
-    constexpr unsigned MaxExtSends = 2;
-    std::array<std::vector<PeerSend>, 144> ext_sends;
 
     for (unsigned rank = 0; rank < Blocks; ++rank) {
         const uint64_t word = root.scalar<uint64_t>(Header + rank);
@@ -127,7 +126,8 @@ inline void deploy(const ChipTaskArgs &root) {
             shards[score] = rank;
             if (l->source && l->x) {
                 const auto &ep = *reinterpret_cast<const peer::Endpoint *>(base + l->source);
-                if (ep.core_id >= 144 || ep.core_id == core) throw std::invalid_argument("invalid Gate input source");
+                if (ep.core_id >= PhysicalCoreCount || ep.core_id == core)
+                    throw std::invalid_argument("invalid Gate input source");
                 in_phases[rank].recv_src_core = ep.core_id;
                 in_phases[rank].recv_bytes = 1024u;
                 in_phases[rank].recv_notify_off = ws_offs[rank];
@@ -153,13 +153,7 @@ inline void deploy(const ChipTaskArgs &root) {
             const uint32_t dst_off = addr_off(cores[rank], bases[rank] + l->x, 1024);
             const uint32_t notify_off = in_phases[rank].recv_notify_off;
             in_phases[rank].has_recv = 1u;
-            if (core_to_rank[ep.core_id] >= 0) {
-                in_sends[core_to_rank[ep.core_id]].push_back({cores[rank], src_off, dst_off, 1024u, notify_off});
-            } else {
-                if (ext_sends[ep.core_id].size() >= MaxExtSends)
-                    throw std::invalid_argument("Gate external sender exceeds scalar send capacity");
-                ext_sends[ep.core_id].push_back({cores[rank], src_off, dst_off, 1024u, notify_off});
-            }
+            in_sends[core_to_rank[ep.core_id]].push_back({cores[rank], src_off, dst_off, 1024u, notify_off});
         }
     }
     for (unsigned r = 0; r < Blocks; ++r) {
@@ -435,67 +429,15 @@ inline void deploy(const ChipTaskArgs &root) {
         const uint64_t word = root.scalar<uint64_t>(Header + rank);
         auto &block = blocks[rank];
         block.add_inout(views[rank]);
-        block.add_scalar(capacity, extra, device, word, groups);
-        block.add_scalar(0ull, 0ull, 0ull, 0ull);
+        block.add_scalar(capacity, extra, word, groups);
         launch.placement.emplace_back(cores[rank]);
         launch.block_args.push_back(&block);
-    }
-
-    std::array<Tensor, 144> ext_src_views{};
-    for (unsigned sc = 0; sc < 144; ++sc) {
-        if (seen[sc] || ext_sends[sc].empty()) continue;
-        if (next_block >= blocks.size()) throw std::invalid_argument("too many Gate blocks");
-        auto &sender = blocks[next_block++];
-        const auto src_win = rt_wse_local_sram(sc);
-        const uint64_t need_addr = src_win.base + ext_sends[sc][0].src_off;
-        const uint32_t need_bytes = ext_sends[sc][0].bytes;
-        bool found_src = false;
-        auto &src_view = ext_src_views[sc];
-        for (int ti = Blocks; ti < root.tensor_count(); ++ti) {
-            const auto candidate = root.tensor(ti).ref();
-            const uint64_t caddr = candidate.buffer.addr + candidate.start_offset;
-            if (caddr <= need_addr && need_addr + need_bytes <= caddr + candidate.nbytes()) {
-                src_view = candidate;
-                found_src = true;
-                break;
-            }
-        }
-        if (!found_src) {
-            src_view = views[0];
-            src_view.buffer.addr = need_addr;
-            src_view.buffer.size = need_bytes;
-            src_view.start_offset = 0;
-            src_view.ndims = 1;
-            src_view.shapes[0] = need_bytes;
-            src_view.strides[0] = 1;
-            src_view.is_contiguous = true;
-        }
-        src_view.manual_dep = true;
-        sender.add_inout(src_view);
-        const unsigned count = static_cast<unsigned>(ext_sends[sc].size());
-        sender.add_scalar(
-            capacity, extra, device, uint64_t(127u << 8) | (uint64_t(sc & 0xffu) << 40) | (uint64_t(count) << 48),
-            groups
-        );
-        for (unsigned i = 0; i < MaxExtSends; ++i) {
-            if (i < count) {
-                const auto &s = ext_sends[sc][i];
-                sender.add_scalar(
-                    uint64_t(s.src_off) | (uint64_t(s.dst_off) << 32),
-                    uint64_t(s.notify_off) | (uint64_t(s.dst_core) << 32) | (uint64_t(s.bytes) << 40)
-                );
-            } else {
-                sender.add_scalar(0ull, 0ull);
-            }
-        }
-        launch.placement.emplace_back(sc);
-        launch.block_args.push_back(&sender);
     }
 
     orchestration::define_group(score_group, scoring, true);
     orchestration::define_group(dispatch_group, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(next_block);
+    invocation.launch_spec.set_block_num(Blocks);
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(238, invocation, launch);
 }

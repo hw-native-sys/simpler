@@ -8,11 +8,11 @@
 
 ### 单 Device Retrieval 的部署要求
 
-阶段一的开发和验收使用[标准 wsesim 配置](../../../../src/wse/platform/config/default_simulation.json)。一个 `Worker(WorkerSpec(2, device_id=0))` 绑定一个 `device_id`，管理 144 个 Core 和一个 GM 窗口。按每 36 个连续 Core 对应一个 Reticle 放置算子。四个[同步区域](../../../../src/wse/docs/groups-and-peer-dma.md#logical-ids-and-physical-synchronization-resources)共用一套 Calendar，跨 Reticle 的 SRAM 搬运仍是 Device 内跨核 DMA。区域划分决定 Group 资源范围，仿真结果不能据此推算跨 Reticle 的硬件时延。
+阶段一的开发和验收使用[标准 wsesim 配置](../../../../src/wse/platform/config/default_simulation.json)。一个 `Worker(WorkerSpec(2, device_id=0))` 绑定一个 `device_id`，管理 120 个 Core 和一个 GM 窗口。按每 30 个连续 Core 对应一个 Reticle 放置算子。四个[同步区域](../../../../src/wse/docs/groups-and-peer-dma.md#logical-ids-and-physical-synchronization-resources)共用一套 Calendar，跨 Reticle 的 SRAM 搬运仍是 Device 内跨核 DMA。区域划分决定 Group 资源范围，仿真结果不能据此推算跨 Reticle 的硬件时延。
 
-沿用 [`prepare`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 和 [`build_program`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 的部署方式（详见 [`cases/c1_retrieval/test_c1_retrieval.py`](../../../../tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py)）。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = 36 * (owner // 30) + owner % 30`。
+沿用 [`prepare`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 和 [`build_program`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 的部署方式（详见 [`cases/c1_retrieval/test_c1_retrieval.py`](../../../../tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py)）。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = owner`。
 
-默认使用的物理 Core 为 0–29、36–65、72–101 和 108–137。迁移其他算子时，保留逻辑 rank、分片和归约顺序，让 Block、Group、Tensor、DMA 和接收端等待使用同一份物理映射。
+默认使用的物理 Core 为 0–29、30–59、60–89 和 90–119。迁移其他算子时，保留逻辑 rank、分片和归约顺序，让 Block、Group、Tensor、DMA 和接收端等待使用同一份物理映射。
 
 ### 单张 HBG 的规划边界
 
@@ -21,7 +21,7 @@ Host 在[构图与绑定](../../../../src/wse/runtime/host_build_graph/host/runt
 - **图内中间 Tensor** 的所有读写都在本图内。Simpler 从首次写到最后一次使用管理存储，图内临时地址不能直接传给下一张图。
 - **跨图 Tensor** 由外部编排层持有底层存储，分别以外部输出和外部输入绑定到生产图与消费图。各图跟踪图内读写依赖，并从可分配空间中排除该存储。外部编排层须保证消费图读取前生产结果已可见，并在所有图中访问该存储的计算和 DMA 都结束后，才能释放或覆盖该存储。
 
-[L0 主路径](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/program.py) 使用[四 Device 测试配置](../../../../tests/st/wse/configs/l25_c1_reuse_30core.json)，一次分组提交生成四张设备图。每张图都包含完整的 [Gate → FFN](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/kernels/orchestration/output_chain.h) 依赖，两者之间无需 Host 等待。该配置可保留作数值对照。[DMA 引擎](../../../../src/wse/platform/sim/host/dma_engine.cpp)允许访问同一 GM 域内已映射的远端 SRAM。阶段一迁移的任务链须在一个 L2 Worker 上一次提交，所有 Reticle 的生产、搬运和消费节点都在同一张 HBG 内。
+[L0 主路径](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/program.py) 使用标准单设备配置，一次提交生成一张包含完整 [Gate → FFN](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/kernels/orchestration/output_chain.h) 依赖的设备图，两者之间无需 Host 等待。[DMA 引擎](../../../../src/wse/platform/sim/host/dma_engine.cpp)允许访问同一 GM 域内已映射的远端 SRAM。阶段一迁移的任务链须在一个 L2 Worker 上一次提交，所有 Reticle 的生产、搬运和消费节点都在同一张 HBG 内。
 
 ### 显式通信 Task 是图中的读者和写者
 
@@ -181,7 +181,7 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 
 ### 每核 3D SRAM 的申请顺序与管理职责
 
-[默认模拟器配置](../../../../src/wse/platform/config/default_simulation.json)为每个 Core 提供 100 MiB SRAM，其中 Runtime 占用 256 KiB，应用窗口为 99.75 MiB。Worker 直接使用原生接口返回的[应用窗口](../../../../src/wse/docs/sram.md#allocate-local-sram)。自定义 Runtime 保留量也由该窗口体现。
+[默认模拟器配置](../../../../src/wse/platform/config/default_simulation.json)为每个 Core 提供 160 MiB SRAM，其中 Runtime 占用 2 MiB，应用窗口为 158 MiB。Worker 直接使用原生接口返回的[应用窗口](../../../../src/wse/docs/sram.md#allocate-local-sram)。自定义 Runtime 保留量也由该窗口体现。
 
 1. **分配外部存储。** 权重、输入输出、跨图 Tensor 和算子私有 DMA 缓冲区先通过 Worker 分配，外部持有者负责在最后一次引用结束后释放它们。
 2. **按序申请 workspace。** 通过 `memory.alloc_local([core], shape=(nbytes,), dtype=DataType.UINT8)` 逐次申请。分配器按原有 128 B 对齐和补齐规则选择第一个能容纳请求的空闲区间。未申请时占用 0 B。例如接收核先分配 3072 B 输出，再分配 1024 B workspace，最后提交需要 4096 B 图池的编排。若应用窗口起点满足对齐，三者的起始偏移依次为 0、3072、4096 B。

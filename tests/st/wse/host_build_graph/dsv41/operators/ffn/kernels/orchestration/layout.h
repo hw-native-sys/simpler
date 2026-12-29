@@ -29,19 +29,7 @@ struct Table {
     std::array<wse::CollectiveBuffer, N> buffers;
 };
 inline constexpr uint32_t align64(uint32_t n) { return (n + 63u) & ~63u; }
-inline constexpr unsigned ExtNotifyOff = 3968;
-inline constexpr unsigned ExtRecvOff = 4000;
-inline constexpr unsigned MaxExtGateSenders = 4;
-inline constexpr unsigned MaxExtGateSendsPerCore = 6;
 inline constexpr unsigned DispatchPlan = 4096;
-struct ExtDispatchEntry {
-    uint32_t src_core, bytes, notify_offset;
-};
-struct ExtDispatchTable {
-    uint32_t count, device, self_core, has_any_ext;
-    ExtDispatchEntry entries[MaxExtGateSenders];
-};
-static_assert(ExtRecvOff + sizeof(ExtDispatchTable) <= DispatchPlan);
 inline constexpr unsigned CommHeaderOff = DispatchPlan;
 inline constexpr unsigned NotifyOff = CommHeaderOff + 128;
 inline constexpr unsigned AgNotifyStride = 64;

@@ -120,10 +120,6 @@ struct alignas(64) ServerArena {
     uint32_t split_k_offset;
     uint32_t split_s_offset;
     uint32_t max_rounds;
-    uint32_t fa_recv_bytes;
-    uint32_t fa_recv_notify_offset;
-    wse::CollectiveGroup<2> fa_recv_pair;
-    uint32_t pad[5];
 
     static constexpr uint32_t EntriesOffset = 64u;
     static constexpr uint32_t PanelCountsOffset = EntriesOffset + MaxCacheReaders * sizeof(CacheReaderEntry);

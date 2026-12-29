@@ -85,14 +85,15 @@ def _legacy_tail(batch, front, params, visible, placement):
     return attention, mixed
 
 
-def prepare_tables(batch, cores):
-    """Keep the two sets of eight window indices separate from the writable KV replicas."""
-    tables = mla.deployment.delivery_storage(batch, cores)
-    owners = tuple(tables["query"])
+def prepare_tables(batch, cores, *, layers):
+    """Group writable delivery buffers before read-only slot indices across Draft layers."""
+    tables = [mla.deployment.delivery_storage(batch, cores) for _ in range(layers)]
     memory = batch.worker.device_memory()
-    slots = memory.alloc_local(owners, shape=(16,), dtype=DataType.UINT32)
-    batch.callback(memory.free_local, slots)
-    tables["slots"] = dict(zip(owners, slots, strict=True))
+    for table in tables:
+        owners = tuple(table["query"])
+        slots = memory.alloc_local(owners, shape=(16,), dtype=DataType.UINT32)
+        batch.callback(memory.free_local, slots)
+        table["slots"] = dict(zip(owners, slots, strict=True))
     return tables
 
 
@@ -115,7 +116,7 @@ def prepare(batch, x, pre_mix, c, n, params, *, rows, placement=None, tables=Non
     ):
         raise ValueError("Draft requires 23 distinct physical window slots")
     if tables is None:
-        tables = prepare_tables(batch, cores)
+        (tables,) = prepare_tables(batch, cores, layers=1)
     physical = np.concatenate((slots[: 8 + n], slots[16:]))
     visible = sparse.draft_visibility(rows.visible, physical)
 

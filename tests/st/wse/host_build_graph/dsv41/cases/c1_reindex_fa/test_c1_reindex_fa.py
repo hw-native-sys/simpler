@@ -17,13 +17,14 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.c1_reindex_fa import golden as reindex_golden
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import headers
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import ordered_ids
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import same_span
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, LI_GROUPS, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.common.topology import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program as retrieval
 
 pytestmark = [
@@ -70,7 +71,7 @@ def test_c1_reindex_fa(case, remap, tmp_path, st_platform, st_device_ids, monkey
     inputs = reindex_golden.make_inputs(case)
     args = split_scan_inputs(inputs, shift_pages=case == "history_128k")
     if remap:
-        args["core_ids"] = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        args["core_ids"] = SWAPPED_CORE_IDS
     logical = reindex_golden.logical_inputs(inputs)
     ids = [ordered_ids(scores, coordinates, 512) for scores, coordinates in reindex_golden.compute_scores(logical)]
     expected_headers = headers(ids, 512).view("<i4").reshape(8, 513)

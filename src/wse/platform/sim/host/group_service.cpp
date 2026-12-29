@@ -884,7 +884,7 @@ void GroupRun::bind_tasks(const WseGraphDescriptor &d) {
     std::map<uint32_t, uint32_t> last;
     for (auto i : order) {
         auto &binding = bindings_[i];
-        const auto pool = group_pool(binding.members.data(), binding.members.size());
+        const auto pool = group_pool(binding.members.data(), binding.members.size(), service_.cores_);
         if (binding.resource < pool.begin || binding.resource - pool.begin >= pool.count ||
             binding.resource >= WSE_GROUP_COUNT)
             throw std::invalid_argument("WSE Group resource does not match its members");
@@ -925,7 +925,7 @@ std::unique_ptr<GroupRun> GroupService::prepare(
         if (run->active_.empty()) return run;
         if (trace) run->trace_port_ = *trace;
         else if (output && *output) {
-            run->trace_ = std::make_unique<BarrierTrace>(output, native, device_);
+            run->trace_ = std::make_unique<BarrierTrace>(output, native, device_, cores_);
             run->trace_port_ = run->trace_->port();
         }
         for (const auto &[id, first] : run->active_) {

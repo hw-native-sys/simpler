@@ -6,7 +6,7 @@ The independent program and MLA Prolog use the same normalization and QA project
 
 ## Core partitioning
 
-In the 144-Core runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per block. Block `r` uses region `r % 4` and entry `r // 4` in its ordered Core list. Logical block `r` owns hidden-dimension shard `Hᵣ = [64r, 64(r+1))`, covering all 8 tokens and 4 residual branches. The program accepts complete `X [8,4,5120]` and the kernel loads each Core’s `X [8,4,64]` in `[token, residual branch, local hidden channel]` order. Quantization scales are partitioned along the same hidden axis; block `r` corresponds to global MX32 groups `2r` and `2r+1`.
+In the 120-Core runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per block. Block `r` uses region `r % 4` and entry `r // 4` in its ordered Core list. Logical block `r` owns hidden-dimension shard `Hᵣ = [64r, 64(r+1))`, covering all 8 tokens and 4 residual branches. The program accepts complete `X [8,4,5120]` and the kernel loads each Core’s `X [8,4,64]` in `[token, residual branch, local hidden channel]` order. Quantization scales are partitioned along the same hidden axis; block `r` corresponds to global MX32 groups `2r` and `2r+1`.
 
 ## Operator inputs and outputs
 

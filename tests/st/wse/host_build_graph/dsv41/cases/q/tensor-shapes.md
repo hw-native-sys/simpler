@@ -1,13 +1,12 @@
 # Q projection and encoding
 
 Standalone `routes_small` and `q_small` use eight logical Cores.
-`routes_default` uses 120 owners on four 30-Core Devices. Each Core runs four
-PEs. The default eight query rows follow the 8×15 LI groups: each query owns
-three adjacent columns, and stripe rank walks down a column before the next
-column. The 120-Core Indexer uses the caller's ordered owner permutation.
-Physical owner `o` maps to child and Core `divmod(o, 30)` so Scan can
-consume its local packet. Smaller scopes use `(o % 4, o // 4)`.
-The selected child indexes the caller's actual Device list.
+`routes_default` uses 120 owners on one Device with four 30-Core regions
+and four PEs per Core. The eight query rows follow the 8×15 LI groups.
+Each query owns three adjacent columns. Stripe rank walks down a column
+before advancing to the next. Owner `o` maps to Core `o` by default.
+The Indexer can use a caller-supplied permutation to keep Scan packets
+local to their consumers.
 
 ## QR and projection
 

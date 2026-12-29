@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 from simpler import Worker, WorkerSpec
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
 pytestmark = [
@@ -44,7 +45,7 @@ def test_li_chain(case, replay, remap, tmp_path, st_platform, st_device_ids):
 
         def run(inputs):
             cores = tuple(physical_core_id(owner) for owner in range(CORES))
-            placement = dict(q_placement=(143, *cores[1:]), k_placement=cores[::-1]) if remap else {}
+            placement = dict(q_placement=SWAPPED_CORE_IDS, k_placement=cores[::-1]) if remap else {}
             binding = deploy(worker, inputs, device_ids=st_device_ids, **placement)
             entry = built.register(binding)
             try:

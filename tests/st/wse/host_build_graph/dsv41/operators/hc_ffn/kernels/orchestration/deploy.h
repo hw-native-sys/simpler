@@ -36,16 +36,16 @@ deploy_results(const ChipTaskArgs &args, const Shards &post_z, const Shards &xff
     constexpr unsigned MaxSends = 3;
 
     std::vector<wse::GroupEndpoint> members;
-    std::vector<CoreTaskArgs> blocks(144);
+    std::vector<CoreTaskArgs> blocks(PhysicalCoreCount);
     unsigned next_block = Owners;
     std::vector<std::array<Tensor, 8>> views(Owners);
-    std::array<std::array<Tensor, 4>, 144> ext_views{};
-    std::array<bool, 144> owner_seen{};
-    std::array<int, 144> core_to_block;
+    std::array<std::array<Tensor, 4>, PhysicalCoreCount> ext_views{};
+    std::array<bool, PhysicalCoreCount> owner_seen{};
+    std::array<int, PhysicalCoreCount> core_to_block;
     core_to_block.fill(-1);
     std::array<orchestration::Placement, layout::RANKS> placement{};
     std::array<uint8_t *, layout::RANKS> frames{};
-    std::array<std::vector<ScalarSend>, 144> outgoing;
+    std::array<std::vector<ScalarSend>, PhysicalCoreCount> outgoing;
     std::array<std::array<uint32_t, 3>, Owners> src_cores{};
     std::array<unsigned, Owners> masks{};
     WseLaunchSpec launch;
@@ -54,7 +54,7 @@ deploy_results(const ChipTaskArgs &args, const Shards &post_z, const Shards &xff
 
     auto source_core = [&](const Tensor &source) {
         const auto address = source.buffer.addr + source.start_offset * get_element_size(source.dtype);
-        for (unsigned candidate = 0; candidate < 144; ++candidate) {
+        for (unsigned candidate = 0; candidate < PhysicalCoreCount; ++candidate) {
             const auto source_window = rt_wse_local_sram(candidate);
             if (address >= source_window.base && address - source_window.base < source_window.bytes) return candidate;
         }
@@ -174,7 +174,7 @@ deploy_results(const ChipTaskArgs &args, const Shards &post_z, const Shards &xff
         launch.block_args.push_back(&block);
     }
 
-    for (unsigned core = 0; core < 144; ++core) {
+    for (unsigned core = 0; core < PhysicalCoreCount; ++core) {
         if (owner_seen[core] || outgoing[core].empty()) continue;
         if (next_block >= blocks.size()) throw std::invalid_argument("too many HC FFN blocks");
         auto &sender = blocks[next_block++];

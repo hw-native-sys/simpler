@@ -21,6 +21,8 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.wse import SramBinding
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
+
 from ...common.fixed_global_regions import native_span
 from ...common.host_binding import tensor_endpoint
 from ...common.orchestration.native_arguments import NativeBindings
@@ -306,12 +308,12 @@ def check_completed_chain(worker, devices, work, *, platform, different_cores=Fa
     )
     launch(input_program, first, "pack")
     if different_cores:
-        placement = (143, *cores[1:])
+        placement = SWAPPED_CORE_IDS
         assert any(ep.core == 0 for ep in input_program.output_bindings(worker, first)["codes"])
     second = wo_program.prepare(worker, weights, device_ids=devices, pending=first, placement=placement)
     launch(wo_program, second, "projection")
     if different_cores:
-        assert any(ep.core == 143 for ep in wo_program.output_bindings(worker, second)["attention_out"])
+        assert any(ep.core == 119 for ep in wo_program.output_bindings(worker, second)["attention_out"])
     packed = input_golden.reference(original)
     for name, width in (("codes", 4096), ("scales", 128)):
         for rank, endpoint in enumerate(first["outputs"][name]):

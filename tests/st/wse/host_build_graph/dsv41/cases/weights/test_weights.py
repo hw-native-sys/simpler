@@ -40,7 +40,7 @@ def test_whole_operator(tmp_path, st_platform, st_device_ids, case, remapped):
     expected = weight_reference.golden(inputs["mode"], inputs["fixtures"])
     cores = [physical_core_id(owner) for owner in range(CORES)]
     if remapped:
-        cores[90] = 143
+        cores[90], cores[-1] = cores[-1], cores[90]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         binding = weights.prepare(worker, inputs, placement=cores)
@@ -49,7 +49,7 @@ def test_whole_operator(tmp_path, st_platform, st_device_ids, case, remapped):
         np.testing.assert_array_equal(actual, expected)
         assert {job["task"] for row in calendar["cores"] for job in row} == {0}
         active = {core for core, row in enumerate(calendar["cores"]) if row}
-        assert (143 in active) == remapped and len(active) == 80
+        assert (119 in active) == remapped and len(active) == 80
         binding.batch.close()
 
 

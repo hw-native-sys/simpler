@@ -192,30 +192,9 @@ void pack_shared_input(
 static_assert(sizeof(gate_math::RadixScratch) == 6464);
 
 extern "C" void kernel_entry(int64_t *args) {
-    const unsigned cap = args[1], external = args[2], ids = args[5], pe = get_pe_id();
-    const uint32_t device = static_cast<uint32_t>(args[3]);
-    const uint64_t word = args[4];
+    const unsigned cap = args[1], external = args[2], ids = args[4], pe = get_pe_id();
+    const uint64_t word = args[3];
     const unsigned score = (word >> 8) & 127;
-    const unsigned ext_count = static_cast<unsigned>(word >> 48);
-    if (ext_count) {
-        if (!pe) {
-            const uint32_t local_core = static_cast<uint32_t>((word >> 40) & 0xffu);
-            for (unsigned i = 0; i < ext_count; ++i) {
-                const uint64_t w0 = static_cast<uint64_t>(args[6 + 2 * i]);
-                const uint64_t w1 = static_cast<uint64_t>(args[7 + 2 * i]);
-                wse::CollectiveGroup<2> pair{
-                    0u, {{{device, local_core}, {device, static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}
-                };
-                const wse::AllToAllVSend send{
-                    1u, static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w1 >> 40),
-                    static_cast<uint32_t>(w1)
-                };
-                wse::alltoallv(args, pair, &send, 1u, {});
-            }
-        }
-        pipe_sync();
-        return;
-    }
     const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
     auto *a = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
     const auto &l = *reinterpret_cast<const dsv41::gate::Layout *>(a);

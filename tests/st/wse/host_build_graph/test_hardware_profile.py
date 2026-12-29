@@ -8,15 +8,28 @@
 # -----------------------------------------------------------------------------------------------------------
 """A test model has independent binaries and leaves shared defaults intact."""
 
+import json
+
 import pytest
 
-from tests.st.wse.build_profile import L25_CONFIG, build_profile, probe
+from tests.st.wse.build_profile import DEFAULT_CONFIG, build_profile, build_shared_profile, probe
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
 @pytest.mark.manual(["wsesim"])
 def test_l25_30core_profile_isolated(tmp_path, st_device_ids):
-    manifest = build_profile(L25_CONFIG, tmp_path / "runtime")
+    manifest = build_shared_profile(tmp_path / "runtime")
     assert manifest["hardware"]["core_count"] == 30
-    assert probe(L25_CONFIG, manifest["lib_dir"], st_device_ids[0])["core_count"] == 30
+    assert probe(manifest["config"], manifest["lib_dir"], st_device_ids[0])["core_count"] == 30
+
+
+@pytest.mark.manual(["wsesim"])
+def test_external_144_core_profile(tmp_path, st_device_ids):
+    spec = json.loads(DEFAULT_CONFIG.read_text())
+    assert spec["hardware"]["core_count"] == 120
+    spec["hardware"]["core_count"] = 144
+    config = tmp_path / "external.json"
+    config.write_text(json.dumps(spec))
+    manifest = build_profile(config, tmp_path / "runtime")
+    assert probe(config, manifest["lib_dir"], st_device_ids[0])["core_count"] == 144

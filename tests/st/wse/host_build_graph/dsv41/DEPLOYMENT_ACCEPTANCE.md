@@ -1,6 +1,6 @@
 # DSv4.1 deployment acceptance
 
-Use the standard 144-Core wsesim profile with four PEs per Core and the
+Use the standard 120-Core wsesim profile with four PEs per Core and the
 [placement and run instructions](README.md). Record the inputs, reference,
 placement, tolerance policy and actual observations for each revision.
 
@@ -23,7 +23,7 @@ and 1536 total signature slots.
   token membership, cache-pair and attention rounds, and PE participation.
   Verify that each reused physical Group slot has retired all prior users.
   The default layout selects 120 Cores. The explicit placement tests use
-  noncontiguous Cores, including Core 143.
+  permutations of Core IDs 0–119.
 - Before initialization, reject Scan and Attention placements requiring more
   than eight cross-region Group slots. Layer Scan accounts for one Group per
   crossing token and the whole-layer barrier. Full-history Retrieval accounts
@@ -54,7 +54,7 @@ The rebind tests write `rebind-checks.json` with the per-output
 replay, same-Worker rebind and fresh Worker. The report includes weights
 and all four expert outputs, as well as per-owner byte comparison failures
 for first run versus replay and rebind versus fresh. The changed-`x`
-test uses the default placement. The sink-and-visible test uses Core 143
+test uses the default placement. The sink-and-visible test uses Core 119
 for Query, Attention and Gate in the rebind and the default placement in
 the fresh Worker. The remapped whole-layer case reports its original
 reference checks separately in `original-golden.json`.

@@ -36,7 +36,7 @@ def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     cores = None
     if case == "hybrid640":
         cores = [physical_core_id(owner) for owner in range(CORES)]
-        cores[FA_GROUPS[-1][-1]] = 143
+        cores[FA_GROUPS[-1][-1]], cores[-1] = cores[-1], cores[FA_GROUPS[-1][-1]]
         monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
         if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
             monkeypatch.setenv("SIMPLER_WSE_CAPTURE_MEMORY", "0")

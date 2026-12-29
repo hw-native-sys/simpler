@@ -20,7 +20,7 @@
 #include <string_view>
 
 namespace {
-constexpr uint32_t core_count = 144;
+constexpr uint32_t core_count = 120;
 constexpr uint32_t busy_core = 2, peer_core = 114, busy_pe = 3;
 bool fail, core_fail, cancel, sync_start, predecessor;
 int slow_pe = -1;

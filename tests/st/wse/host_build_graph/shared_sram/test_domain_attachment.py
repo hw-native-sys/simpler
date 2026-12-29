@@ -20,7 +20,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, build_profile
+from tests.st.wse.build_profile import build_profile, build_shared_profile, shared_domain_spec
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.shared_sram.program import upload
 from tests.st.wse.host_build_graph.shared_sram.test_shared_sram import _download, _tensor
@@ -114,7 +114,7 @@ def _attach(directory, profile, devices, platform, *, fault="", exit_after_write
 
 
 def test_sparse_domain_native_attachment_and_conflict(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     domain = st_device_ids[0] // 4
     devices = [domain * 4 + 3, domain * 4 + 1]
@@ -173,7 +173,7 @@ def test_sparse_domain_native_attachment_and_conflict(tmp_path, st_device_ids, s
 
 @pytest.mark.device_count(8, aligned=True)
 def test_unrelated_workers_and_cross_domain_sram_are_isolated(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     domain = st_device_ids[0] // 4
     first = Worker(
@@ -238,7 +238,7 @@ def test_unrelated_workers_and_cross_domain_sram_are_isolated(tmp_path, st_devic
 
 
 def test_peer_sram_survives_native_producer_process_exit(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     directory = Path(__file__).parent / "kernels"
     callable_ = build_callable(
@@ -292,7 +292,7 @@ def test_peer_sram_survives_native_producer_process_exit(tmp_path, st_device_ids
 
 @pytest.mark.device_count(8, aligned=True)
 def test_one_worker_keeps_domain_addresses_and_identities_distinct(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     base = st_device_ids[0] // 4 * 4
     worker = Worker(
@@ -327,7 +327,7 @@ def test_one_worker_keeps_domain_addresses_and_identities_distinct(tmp_path, st_
 def test_eight_device_domain_admits_288_windows_and_reads_each_device(
     tmp_path, st_device_ids, st_platform, monkeypatch
 ):
-    spec = json.loads(L25_CONFIG.read_text())
+    spec = shared_domain_spec()
     spec["hardware"].update(core_count=36, devices_per_gm_domain=8)
     config = tmp_path / "eight.json"
     config.write_text(json.dumps(spec))

@@ -21,10 +21,8 @@ from ...common.host_binding import encode_bf16, preparation
 from ...common.topology import device_id
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
-from .kernels.orchestration.layout import OWNERS
 
 KERNEL_ID = 14
-LOGICAL_OWNERS_PER_REGION = OWNERS // 4
 
 
 def prepare(

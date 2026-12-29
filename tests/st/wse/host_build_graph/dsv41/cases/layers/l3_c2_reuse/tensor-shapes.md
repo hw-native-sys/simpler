@@ -1,22 +1,20 @@
 # l3_c2_reuse
 
 The default Gate score producers store `selected` and `weights` for token `r`
-on child `r % 4`, Core `r // 4`. Slot outputs use the expert placement.
+on Core `30 * (r % 4) + r // 4`. Slot outputs use the expert placement.
 
 See [the Simpler case](application.py) and [its CPU reference](golden.py).
 
 WSE compensates WO-A panel sums before BF16 rounding. The CPU reference uses the dense Recipes projection.
 
-The full die has four Devices, each with 30 Cores and four PEs. Logical
-geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical
-Device IDs come from the selected ordered Device list. Dense Q/W and
-compressor ranks use child `r % 4`, Core `r // 4`, with actual common
-Tensor transfers at geometry boundaries. Expert placement is the public
-balanced expert contract; roots 0, 30, 60, 90 occupy four different Devices.
+One Device has four 30-Core regions with four PEs per Core. Logical owner
+`o` maps to Core `o` by default. Dense and compressor ranks use the same
+interleaving as the Gate scores. The four expert roots occupy Cores
+0, 30, 60 and 90, one per region.
 
 | Source terminal | Per-owner shape | Storage | Original logical owners |
 | --------------- | --------------- | ------- | ----------------------- |
-| window | [256,544] | u8 | all 80 FA owners: columns 0,1,3,4 on all rows/Devices |
+| window | [256,544] | u8 | all 80 FA owners: columns 0,1,3,4 in every row of each region |
 | selected | [1,24] | u8 | 0..7 |
 | weights | [1,6] | fp32 | 0..7 |
 | slot0_result .. slot3_result | [16,5120] | bf16 | roots 0,30,60,90 |
@@ -42,15 +40,16 @@ invocation, its final wait and its full accepted manifest before L3 starts.
 
 When passing a result between separate batches, the reader verifies the
 single active lease and waits for that same completion before accessing
-child memory. The eight complete root allocations, all four original
+Device memory. The eight complete root allocations, all four original
 page copies and the shared pool remain reserved through the last reader.
 The K134 preparation uses the active lease to validate its eight sources,
 their counts, the ordered page table and the original pool generation.
 The receiving batch owns the loan through the final L3 wait.
 K134 reads the actual selected rows and shares only valid records with
 the second half. Each active role has its own dynamically allocated
-storage. A single grouped Run covers the private front, attention and
-output chain with 64 Tasks and 1280 Blocks across four Devices. A confirmed failure before that point returns the lease to its
+storage. One Run covers the private front, attention and
+output chain on the selected Device. The previous four-Device deployment
+recorded 64 Tasks and 1280 Blocks. A confirmed failure before that point returns the lease to its
 holder. Unconfirmed retirement keeps it isolated until Worker teardown.
 A busy or released lease cannot be borrowed again.
 

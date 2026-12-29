@@ -150,11 +150,11 @@ def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mo
         handle = worker.register(built)
         worker.init()
         markers = worker.device_memory().get_base_addr(memory="global")
-        expected = array("I", [0xFFFFFFFF]) * 144
-        actual = array("I", [0]) * 144
+        expected = array("I", [0xFFFFFFFF]) * 120
+        actual = array("I", [0]) * 120
         worker.copy_to(markers, expected)
         args = TaskArgs()
-        args.add_tensor(markers.tensor(shapes=(144,), dtype=DataType.UINT32), TensorArgType.INOUT)
+        args.add_tensor(markers.tensor(shapes=(120,), dtype=DataType.UINT32), TensorArgType.INOUT)
         args.add_scalar(mode)
         config = CallConfig()
         config.output_prefix = str(tmp_path)
@@ -179,16 +179,16 @@ def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mo
     assert len(calendar["groups"]) == 74
     tasks = [
         ((0, 1), range(16)),
-        ((37, 38), range(16, 32)),
-        ((72, 73), range(32, 48)),
-        ((142, 143), range(48, 64)),
-        ((35, 36), range(64, 72)),
+        ((31, 32), range(16, 32)),
+        ((60, 61), range(32, 48)),
+        ((118, 119), range(48, 64)),
+        ((29, 30), range(64, 72)),
         ((2, 3), [0]),
-        ((71, 74), [71]),
+        ((59, 62), [71]),
     ]
     for task, ((a, b), ids) in enumerate(tasks):
         expected[a] = expected[b] = sum(i + 1 for i in ids)
-        region = a // 36 if a // 36 == b // 36 else None
+        region = a // 30 if a // 30 == b // 30 else None
         scope = "local" if region is not None else "cross"
         rows = [r for r in calendar["groups"] if r["task"] == task]
         assert sorted(r["group_id"] for r in rows) == list(ids)

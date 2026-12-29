@@ -48,7 +48,7 @@ inline void deploy(const ChipTaskArgs &root) {
     constexpr unsigned Owners = 64;
 
     std::array<std::vector<wse::GroupEndpoint>, 4> members;
-    std::vector<CoreTaskArgs> blocks(144);
+    std::vector<CoreTaskArgs> blocks(PhysicalCoreCount);
     unsigned next_block = Owners;
     std::vector<std::array<Tensor, 11>> views(Owners);
     std::array<orchestration::Placement, Owners> placement{};
@@ -56,9 +56,9 @@ inline void deploy(const ChipTaskArgs &root) {
     std::array<uint32_t, Owners> io_offs{};
     std::array<unsigned, Owners> cores{};
     std::array<unsigned, Owners> ranks{};
-    std::array<int, 144> core_to_idx;
+    std::array<int, PhysicalCoreCount> core_to_idx;
     core_to_idx.fill(-1);
-    std::array<std::vector<ScalarSend>, 144> ext_sends;
+    std::array<std::vector<ScalarSend>, PhysicalCoreCount> ext_sends;
     std::array<layout::ExchangeHeader, Owners> headers{};
     std::array<std::vector<wse::AllToAllVSend>, Owners> rot_sends, attn_sends;
     std::array<uint32_t, Owners> rot_expected{}, attn_expected{};
@@ -71,7 +71,7 @@ inline void deploy(const ChipTaskArgs &root) {
 
     auto source_core = [&](const Tensor &source) {
         const auto address = source.buffer.addr + source.start_offset * get_element_size(source.dtype);
-        for (unsigned candidate = 0; candidate < 144; ++candidate) {
+        for (unsigned candidate = 0; candidate < PhysicalCoreCount; ++candidate) {
             const auto source_window = rt_wse_local_sram(candidate);
             if (address >= source_window.base && address - source_window.base < source_window.bytes) return candidate;
         }
@@ -118,7 +118,7 @@ inline void deploy(const ChipTaskArgs &root) {
         const unsigned rank = (block / 8) * 32 + reticle * 8 + block % 8;
         const unsigned cohort = local_packets ? reticle : 0;
         const auto core = physical_core_id(root, placement_word, index, region_owner(reticle, block));
-        if (core >= 144 || core_to_idx[core] >= 0) throw std::invalid_argument("duplicate WO input Core");
+        if (core >= PhysicalCoreCount || core_to_idx[core] >= 0) throw std::invalid_argument("duplicate WO input Core");
         core_to_idx[core] = static_cast<int>(index);
         cores[index] = core;
         ranks[index] = rank;
@@ -386,7 +386,7 @@ inline void deploy(const ChipTaskArgs &root) {
         launch.block_args.push_back(&blocks[index]);
     }
 
-    for (unsigned sc = 0; sc < 144; ++sc) {
+    for (unsigned sc = 0; sc < PhysicalCoreCount; ++sc) {
         if (ext_sends[sc].empty()) continue;
         if (next_block >= blocks.size()) throw std::invalid_argument("too many WO Input blocks");
         auto &sender = blocks[next_block++];

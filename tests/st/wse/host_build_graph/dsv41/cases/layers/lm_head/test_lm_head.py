@@ -18,6 +18,7 @@ from simpler.task_interface import CallConfig, RunPreparationRefused, TaskArgs, 
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 from simpler.wse import SramBinding
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import vocabulary
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.weights_reference import from_bf16
@@ -25,7 +26,6 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import r
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head import application
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head.runner import compare, run_case
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common.topology import DEFAULT_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.layers.lm_head import program
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head.kernels.orchestration.deploy import BOUNDARIES, WIDTHS
 from tests.st.wse.host_build_graph.dsv41.operators.sampling.program import read_result
@@ -85,7 +85,7 @@ def head_data():
 @pytest.mark.parametrize("remap", [False, True])
 def test_draft_head(tmp_path, st_platform, st_device_ids, remap):
     x, pre, gamma, weight = head_data()
-    placement = (143, *DEFAULT_CORE_IDS[1:-1], 142) if remap else None
+    placement = SWAPPED_CORE_IDS if remap else None
     x[0] = 0
     x[1] = 2**-13
     pre[1] = [1, 0, 0, 0]
@@ -114,7 +114,7 @@ def test_draft_head(tmp_path, st_platform, st_device_ids, remap):
 def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
     x, pre, gamma, weight = head_data()
     expected, h_ref, z_ref = vocabulary.reference_head(x, pre, gamma, weight, target=True)
-    placement = (143, *DEFAULT_CORE_IDS[1:-1], 142)
+    placement = SWAPPED_CORE_IDS
     config = CallConfig()
     config.enable_dep_gen = True
     config.output_prefix = str(tmp_path / "capture")
@@ -129,7 +129,7 @@ def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
             args,
         ):
             result = views["result"][0]
-            assert result.core == 143
+            assert result.core == 119
             roles = [TensorArgType.INPUT] * 360 + [TensorArgType.OUTPUT_EXISTING] * 400
             roles += [TensorArgType.INOUT] * 240 + [TensorArgType.OUTPUT_EXISTING]
             assert (args.tensor_count(), args.scalar_count()) == (len(roles), 15)

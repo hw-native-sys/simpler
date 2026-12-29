@@ -1,20 +1,18 @@
 # l2_c2_full
 
 The default Gate score producers store `selected` and `weights` for token `r`
-on child `r % 4`, Core `r // 4`. Slot outputs use the expert placement.
+on Core `30 * (r % 4) + r // 4`. Slot outputs use the expert placement.
 
 See [the Simpler case](application.py) and [its CPU reference](golden.py).
 
-The full die has four Devices, each with 30 Cores and four PEs. Logical
-geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical
-Device IDs come from the selected ordered Device list. Dense weight and
-compressor ranks use child `r % 4`, Core `r // 4`, with actual common
-Tensor transfers at geometry boundaries. Expert placement is the public
-balanced expert contract; roots 0, 30, 60, 90 occupy four different Devices.
+One Device has four 30-Core regions with four PEs per Core. Logical owner
+`o` maps to Core `o` by default. Dense and compressor ranks use the same
+interleaving as the Gate scores. The four expert roots occupy Cores
+0, 30, 60 and 90, one per region.
 
 | Source terminal | Per-owner shape | Storage | Original logical owners |
 | --------------- | --------------- | ------- | ----------------------- |
-| window | [256,544] | u8 | all 80 FA owners: columns 0,1,3,4 on all rows/Devices |
+| window | [256,544] | u8 | all 80 FA owners: columns 0,1,3,4 in every row of each region |
 | selected | [1,24] | u8 | 0..7 |
 | weights | [1,6] | fp32 | 0..7 |
 | slot0_result .. slot3_result | [16,5120] | bf16 | roots 0,30,60,90 |
@@ -32,9 +30,9 @@ padding come from the original golden rather than reduced diagnostic cases.
 
 | Additional L2 terminal | Per-owner shape | Storage | Source owner |
 | ---------------------- | --------------- | ------- | ------------ |
-| split_k | [128,64] | u8 | 0..7, first selected Device, Core0..7 |
-| split_s | [128,4] | u8 | 0..7, first selected Device, Core0..7 |
-| combined_k | [16,544] | u8 | 0..7, first selected Device, Core0..7 |
+| split_k | [128,64] | u8 | 0..7, Cores 0–7 |
+| split_s | [128,4] | u8 | 0..7, Cores 0–7 |
+| combined_k | [16,544] | u8 | 0..7, Cores 0–7 |
 | compressed_pool | [256,320] | u8 | one shared home-GM payload |
 | selected_positions | [1,2052] | u8 | 0,3,30,33,60,63,90,93 |
 | compressed_pages | [1,8] | u8 | 0 |
@@ -65,15 +63,14 @@ The C2 K path keeps FP32 rotation angles and selects the lower magnitude at E2M1
 
 The [program](../../../layers/l2_c2_full/program.py) plans one SRAM batch.
 The [root](../../../layers/l2_c2_full/kernels/orchestration/orchestration.cpp)
-uses 121 Tensor arguments per child. Slots 0 through 29 hold the local
-SRAM windows in Core order. Slots 30 through 119 hold the other children's
-read-only windows in child and Core order. Slot 120 binds this child's
-U8 [p,320] home view of the GM pool. Only child zero writes the four
-scheduled rows. Generated stage descriptors preserve the original data
+uses 121 Tensor arguments on the selected Device. Slots 0 through 119
+bind the SRAM windows in the order of the binding's Core list. Slot 120
+binds the U8 [p,320] home view of the GM pool. Generated stage descriptors preserve the original data
 types, strides, physical offsets and access directions.
 
-The default layer has 85 Tasks and 1640 Blocks across four Devices.
-MLA accounts for 40 Tasks and 736 Blocks. K61 reads each of the 80 local
+The previous four-Device deployment recorded 85 Tasks and 1640 Blocks,
+including 40 Tasks and 736 Blocks for MLA. In the current graph,
+K61 reads each of the 80 local
 normalized X shards and writes the four compressed pool rows, the eight
 state outputs and eight BF16 [4,64] K input prefixes. K132 reads each
 prefix with its own static zero tail, starting at logical cache position
@@ -91,28 +88,24 @@ postprocessing Blocks depends on the actual visible rows.
 
 ## Scan and paged attention
 
-One grouped invocation covers all four Devices. Each Device runs 30
-four-PE Scan Blocks followed by 20 four-PE attention Blocks. K138 takes
+One Device runs 120 four-PE Scan Blocks followed by 80 four-PE
+attention Blocks. K138 takes
 the actual K and Post dependencies. K134 requires both the K138 TaskId
 and the completed Query and Window deliveries. Its single Group 2 round
 publishes the sixteen BF16 outputs before WO reads them.
-WO through FFN accounts for 20 Tasks and 464 Blocks.
+The former four-Device deployment counted 20 Tasks and 464 Blocks from WO through FFN.
 
-K138 enters Group 4 on all 480 PEs before the first remote index read.
-Child 0 depends on K132. Other Devices can enter the barrier earlier.
+K138 enters Group 24 on all 480 PEs before the first remote index read.
+The Scan Task depends on K132 on the same Device.
 The delayed-writer regression holds Core 7 after K132 shares the records
 from Core 0. Its four PEs rendezvous locally before writing their replica.
 The trace must show K132 completing before the first Scan barrier release.
 The test also compares all split codes, scales and combined records against
 the four source rows at each of the eight physical destinations.
 
-Each child decodes 150 Scan Tensors and three physical row words from
-the [Scan contract](../../common/tensor-shapes.md#retrieval-scan-and-selection).
-The attention descriptor contains 80 workspace, Query, Window and page
-views plus this child's home view. Its nineteen scalars give the child,
-Group 2, four Device IDs, twelve FA row words and a role word.
-Bits 0–19 select paired Blocks, 20–31 select four reduction lanes and
-32–39 select the primary half of each cache segment.
+The [Scan contract](../../common/tensor-shapes.md#retrieval-scan-and-selection)
+describes the inputs for each stripe. The attention stage consumes the
+workspace, Query, Window and page views together with the pool's home view.
 
 For the original short history, tokens 0–7 have 1, 1, 2, 2, 3, 3, 4 and
 4 valid IDs. K138 scores these positions and publishes the actual sorted
@@ -120,8 +113,8 @@ IDs at the eight original physical roots. The selection owner can also
 read the first segment for attention. K134 reads each selected ID from
 the local `selection_fa` header, resolves it through the local page
 prefix, reads one 320-byte physical record and writes it to both halves.
-Empty segments read no IDs or records. Groups 0 and 1 synchronize the
-active pairs on each Device after Scan retires. Group 2 covers all 320 FA
+Empty segments read no IDs or records. Groups 16 through 23 synchronize the
+active token pairs after Scan retires. Group 2 covers all 320 FA
 PEs, including empty lanes. Mathematical rank order remains 0 through 4.
 See [attention storage](../../sparse_attn/tensor-shapes.md#device-storage-and-arithmetic).
 
@@ -174,8 +167,8 @@ Every success must belong to one identified action in order.
 
 - `failed_prefix` contains the two transfers before the injected failure.
   The failed attempt remains in the original measurement.
-- `layer` covers the complete initialization, the four-child grouped call,
-  its parent submission and the wait on that Run. The SRAM copy count
+- `layer` covers the complete initialization, the single Device submission
+  and the wait on that Run. The SRAM copy count
   follows the actual initializers. The GM pool is uploaded once.
 - `writer_control` covers the successful disjoint cache writes preceding
   replay. The checker matches five fields per replica to their payloads,
@@ -207,7 +200,7 @@ identifies the accepted export by UUID.
 The changed-X test keeps the original FP32 [8,4,5120] input. Logical rank
 `r` takes columns `64*r` through `64*r+63` for every token and stream. Its
 BF16 [8,4,64] shard occupies 4096 B at the start of the HC allocation on
-child `r % 4`. The HC Core list at index `r // 4` selects the physical Core.
+the Core selected by the HC placement, by default `30 * (r % 4) + r // 4`.
 The test resolves both the HC field and the enclosing root window, then
 checks the exact bytes of the measured Host transfer against the independent
 BF16 conversion. It adds no Device readback.
@@ -233,9 +226,9 @@ only. The original measurement files still describe the entire layer.
 ## L14 `with_engram`
 
 The `with_engram` case selects L14. [Engram](../../engram/tensor-shapes.md)
-runs K104 on the same 80 dense HC owners as K201. Its 4 Tasks and
-80 Blocks are part of the layer's only Run. All four Devices have an
-explicit K104 to K201 dependency. Each K104 Block writes the actual HC
+runs K104 on the same 80 dense HC owners as K201. Its single Task has
+80 Blocks and an explicit dependency edge from K104 to K201 in the
+layer's only Run. Each K104 Block writes the actual HC
 residual slot in the enclosing layer batch. The BF16 `engram_y` view has shape
 `[80,8,256]`. HC QA and HC FFN both consume the same local residual
 addresses. The original floating check applies per owner with atol 0.002,

@@ -320,52 +320,18 @@ static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
 
 template <bool Compensated>
 void ffn_entry(int64_t *args) {
-    const unsigned capacity = args[2], pe = get_pe_id();
-    if (!capacity) {
-        if (!pe) {
-            const uint64_t meta = static_cast<uint64_t>(args[3]);
-            const uint32_t device = static_cast<uint32_t>(meta & 0xffu);
-            const uint32_t src_core = static_cast<uint32_t>((meta >> 8) & 0xffu);
-            const uint32_t count = static_cast<uint32_t>((meta >> 16) & 0xffu);
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint64_t s0 = static_cast<uint64_t>(args[4 + 2 * i]);
-                const uint64_t s1 = static_cast<uint64_t>(args[5 + 2 * i]);
-                const uint32_t src_off = static_cast<uint32_t>(s0 & 0xffffffffu);
-                const uint32_t dst_off = static_cast<uint32_t>(s0 >> 32);
-                const uint32_t bytes = static_cast<uint32_t>(s1 & 0xffffffu);
-                const uint32_t notify_off = static_cast<uint32_t>((s1 >> 24) & 0xffffffffu);
-                const uint32_t dst_core = static_cast<uint32_t>(s1 >> 56);
-                wse::CollectiveGroup<2> pair{0u, {{{device, src_core}, {device, dst_core}}}};
-                wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
-                wse::alltoallv(args, pair, &send, 1u, {0u, 0u});
-            }
-        }
-        pipe_sync();
-        return;
-    }
+    const unsigned capacity = args[1], pe = get_pe_id();
     const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
     auto *a = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
     const auto &layout = *reinterpret_cast<const dsv41::ffn::Layout *>(a);
-    const unsigned slot = args[4] >> 8;
+    const unsigned slot = args[3] >> 8;
     using namespace expert120;
     operator_linx::invoke(args, [&] {
-        auto phase = wse::init_group(args, args[5]);
+        auto phase = wse::init_group(args, args[4]);
         pipe_sync();
         phase.sync();
         auto *workspace = a + layout.workspace;
         const auto *inputs = reinterpret_cast<const uint64_t *>(workspace + 16);
-        const auto &ext = *reinterpret_cast<const dsv41::ffn::ExtDispatchTable *>(workspace + dsv41::ffn::ExtRecvOff);
-        if (ext.has_any_ext) {
-            if (!pe) {
-                for (uint32_t i = 0; i < ext.count; ++i) {
-                    const auto &e = ext.entries[i];
-                    wse::CollectiveGroup<2> pair{1u, {{{ext.device, e.src_core}, {ext.device, ext.self_core}}}};
-                    wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
-                }
-            }
-            pipe_sync();
-            phase.sync();
-        }
         auto run_a2a = [&](const uint8_t *plan, unsigned rows, unsigned total) {
             using Header = dsv41::ffn::GroupHeader<120>;
             const auto &hdr = *reinterpret_cast<const Header *>(plan);
@@ -535,7 +501,7 @@ void ffn_entry(int64_t *args) {
                 peer::zero_bytes(a + d.output + rows * 10240, (capacity - rows) * 10240, pe);
             }
         }
-        if (args[3]) {
+        if (args[2]) {
             if (experts[pe].local) {
                 experts[pe].output = reinterpret_cast<BF *>(a + layout.slots[pe].packed);
                 down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity);

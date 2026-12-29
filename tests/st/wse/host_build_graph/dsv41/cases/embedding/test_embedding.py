@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.embedding import golden
-from tests.st.wse.host_build_graph.dsv41.common.topology import DEFAULT_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.operators.embedding import program
 
 pytestmark = [
@@ -29,7 +29,7 @@ def test_embedding(tmp_path, st_platform, st_device_ids):
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         chip = program.build(tmp_path)
-        for n, placement in ((8, None), (7, (143, *DEFAULT_CORE_IDS[1:]))):
+        for n, placement in ((8, None), (7, SWAPPED_CORE_IDS)):
             if n == 7:
                 ids[-1] = -1
             actual = program.embed(worker, ids, table, valid_rows=n, chip=chip, placement=placement)

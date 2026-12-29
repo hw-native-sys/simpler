@@ -68,7 +68,7 @@ its consumers.
 
 ### Placement and lifetime
 
-The single-Device 144-Core profile (`dsv41_l0_l39_144core.json`) provides 160 MiB per Core. The runtime reserves
+The standard single-Device 120-Core profile provides 160 MiB per Core. The runtime reserves
 2 MiB for task and tensor descriptors, leaving 158 MiB for application data.
 Weights, private windows, inputs and scratch frames share one SRAM binding.
 The same allocator reserves the cache records, candidates and selection
@@ -89,9 +89,10 @@ roots are views into allocated frames and are charged once. The runtime
 reserve occupies the end of each physical window. The test rejects
 overlap and out-of-window intervals independently of the planner cursor.
 
-A cross-Device group must have a single membership for the whole submission.
-WO uses local Cores 10 through 29 on each Device. Ten projection shards
-stay on Cores 20 through 29. The other six rotate over Cores 10 through 19
+A cross-region group must have a single membership for the whole submission.
+WO uses local offsets 10 through 29 in each 30-Core region. The physical
+Core for offset `i` in region `j` is `30 * j + i`. Ten projection shards
+stay at offsets 20 through 29. The other six rotate over offsets 10 through 19
 to limit overlap with Query weights. The matching pack and projection
 shards stay on the same Core.
 
@@ -118,20 +119,20 @@ different records for every token. It resolves L36 IDs through the L20 page
 table and compares all 512 records from both halves of L37 against the
 actual L20 GM pool. The short-history graph still runs all forty layers.
 
-Run from the checkout root with the project environment active. Leave
-`DSV41_PROFILE` unset or provide the matching 160 MiB profile.
+Run from the checkout root with the project environment active.
+The test uses the standard WSEsim build shared by all DSv4.1 cases.
 
 ```bash
 export DSV41_MULTI_WORK="$(mktemp -d)"
 python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l0_l39 \
-  --platform wsesim --manual include --runtime host_build_graph --device 0-3 \
+  --platform wsesim --manual include --runtime host_build_graph --device 0 \
   --max-parallel 1 --require-pto-isa --pto-session-timeout 3900
 ```
 
 The case writes two files under `$DSV41_MULTI_WORK/l0_l39/`.
 
 - `summary.json` records the observed Worker submissions, grouped and single
-  calls and group members. In Device-major order, `cores` lists the bytes
+  calls and group members. In Core order, `cores` lists the bytes
   occupied by live reservations on each Core, including allocator padding
   and the runtime reserve. `peak_bytes` and `min_free_bytes` are the maximum
   occupied and minimum total free bytes. Free bytes may be fragmented.

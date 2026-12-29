@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import application as ffn_case
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import runner as ffn_runner
@@ -19,7 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_golden
 from tests.st.wse.host_build_graph.dsv41.cases.gate import runner as gate_runner
 from tests.st.wse.host_build_graph.dsv41.cases.gate import wse_views
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.common.topology import DEFAULT_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
 from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate
 
@@ -65,7 +66,7 @@ def test_ffn(worker, case, tmp_path):
     finally:
         batch.close()
     try:
-        placement = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        placement = SWAPPED_CORE_IDS
         remapped = module.prepare(worker, inputs, placement=placement)
         try:
             run = remapped["batch"].launch(handle, module.arguments(remapped, group_ids=(0,)))
@@ -129,7 +130,7 @@ def test_resident_gate_dispatch(worker, tmp_path):
 
 
 def test_resident_gate_dispatch_disjoint_slot0(worker, tmp_path):
-    """Verify FFN consumes Gate Slot 0 when all 24 Gate replicas lie outside the 120 FFN Cores."""
+    """Move all 24 Slot 0 consumers away from their Gate replicas on one Device."""
     case = "fixed_batch"
     gate_inputs = gate_golden.make_inputs(case)
     producer = gate.prepare(worker, gate_inputs)
@@ -141,11 +142,12 @@ def test_resident_gate_dispatch_disjoint_slot0(worker, tmp_path):
     assert count > 0 and not errors, errors
 
     slot0_gate_cores = {producer["owners"][r] for r in EXPERT_UP[0]}
-    ffn_placement = tuple(core for core in range(144) if core not in slot0_gate_cores)
-    assert len(ffn_placement) == CORES
+    ffn_placement = tuple(reversed(DEFAULT_CORE_IDS))
     inputs = ffn_case.golden.make_inputs(case)
     binding = ffn.prepare(worker, dict(inputs, gate=producer), placement=ffn_placement)
-    assert slot0_gate_cores.isdisjoint(set(binding["owners"]))
+    slot0_ffn_cores = {binding["owners"][r] for r in EXPERT_UP[0]}
+    assert len(slot0_ffn_cores) == len(slot0_gate_cores) == 24
+    assert slot0_gate_cores.isdisjoint(slot0_ffn_cores)
 
     run, (entry,) = ffn.launch(worker, ffn.build(build_dir=tmp_path / "ffn"), binding, group_ids=(0,))
     try:

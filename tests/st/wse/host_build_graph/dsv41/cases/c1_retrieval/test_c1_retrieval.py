@@ -16,6 +16,7 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 from simpler.wse import SramBinding
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import check_selection
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     bound_scan_inputs,
@@ -29,7 +30,6 @@ from tests.st.wse.host_build_graph.dsv41.common.topology import (
     LOGICAL_OWNERS_PER_REGION,
     REGION_CORES,
     RETICLES,
-    physical_core_id,
 )
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
@@ -47,12 +47,12 @@ def _scan_inputs(case, variant):
     inputs = golden.make_inputs(case)
     if variant == "remapped":
         inputs["core_ids"] = tuple(
-            region * REGION_CORES + (REGION_CORES - 1 - 5 * index) % REGION_CORES
+            region * REGION_CORES + (REGION_CORES - 1 - 7 * index) % REGION_CORES
             for region in range(RETICLES)
             for index in range(LOGICAL_OWNERS_PER_REGION)
         )
     if variant == "delivery":
-        inputs["core_ids"] = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        inputs["core_ids"] = SWAPPED_CORE_IDS
         inputs["candidate_offset"] = 6 << 20
     return inputs
 
@@ -206,7 +206,7 @@ def test_c1_uneven_reader_rounds_and_replay(tmp_path, st_platform, st_device_ids
     # Skew candidate pool counts across tokens so server cores serve unequal reader rounds (0, 1, 2, 3+).
     uneven = dict(
         base,
-        core_ids=(143, *(physical_core_id(owner) for owner in range(1, CORES))),
+        core_ids=SWAPPED_CORE_IDS,
         cand_pool=[list(range(300)), [], list(range(60)), list(range(500)), [], list(range(15)), list(range(700)), [0]],
     )
     sample = dict(
@@ -253,13 +253,13 @@ def test_c1_uneven_reader_rounds_and_replay(tmp_path, st_platform, st_device_ids
 
 @pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("rescan", [False, True])
-def test_c1_disjoint_cache_and_scan(rescan, tmp_path, st_platform, st_device_ids, monkeypatch):
-    """Verify full C1 retrieval and replay when all 8 cache replicas lie outside the 120 Scan Cores."""
+def test_c1_rotated_cache_and_scan(rescan, tmp_path, st_platform, st_device_ids, monkeypatch):
+    """Rotate Scan ownership by a region and check cache reads across Cores on replay."""
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     case = "candidate_capacity" if rescan else "fixed_batch"
     base = golden.make_inputs(case)
-    # Place the 120 Scan Cores on physical Cores 8..127 while bound cache replicas stay on Cores 0..7.
-    base["core_ids"] = tuple(range(8, 8 + CORES))
+    # Move the first eight Scan owners off the cache Cores without splitting a token group.
+    base["core_ids"] = tuple((owner + REGION_CORES) % CORES for owner in range(CORES))
     if rescan:
         base["cand_pool"] = [
             list(range(240)),
@@ -275,12 +275,13 @@ def test_c1_disjoint_cache_and_scan(rescan, tmp_path, st_platform, st_device_ids
         worker.init()
         inputs = bound_scan_inputs(worker, base, st_device_ids)
         cache_cores = {ep.core for ep in inputs["index_cache"]["split_k"]["endpoints"].values()}
-        assert len(cache_cores) == 8 and not (cache_cores & set(base["core_ids"]))
+        assert cache_cores == set(range(8))
+        assert cache_cores.isdisjoint(base["core_ids"][:8])
         scan = program.prepare(worker, inputs, mode=RetrievalMode.C1)
         handle = None
         try:
             assert scan.task_args.tensor_count() == CORES * 5
-            assert not ({a.core for a in scan.arenas.values()} & cache_cores)
+            assert {a.core for a in scan.arenas.values()} == set(range(CORES))
             handle = worker.register(program.build_program(scan, tmp_path / f"build-{int(rescan)}"))
             previous = None
             with patch.object(worker, "copy_to", side_effect=AssertionError("Scan replay uploaded SRAM")):

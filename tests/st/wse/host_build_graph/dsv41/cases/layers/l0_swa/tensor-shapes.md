@@ -1,9 +1,8 @@
 # L0 SWA full-layer case
 
 The native case retains batch 8, hidden 5120, 64 attention heads, 384 expert
-scores and four complete expert-slot outputs. The selected runtime is the
-explicit `tests/st/wse/configs/l25_c1_reuse_30core.json` model, four Devices,
-30 Cores per Device, four PEs per Core. The shared default remains 36 Cores.
+scores and four complete expert-slot outputs. The case uses the standard
+single-Device runtime with 120 Cores and four PEs per Core.
 
 | Observation | Shape including owners | Dtype | Source logical owners |
 | ----------- | ---------------------- | ----- | --------------------- |
@@ -19,7 +18,7 @@ explicit `tests/st/wse/configs/l25_c1_reuse_30core.json` model, four Devices,
 
 Source logical rank and physical Core are separate. MLA hidden and WO projection
 use balanced rank mappings. SWA retains token/half/lane geometry. Gate and FFN use
-the common balanced expert placement with four logical roots on four Devices.
+the common balanced expert placement with one logical root in each of the four 30-Core regions.
 Each of the five output stages accepts its own [Block placement](../../../README.md).
 WO Input reads the 16 attention roots in token/half order. The other stages
 look up the producer's actual SRAM views before mapping their own Blocks.
@@ -41,9 +40,9 @@ profiles, captures and evidence only to its externally supplied work directory.
 ## L1 `with_engram`
 
 The `with_engram` case selects L1. [Engram](../../engram/tensor-shapes.md)
-runs K104 on the same 80 dense HC owners as K201. Its 4 Tasks and
-80 Blocks are part of the layer's only Run. All four Devices have an
-explicit K104 to K201 dependency. Each K104 Block writes the actual HC
+runs K104 on the same 80 dense HC owners as K201. Its single Task has
+80 Blocks and an explicit dependency edge from K104 to K201 in the
+layer's only Run. Each K104 Block writes the actual HC
 residual slot in the enclosing layer batch. The BF16 `engram_y` view has shape
 `[80,8,256]`. HC QA receives the Engram output and HC FFN reuses the local
 residual in the HC frame. The original floating check applies per owner with atol 0.002,
@@ -52,18 +51,17 @@ input or output.
 
 ## Basic L0 acceptance
 
-Each invocation uses one Host submission, one NEXT_LEVEL node, four Chip
-dispatches and one final wait. Static inputs, weights and peer tables are
-initialized in their final SRAM allocations before submission. The runner
-decodes actual grouped arguments with the child manifests and checks the
-live allocations, branch dependencies and physical ownership. QA and Query
+Each invocation uses one Host submission, one Device dispatch and one
+final wait. Static inputs, weights and peer tables are initialized in their
+final SRAM allocations before submission. The runner checks the root and
+stage arguments against the live allocations, branch dependencies and physical ownership. QA and Query
 projection stay independent of KV projection and cache preparation through
 K20. Both branches may feed Query delivery at K216. An active Engram stage precedes HC QA in
 that same invocation. When requested, K136 follows FFN Down in the layer
 graph and produces the residual shards for the next layer.
 
 To compare two complete captures, run the following from the repository root.
-Keep the case, input, placement, model and ordered Device list identical.
+Keep the case, input, placement, model and selected Device identical.
 Each basic run records successful Host calls, transfers and per-Core SRAM
 high-water marks in `measurement.json` alongside `evidence.json`,
 `expected.npz` and the `capture` tree.
@@ -76,7 +74,7 @@ python -m tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts \
 
 The runner archives the original numerical checks, actual and expected
 arrays, intermediate observations, dispatch counts, physical checks and
-dependency evidence. The default, reordered Device and remapped stage
+dependency evidence. The default and remapped stage
 cases require all 110 Golden checks to pass.
 
 The changed-input test first replays the unchanged binding without uploads.

@@ -19,7 +19,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from tests.st.wse.build_profile import L0_L39_CONFIG
+from tests.st.wse.build_profile import DEFAULT_CONFIG
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import fixture, with_index_history
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mix import owner_norm
@@ -179,18 +179,18 @@ def _long_history(step, root):
     return inp
 
 
-def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
+def test_selection_generations(wse_chain_worker, st_device_ids, tmp_path):
     """Use real rescans and inspect the KV records fetched by L37 on both halves of every head."""
     # Include SWA and C2 Full to supply the other branches of the compiled root.
     steps = tuple(schedule()[i] for i in (0, 2, 20, 24, 36, 37))
     remote = np.zeros((8, 3, 5120), np.float32)
     samples = ((_long_history(s, tmp_path / f"l{s.layer}"), remote) for s in steps)
-    worker = wse_backbone_worker
+    worker = wse_chain_worker
     with (
         patch.object(program, "schedule", return_value=steps),
         deploy(worker, samples, device_ids=st_device_ids, build_dir=tmp_path / "build") as model,
     ):
-        audit_sram(model, L0_L39_CONFIG)
+        audit_sram(model, DEFAULT_CONFIG)
         main = model.caches[20].main_cache
         pool = main["pool"]
         source = Endpoint(pool["addresses"][0], pool["nbytes"], 0, 0, st_device_ids[0])
@@ -215,7 +215,7 @@ def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
                     np.testing.assert_array_equal(read(worker, ep, "u1", expected.shape), expected)
 
 
-def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
+def test_backbone(wse_chain_worker, st_device_ids, tmp_path):
     steps = schedule()
     assert len(steps) == 40
     assert [s.layer for s in steps] == list(range(40))
@@ -231,7 +231,7 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
 
     root = Path(os.environ.get("DSV41_MULTI_WORK", str(tmp_path))) / "l0_l39"
     root.mkdir(parents=True, exist_ok=True)
-    worker = wse_backbone_worker
+    worker = wse_chain_worker
     sequential, local = Reference(), Reference()
     inputs = []
     records = []
@@ -265,7 +265,7 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
             elapsed=monotonic() - start,
             sram_bound=max(model.peak_bytes.values()),
             fixed_and_runtime=(160 << 20) - model.application_bytes,
-            **audit_sram(model, L0_L39_CONFIG),
+            **audit_sram(model, DEFAULT_CONFIG),
         )
         (root / "summary.json").write_text(json.dumps(summary) + "\n")
         # Read only after the unique terminal wait. A second CPU pass consumes each
@@ -284,10 +284,10 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     assert all(row["passed"] for row in records), [row for row in records if not row["passed"]]
 
 
-def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
+def test_backbone_with_hidden(wse_chain_worker, st_device_ids, tmp_path):
     """Exercise the rescan branch and check every captured residual before release."""
     steps = tuple(schedule()[i] for i in (0, 2, 20, 36, 37, 38, 39))
-    worker = wse_backbone_worker
+    worker = wse_chain_worker
     remote = np.zeros((8, 3, 5120), np.float32)
     samples = ((make_inputs(s, tmp_path / f"l{s.layer}"), remote) for s in steps)
     x = bf16(np.random.default_rng(73).standard_normal((8, 4, 5120), dtype=np.float32))
@@ -306,7 +306,7 @@ def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
         ) as model,
     ):
         submit.assert_called_once()
-        audit_sram(model, L0_L39_CONFIG)
+        audit_sram(model, DEFAULT_CONFIG)
         actual, pre, f = model.target_outputs()
         for step, layer in zip(steps[-4:], model.layers[-4:], strict=True):
             current = np.concatenate([read(worker, e, "bf16", (8, 4, 64)) for e in layer.outputs["x"]], axis=2)

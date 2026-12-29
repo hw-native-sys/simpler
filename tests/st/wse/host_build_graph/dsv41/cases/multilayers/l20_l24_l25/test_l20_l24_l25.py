@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from simpler.task_interface import TaskArgs
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import context_1k
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import (
@@ -291,7 +292,7 @@ def _check_controls(chain, inputs, platform):
 
 def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, wse_chain_work):
     cores = tuple(physical_core_id(owner) for owner in range(CORES))
-    remapped = (143, *cores[1:])
+    remapped = SWAPPED_CORE_IDS
     placements = {
         layer: {
             "wo_projection": tuple(remapped[(7 * owner + layer) % CORES] for owner in range(CORES)),

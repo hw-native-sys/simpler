@@ -13,7 +13,7 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-Each of the 144 Cores can address all application SRAM windows on its Device.
+Each of the 120 Cores can address all application SRAM windows on its Device.
 The default `hardware.devices_per_gm_domain` is 1. Each L3 child owns
 an independent 64 GiB GM window. Equal offsets on different Devices name
 different storage. An explicit read-only grant imports a page from another

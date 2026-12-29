@@ -45,7 +45,7 @@ def test_invalid_group_rejected_during_argument_binding(operator, options, reaso
 def test_layer_checks_layout_and_build_options_for_rebind(tmp_path):
     with Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph") as worker:
         worker.init()
-        original = NativeBindings(worker, (0,), core_ids=(0, 143))
+        original = NativeBindings(worker, (0,), core_ids=(0, 119))
         batch = Mock(worker=worker)
         built = swa.build(build_dir=tmp_path)
         source = tmp_path / "entry.cpp"
@@ -56,8 +56,8 @@ def test_layer_checks_layout_and_build_options_for_rebind(tmp_path):
         )
         original._l0_build_options = swa._build_options(built)
         compiled_for = SimpleNamespace(bindings=original)
-        rebound = NativeBindings(worker, (0,), core_ids=(0, 143))
-        remapped = NativeBindings(worker, (0,), core_ids=(143, 0))
+        rebound = NativeBindings(worker, (0,), core_ids=(0, 119))
+        remapped = NativeBindings(worker, (0,), core_ids=(119, 0))
         for abi in (original, rebound, remapped):
             abi.seal(batch)
         handle = worker.register(original.compile_callable("wsesim", source, tmp_path, []))

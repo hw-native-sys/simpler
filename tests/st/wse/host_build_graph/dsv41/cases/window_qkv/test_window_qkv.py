@@ -50,7 +50,7 @@ def test_window_qkv(case, compensated, tmp_path, st_platform, st_device_ids, mon
     monkeypatch.setenv("DSV41_FIXTURES", str(fixtures))
     inputs = golden.make_inputs(case, fixture_dir=fixtures)
     core_ids = [physical_core_id(owner) for owner in range(CORES)]
-    core_ids[119] = 143
+    core_ids[119], core_ids[109] = core_ids[109], core_ids[119]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         binding = program.prepare(worker, inputs, core_ids=core_ids, compensated=compensated)
@@ -78,7 +78,7 @@ def test_window_qkv(case, compensated, tmp_path, st_platform, st_device_ids, mon
             for task in (0, 1)
         }
         assert len(cores[0]) == 64 and len(cores[1]) == 40
-        assert cores[0].isdisjoint(cores[1]) and 143 in cores[1]
+        assert cores[0].isdisjoint(cores[1]) and 109 in cores[1] and 119 not in cores[1]
         if handoff:
             resident = {
                 name: dict(binding["outputs"][source], completion=run)

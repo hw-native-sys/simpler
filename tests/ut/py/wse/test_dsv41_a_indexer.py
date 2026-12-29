@@ -111,19 +111,19 @@ def test_q_same_offset_wrong_core(wrong):
         decode(record, "idx_qb", 0, DEVICES)
 
 
-def test_indexer_exchange_decode_matches_three_word_mask_layout():
+@pytest.mark.parametrize("count", [3, 64, 65, 120])
+def test_indexer_exchange_decode_receiver_mask(count):
     from tests.st.wse.host_build_graph.dsv41.common.host_binding import physical_core_words  # noqa: PLC0415
 
-    cores = (5, 36, 143)
-    mask = (1 << 0) | (1 << 2)
-    mask_words = ((mask >> 0) & ((1 << 64) - 1), (mask >> 64) & ((1 << 64) - 1), (mask >> 128) & ((1 << 64) - 1))
-    scalars = [1, 3, 2, len(cores), *mask_words, *physical_core_words(cores)]
-    tensors = [
-        *(dict(window=core, tag=2, offset=128, shapes=[32768]) for core in cores),
-        dict(window=5, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
-        dict(window=143, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
-    ]
+    cores = (5, 36, 119) if count == 3 else (*range(count - 1), 119)
+    mask = 1 | (1 << (count - 1))
+    low, high = mask & ((1 << 64) - 1), mask >> 64
+    scalars = [1, 3, 2, count, low, high, *physical_core_words(cores)]
+    tensors = [dict(window=core, tag=2, offset=128, shapes=[32768]) for core in cores]
+    tensors.extend(dict(window=core, tag=0, offset=0, shapes=[2 * ENDPOINT.size]) for core in (cores[0], cores[-1]))
     assert decode(dict(scalars=scalars, tensors=tensors), "qr", 0, DEVICES) == Stage("qr", 1, cores, 3, 2)
+    with pytest.raises(AssertionError, match="wrong scalar count"):
+        decode(dict(scalars=[*scalars[:6], 0, *scalars[6:]], tensors=tensors), "qr", 0, DEVICES)
 
 
 def _endpoint(child, core, base):

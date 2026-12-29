@@ -790,13 +790,10 @@ def _initialize(batch, frame, arena, stride, immutable):
 def _directories(batch, plan, frames, arenas, views, addresses, immutable, selection_fa, server_arenas):
     actual = {}
     replicas = {(v.child, v.core): rank for rank, v in views["split_k"].items()}
-    active_sites = {x.site for x in frames.values()}
-    in_scan = sorted(rank for site, rank in replicas.items() if site in active_sites)
-    server_ranks = in_scan or sorted(replicas.values())
+    server_ranks = sorted(replicas.values())
     placement = plan.inputs.get("core_ids")
     owners = {(0, physical_core_id(owner, placement)): owner for owner in range(CORES)}
     local = {x.site for x in frames.values() if x.fragment.rows}
-    # Prefer in-scan replicas; when cache and scan cores are disjoint, serve from all external replicas.
     remote = (
         iter(rank for rank in server_ranks if (views["split_k"][rank].child, views["split_k"][rank].core) not in local)
         if plan.rescan
@@ -954,7 +951,7 @@ def _fa_sites(plan):
 
 def _server_arenas(batch, plan, cleanup, views):
     # Reserve uniform per-replica server workspace budget alongside the 8 index cache replicas;
-    # C++ orchestration derives all active servers, external participants and merged roles.
+    # C++ orchestration attaches each active server to its Scan block.
     return {
         rank: batch.workspace(
             _operand(batch, _allocate(plan, cleanup, (view.child, view.core), L.SERVER_ARENA_BYTES), write=True)
@@ -1005,10 +1002,8 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0):
     selection_fa = plan.selection_fa if plan.c1 else {}
     outputs["selection_fa"] = selection_fa
     planned = [x for t in range(8) for x in _plan_token(plan, t, cache_sites, fa_sites)]
-    frame_sites = {x.site for x in planned}
-    for site, fa in fa_sites.items():
-        if site not in frame_sites:
-            selection_fa[fa] = _allocate(plan, cleanup, site, 4 * SELECTION + 64).slice(0, 4 * SELECTION)
+    if not fa_sites.keys() <= {x.site for x in planned}:
+        raise ValueError("C2 FA receiver outside Scan placement")
     for x in planned:
         key = x.token, x.stripe
         owner = terminals if x.flags & L.ROOT and not plan.c1 else cleanup

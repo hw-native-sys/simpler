@@ -13,6 +13,7 @@
 #include <wse/pipe_sync.h>
 #include "../../../../common/peer.h"
 #include "../../../../common/sparse_attn/kernel.cpp"
+#include "../../../../common/peer_binding.h"
 #include "../orchestration/layout.h"
 #include "tensor.h"
 
@@ -140,9 +141,7 @@ static void execute_sparse_attn_native(int64_t *args) {
                 const uint64_t s1 = static_cast<uint64_t>(args[FIELDS + 4 + 2 * i]);
                 const uint32_t src_off = static_cast<uint32_t>(s0 & 0xffffffffu);
                 const uint32_t dst_off = static_cast<uint32_t>(s0 >> 32);
-                const uint32_t bytes = static_cast<uint32_t>(s1 & 0xffffffu);
-                const uint32_t notify_off = static_cast<uint32_t>((s1 >> 24) & 0x7ffffffu);
-                const uint32_t dst_core = static_cast<uint32_t>(s1 >> 51);
+                const auto [bytes, notify_off, dst_core] = peer::SendTarget::unpack(s1);
                 wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
                 wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
                 wse::alltoallv(args, pair, &send, 1u, {0u, 0u});

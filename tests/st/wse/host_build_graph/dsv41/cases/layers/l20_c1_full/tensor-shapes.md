@@ -1,14 +1,14 @@
 # l20_c1_full
 
 The default Gate score producers store `selected` and `weights` for token `r`
-on child `r % 4`, Core `r // 4`. Slot outputs use the expert placement.
+on Core `30 * (r % 4) + r // 4`. Slot outputs use the expert placement.
 
 The L25 fixture runs the full native predecessor and its original golden checks.
 
 ## Current 120-core deployment
 
-The standalone case submits the complete layer once on four Devices.
-The root has 120 SRAM window bindings and one home-GM view per child.
+The standalone case submits the complete layer once on one 120-Core Device.
+The root has 120 SRAM window bindings and one home-GM view.
 The default Gate and expert placements retain four result slots.
 
 K60 uses HC norm shards directly. It writes the eight normalized BF16

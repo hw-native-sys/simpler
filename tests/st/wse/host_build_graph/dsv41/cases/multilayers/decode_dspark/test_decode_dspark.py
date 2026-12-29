@@ -31,9 +31,9 @@ pytestmark = [
 ]
 
 
-def test_decode_dspark(wse_backbone_worker, tmp_path):
+def test_decode_dspark(wse_chain_worker, tmp_path):
     ids, samples, weights, expected = golden.prepare(tmp_path)
-    worker = wse_backbone_worker
+    worker = wse_chain_worker
     draft_config = CallConfig()
     draft_config.enable_dep_gen = True
     draft_config.output_prefix = str(tmp_path / "draft")

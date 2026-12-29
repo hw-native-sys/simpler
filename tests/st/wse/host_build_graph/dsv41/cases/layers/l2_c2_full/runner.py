@@ -23,6 +23,7 @@ import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import (
     audit_layer_arguments,
@@ -146,7 +147,7 @@ def run_case(case, work, *, platform, device_id, chip_level=0, remap=False, publ
     config.output_prefix = str(prefix)
     built = program.build(build_dir=work / "build")
     cores = tuple(physical_core_id(o) for o in range(CORES))
-    remapped = (143, *cores[1:])
+    remapped = SWAPPED_CORE_IDS
     stage_placements = dict(q=remapped, attention=remapped, gate=remapped) if remap else None
     with Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph") as worker:
         worker.init()
@@ -182,7 +183,7 @@ def run_case(case, work, *, platform, device_id, chip_level=0, remap=False, publ
             capture = prefix.with_name(prefix.name + "-layer")
             calendar = json.loads((capture / "calendar.json").read_text())
             used = {core for core, row in enumerate(calendar["cores"]) if row}
-            assert used == (set(cores) | {143} if remap else set(cores))
+            assert used == set(cores)
             graph = json.loads((capture / "deps.json").read_text())
             layout = remapped if remap else cores
             stages = {}
@@ -450,8 +451,7 @@ def run_rebind(work, *, platform, device_id, change, monkeypatch):
             del replay_actual, replay_raw
             placement = None
             if change == "sink-and-visible":
-                cores = tuple(physical_core_id(owner) for owner in range(CORES))
-                remapped = (143, *cores[1:])
+                remapped = SWAPPED_CORE_IDS
                 placement = dict(q=remapped, attention=remapped, gate=remapped)
             rebound = deploy(worker, sample, stage_placements=placement)
             try:

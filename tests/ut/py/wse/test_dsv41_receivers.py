@@ -31,7 +31,7 @@ def worker():
 
 
 def test_chain_headers_include_remapped_window(worker, tmp_path):
-    cores = (*DEFAULT_CORE_IDS, 143)
+    cores = (DEFAULT_CORE_IDS[-1], *DEFAULT_CORE_IDS[1:-1], DEFAULT_CORE_IDS[0])
     binding = NativeBindings(worker, core_ids=cores)
     root = binding.arguments()[0]
     root.add_tensor(
@@ -46,7 +46,7 @@ def test_chain_headers_include_remapped_window(worker, tmp_path):
     )
     header = graph._headers({number: layer for number in graph.LAYERS})
     table = header.with_name("table.h").read_text()
-    assert "RootTensors = 122," in table
+    assert "RootTensors = 121," in table
 
 
 def test_reuse_requires_completion_of_both_readers():

@@ -1,6 +1,6 @@
 # DSv4.1 whole-layer precision at 128K
 
-Run from the repository root with the 144-Core WSE simulation profile and one
+Run from the repository root with the 120-Core WSE simulation profile and one
 Device. The tests create separate native archives for each context and input mode. Use a fresh output directory for each sweep.
 
 ```bash

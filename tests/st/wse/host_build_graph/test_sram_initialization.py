@@ -209,7 +209,7 @@ def test_prepared_sram_reaches_native_consumers(native_reader):
 
 @pytest.mark.device_count(1)
 def test_resident_weights_across_core_boundaries(st_device_ids, st_platform):
-    cores = (0, 35, 36, 71, 72, 107, 108, 143)
+    cores = (0, 29, 30, 59, 60, 89, 90, 119)
     # One FP32 tile from vector_example, with guard bytes around each field.
     shape = (128, 128)
     values = np.arange(np.prod(shape), dtype=np.float32) % 17

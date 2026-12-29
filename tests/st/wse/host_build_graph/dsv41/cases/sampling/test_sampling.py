@@ -34,10 +34,10 @@ def worker(st_platform, st_device_ids):
         yield handle
 
 
-@pytest.mark.parametrize("root", [0, 143])
+@pytest.mark.parametrize("root", [0, 119])
 def test_sampling(worker, tmp_path, root):
     logits = golden.logits()
-    placement = (root, *DEFAULT_CORE_IDS[1:-1], 142) if root else None
+    placement = (root, *DEFAULT_CORE_IDS[1:-1], DEFAULT_CORE_IDS[0]) if root else None
     config = CallConfig()
     config.enable_dep_gen = True
     config.output_prefix = str(tmp_path / "sampling")

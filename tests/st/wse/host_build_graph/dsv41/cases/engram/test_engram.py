@@ -39,7 +39,8 @@ def test_whole_operator(worker, case, tmp_path, st_platform):
         owners = (*range(1, CORES), 0) if case == "remapped" else None
         placement = None
         if owners is not None:
-            placement = tuple(143 if i == 30 else physical_core_id(i) for i in range(CORES))
+            placement = [physical_core_id(i) for i in range(CORES)]
+            placement[30], placement[-1] = placement[-1], placement[30]
         binding = engram_case.deploy(worker, inputs, case=case, owners=owners, placement=placement)
         if binding.batch is not None:
             handle = worker.register(engram.build(st_platform, build_dir=tmp_path))
@@ -62,7 +63,7 @@ def test_whole_operator(worker, case, tmp_path, st_platform):
             }
             if case == "remapped":
                 cores = tuple(placement[interleaved_owner(owner)] for owner in owners[:80])
-                assert tuple(y.core for y in binding.outputs["y"]) == cores and 143 in cores
+                assert tuple(y.core for y in binding.outputs["y"]) == cores and 119 in cores
             if binding.batch is not None:
                 quiet = engram.deploy(
                     worker, inputs, owners=owners, placement=placement, arena_offset=8 << 20, lookup_outputs=False

@@ -12,10 +12,10 @@ import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read, run_indexer_binding
 from tests.st.wse.host_build_graph.dsv41.cases.q import application
 from tests.st.wse.host_build_graph.dsv41.cases.q import golden as q_reference
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import core_count, make_inputs
 
@@ -35,7 +35,7 @@ def test_q(case, remap, tmp_path, st_platform, st_device_ids):
     expected = q_reference.golden(inputs, count)
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
-        placement = (143, *(physical_core_id(owner) for owner in range(1, CORES))) if remap else None
+        placement = SWAPPED_CORE_IDS if remap else None
         binding = q.prepare(worker, inputs, placement=placement)
         calendar = run_indexer_binding(worker, q, binding, tmp_path)
         for (owner, field), value in expected.items():
@@ -49,5 +49,5 @@ def test_q(case, remap, tmp_path, st_platform, st_device_ids):
         expected_cores = {core for _, core, _ in binding.placement}
         assert {core for core, row in enumerate(calendar["cores"]) if row} <= expected_cores
         if remap:
-            assert calendar["cores"][143]
+            assert calendar["cores"][119]
         binding.batch.close()

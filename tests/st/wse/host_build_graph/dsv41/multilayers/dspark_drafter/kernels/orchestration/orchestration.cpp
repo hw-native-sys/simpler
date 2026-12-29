@@ -25,9 +25,10 @@ constexpr Region Regions[] = {
 #include "regions.inc"
 };
 
-inline void validate_regions(const ChipTaskArgs &root) {
-    if (root.tensor_count() != std::size(Regions) || root.scalar_count() != 30)
-        throw std::invalid_argument("invalid Draft signature");
+inline const char *request_error(const ChipTaskArgs &root) {
+    if (root.tensor_count() != std::size(Regions) || root.scalar_count() != 30) return "invalid Draft signature";
+    const auto n = root.scalar<unsigned>(15);
+    if (n == 0 || n > 8) return "invalid Draft history length";
     for (unsigned slot = 0; slot < std::size(Regions); ++slot) {
         const auto &region = Regions[slot];
         const auto &tensor = root.tensor(slot).ref();
@@ -35,8 +36,9 @@ inline void validate_regions(const ChipTaskArgs &root) {
         if (tensor.dtype != DataType::UINT8 || tensor.ndims != 1 || !tensor.is_contiguous ||
             tensor.nbytes() != region.length || uint64_t(region.offset) + region.length > sram.bytes ||
             tensor.buffer.addr + tensor.start_offset != sram.base + region.offset)
-            throw std::invalid_argument("invalid Draft SRAM region");
+            return "invalid Draft SRAM region";
     }
+    return nullptr;
 }
 
 // Public producer and consumer views share the same bounded Root segment.
@@ -66,7 +68,10 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
     using drafter::shards;
-    drafter::validate_regions(root);
+    if (const char *error = drafter::request_error(root)) {
+        rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "%s", error);
+        return;
+    }
     embedding::Cores cores{};
     projection::Cores dense{};
     std::array<bool, PhysicalCoreCount> used{};
@@ -88,7 +93,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         requests[i] = root.scalar<unsigned>(25 + 2 * i);
     }
 #include "views.inc"
-    if (n == 0 || n > 8) throw std::invalid_argument("invalid Draft history length");
     projection::preflight(projection_f, projection_w, projection_gamma, projection_c, projection_workspace, dense, n);
     embedding::preflight(embedding_table, embedding_workspace, embedding_x, embedding_mix, cores, 7, ids);
     std::array<Tensor, 80> first_x, first_mix;

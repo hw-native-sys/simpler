@@ -27,7 +27,7 @@ from simpler_setup.tools.wse.calendar_recording import read_recording
 from simpler_setup.tools.wse.capture_export import export_capture
 from simpler_setup.tools.wse.runner import run_capture
 from simpler_setup.tools.wse.swimlane import generate_wse_trace
-from tests.st.wse.build_profile import L25_CONFIG, build_profile
+from tests.st.wse.build_profile import build_shared_profile, shared_domain_spec
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [
@@ -66,7 +66,7 @@ def run_domain_groups(output, physical, mode=0, monkeypatch=None, chip_level=2):
             [("domain.cpp", [D.INOUT, D.INOUT, D.SCALAR])],
         )
     )
-    spec = json.loads(L25_CONFIG.read_text())
+    spec = shared_domain_spec()
     width = spec["hardware"]["devices_per_gm_domain"]
     domains = sorted({device // width for device in devices})
     try:
@@ -211,5 +211,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    RuntimeBuilder._LIB_DIR = Path(build_profile(L25_CONFIG, args.output / "runtime")["lib_dir"])
+    RuntimeBuilder._LIB_DIR = Path(build_shared_profile(args.output / "runtime")["lib_dir"])
     run_domain_groups(args.output, list(range(8)))

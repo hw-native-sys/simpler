@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, build_profile
+from tests.st.wse.build_profile import build_shared_profile
 
 
 @pytest.fixture(scope="session")
@@ -25,7 +25,7 @@ def _shared_domain_build(tmp_path_factory):
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return build_profile(L25_CONFIG, tmp_path_factory.mktemp("shared-domain"), cache_dir=cache)
+        return build_shared_profile(tmp_path_factory.mktemp("shared-domain"), cache_dir=cache)
 
 
 @pytest.fixture

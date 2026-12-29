@@ -33,20 +33,10 @@ inline void deploy(const ChipTaskArgs &args) {
     if (args.tensor_count() != CoreCount * Fields || (args.scalar_count() != 0 && args.scalar_count() != CoreCount / 8))
         throw std::invalid_argument("invalid Scan arguments");
     const auto device = rt_wse_device_id();
-    std::array<CoreTaskArgs, PhysicalCoreCount> tasks;
-    unsigned next_block = CoreCount;
+    // Scan is a permutation of all Cores. Cache and FA roles share their resident block.
+    static_assert(CoreCount == PhysicalCoreCount);
+    std::array<CoreTaskArgs, CoreCount> tasks;
     std::array<std::array<Tensor, Fields>, CoreCount> views;
-    std::array<Tensor, PhysicalCoreCount> ext_views{};
-    struct ExtCoreRole {
-        bool is_cache_server = false;
-        uint64_t server_arena_addr = 0;
-        bool is_fa_receiver = false;
-        unsigned fa_src_core = 0;
-        uint64_t fa_dst_sram = 0;
-        uint32_t fa_notify_off = 0;
-        uint32_t fa_bytes = 0;
-    };
-    std::array<ExtCoreRole, PhysicalCoreCount> ext_roles{};
     std::array<uint64_t, PhysicalCoreCount> srv_arena_addrs{};
     std::array<uint32_t, PhysicalCoreCount> srv_arena_offs{};
     std::array<std::vector<wse::GroupEndpoint>, TokenCount> groups;
@@ -124,7 +114,7 @@ inline void deploy(const ChipTaskArgs &args) {
             throw std::invalid_argument("invalid Scan remote cache endpoint");
         const unsigned srv_core = cache[0].core_id;
         const int srv_idx = core_to_block[srv_core];
-        if (srv_idx >= 0 && static_cast<unsigned>(srv_idx) == block)
+        if (static_cast<unsigned>(srv_idx) == block)
             throw std::invalid_argument("Scan remote reader unexpectedly local");
         const auto srv_win = rt_wse_local_sram(srv_core);
         if (!srv_arena_addrs[srv_core]) {
@@ -134,12 +124,7 @@ inline void deploy(const ChipTaskArgs &args) {
             std::memset(reinterpret_cast<void *>(cache[2].sram), 0, ServerArenaBytes);
             srv_arena_addrs[srv_core] = cache[2].sram;
             srv_arena_offs[srv_core] = arena_off;
-            if (srv_idx >= 0) {
-                reinterpret_cast<CommArena *>(comm_addrs[srv_idx])->config.server_arena_addr = cache[2].sram;
-            } else {
-                ext_roles[srv_core].is_cache_server = true;
-                ext_roles[srv_core].server_arena_addr = cache[2].sram;
-            }
+            reinterpret_cast<CommArena *>(comm_addrs[srv_idx])->config.server_arena_addr = cache[2].sram;
         } else if (srv_arena_addrs[srv_core] != cache[2].sram) {
             throw std::invalid_argument("mismatched Scan server arena on cache Core");
         }
@@ -406,7 +391,7 @@ inline void deploy(const ChipTaskArgs &args) {
                             root_c2.self_dst_addr = dst.sram;
                             root_c2.self_bytes = extent;
                         }
-                    } else if (core_to_block[dst.core_id] >= 0) {
+                    } else {
                         const unsigned dst_block = static_cast<unsigned>(core_to_block[dst.core_id]);
                         auto *dst_comm = reinterpret_cast<CommArena *>(comm_addrs[dst_block]);
                         dst_comm->config.has_c2_fa = 1;
@@ -419,75 +404,10 @@ inline void deploy(const ChipTaskArgs &args) {
                         dst_c2.recv_pair = pair_recv;
                         dst_c2.recv_notify_offset = notify_off;
                         dst_c2.recv_bytes = extent;
-                    } else {
-                        const uint32_t notify_off = dst_off + 2052u;
-                        if (uint64_t(dst_off) + 2052u + 64u > dst_win.bytes)
-                            throw std::invalid_argument("external C2 FA notify outside SRAM");
-                        if (cores[root_block] >= 256 || dst.core_id >= 256)
-                            throw std::invalid_argument("external C2 FA Core ID out of encoding range");
-                        if (ext_roles[dst.core_id].is_fa_receiver)
-                            throw std::invalid_argument("duplicate external C2 FA destination");
-                        std::memset(reinterpret_cast<void *>(dst.sram + 2052u), 0, 8u);
-                        wse::CollectiveGroup<2> pair_send{0u, {{{device, cores[root_block]}, {device, dst.core_id}}}};
-                        root_c2.sends[root_c2.send_count++] = {pair_send, {1u, src_off, dst_off, extent, notify_off}};
-                        auto &er = ext_roles[dst.core_id];
-                        er.is_fa_receiver = true;
-                        er.fa_src_core = cores[root_block];
-                        er.fa_dst_sram = dst.sram;
-                        er.fa_notify_off = notify_off;
-                        er.fa_bytes = extent;
                     }
                 }
             }
         }
-    }
-
-    // Emit at most one merged communication block per external physical Core.
-    for (unsigned c = 0; c < PhysicalCoreCount; ++c) {
-        const auto &er = ext_roles[c];
-        if (!er.is_cache_server && !er.is_fa_receiver) continue;
-        if (core_to_block[c] >= 0 || next_block >= PhysicalCoreCount)
-            throw std::invalid_argument("invalid or overflowing external Scan block");
-        auto &ext_view = ext_views[c];
-        ext_view = views[0][0];
-        ext_view.start_offset = 0;
-        ext_view.ndims = 1;
-        ext_view.strides[0] = 1;
-        ext_view.is_contiguous = true;
-        ext_view.manual_dep = true;
-        auto &ext_task = tasks[next_block++];
-        if (er.is_cache_server) {
-            ext_view.buffer.addr = er.server_arena_addr;
-            ext_view.buffer.size = ServerArenaBytes;
-            ext_view.shapes[0] = ServerArenaBytes;
-            ext_task.add_inout(ext_view);
-            for (unsigned f = 1; f < Fields; ++f)
-                ext_task.add_input(views[0][f]);
-            if (er.is_fa_receiver) {
-                auto *srv = reinterpret_cast<ServerArena *>(er.server_arena_addr);
-                srv->fa_recv_bytes = er.fa_bytes;
-                srv->fa_recv_notify_offset = er.fa_notify_off;
-                srv->fa_recv_pair = {1u, {{{device, er.fa_src_core}, {device, c}}}};
-                ext_task.add_scalar(0xC0000000u);
-            } else {
-                ext_task.add_scalar(0x40000000u);
-            }
-            ext_task.add_scalar(er.server_arena_addr);
-        } else {
-            ext_view.buffer.addr = er.fa_dst_sram;
-            ext_view.buffer.size = 2052u + 64u;
-            ext_view.shapes[0] = 2052u + 64u;
-            ext_task.add_inout(ext_view);
-            for (unsigned f = 1; f < Fields; ++f)
-                ext_task.add_input(views[0][f]);
-            ext_task.add_scalar(
-                uint64_t(0x80000000u) | (uint64_t(er.fa_src_core & 0xffu) << 8) | (uint64_t(c & 0xffu) << 16) |
-                    (uint64_t(device) << 32),
-                uint64_t(er.fa_notify_off) | (uint64_t(er.fa_bytes) << 32)
-            );
-        }
-        launch.placement.emplace_back(c);
-        launch.block_args.push_back(&ext_task);
     }
 
     if constexpr (Layer) launch.group_ids.push_back(DirectLayerGroup);

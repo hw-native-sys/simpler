@@ -89,7 +89,7 @@ def _producer(worker):
         child = 0
         for field, at, width in (("latent", 0, 1024), ("state", 2048, 512)):
             address = SimpleNamespace(base=8192 * (rank + 1) + at, nbytes=width)
-            fields[rank, field] = Endpoint(address, width, child, 36 * (rank % 4) + rank // 4, DEVICES[0])
+            fields[rank, field] = Endpoint(address, width, child, 30 * (rank % 4) + rank // 4, DEVICES[0])
         writes.append(storage.region("latent", fields[rank, "latent"].address, 512))
         writes.append(storage.Region("kg", (fields[rank, "state"].address.base - 512,), 2048))
     root = TaskArgs()

@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Check Indexer Q/W and its local Scan inputs on one Device."""
 
+import json
 from unittest.mock import patch
 
 import numpy as np
@@ -15,11 +16,11 @@ import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read, run_indexer_binding
 from tests.st.wse.host_build_graph.dsv41.cases.indexer_qw import application, golden
 from tests.st.wse.host_build_graph.dsv41.cases.indexer_qw.runner import compare
 from tests.st.wse.host_build_graph.dsv41.common import indexer_build, indexer_qw
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -50,12 +51,21 @@ def test_indexer_qw(case, remap, tmp_path, st_platform, st_device_ids):
         worker.init()
 
         def run(inputs):
-            placement = (143, *(physical_core_id(owner) for owner in range(1, CORES))) if remap else None
+            placement = SWAPPED_CORE_IDS if remap else None
             binding = indexer_qw.prepare(worker, inputs, q_placement=placement)
             try:
                 calendar = run_indexer_binding(worker, indexer_build, binding, tmp_path)
                 if remap:
-                    assert calendar["cores"][143]
+                    query = indexer_qw.local_scan_q(binding.scan_inputs["scan_q"])
+                    assert tuple(endpoint.core for endpoint in query) == SWAPPED_CORE_IDS
+                    graph = json.loads((tmp_path / "capture/deps.json").read_text())
+                    # K130 runs both the 64-Block projection and the full-width post stage.
+                    (post,) = (
+                        int(task["task_id"])
+                        for task in graph["tasks"]
+                        if indexer_qw.QW_IDS["q"] in task["kernel_ids"] and task["block_num"] == len(query)
+                    )
+                    assert any(job["task"] == post and job["block"] == 0 for job in calendar["cores"][119])
                 return _outputs(worker, binding, inputs)
             finally:
                 binding.batch.close()

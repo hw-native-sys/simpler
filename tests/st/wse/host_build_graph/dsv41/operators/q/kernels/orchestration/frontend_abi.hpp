@@ -14,6 +14,10 @@
 
 namespace dsv41_frontend {
 inline constexpr unsigned Absent = UINT32_MAX;
+inline constexpr uint32_t PostCommBytes = 24576u;
+// Each destination needs one independently signaled slot per source Core.
+inline constexpr uint32_t NotifyAreaBytes = 120u * sizeof(uint64_t);
+static_assert(NotifyAreaBytes % 64 == 0);
 struct Projection {
     uint32_t count, width, channel, weight, scales, sine, cosine, reserved;
     uint32_t output[8];

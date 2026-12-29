@@ -33,7 +33,7 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l
 
 Set `DSV41_MULTI_WORK` to a fresh directory to keep the default and
 `remapped` results. `measurement.json` records deployment calls only.
-`evidence.json` joins the Host events to the four dispatch identities by
+`evidence.json` joins the Host events to the single Device dispatch by
 Worker, Run ID and callable digest and checks a single task slot. The
 `launch` section reports task and Block counts, per-Core SRAM address
 high-water marks (including holes), upload bytes, deployment time and
@@ -42,7 +42,7 @@ includes preparation and graph compilation but excludes input generation,
 the initial program build, Golden checks, output reads and negative controls.
 With `SIMPLER_WSE_CAPTURE_SYNC=1`, `SIMPLER_WSE_CAPTURE_MEMORY=0` and a
 fresh `SIMPLER_WSE_MEMORY_CAPTURE_ID`, `layer_gaps_ns` gives the interval
-on each Device from the last K136 PE return to the first successor K201
+from the last K136 PE return to the first successor K201
 PE start. Without these records the gaps are unknown, not zero. Compare
 WSEsim timings only under matching builds, placements and capture settings;
 they do not measure hardware speedup.
@@ -112,12 +112,12 @@ the exact BF16 matrix digest before reading L20 split K and scales.
 | L20 `candidate_blocks` → `cand_pool` | Eight roots supply I32[2049] headers containing count, logical block IDs and -1 padding | L24 scan reads its local L20 header on all 120 Cores |
 | L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 138 publishes to 80 FA Cores. L24 and L25 attention kernels share each local replica |
 
-The default physical roots in logical token order are 0, 3, 36, 39, 72,
-75, 108 and 111. The SRAM initialization batch sets the unused fields to -1.
+The first owner of each `LI_GROUPS` entry gives the default root Core.
+In token order these are 0, 3, 30, 33, 60, 63, 90 and 93. The SRAM initialization batch sets the unused fields to -1.
 K138 joins the root PEs and sends only the bounded count and ID prefix.
 The original full headers, including all padding, are checked exactly.
 
-The L20 cache producer (K132 on child 0, K60 elsewhere) and L20 K138
+The L20 cache producer and L20 K138
 feed L24 K138 through explicit dependencies. L25 K134 depends on the
 L20 cache producer and L24 K138. The graph check separates repeated
 kernel IDs by reachability from each K201, then resolves the two K130
@@ -140,7 +140,7 @@ Candidate headers are compared exactly and separately from layer precision.
 
 In every layer the graph orders Gate, FFN Down and K136 explicitly.
 K136 uses the 80 dense HC positions on the executing Device.
-Rank `r` writes both `x` and `pre_mix` on Core `36 * (r % 4) + r // 4`.
+Rank `r` writes both `x` and `pre_mix` on Core `30 * (r % 4) + r // 4`.
 An explicit K136 → K201 edge orders each successor HC stage, which consumes
 those same SRAM views. The allocations and shared cache remain valid through
 the final reader.
@@ -172,7 +172,7 @@ CPU computes experts 3–5 for the fixed sample from each layer's independent re
 The chain retains all three layers' frames through final comparison.
 Gate's eight selection records follow the score producers, which may use
 different Cores from the FFN output shards when the caller remaps the stages.
-The cross-Device Group membership is fixed for the whole submission.
+The cross-region Group membership is fixed for the whole submission.
 WO, HC-FFN and Gate scoring share Group 3 when they use the dense Core
 set. Other placements receive separate slots by physical membership:
 6 and 5 for reusable sets, then 1 and 0 for sets used in one layer since

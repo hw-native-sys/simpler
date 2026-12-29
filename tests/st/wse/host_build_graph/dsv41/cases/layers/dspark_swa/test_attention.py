@@ -120,7 +120,8 @@ def test_draft_attention(tmp_path, st_platform, st_device_ids, monkeypatch, dsv4
         for layer, n in enumerate((4, 1, 8)):
             cores = list(DEFAULT_CORE_IDS)
             if layer == 0:
-                cores[0], cores[20] = 143, 142
+                cores[0], cores[-1] = cores[-1], cores[0]
+                cores[20], cores[-2] = cores[-2], cores[20]
             params = make_params(layer)
             expected = reference(x, pre, c, n, params)
             folder = tmp_path / f"layer{layer}"

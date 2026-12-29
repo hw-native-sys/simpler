@@ -482,7 +482,7 @@ void collect_group_uses(
 
 bool allocate_group_slots(
     const std::vector<wse::CalendarTask> &tasks, const std::vector<const WseKernelLaunch *> &launches,
-    const WseLaunchRecords &records, std::vector<WseGroupPlan> &plans, wse::CalendarGroupUses &uses
+    const WseLaunchRecords &records, uint32_t core_count, std::vector<WseGroupPlan> &plans, wse::CalendarGroupUses &uses
 ) {
     const auto &definitions = records.groups;
     std::vector<std::vector<uint32_t>> users(plans.size());
@@ -530,7 +530,7 @@ bool allocate_group_slots(
         }
         prior = index;
         const auto &members = definitions[index].members;
-        const auto range = wse::group_pool(members.data(), members.size());
+        const auto range = wse::group_pool(members.data(), members.size(), core_count);
         auto &pool = pools[range.begin];
         if (shared[index] && plans[index].id < wse::CROSS_GROUP_COUNT) {
             plans[index].resource = wse::LOCAL_GROUP_COUNT + plans[index].id;
@@ -839,7 +839,8 @@ bool create_scheduler_state(
         expected += !plan.host_done;
     }
     wse::CalendarGroupUses uses;
-    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records, group_plans, uses)) return false;
+    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records, core_count, group_plans, uses))
+        return false;
     wse::CoreCalendar calendar;
     if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits, uses, releases) ||
         !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {

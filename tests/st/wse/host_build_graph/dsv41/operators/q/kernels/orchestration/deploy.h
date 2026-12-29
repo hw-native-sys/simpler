@@ -27,8 +27,9 @@
 
 namespace dsv41::q {
 inline constexpr unsigned Fields = 3;
-inline constexpr uint32_t PostCommBytes = 24576u;
-inline constexpr uint32_t NotifyAreaBytes = 1152u;  // 144 * 8 B disjoint notify slots, 64 B aligned
+using dsv41_frontend::NotifyAreaBytes;
+using dsv41_frontend::PostCommBytes;
+static_assert(NotifyAreaBytes == PhysicalCoreCount * sizeof(uint64_t));
 inline constexpr unsigned MaxExtSendsPerBlock = 8u;
 
 struct alignas(64) PostPlanHeader {
@@ -68,7 +69,7 @@ inline uint32_t encode_bytes(uint32_t bytes) {
 
 inline void deploy_with_qr(const ChipTaskArgs &args, const std::vector<Tensor> &qr) {
     constexpr unsigned MaxBlocks = 120;
-    constexpr unsigned MaxCores = 144;
+    constexpr unsigned MaxCores = PhysicalCoreCount;
     if (!args.scalar_count() && !args.tensor_count()) return;
     const unsigned n = args.scalar<unsigned>(0), stage = args.scalar<unsigned>(1);
     const auto kernel = args.scalar<unsigned>(2);

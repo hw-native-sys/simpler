@@ -2,14 +2,14 @@
 
 ## Single-Device invocations
 
-Use a level-2 Worker with the standard 144-Core wsesim runtime. The resident
+Use a level-2 Worker with the standard 120-Core wsesim runtime. The resident
 backbone layers submit a single Chip callable through their
 `orchestration.cpp` entry points. A resident layer shares
 one SRAM preparation batch across its producers and consumers. Use
 `batch.wait(run)` at the existing completion point before reusing or closing
 that batch.
 
-The default logical-to-physical mapping is `36 * (owner // 30) + owner % 30`.
+The default logical-to-physical mapping is `core_ids[owner] = owner`.
 For an explicit placement, provide 120 distinct physical Core IDs in logical
 owner order. A layer's `stage_placements` uses that same flat format on L2.
 The original order of logical rows, reductions and cache records stays the same.
@@ -174,7 +174,7 @@ same dictionaries keyed by layer number (20, 24 and 25).
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 
 cores = tuple(physical_core_id(owner) for owner in range(CORES))
-remapped = (143, *cores[1:])
+remapped = (cores[-1], *cores[1:-1], cores[0])
 stage_placements = {"wo_projection": remapped, "ffn": cores[::-1]}
 chain_placements = {20: stage_placements, 25: {"gate": remapped}}
 ```
@@ -339,7 +339,7 @@ ordered addressing table. For explicit placements, packed Core IDs use
 eight bits each where passed as scalar lists. Generated roots bind active
 SRAM windows and, where needed, the existing GM cache views.
 
-A region covers 36 physical Cores. Group members wholly inside a region
+A default region covers 30 physical Cores. Group members wholly inside a region
 use its 16 local slots. Groups spanning regions share 8 Device slots.
 Inspect the calendar for actual assignments and check that a reused slot
 has finished all its previous users before the next use.

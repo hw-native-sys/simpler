@@ -22,7 +22,7 @@ from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_re
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
 from ...common.exchange.native import upload
-from ...common.topology import DEVICE_CORES
+from ...common.topology import DEVICE_CORES, cores_for
 from .dispatch_counts import capture_counts
 from .native_validation import read
 
@@ -48,7 +48,9 @@ def decode(record, role, child, devices):
 
     def row(count, first):
         result = tuple((scalars[first + i // 8] >> (8 * (i % 8))) & 0xFF for i in range(count))
-        assert len(set(result)) == count and all(site < 144 for site in result), f"{role} invalid Core placement"
+        assert len(set(result)) == count and all(site < DEVICE_CORES for site in result), (
+            f"{role} invalid Core placement"
+        )
         return result
 
     if role in ("idx_qb", "idx_post", "qb", "post"):
@@ -61,7 +63,7 @@ def decode(record, role, child, devices):
         expected.extend((core, 2) for core in stage.sites[:frames])
     elif role in ("idx_weights", "weights"):
         count, kernel, group = len(tensors) // 2, scalars[0], scalars[1]
-        sites = row(count, 2) if len(scalars) > 2 else tuple((i % 4) * 36 + i // 4 for i in range(count))
+        sites = row(count, 2) if len(scalars) > 2 else cores_for(count, None)
         stage = Stage(role, kernel, sites, group, 1)
         expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "key":

@@ -58,15 +58,15 @@ LINX CPU instruction set. The cache key includes compiler flags and kernel heade
 
 The device model is defined by
 [`platform/config/default_simulation.json`](../platform/config/default_simulation.json).
-One L2 Worker runs one Device with 144 Cores (0–143) and four PEs per Core.
-Each Core has 100 MiB of Local SRAM, including a 256 KiB runtime reservation.
+One L2 Worker runs one Device with 120 Cores (0–119) and four PEs per Core.
+Each Core has 160 MiB of Local SRAM, including a 2 MiB runtime reservation.
 The Device owns 64 GiB of GM, a 512 KiB Kernel Sync region and a separate
 512 KiB Calendar Sync region. Each Core's four PEs share one DMA engine.
 
-Every launch on this configuration starts 144 independent Core executors and
-576 PE workers. Idle Cores run no kernels. For example, the
-[120-Block test](../../../tests/st/wse/host_build_graph/calendar/test_calendar.py)
-uses Cores 114–143 and 0–89 in that order. The remaining 24 Cores are idle.
+Every launch on this configuration starts 120 independent Core executors and
+480 PE workers. Idle Cores run no kernels. For example, the
+[96-Block test](../../../tests/st/wse/host_build_graph/calendar/test_calendar.py)
+uses Cores 90–119 and 0–65 in that order. The remaining 24 Cores are idle.
 Qwen TP36 uses a smaller subset of the same Device.
 
 The model is fixed at build time. Alternate test models select

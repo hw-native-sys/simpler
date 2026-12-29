@@ -188,8 +188,6 @@ def _host_orders(binding, layer, combine):
     wo_ext = [ep.core for pair in stages["wo_projection"].get("sources", ()) for ep in pair if hasattr(ep, "core")]
     hc_cores = tuple(core for _, core in stages["hc_ffn"]["placement"])
     hc_ext = [v.core for views in stages["hc_ffn"].get("resident", {}).values() for v in views if hasattr(v, "core")]
-    gate_owners = tuple(stages["gate"]["owners"])
-    gate_ext = [ep.core for ep in stages["gate"].get("sources", ()) if hasattr(ep, "core")]
     orders = {
         201: dense_rank_order,
         229: front["physical_cores"],
@@ -205,7 +203,7 @@ def _host_orders(binding, layer, combine):
         26: (*wo_in_cores, *_external_senders(wo_in_cores, wo_in_ext)),
         101: (*wo_cores, *_external_senders(wo_cores, wo_ext)),
         234: (*hc_cores, *_external_senders(hc_cores, hc_ext)),
-        238: (*gate_owners, *_external_senders(gate_owners, gate_ext)),
+        238: tuple(stages["gate"]["owners"]),
         244: tuple(stages["ffn"]["owners"]),
     }
     if "engram" in binding.bindings.records:

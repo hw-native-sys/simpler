@@ -105,15 +105,12 @@ inline void bind_combine_block(
     block.add_scalar(uint64_t(rank), dev_core, uint64_t(group));
 }
 
-inline void prepare_transfers(
-    const std::vector<std::array<Tensor, 2>> &views, std::vector<CoreTaskArgs> &blocks,
-    std::array<Tensor, 144> &ext_src_views, WseLaunchSpec &launch, uint32_t capacity, bool keep
-) {
-    constexpr unsigned Owners = 120;
+inline void
+prepare_transfers(const std::vector<Tensor> &views, const WseLaunchSpec &launch, uint32_t capacity, bool keep) {
+    constexpr unsigned Owners = PhysicalCoreCount;
     const auto device = rt_wse_device_id();
     std::array<orchestration::Placement, Owners> places{};
-    std::array<int, 144> core_to_rank;
-    core_to_rank.fill(-1);
+    std::array<unsigned, Owners> core_to_rank{};
     std::array<const Layout *, Owners> layouts{};
     std::array<uint64_t, Owners> bases{};
     std::array<uint8_t *, Owners> ws_ptrs{};
@@ -141,9 +138,9 @@ inline void prepare_transfers(
 
     for (unsigned r = 0; r < Owners; ++r) {
         const auto c = core_of(r);
-        core_to_rank[c] = static_cast<int>(r);
+        core_to_rank[c] = r;
         places[r] = {device, c, 0u};
-        const auto &v = views[r][0];
+        const auto &v = views[r];
         const auto base = bases[r] = v.buffer.addr + v.start_offset;
         const auto *l = layouts[r] = reinterpret_cast<const Layout *>(base);
         const auto workspace = base + l->workspace;
@@ -156,12 +153,11 @@ inline void prepare_transfers(
         ws_offs[r] =
             orchestration::frame_offset(win.base, win.bytes, workspace, v.nbytes() - l->workspace, need_ws, 64);
         std::memset(ws_ptrs[r], 0, 8);
-        std::memset(ws_ptrs[r] + ExtNotifyOff, 0, DispatchPlan - ExtNotifyOff);
         std::memset(ws_ptrs[r] + NotifyOff, 0, AgTblOff - NotifyOff);
         std::memset(ws_ptrs[r] + GPermOff, 0, 4 * 80);
         in_notifies[r] = ws_offs[r];
         in_dests[r] = ws_ptrs[r] + 64;
-        in_caps[r] = ExtNotifyOff - 64;
+        in_caps[r] = DispatchPlan - 64;
         auto *local_inputs = reinterpret_cast<uint64_t *>(workspace + 16);
         for (unsigned slot = 0; slot < 4; ++slot) {
             const auto &part = l->slots[slot];
@@ -176,10 +172,6 @@ inline void prepare_transfers(
             if (c == ep.core_id) local_inputs[slot] = ep.sram;
         }
     }
-    struct RawExtGate {
-        uint32_t src_core, src_off, dst_rank, dst_off, bytes;
-    };
-    std::vector<RawExtGate> raw_ext;
     for (unsigned r = 0; r < Owners; ++r) {
         const auto &l = *layouts[r];
         const unsigned c = core_of(r);
@@ -187,110 +179,15 @@ inline void prepare_transfers(
             const auto &part = l.slots[slot];
             if (!part.source) continue;
             const auto &ep = *reinterpret_cast<const peer::Endpoint *>(bases[r] + part.source);
-            if (ep.core_id >= 144) throw std::invalid_argument("Gate dispatch source Core out of range");
+            if (ep.core_id >= PhysicalCoreCount) throw std::invalid_argument("Gate dispatch source Core out of range");
             if (c == ep.core_id) continue;
             const bool projects =
                 slot == 3 ? r >= 90 || r % 30 == 24 || r % 30 == 25 : r >= 30 * slot && r < 30 * slot + 24;
             const unsigned bytes = (projects ? capacity * 5280 : 0) + 8 + (part.packed ? capacity * 8 : 0);
             const uint32_t dst_off = sram_off(r, bases[r] + part.input, bytes);
-            if (core_to_rank[ep.core_id] >= 0) {
-                const auto src_rank = static_cast<unsigned>(core_to_rank[ep.core_id]);
-                in_edges.push_back({src_rank, sram_off(src_rank, ep.sram, bytes), r, dst_off, bytes});
-            } else {
-                const auto src_win = rt_wse_local_sram(ep.core_id);
-                const uint32_t src_off =
-                    orchestration::frame_offset(src_win.base, src_win.bytes, ep.sram, bytes, bytes, 1);
-                raw_ext.push_back({ep.core_id, src_off, r, dst_off, bytes});
-            }
+            const auto src_rank = core_to_rank[ep.core_id];
+            in_edges.push_back({src_rank, sram_off(src_rank, ep.sram, bytes), r, dst_off, bytes});
         }
-    }
-    std::sort(raw_ext.begin(), raw_ext.end(), [](const RawExtGate &a, const RawExtGate &b) {
-        return std::tie(a.src_core, b.bytes, a.src_off, a.dst_rank) <
-               std::tie(b.src_core, a.bytes, b.src_off, b.dst_rank);
-    });
-    struct ExtRelay {
-        uint32_t src_off, bytes, relay_rank, relay_dst_off;
-    };
-    struct ExtGateSend {
-        uint32_t src_off, dst_off, bytes, notify_off, dst_core;
-    };
-    std::map<uint32_t, std::vector<ExtRelay>> ext_relays;
-    std::map<uint32_t, std::vector<ExtGateSend>> ext_sends;
-    std::array<ExtDispatchTable, Owners> ext_tables{};
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> ext_pair_slot;
-    for (const auto &e : raw_ext) {
-        auto &relays = ext_relays[e.src_core];
-        bool covered = false;
-        for (const auto &rl : relays) {
-            if (rl.src_off <= e.src_off && uint64_t(e.src_off) + e.bytes <= uint64_t(rl.src_off) + rl.bytes) {
-                in_edges.push_back(
-                    {rl.relay_rank, rl.relay_dst_off + (e.src_off - rl.src_off), e.dst_rank, e.dst_off, e.bytes}
-                );
-                covered = true;
-                break;
-            }
-        }
-        if (covered) continue;
-        relays.push_back({e.src_off, e.bytes, e.dst_rank, e.dst_off});
-        const auto key = std::make_pair(e.src_core, e.dst_rank);
-        uint32_t notify_off = 0;
-        if (auto it = ext_pair_slot.find(key); it != ext_pair_slot.end()) {
-            notify_off = ext_tables[e.dst_rank].entries[it->second].notify_offset;
-            ext_tables[e.dst_rank].entries[it->second].bytes += e.bytes;
-        } else {
-            auto &tbl = ext_tables[e.dst_rank];
-            if (tbl.count >= MaxExtGateSenders) throw std::invalid_argument("too many external Gate senders");
-            const uint32_t slot = tbl.count++;
-            notify_off = ws_offs[e.dst_rank] + ExtNotifyOff + slot * 8u;
-            tbl.entries[slot] = {e.src_core, e.bytes, notify_off};
-            ext_pair_slot[key] = slot;
-        }
-        ext_sends[e.src_core].push_back({e.src_off, e.dst_off, e.bytes, notify_off, core_of(e.dst_rank)});
-    }
-    const uint32_t has_any_ext = ext_sends.empty() ? 0u : 1u;
-    for (unsigned r = 0; r < Owners; ++r) {
-        ext_tables[r].device = device;
-        ext_tables[r].self_core = core_of(r);
-        ext_tables[r].has_any_ext = has_any_ext;
-        std::memcpy(ws_ptrs[r] + ExtRecvOff, &ext_tables[r], sizeof(ExtDispatchTable));
-    }
-    unsigned next_block = Owners;
-    for (const auto &[src_core, sends] : ext_sends) {
-        if (sends.size() > MaxExtGateSendsPerCore)
-            throw std::invalid_argument("external Gate sender exceeds scalar descriptor capacity");
-        if (next_block >= blocks.size() || device >= 256 || src_core >= 256)
-            throw std::invalid_argument("too many FFN external Gate sender blocks");
-        auto &sender = blocks[next_block++];
-        auto &src_view = ext_src_views[src_core];
-        const auto src_win = rt_wse_local_sram(src_core);
-        src_view = views[0][0];
-        src_view.buffer.addr = src_win.base + sends[0].src_off;
-        src_view.buffer.size = sends[0].bytes;
-        src_view.start_offset = 0;
-        src_view.ndims = 1;
-        src_view.shapes[0] = sends[0].bytes;
-        src_view.strides[0] = 1;
-        src_view.is_contiguous = true;
-        src_view.manual_dep = true;
-        sender.add_inout(views[0][0]);
-        sender.add_input(src_view);
-        sender.add_scalar(
-            0ull, uint64_t(device & 0xffu) | (uint64_t(src_core & 0xffu) << 8) | (uint64_t(sends.size() & 0xffu) << 16)
-        );
-        for (size_t i = 0; i < MaxExtGateSendsPerCore; ++i) {
-            if (i < sends.size()) {
-                const auto &s = sends[i];
-                if (s.bytes >= (1u << 24) || s.dst_core >= 256)
-                    throw std::invalid_argument("external Gate dispatch exceeds scalar encoding");
-                const uint64_t s0 = uint64_t(s.src_off) | (uint64_t(s.dst_off) << 32);
-                const uint64_t s1 = uint64_t(s.bytes) | (uint64_t(s.notify_off) << 24) | (uint64_t(s.dst_core) << 56);
-                sender.add_scalar(s0, s1);
-            } else {
-                sender.add_scalar(0ull, 0ull);
-            }
-        }
-        launch.placement.emplace_back(src_core);
-        launch.block_args.push_back(&sender);
     }
     write_group_alltoallv<Owners>(places, in_dests, in_notifies, in_edges, in_caps);
 
@@ -458,6 +355,7 @@ inline void prepare_transfers(
 inline void deploy(const ChipTaskArgs &root) {
     constexpr unsigned Header = 3;
     constexpr unsigned Blocks = 120;
+    static_assert(Blocks == PhysicalCoreCount);
     if (unsigned(root.scalar_count()) != Header + Blocks || unsigned(root.tensor_count()) < Blocks)
         throw std::invalid_argument("invalid ffn root arguments");
     const auto device = rt_wse_device_id(), groups = root.scalar<unsigned>(0);
@@ -465,11 +363,10 @@ inline void deploy(const ChipTaskArgs &root) {
     if (!capacity || capacity % 8 || groups >= WSE_GROUP_COUNT)
         throw std::invalid_argument("invalid ffn Group or capacity");
 
-    std::vector<CoreTaskArgs> blocks(144);
-    std::vector<std::array<Tensor, 2>> views(Blocks);
-    std::array<Tensor, 144> ext_src_views{};
+    std::vector<CoreTaskArgs> blocks(PhysicalCoreCount);
+    std::vector<Tensor> views(Blocks);
     std::vector<wse::GroupEndpoint> members;
-    std::array<bool, 144> seen{};
+    std::array<bool, PhysicalCoreCount> seen{};
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {groups};
@@ -481,22 +378,17 @@ inline void deploy(const ChipTaskArgs &root) {
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, core, pe});
         auto &v = views[rank];
-        v[0] = root.tensor(rank).ref();
-        v[0].manual_dep = true;
-        if (!v[0].is_contiguous || v[0].dtype != DataType::UINT8 || v[0].nbytes() < sizeof(Layout))
+        v = root.tensor(rank).ref();
+        v.manual_dep = true;
+        if (!v.is_contiguous || v.dtype != DataType::UINT8 || v.nbytes() < sizeof(Layout))
             throw std::invalid_argument("invalid ffn frame");
-        v[1] = v[0].slice(0, 0, 1);
-        v[1].manual_dep = true;
         auto &block = blocks[rank];
-        block.add_inout(v[0]);
-        block.add_input(v[1]);
+        block.add_inout(v);
         block.add_scalar(capacity, extra, word, groups);
-        for (unsigned pad = 0; pad < 10; ++pad)
-            block.add_scalar(0ull);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
-    prepare_transfers(views, blocks, ext_src_views, launch, capacity, extra);
+    prepare_transfers(views, launch, capacity, extra);
     orchestration::define_group(groups, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
@@ -511,7 +403,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
     const auto device = rt_wse_device_id();
     const auto group = args.scalar<unsigned>(0);
     if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid Combine Group");
-    std::vector<CoreTaskArgs> tasks(144);
+    std::vector<CoreTaskArgs> tasks(PhysicalCoreCount);
     unsigned next_task = Blocks;
     std::vector<std::array<Tensor, 2>> views(Blocks);
     std::vector<wse::GroupEndpoint> members;
@@ -521,7 +413,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
     std::array<orchestration::Placement, Blocks> receivers{};
     std::array<uint8_t *, Blocks> arena_ptrs{};
     std::array<uint64_t, Blocks> landing_addrs{};
-    std::array<int, 144> core_to_rank;
+    std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
     std::array<uint8_t *, Blocks> plan_dests{};
     std::array<uint32_t, Blocks> plan_notifies{};
@@ -591,11 +483,12 @@ inline void deploy_combine(const ChipTaskArgs &args) {
 
     auto schedule_move = [&](unsigned src_core, uint64_t src_addr, unsigned dst_rank, uint64_t dst_addr,
                              uint32_t bytes) {
+        if (src_core >= PhysicalCoreCount) throw std::invalid_argument("invalid Combine source Core");
         const unsigned dst_core = receivers[dst_rank].core;
         if (src_core == dst_core && src_addr == dst_addr) return false;
         const auto src_off = sram_off(src_core, src_addr, bytes);
         const auto dst_off = sram_off(dst_core, dst_addr, bytes);
-        const int src_rank = src_core < 144 ? core_to_rank[src_core] : -1;
+        const int src_rank = core_to_rank[src_core];
         if (src_rank >= 0) {
             internal_edges.push_back({static_cast<uint32_t>(src_rank), src_off, dst_rank, dst_off, bytes});
         } else {
@@ -627,7 +520,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
         const auto &shared = src.packed[3];
         if (shared.extent != 2048 || shared.device_id != device || !shared.sram_visible)
             throw std::invalid_argument("invalid shared Down shard");
-        const int shared_rank = shared.core_id < 144 ? core_to_rank[shared.core_id] : -1;
+        const int shared_rank = shared.core_id < PhysicalCoreCount ? core_to_rank[shared.core_id] : -1;
         if (shared_rank >= 0) {
             for (unsigned token = 0; token < 8; ++token) {
                 schedule_move(
@@ -662,7 +555,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
             const auto &ep = srcs[0]->selection[token];
             if (!ep.sram_visible || ep.device_id != device || ep.extent != 48)
                 throw std::invalid_argument("invalid Combine selection");
-            const int sr = ep.core_id < 144 ? core_to_rank[ep.core_id] : -1;
+            const int sr = ep.core_id < PhysicalCoreCount ? core_to_rank[ep.core_id] : -1;
             if (sr < 0) {
                 all_internal = false;
             } else {
@@ -809,7 +702,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
             task.add_scalar(0ull);
         launch.block_args.push_back(&task);
     }
-    std::array<Tensor, 144> ext_src_views{};
+    std::array<Tensor, PhysicalCoreCount> ext_src_views{};
     for (const auto &[src_core, sends] : by_sender) {
         if (sends.size() > MaxExtSendsPerCore)
             throw std::invalid_argument("external Combine sender exceeds scalar descriptor capacity");
@@ -837,8 +730,9 @@ inline void deploy_combine(const ChipTaskArgs &args) {
             if (i < sends.size()) {
                 const auto &s = sends[i];
                 const uint64_t s0 = uint64_t(s.src_off) | (uint64_t(s.dst_off) << 32);
-                const uint64_t s1 = uint64_t(s.bytes) | (uint64_t(s.notify_off) << 24) | (uint64_t(s.dst_core) << 51);
-                sender.add_scalar(s0, s1);
+                const peer::SendTarget target{s.bytes, s.notify_off, s.dst_core};
+                if (!target.fits()) throw std::invalid_argument("external send exceeds descriptor capacity");
+                sender.add_scalar(s0, target.pack());
             } else {
                 sender.add_scalar(0ull, 0ull);
             }

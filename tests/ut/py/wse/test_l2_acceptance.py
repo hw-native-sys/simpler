@@ -19,7 +19,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestrati
 
 OPTIONS = {"index_ratio": 2, "index_start": 1}
 DEFAULT = tuple(physical_core_id(i) for i in range(120))
-Q = (143, *DEFAULT[1:])
+Q = (DEFAULT[-1], *DEFAULT[1:-1], DEFAULT[0])
 ATTENTION = tuple(DEFAULT[(7 * i + 13) % 120] for i in range(120))
 
 

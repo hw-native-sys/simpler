@@ -196,8 +196,9 @@ def deploy(worker, *, build_dir):
             raise ValueError("expected Draft layers 0, 1 and 2 in order")
         with preparation(worker) as batch:
             prior = set(worker._fixed_allocations)
+            # Keep the slot indices adjacent to the immutable weights for Root region coalescing.
+            tables = attention.prepare_tables(batch, DEFAULT_CORE_IDS, layers=len(params))
             experts = [moe.prepare_inputs(batch, p["moe"]) for p in params]
-            tables = [attention.prepare_tables(batch, DEFAULT_CORE_IDS) for _ in params]
             context = projection.prepare(batch, features, n, *weights["projection"])
             tokens = embedding.prepare(batch, weights["embedding"])
             x, mix = tokens["x"][:80], tokens["mix"][:80]

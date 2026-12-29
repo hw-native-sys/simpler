@@ -13,6 +13,7 @@ from simpler.task_interface import DataType
 
 from ..common import indexer_qw
 from ..common.deployment import LI_GROUPS
+from ..common.topology import DEVICE_CORES
 from ..operators.hc_qa.kernels.orchestration.layout import FIELDS
 from ..operators.retrieval.kernels.orchestration.layout import partition
 from .l0_swa.kernels.orchestration.deploy import index_projection
@@ -42,7 +43,7 @@ def _active(scan_plan, options):
                 or type(core) is not int
                 or type(n) is not int
                 or child != 0
-                or not 0 <= core < 144
+                or not 0 <= core < DEVICE_CORES
                 or (child, core) in seen
                 or n != fragment.rows
             ):

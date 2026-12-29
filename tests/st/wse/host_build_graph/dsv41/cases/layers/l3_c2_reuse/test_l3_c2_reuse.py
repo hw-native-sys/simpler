@@ -97,7 +97,7 @@ def test_whole_layer(tmp_path, st_platform, st_device_ids, monkeypatch):
             invalid["case"] = "with_engram"
         elif fault == "wrong-root":
             root_owner = invalid["outputs"]["selected_positions"]["owners"][0]
-            root_owner["core"] = (root_owner["core"] + 1) % 144
+            root_owner["core"] = (root_owner["core"] + 1) % 120
         elif fault == "extra-observation":
             (predecessor / "actual/engram_y-0.bin").write_bytes(bytes(4096))
         if fault != "missing-native":

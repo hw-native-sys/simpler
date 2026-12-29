@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head import application
 from tests.st.wse.host_build_graph.dsv41.cases.lm_head.runner import run_case
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head import program
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head.kernels.orchestration import deploy
 
@@ -33,8 +33,14 @@ def test_lm_head(case, tmp_path, st_platform, st_device_ids):
 
 
 def test_lm_head_placement_remapped(tmp_path, st_platform, st_device_ids):
-    cores = tuple(physical_core_id(owner) for owner in range(CORES))
-    run_case("full_vocabulary", tmp_path, st_platform, st_device_ids, program=program, placement=(143, *cores[1:]))
+    run_case(
+        "full_vocabulary",
+        tmp_path,
+        st_platform,
+        st_device_ids,
+        program=program,
+        placement=SWAPPED_CORE_IDS,
+    )
 
 
 def test_vocabulary_boundaries():

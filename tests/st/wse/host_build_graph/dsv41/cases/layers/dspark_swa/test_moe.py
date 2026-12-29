@@ -144,7 +144,8 @@ def test_draft_moe(st_platform, st_device_ids, tmp_path, dsv41_compilation_cache
     swapped = list(DEFAULT_CORE_IDS)
     swapped[0], swapped[30] = swapped[30], swapped[0]
     spare = list(DEFAULT_CORE_IDS)
-    spare[0], spare[30] = 142, 143
+    spare[0], spare[-2] = spare[-2], spare[0]
+    spare[30], spare[-1] = spare[-1], spare[30]
     cases = [({}, 8, None), (mixed, 4, None), (mixed, 4, swapped), (mixed, 4, spare), (empty, 0, None)]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()

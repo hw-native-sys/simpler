@@ -43,7 +43,7 @@ rows in token order.
 
 When a layer publishes its output, K136 follows K244 in the same graph.
 K244 drains the packed Down writes and synchronizes across all 120 Cores
-before returning. The 80 hidden owners execute K136 in interleaved region order. Additional
+before returning. The 80 hidden owners execute K136 on Core `30 * (r % 4) + r // 4` for rank `r`. Additional
 source Cores participate only in delivery. Each receiver has a 600-byte
 input directory describing three routed shards, one shared shard, eight
 selections, the HC residual, coefficients and EP returns. Orchestration

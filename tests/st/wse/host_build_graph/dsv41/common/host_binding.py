@@ -17,9 +17,9 @@ from simpler.task_interface import DataType, TensorArgType
 from simpler.wse.chip_arg_limits import MAX_SCALAR_ARGS, MAX_SIGNATURE_ARGS, MAX_TENSOR_ARGS
 
 from . import fixed_global_regions as storage
+from .topology import DEVICE_CORES
 
 PHYSICAL_CORE_BITS = 8
-PHYSICAL_CORES = 144
 CORES_PER_WORD = 64 // PHYSICAL_CORE_BITS
 
 
@@ -44,7 +44,9 @@ def validate_root_budget(args, *, physical_windows=(), check_direction_order=Fal
     """
     tensors = args.tensor_count()
     scalars = args.scalar_count()
-    if tensors > MAX_TENSOR_ARGS or tensors + scalars > MAX_SIGNATURE_ARGS:
+    if tensors > MAX_TENSOR_ARGS:
+        raise ValueError(f"Root Tensor count {tensors} exceeds the {MAX_TENSOR_ARGS}-slot ABI")
+    if tensors + scalars > MAX_SIGNATURE_ARGS:
         raise ValueError(f"Root Tensor and Scalar arguments exceed the {MAX_SIGNATURE_ARGS}-slot ABI")
     if scalars > MAX_SCALAR_ARGS:
         raise ValueError(f"Root Scalar arguments exceed the {MAX_SCALAR_ARGS}-slot ABI")
@@ -131,8 +133,8 @@ def physical_core_words(cores, *, capacity=None, distinct=True):
     values = tuple(cores)
     if capacity is not None and len(values) > capacity:
         raise ValueError("physical Core list exceeds its logical capacity")
-    if any(type(core) is not int or not 0 <= core < PHYSICAL_CORES for core in values):
-        raise ValueError(f"physical Core IDs must be distinct values in [0, {PHYSICAL_CORES - 1}]")
+    if any(type(core) is not int or not 0 <= core < DEVICE_CORES for core in values):
+        raise ValueError(f"physical Core IDs must be distinct values in [0, {DEVICE_CORES - 1}]")
     if distinct and len(set(values)) != len(values):
         raise ValueError("physical Core IDs must be distinct")
     if capacity is None:

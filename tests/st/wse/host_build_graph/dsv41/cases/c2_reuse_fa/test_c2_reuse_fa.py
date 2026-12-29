@@ -95,9 +95,9 @@ def test_c2_group_budget(extra_head, tmp_path, st_platform, st_device_ids, monke
     for owner, core in zip(owners, cores[2:] + cores[:2], strict=True):
         placement[owner] = core
     if extra_head:
-        # Moving lane 0 of token 4 half 1 to unused Core 35 (region 0) adds a 5th crossing
-        # head Group without touching its cache-pair Group (9 cross-region slots total).
-        placement[FA_GROUPS[9][0]] = 35
+        # Swap with an unused FA lane in region 0 to add one crossing head Group.
+        owner = FA_GROUPS[9][0]
+        placement[owner], placement[29] = placement[29], placement[owner]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         if extra_head:

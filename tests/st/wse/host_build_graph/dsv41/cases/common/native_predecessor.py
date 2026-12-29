@@ -292,8 +292,8 @@ def direct_profile(worker, device_id):
             device_id=device_id,
             core_count=DEVICE_CORES,
             pe_per_core=4,
-            core143_accessible=accessible,
-            core144_rejected=rejected,
+            last_core_accessible=accessible,
+            first_invalid_core_rejected=rejected,
         )
     ]
     return profile, topology
@@ -305,9 +305,13 @@ def _check_export_profile(profile, topology):
         raise ValueError("native handoff profile does not match the selected WSE model")
     if len(topology) != 1 or len({v["device_id"] for v in topology}) != 1:
         raise ValueError("native handoff requires one physical Device window")
-    last = f"core{count - 1}_accessible"
-    first_invalid = f"core{count}_rejected"
-    if any(v["core_count"] != count or v["pe_per_core"] != 4 or not v[last] or not v[first_invalid] for v in topology):
+    if any(
+        v["core_count"] != count
+        or v["pe_per_core"] != 4
+        or not v["last_core_accessible"]
+        or not v["first_invalid_core_rejected"]
+        for v in topology
+    ):
         raise ValueError("native handoff requires the probed WSE Device windows")
     if sha(profile["config"]) != profile["config_sha256"]:
         raise ValueError("native handoff configuration changed")

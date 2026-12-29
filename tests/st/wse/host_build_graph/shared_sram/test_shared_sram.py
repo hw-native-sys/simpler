@@ -22,7 +22,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TaskCompletio
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L25_CONFIG, build_profile
+from tests.st.wse.build_profile import build_shared_profile
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.shared_sram import program
 from tests.st.wse.host_build_graph.shared_sram.program import upload
@@ -36,7 +36,7 @@ pytestmark = [
 
 
 def test_all_l2_contexts_map_four_sram_slots_and_home_gm(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
@@ -101,7 +101,7 @@ def _assert_exchange_calendars(capture):
 @pytest.mark.parametrize("order", [(0, 1, 2, 3), (2, 0, 3, 1)])
 def test_two_round_native_pto_all_to_all(tmp_path, st_device_ids, st_platform, monkeypatch, order):
     st_device_ids = [st_device_ids[i] for i in order]
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
@@ -180,7 +180,7 @@ def test_two_round_native_pto_all_to_all(tmp_path, st_device_ids, st_platform, m
 
 
 def test_local_allocations_are_shared_atomic_and_revocable(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
@@ -236,7 +236,7 @@ def test_peer_input_binding_preserves_identity_and_reserves_live_range(
 ):
     from tests.st.wse.host_build_graph.dsv41.common.host_binding import bind_input  # noqa: PLC0415
 
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
@@ -272,7 +272,7 @@ def test_peer_input_binding_preserves_identity_and_reserves_live_range(
 
 
 def test_live_peer_source_cannot_be_freed_until_all_consumers_retire(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     directory = Path(__file__).parent / "kernels"
     callable_ = build_callable(
@@ -335,7 +335,7 @@ def test_live_peer_source_cannot_be_freed_until_all_consumers_retire(tmp_path, s
 
 
 def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     directory = Path(__file__).parent / "kernels"
     callable_ = build_callable(
@@ -443,7 +443,7 @@ def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st
 
 
 def test_standalone_l2_reads_own_sram_and_rejects_unstarted_peers(tmp_path, st_device_ids, st_platform, monkeypatch):
-    profile = build_profile(L25_CONFIG, tmp_path / "runtime")
+    profile = build_shared_profile(tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     directory = Path(__file__).parent / "kernels"
     callable_ = build_callable(

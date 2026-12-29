@@ -237,12 +237,11 @@ inline void write_pair_plans(
 }
 
 inline void submit(const ChipTaskArgs &args) {
-    constexpr unsigned Cores = 144;
-    constexpr unsigned HeaderWords = 4 + (Cores + 63) / 64;
+    constexpr unsigned HeaderWords = 4 + (PhysicalCoreCount + 63) / 64;
     if (args.scalar_count() < HeaderWords) throw std::invalid_argument("missing Indexer exchange placement");
     const unsigned group = args.scalar<unsigned>(1), fields = args.scalar<unsigned>(2);
     const unsigned count = args.scalar<unsigned>(3);
-    if (group >= WSE_GROUP_COUNT || (fields != 2 && fields != 3) || !count || count > Cores ||
+    if (group >= WSE_GROUP_COUNT || (fields != 2 && fields != 3) || !count || count > PhysicalCoreCount ||
         unsigned(args.scalar_count()) != HeaderWords + (count + 7) / 8)
         throw std::invalid_argument("invalid Indexer exchange placement");
     const unsigned last_receiver_word = 4 + count / 64;
@@ -258,7 +257,7 @@ inline void submit(const ChipTaskArgs &args) {
     std::vector<CoreTaskArgs> blocks(count);
     std::vector<Tensor> frames(count);
     std::vector<unsigned> cores(count);
-    std::array<int, Cores> core_to_rank;
+    std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
     std::vector<uint8_t *> plan_ptrs(count);
     std::vector<uint32_t> notify_base_offs(count), ws_offs(count), caps(count), notify_caps(count);
@@ -278,7 +277,8 @@ inline void submit(const ChipTaskArgs &args) {
     if (args.tensor_count() < count) throw std::invalid_argument("missing exchange workspace");
     for (unsigned i = 0; i < count; ++i) {
         const auto core = cores[i] = physical_core_id(args, HeaderWords, i, i);
-        if (core >= Cores || core_to_rank[core] >= 0) throw std::invalid_argument("duplicate exchange Core");
+        if (core >= PhysicalCoreCount || core_to_rank[core] >= 0)
+            throw std::invalid_argument("duplicate exchange Core");
         core_to_rank[core] = static_cast<int>(i);
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, core, pe});
@@ -310,7 +310,7 @@ inline void submit(const ChipTaskArgs &args) {
             const auto *table = reinterpret_cast<const peer::Endpoint *>(view.buffer.addr + view.start_offset);
             for (size_t j = 0; j < view.nbytes() / sizeof(*table); j += fields) {
                 const auto &src = table[j];
-                if (src.device_id != device || src.extent > UINT32_MAX || src.core_id >= Cores ||
+                if (src.device_id != device || src.extent > UINT32_MAX || src.core_id >= PhysicalCoreCount ||
                     core_to_rank[src.core_id] < 0)
                     throw std::invalid_argument("invalid exchange source");
                 const auto src_rank = static_cast<uint32_t>(core_to_rank[src.core_id]);

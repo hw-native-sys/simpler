@@ -78,11 +78,12 @@ inline void prepare_exchange(const ChipTaskArgs &args) {
     std::array<uint8_t *, 120> ws_ptrs{};
     std::array<uint32_t, 120> ws_offs{};
     std::array<L::Header, 120> headers{};
-    std::array<int, 144> core_to_slot;
+    std::array<int, PhysicalCoreCount> core_to_slot;
     core_to_slot.fill(-1);
     for (unsigned slot = 0; slot < 120; ++slot) {
         const auto core = cores[slot] = physical_core_id(args, 2, slot, slot);
-        if (core >= 144 || core_to_slot[core] >= 0) throw std::invalid_argument("duplicate Window Cache Core");
+        if (core >= PhysicalCoreCount || core_to_slot[core] >= 0)
+            throw std::invalid_argument("duplicate Window Cache Core");
         core_to_slot[core] = static_cast<int>(slot);
         const auto &ws_t = args.tensor(112 + slot).ref();
         if (ws_t.dtype != DataType::UINT8 || !ws_t.is_contiguous || ws_t.nbytes() < L::WorkspaceBytes)
@@ -120,7 +121,7 @@ inline void prepare_exchange(const ChipTaskArgs &args) {
         for (unsigned local = 0; local < 8; ++local) {
             const unsigned index = ret * 8 + local;
             const auto src = physical_core_id(args, 17, index, region_owner(ret, 20 + local));
-            const int src_slot = src < 144 ? core_to_slot[src] : -1;
+            const int src_slot = src < PhysicalCoreCount ? core_to_slot[src] : -1;
             if (src_slot < 0) throw std::invalid_argument("Window Cache sender outside 120 owners");
             const auto &shard = args.tensor(index).ref();
             if (shard.dtype != DataType::UINT8 || !shard.is_contiguous || shard.nbytes() != L::ShardBytes)

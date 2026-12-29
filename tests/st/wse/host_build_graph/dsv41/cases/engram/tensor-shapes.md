@@ -7,11 +7,10 @@ both the standalone [cases](application.py) and L1/L14 through one
 
 ## Placement and tensors
 
-The selected die has four Devices with 30 Cores and four PEs each. Logical
-block `r` maps to owner `o=owners[r]`, then to physical Device
-`st_device_ids[o%4]` and Core `o//4`. The default permutation is the identity.
-Each Device has 20 of the 80 HC owners and one of the first four lookup
-owners. Logical ranks determine shard order and accumulation order.
+One 120-Core Device provides four 30-Core regions and four PEs per Core.
+By default Block `r` runs on Core `30 * (r % 4) + r // 4`. Each region
+contains 20 HC owners and one of the first four lookup owners.
+An explicit Core list can override the default. Logical ranks determine shard order and accumulation order.
 
 | Operation | Logical inputs and outputs | Local storage and PE ownership |
 | --------- | -------------------------- | ------------------------------ |
@@ -30,11 +29,11 @@ both span 4096 bytes on their [HC owner](../hc_qa/tensor-shapes.md).
 
 ## Communication
 
-K104 executes on 20 blocks per Device in one grouped submission using
+K104 runs one Task with 80 Blocks on the selected Device using
 platform collectives (`wse::allgather`, `wse::broadcast`, optional
 `wse::gather` for 192-byte row-ID records when `observe=true`, and
 `wse::allreduce<double>` for the 768-byte FP64 statistics buffer at offsets
-`13248`/`14016`/`14784`). Cross-Device
+`13248`/`14016`/`14784`). Cross-region
 barriers protect lookup publication, packet/statistic exchange, and the
 reduced statistics before residual gating. A Block barrier orders the four
 packet stripes before projection. The two BF16 V tiles remain local to

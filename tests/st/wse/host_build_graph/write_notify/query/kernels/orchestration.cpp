@@ -54,7 +54,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     // Each token uses two head columns, with five receivers per column.
     for (int index = 0; index < Receivers; ++index) {
         const auto token = index / 10, half = index / 5 % 2, lane = index % 5;
-        const auto receiver = 36 * (token / 2) + 6 * lane + 3 * (token % 2) + half;
+        const auto receiver = 30 * (token / 2) + 6 * lane + 3 * (token % 2) + half;
         deliver(args, receiver, token, half * Heads, Sources + index);
         if (rt_is_fatal()) return;
     }

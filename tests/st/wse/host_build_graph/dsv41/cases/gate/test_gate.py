@@ -12,13 +12,13 @@ import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.gate import application as gate_case
 from tests.st.wse.host_build_graph.dsv41.cases.gate import runner as gate_runner
 from tests.st.wse.host_build_graph.dsv41.cases.gate import wse_views
 from tests.st.wse.host_build_graph.dsv41.cases.hc_ffn import golden as hc_golden
 from tests.st.wse.host_build_graph.dsv41.cases.hc_ffn import runner as hc_runner
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate
 from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn import program as hc_ffn
 
@@ -64,7 +64,7 @@ def test_gate(worker, case, tmp_path):
     finally:
         batch.close()
     try:
-        placement = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        placement = SWAPPED_CORE_IDS
         remapped = module.prepare(worker, inputs, placement=placement)
         try:
             run = remapped["batch"].launch(handle, module.arguments(remapped, group_ids=(0, 1)))
@@ -97,7 +97,7 @@ def test_resident_hc_ffn(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     case = "fixed_batch"
     inputs = hc_golden.make_inputs(case)
-    placement = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+    placement = SWAPPED_CORE_IDS
     producer = hc_ffn.prepare(worker, inputs, placement=placement)
     producer_entry = hc_ffn.register_device(hc_ffn.build(build_dir=tmp_path / "hc"), producer)
     producer["batch"].wait(hc_ffn.launch_device(worker, producer_entry, producer), timeout=300)
@@ -111,7 +111,7 @@ def test_resident_hc_ffn(worker, tmp_path, monkeypatch):
     binding = gate.prepare(worker, dict(gate_inputs, hc_binding=producer))
     allocations = {ep.address.identity for ep in original}
     assert allocations <= worker._fixed_allocations.keys()
-    assert any(ep.core == 143 for ep in original)
+    assert any(ep.core == 119 for ep in original)
     assert [view.base for view in binding["sources"]] == [ep.address.base for ep in original]
     for rank, source in zip(binding["scores"], original, strict=True):
         table = binding["plans"][rank].endpoint("source")

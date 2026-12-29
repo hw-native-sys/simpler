@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""K216 Query delivery to one or all sparse-attention receivers on a single 144-Core Device."""
+"""K216 Query delivery to one or all sparse-attention receivers on a single 120-Core Device."""
 
 import json
 from pathlib import Path
@@ -18,7 +18,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import bf16_bytes
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES_PER_DEVICE, DEFAULT_CORE_IDS, FA_GROUPS, RETICLES
+from tests.st.wse.host_build_graph.dsv41.common.topology import DEFAULT_CORE_IDS, FA_GROUPS, REGION_CORES, RETICLES
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_config, requested_chip_level
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
@@ -29,14 +29,14 @@ ROW_BYTES = 2 * WIDTH
 
 
 # Projection ranks interleave Reticles. FA owners are ordered by token, half and lane.
-SOURCES = tuple(DEFAULT_CORE_IDS[(h % RETICLES) * CORES_PER_DEVICE + h // RETICLES] for h in range(64))
+SOURCES = tuple(DEFAULT_CORE_IDS[(h % RETICLES) * REGION_CORES + h // RETICLES] for h in range(64))
 OWNERS = tuple(owner for group in FA_GROUPS for owner in group)
 RECEIVERS = tuple(DEFAULT_CORE_IDS[owner] for owner in OWNERS)
 
 
 def _check_dispatch(output, receiver, src_offsets, level):
     calendar = json.loads((output / "calendar.json").read_text())
-    assert len(calendar["cores"]) == 144
+    assert len(calendar["cores"]) == 120
     waits = calendar["waits"]
     assert len(waits) == HEADS + 1
     assert sorted(waits[-1]) == list(range(HEADS))
@@ -92,7 +92,7 @@ def _check_graph(path, sources):
     assert len(remote_tasks) == len(counters) == 2540
     # Each remote head generates a single submit, arrival and release. The 20 local copies issue no DMA.
     header, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
-    assert header["expected_tasks"] == 2640 and header["core_count"] == 144
+    assert header["expected_tasks"] == 2640 and header["core_count"] == 120
     for kind in (29, 30, 31):
         assert sorted(e["task"] for e in events if e["kind"] == kind) == sorted(remote_tasks)
     assert sorted(e["task"] for e in events if e["kind"] == 6) == list(range(2640))

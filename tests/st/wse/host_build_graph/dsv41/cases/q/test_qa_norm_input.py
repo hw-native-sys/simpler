@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Consume the original prequantized QA Norm shards and preserve their guard bytes."""
 
+import json
+
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
@@ -40,8 +42,12 @@ def test_gather_reads_only_quantized_shards_and_preserves_padding(tmp_path, st_d
         binding = program.prepare(worker, dict(inputs, qr_source=source), producer=producer)
         try:
             calendar = run_indexer_binding(worker, program, binding, tmp_path)
-            if outside:
-                assert calendar["cores"][143]
+            shard = next(item for item in source["shards"] if item["owner"] == 79)
+            expected_core = 119 if outside else 109
+            assert shard["payload"].core == shard["scale"].core == expected_core
+            graph = json.loads((tmp_path / "capture/deps.json").read_text())
+            (producer_task,) = (int(task["task_id"]) for task in graph["tasks"] if 120 in task["kernel_ids"])
+            assert any(job["task"] == producer_task for job in calendar["cores"][119]) == outside
             plan = inputs["plan"]
             for (owner, name), value in expected.items():
                 if name in ("qb_input_payload", "qb_input_scale"):

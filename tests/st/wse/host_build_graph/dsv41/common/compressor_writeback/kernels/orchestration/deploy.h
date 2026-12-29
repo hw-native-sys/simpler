@@ -69,19 +69,20 @@ inline void write_table(
 template <class Args>
 inline orchestration::Tasks
 deploy(orchestration::Composition &graph, const Args &args, const orchestration::Tasks &incoming) {
-    constexpr unsigned Count = 120, PhysicalCount = 144;
+    constexpr unsigned Count = PhysicalCoreCount;
     const auto device = rt_wse_device_id();
     const unsigned rows = args.template scalar<unsigned>(0), first = args.template scalar<unsigned>(1);
     const auto split = args.template scalar<uint64_t>(2), combined = args.template scalar<uint64_t>(3);
     const auto probe = args.template scalar<unsigned>(4), writers = unsigned(args.scalar_count()) - 5;
     if (first >= 128 || (rows != 0 && rows != 4 && rows != 8) || writers != (rows ? 8u : 0u) ||
-        unsigned(args.tensor_count()) != 4 * writers + 2 + Count || probe >= PhysicalCount)
+        unsigned(args.tensor_count()) != 4 * writers + 2 + Count || probe >= PhysicalCoreCount)
         throw std::invalid_argument("invalid direct cache exchange");
-    std::array<unsigned, PhysicalCount> ordinal{};
-    std::array<bool, PhysicalCount> local{};
+    std::array<unsigned, PhysicalCoreCount> ordinal{};
+    std::array<bool, PhysicalCoreCount> local{};
     for (unsigned i = 0; i < writers; ++i) {
         const auto entry = args.template scalar<unsigned>(5 + i), core = entry & 255;
-        if (core >= PhysicalCount || ordinal[core] || entry >> 9) throw std::invalid_argument("invalid cache writer");
+        if (core >= PhysicalCoreCount || ordinal[core] || entry >> 9)
+            throw std::invalid_argument("invalid cache writer");
         ordinal[core] = i + 1;
         local[core] = entry >> 8;
     }
@@ -92,7 +93,7 @@ deploy(orchestration::Composition &graph, const Args &args, const orchestration:
     std::vector<wse::GroupEndpoint> members;
     std::vector<CoreTaskArgs> blocks(Count);
     std::vector<Tensor> frames(Count);
-    std::array<int, PhysicalCount> core_to_rank;
+    std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
     std::array<unsigned, Count> cores{};
     std::array<uint8_t *, Count> ws_ptrs{};
@@ -153,7 +154,7 @@ deploy(orchestration::Composition &graph, const Args &args, const orchestration:
                 const auto &src = *reinterpret_cast<const peer::Endpoint *>(source);
                 if (src.device_id != device || src.extent != pub_bytes)
                     throw std::invalid_argument("invalid cache records");
-                const int src_rank = src.core_id < PhysicalCount ? core_to_rank[src.core_id] : -1;
+                const int src_rank = src.core_id < PhysicalCoreCount ? core_to_rank[src.core_id] : -1;
                 if (src_rank < 0) throw std::invalid_argument("cache writeback source outside 120 owners");
                 const uint32_t off = sram_off(src.core_id, src.sram, pub_bytes);
                 if (pub_owner_rank == Count) {
@@ -186,7 +187,7 @@ deploy(orchestration::Composition &graph, const Args &args, const orchestration:
                 const auto &src = entries[i];
                 const unsigned bytes = i % 2 ? 4u : 64u;
                 if (src.device_id != device || src.extent != bytes) throw std::invalid_argument("invalid probe field");
-                const int src_rank = src.core_id < PhysicalCount ? core_to_rank[src.core_id] : -1;
+                const int src_rank = src.core_id < PhysicalCoreCount ? core_to_rank[src.core_id] : -1;
                 if (src_rank < 0) throw std::invalid_argument("cache probe source outside 120 owners");
                 const auto r = static_cast<unsigned>(src_rank);
                 pack_slices[r].push_back({sram_off(src.core_id, src.sram, bytes), bytes});

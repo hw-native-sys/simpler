@@ -29,6 +29,21 @@ static_assert(sizeof(Endpoint) == 40);
 static_assert(offsetof(Endpoint, device_id) == 24);
 static_assert(offsetof(Endpoint, core_id) == 28);
 
+// External senders carry a 24-bit transfer size, a full SRAM offset and an 8-bit Core ID.
+struct SendTarget {
+    uint32_t bytes, notify_off, dst_core;
+
+    constexpr bool fits() const { return bytes <= 0xffffffu && dst_core <= 0xffu; }
+    constexpr uint64_t pack() const { return bytes | (uint64_t(notify_off) << 24) | (uint64_t(dst_core) << 56); }
+    static constexpr SendTarget unpack(uint64_t word) {
+        return {uint32_t(word & 0xffffffu), uint32_t(word >> 24), uint32_t(word >> 56)};
+    }
+};
+static_assert([] {
+    constexpr auto target = SendTarget::unpack(SendTarget{48, 0x08000100u, 90}.pack());
+    return target.bytes == 48 && target.notify_off == 0x08000100u && target.dst_core == 90;
+}());
+
 // The transport is a byte Tensor; native slicing checks the resulting bounds.
 template <class Tensor>
 inline auto publication_slot(const Tensor &transport, unsigned rank, uint64_t slot_bytes) {

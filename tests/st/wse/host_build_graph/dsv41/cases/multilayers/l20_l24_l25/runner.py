@@ -239,8 +239,7 @@ def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
     capture = Path(prefix)
     graph = json.loads((capture / "deps.json").read_text())
     calendar = json.loads((capture / "calendar.json").read_text())
-    assert len(calendar["cores"]) == 144
-    assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 144
+    assert len(calendar["cores"]) == 120 and all(calendar["cores"])
     assert sum(stage["kernel_ids"][0] == 138 for stage in graph["tasks"]) == 2
     assert sum(stage["kernel_ids"][0] == 134 for stage in graph["tasks"]) == 3
     assert sum(stage["kernel_ids"][0] == 136 for stage in graph["tasks"]) == 3

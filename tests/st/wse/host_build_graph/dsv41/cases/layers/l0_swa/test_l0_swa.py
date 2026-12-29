@@ -19,6 +19,7 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.group_trace import generate_group_trace
+from tests.st.wse.host_build_graph.dsv41.cases.common import SWAPPED_CORE_IDS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import assert_front_branch_independence
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect
@@ -61,7 +62,7 @@ def test_whole_layer(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     if remapped:
         cores = tuple(physical_core_id(i) for i in range(CORES))
         stage_placements = {
-            "wo_input": (143, *cores[1:]),
+            "wo_input": SWAPPED_CORE_IDS,
             "wo_projection": (*cores[1:4], cores[0], *cores[4:]),
             "hc_ffn": (*cores[1:8], cores[0], *cores[8:]),
             "gate": (*cores[1:2], cores[0], *cores[2:]),
@@ -80,9 +81,14 @@ def test_whole_layer(case, tmp_path, st_platform, st_device_ids, monkeypatch):
                 name: result for name, result in checks.items() if not result["passed"]
             }
             calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
-            assert sum(bool(row) for row in calendar["cores"]) == 120 + remapped
+            assert len(calendar["cores"]) == CORES and all(calendar["cores"])
             if remapped:
-                assert calendar["cores"][143]
+                assert binding.stages["wo_input"]["cores"][0] == SWAPPED_CORE_IDS[0]
+                graph = json.loads((tmp_path / "capture/deps.json").read_text())
+                (wo_input,) = (task["task_id"] for task in graph["tasks"] if 26 in task["kernel_ids"])
+                assert any(
+                    job["task"] == int(wo_input) and job["block"] == 0 for job in calendar["cores"][SWAPPED_CORE_IDS[0]]
+                )
             check_graphs(tmp_path, engram=case == "with_engram")
         finally:
             binding.batch.close()

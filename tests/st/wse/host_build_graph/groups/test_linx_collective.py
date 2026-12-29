@@ -20,7 +20,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
-from tests.st.wse.build_profile import L25_CONFIG, build_profile
+from tests.st.wse.build_profile import build_shared_profile
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
@@ -182,5 +182,5 @@ if __name__ == "__main__":
     import sys
 
     output = Path(sys.argv[1]).resolve()
-    RuntimeBuilder._LIB_DIR = Path(build_profile(L25_CONFIG, output / "runtime")["lib_dir"])
+    RuntimeBuilder._LIB_DIR = Path(build_shared_profile(output / "runtime")["lib_dir"])
     print(json.dumps(run_case(output), indent=2))

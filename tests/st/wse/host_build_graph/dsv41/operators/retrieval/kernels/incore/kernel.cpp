@@ -28,36 +28,6 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
     using namespace dsv41::retrieval;
     const unsigned pe = get_pe_id();
     const uint64_t groups = static_cast<uint64_t>(args[Fields]);
-    if ((groups & 0xC0000000u) == 0xC0000000u) {
-        auto block = wse::init_block_group(args);
-        auto *srv = reinterpret_cast<ServerArena *>(args[Fields + 1]);
-        index_scan_tile::serve_cache_readers(args, srv, pe, block);
-        if (!pe && srv->fa_recv_bytes)
-            wse::alltoallv(args, srv->fa_recv_pair, nullptr, 0, {srv->fa_recv_notify_offset, srv->fa_recv_bytes});
-        pipe_sync();
-        return;
-    }
-    if (groups & 0x80000000u) {
-        if (!pe) {
-            const uint32_t src_core = static_cast<uint32_t>((groups >> 8) & 0xffu);
-            const uint32_t dst_core = static_cast<uint32_t>((groups >> 16) & 0xffu);
-            const uint32_t device = static_cast<uint32_t>(groups >> 32);
-            const uint64_t packed = static_cast<uint64_t>(args[Fields + 1]);
-            const uint32_t notify_off = static_cast<uint32_t>(packed & 0xffffffffu);
-            const uint32_t bytes = static_cast<uint32_t>(packed >> 32);
-            wse::CollectiveGroup<2> pair{1u, {{{device, src_core}, {device, dst_core}}}};
-            wse::alltoallv(args, pair, nullptr, 0, {notify_off, bytes});
-        }
-        pipe_sync();
-        return;
-    }
-    if (groups & 0x40000000u) {
-        auto block = wse::init_block_group(args);
-        auto *srv = reinterpret_cast<ServerArena *>(args[Fields + 1]);
-        index_scan_tile::serve_cache_readers(args, srv, pe, block);
-        pipe_sync();
-        return;
-    }
     auto block = wse::init_block_group(args);
     auto *comm = reinterpret_cast<CommArena *>(args[Fields + 1]);
     auto *frame = scan_tensor<uint8_t>(args[0]);

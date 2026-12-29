@@ -49,7 +49,7 @@ def test_qa_norm(case, remapped, tmp_path, st_platform, st_device_ids):
     cores = None
     if remapped:
         cores = [physical_core_id(owner) for owner in range(CORES)]
-        cores[109] = 143
+        cores[109], cores[-1] = cores[-1], cores[109]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         binding = program.prepare(worker, inputs, cores=cores)
@@ -88,7 +88,7 @@ def test_hc_resident(case, tmp_path, st_platform, st_device_ids):
     expected = golden.reference(dict(qa=qa, gamma=gamma))
     cores = [physical_core_id(owner) for owner in range(CORES)]
     if case == "boundary":
-        cores[30] = 143
+        cores[30], cores[-1] = cores[-1], cores[30]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         producer = hc.prepare(worker, inputs, cores=cores)

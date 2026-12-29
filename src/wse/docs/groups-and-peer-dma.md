@@ -1,6 +1,6 @@
 # In-kernel groups and peer SRAM DMA
 
-The default Device has 144 Cores. An explicit Group can span active Devices in
+The default Device has 120 Cores. An explicit Group can span active Devices in
 one GM domain. A Block group covers the selected PEs of one Block. DMA can
 use home GM and peer application SRAM in that domain. Group synchronization does not
 move payload data or bind peer SRAM addresses.
@@ -17,12 +17,12 @@ of barriers. A `BlockGroup` uses only the selected PEs on its Core and consumes
 no explicit Group slot.
 
 The Host chooses a physical slot from the actual membership. A region contains
-36 consecutive Cores. It changes synchronization capacity only. All 144 Cores
+30 consecutive Cores. It changes synchronization capacity only. All 120 Cores
 remain in one Device with one GM and one calendar per Core.
 
 | Members | Slots available |
 | ------- | --------------- |
-| All members in the same region (Core ID divided by 36) | 16 in each of 0–35, 36–71, 72–107 and 108–143 |
+| All members in the same region (Core ID divided by 30) | 16 in each of 0–29, 30–59, 60–89 and 90–119 |
 | Members span two or more regions | 8 shared across the Device |
 
 Four independent PE lanes across 15 Cores consume four slots. Retrieval

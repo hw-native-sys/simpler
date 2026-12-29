@@ -15,19 +15,18 @@
 namespace dsv41 {
 inline constexpr unsigned ReticleCount = 4;
 inline constexpr unsigned LogicalCoresPerRegion = 30;
-inline constexpr unsigned PhysicalCoresPerRegion = 36;
+inline constexpr unsigned PhysicalCoreCount = ReticleCount * LogicalCoresPerRegion;
 
 constexpr unsigned region_owner(unsigned region, unsigned local) { return region * LogicalCoresPerRegion + local; }
 
 constexpr unsigned interleaved_owner(unsigned rank) { return region_owner(rank % ReticleCount, rank / ReticleCount); }
 
 constexpr unsigned physical_core_id(unsigned owner) {
-    if (owner >= 120) throw std::invalid_argument("logical owner outside DSv4.1 range");
-    return owner / LogicalCoresPerRegion * PhysicalCoresPerRegion + owner % LogicalCoresPerRegion;
+    if (owner >= PhysicalCoreCount) throw std::invalid_argument("logical owner outside DSv4.1 range");
+    return owner;
 }
 
 inline constexpr unsigned PhysicalCoreBits = 8;
-inline constexpr unsigned PhysicalCoreCount = 144;
 inline constexpr unsigned CoresPerWord = sizeof(uint64_t);
 constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1) / CoresPerWord; }
 

@@ -8,3 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 
 """Case helpers shared by the DSV41 host runners."""
+
+from tests.st.wse.host_build_graph.dsv41.common.topology import DEFAULT_CORE_IDS
+
+SWAPPED_CORE_IDS = (DEFAULT_CORE_IDS[-1], *DEFAULT_CORE_IDS[1:-1], DEFAULT_CORE_IDS[0])

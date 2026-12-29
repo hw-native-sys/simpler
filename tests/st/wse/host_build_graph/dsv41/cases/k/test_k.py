@@ -37,14 +37,14 @@ pytestmark = [
         "remapped_pipeline",
         "local",
         "external",
-        "external_143",
+        "external_last",
         "latent",
         "cache",
         "prefix",
     ],
 )
 def test_k(case, tmp_path, st_platform, st_device_ids):
-    resident = case in ("local", "external", "external_143", "latent", "cache", "prefix")
+    resident = case in ("local", "external", "external_last", "latent", "cache", "prefix")
     pipeline = resident or "pipeline" in case
     ref = pipeline_case if pipeline else golden
     source_case = {"four_pe_tree": "tree_sensitive", "remapped_pipeline": "pipeline"}.get(case, case)
@@ -52,10 +52,10 @@ def test_k(case, tmp_path, st_platform, st_device_ids):
     expected = ref.reference(inputs)
     placement = None
     if case == "remapped_pipeline":
-        # Move the eight ordered members to Core 143's region.
+        # Move the eight ordered members to Core 119's region.
         placement = list(physical_core_id(owner) for owner in range(CORES))
-        placement[:8], placement[-8:] = [143, *placement[-7:]], placement[:8]
-    elif case == "external_143":
+        placement[:8], placement[-8:] = placement[-8:], placement[:8]
+    elif case == "external_last":
         placement = tuple(physical_core_id(owner) for owner in range(CORES))
     postprocess = "four_pe" if case == "four_pe_tree" else "single_pe_sram"
     compiled = program.build(build_dir=tmp_path / "build", k_postprocess=postprocess)
@@ -120,8 +120,8 @@ def test_k(case, tmp_path, st_platform, st_device_ids):
         assert tuple(active) == tuple(sorted(binding.cores))
         assert len(active) == (8 if pipeline else 1)
         if case == "remapped_pipeline":
-            assert 143 in binding.cores
-        if case == "external_143":
-            assert calendar["cores"][143] and 143 not in binding.cores
+            assert 119 in binding.cores
+        if case == "external_last":
+            assert calendar["cores"][119] and 119 not in binding.cores
         entry.retire(run)
         binding.batch.close()

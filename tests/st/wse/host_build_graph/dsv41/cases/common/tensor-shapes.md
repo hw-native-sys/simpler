@@ -19,14 +19,14 @@ The deployment's explicit dependencies provide the ordering guarantee.
 
 [C1](../c1_retrieval/tensor-shapes.md) and [C2](../c2_retrieval/tensor-shapes.md)
 use the same [Retrieval operator](../../operators/retrieval/kernels/orchestration/deploy.py).
-Three packed words per Device map the 30 logical blocks to physical Cores.
-Both the launch placement and the 15-Core synchronization groups use this map.
-One K138 invocation uses 30 groups of five Tensors followed by three
-scalars. Each Block binds its byte arena for in-place updates and reads
+One K138 Task runs 120 Blocks on one Device. Each of eight tokens has a
+15-Core Group. The default layout uses the LI owners in stripe order.
+An explicit placement packs eight physical Core IDs per word into 15
+words. Each Block binds its byte arena for in-place updates and reads
 Q bytes, BF16 weights, U32 split pages and an I32 candidate view.
-The low bit of the Block scalar selects the token's 60-PE Group.
-In the L2 graph the remaining bits encode Group 4 for cache publication
-and final consumption. Independent calls leave these bits clear.
+The low byte of the Block scalar selects Group 8 through 15 for the
+token's 60 PEs. The L2 graph also encodes Group 24 in the next byte for
+publication across all 480 PEs. Independent calls leave this byte clear.
 Only a scoring stripe reads Q and weights in this graph. Other stripes
 use the local control word for the unused input slots. Dense C2 participants
 with no work use only a 16-byte control record. Other roles have 128

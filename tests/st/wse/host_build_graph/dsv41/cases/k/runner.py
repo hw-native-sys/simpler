@@ -7,14 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-import json
-import os
-from pathlib import Path
 
 import numpy as np
 import pytest
 
-from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.k import pipeline_case
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache
@@ -23,13 +19,6 @@ from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
 from tests.st.wse.host_build_graph.dsv41.common.topology import physical_core_id, region_owner
 from tests.st.wse.host_build_graph.dsv41.operators.k import program
-
-
-def _profile(profile):
-    profile = Path(profile or os.environ["DSV41_PROFILE"])
-    manifest = json.loads(profile.read_text())
-    RuntimeBuilder._LIB_DIR = Path(manifest["lib_dir"])
-    return manifest
 
 
 def compare_exact(actual, expected, *, exact=False):
@@ -51,13 +40,13 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0,)):
     cache = None
     members = (5, 31, 62, 93, 17, 44, 75, 106)
     prepared.update(k_members=members, k_owner=62, kernel_id=4)
-    if mode in ("external", "external_143", "local", "prefix"):
+    if mode in ("external", "external_last", "local", "prefix"):
         bindings = {}
         for rank, owner in enumerate(members):
             reticle, local = (rank % 4, 20 + rank // 4) if mode.startswith("external") else (0, 10 + rank)
             core = physical_core_id(region_owner(reticle, local))
-            if mode == "external_143" and rank == 0:
-                core = 143
+            if mode == "external_last" and rank == 0:
+                core = 119
             payload = np.pad(
                 inputs["x"][:, rank * 64 : (rank + 1) * 64], ((0, 128 - len(inputs["x"])), (0, 0))
             ).tobytes()
