@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <acl/acl.h>
 #include <runtime/rt.h>
 
 #include <array>
@@ -293,6 +294,9 @@ private:
     // recovery. See launch_execution() and recover_device_or_mark_unusable().
     // Admission and recovery execute on different host threads.
     std::atomic<bool> device_unusable_{false};
+    int initialize_exclusive_streams(void *aicpu, void *aicore);
+    int release_stream_admission_event();
+    aclrtEvent stream_admission_event_{nullptr};
     // A physical slot can be refilled before the original handle observes both SDK streams.
     RunStreamPairPool run_streams_{
         run_stream_ids_,
@@ -301,6 +305,9 @@ private:
         },
         [](void *stream) {
             return rtStreamDestroy(stream);
+        },
+        [this](void *aicpu, void *aicore) {
+            return initialize_exclusive_streams(aicpu, aicore);
         }
     };
     // An aborted predecessor can strand successors waiting on its boundary.

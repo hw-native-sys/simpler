@@ -39,7 +39,7 @@ public:
             throw SchedulerNotificationQuotaExceeded("CntNotify exhausted");
         return table(count);
     }
-    SchedulerDoneNotifications prepare_ordered(size_t minimum, size_t) override {
+    SchedulerDoneNotifications prepare_ordered(size_t minimum) override {
         if (counts_.capacity_limit == SIZE_MAX) throw std::logic_error("test requires a finite notification grant");
         ++counts_.prepared;
         const auto available = capacity() + counts_.capacity_limit - counts_.allocated;
@@ -83,7 +83,7 @@ struct CacheFixture {
     int context{};
     int acquire_ordered(SchedulerDoneNotifications &out, size_t count) {
         return cache.acquire_ordered(
-            &context, count, 2,
+            &context, count,
             [&](void *ctx, SchedulerNotificationPurpose purpose) {
                 return std::make_shared<FakePool>(ctx, purpose, counts);
             },

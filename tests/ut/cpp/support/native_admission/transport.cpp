@@ -40,6 +40,18 @@ thread_local std::optional<void *> instance_stream;
 std::mutex downloads_mutex;
 std::mutex cnt_notify_mutex;
 
+void release_event_counter(std::unordered_map<void *, size_t> &owners, void *owner) {
+    const auto entry = owners.find(owner);
+    if (entry == owners.end()) return;
+    auto &c = native_admission_transport::control();
+    const auto counter = c.event_cnt_notify_refs.find(entry->second);
+    if (--counter->second == 0) {
+        c.event_cnt_notify_refs.erase(counter);
+        ++c.event_cnt_notify_destroyed;
+    }
+    owners.erase(entry);
+}
+
 // A download is visible at the first event behind it on its own stream.
 // Waiting on the stream itself also consumes prior copies.
 void complete_downloads(void *event, rtStream_t stream) {
@@ -63,6 +75,8 @@ void release_provider_state() {
     control().registered_binaries.clear();
     control().cnt_notify_slots.clear();
     control().event_cnt_notify_streams.clear();
+    control().event_cnt_notify_events.clear();
+    control().event_cnt_notify_refs.clear();
     control().bytes = 0;
 }
 }  // namespace native_admission_transport
@@ -222,7 +236,7 @@ int rtStreamDestroy(rtStream_t p) {
     {
         std::lock_guard<std::mutex> lock(cnt_notify_mutex);
         auto &c = native_admission_transport::control();
-        c.event_cnt_notify_destroyed += c.event_cnt_notify_streams.erase(p);
+        release_event_counter(c.event_cnt_notify_streams, p);
     }
     std::free(p);
     return 0;
@@ -342,6 +356,10 @@ int aclrtDestroyEvent(aclrtEvent p) {
     auto &c = native_admission_transport::control();
     ++c.event_destroy_calls;
     if (c.event_destroy_rc != 0) return c.event_destroy_rc;
+    if (c.cnt_notify_shared_with_stream_events) {
+        std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+        release_event_counter(c.event_cnt_notify_events, p);
+    }
     --c.live_events;
     std::free(p);
     return 0;
@@ -351,10 +369,16 @@ int aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
     if (c.cnt_notify_shared_with_stream_events) {
         std::lock_guard<std::mutex> lock(cnt_notify_mutex);
         if (!c.event_cnt_notify_streams.count(stream)) {
-            if (c.cnt_notify_slots.size() + c.event_cnt_notify_streams.size() >= c.cnt_notify_capacity) return 207005;
-            c.event_cnt_notify_streams.insert(stream);
-            ++c.event_cnt_notify_created;
+            if (c.cnt_notify_slots.size() + c.event_cnt_notify_refs.size() >= c.cnt_notify_capacity)
+                return ACL_ERROR_RT_RESOURCE_ALLOC_FAIL;
+            const auto id = ++c.event_cnt_notify_created;
+            c.event_cnt_notify_streams.emplace(stream, id);
+            c.event_cnt_notify_refs.emplace(id, 1);
         }
+        release_event_counter(c.event_cnt_notify_events, event);
+        const auto id = c.event_cnt_notify_streams.at(stream);
+        c.event_cnt_notify_events.emplace(event, id);
+        ++c.event_cnt_notify_refs.at(id);
     }
     std::lock_guard<std::mutex> lock(downloads_mutex);
     for (auto &copy : c.async_downloads) {
@@ -565,7 +589,7 @@ extern "C" drvError_t halResourceInfoQuery(uint32_t, uint32_t, drvResourceType_t
     const auto snapshot = c.cnt_notify_resource_snapshot.value_or(
         std::make_pair(
             static_cast<uint32_t>(c.cnt_notify_capacity),
-            static_cast<uint32_t>(c.cnt_notify_slots.size() + c.event_cnt_notify_streams.size())
+            static_cast<uint32_t>(c.cnt_notify_slots.size() + c.event_cnt_notify_refs.size())
         )
     );
     *info = {snapshot.first, snapshot.second, {}};
@@ -577,7 +601,7 @@ extern "C" int aclrtCntNotifyCreate(aclrtCntNotify *out, uint64_t) {
     auto &c = native_admission_transport::control();
     *out = nullptr;
     if (++c.cnt_notify_create_calls == c.fail_cnt_notify_create) return -9;
-    const size_t event_counters = c.cnt_notify_shared_with_stream_events ? c.event_cnt_notify_streams.size() : 0;
+    const size_t event_counters = c.cnt_notify_shared_with_stream_events ? c.event_cnt_notify_refs.size() : 0;
     if (c.cnt_notify_slots.size() + event_counters >= c.cnt_notify_capacity) return ACL_ERROR_RT_NO_NOTIFY_RESOURCE;
     auto &slot = c.cnt_notify_slots[static_cast<uint32_t>(++c.cnt_notify_created)];
     *out = &slot;

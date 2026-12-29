@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <future>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "host/device_health_state.h"
@@ -33,8 +34,7 @@ const int kRunB = 2;
 const void *const kOwnerA = &kRunA;
 const void *const kOwnerB = &kRunB;
 
-// Hands out distinct fake handles and can be told to fail the next N destroys,
-// which is what makes the destroy-failure path reachable without a device.
+// Distinct fake handles allow a destroy failure to target either stream.
 class FakeStreams {
 public:
     RunStreamIdentities ids;
@@ -50,6 +50,10 @@ public:
     }
 
     int destroy(void *stream) {
+        if (fail_destroy_once_ && stream == fail_destroy_once_) {
+            fail_destroy_once_ = nullptr;
+            return -13;
+        }
         if (destroy_failures_ > 0) {
             --destroy_failures_;
             return -13;
@@ -72,12 +76,14 @@ public:
     }
 
     void fail_next_destroys(int n) { destroy_failures_ = n; }
+    void fail_destroy_once(void *stream) { fail_destroy_once_ = stream; }
     void fail_next_creates(int n) { create_failures_ = n; }
     size_t live_count() const { return live_.size(); }
 
 private:
     std::vector<void *> live_;
     uintptr_t next_handle_{0};
+    void *fail_destroy_once_{nullptr};
     int destroy_failures_{0};
     int create_failures_{0};
 };
@@ -674,7 +680,7 @@ TEST(RunStreamPair, BorrowedStreamsAreTrackedWithoutCreatingOrDestroyingOwnedStr
     EXPECT_EQ(pair.created_count(), 0u);
 }
 
-RunStreamPairPool make_pool(FakeStreams &fake) {
+RunStreamPairPool make_pool(FakeStreams &fake, RunStreamPairPool::InitializeFn initialize = {}) {
     return RunStreamPairPool(
         fake.ids,
         [&fake](void **out) {
@@ -682,8 +688,73 @@ RunStreamPairPool make_pool(FakeStreams &fake) {
         },
         [&fake](void *s) {
             return fake.destroy(s);
-        }
+        },
+        std::move(initialize)
     );
+}
+
+TEST(RunStreamPairPool, ExclusiveInitializationRunsOnlyOnCreationAndReplacement) {
+    FakeStreams fake;
+    int calls = 0;
+    auto pool = make_pool(fake, [&](void *cpu, void *core) {
+        EXPECT_NE(cpu, nullptr);
+        EXPECT_NE(core, nullptr);
+        ++calls;
+        return 0;
+    });
+    ASSERT_EQ(pool.shared_pair().ensure(), 0);
+    EXPECT_EQ(calls, 0);
+    for (int run = 0; run < 3; ++run) {
+        if (run == 2) pool.mark_stale();
+        RunStreamPair *pair = nullptr;
+        std::shared_ptr<void> lease;
+        ASSERT_EQ(pool.acquire_exclusive(pair, lease), 0);
+        EXPECT_EQ(calls, run == 2 ? 2 : 1);
+    }
+    EXPECT_EQ(pool.destroy(), 0);
+    EXPECT_EQ(fake.live_count(), 0u);
+}
+
+TEST(RunStreamPairPool, FailedExclusiveInitializationKeepsUnreleasedHandlesForRetry) {
+    enum class Failure { Aicpu, Aicore, Both };
+    for (auto failure : {Failure::Aicpu, Failure::Aicore, Failure::Both}) {
+        SCOPED_TRACE(failure == Failure::Both ? "both" : failure == Failure::Aicpu ? "AICPU" : "AICore");
+        FakeStreams fake;
+        int calls = 0;
+        void *first_cpu = nullptr;
+        void *first_core = nullptr;
+        auto pool = make_pool(fake, [&](void *cpu, void *core) {
+            if (++calls != 1) return 0;
+            first_cpu = cpu;
+            first_core = core;
+            if (failure == Failure::Both) {
+                fake.fail_next_destroys(2);
+            } else {
+                fake.fail_destroy_once(failure == Failure::Aicpu ? cpu : core);
+            }
+            return -19;
+        });
+        RunStreamPair *pair = nullptr;
+        std::shared_ptr<void> lease;
+        EXPECT_EQ(pool.acquire_exclusive(pair, lease), -13);
+        EXPECT_EQ(pair, nullptr);
+        EXPECT_FALSE(lease);
+        EXPECT_EQ(fake.live_count(), failure == Failure::Both ? 2u : 1u);
+        ASSERT_EQ(pool.acquire_exclusive(pair, lease), 0);
+        ASSERT_NE(pair, nullptr);
+        EXPECT_TRUE(lease);
+        EXPECT_EQ(calls, 2);
+        EXPECT_EQ(fake.live_count(), 2u);
+        if (failure == Failure::Aicore) {
+            EXPECT_NE(pair->aicpu(), first_cpu);
+        } else {
+            EXPECT_EQ(pair->aicpu(), first_cpu);
+        }
+        EXPECT_NE(pair->aicore(), first_core);
+        lease.reset();
+        EXPECT_EQ(pool.destroy(), 0);
+        EXPECT_EQ(fake.live_count(), 0u);
+    }
 }
 
 TEST(RunStreamPairPool, ADeviceFaultOnAnyLivePairStopsAdmissionBeyondTheHistoryLimit) {
