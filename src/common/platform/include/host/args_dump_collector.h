@@ -190,8 +190,8 @@ struct DumpedArg {
     ArgsDumpKind kind;
     uint64_t scalar_value;
     uint64_t start_offset;                     // 1D element offset of the view origin
+    uint64_t strides[PLATFORM_DUMP_MAX_DIMS];  // Element stride per dim (> 0, type-enforced)
     uint32_t shapes[PLATFORM_DUMP_MAX_DIMS];   // Current view shape
-    uint32_t strides[PLATFORM_DUMP_MAX_DIMS];  // Element stride per dim (> 0, type-enforced)
     bool is_contiguous;
     bool truncated;
     // True when this record's payload could not be taken on the host — a

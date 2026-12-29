@@ -23,7 +23,7 @@
 namespace simpler::hbg {
 
 /**
- * TensorData — every field a Tensor has (96B), and the form one travels in.
+ * TensorData — every field a Tensor has (112B), and the form one travels in.
  *
  * A Graph image is built in a byte vector, which has nowhere to put a
  * 64-byte-aligned element, so the image stores this instead: the same fields in the
@@ -34,7 +34,7 @@ namespace simpler::hbg {
  * (buffer, owner, origin, version, flags, shapes) ends exactly at offset 64, so a
  * Tensor's first cache line holds all of it and the warm view metadata sits past it.
  *
- * A Tensor array is NOT a TensorData array: the element strides are 128 and 96.
+ * A Tensor array is NOT a TensorData array: the element strides are 128 and 112.
  * Convert one element at a time; never cast the array base and index it.
  */
 struct TensorData {
@@ -57,10 +57,8 @@ struct TensorData {
     uint32_t shapes[MAX_TENSOR_DIMS];  // Current view shape per dimension (elements)
 
     // === Cache line 2 (64B) — warm path (view metadata) ===
-    // Field order: place the 8B-aligned cache before the 4B-aligned strides[]
-    // to avoid 4B padding between them.
     uint64_t extent_elem_cache;         // Cached extent_elem (see extent_elem()); maintained by ops
-    uint32_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0 (type-enforced)
+    uint64_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0 (type-enforced)
 
     /// Copy the exact view geometry between the working tensor and its graph image.
     void init_from(const TensorData &other) {
@@ -95,7 +93,7 @@ struct TensorData {
     void refresh_row_major_derived() {
         uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
-            strides[i] = static_cast<uint32_t>(s);
+            strides[i] = s;
             s *= shapes[i];
         }
         extent_elem_cache = s;
@@ -106,7 +104,7 @@ static_assert(
     std::is_trivially_copyable_v<TensorData> && std::is_standard_layout_v<TensorData>,
     "a Graph image holds these as raw bytes"
 );
-static_assert(sizeof(TensorData) == 96, "the wire layout is fixed: host and device read the same bytes");
+static_assert(sizeof(TensorData) == 112, "the wire layout is fixed: host and device read the same bytes");
 static_assert(MAX_TENSOR_DIMS <= UINT8_MAX, "a tensor's rank must fit the byte that records it");
 static_assert(offsetof(TensorData, extent_elem_cache) == 64, "the hot set must end at the first cache line");
 

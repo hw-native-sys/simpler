@@ -79,7 +79,7 @@ struct TaskArgEntry {
     uint32_t ndims{0};
     uint32_t shape[MAX_TENSOR_DIMS]{};
     uint64_t start_offset{0};
-    uint32_t strides[MAX_TENSOR_DIMS]{};
+    uint64_t strides[MAX_TENSOR_DIMS]{};
 };
 
 /**
@@ -121,11 +121,11 @@ struct EdgeEntry {
     uint32_t consumer_ndims{0};
     uint32_t consumer_shape[MAX_TENSOR_DIMS]{};
     uint64_t consumer_start_offset{0};
-    uint32_t consumer_strides[MAX_TENSOR_DIMS]{};
+    uint64_t consumer_strides[MAX_TENSOR_DIMS]{};
     uint32_t producer_ndims{0};
     uint32_t producer_shape[MAX_TENSOR_DIMS]{};
     uint64_t producer_start_offset{0};
-    uint32_t producer_strides[MAX_TENSOR_DIMS]{};
+    uint64_t producer_strides[MAX_TENSOR_DIMS]{};
 };
 
 /** The destination a graph is published under, including its file name. */
@@ -232,7 +232,8 @@ inline const char *arg_type_name(uint8_t t) {
     }
 }
 
-inline void write_uint_array(std::ostream &out, const uint32_t *data, uint32_t n) {
+template <typename T>
+inline void write_uint_array(std::ostream &out, const T *data, uint32_t n) {
     out << '[';
     for (uint32_t i = 0; i < n; i++) {
         if (i > 0) out << ',';
@@ -248,7 +249,7 @@ inline void write_uint_array(std::ostream &out, const uint32_t *data, uint32_t n
  *
  * Strided tensor representation. `tensors[].buffer_numel` is the underlying
  * storage element count; `tasks[].args[]` and `edges[]` carry per-slice geometry
- * as (start_offset uint64, strides[] uint32 — the runtime invariant forbids zero
+ * as (start_offset uint64, strides[] uint64 — the runtime invariant forbids zero
  * and negative strides).
  *
  * uint64 fields are quoted as strings: task_id / tensor_id / buffer_addr / pred

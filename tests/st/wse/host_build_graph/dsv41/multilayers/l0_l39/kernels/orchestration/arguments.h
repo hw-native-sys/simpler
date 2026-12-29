@@ -17,7 +17,8 @@ using orchestration::NativeArguments;
 struct Layout {
     DataType dtype;
     TensorArgType tag;
-    std::initializer_list<uint32_t> shape, stride;
+    std::initializer_list<uint32_t> shape;
+    std::initializer_list<uint64_t> stride;
     bool passthrough;
 };
 

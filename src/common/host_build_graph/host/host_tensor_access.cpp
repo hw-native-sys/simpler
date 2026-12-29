@@ -27,9 +27,9 @@ bool HostTensorAccessor::add(const ChipTensor &tensor, ArgDirection direction) {
     uint64_t extent = 1;
     for (uint32_t d = 0; d < tensor.ndims; ++d) {
         if (tensor.strides[d] == 0) return false;
-        const uint64_t span = static_cast<uint64_t>(tensor.shapes[d] - 1) * tensor.strides[d];
-        if (span > UINT64_MAX - extent) return false;
-        extent += span;
+        const uint64_t count = static_cast<uint64_t>(tensor.shapes[d] - 1);
+        if (count > (UINT64_MAX - extent) / tensor.strides[d]) return false;
+        extent += count * tensor.strides[d];
     }
     if (extent > tensor.buffer.size / elem - tensor.start_offset || tensor.buffer.addr == 0 ||
         tensor.buffer.size > UINT64_MAX - tensor.buffer.addr)

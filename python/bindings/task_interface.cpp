@@ -2204,20 +2204,19 @@ void fill_view(Tensor *t, nb::handle shapes, nb::handle strides) {
         t->shapes[i] = nb::cast<uint32_t>(nb::handle(shape_items[i]));
 
     if (strides.is_none()) {
-        // A stride is a u32 field, so a suffix product that does not fit one names no representable
+        // A stride is a u64 field, so a suffix product that does not fit one names no representable
         // view: rejecting is what keeps a wrapped-small stride from passing validate_tensor's extent
-        // check while the view really spans past the backing. The accumulator is u64 and bounded
-        // before every further multiply, so it cannot wrap either.
+        // check while the view really spans past the backing.
         uint64_t acc = 1;
         for (Py_ssize_t i = ndims; i-- > 0;) {
-            t->strides[i] = static_cast<uint32_t>(acc);
-            acc *= t->shapes[i];
-            if (i > 0 && acc > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            t->strides[i] = acc;
+            if (i > 0 && t->shapes[i] != 0 && acc > UINT64_MAX / t->shapes[i]) {
                 throw std::invalid_argument(
-                    "Tensor contiguous stride does not fit in uint32: prod(shapes[" + std::to_string(i) + ":]) is " +
-                    std::to_string(acc)
+                    "Tensor contiguous stride does not fit in uint64: prod(shapes[" + std::to_string(i) +
+                    ":]) overflows"
                 );
             }
+            acc *= t->shapes[i];
         }
         return;
     }
@@ -2229,7 +2228,7 @@ void fill_view(Tensor *t, nb::handle shapes, nb::handle strides) {
     }
     PyObject **stride_items = PySequence_Fast_ITEMS(raw_strides);
     for (Py_ssize_t i = 0; i < ndims; ++i)
-        t->strides[i] = nb::cast<uint32_t>(nb::handle(stride_items[i]));
+        t->strides[i] = nb::cast<uint64_t>(nb::handle(stride_items[i]));
 }
 
 Tensor make_tensor_view(
@@ -2271,7 +2270,7 @@ Tensor index_tensor(const Tensor &src, nb::handle key) {
         }
         if (axis >= src.ndims) throw nb::index_error("too many indices for Tensor");
         const Py_ssize_t size = src.shapes[axis];
-        const uint32_t stride = src.strides[axis];
+        const uint64_t stride = src.strides[axis];
         Py_ssize_t start;
         if (PySlice_Check(item)) {
             Py_ssize_t stop, step;
@@ -2279,10 +2278,10 @@ Tensor index_tensor(const Tensor &src, nb::handle key) {
             if (step < 0) throw nb::value_error("Tensor slice step must be positive");
             const auto length = PySlice_AdjustIndices(size, &start, &stop, step);
             if (length == 0) throw nb::value_error("Tensor cannot represent an empty slice");
-            if (static_cast<uint64_t>(step) > UINT32_MAX / stride)
-                throw nb::value_error("Tensor slice stride does not fit in uint32");
+            if (static_cast<uint64_t>(step) > UINT64_MAX / stride)
+                throw nb::value_error("Tensor slice stride does not fit in uint64");
             out.shapes[out.ndims] = static_cast<uint32_t>(length);
-            out.strides[out.ndims++] = stride * static_cast<uint32_t>(step);
+            out.strides[out.ndims++] = stride * static_cast<uint64_t>(step);
         } else {
             if (PyBool_Check(item) || !PyIndex_Check(item))
                 throw nb::type_error("Tensor indices must be integers, slices or an ellipsis");
@@ -2363,7 +2362,8 @@ void add_dependencies(TaskArgs &args, const nb::args &deps, bool retain) {
 
 // The leading `ndims` entries of a wire shapes[] / strides[] array as a Python tuple. The trailing
 // entries are unused padding, so exposing them would invent dimensions the tensor does not have.
-nb::tuple dims_tuple(const uint32_t *dims, uint32_t ndims) {
+template <typename T>
+nb::tuple dims_tuple(const T *dims, uint32_t ndims) {
     if (ndims > static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS)) ndims = static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS);
     nb::list out;
     for (uint32_t i = 0; i < ndims; ++i)

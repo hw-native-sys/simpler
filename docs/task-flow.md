@@ -150,14 +150,14 @@ references are present.
 ordinary header (H = 8)    T, S
 extended header (H = 24)   INT32_MIN, 2, T, S, B, R
 
-offset H                   Tensor tensors[T]           (168 bytes each)
-offset H + 168T            uint64_t scalars[S]          (8 bytes each)
-offset H + 168T + 8S       CcuTaskBinding bindings[B]   (24 bytes each)
-offset H + 168T + 8S + 24B CallableReference refs[R]    (32 bytes each)
+offset H                   Tensor tensors[T]           (200 bytes each)
+offset H + 200T            uint64_t scalars[S]          (8 bytes each)
+offset H + 200T + 8S       CcuTaskBinding bindings[B]   (24 bytes each)
+offset H + 200T + 8S + 24B CallableReference refs[R]    (32 bytes each)
 ```
 
-Within each 168-byte tensor slot, bytes 165 and 166 encode the transfer and
-tag respectively. Byte 167 is reserved. The ordinary header implies
+Within each 200-byte tensor slot, bytes 197 and 198 encode the transfer and
+tag respectively. Byte 199 is reserved. The ordinary header implies
 `B = R = 0`. The extended header requires
 version 2 and at least one nonzero extension count. Each task can carry up
 to 4,096 references, subject to the space left in the 64 KiB request frame.
@@ -995,7 +995,7 @@ before execution.
 
 The same invocation direction governs dependencies, grant checks, Host
 snapshots and staged input and output copies. L2 materialization writes the
-execution transfer and tag into bytes 70 and 71 of each `ChipTensor`. A
+execution transfer and tag into bytes 94 and 95 of each `ChipTensor`. A
 declared callable signature checks the direction for agreement. When the
 signature is empty the invocation still specifies which values the callee
 needs and which it may change.

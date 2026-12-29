@@ -108,7 +108,8 @@ inline void deploy(const ChipTaskArgs &args, uint64_t home = 0) {
             throw std::invalid_argument("invalid C1 workspace");
         const auto x = activation(input);
         if (mixed && input.dtype == DataType::BFLOAT16) {
-            constexpr uint32_t size = 1024, stride = 1;
+            constexpr uint32_t size = 1024;
+            constexpr uint64_t stride = 1;
             input.copy(
                 simpler::hbg::make_tensor_strided(reinterpret_cast<void *>(x), &size, &stride, 1, DataType::UINT8)
             );

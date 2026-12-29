@@ -344,34 +344,36 @@ OverlapStatus reference_check_overlap(const ChipTensorMapEntry &entry, const sim
     if (entry.strides[entry.ndims - 1] != 1) return OverlapStatus::OTHER;
     for (uint32_t i = 1; i < entry.ndims; ++i)
         if (entry.strides[i - 1] % entry.strides[i] != 0) return OverlapStatus::OTHER;
-    uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
+    uint64_t ref_shapes[MAX_TENSOR_DIMS] = {};
     for (uint32_t i = 1; i < entry.ndims; ++i)
         ref_shapes[i] = entry.strides[i - 1] / entry.strides[i];
     const uint64_t elem_size = get_element_size(entry.dtype);
     if (elem_size == 0) return OverlapStatus::OTHER;
     const uint64_t numel_storage = input.buffer.size / elem_size;
     if (numel_storage % entry.strides[0] != 0) return OverlapStatus::OTHER;
-    ref_shapes[0] = static_cast<uint32_t>(numel_storage / entry.strides[0]);
-    uint32_t in_offsets[MAX_TENSOR_DIMS] = {};
-    uint32_t ent_offsets[MAX_TENSOR_DIMS] = {};
+    ref_shapes[0] = numel_storage / entry.strides[0];
+    uint64_t in_offsets[MAX_TENSOR_DIMS] = {};
+    uint64_t ent_offsets[MAX_TENSOR_DIMS] = {};
     uint64_t in_remain = input.start_offset;
     uint64_t ent_remain = entry.start_offset;
     for (uint32_t i = 0; i < entry.ndims; ++i) {
-        const uint32_t st = entry.strides[i];
-        in_offsets[i] = static_cast<uint32_t>(in_remain / st);
-        ent_offsets[i] = static_cast<uint32_t>(ent_remain / st);
+        const uint64_t st = entry.strides[i];
+        in_offsets[i] = in_remain / st;
+        ent_offsets[i] = ent_remain / st;
         in_remain %= st;
         ent_remain %= st;
     }
     if (in_remain != 0 || ent_remain != 0) return OverlapStatus::OTHER;
     for (uint32_t i = 0; i < entry.ndims; ++i) {
-        if (static_cast<uint64_t>(in_offsets[i]) + input.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
-        if (static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+        if (input.shapes[i] > ref_shapes[i] || in_offsets[i] > ref_shapes[i] - input.shapes[i])
+            return OverlapStatus::OTHER;
+        if (entry.shapes[i] > ref_shapes[i] || ent_offsets[i] > ref_shapes[i] - entry.shapes[i])
+            return OverlapStatus::OTHER;
     }
     bool contains = true;
     for (uint32_t i = 0; i < entry.ndims; ++i) {
-        Segment in_seg{in_offsets[i], static_cast<uint64_t>(in_offsets[i]) + input.shapes[i]};
-        Segment ent_seg{ent_offsets[i], static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i]};
+        Segment in_seg{in_offsets[i], in_offsets[i] + input.shapes[i]};
+        Segment ent_seg{ent_offsets[i], ent_offsets[i] + entry.shapes[i]};
         if (!in_seg.line_segment_intersection(ent_seg)) return OverlapStatus::NO_OVERLAP;
         if (!in_seg.contains(ent_seg)) contains = false;
     }
@@ -438,7 +440,7 @@ TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDep
     // Empty view (shape=[0,4], stride=[4,1], buffer.size=4) must report NO_OVERLAP.
     // Singleton dim with non-standard stride (shape=[1,4], stride=[8,1], buffer.size=4) must report OTHER.
     const uint32_t s_empty[] = {0, 4};
-    const uint32_t st_empty[] = {4, 1};
+    const uint64_t st_empty[] = {4, 1};
     auto t_empty = simpler::hbg::make_tensor_strided(
         reinterpret_cast<void *>(0x9000), s_empty, st_empty, 2, DataType::INT8, false, 0
     );
@@ -449,7 +451,7 @@ TEST(HbgTensorMapFastPath, ZeroDimAndLenOneNonStandardStrideMatchReferenceAndDep
     EXPECT_EQ(e_empty.check_overlap(t_empty), reference_check_overlap(e_empty, t_empty));
 
     const uint32_t s_len1[] = {1, 4};
-    const uint32_t st_len1[] = {8, 1};
+    const uint64_t st_len1[] = {8, 1};
     auto t_len1 = simpler::hbg::make_tensor_strided(
         reinterpret_cast<void *>(0xA000), s_len1, st_len1, 2, DataType::INT8, false, 0
     );

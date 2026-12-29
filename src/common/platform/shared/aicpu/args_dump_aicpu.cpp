@@ -821,9 +821,10 @@ begin_dump_record(int thread_idx, const ArgsDumpInfo &info, DumpArgReservation *
     if (bytes != 0) {
         uint64_t last_element = info.start_offset;
         for (uint32_t dimension = 0; dimension < info.ndims; ++dimension) {
-            const uint64_t extent = static_cast<uint64_t>(info.shapes[dimension] - 1) * info.strides[dimension];
-            if (last_element > UINT64_MAX - extent) return refuse();
-            last_element += extent;
+            const uint64_t count = static_cast<uint64_t>(info.shapes[dimension] - 1);
+            if (info.strides[dimension] == 0 || count > (UINT64_MAX - last_element) / info.strides[dimension])
+                return refuse();
+            last_element += count * info.strides[dimension];
         }
         if (last_element > (UINT64_MAX - element_bytes) / element_bytes ||
             info.buffer_addr > UINT64_MAX - (last_element + 1) * element_bytes)

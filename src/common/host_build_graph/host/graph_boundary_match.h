@@ -32,8 +32,8 @@
 //
 // The match path reads every parameter on every same-key submission, and a parameter's own
 // form is a 128-byte simpler::hbg::Tensor whose compared fields straddle both of its cache
-// lines. Here one parameter's comparison is one cache line, and a boundary is a contiguous
-// run of them carrying only what the comparison reads.
+// lines. Here the compared fields are packed into a compact record carrying only what the
+// comparison reads.
 //
 // Each field keeps the type it is compared against, so a comparison is a comparison rather
 // than a cast.
@@ -44,11 +44,11 @@
 struct GraphBoundaryTensorMatch {
     uint64_t buffer_size;
     uint64_t start_offset;
+    uint64_t strides[MAX_TENSOR_DIMS];
     uint32_t shapes[MAX_TENSOR_DIMS];
-    uint32_t strides[MAX_TENSOR_DIMS];
     // The lowest-numbered parameter sharing this one's buffer, itself when none earlier
     // does. A relation between parameters rather than a property of one, carried here so
-    // the arrangement check reads it from the same line as the offset it pairs with.
+    // the arrangement check reads it alongside the offset it pairs with.
     uint16_t alias_rep;
     uint8_t ndims;
     DataType dtype;
@@ -56,7 +56,7 @@ struct GraphBoundaryTensorMatch {
     bool is_contiguous;
     TensorArgType tag;
 };
-static_assert(sizeof(GraphBoundaryTensorMatch) == 64, "one parameter's comparison must stay one cache line");
+static_assert(sizeof(GraphBoundaryTensorMatch) == 88, "GraphBoundaryTensorMatch layout must stay compact");
 
 // Everything a later submission on one Graph key is checked against.
 //
@@ -228,8 +228,8 @@ inline bool graph_boundary_tensor_matches(
     // Compare adjacent axes in pairs. Never read the unused axis after an odd rank.
     uint32_t d = 0;
     for (; d + 1 < actual.ndims; d += 2) {
-        if (memcmp(actual.shapes + d, expected.shapes + d, 2 * sizeof(uint32_t)) != 0 ||
-            memcmp(actual.strides + d, expected.strides + d, 2 * sizeof(uint32_t)) != 0)
+        if (memcmp(actual.shapes + d, expected.shapes + d, 2 * sizeof(actual.shapes[0])) != 0 ||
+            memcmp(actual.strides + d, expected.strides + d, 2 * sizeof(actual.strides[0])) != 0)
             return false;
     }
     return d == actual.ndims || (actual.shapes[d] == expected.shapes[d] && actual.strides[d] == expected.strides[d]);

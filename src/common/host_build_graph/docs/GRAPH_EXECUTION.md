@@ -688,7 +688,7 @@ framing check requires the magic, a size that admits a `Graph`, a
 any section offset is read out of the image.
 
 All references are 32-bit offsets from the Graph image base. A tensor is stored as
-`TensorData`, the 96-byte base the 64-byte-aligned runtime `Tensor` derives from:
+`TensorData`, the 112-byte base the 64-byte-aligned runtime `Tensor` derives from:
 the image is built in a byte vector, which has nowhere to put an over-aligned
 element. The upload is therefore one contiguous copy with no raw Host pointers
 and no relocation pass.

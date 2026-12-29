@@ -90,7 +90,7 @@ Both types have a member called `buffer`, and they are not the same thing: on th
 wire it is the `BufferDescriptor` that says how to find the backing, on the device
 it is the resolved `addr` + `size`.
 
-| `Tensor` (168 B, wire) | rel | `ChipTensor` (72 B, L2 argument) |
+| `Tensor` (200 B, wire) | rel | `ChipTensor` (96 B, L2 argument) |
 | ---------------------- | --- | -------------------------------- |
 | `buffer.magic` | ⟂ | — |
 | `buffer.identity` (32 B) | ⟂ | — |
@@ -150,9 +150,9 @@ native NONE and H2D entries keep their own address and transfer. Canonical Buffe
 identity remains common for grants, aliasing and dependency tracking. Overlapping
 H2D/MAP arguments with a callable writer are rejected before preparation.
 
-A `Tensor` occupies 168 bytes, including the 88-byte `BufferDescriptor`.
-In a mailbox tensor slot, byte 165 carries `TensorTransfer`, byte 166 carries
-`TensorArgType`, and byte 167 is reserved. No mapping reference is stored in
+A `Tensor` occupies 200 bytes, including the 88-byte `BufferDescriptor`.
+In a mailbox tensor slot, byte 197 carries `TensorTransfer`, byte 198 carries
+`TensorArgType`, and byte 199 is reserved. No mapping reference is stored in
 a Tensor or transmitted on the wire. Mapping ownership stays in the consumer's
 registry. For a local A3 or A5 TMR L3 Worker, each consuming child establishes or reuses
 its mapping while preparing its MAP arguments, alongside native H2D handling.
@@ -296,8 +296,8 @@ argument registration does not transfer its ownership.
 
 [Direct MPI](direct-mpi/protocol.md#remotetensordesc) carries the tag and
 transfer in each remote descriptor's flags. The encoder rejects requests the
-selected endpoint cannot represent. The 72-byte `ChipTensor` uses byte 70 for
-the execution transfer and byte 71 for the invocation tag. Local endpoints
+selected endpoint cannot represent. The 96-byte `ChipTensor` uses byte 94 for
+the execution transfer and byte 95 for the invocation tag. Local endpoints
 must use the same build.
 
 **Dead on the device** (`Tensor`-only): `magic` discriminates untrusted bytes at
@@ -454,7 +454,7 @@ another descriptor over the same Buffer. For example, `x[r]` drops the leading
 axis and `x[r, :, 2:10]` also narrows the last one. Both preserve the source
 offset and strides when computing the new geometry. Indexing never maps or
 copies storage. Integer indices may be negative. Empty views, scalar results,
-new axes and strides outside the positive uint32 range are unsupported.
+new axes and strides outside the positive uint64 range are unsupported.
 
 ## Submitting a task
 

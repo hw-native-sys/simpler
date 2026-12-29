@@ -114,16 +114,18 @@ extern uint64_t g_insert_count;
  *   version, ndims, dtype, manual_dep, is_contiguous   — overlap fast path
  *   shapes[5]                                          — overlap comparison (line 1)
  *
- * Cache line 2 (64B, slow-path / non-contiguous overlap):
- *   prev_in_bucket / next_in_task / prev_in_task       — chain manipulation
- *   bucket_index                                       — bookkeeping
+ * Cache line 2 (64B, slow-path / non-contiguous overlap + bucket/task links):
  *   extent_elem_cache                                  — overlap byte range end
- *   strides[5]                                          — reserved for L2 overlap (PR-2)
+ *   strides[5]                                         — 64-bit element strides
+ *   prev_in_bucket / next_in_task                      — chain manipulation
+ *
+ * Cache line 3 (64B, task chain + bookkeeping):
+ *   prev_in_task / bucket_index                        — chain manipulation
  *
  * When both entry & probe are `is_contiguous && start_offset == 0`, the overlap
  * check derives `extent_elem = prod(shapes)` from cache line 1 alone.
  *
- * Entry size: 128B (2 cache lines), matches simpler::tmr::Tensor.
+ * Entry size: 192B (3 cache lines).
  */
 struct alignas(64) ChipTensorMapEntry {
     // === Cache line 1 (64B) — lookup hot path; mirrors simpler::tmr::Tensor line 1 from byte 16 ===
@@ -140,15 +142,16 @@ struct alignas(64) ChipTensorMapEntry {
     uint8_t __padding1__;              // 1B [43,44):  mirrors simpler::tmr::Tensor padding
     uint32_t shapes[MAX_TENSOR_DIMS];  // 20B [44,64): mirrors simpler::tmr::Tensor::shapes
 
-    // === Cache line 2 (64B) — chain manipulation + non-contiguous overlap data ===
-    ChipTensorMapEntry *prev_in_bucket;  // 8B [64, 72)
-    ChipTensorMapEntry *next_in_task;    // 8B [72, 80)
-    ChipTensorMapEntry *prev_in_task;    // 8B [80, 88)
-    int32_t bucket_index;                // 4B [88, 92): -1 when unlinked
-    uint32_t __padding2__;               // 4B [92, 96)
-    uint64_t extent_elem_cache;          // 8B [96,104): non-contiguous extent (mirrors simpler::tmr::Tensor)
-    uint32_t strides[MAX_TENSOR_DIMS];   // 20B [104,124): element strides, mirrors simpler::tmr::Tensor::strides
-    uint8_t __padding3__[4];             // 4B [124,128)
+    // === Cache line 2 (64B) — non-contiguous overlap data + bucket/task links ===
+    uint64_t extent_elem_cache;          // 8B [64, 72): non-contiguous extent (mirrors simpler::tmr::Tensor)
+    uint64_t strides[MAX_TENSOR_DIMS];   // 40B [72,112): element strides, mirrors simpler::tmr::Tensor::strides
+    ChipTensorMapEntry *prev_in_bucket;  // 8B [112,120)
+    ChipTensorMapEntry *next_in_task;    // 8B [120,128)
+
+    // === Cache line 3 (64B) — task chain + bookkeeping ===
+    ChipTensorMapEntry *prev_in_task;  // 8B [128,136)
+    int32_t bucket_index;              // 4B [136,140): -1 when unlinked
+    uint8_t __padding2__[52];          // 52B [140,192)
 
     /**
      * Copy overlap-relevant fields from a simpler::tmr::Tensor into this entry.
@@ -227,11 +230,11 @@ struct alignas(64) ChipTensorMapEntry {
         // multiple of strides[i] for the row-major reference-shape derivation
         // below to hold. This rejects slice-with-step (strides[d] != prev factor)
         // and any view chain that scrambles the axis order. (strides is
-        // uint32_t with the > 0 invariant enforced at construction, so no
+        // uint64_t with the > 0 invariant enforced at construction, so no
         // sign check needed.)
         if (strides[ndims - 1] != 1) return OverlapStatus::OTHER;
         for (uint32_t i = 1; i < ndims; i++) {
-            if (strides[i - 1] % strides[i] != 0) return OverlapStatus::OTHER;
+            if (strides[i] == 0 || strides[i - 1] % strides[i] != 0) return OverlapStatus::OTHER;
         }
 
         // Derive reference shape A from stride. By construction stride is
@@ -252,28 +255,28 @@ struct alignas(64) ChipTensorMapEntry {
         // shapes / stride further down) is unaffected. A larger-than-truth
         // ref_shapes[0] simply makes the bounds check more permissive — it
         // can never cause a false NO_OVERLAP nor a false COVERED.
-        uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
+        uint64_t ref_shapes[MAX_TENSOR_DIMS] = {};
         for (uint32_t i = 1; i < ndims; i++) {
             ref_shapes[i] = strides[i - 1] / strides[i];
         }
         const uint64_t elem_size = get_element_size(dtype);
         if (elem_size == 0) return OverlapStatus::OTHER;
         const uint64_t numel_storage = input.buffer.size / elem_size;
-        const uint32_t stride0 = strides[0];  // > 0 by simpler::tmr::Tensor invariant
-        if (numel_storage % stride0 != 0) return OverlapStatus::OTHER;
-        ref_shapes[0] = static_cast<uint32_t>(numel_storage / stride0);
+        const uint64_t stride0 = strides[0];  // > 0 by simpler::tmr::Tensor invariant
+        if (stride0 == 0 || numel_storage % stride0 != 0) return OverlapStatus::OTHER;
+        ref_shapes[0] = numel_storage / stride0;
 
         // Decompose start_offset into row-major multi-dim offsets. By the same
         // relation strides[i] = prod(ref_shapes[i+1..]) so dividing by strides[i]
         // (no inner loop) yields each axis offset directly.
-        uint32_t in_offsets[MAX_TENSOR_DIMS] = {};
-        uint32_t ent_offsets[MAX_TENSOR_DIMS] = {};
+        uint64_t in_offsets[MAX_TENSOR_DIMS] = {};
+        uint64_t ent_offsets[MAX_TENSOR_DIMS] = {};
         uint64_t in_remain = input.start_offset;
         uint64_t ent_remain = start_offset;
         for (uint32_t i = 0; i < ndims; i++) {
-            const uint32_t s = strides[i];
-            in_offsets[i] = static_cast<uint32_t>(in_remain / s);
-            ent_offsets[i] = static_cast<uint32_t>(ent_remain / s);
+            const uint64_t s = strides[i];
+            in_offsets[i] = in_remain / s;
+            ent_offsets[i] = ent_remain / s;
             in_remain %= s;
             ent_remain %= s;
         }
@@ -282,15 +285,16 @@ struct alignas(64) ChipTensorMapEntry {
         // Validate that each side fits within ref_shapes (defense in depth —
         // a well-formed view always satisfies this).
         for (uint32_t i = 0; i < ndims; i++) {
-            if (static_cast<uint64_t>(in_offsets[i]) + input.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
-            if (static_cast<uint64_t>(ent_offsets[i]) + shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+            if (input.shapes[i] > ref_shapes[i] || in_offsets[i] > ref_shapes[i] - input.shapes[i])
+                return OverlapStatus::OTHER;
+            if (shapes[i] > ref_shapes[i] || ent_offsets[i] > ref_shapes[i] - shapes[i]) return OverlapStatus::OTHER;
         }
 
         // -------- L2 core: per-dim line-segment intersection --------
         bool input_contains_entry = true;
         for (uint32_t i = 0; i < ndims; i++) {
-            Segment in_seg{in_offsets[i], static_cast<uint64_t>(in_offsets[i]) + input.shapes[i]};
-            Segment ent_seg{ent_offsets[i], static_cast<uint64_t>(ent_offsets[i]) + shapes[i]};
+            Segment in_seg{in_offsets[i], in_offsets[i] + input.shapes[i]};
+            Segment ent_seg{ent_offsets[i], ent_offsets[i] + shapes[i]};
             if (!in_seg.line_segment_intersection(ent_seg)) {
                 return OverlapStatus::NO_OVERLAP;
             }
@@ -302,7 +306,7 @@ struct alignas(64) ChipTensorMapEntry {
     }
 };
 
-static_assert(sizeof(ChipTensorMapEntry) == 128, "TensorMapEntry must be exactly 2 cache lines (128 bytes)");
+static_assert(sizeof(ChipTensorMapEntry) == 192, "TensorMapEntry must be exactly 3 cache lines (192 bytes)");
 static_assert(offsetof(ChipTensorMapEntry, buffer_addr) == offsetof(simpler::tmr::Tensor, buffer.addr));
 static_assert(offsetof(ChipTensorMapEntry, producer_task_id) == offsetof(simpler::tmr::Tensor, owner_task_id));
 static_assert(offsetof(ChipTensorMapEntry, start_offset) == offsetof(simpler::tmr::Tensor, start_offset));
@@ -313,7 +317,8 @@ static_assert(offsetof(ChipTensorMapEntry, manual_dep) == offsetof(simpler::tmr:
 static_assert(offsetof(ChipTensorMapEntry, is_contiguous) == offsetof(simpler::tmr::Tensor, is_contiguous));
 static_assert(offsetof(ChipTensorMapEntry, shapes) == offsetof(simpler::tmr::Tensor, shapes));
 static_assert(
-    offsetof(ChipTensorMapEntry, prev_in_bucket) == 64, "TensorMapEntry must be exactly 2 cache lines (128 bytes)"
+    offsetof(ChipTensorMapEntry, extent_elem_cache) == 64,
+    "TensorMapEntry overlap metadata must start at cache line 2 (offset 64)"
 );
 
 // =============================================================================

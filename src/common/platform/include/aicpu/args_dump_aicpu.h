@@ -472,7 +472,7 @@ inline void dump_args_for_task(
         uint64_t start = 0;
         for (int32_t d = static_cast<int32_t>(t.ndims) - 1; d >= 0 && d < PLATFORM_DUMP_MAX_DIMS; --d) {
             info.shapes[d] = t.shapes[d];
-            info.strides[d] = static_cast<int32_t>(s);
+            info.strides[d] = s;
             start += static_cast<uint64_t>(t.offsets[d]) * s;
             s *= t.raw_shapes[d];
         }

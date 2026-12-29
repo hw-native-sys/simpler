@@ -14,7 +14,7 @@ using namespace simpler::capture_test;
 int main(int argc, char **argv) {
     // Three private TMR heaps fit with metadata. A fourth heap plus
     // metadata exceeds the budget until the retained models are released.
-    CaptureFixture fixture(argc, argv, 3, workspace_budget / 4);
+    CaptureFixture fixture(argc, argv, 3, 52ULL << 20);
     if (fixture.tmr) {
         auto &model = fixture.models[0];
         check(fixture.prepare(model), "prepare-eager");

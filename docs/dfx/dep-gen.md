@@ -414,10 +414,10 @@ Each edge is `{pred, succ}` plus annotation. Fields:
 | `consumer_dtype` | string | not `explicit` | Element type the consumer reads as |
 | `consumer_shape` | uint32 array | not `explicit` | Per-dim element count of the consumer slice |
 | `consumer_start_offset` | uint64 (string) | not `explicit` | Element offset of the consumer slice into the buffer |
-| `consumer_strides` | uint32 array | not `explicit` | Per-dim stride (in elements) of the consumer slice; runtime invariant > 0 |
+| `consumer_strides` | uint64 array | not `explicit` | Per-dim stride (in elements) of the consumer slice; runtime invariant > 0 |
 | `producer_shape` | uint32 array | `source=tensormap` | Per-dim element count of the producer slice |
 | `producer_start_offset` | uint64 (string) | `source=tensormap` | Element offset of the producer slice |
-| `producer_strides` | uint32 array | `source=tensormap` | Per-dim stride of the producer slice; runtime invariant > 0 |
+| `producer_strides` | uint64 array | `source=tensormap` | Per-dim stride of the producer slice; runtime invariant > 0 |
 
 A single `(pred, succ)` pair can appear in `edges[]` multiple times if
 the producer drives the consumer through multiple slots, multiple

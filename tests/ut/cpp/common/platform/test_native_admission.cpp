@@ -978,7 +978,7 @@ TEST_F(NativeAdmissionTest, NeverStartedProofRefusesInvalidIncompleteAndUnacknow
 
 TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequestRecovers) {
     FixedBudgetProgramRunner runner;
-    constexpr uint64_t budget = 64 * 1024 * 1024;
+    constexpr uint64_t budget = 128 * 1024 * 1024;
     ASSERT_EQ(runner.install_workspace_with_budget(budget), 0);
     EXPECT_FALSE(runner.automatic_admission_enabled());
     runner.use_inout_argument();

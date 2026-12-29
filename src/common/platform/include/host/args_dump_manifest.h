@@ -102,7 +102,8 @@ inline void write_scalar_json_value(std::ostream &json, const DumpedArg &dt) {
     }
 }
 
-inline std::string dims_to_string(const uint32_t dims[], int ndims) {
+template <typename T>
+inline std::string dims_to_string(const T dims[], int ndims) {
     std::ostringstream ss;
     ss << "[";
     for (int d = 0; d < ndims; d++) {

@@ -40,12 +40,15 @@ simpler::hbg::Tensor global_tensor(
     }
     uint64_t elements = 1;
     for (uint32_t i = 0; i < ndims; ++i) {
-        // TensorData::strides stores per-dimension element strides in uint32_t.
-        if (!shape[i] || elements > UINT32_MAX / shape[i]) {
+        if (!shape[i] || elements > UINT64_MAX / shape[i]) {
             ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE GM tensor shape");
             return {};
         }
         elements *= shape[i];
+    }
+    if (elements > UINT64_MAX / width) {
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE GM tensor shape");
+        return {};
     }
     for (const auto &mapping : state.global_windows) {
         if (mapping.domain_id != domain_id || mapping.mapping_id) continue;
