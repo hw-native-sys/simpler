@@ -56,7 +56,7 @@ def _check_rounds(path, mode):
         waits = readers[first + 2]["arrival_waits"]
         payloads = [2048] if local else [1024, 2048]
         assert sorted(w["target"] for w in waits) == [(round_id + 1) * width for width in payloads]
-        assert len(readers[first + 2]["sync_waits"]) == int(local)
+        assert not readers[first + 2]["sync_waits"]
         writers = calendar["transfers"][first : first + 2]
         reverse = mode == Case.RIGHT_FIRST or (local and round_id == 1)
         if reverse:

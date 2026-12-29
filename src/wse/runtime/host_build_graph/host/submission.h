@@ -41,6 +41,7 @@ struct WseLaunchRecords {
     std::vector<WseStoragePlan> storage;
     std::vector<WseTensorNotify> notifications;
     std::vector<WseTensorWait> tensor_waits;
+    std::vector<WseReleaseUse> releases;
     std::vector<WseGroupDefinition> groups;
     std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;

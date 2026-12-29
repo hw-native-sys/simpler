@@ -29,8 +29,20 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     writer.add_output(y);
     writer.add_scalar(args.scalar<int32_t>(1));
     writer.add_scalar(mode);
-    const auto sender = rt_submit_wse_task(0, writer, {.placement = {{6}}}).task_id();
+    WseLaunchSpec launch{.placement = {{6}}};
+    if (mode == 11) launch.placement = {{6, {0, 1}}};
+    const auto sender = rt_submit_wse_task(0, writer, launch).task_id();
     if (rt_is_fatal()) return;
+    if (mode >= 9) {
+        // Both views have exactly the same reader, including in the
+        // failure cases where one writer under- or over-contributes.
+        CoreTaskArgs together;
+        together.add_input(x, y);
+        together.add_output(args.tensor(1).ref());
+        together.add_scalar(0, 0);
+        rt_submit_wse_task(3, together, {.placement = {{2}}});
+        return;
+    }
     if (mode == 7) {
         rt_submit_wse_task(0, writer, {.placement = {{6}}});
         return;

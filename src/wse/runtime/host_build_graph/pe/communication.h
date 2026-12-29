@@ -76,15 +76,17 @@ inline void validate_comm_row(
 struct ManagedDma {
     struct Ticket {
         DmaEvent event;
-        uint32_t task, segment;
+        uint32_t task, segment, reclaim_before;
     };
     DmaPort raw;
     Ticket tickets[PE_PER_CORE][DmaSlotsPerPe];
     uint32_t core;
     WseRun *run;
-    void issue(uint32_t pe, uint32_t task, const DmaTransfer &transfer);
-    void drain(uint32_t pe);
-    bool reap(uint32_t pe);
+    void issue(uint32_t pe, uint32_t task, const WseCommPlan &plan);
+    void reclaim_output(uint32_t writer);
+    void drain(uint32_t pe, uint32_t task = UINT32_MAX);
+    bool reap(uint32_t pe, uint32_t task = UINT32_MAX);
+    bool has_kernel_tickets(uint32_t pe);
     DmaPort kernel_port();
 };
 static_assert(std::is_trivially_copyable_v<CommArrival> && std::is_standard_layout_v<CommArrival>);

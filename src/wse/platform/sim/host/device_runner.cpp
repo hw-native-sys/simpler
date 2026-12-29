@@ -48,12 +48,15 @@ wse::SramRegion calendar_region(wse::SramRegion sync, uint32_t cores) {
 // its descriptor until drain finishes, including when another slot is bound.
 bool write_calendar(
     const std::filesystem::path &directory, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns,
-    const WseSyncWord *words, uint64_t word_count
+    const WseSyncWord *words, uint64_t word_count, const std::vector<uint32_t> &ready_checks
 ) {
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
     const auto *indices = reinterpret_cast<const uint32_t *>(base + descriptor.calendar_indices_offset);
     const auto *rows = reinterpret_cast<const wse::CalendarRow *>(base + descriptor.calendar_rows_offset);
     const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
+    std::vector<uint32_t> local_source(descriptor.graph.task_count);
+    for (size_t task = 0; task < local_source.size(); ++task)
+        local_source[task] = descriptor.serial_source_core(nodes[task]);
     std::vector<const WseSyncWord *> completions(descriptor.graph.task_count);
     for (uint64_t i = 0; i < word_count; ++i) {
         if (words[i].role == WseSyncRole::COMPLETION) completions[words[i].task] = &words[i];
@@ -65,7 +68,6 @@ bool write_calendar(
     );
     const auto *notifications = reinterpret_cast<const WseTensorNotify *>(base + descriptor.notify_offset);
     const auto *tensor_waits = reinterpret_cast<const WseTensorWait *>(base + descriptor.tensor_waits_offset);
-    const auto *tensor_end = tensor_waits + descriptor.tensor_wait_count;
     auto write_waits = [&](uint64_t task) {
         const auto &node = nodes[task];
         const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
@@ -74,7 +76,8 @@ bool write_calendar(
             out << (i ? "," : "") << waits[i];
         out << "]";
     };
-    out << "{\"pe_start_ns\":" << pe_start_ns << ",\"cores\":[";
+    out << "{\"pe_start_ns\":" << pe_start_ns
+        << ",\"tensor_wait_bytes\":" << descriptor.tensor_wait_count * sizeof(WseTensorWait) << ",\"cores\":[";
     for (uint32_t core = 0; core < descriptor.calendar_core_count; ++core) {
         out << (core ? ",[" : "[");
         for (uint32_t i = indices[core]; i < indices[core + 1]; ++i) {
@@ -88,11 +91,14 @@ bool write_calendar(
                 out << (rank ? "," : "") << block.thread_pes[rank];
             out << "],\"waits\":";
             write_waits(row.task);
+            out << ",\"ready_checks\":" << ready_checks[i];
             out << ",\"sync_waits\":[";
             const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
             bool first_sync = true;
             for (uint32_t j = 0; j < node.wait_count; ++j) {
-                if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY) continue;
+                if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY ||
+                    local_source[waits[j]] == core)
+                    continue;
                 if (!completions[waits[j]]) return false;
                 if (!first_sync) out << ',';
                 first_sync = false;
@@ -110,20 +116,15 @@ bool write_calendar(
                     << ",\"counter\":" << counters.address(producer.counter()) << ",\"target\":" << producer.target
                     << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
             }
-            const auto *first = std::lower_bound(
-                tensor_waits, tensor_end, row, [](const WseTensorWait &wait, const wse::CalendarRow &key) {
-                    return wait.consumer != key.task ? wait.consumer < key.task : wait.block < key.block;
-                }
-            );
-            for (auto *wait = first; wait != tensor_end && wait->consumer == row.task &&
-                                     (wait->block == row.block || wait->block == WseTensorWait::ALL_BLOCKS);
-                 ++wait) {
-                const auto &n = notifications[wait->notify_index];
-                out << (wait == first ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
+            bool first_tensor = true;
+            WseTensorWait::for_row(tensor_waits, descriptor.tensor_wait_count, row, [&](uint32_t index) {
+                const auto &n = notifications[index];
+                out << (first_tensor ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
                     << ",\"block\":" << n.block << ",\"slot\":" << n.slot << ",\"core\":" << n.counter.core
                     << ",\"counter_id\":" << n.counter.id << ",\"counter\":" << counters.address(n.counter)
-                    << ",\"target\":" << n.bytes << "}";
-            }
+                    << ",\"target\":" << notifications[n.leader].target << ",\"bytes\":" << n.bytes << "}";
+                first_tensor = false;
+            });
             out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
         }
         out << "]";
@@ -132,6 +133,46 @@ bool write_calendar(
     for (uint64_t task = 0; task < descriptor.graph.task_count; ++task) {
         if (task) out << ",";
         write_waits(task);
+    }
+    if (descriptor.release_count) {
+        const auto *uses = reinterpret_cast<const WseReleaseUse *>(base + descriptor.releases_offset);
+        uint64_t next_word = 0;
+        out << "],\"releases\":[";
+        for (uint64_t i = 0; i < descriptor.release_count;) {
+            const auto storage = uses[i].storage_id;
+            const auto task = uses[i].task;
+            auto end = i;
+            while (end < descriptor.release_count && uses[end].storage_id == storage && !uses[end].wait)
+                ++end;
+            if (task >= descriptor.graph.task_count || end == i) return false;
+            const auto &transfer = descriptor.communication(nodes[task]);
+            out << (i ? "," : "") << "{\"storage_id\":" << storage << ",\"word\":";
+            if (end - i == 1 && transfer.kind == WseCommKind::WRITE_WITH_NOTIFY) {
+                out << "{\"role\":\"arrival\",\"task\":" << task << ",\"core\":" << transfer.dst_core
+                    << ",\"counter_id\":" << transfer.counter_id
+                    << ",\"counter\":" << counters.address(transfer.counter()) << ",\"target\":" << transfer.target
+                    << "}";
+            } else {
+                const auto *word =
+                    wse_release_covers_task(uses + i, end - i, nodes[task]) ? completions[task] : nullptr;
+                if (!word) {
+                    while (next_word < word_count && words[next_word].role != WseSyncRole::RELEASE)
+                        ++next_word;
+                    if (next_word == word_count) return false;
+                    word = &words[next_word++];
+                }
+                wse::write_sync_word(out, *word);
+            }
+            for (const auto wait : {false, true}) {
+                out << (wait ? ",\"waiters\":[" : ",\"contributors\":[");
+                const auto first = i;
+                for (; i < descriptor.release_count && uses[i].storage_id == storage && uses[i].wait == wait; ++i)
+                    out << (i == first ? "" : ",") << "{\"task\":" << uses[i].task << ",\"block\":" << uses[i].block
+                        << "}";
+                out << "]";
+            }
+            out << "}";
+        }
     }
     if (descriptor.pool_count) {
         out << "],\"bindings\":[";
@@ -285,6 +326,7 @@ static void record_dispatch(const WseGraphDescriptor &graph, uint64_t start) {
 
 struct DeviceRunner::ActiveRun {
     std::vector<WseSyncWord> words;
+    std::vector<uint32_t> ready_checks;
     wse::DmaTrace dma_trace;
     SimThreadStartGate startup;
     WseRun *state{nullptr};
@@ -511,7 +553,12 @@ int DeviceRunner::prepare_execution(
     ports.reserve(dma_engines_.size());
     for (const auto &engine : dma_engines_)
         ports.push_back(engine->port());
-    const auto binding = layout.binding();
+    auto binding = layout.binding();
+    binding.defer_leaves = !config.output_prefix[0] && !config.enable_chip_swimlane;
+    if (config.output_prefix[0]) {
+        run->ready_checks.resize(descriptor->calendar_row_count);
+        binding.ready_checks = run->ready_checks.data();
+    }
     wse::BarrierTracePort trace_port{};
     const char *sync_capture = std::getenv("SIMPLER_WSE_CAPTURE_SYNC");
     if (sync_capture && std::string_view(sync_capture) == "1" && std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID")) {
@@ -697,7 +744,9 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         }
         const auto sync_word_count = active_run_->words.size();
         const auto *sync_words = active_run_->words.data();
-        if (!write_calendar(config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count))
+        if (!write_calendar(
+                config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count, active_run_->ready_checks
+            ))
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         std::ofstream trace(std::filesystem::path(config.output_prefix) / "wse_events.jsonl");
         const auto &identity = active.prepared->identity;
@@ -796,7 +845,10 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
             memory << (i ? "," : "") << "{\"storage_id\":" << v.id << ",\"core\":" << v.core
                    << ",\"address\":" << v.address << ",\"offset\":" << v.offset << ",\"bytes\":" << v.bytes
                    << ",\"reserved\":" << v.reserved << ",\"peak\":" << v.peak << ",\"first_task\":" << v.first_task
-                   << ",\"last_task\":" << v.last_task << ",\"version\":" << v.version << ",\"reused_from\":[";
+                   << ",\"last_task\":" << v.last_task << ",\"version\":" << v.version
+                   << ",\"landing\":" << (v.landing ? "true" : "false");
+            if (v.ring_slot != UINT32_MAX) memory << ",\"output_ring_slot\":" << v.ring_slot;
+            memory << ",\"reused_from\":[";
             bool first_alias = true;
             for (uint64_t j = 0; j < descriptor->storage_count; ++j) {
                 const auto &other = storage[j];

@@ -50,7 +50,7 @@ private:
         // One slot per ID. Only explicit transfer rounds can reuse an ID.
         std::vector<uint32_t> generations;
         WseCounterRef allocate();
-        uint32_t advance(WseCounterRef counter, uint32_t generation);
+        void advance(WseCounterRef counter, uint32_t generation);
     };
     struct Pool {
         uint64_t base, bytes;
@@ -61,15 +61,22 @@ private:
         uint32_t notify_index;
         uint32_t last_consumer{UINT32_MAX}, last_block{UINT32_MAX};
     };
+    struct Use {
+        uint32_t task, block;
+        bool write;
+    };
     struct Root {
         uint32_t core;
         uint64_t bytes;
         DepMode mode;
-        std::vector<int32_t> users;
+        std::vector<Use> users;
         // Non-overlapping byte intervals in address order, independent of submission order.
         std::vector<Delivery> deliveries;
         uint64_t address{};
+        uint64_t offset{};
         int32_t version{};
+        bool landing{};
+        uint32_t ring_slot{UINT32_MAX};
     };
     struct Access {
         uint64_t begin, end;
@@ -89,8 +96,15 @@ private:
     std::map<uint32_t, Pool> pools_;
     std::map<uint64_t, Root> roots_;
     std::map<uint64_t, std::vector<Access>> history_;
+    // Disjoint DMA landing runs by logical root, or by absolute address for fixed views.
+    std::map<uint64_t, std::map<uint64_t, uint64_t>> landing_runs_;
     std::vector<OrderCheck> order_checks_;
     std::vector<Access> untracked_;
+    void bind_counters(WseLaunchRecords &records, uint32_t tasks);
+    void handoff(uint64_t old, const Root &next, WseLaunchRecords &records) const;
+    void
+    plan_output_ring(const std::vector<uint64_t> &keys, WseLaunchRecords &records, uint64_t capacity, uint64_t &peak);
+    void plan_releases(const std::vector<uint64_t> &keys, WseLaunchRecords &records, uint64_t capacity, uint64_t &peak);
     SramView resolve(const simpler::hbg::Tensor &tensor) const;
     bool external_input(uint64_t start, uint64_t bytes, bool write) const;
     void track_delivery(Root &root, const Access &op, uint32_t slot, WseLaunchRecords &records);

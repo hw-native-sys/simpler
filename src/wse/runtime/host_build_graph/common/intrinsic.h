@@ -88,6 +88,8 @@ struct LocalContext {
     const uint64_t *output_counters{};
     int32_t core_id{-1};
     int32_t kernel_error{};
+    // Simulator validation for producers sharing a destination counter.
+    uint32_t *issued_bytes{};
 };
 
 static __aicore__ inline int32_t get_core_id(__gm__ int64_t *args) {
