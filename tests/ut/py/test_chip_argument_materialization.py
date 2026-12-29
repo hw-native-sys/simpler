@@ -8,18 +8,23 @@
 # -----------------------------------------------------------------------------------------------------------
 """Accepted local and mailbox arguments share one chip-POD conversion."""
 
+import copy
 import ctypes
+import struct
 
 import pytest
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
+    BackendKind,
     ImportContext,
+    ImportedBuffer,
     ImportRegistry,
     TensorTransfer,
     create_host_shared_buffer,
     mint_owner_instance_id,
     wrap_device_malloc,
+    wrap_fork_inherited,
 )
 from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.task_interface import (
@@ -33,7 +38,7 @@ from simpler.task_interface import (
     read_args_from_blob,
 )
 
-from tests.ut.py.test_worker._wire_blob import encode_blob
+from tests.ut.py.test_worker._wire_blob import encode_blob, encode_tensor
 
 
 @pytest.mark.parametrize("registered", [False, True], ids=["resolved", "registered"])
@@ -218,6 +223,112 @@ def test_resident_import_checks_current_descriptor_and_rebinds_after_release(mai
         registry.unregister(identity)
         assert bind(0x3000).tensor(1).data == 0x3004
         assert bind(0x3000).tensor(0).data == 0x1004
+    finally:
+        registry.close()
+
+
+def test_imported_buffer_shallow_copy_has_independent_binding_fields():
+    device = wrap_device_malloc(0x1000, 64, mint_owner_instance_id(), 1)
+    backing = ImportedBuffer(device.identity, 0x2000, 64)
+    clone = copy.copy(backing)
+    clone.base = device.base
+    clone.address_space = AddressSpace.DEVICE
+    clone.descriptor = device.to_descriptor()
+    assert (backing.base, backing.address_space, backing.descriptor) == (0x2000, AddressSpace.HOST, None)
+    assert clone.descriptor == device.to_descriptor()
+    clone.descriptor = None
+    assert clone.descriptor is None
+
+
+def test_first_import_checks_owner_even_after_reusing_an_adapter_decision():
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner, mailbox=True))
+    local = wrap_device_malloc(0x1000, 64, owner, 1)
+    foreign = wrap_device_malloc(0x2000, 64, mint_owner_instance_id(), 2)
+    try:
+        args = _member_args(False, local, foreign)
+        with pytest.raises(ValueError, match="unrelated"):
+            _materialize_chip_task_args(args, registry)
+        assert registry.require(local.identity).base == local.base
+    finally:
+        registry.close()
+
+
+def _member_args(group, *buffers, scalar=101):
+    """Select the same four-byte offset directly or via rank one's column stride."""
+    from _task_interface import _read_group_member  # noqa: PLC0415
+
+    if not group:
+        args = TaskArgs()
+        for buffer in buffers:
+            args.add_tensor(buffer.tensor((2,), DataType.FLOAT32, byte_offset=4))
+        args.add_scalar(scalar)
+        return args
+
+    frame = bytearray(struct.pack("<IIIIQ", 0x53504D44, 2, len(buffers), 1, 7))
+    for buffer in buffers:
+        frame.extend(struct.pack("<qqIBBH", 0, 4, 1, 255, TensorArgType.INPUT.value, 0))
+        frame.extend(encode_tensor(buffer.tensor((2,), DataType.FLOAT32)))
+    frame.extend(struct.pack("<IQQ", 2, 0, scalar))
+    args = _read_group_member(frame, 1, 2, 7)
+    frame[:] = bytes(len(frame))  # The mailbox can reuse the request before address resolution.
+    return args
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["task", "group"])
+def test_mailbox_binds_live_device_address_and_borrows_host_only_for_this_call(group):
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner, mailbox=True))
+    device = wrap_device_malloc(0x1000, 64, owner, 1)
+    host = wrap_fork_inherited(0x2000, 64, owner, 2, backend_kind=BackendKind.FORK_SHM)
+    moved = wrap_fork_inherited(0x3000, 64, owner, 2, backend_kind=BackendKind.FORK_SHM)
+    try:
+        first = _materialize_chip_task_args(_member_args(group, device, host, host), registry)
+        with pytest.raises(ValueError, match="different descriptor"):
+            _materialize_chip_task_args(_member_args(group, device, host, moved), registry)
+
+        args = _member_args(group, device, moved, scalar=102)
+        registry.require(device.identity).base = 0x4000
+        second = _materialize_chip_task_args(args, registry)
+        assert [first.tensor(i).data for i in range(3)] == [0x1004, 0x2004, 0x2004]
+        assert [second.tensor(i).data for i in range(2)] == [0x4004, 0x3004]
+        assert first.scalar(0) == 101 and second.scalar(0) == 102
+        assert second.transfer(1) == TensorTransfer.H2D
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["task", "group"])
+def test_mailbox_import_checks_borrowed_aliases_even_after_conversion_failure(group):
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner, mailbox=True))
+    invalid = wrap_device_malloc(0x1000, 64, owner, 1)
+    borrowed = wrap_fork_inherited(0x2000, 64, owner, 2, backend_kind=BackendKind.FORK_SHM)
+    fresh = wrap_device_malloc(0x3000, 64, owner, 3)
+    conflict = wrap_device_malloc(0x4000, 64, owner, 2)
+    try:
+        registry.materialize(invalid.to_descriptor()).base = 0
+        args = _member_args(group, invalid, borrowed, fresh, conflict)
+        with pytest.raises(ValueError, match="different descriptor"):
+            _materialize_chip_task_args(args, registry)
+        assert registry.require(fresh.identity).base == fresh.base
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("mailbox", [False, True], ids=["local", "no-fork"])
+def test_inherited_address_requires_a_fork_and_only_mailboxes_can_borrow(mailbox):
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, mailbox=mailbox, fork_inherited=not mailbox))
+    host = wrap_fork_inherited(0x2000, 64, owner, 1, backend_kind=BackendKind.FORK_SHM)
+    try:
+        args = _member_args(False, host)
+        if mailbox:
+            with pytest.raises(ValueError, match="fork-inherited VA"):
+                _materialize_chip_task_args(args, registry)
+        else:
+            _materialize_chip_task_args(args, registry)
+            assert registry.require(host.identity).base == host.base
     finally:
         registry.close()
 

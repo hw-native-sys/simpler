@@ -775,31 +775,34 @@ def _execute_subworker_task(function, args) -> bytes:
     writeback_size = 0
     for tensor, sidecar in zip(args.tensors, args.remote_desc):  # noqa: B905 -- count validated above
         desc = sidecar.desc
+        descriptor = tensor.buffer
         if (
             not sidecar.present
             or desc is None
             or desc.address_space != RemoteAddressSpace.HOST_INLINE
-            or tensor.buffer.address_space != AddressSpace.HOST
+            or descriptor.address_space != AddressSpace.HOST
         ):
             raise ValueError("MPI SubWorker requires inline Host tensor arguments")
         extent = _tensor_extent_bytes(tensor)
-        if tensor.buffer.nbytes != desc.nbytes or tensor.byte_offset + extent > desc.nbytes:
+        byte_offset = tensor.byte_offset
+        if descriptor.nbytes != desc.nbytes or byte_offset + extent > desc.nbytes:
             raise ValueError("MPI SubWorker tensor view exceeds its staged backing")
         start = desc.inline_payload_offset
+        address = base + start
         backing = ImportedBuffer(
-            tensor.buffer.identity,
-            base + start,
+            descriptor.identity,
+            address,
             desc.nbytes,
-            descriptor=tensor.buffer,
+            descriptor=descriptor,
             staged_view=arena_view[start : start + desc.nbytes],
         )
-        tag, _ = decode_tensor_argument(desc, tensor.buffer)
-        views.append(MappedArg(backing, tensor.byte_offset, tensor.shapes, tensor.strides, tensor.dtype, tag))
+        tag, _ = decode_tensor_argument(desc, descriptor)
+        views.append(MappedArg(backing, byte_offset, tensor.shapes, tensor.strides, tensor.dtype, tag))
         if desc.flags & HOST_INLINE_WRITEBACK:
             writeback_size += extent
             if writeback_size > MAX_INLINE_PAYLOAD_BYTES:
                 raise ValueError("MPI SubWorker Host tensor writeback exceeds the inline byte limit")
-            writebacks.append((backing.base + tensor.byte_offset, extent))
+            writebacks.append((address + byte_offset, extent))
 
     check_callback_result(function(MappedArgs(views, args.scalars)), "SubWorker callback")
     return b"".join(ctypes.string_at(address, size) for address, size in writebacks)

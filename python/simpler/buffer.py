@@ -36,6 +36,7 @@ from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import cache
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any, Literal, Protocol
 
@@ -50,6 +51,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     Tensor,
     TensorArgType,
     TensorTransfer,
+    _ImportBinding,
     _RegisteredImports,
     _StorageReceipt,
     read_args_from_blob,
@@ -1219,12 +1221,9 @@ def select_adapter(
         fork_inherited=context.fork_inherited,
         host_file_attached=_host_file_attached(desc, context),
     )
-    last_decision = None
-    for candidate in buffer_adapter_candidates(query):
-        decision = _BUFFER_ACCESS_SERVICE.evaluate_buffer_access(query, candidate)
-        if decision.supported:
-            return candidate.kind, candidate.profile
-        last_decision = decision
+    candidate, last_decision = _adapter_for_query(query)
+    if candidate is not None:
+        return candidate.kind, candidate.profile
     if last_decision is not None and last_decision.diagnostics is not None:
         raise _refuse(
             where, last_decision.diagnostics.reason_code, last_decision.reason or "Buffer access is unsupported"
@@ -1234,6 +1233,22 @@ def select_adapter(
         RegionAccessReasonCode.STATIC_UNSUPPORTED,
         f"no adapter candidate for backend {desc.backend_kind!r} ({desc.identity})",
     )
+
+
+@cache
+def _adapter_for_query(query: BufferAccessQuery):
+    """Reuse the default service's decision for a fixed endpoint relation.
+
+    Only enum and boolean facts enter this query. Owner and file checks still run for
+    every new import, and neither an address nor an allocation identity is retained.
+    """
+    last_decision = None
+    for candidate in buffer_adapter_candidates(query):
+        decision = _BUFFER_ACCESS_SERVICE.evaluate_buffer_access(query, candidate)
+        if decision.supported:
+            return candidate, decision
+        last_decision = decision
+    return None, last_decision
 
 
 def _refuse(where: str, code: RegionAccessReasonCode, message: str) -> ValueError:
@@ -1453,8 +1468,8 @@ class HostTensorView(contextlib.AbstractContextManager):
         self.release()
 
 
-@dataclass
-class ImportedBuffer:
+@dataclass(init=False)
+class ImportedBuffer(_ImportBinding):
     """A buffer materialized into the consumer's address space: identity -> local base.
 
     ``profile`` names the materialization mechanism and ``capabilities`` names the operations this
@@ -1464,21 +1479,45 @@ class ImportedBuffer:
     """
 
     identity: CanonicalIdentity
-    base: int
+    base: int = field()
     nbytes: int
-    address_space: AddressSpace = AddressSpace.HOST
-    shm: SharedMemory | SharedMemoryAttachment | None = None
-    # The descriptor this mapping was created from. Identity alone does not pin a backing: it says
-    # WHICH allocation, not how big it is or how to reach it, so a second descriptor carrying the
-    # same identity and a different nbytes / access / backend / body describes something the first
-    # mapping is not. Keeping it is what lets `materialize` detect that instead of silently handing
-    # back the earlier mapping.
-    descriptor: BufferDescriptor | None = None
-    profile: AdapterProfile | None = None
-    capabilities: frozenset[BufferCapability] = frozenset()
-    mapping_offset: int = 0
-    mapping_key: tuple[bytes, int, int] | None = None
-    staged_view: memoryview | None = None
+    address_space: AddressSpace = field()
+    shm: SharedMemory | SharedMemoryAttachment | None
+    # Identity does not include the extent, grant, or backend body. Keep the original
+    # descriptor alongside the address to detect a conflicting re-import.
+    descriptor: BufferDescriptor | None = field()
+    profile: AdapterProfile | None
+    capabilities: frozenset[BufferCapability]
+    mapping_offset: int
+    mapping_key: tuple[bytes, int, int] | None
+    staged_view: memoryview | None
+
+    def __init__(  # noqa: PLR0913 -- preserve the public dataclass constructor
+        self,
+        identity: CanonicalIdentity,
+        base: int,
+        nbytes: int,
+        address_space: AddressSpace = AddressSpace.HOST,
+        shm: SharedMemory | SharedMemoryAttachment | None = None,
+        descriptor: BufferDescriptor | None = None,
+        profile: AdapterProfile | None = None,
+        capabilities: frozenset[BufferCapability] = frozenset(),
+        mapping_offset: int = 0,
+        mapping_key: tuple[bytes, int, int] | None = None,
+        staged_view: memoryview | None = None,
+    ) -> None:
+        _ImportBinding.__init__(self, base, address_space, descriptor)
+        self.identity = identity
+        self.nbytes = nbytes
+        self.shm = shm
+        self.profile = profile
+        self.capabilities = capabilities
+        self.mapping_offset = mapping_offset
+        self.mapping_key = mapping_key
+        self.staged_view = staged_view
+
+    def __copy__(self) -> ImportedBuffer:
+        return replace(self)
 
     def _host_view(self, byte_offset: int = 0) -> memoryview:
         """Export the granted bytes of a materialized Host mapping at a view offset."""
@@ -1624,7 +1663,7 @@ class _MailboxImportScope:
 
     def __init__(self):
         self._mutex = threading.Lock()
-        self.loans: dict[CanonicalIdentity, ImportedBuffer] = {}
+        self.loans = _RegisteredImports()
 
     def __enter__(self):
         self._mutex.acquire()
@@ -1659,6 +1698,15 @@ class ImportRegistry:
         self._lock = scope if scope is not None else threading.Lock()
         self._loans = scope.loans if scope is not None else None
         self._context = context
+        # FORK_SHM has the same access query for every Host descriptor on this endpoint.
+        # Share the task's loan table with native binding only for the inherited VA adapter.
+        self._fork_loans = None
+        if scope is not None:
+            adapter, _ = _adapter_for_query(
+                BufferAccessQuery(BackendKind.FORK_SHM, HOST_CPU, same_node=True, fork_inherited=context.fork_inherited)
+            )
+            if adapter is not None and adapter.profile is AdapterProfile.FORK_INHERITED_VA:
+                self._fork_loans = scope.loans
         self._heap_files: dict[tuple[bytes, int, int], SharedMemoryAttachment] = {}
         self.host_mappings: HostMappingRegistry | None = None
         self._shared_backings: dict[tuple[bytes, int, int], SharedMemoryAttachment] = {}
@@ -1803,7 +1851,7 @@ class ImportRegistry:
     def _materialize_chip_args(self, args, *, wse=False):
         with self._lock:
             return self._by_identity.materialize(
-                args, self.host_mappings is not None, self._resolve_argument_locked, wse
+                args, self.host_mappings is not None, self._resolve_argument_locked, wse, self._fork_loans
             )
 
     def mapped_args_from_blob(self, blob_ptr: int, capacity: int) -> MappedArgs:
