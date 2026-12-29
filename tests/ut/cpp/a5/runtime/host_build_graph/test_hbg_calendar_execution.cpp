@@ -1014,13 +1014,35 @@ TEST_F(CalendarUrmaPollTest, IdleFailurePreservesRecoveryAndDoesNotCredit) {
 TEST_F(CalendarUrmaPollTest, IdleObserverLeavesSharedAndMultipleConditionsForFollowers) {
     UrmaPollCache idle;
     extra.may_defer = CALENDAR_MAY_DEFER;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
     register_urma(4, false, false, &idle);
-    EXPECT_FALSE(idle.valid());
+    ASSERT_FALSE(idle.valid());
+    ASSERT_EQ(counter.calendar_defer_head, 1U);
+    EXPECT_EQ(registrations[0].pending_mask, 1U);
     EXPECT_EQ(registrations[0].calendar_defer_owner, 0U);
+
     extra.may_defer |= CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.sq_head[5] = queues.sq[5].submittedWqeCount = 1;
     register_urma(5, true, false, &idle);
-    EXPECT_FALSE(idle.valid());
+    ASSERT_FALSE(idle.valid());
+    ASSERT_EQ(counter.calendar_defer_head, 2U);
+    EXPECT_EQ(registrations[1].pending_mask, 3U);
     EXPECT_EQ(registrations[1].calendar_defer_owner, 0U);
+
+    uint64_t cursor = 0;
+    queues.set_cqe(5, 0, true);
+    ASSERT_TRUE(percounter_calendar_service_defer(follower, 0, &cursor));
+    EXPECT_EQ(registrations[1].pending_mask, 2U);
+    EXPECT_EQ(done, defer_bit);
+
+    queues.set_cqe(4, 0, true);
+    ASSERT_TRUE(percounter_calendar_service_defer(follower, 0, &cursor));
+    EXPECT_EQ(done, defer_bit | 1U);
+
+    signal = 1;
+    ASSERT_TRUE(percounter_calendar_service_defer(follower, 0, &cursor));
+    EXPECT_EQ(registrations[1].pending_mask, 0U);
+    EXPECT_EQ(done, defer_bit | 2U);
 }
 
 TEST_F(CalendarUrmaPollTest, IdleIssuerRetiresWrappedTargetsExactlyOnce) {
