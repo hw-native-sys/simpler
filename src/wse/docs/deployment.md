@@ -100,15 +100,31 @@ The counter and mutex are Host bookkeeping, not Device state or sync SRAM.
 A single-thread call needs no PE reports. See
 [phase barriers and exit tracking](core-scheduling-validation.md#phase-barriers-and-exit-tracking).
 
-`calendar.json` reports the runtime sync words in allocation order. Each
-word has a byte offset relative to chip sync SRAM, a width, an initial value
-and a completion threshold. A single-Block leaf uses zero sync words.
-Each Core row lists its bound `sync_waits`. A kernel Task with ordinary
-successors or multiple Blocks has one completion word. Each Block contributes
-once, including a predicate skip. On the last contribution the executor
-records `TASK_DONE`, then publishes the target (initial value plus Block
-count, modulo 2³²) with release ordering. An ordinary successor must observe
-that target with acquire ordering before dispatch.
+In `calendar.json`, `waits` preserves all logical Task dependencies.
+Each row's `sync_waits` lists the completion words it actually checks.
+A later row on the same Core observes a local producer's retirement
+through row order. Remote consumers and rowless controls retain their
+waits. A managed push can outlive its issuing row, so its successors
+still check the destination arrival.
+
+A local Task reports completion on its last calendar row, even when
+Block IDs run out of order. If a completion word is needed, that row
+publishes one store. For a distributed Task with a completion word,
+each Block contributes once. The final contributor records `TASK_DONE`
+before publishing the target with release ordering. Waiters observe the
+target with acquire ordering. Skipped Blocks follow the same protocol.
+Group and synchronized launches retain their completion words.
+
+A distributed leaf with no completion consumer needs no chip sync word.
+For captures and observers WSEsim counts its Blocks on the Host to record
+the exact `TASK_DONE` event. Otherwise it credits these Tasks together
+at the Core rendezvous. A live status query checks the unretired rows.
+
+Each Core joins the rendezvous once it has retired its rows, resolved
+its control nodes and observed all incoming transfers. This includes
+Cores that only receive data. The last arrival checks the Task total.
+The simulator reports `RUN_DONE` after every Core and PE has retired.
+Cancellation wakes both dependency and end-of-run waiters.
 
 DMA has separate completion points:
 

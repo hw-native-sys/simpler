@@ -31,17 +31,26 @@ struct TaskRecord {
     SchedulerDispatchPredicate predicate;
     WseKernelMode mode;
 };
+// Only one row retires a local Task. Distributed leaves need exact
+// per-Block accounting only when the simulator is capturing events.
+enum class Retirement : uint8_t { NONE, COMPLETE, TRACE, DEFER };
 struct Work {
     TaskRecord *task;
     uint32_t block, thread_num;
-    uint32_t group_count;
+    uint16_t group_count;
+    bool guard_dma : 1;
+    bool reclaim_output : 1;
+    bool shared_notify : 1;
+    Retirement retirement : 2;
     // A rank is a local lane index. Pack the four ranks to retain the 72-byte calendar row.
     static constexpr uint8_t INACTIVE_PE = UINT8_MAX;
     uint8_t pe_rank[PE_PER_CORE];
-    const SyncCondition *tensor_waits;
-    uint32_t tensor_wait_count;
+    // Input waits followed by storage release contributions at retirement.
+    const SyncCondition *conditions;
+    uint32_t wait_count;
     uint32_t tick, output_mask;
     bool started, execute, has_notify;
+    uint8_t release_count;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset;
     // Kernel scalars followed by an optional counter table, or a Communication record.

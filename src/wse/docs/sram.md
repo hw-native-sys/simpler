@@ -244,8 +244,12 @@ dispatch separately. Missing expected observations fail coverage.
 
 An unrolled repeat into the same destination slice may set
 `WseCommSpec::previous_round` to the previous transfer's `task_id()`.
-This continues the counter and waits for prior readers. All other remote
-transfers receive separate counters. Use an ordinary tracked view for each
+This continues the counter and waits for prior readers. Independent remote
+transfers use separate counters and disjoint destination runs. The Host
+checks the actual rows of pitched copies, including fixed application
+destinations. Even a one-byte intersection requires a different layout.
+To write another round into a slot, keep the original slice and geometry
+and name its previous transfer. Use an ordinary tracked view for each
 managed endpoint. Private DMA uses separate counters. A kernel must release its DMA
 tickets before managed DMA uses the same PE and finish producing its data
 before the kernel returns. A kernel's first DMA submission or
@@ -304,10 +308,15 @@ Counters are released with the submission's pool.
 ### Data-driven kernel outputs
 
 Use `DepMode::DATA_DRIVEN` for a managed SRAM Tensor written through DMA
-by one or more InCore kernels. The Host binds one destination Core
-counter ID to each producing output view. Before dispatch,
-the runtime waits for every output view that intersects the bytes read.
-Reading a subset of a single output still waits for that entire output.
+by one or more InCore kernels. Before dispatch, the runtime waits for
+every output view that intersects the bytes read. A partial read of one
+view still waits for that entire view.
+
+After all readers are known, the Host assigns IDs in submission order.
+Output views can share a counter when they land on the same Core, have
+the same nonempty set of consuming Task and Block pairs, and their total
+fits in 32 bits. Each managed transfer keeps its own counter across
+its explicit rounds. Sharing a counter leaves the payload slots disjoint.
 
 ```cpp
 // Host. Bind the pools once before submitting tasks.
@@ -345,8 +354,9 @@ The usual DMA endpoint and per-PE ticket limits apply.
 Different tasks can write disjoint contiguous views of the same Tensor.
 For example, two writers can each produce 512 bytes of `x` using
 `add_output(left)` and `add_output(right)`. A task with `add_input(x)`
-waits for both 512-byte counters. A task with `add_input(right)` waits
-only for the right counter. The Host rejects overlapping outputs and
+can wait on one 1024-byte threshold. Adding a second reader with
+`add_input(right)` splits the counters. The second reader can then start
+as soon as the right 512 bytes arrive. The Host rejects overlapping outputs and
 reads with uncovered bytes. It never substitutes writer completion for
 a missing notification.
 
@@ -361,9 +371,10 @@ all Blocks the same set of input waits. An explicit task dependency or
 an ordinary input still gates the entire task.
 
 For a launch with explicit Groups, the Host orders the required writer rows
-before the first Block of the launch. In graphs with Tensor waits, a Group
-round can span several Tasks. The Host matches the nth placement of each
-local member and schedules external prerequisites ahead of the participants.
+before the first Block of the launch. A Group round can span several Tasks.
+When the graph has Tensor waits or storage releases, the Host matches the
+nth placement of each local member and schedules external prerequisites
+ahead of the participants.
 A Task waiting for a member's completion is scheduled after all local
 participants in that round so it cannot block a peer at the head of a
 Core queue. A Tensor reader can still consume data published before the
@@ -373,18 +384,116 @@ do not require a synchronized start.
 Each output view has one producing Block. Its final writes must cover
 each byte of the view exactly once. Use the helper for every such write
 and exclude intermediate operations. A total byte count
-alone cannot detect a repeated range hiding a hole. WSEsim rejects an
-incorrect count when the writer retires. Use a separate logical Tensor
+alone cannot detect a repeated range hiding a hole. For shared counters,
+WSEsim checks the submitted bytes per output argument across all PEs.
+It rejects excess bytes before issue and checks for missing bytes and
+outstanding DMA tickets at Block exit. Use a separate logical Tensor
 for another round. Each submission initializes its own counters.
 
 With the default `DepMode::AUTO`, the same helper submits an ordinary DMA
 and readers wait for writer completion. In either mode explicit controls
 and other ordinary dependencies still apply. The Calendar orders the
 writer before readers. A blocked Core cannot skip to a later row. An early
-arrival permits reads only. Buffer and Group reuse still require completion.
+arrival permits reads of the delivered range. The writer may still be
+using other operands. Group reuse still requires completion.
 
-The Block rows under `cores` in `calendar.json` report `tensor_waits` separately from task
-completion waits and managed communication arrivals. The
+#### Landing slots and reusable storage
+
+Each Core reserves disjoint landing slots for the lifetime of this graph.
+The Host pins the entire root of each `DATA_DRIVEN` Tensor, each managed
+cross-Core push destination and each `AUTO` Tensor written by a kernel on
+another Core. Several disjoint output views may share their own root.
+Neither another root nor a temporary can occupy its bytes. For example,
+two 512 B landing slots on one Core start at offsets 0 and 1024. With
+two 4 B counters the pool needs 1544 B. A 640 B pool fails preparation
+even if a Task dependency orders the two writers.
+
+The Host first packs ordinary storage using Task completion dependencies.
+It can then reserve a per-Core output ring for local single-Block kernel
+outputs that each feed exactly one managed cross-Core send and have no
+other users. The Host assigns aligned slot offsets in submission order.
+No allocation runs on the Device. The ring has enough slots to cover all
+simultaneously live outputs and uses two slots for overlap when the budget
+permits. Ring space cannot increase the original peak or exceed the pool.
+If multiple Tasks bind the same Group declaration, each Core whose Task
+layout fits keeps that layout. A wrap could otherwise make a barrier
+member wait for a send that depends on its peer leaving the barrier.
+When a ring is needed to fit the pool, its handoffs participate in Group
+ordering even if the graph has no Tensor waits.
+
+The source PE issues the transfer and can run the next computation in
+a different slot. Before the next writer wraps to a busy slot it waits
+for delivery and the Core reclaims that send's outstanding source tickets.
+The receiver can consume its own landing slot independently. Kernels
+that issue their own DMA still consume their tickets. In `wse_sram.json`,
+`output_ring_slot` identifies an output position on its Core.
+
+In a graph with Tensor input waits, a Core that still exceeds its pool
+budget gets a second plan. The Host visits
+allocations in order of first use and reuses the smallest available
+whole slot that fits. The previous allocation's last Task must precede the
+new allocation's first Task in submission order. Both plans preserve landing
+slots. If neither fits, preparation fails before kernel execution.
+
+Ready counts incoming bytes for one or more output views. Release protects a working
+slot until every Block using its old allocation has finished its accesses.
+For example, a Block can publish B before it finishes reading A. Waiting
+for B permits reading B. Overwriting A also requires A's Release.
+
+The Host removes requirements covered by existing dependencies. Task
+completion covers every Block of the predecessor. Once the calendar is
+fixed, each Core retires its rows in sequence. A Ready wait carries the
+completed prefix before its exact producer Block, including through
+multiple relays. It never proves that the producer itself has exited.
+Ticks on different Cores do not establish execution order. An asynchronous
+push can outlive its issuing row.
+
+For a replacement writer with no outstanding users the executor adds no
+wait. Remaining writers share the union of the outstanding requirements.
+
+1. If only one managed push remains, use its existing destination arrival
+   as credit. Its latch requires both Block exit and delivery. Kernel
+   `write_with_notify` can publish earlier and cannot supply that credit.
+2. If the remaining Blocks cover exactly one compute Task, use its
+   completion word when present. For a distributed Task or a Task with
+   a completion successor, the handoff can allocate that word even if
+   row order covers all existing waits. A subset cannot use this path.
+3. Otherwise allocate one 32-bit word in chip calendar sync SRAM. Each
+   remaining Block contributes once across all its views. Shared arguments
+   still represent distinct executing Blocks.
+
+DMA retirement checks remain active even when all extra signals are
+eliminated. A kernel must consume its DMA tickets before returning. A
+compute-only Block can retire with an unrelated managed transfer pending on
+its PE. Outside the output ring a managed transfer using an old slot
+waits for its own DMA before retirement. Kernel DMA submission and
+collective preflight still require
+exclusive ownership of the PE's tickets.
+
+The Host orders the contributing rows before the writers through a join
+that occupies no Core row. Group and synchronized launches retain their
+admission constraints. A cycle prevents launch. No extra Task completion
+edge or operator-side release call is required. Release waits can reduce
+overlap under memory pressure. A kernel must not hold a reused buffer while
+waiting privately for the next writer of the same slot.
+
+The [storage tests](../../../tests/st/wse/host_build_graph/write_notify/test_sram_lifetime.py)
+cover shared views, gated readers, repeated reuse, DMA completion and a
+fitting Task layout. For each remaining handoff, `calendar.json` reports
+the old `storage_id`, `contributors`, `waiters` and the word in `releases`.
+The `arrival` role identifies the transfer, destination counter and byte
+target. Match `completion` and `release` word offsets against `calendar_sync`
+operations in the swimlane. Fully covered handoffs have no entry.
+In `wse_sram.json`, each intermediate reports `landing` and `reused_from`.
+A landing slot always has an empty reuse list.
+
+The descriptor stores consecutive output indices as ranges. Blocks of a
+Task with identical ordered input lists share one list. In `calendar.json`,
+`tensor_wait_bytes` reports the packed table size. Each row's `tensor_waits`
+retains the original order, per-view `bytes` and physical counter `target`.
+Only the first use of each counter per Core checks its arrival. The
+`ready_checks` field counts these conditions, excluding retries, completion
+and storage waits. The
 [notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
 covers independent writers of two halves, whole and partial reads, and
 a producer with both ordinary and data-driven outputs.
@@ -676,8 +785,8 @@ remain independent. Task records reference predecessor completion signals.
 
 The 72-byte Block row references its data-driven conditions in the Core's
 `dependencies` section. Within one Task and Core, Blocks with the same
-set of notifications share a read-only condition array even when their
-input order or output views differ. Only the lookup key is sorted. The
+set of notifications, release waits and release contributions share a
+read-only condition array even when their input order or output views differ. Only the lookup key is sorted. The
 first Block determines the runtime check order, and each calendar row retains
 its original input order. Each distinct set costs 16 bytes per condition in
 64-bit WSEsim. These arrays count against the Runtime reserve.

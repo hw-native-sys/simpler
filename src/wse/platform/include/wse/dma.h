@@ -54,7 +54,29 @@ write_with_notify(const int64_t *args, const Tensor &output, uint64_t src, uint6
         bytes > extent - dst_offset)
         throw std::out_of_range("WSE write_with_notify exceeds a contiguous output");
     const uint64_t counter = local->output_counters ? local->output_counters[slot] : 0;
-    return dma_submit(args, {dst + dst_offset, src, 1, bytes, 0, 0, counter});
+    const DmaTransfer transfer{dst + dst_offset, src, 1, bytes, 0, 0, counter};
+    if (!counter || !local->issued_bytes) return dma_submit(args, transfer);
+
+    // A shared threshold must never let one view cover another's missing bytes.
+    auto *issued = local->issued_bytes + slot;
+    const auto limit = extent - bytes;
+    if (local->thread_num == 1) {
+        if (*issued > limit) throw std::out_of_range("WSE output notification exceeds its view");
+        auto event = dma_submit(args, transfer);
+        *issued += bytes;
+        return event;
+    }
+    // Multiple PEs must reserve before issuing. A rejected DMA can be retried.
+    auto prior = __atomic_load_n(issued, __ATOMIC_RELAXED);
+    do {
+        if (prior > limit) throw std::out_of_range("WSE output notification exceeds its view");
+    } while (!__atomic_compare_exchange_n(issued, &prior, prior + bytes, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    try {
+        return dma_submit(args, transfer);
+    } catch (...) {
+        __atomic_fetch_sub(issued, bytes, __ATOMIC_RELAXED);
+        throw;
+    }
 }
 
 inline bool dma_test(const int64_t *args, DmaEvent event) {

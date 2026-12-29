@@ -49,6 +49,7 @@
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "native_graph_plan.h"
 #include "calendar_plan.h"
+#include "release_order.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/scheduler_types.h"
 #include "host_build_graph/host/host_tensor_access.h"
@@ -500,7 +501,7 @@ bool allocate_group_slots(
     std::array<bool, WSE_GROUP_COUNT> reserved{};
     std::vector<bool> shared(plans.size());
     for (auto index : order) {
-        if (!records.tensor_waits.empty() && users[index].size() > 1)
+        if (users[index].size() > 1 && (!records.tensor_waits.empty() || !records.releases.empty()))
             collect_group_uses(records.device_id, definitions[index], users[index], launches, uses);
         const auto &members = definitions[index].members;
         shared[index] = std::any_of(members.begin(), members.end(), [&](const auto &member) {
@@ -567,6 +568,32 @@ bool allocate_group_slots(
     return true;
 }
 
+// The planner still sees each Block's own dependencies. Share a list
+// only after placement, so compression cannot change the calendar.
+std::vector<WseTensorWait>
+pack_tensor_waits(const std::vector<WseTensorWait> &waits, const std::vector<wse::CalendarTask> &tasks) {
+    std::vector<WseTensorWait> packed;
+    for (auto first = waits.begin(); first != waits.end();) {
+        auto end = first;
+        while (end != waits.end() && end->consumer == first->consumer)
+            ++end;
+        const auto blocks = tasks[first->consumer].block_cores.size();
+        const size_t entries = end - first;
+        bool common = blocks > 1 && entries % blocks == 0;
+        const size_t width = common ? entries / blocks : entries;
+        for (size_t i = 0; common && i < entries; ++i) {
+            const auto &a = first[i], &b = first[i % width];
+            common = a.block == i / width && a.notify_index == b.notify_index && a.count == b.count;
+        }
+        if (common) {
+            for (size_t i = 0; i < width; ++i)
+                packed.push_back({first->consumer, WseTensorWait::ALL_BLOCKS, first[i].notify_index, first[i].count});
+        } else packed.insert(packed.end(), first, end);
+        first = end;
+    }
+    return packed;
+}
+
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const sm_layout::SegmentOffsets &device_segments, NativeGraphHostPlan &native_plan,
@@ -611,8 +638,8 @@ bool create_scheduler_state(
     };
     const auto &notifications = launch_records.notifications;
     const auto &tensor_waits = launch_records.tensor_waits;
+    auto releases = launch_records.releases;
     const auto notify_offset = reserve(notifications.size() * sizeof(WseTensorNotify), alignof(WseTensorNotify));
-    const auto tensor_waits_offset = reserve(tensor_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
     const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
     const auto storage_offset =
         reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
@@ -712,6 +739,7 @@ bool create_scheduler_state(
         if (launches[ref] && launches[ref]->comm.kind != WseCommKind::NONE) {
             if (communications.size() == UINT32_MAX) return false;
             communications.push_back(launches[ref]->comm);
+            tasks[ref].async_push = launches[ref]->comm.kind == WseCommKind::WRITE_WITH_NOTIFY;
             plan.comm_index = static_cast<uint32_t>(communications.size());
         } else if (scheduled) {
             SchedulerTaskShape shape{};
@@ -813,11 +841,15 @@ bool create_scheduler_state(
     wse::CalendarGroupUses uses;
     if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records, group_plans, uses)) return false;
     wse::CoreCalendar calendar;
-    if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits, uses) ||
+    if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits, uses, releases) ||
         !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
         LOG_ERROR("WSE failed to plan the Core calendar");
         return false;
     }
+    const auto packed_waits = pack_tensor_waits(tensor_waits, tasks);
+    wse::prune_chain_releases(tasks, calendar, notifications, packed_waits, releases);
+    const auto tensor_waits_offset = reserve(packed_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
+    const auto releases_offset = reserve(releases.size() * sizeof(WseReleaseUse), alignof(WseReleaseUse));
     const auto peers_offset =
         reserve(collective_peers.size() * sizeof(wse::CollectiveMember), alignof(wse::CollectiveMember));
     const auto comm_offset = reserve(communications.size() * sizeof(WseCommPlan), alignof(WseCommPlan));
@@ -875,8 +907,11 @@ bool create_scheduler_state(
     descriptor->notify_count = notifications.size();
     copy_table(notify_offset, notifications);
     descriptor->tensor_waits_offset = tensor_waits_offset;
-    descriptor->tensor_wait_count = tensor_waits.size();
-    copy_table(tensor_waits_offset, tensor_waits);
+    descriptor->tensor_wait_count = packed_waits.size();
+    copy_table(tensor_waits_offset, packed_waits);
+    descriptor->releases_offset = releases_offset;
+    descriptor->release_count = releases.size();
+    copy_table(releases_offset, releases);
     descriptor->pool_offset = pool_offset;
     descriptor->pool_count = launch_records.pools.size();
     copy_table(pool_offset, launch_records.pools);

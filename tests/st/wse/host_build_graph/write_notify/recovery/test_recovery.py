@@ -28,7 +28,7 @@ pytestmark = [
 ]
 
 # WseEventKind values in wse_events.jsonl.
-THREAD_BEGIN, THREAD_END, ROW_RETIRED, COMM_SUBMITTED, COMM_ARRIVED = 16, 17, 28, 29, 30
+TASK_DONE, THREAD_BEGIN, THREAD_END, ROW_RETIRED, COMM_SUBMITTED, COMM_ARRIVED = 6, 16, 17, 28, 29, 30
 
 
 def _program(platform):
@@ -45,7 +45,11 @@ def _program(platform):
 def _check_trace(path):
     calendar = json.loads((path / "calendar.json").read_text())
     assert calendar["waits"] == [[], [0], [], [2], []]
-    assert [r["task"] for r in calendar["cores"][6] if 0 in r["thread_pes"]] == [0, 2, 4]
+    # T2 and its only successor T3 are serialized on Core 6, even on different PEs.
+    rows = calendar["cores"][6]
+    assert [r["task"] for r in rows if 0 in r["thread_pes"]] == [0, 2, 4]
+    assert not next(r for r in rows if r["task"] == 3)["sync_waits"]
+    assert not any(w["task_id"] == 2 for w in calendar["sync_words"])
     _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
 
     def seq(task, pe, kind):
@@ -56,8 +60,10 @@ def _check_trace(path):
     assert seq(0, None, COMM_ARRIVED) < seq(1, 0, THREAD_BEGIN)
     last = seq(2, 3, THREAD_END)
     assert seq(2, 0, THREAD_END) < last
-    assert last < seq(2, None, ROW_RETIRED) < seq(4, 0, THREAD_BEGIN)
-    assert last < seq(3, 1, COMM_SUBMITTED) < seq(3, None, COMM_ARRIVED)
+    retired = seq(2, None, ROW_RETIRED)
+    assert last < seq(2, None, TASK_DONE) < retired
+    assert retired < seq(4, 0, THREAD_BEGIN)
+    assert retired < seq(3, 1, COMM_SUBMITTED) < seq(3, None, COMM_ARRIVED)
 
 
 def _receive(fd):

@@ -34,14 +34,26 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
 
+    if (mode == 11) {
+        const auto offset = 512 * get_pe_id(args);
+        for (const auto *view : {&x, &y})
+            wse::dma_wait_source(args, wse::write_with_notify(args, *view, src + offset, 512, offset));
+        return;
+    }
     const auto first = wse::write_with_notify(args, x, src, 512);
-    if (mode == 2) {
+    if (mode == 2 || mode == 9) {
         wse::dma_wait_source(args, first);
         return;
     }
     const auto second = wse::write_with_notify(args, x, src + 512, 512, 512);
     wse::dma_wait_source(args, first);
     wse::dma_wait_source(args, second);
+    if (mode == 10) {
+        // The combined total would still be 2048 bytes.
+        wse::dma_wait_source(args, wse::write_with_notify(args, x, src, 512));
+        wse::dma_wait_source(args, wse::write_with_notify(args, y, src, 512));
+        return;
+    }
     if (gate) {
         pollfd fd{gate, POLLIN, 0};
         char token;

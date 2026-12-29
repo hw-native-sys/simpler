@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from simpler import Worker, WorkerSpec
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
+from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, DataType, TaskArgs, TensorArgType
 from simpler.wse._arena import build_hbg_callable
 
 from simpler_setup.environment import PROJECT_ROOT
@@ -46,6 +46,17 @@ def build_callable(platform, directory, orchestration, signature, kernels, extra
     if pools:
         return build_hbg_callable(**program, pools=pools)
     return ChipCallable.build(**program, platform=platform)
+
+
+def byte_args(buffers, *scalars, inputs=1):
+    """Pass whole UINT8 allocations in input, output, scalar order."""
+    args = TaskArgs()
+    for index, buffer in enumerate(buffers):
+        tag = TensorArgType.INPUT if index < inputs else TensorArgType.OUTPUT_EXISTING
+        args.add_tensor(buffer.tensor((buffer.nbytes,), DataType.UINT8), tag)
+    for value in scalars:
+        args.add_scalar(value)
+    return args
 
 
 def capture_config(directory, level=2):

@@ -20,6 +20,7 @@
 #include "sram_layout.h"
 #include <algorithm>
 #include <map>
+#include <tuple>
 #include <functional>
 #include <cstring>
 #include <memory>
@@ -107,15 +108,65 @@ const T *descriptor_table(const WseGraphDescriptor &descriptor, uint64_t offset,
 
 struct TaskCalendar {
     std::vector<uint32_t> row_by_block;
+    uint32_t last_row{};
+    uint32_t local_source{UINT32_MAX};
+    bool multi_core{}, reclaim_output{}, has_successor{}, needs_word{};
     uint64_t first_tick = UINT64_MAX;
     uint64_t finish_tick = 0;
 };
 
+// Validate every logical dependency before eliding redundant checks.
+// A shared list is ready at the earliest reader, not at its last sibling.
+std::vector<std::vector<uint32_t>> ready_checks(
+    const WseGraphDescriptor &d, const WseNodePlan *plans, const std::vector<TaskCalendar> &calendar,
+    const wse::CalendarRow *rows, const uint32_t *indices, const WseTensorNotify *outputs
+) {
+    if (!d.tensor_wait_count) return {};
+    const auto *waits = descriptor_table<WseTensorWait>(d, d.tensor_waits_offset, d.tensor_wait_count);
+    for (uint64_t i = 0; i < d.tensor_wait_count; ++i) {
+        const auto &w = waits[i];
+        if (!w.within(d.notify_count) || w.consumer >= calendar.size())
+            throw std::invalid_argument("invalid WSE Tensor arrival wait");
+        const auto &task = calendar[w.consumer];
+        const auto &plan = plans[w.consumer];
+        const bool shared = w.block == WseTensorWait::ALL_BLOCKS;
+        if (task.row_by_block.empty() || (!shared && (plan.sync_start || w.block >= plan.blocks)))
+            throw std::invalid_argument("invalid WSE Block Tensor arrival wait");
+        if (i && (w.consumer < waits[i - 1].consumer ||
+                  (w.consumer == waits[i - 1].consumer &&
+                   (w.block < waits[i - 1].block || (shared && waits[i - 1].block != w.block)))))
+            throw std::invalid_argument("unordered or mixed WSE Tensor waits");
+        const auto reader = shared || plan.group_count ? task.first_tick : rows[task.row_by_block[w.block]].tick;
+        for (uint32_t j = 0; j < w.count; ++j) {
+            const auto &writer = outputs[w.notify_index + j];
+            if (writer.producer >= w.consumer ||
+                rows[calendar[writer.producer].row_by_block[writer.block]].tick >= reader)
+                throw std::invalid_argument("premature WSE calendar Block Tensor read");
+        }
+    }
+    // Walk each Core in execution order. Only its first consumer of a
+    // one-shot counter checks the arrival, irrespective of Block IDs.
+    std::vector<std::vector<uint32_t>> result(d.calendar_row_count);
+    std::vector<uint32_t> seen(d.notify_count, UINT32_MAX);
+    for (uint32_t core = 0; core < d.calendar_core_count; ++core) {
+        for (uint32_t i = indices[core]; i < indices[core + 1]; ++i) {
+            WseTensorWait::for_row(waits, d.tensor_wait_count, rows[i], [&](uint32_t index) {
+                const auto id = outputs[index].leader;
+                if (seen[id] != core) result[i].push_back(id);
+                seen[id] = core;
+            });
+        }
+    }
+    return result;
+}
+
 // A logical Graph boundary has no Block placement of its own. Choose the closest
 // explicitly placed neighbor in the dependency DAG (ties follow node ID). A
 // component with no kernel has no device work or SRAM owner and settles at bind.
-std::vector<uint32_t>
-task_owners(const WseGraphDescriptor &d, const WseNodePlan *plans, uint32_t count, uint32_t cores) {
+std::vector<uint32_t> task_owners(
+    const WseGraphDescriptor &d, const WseNodePlan *plans, uint32_t count, uint32_t cores,
+    std::vector<TaskCalendar> &calendar
+) {
     std::vector<uint32_t> owners(count, UINT32_MAX), queue;
     std::vector<std::vector<uint32_t>> neighbors(count);
     for (uint32_t ref = 0; ref < count; ++ref) {
@@ -125,12 +176,19 @@ task_owners(const WseGraphDescriptor &d, const WseNodePlan *plans, uint32_t coun
             const auto *blocks = descriptor_table<WseBlockPlan>(d, plan.block_plans_offset, plan.block_plan_count);
             if (blocks[0].core_id >= cores) throw std::invalid_argument("invalid WSE Block Core");
             owners[ref] = blocks[0].core_id;
+            calendar[ref].local_source = d.serial_source_core(plan);
+            calendar[ref].multi_core = plan.entry && calendar[ref].local_source == UINT32_MAX;
             queue.push_back(ref);
         }
         const auto *waits = descriptor_table<uint32_t>(d, plan.waits_offset, plan.wait_count);
         for (uint32_t i = 0; i < plan.wait_count; ++i) {
             const uint32_t producer = waits[i];
             if (producer >= ref || plans[producer].host_done) throw std::invalid_argument("invalid WSE calendar wait");
+            // Keep the logical fanin for scheduling even when row order covers it.
+            auto &source = calendar[producer];
+            source.has_successor = true;
+            if (!wse::has_calendar_row(plan) || calendar[ref].multi_core || source.local_source != owners[ref])
+                source.needs_word = true;
             if (wse::has_calendar_row(plan) && wse::has_calendar_row(plans[producer])) continue;
             neighbors[ref].push_back(producer);
             neighbors[producer].push_back(ref);
@@ -160,6 +218,7 @@ struct CoreDispatch {
     uint64_t generation = 0;
     wse::Work *current_work = nullptr;
     uint32_t active_mask = 0;
+    std::vector<uint32_t> issued_bytes;
     uint32_t remaining = 0;
     uint32_t reported_mask = 0;
     bool stopping = false;
@@ -178,15 +237,20 @@ struct WseRun {
     const uint64_t expected_tasks;
     const uint32_t swimlane_level;
     const uint64_t application_base;  // Kernel ABI origin for the whole application Buffer.
-    std::atomic<uint64_t> completed{0};
-    uint32_t ready_threads = 0, retired_cores = 0;
-    uint64_t ready_outputs = 0;
+    // Task totals are diagnostic. The end-of-run rendezvous counts Cores.
+    uint64_t completed = 0;
+    // No chip sync word for distributed leaves. In a capture only the
+    // simulator tracks exact Task exit. Otherwise the Core join counts them.
+    uint32_t deferred = 0;
+    mutable std::vector<uint32_t> leaf_blocks;
+    uint32_t ready_threads = 0, drained_cores = 0, retired_cores = 0;
+    uint64_t ready_conditions = 0;
     bool configured = false, go = false, stop = false;
     std::atomic<bool> failed{false};
     std::vector<WseEvent> host_events;
     // DMA callbacks must not append to a PE's trace while it is in a kernel.
     std::vector<WseEvent> receiver_events;
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::condition_variable changed, finished;
     std::atomic<uint64_t> sequence{0};
     std::vector<std::vector<WseEvent>> events;
@@ -266,7 +330,7 @@ struct WseRun {
     }
 
     wse::CoreControl &local(uint32_t core) const { return *core_controls[core]; }
-    uint64_t completed_tasks() const { return completed.load(); }
+    uint64_t completed_tasks() const { return completed; }
     void capture_sync(
         uint32_t stream, uint32_t task, uint32_t block, wse::SyncCondition condition, WseSyncRole role,
         WseSyncOperation operation, uint32_t previous, uint32_t value
@@ -288,8 +352,8 @@ struct WseRun {
         return value == condition.target;
     }
 
-    // Increments below the target are published immediately. The last contribution
-    // leaves the word at target-1 so TASK_DONE can be recorded before the release store.
+    // Retirement publishes the final contribution after the corresponding
+    // BLOCK_END or TASK_DONE event. Earlier contributions increment immediately.
     bool contribute(uint32_t stream, uint32_t task, uint32_t block, wse::SyncCondition condition, WseSyncRole role) {
         if (!condition.address) return true;
         if (condition.increments == 1) return true;
@@ -321,13 +385,13 @@ struct WseRun {
         for (uint32_t i = 0; i < task.predecessor_count; ++i)
             if (!observe(stream, task.ref, block, task.predecessors[i], WseSyncRole::PREDECESSOR)) return false;
         if (work) {
-            for (uint32_t i = 0; i < work->tensor_wait_count; ++i)
-                if (!observe(stream, task.ref, block, work->tensor_waits[i], WseSyncRole::PREDECESSOR)) return false;
+            for (uint32_t i = 0; i < work->wait_count; ++i)
+                if (!observe(stream, task.ref, block, work->conditions[i], WseSyncRole::PREDECESSOR)) return false;
         }
         return true;
     }
     // Protected by the scheduler lock. A tensor may become readable before its producer exits.
-    uint64_t progress() const { return completed_tasks() + ready_outputs; }
+    uint64_t progress() const { return completed_tasks() + ready_conditions; }
     void wait_for_progress(std::unique_lock<std::mutex> &lock) {
         // A sync word can change without a notification on this Run's condition.
         // Only executors with pending dependencies need a bounded recheck.
@@ -345,11 +409,21 @@ struct WseRun {
         if (last) stamp_work(event, *last, UINT32_MAX, local(core).head + 1);
         if (task.completion.address)
             publish_target(stream, task.ref, last ? last->block : UINT32_MAX, task.completion, WseSyncRole::COMPLETION);
-        notify_completion(count);
+        // A local leaf cannot unblock a successor. Rowless controls may
+        // have been advanced on behalf of a sleeping Core.
+        if (task.completion.address || !last) changed.notify_all();
     }
-    void notify_completion(uint64_t count) {
-        changed.notify_all();
-        if (count == expected_tasks) finished.notify_all();
+    void finish_chain(std::unique_lock<std::mutex> &lock) {
+        if (++drained_cores == core_count) {
+            completed += deferred;
+            deferred = 0;
+            if (completed != expected_tasks) throw std::runtime_error("WSE incomplete Task retirement at Core drain");
+            finished.notify_all();
+            return;
+        }
+        wait(finished, lock, [&] {
+            return drained_cores == core_count;
+        });
     }
     bool advance_controls(uint32_t core, uint32_t owner) {
         const uint32_t stream = executor_stream(core);
@@ -390,7 +464,7 @@ struct WseRun {
             if (arrival.kernel_output) {
                 // Release only readers of this output, not control or storage-reuse successors.
                 __atomic_store_n(&arrival.ready, 1u, __ATOMIC_RELEASE);
-                ++ready_outputs;
+                ++ready_conditions;
                 changed.notify_all();
                 continue;
             }
@@ -403,7 +477,7 @@ struct WseRun {
             record(
                 WSE_RECEIVER_STREAM, core, UINT32_MAX, WseEventKind::TASK_DONE, arrival.task, 0, count, event_time_ns(2)
             );
-            notify_completion(count);
+            changed.notify_all();
         }
     }
 
@@ -462,7 +536,9 @@ struct WseRun {
             const auto *tensors = reinterpret_cast<const Tensor *>(base + work.tensors_offset);
             for (uint32_t i = 0; i < work.tensor_count; ++i) {
                 if (!table[i]) continue;
-                const auto bytes = __atomic_load_n(reinterpret_cast<const uint32_t *>(table[i]), __ATOMIC_ACQUIRE);
+                const auto bytes = work.shared_notify ?
+                                       core_dispatch(core).issued_bytes[i] :
+                                       __atomic_load_n(reinterpret_cast<const uint32_t *>(table[i]), __ATOMIC_ACQUIRE);
                 const auto expected = tensors[i].nbytes();
                 if (bytes != expected)
                     throw std::runtime_error(
@@ -475,10 +551,21 @@ struct WseRun {
         auto &ended =
             record(stream, core, UINT32_MAX, WseEventKind::BLOCK_END, task.ref, work.block, 0, event_time_ns(2));
         stamp_work(ended, work, UINT32_MAX, generation);
+        for (uint32_t i = 0; i < work.release_count; ++i) {
+            const auto word = work.conditions[work.wait_count + i];
+            if (contribute(stream, task.ref, work.block, word, WseSyncRole::RELEASE)) {
+                publish_target(stream, task.ref, work.block, word, WseSyncRole::RELEASE);
+                ++ready_conditions;
+                changed.notify_all();
+            }
+        }
         if (const auto *transfer = communication(core, work); transfer && transfer->arrival) {
             transfer->arrival->submitted = true;
             advance_arrivals(transfer->plan.dst_core);
-        } else if (contribute(stream, task.ref, work.block, task.completion, WseSyncRole::COMPLETION)) {
+        } else if (work.retirement == wse::Retirement::TRACE) {
+            if (--leaf_blocks[task.ref] == 0) complete_task(core, task, &work);
+        } else if (work.retirement == wse::Retirement::COMPLETE &&
+                   contribute(stream, task.ref, work.block, task.completion, WseSyncRole::COMPLETION)) {
             complete_task(core, task, &work);
         }
         record_phase(stream, core, UINT32_MAX, WseEventKind::RETIRE_ROW, work, retire_begin, generation);
@@ -500,6 +587,7 @@ struct WseRun {
             args[index++] = reinterpret_cast<const uint64_t *>(core_base + work.parameters_offset)[i];
         context.run_failed = &failed;
         context.output_mask = work.output_mask;
+        if (work.shared_notify) context.issued_bytes = core_dispatch(core).issued_bytes.data();
         if (work.has_notify)
             context.output_counters =
                 reinterpret_cast<const uint64_t *>(core_base + work.parameters_offset) + work.scalar_count;
@@ -625,17 +713,10 @@ struct WseRun {
         if (expected_comm != d->comm_count) throw std::invalid_argument("WSE communication count mismatch");
         if (expected_rows != d->calendar_row_count) throw std::invalid_argument("WSE calendar Block count mismatch");
         ImageBuilder image(storage, cores);
-        const auto owners = task_owners(*d, source_plans, count, cores);
-        std::vector<bool> has_successor(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto &node = source_plans[i];
-            const auto *waits = descriptor_table<uint32_t>(*d, node.waits_offset, node.wait_count);
-            for (uint32_t j = 0; j < node.wait_count; ++j)
-                has_successor[waits[j]] = true;
-        }
+        std::vector<TaskCalendar> calendar(count);
+        const auto owners = task_owners(*d, source_plans, count, cores, calendar);
         std::vector<wse::SyncCondition> done(count);
         std::vector<wse::TaskRecord *> control_tails(cores);
-        std::vector<TaskCalendar> calendar(count);
         for (uint32_t core = 0; core < cores; ++core) {
             const uint32_t begin = indices[core], end = indices[core + 1];
             if (begin > end || end > d->calendar_row_count)
@@ -686,10 +767,20 @@ struct WseRun {
                         " mode=" + wse_kernel_mode_name(plan.mode)
                     );
                 auto &task = calendar[row.task];
+                const auto &comm = d->communication(plan);
+                if (comm.reclaim_before != UINT32_MAX) {
+                    const auto next = comm.reclaim_before;
+                    if (comm.kind != WseCommKind::WRITE_WITH_NOTIFY || next <= row.task || next >= count ||
+                        !source_plans[next].entry || source_plans[next].blocks != 1 || owners[next] != core ||
+                        !calendar[next].row_by_block.empty())
+                        throw std::invalid_argument("invalid WSE output ring writer");
+                    calendar[next].reclaim_output = true;
+                }
                 if (task.row_by_block.empty()) task.row_by_block.resize(plan.blocks, UINT32_MAX);
                 if (task.row_by_block[row.block] != UINT32_MAX)
                     throw std::invalid_argument("duplicate WSE calendar Block" + row_location());
                 task.row_by_block[row.block] = i;
+                task.last_row = i;
                 task.first_tick = std::min(task.first_tick, uint64_t{row.tick});
                 task.finish_tick = std::max(task.finish_tick, uint64_t{row.tick} + 1);
             }
@@ -743,7 +834,6 @@ struct WseRun {
             throw std::invalid_argument("WSE tensor names unallocated or private SRAM");
         };
         const auto *notifications = descriptor_table<WseTensorNotify>(*d, d->notify_offset, d->notify_count);
-        const auto *tensor_waits = descriptor_table<WseTensorWait>(*d, d->tensor_waits_offset, d->tensor_wait_count);
         auto subscribe = [&](uint32_t core, uint64_t counter, uint32_t bytes, uint32_t target, uint32_t task,
                              bool kernel_output) {
             validate_storage(counter, sizeof(uint32_t));
@@ -765,12 +855,97 @@ struct WseRun {
             const auto address = counters.address(n.counter);
             auto &owner = counter_owners[n.counter.core][n.counter.id];
             if (!d->pool_count || !dma_ports || !n.bytes || n.producer >= count || !source_plans[n.producer].entry ||
-                n.block >= source_plans[n.producer].blocks || owner != UINT32_MAX)
+                n.block >= source_plans[n.producer].blocks || n.leader > i)
                 throw std::invalid_argument("invalid WSE Tensor notification");
-            owner = n.producer;
-            outputs.push_back(subscribe(n.counter.core, address, n.bytes, n.bytes, n.producer, true));
+            if (n.leader == i) {
+                if (owner != UINT32_MAX || n.target < n.bytes)
+                    throw std::invalid_argument("invalid WSE Tensor counter");
+                owner = n.producer;
+                outputs.push_back(subscribe(n.counter.core, address, n.bytes, n.target, n.producer, true));
+            } else {
+                auto *arrival = outputs[n.leader];
+                if (arrival->counter != address || notifications[n.leader].leader != n.leader ||
+                    n.bytes > arrival->target - arrival->bytes)
+                    throw std::invalid_argument("invalid shared WSE Tensor counter");
+                arrival->bytes += n.bytes;
+                outputs.push_back(arrival);
+            }
         }
-        uint64_t next_output = 0, next_wait = 0;
+        for (const auto *arrival : outputs)
+            if (arrival->bytes != arrival->target) throw std::invalid_argument("invalid WSE Tensor threshold");
+        const auto checks = ready_checks(*d, source_plans, calendar, rows, indices, notifications);
+        const std::vector<uint32_t> no_checks;
+        auto bind_completion = [&](uint32_t ref) {
+            const auto &plan = source_plans[ref];
+            // The executor retires a Core's rows in order. Only its final
+            // row reports a local Task, even if it has a lower Block ID.
+            const uint32_t target = calendar[ref].multi_core ? plan.blocks : 1u;
+            if (!done[ref].address && (calendar[ref].needs_word || plan.sync_start || plan.group_count))
+                done[ref] = bind_word(ref, UINT32_MAX, target, WseSyncRole::COMPLETION);
+            return done[ref];
+        };
+        using Indices = std::vector<uint32_t>;
+        struct ReleaseRow {
+            Indices waits, signals;
+        };
+        struct ReleaseBinding {
+            wse::SyncCondition word{};
+            uint32_t credit{UINT32_MAX};
+        };
+        std::vector<ReleaseBinding> release_bindings;
+        std::map<uint32_t, ReleaseRow> release_rows;
+        const ReleaseRow no_release;
+        const auto *releases = descriptor_table<WseReleaseUse>(*d, d->releases_offset, d->release_count);
+        for (uint64_t i = 0; i < d->release_count;) {
+            const auto first = i;
+            const auto &root = releases[first];
+            while (i < d->release_count && releases[i].storage_id == root.storage_id && !releases[i].wait)
+                ++i;
+            const auto signals = i - first;
+            if (!signals || signals > UINT32_MAX || i == d->release_count || releases[i].storage_id != root.storage_id)
+                throw std::invalid_argument("invalid WSE release handoff");
+            if (release_bindings.size() >= d->storage_count || release_bindings.size() >= UINT32_MAX)
+                throw std::invalid_argument("invalid WSE release count");
+            const uint32_t index = release_bindings.size();
+            if (root.task >= count) throw std::invalid_argument("invalid WSE release source");
+            auto &binding = release_bindings.emplace_back();
+            const auto &source = source_plans[root.task];
+            // Only a managed push has a receiver latch gated by both Block exit
+            // and delivery. A kernel output notification can arrive mid-Block.
+            if (signals == 1 && d->communication(source).kind == WseCommKind::WRITE_WITH_NOTIFY)
+                binding.credit = root.task;
+            else if (wse_release_covers_task(releases + first, signals, source)) {
+                // A whole-Task handoff can require a completion word even
+                // when the original successors only rely on local row order.
+                auto &source_calendar = calendar[root.task];
+                source_calendar.needs_word |= source_calendar.has_successor || source_calendar.multi_core;
+                binding.word = bind_completion(root.task);
+            }
+            const bool signal = binding.credit == UINT32_MAX && !binding.word.address;
+            if (signal) binding.word = bind_word(root.task, root.block, signals, WseSyncRole::RELEASE);
+            uint32_t last_tick = 0, last_task = 0;
+            for (i = first; i < d->release_count && releases[i].storage_id == root.storage_id; ++i) {
+                const auto &use = releases[i];
+                if (use.task >= count || source_plans[use.task].has_predicate ||
+                    use.block >= calendar[use.task].row_by_block.size() || use.wait != (i - first >= signals))
+                    throw std::invalid_argument("invalid WSE release Block");
+                if (i != first && use.wait == releases[i - 1].wait &&
+                    std::tie(use.task, use.block) <= std::tie(releases[i - 1].task, releases[i - 1].block))
+                    throw std::invalid_argument("unordered or duplicate WSE release Block");
+                const auto row = calendar[use.task].row_by_block[use.block];
+                if (row >= d->calendar_row_count) throw std::invalid_argument("missing WSE release row");
+                if (use.wait) {
+                    if (use.task <= last_task || rows[row].tick <= last_tick)
+                        throw std::invalid_argument("premature WSE storage reuse");
+                    release_rows[row].waits.push_back(index);
+                } else {
+                    last_tick = std::max(last_tick, rows[row].tick);
+                    last_task = use.task;
+                    if (signal) release_rows[row].signals.push_back(index);
+                }
+            }
+        }
+        uint64_t next_output = 0;
         auto check_counter_alias = [&](uint64_t address, uint64_t bytes) {
             const auto it = counter_ranges.upper_bound(address);
             if (it != counter_ranges.end() && it->second < address + bytes)
@@ -806,7 +981,6 @@ struct WseRun {
                     publish_peer(member.device_id, member.core_id);
                 }
             }
-            const auto done_target = !source.entry ? 1u : source.blocks;
             wse::CommArrival *arrival = nullptr;
             const auto comm = counters.bind(d->communication(source));
             if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
@@ -815,8 +989,7 @@ struct WseRun {
                     ref, false
                 );
                 done[ref] = {&arrival->ready, 1u, 0u};
-            } else if (has_successor[ref] || done_target > 1)
-                done[ref] = bind_word(ref, UINT32_MAX, done_target, WseSyncRole::COMPLETION);
+            } else bind_completion(ref);
             const auto *placements =
                 descriptor_table<WseBlockPlan>(*d, source.block_plans_offset, source.block_plan_count);
             if (source.sync_start) {
@@ -867,24 +1040,6 @@ struct WseRun {
             uint64_t ready_tick = 0;
             for (uint32_t i = 0; i < source.wait_count; ++i)
                 ready_tick = std::max(ready_tick, calendar[waits[i]].finish_tick);
-            // Shared argument lists and sync-start invocations retain one set of waits per Task/Core.
-            const auto first_wait = next_wait;
-            while (next_wait < d->tensor_wait_count && tensor_waits[next_wait].consumer == ref &&
-                   tensor_waits[next_wait].block == WseTensorWait::ALL_BLOCKS) {
-                const auto index = tensor_waits[next_wait++].notify_index;
-                if (index >= next_output || !wse::has_calendar_row(source) ||
-                    next_wait - first_wait > UINT32_MAX - source.wait_count)
-                    throw std::invalid_argument("invalid WSE Tensor arrival wait");
-                ready_tick = std::max(ready_tick, calendar[notifications[index].producer].finish_tick);
-            }
-            const auto shared_end = next_wait;
-            const auto prior_outputs = next_output;
-            auto bind_waits = [&](wse::SyncCondition *dest, uint64_t first, uint64_t end) {
-                for (auto i = first; i < end; ++i) {
-                    auto *delivery = outputs[tensor_waits[i].notify_index];
-                    *dest++ = {&delivery->ready, 1u, 0u};
-                }
-            };
             auto make_local_task = [&](uint32_t core) {
                 auto *task = image.objects<wse::TaskRecord>(core, 1, WseSectionKind::LOCAL_TASK);
                 task->ref = ref;
@@ -892,13 +1047,15 @@ struct WseRun {
                 task->blocks = source.blocks;
                 task->mode = source.mode;
                 task->completion = done[ref];
-                task->predecessor_count = source.wait_count + (shared_end - first_wait);
+                const auto need_wait = [&](uint32_t pred) {
+                    return !wse::has_calendar_row(source) || calendar[pred].local_source != core;
+                };
+                task->predecessor_count = std::count_if(waits, waits + source.wait_count, need_wait);
                 task->predecessors =
                     image.objects<wse::SyncCondition>(core, task->predecessor_count, WseSectionKind::DEPENDENCIES);
+                auto *next = task->predecessors;
                 for (uint32_t i = 0; i < source.wait_count; ++i)
-                    task->predecessors[i] = done[waits[i]];
-                if (first_wait != shared_end)
-                    bind_waits(task->predecessors + source.wait_count, first_wait, shared_end);
+                    if (need_wait(waits[i])) *next++ = done[waits[i]];
                 if (predicate) {
                     task->has_predicate = true;
                     task->predicate = *predicate;
@@ -932,10 +1089,22 @@ struct WseRun {
             const bool child = graph.native_header_offset && scheduler_native_node_checked(graph, ref, &native_node) &&
                                native_node.binding->kind == SchedulerNodeKind::CHILD_KERNEL;
             if (source.sync_start && child) throw std::invalid_argument("WSE sync-start requires an outer task list");
+            auto retirement = wse::Retirement::COMPLETE;
+            if (task_calendar.multi_core && !done[ref].address) {
+                if (leaf_blocks.empty()) leaf_blocks.resize(count);
+                if (binding.defer_leaves && !binding.observe && !level) {
+                    retirement = wse::Retirement::DEFER;
+                    ++deferred;
+                } else {
+                    retirement = wse::Retirement::TRACE;
+                    leaf_blocks[ref] = source.blocks;
+                }
+            }
             std::vector<wse::TaskRecord *> local_tasks(cores);
             std::vector<const wse::Work *> first_work(cores);
-            // A Task can have multiple rows on one Core with the same inputs and different outputs.
-            std::map<std::pair<uint32_t, std::vector<uint32_t>>, const wse::SyncCondition *> wait_lists;
+            // Only release-only lists can still be identical on a Core.
+            using Conditions = std::tuple<uint32_t, Indices, Indices>;
+            std::map<Conditions, const wse::SyncCondition *> wait_lists;
             for (uint32_t b = 0; b < source.blocks; ++b) {
                 const auto &placement = block_plans[b];
                 const uint32_t core = placement.core_id;
@@ -948,41 +1117,43 @@ struct WseRun {
                 if (!local_tasks[core]) local_tasks[core] = make_local_task(core);
                 work.task = local_tasks[core];
                 work.block = b;
-                // Two Blocks on one Core can share the task record but read different deliveries.
-                const auto begin = next_wait;
-                while (next_wait < d->tensor_wait_count && tensor_waits[next_wait].consumer == ref &&
-                       tensor_waits[next_wait].block == b) {
-                    const auto index = tensor_waits[next_wait++].notify_index;
-                    if (source.sync_start || shared_end != first_wait || index >= prior_outputs ||
-                        next_wait - begin > UINT32_MAX)
-                        throw std::invalid_argument("invalid WSE Block Tensor arrival wait");
-                    const auto &writer = notifications[index];
-                    const auto producer_row = calendar[writer.producer].row_by_block[writer.block];
-                    const auto first_reader = source.group_count ? task_calendar.first_tick : rows[row].tick;
-                    if (rows[producer_row].tick >= first_reader)
-                        throw std::invalid_argument("premature WSE calendar Block Tensor read");
-                }
-                if (begin != next_wait) {
-                    work.tensor_wait_count = next_wait - begin;
+                work.retirement =
+                    task_calendar.multi_core || row == task_calendar.last_row ? retirement : wse::Retirement::NONE;
+                work.reclaim_output = task_calendar.reclaim_output;
+                const auto &ids = checks.empty() ? no_checks : checks[row];
+                if (binding.ready_checks) binding.ready_checks[row] = ids.size();
+                const auto reuse = release_rows.find(row);
+                if (!ids.empty() || reuse != release_rows.end()) {
+                    const auto &binding = reuse == release_rows.end() ? no_release : reuse->second;
+                    const auto arrivals = ids.size();
+                    const auto waits = arrivals + binding.waits.size();
+                    if (waits > UINT32_MAX || binding.signals.size() > placement.tensor_count ||
+                        binding.waits.size() > placement.tensor_count || binding.signals.size() > UINT8_MAX)
+                        throw std::invalid_argument("too many WSE Block storage conditions");
+                    work.wait_count = waits;
+                    work.release_count = binding.signals.size();
                     auto make_list = [&] {
                         auto *list = image.objects<wse::SyncCondition>(
-                            core, work.tensor_wait_count, WseSectionKind::DEPENDENCIES
+                            core, waits + work.release_count, WseSectionKind::DEPENDENCIES
                         );
-                        bind_waits(list, begin, next_wait);
+                        auto *next = list;
+                        for (auto id : ids)
+                            *next++ = {&outputs[id]->ready, 1u, 0u};
+                        for (auto index : binding.waits) {
+                            const auto &release = release_bindings[index];
+                            // Credit Tasks always precede their replacement writers.
+                            *next++ = release.credit == UINT32_MAX ? release.word : done[release.credit];
+                        }
+                        for (auto index : binding.signals)
+                            *next++ = release_bindings[index].word;
                         return list;
                     };
-                    if (source.blocks == 1) {
-                        work.tensor_waits = make_list();
+                    if (!ids.empty() || source.blocks == 1) {
+                        work.conditions = make_list();
                     } else {
-                        std::vector<uint32_t> ids;
-                        ids.reserve(work.tensor_wait_count);
-                        for (auto i = begin; i < next_wait; ++i)
-                            ids.push_back(tensor_waits[i].notify_index);
-                        // Normalize only the lookup key. The first Block's list keeps its input order.
-                        std::sort(ids.begin(), ids.end());
-                        auto &list = wait_lists[{core, std::move(ids)}];
+                        auto &list = wait_lists[{core, binding.waits, binding.signals}];
                         if (!list) list = make_list();
-                        work.tensor_waits = list;
+                        work.conditions = list;
                     }
                 }
                 work.tick = rows[row].tick;
@@ -990,6 +1161,7 @@ struct WseRun {
                 if (placement.group_count && (!groups.context || !groups.depart))
                     throw std::invalid_argument("WSE Group kernel requires a bound Group service");
                 work.group_count = placement.group_count;
+                work.guard_dma = placement.guard_dma || work.release_count;
                 if (source.mode == WseKernelMode::MULTI_THREAD) {
                     std::fill_n(work.pe_rank, WSE_PE_PER_CORE, wse::Work::INACTIVE_PE);
                     for (uint32_t p = 0; p < placement.thread_num; ++p)
@@ -1089,6 +1261,11 @@ struct WseRun {
                             bytes > region.runtime_base - address)
                             throw std::invalid_argument("invalid WSE notification output extent");
                         table[n.slot] = outputs[i]->counter;
+                        work.shared_notify |= outputs[i]->target != n.bytes;
+                    }
+                    if (work.shared_notify) {
+                        auto &issued = core_dispatch(core).issued_bytes;
+                        if (issued.size() < work.tensor_count) issued.resize(work.tensor_count);
                     }
                 }
                 const auto *values = reinterpret_cast<const uint64_t *>(descriptor_region(
@@ -1111,8 +1288,7 @@ struct WseRun {
                 }
             }
         }
-        if (next_output != d->notify_count || next_wait != d->tensor_wait_count)
-            throw std::invalid_argument("unbound WSE Tensor notification or wait");
+        if (next_output != d->notify_count) throw std::invalid_argument("unbound WSE Tensor notification");
         if (expected != d->expected_tasks) throw std::invalid_argument("WSE task count mismatch");
         for (uint32_t core = 0; core < cores; ++core) {
             if (!local(core).blocks) continue;
@@ -1200,10 +1376,10 @@ struct WseRun {
     }
 };
 
-bool wse::ManagedDma::reap(uint32_t pe) {
+bool wse::ManagedDma::reap(uint32_t pe, uint32_t task) {
     bool pending = false;
     for (auto &slot : tickets[pe]) {
-        if (!slot.event.id) continue;
+        if (!slot.event.id || (task != UINT32_MAX && slot.task != task)) continue;
         if (!raw.test(raw.engine, slot.event)) {
             pending = true;
             continue;
@@ -1218,19 +1394,31 @@ bool wse::ManagedDma::reap(uint32_t pe) {
     return pending;
 }
 
-void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const DmaTransfer &transfer) {
-    // A kernel cannot acquire this PE's slots until it has drained the
-    // previous scheduler tickets. The two owners never share a live set.
-    if (!reap(pe) && raw.has_tickets(raw.engine, pe))
+bool wse::ManagedDma::has_kernel_tickets(uint32_t pe) {
+    // Kernel submission drains managed tickets before acquiring a slot.
+    // Any pending managed ticket therefore excludes kernel ownership.
+    return !reap(pe) && raw.has_tickets(raw.engine, pe);
+}
+
+// Called between rows, while all PEs of this Core are idle. A credit
+// proves delivery but the issuing PE may still own its source ticket.
+void wse::ManagedDma::reclaim_output(uint32_t writer) {
+    for (uint32_t pe = 0; pe < PE_PER_CORE; ++pe)
+        for (const auto &slot : tickets[pe])
+            if (slot.event.id && slot.reclaim_before == writer) drain(pe, slot.task);
+}
+
+void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const WseCommPlan &plan) {
+    if (has_kernel_tickets(pe))
         throw std::logic_error("consume kernel DMA tickets before a managed transfer on the same PE");
     uint32_t index = 0;
-    for_each_write_notify_segment(transfer, [&](const DmaTransfer &segment) {
+    for_each_write_notify_segment(plan.transfer, [&](const DmaTransfer &segment) {
         while (!run->failed) {
             reap(pe);
             for (auto &slot : tickets[pe]) {
                 if (slot.event.id) continue;
                 if (run->failed) throw RunAborted{};
-                slot = {raw.submit(raw.engine, pe, segment), task, index++};
+                slot = {raw.submit(raw.engine, pe, segment), task, index++, plan.reclaim_before};
                 run->record(
                     core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_SUBMITTED, task, slot.segment, slot.event.id,
                     run->event_time_ns(1)
@@ -1242,12 +1430,12 @@ void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const DmaTransfer &trans
     });
 }
 
-void wse::ManagedDma::drain(uint32_t pe) {
+void wse::ManagedDma::drain(uint32_t pe, uint32_t task) {
     if (pe >= PE_PER_CORE) throw std::invalid_argument("invalid WSE kernel DMA PE");
     // Poll only live tickets. A cancelled PE can leave while the engine
     // drains the accepted prefix during unbind, before SRAM is released.
     while (!run->failed)
-        if (!reap(pe)) return;
+        if (!reap(pe, task)) return;
     throw RunAborted{};
 }
 
@@ -1335,7 +1523,21 @@ extern "C" void wse_destroy_run(WseRun *run) { delete run; }
 extern "C" void wse_cancel_run(WseRun *run) {
     if (run) run->abort("peer cancelled the grouped submission");
 }
-extern "C" uint64_t wse_completed_tasks(const WseRun *run) { return run->completed_tasks(); }
+extern "C" uint64_t wse_completed_tasks(const WseRun *run) {
+    std::lock_guard lock(run->mutex);
+    if (!run->deferred) return run->completed_tasks();
+    // A live status query can derive unfinished leaves from the remaining
+    // row suffixes without a shared counter on each Block's hot path.
+    auto &seen = run->leaf_blocks;
+    std::fill(seen.begin(), seen.end(), 0);
+    auto total = run->completed_tasks() + run->deferred;
+    for (const auto *core : run->core_controls)
+        for (uint32_t i = core->head; i < core->size; ++i) {
+            const auto &work = core->blocks[i];
+            if (work.retirement == wse::Retirement::DEFER && !seen[work.task->ref]++) --total;
+        }
+    return total;
+}
 extern "C" const WseEvent *wse_run_events(const WseRun *run, uint32_t worker, uint64_t *count) {
     if (!run || !count) return nullptr;
     if (worker == WSE_RECEIVER_STREAM) {
@@ -1432,7 +1634,9 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             const auto &comm = transfer->plan;
             const auto &t = comm.transfer;
             if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
-                local.managed_dma->issue(pe, plan.ref, t);
+                local.managed_dma->issue(pe, plan.ref, comm);
+                // A reused slot retains both DMA endpoints through completion.
+                if (work->guard_dma) local.managed_dma->drain(pe, plan.ref);
             } else if (comm.kind == WseCommKind::LOCAL_COPY) {
                 wse_copy_local_rows(plan.ref, t);
             }
@@ -1464,6 +1668,12 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             );
             run->stamp_work(ended, *work, rank, generation);
             run->check_kernel_status(context);
+            const auto &dma = local.global.dma;
+            if ((work->guard_dma || work->shared_notify) && dma.engine) {
+                const bool outstanding = local.managed_dma ? local.managed_dma->has_kernel_tickets(pe) :
+                                                             (!dma.has_tickets || dma.has_tickets(dma.engine, pe));
+                if (outstanding) throw std::runtime_error("WSE storage release requires consumed kernel DMA tickets");
+            }
             if (work->thread_num > 1) barrier.depart(rank);
             if (work->group_count) run->groups.depart(run->groups.context, plan.ref, core, pe);
         }
@@ -1587,13 +1797,13 @@ static void execute_core_loop(WseRun *run, uint32_t core) {
         if (run->failed) throw RunAborted{};
         const bool controls_pending = run->advance_controls(core, core);
         if (home.head == home.size) {
-            if (controls_pending) {
+            // Even a Core with no executable rows can own incoming DMA.
+            // Arrival lists are fixed at admission and only shrink after GO.
+            if (controls_pending || home.arrivals) {
                 run->wait_for_progress(lock);
                 continue;
             }
-            run->wait(run->finished, lock, [&] {
-                return run->completed_tasks() == run->expected_tasks;
-            });
+            run->finish_chain(lock);
             break;
         }
         auto &work = home.blocks[home.head];
@@ -1609,7 +1819,7 @@ static void execute_core_loop(WseRun *run, uint32_t core) {
             run->stamp_work(row, work, UINT32_MAX, generation);
         }
         bool inputs_ready = true;
-        if (task.predecessor_count || work.tensor_wait_count) {
+        if (task.predecessor_count || work.wait_count) {
             const uint64_t check_begin = run->event_time_ns(3);
             const auto before_check = run->progress();
             lock.unlock();
@@ -1640,7 +1850,9 @@ static void execute_core_loop(WseRun *run, uint32_t core) {
             run->stamp_work(ready, work, UINT32_MAX, generation);
         }
         run->evaluate_block(work);
+        if (work.shared_notify) std::fill_n(run->core_dispatch(core).issued_bytes.begin(), work.tensor_count, 0u);
         lock.unlock();
+        if (work.reclaim_output) home.managed_dma->reclaim_output(task.ref);
         if (!work.execute) {
             run->begin_block(stream, core, work, generation);
         } else if (task.mode == WseKernelMode::MULTI_THREAD) {

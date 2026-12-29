@@ -12,7 +12,7 @@
 #include <cstdint>
 #include "common/hardware_spec.h"
 
-enum class WseSyncRole : uint32_t { COMPLETION = 0, PREDECESSOR = 2 };
+enum class WseSyncRole : uint32_t { COMPLETION = 0, RELEASE = 1, PREDECESSOR = 2 };
 enum class WseSyncOperation : uint32_t { LOAD, STORE, ADD };
 
 struct WseSyncWord {
@@ -37,6 +37,9 @@ struct WseCalendarBinding {
     // Optional synchronous read-only observations. Must not block, retain the event or re-enter the runtime.
     void *observer_context{};
     void (*observe)(void *, const WseEvent &) noexcept {};
+    // Optional Host-only capture, indexed by the validated calendar row.
+    uint32_t *ready_checks{};
+    bool defer_leaves{};  // No event consumer needs the exact exit time.
 };
 
 struct WseRun;
