@@ -454,12 +454,20 @@ def _trace_work(name: str, start: int, owner: int | _TracedDispatch, attrs: str 
     _emit_host_span(name, run_id, 0, 0, start, end - start, f"{identity} {attrs}".rstrip() if attrs else identity)
 
 
-@contextlib.contextmanager
-def _worker_scope(name: str, owner: int | _TracedDispatch, *, detail: bool = False) -> Iterator[None]:
+_INACTIVE_SCOPE = contextlib.nullcontext()
+
+
+def _worker_scope(
+    name: str, owner: int | _TracedDispatch, *, detail: bool = False
+) -> contextlib.AbstractContextManager[None]:
     """Time synchronous worker work. Do not enter on an empty mailbox poll."""
     if not _host_spans_active() or (detail and not _host_trace_detail()):
-        yield
-        return
+        return _INACTIVE_SCOPE
+    return _timed_worker_scope(name, owner)
+
+
+@contextlib.contextmanager
+def _timed_worker_scope(name: str, owner: int | _TracedDispatch) -> Iterator[None]:
     start = time.monotonic_ns()
     try:
         yield
@@ -1231,7 +1239,7 @@ def _raise_first(step, items) -> None:
         raise first_error
 
 
-def _raise_cleanup_first(step, items) -> None:
+def _raise_cleanup_first(step, items, resources: _RunResources | None = None) -> None:
     """Apply ``step`` to every item; terminal cleanup failures outrank clean deferrals."""
     first_terminal: BaseException | None = None
     first_deferred_interrupt: BaseException | None = None
@@ -1251,6 +1259,10 @@ def _raise_cleanup_first(step, items) -> None:
                     first_deferred_interrupt = exc
             elif first_terminal is None:
                 first_terminal = exc
+            elif resources is not None and not isinstance(exc, Exception) and resources.domain_interrupt is None:
+                # The first error determines result(), but a later interrupt
+                # leaves reclamation unconfirmed even when that error wins.
+                resources.domain_interrupt = exc
     if first_terminal is not None:
         raise first_terminal
     if first_deferred_interrupt is not None:
@@ -5824,6 +5836,7 @@ class _RunResources:
     retained_domain_uses: dict[_DomainAllocationKey, CommDomainHandle] = field(default_factory=dict)
     sweep_attempted_domain_ids: set[int] = field(default_factory=set)
     domains_fenced: bool = False
+    domain_interrupt: BaseException | None = None
     declared_comm_domains: dict[int, CommDomainHandle] | None = None
     live_global_domains: dict[str, GlobalCommDomainHandle] = field(default_factory=dict)
     pending_release_global_domains: list[GlobalCommDomainHandle] = field(default_factory=list)
@@ -5876,20 +5889,15 @@ class _PendingRemoteImportReleaseState:
 
 
 @dataclass
-class _RunFinalizationCursor:
-    """Own the boundary between each one-shot run cleanup operation."""
+class _RunCleanup:
+    """Collect errors while the elected waiter runs each operation once, in order."""
 
-    steps: tuple[tuple[str, Any], ...]
-    next_step: int = 0
+    after_step: Callable[[str], None] | None = None
     cleanup_error: BaseException | None = None
     deferred_error: CommTeardownDeferred | None = None
     deferred_interrupt: KeyboardInterrupt | None = None
     boundary_error: BaseException | None = None
-    incomplete: bool = False
-
-    @property
-    def exhausted(self) -> bool:
-        return self.next_step == len(self.steps)
+    incomplete: bool = True
 
     def _remember_cleanup_error(self, exc: BaseException) -> None:
         if isinstance(exc, CommTeardownDeferred):
@@ -5903,11 +5911,12 @@ class _RunFinalizationCursor:
         if self.boundary_error is None:
             self.boundary_error = exc
 
-    def _advance(self, after_step) -> None:
-        index = self.next_step
-        name, operation = self.steps[index]
+    def step(self, name: str, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         try:
-            operation()
+            if kwargs:
+                operation(*args, **kwargs)
+            else:
+                operation(*args)
         except _DeferredReleaseInterrupted as exc:
             self._remember_cleanup_error(exc.deferred)
             if self.deferred_interrupt is None:
@@ -5915,22 +5924,11 @@ class _RunFinalizationCursor:
                 self.deferred_interrupt = exc.interrupt
         except Exception as exc:  # noqa: BLE001
             self._remember_cleanup_error(exc)
-        self.next_step = index + 1
-        if after_step is not None:
-            after_step(name)
-
-    def drain(self, after_step) -> None:
-        while not self.exhausted:
-            starting_step = self.next_step
-            try:
-                self._advance(after_step)
-            except BaseException as exc:  # noqa: BLE001
-                self.remember_boundary_error(exc)
-                if self.next_step == starting_step:
-                    # An uncommitted operation has ambiguous ownership and is
-                    # not replayable: its native side effect may have landed.
-                    self.incomplete = True
-                    return
+        try:
+            if self.after_step is not None:
+                self.after_step(name)
+        except BaseException as exc:  # noqa: BLE001 -- this operation already committed
+            self.remember_boundary_error(exc)
 
 
 class _AbandonedRunKeepaliveCursor:
@@ -6015,7 +6013,7 @@ class RunHandle:
         # be admitted while that teardown is still outstanding.
         self._cleanup_published = False
         self._success_predecessor: RunHandle | None = None
-        self._success_successors: list[int] = []
+        self._success_successors: list[int] | None = None
         self._completion_callback: Callable[[BaseException | None], None] | None = None
         self._completion_callback_thread: _CompletionCallbackThread | None = None
         self._outer_completion_pending = False
@@ -6040,7 +6038,7 @@ class RunHandle:
         # Nothing was ever admitted, so there is no cleanup owing.
         handle._cleanup_published = True
         handle._success_predecessor = None
-        handle._success_successors = []
+        handle._success_successors = None
         handle._completion_callback = None
         handle._completion_callback_thread = None
         handle._outer_completion_pending = False
@@ -6241,13 +6239,16 @@ class RunHandle:
         self._success_predecessor = None
 
     def _resolve_success_successors(self) -> None:
+        pending = self._success_successors
+        if pending is None:
+            return
         with self._cv:
-            successors = tuple(self._success_successors)
+            successors = tuple(pending)
         for run_id in successors:
             self._worker._resolve_held_run(run_id, self._error is None)
             with self._cv:
-                if run_id in self._success_successors:
-                    self._success_successors.remove(run_id)
+                if run_id in pending:
+                    pending.remove(run_id)
 
     def wait(self, timeout: float | None = None) -> None:  # noqa: PLR0912 -- one owner spans fence through publication
         """Wait for completion, raising ``TimeoutError`` or the run's error."""
@@ -6298,10 +6299,10 @@ class RunHandle:
             assert run_id is not None
             remaining = None if deadline is None else max(0.0, deadline - _monotonic())
             try:
-                if remaining == 0:
+                if remaining == 0 or not _host_spans_active():
                     completed = self._worker._wait_run_handle(completion, remaining)
                 else:
-                    with _worker_scope("worker.wait_result", run_id):
+                    with _timed_worker_scope("worker.wait_result", run_id):
                         completed = self._worker._wait_run_handle(completion, remaining)
             except ExecutionContextRefused:
                 # No native completion verdict exists; the elected waiter
@@ -6317,13 +6318,10 @@ class RunHandle:
             if not completed:
                 raise TimeoutError("RunHandle.wait() timed out")
 
-            if native_error is None:
-                with self._cv:
-                    self._execution_done = True
-
-            # The native result is terminal. An elected acceptance observer
-            # retains its task reference until its own wait returns.
+            # An elected acceptance observer retains its task reference until its own wait returns.
             with self._cv:
+                if native_error is None:
+                    self._execution_done = True
                 while self._accept_wait_in_progress:
                     remaining = None if deadline is None else deadline - _monotonic()
                     if remaining is not None and remaining <= 0:
@@ -6337,11 +6335,15 @@ class RunHandle:
             # An escape after this flag takes conservative abandonment rather
             # than re-entering cleanup or native run release.
             finalization_started = True
-            with _worker_scope("worker.finalize_result", run_id):
+            start_ns = time.monotonic_ns() if _host_spans_active() else 0
+            try:
                 final_error = self._worker._finalize_run_handle(self, run_id, native_error)
                 if boundary_hook is not None:
                     boundary_hook("after_finalize")
                 published_error = self._publish_terminal(final_error)
+            finally:
+                if start_ns:
+                    _trace_work("worker.finalize_result", start_ns, run_id)
         except BaseException as exc:  # noqa: BLE001
             if not elected:
                 raise
@@ -6357,14 +6359,10 @@ class RunHandle:
             published_error = self._recover_and_publish_terminal(preferred_error)
 
         self._resolve_success_successors()
-        self._teardown_delegated_fatal_after_wait(published_error)
+        if getattr(self._worker, "_delegated_session_fatal", None) is not None:
+            self._worker._teardown_delegated_fatal_if_safe(published_error)
         if published_error is not None:
             raise published_error
-
-    def _teardown_delegated_fatal_after_wait(self, primary_error: BaseException | None = None) -> None:
-        teardown = getattr(self._worker, "_teardown_delegated_fatal_if_safe", None)
-        if callable(teardown):
-            teardown(primary_error)
 
     def result(self, timeout: float | None = None) -> None:
         """Alias for :meth:`wait`; successful runs have no return value."""
@@ -6985,8 +6983,8 @@ class Worker:
         # such a reentrant call (e.g. worker.close() from inside an orch fn).
         # Guarded by _hierarchical_start_cv.
         self._lease_depth: dict[int, int] = {}
-        # Per-thread run-finalization depth. Delegated release during the one-shot
-        # cleanup cursor must latch fatal without re-entering Worker.close().
+        # Per-thread run-finalization depth. Delegated release during cleanup
+        # must latch fatal errors without re-entering Worker.close().
         self._run_finalization_depth: dict[int, int] = {}
         # Thread that claimed the current startup epoch (set at NEW->INITIALIZING).
         # Native objects (ChipWorker / _Worker) bind the device to the calling
@@ -8193,21 +8191,22 @@ class Worker:
         self._release_remote_slot_refs(refs)
 
     def _flush_pending_remote_frees(self) -> None:  # noqa: PLR0912
-        errors: list[str] = []
-        first_async_error: BaseException | None = None
-
-        def remember_error(exc: BaseException, context: str) -> None:
-            nonlocal first_async_error
-            if isinstance(exc, Exception):
-                errors.append(f"{context}: {exc}")
-            elif first_async_error is None:
-                first_async_error = exc
-
         with self._remote_import_release_mu:
             release_states = self._pending_remote_import_release_states
             pending_imports = self._pending_remote_import_releases
             if not pending_imports and not release_states and not self._pending_remote_buffer_frees:
                 return
+
+            errors: list[str] = []
+            first_async_error: BaseException | None = None
+
+            def remember_error(exc: BaseException, context: str) -> None:
+                nonlocal first_async_error
+                if isinstance(exc, Exception):
+                    errors.append(f"{context}: {exc}")
+                elif first_async_error is None:
+                    first_async_error = exc
+
             self._pending_remote_import_releases = []
             for handle in release_states:
                 if handle not in pending_imports:
@@ -11928,14 +11927,21 @@ class Worker:
             resources.retired = True
             resources.live_global_domains.clear()
             resources.live_domains.clear()
-            stragglers = resources.pending_release_domains.copy()
-            global_stragglers = resources.pending_release_global_domains.copy()
-        if not stragglers and not global_stragglers and not resources.retained_domain_uses:
+            stragglers = resources.pending_release_domains
+            global_stragglers = resources.pending_release_global_domains
+            if stragglers or global_stragglers:
+                stragglers = stragglers.copy()
+                global_stragglers = global_stragglers.copy()
+        uses = resources.retained_domain_uses
+        if not stragglers and not global_stragglers and not uses:
             return
 
-        straggler_ids = {id(handle) for handle in (*stragglers, *global_stragglers)}
+        straggler_ids = (
+            {id(handle) for handle in (*stragglers, *global_stragglers)} if stragglers or global_stragglers else ()
+        )
 
-        def retire_use(handle: CommDomainHandle) -> None:
+        def retire_use(item: tuple[_DomainAllocationKey, CommDomainHandle]) -> None:
+            key, handle = item
             try:
                 # A clean backend deferral belongs to explicit release or close.
                 # A later native lifetime hold does not own that retry.
@@ -11959,10 +11965,10 @@ class Worker:
             finally:
                 with handle._run_use_lock:
                     handle._run_uses.pop(id(resources), None)
-                resources.retained_domain_uses.pop(self._domain_provenance_key(handle), None)
+                uses.pop(key, None)
 
         if not stragglers and not global_stragglers:
-            _raise_cleanup_first(retire_use, list(resources.retained_domain_uses.values()))
+            _raise_cleanup_first(retire_use, tuple(uses.items()), resources)
             return
 
         _raise_cleanup_first(
@@ -11970,8 +11976,9 @@ class Worker:
             (
                 lambda: self._drain_pending_domain_snapshot(resources, stragglers),
                 lambda: self._drain_pending_global_domain_snapshot(resources, global_stragglers),
-                lambda: _raise_cleanup_first(retire_use, list(resources.retained_domain_uses.values())),
+                lambda: _raise_cleanup_first(retire_use, tuple(uses.items()), resources),
             ),
+            resources,
         )
 
     def _drain_pending_domain_snapshot(self, resources: _RunResources, pending: list[CommDomainHandle]) -> None:
@@ -12008,7 +12015,7 @@ class Worker:
             # after it is safe because the allocation is already gone.
             _remove_pending(handle)
 
-        _raise_cleanup_first(_release, pending)
+        _raise_cleanup_first(_release, pending, resources)
 
     def _drain_pending_global_domain_snapshot(
         self,
@@ -12048,7 +12055,7 @@ class Worker:
                         del resources.pending_release_global_domains[index]
                         break
 
-        _raise_cleanup_first(_release, pending)
+        _raise_cleanup_first(_release, pending, resources)
 
     @staticmethod
     def _domain_free_reclaimed(results: dict[int, BaseException | None], key: int) -> bool:
@@ -13582,7 +13589,7 @@ class Worker:
                 live_domains.pop(handle.name)
 
         try:
-            _raise_cleanup_first(_release, list(live_domains.values())[::-1])
+            _raise_cleanup_first(_release, list(live_domains.values())[::-1], resources)
         except BaseException as exc:
             if (
                 resources is None
@@ -13720,7 +13727,7 @@ class Worker:
                 live_domains.pop(handle.name)
 
         try:
-            _raise_cleanup_first(_release, list(live_domains.values())[::-1])
+            _raise_cleanup_first(_release, list(live_domains.values())[::-1], resources)
         except BaseException as exc:
             if (
                 resources is None
@@ -18108,6 +18115,10 @@ class Worker:
         run_id = handle._run_id
         assert run_id is not None
         with predecessor._cv:
+            # A terminal publisher can skip the lock while this list is
+            # absent. A later registration observes terminal and resolves itself.
+            if predecessor._success_successors is None:
+                predecessor._success_successors = []
             terminal = predecessor._terminal
             if not terminal:
                 predecessor._success_successors.append(run_id)
@@ -18261,72 +18272,73 @@ class Worker:
             self._retire_native_submission(handle)
         return native_error
 
-    def _run_cleanup_cursor(
+    @staticmethod
+    def _needs_domain_sweep(domains: dict[str, CommDomainHandle], ordered: bool) -> bool:
+        if ordered or not domains:
+            return bool(domains)
+        for domain in domains.values():
+            if not domain.retain_after_run or domain.released:
+                return True
+        return False
+
+    def _release_host_mapping_uses(self, resources: _RunResources, run_id: int) -> None:
+        if self._host_group_mappings is not None:
+            self._host_group_mappings.release(run_id)
+        resources.retained_host_run_id = None
+        resources.release_mpi_host_backings()
+
+    def _release_native_run(self, orch: Orchestrator | None, run_id: int) -> None:
+        if orch is None:
+            raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
+        orch._release_run(run_id)
+
+    def _cleanup_run(
         self,
+        cleanup: _RunCleanup,
         resources: _RunResources,
         run_id: int,
         orch: Orchestrator | None,
         native_error: BaseException | None,
         l2_draining: bool,
-    ) -> _RunFinalizationCursor:
-        """Build one-shot cleanup in ownership order after the execution fence."""
+    ) -> None:
+        """Retire run-owned resources after the execution fence, in ownership order."""
+        step = cleanup.step
+        failed = native_error is not None
 
-        def _release_native_run() -> None:
-            if orch is None:
-                raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
-            orch._release_run(run_id)
-
-        def _release_host_mapping_uses() -> None:
-            if self._host_group_mappings is not None:
-                self._host_group_mappings.release(run_id)
-            resources.retained_host_run_id = None
-            resources.release_mpi_host_backings()
-
-        steps: list[tuple[str, Any]] = []
         if native_error is not None:
-            steps.append(("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, l2_draining)))
+            step("endpoint_poison", self._poison_run_endpoint, native_error, resources, l2_draining)
         if resources.remote_slot_refs:
-            steps.append(("remote_slot_refs", lambda: self._release_active_remote_slot_refs(resources)))
-        # Releasing this run's claims can unblock frees from earlier runs.
-        steps.append(("remote_frees", self._flush_pending_remote_frees))
-        steps.append(("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)))
+            step("remote_slot_refs", self._release_active_remote_slot_refs, resources)
+        # Earlier runs may have left pending frees even if this run holds no slots.
+        step("remote_frees", self._flush_pending_remote_frees)
+        step("region_instances", self._region_instance_registry.cleanup_run, resources)
         if resources.worker_chip_orch_comm_host_buffers:
-            steps.append(("worker_chip_host_buffers", resources.worker_chip_orch_comm_host_buffers.clear))
-        # Only releases can arrive after the fence. Retirement below always
-        # claims late requests, including those enqueued by an earlier step.
+            step("worker_chip_host_buffers", resources.worker_chip_orch_comm_host_buffers.clear)
+        # release() moves domains from live to pending under this lock.
+        # Each tier observes releases accepted while earlier steps were running.
         with resources.domain_lock:
-            sweep_domains = bool(
-                resources.live_domains
-                or resources.live_global_domains
-                or resources.pending_release_domains
-                or resources.pending_release_global_domains
+            pending_global = bool(resources.pending_release_global_domains)
+            sweep_global = self._needs_domain_sweep(
+                resources.live_global_domains, failed or resources.requires_ordered_cleanup
             )
-        if sweep_domains:
-            steps.extend(
-                (
-                    (
-                        "pending_global_domains",
-                        lambda: self._execute_pending_global_domain_releases(resources),
-                    ),
-                    (
-                        "live_global_domains",
-                        lambda: self._release_all_live_global_domains(
-                            resources,
-                            include_retained=native_error is not None,
-                        ),
-                    ),
-                    ("pending_domains", lambda: self._execute_pending_domain_releases(resources)),
-                    (
-                        "live_domains",
-                        lambda: self._release_all_live_domains(resources, include_retained=native_error is not None),
-                    ),
-                )
-            )
-        steps.append(("retire_domains", lambda: self._retire_run_domains(resources)))
-        steps.append(("native_run", _release_native_run))
+        if pending_global:
+            step("pending_global_domains", self._execute_pending_global_domain_releases, resources)
+        if sweep_global:
+            step("live_global_domains", self._release_all_live_global_domains, resources, include_retained=failed)
+        with resources.domain_lock:
+            pending_local = bool(resources.pending_release_domains)
+            sweep_local = self._needs_domain_sweep(resources.live_domains, failed or resources.requires_ordered_cleanup)
+        if pending_local:
+            step("pending_domains", self._execute_pending_domain_releases, resources)
+        if sweep_local:
+            step("live_domains", self._release_all_live_domains, resources, include_retained=failed)
+        step("retire_domains", self._retire_run_domains, resources)
+        if resources.domain_interrupt is not None:
+            raise resources.domain_interrupt
+        step("native_run", self._release_native_run, orch, run_id)
         if resources.retained_host_run_id is not None or resources.mpi_host_views:
-            steps.append(("host_mapping_uses", _release_host_mapping_uses))
-        return _RunFinalizationCursor(steps=tuple(steps))
+            step("host_mapping_uses", self._release_host_mapping_uses, resources, run_id)
+        cleanup.incomplete = False
 
     def _finalize_run_handle_unlocked(  # noqa: PLR0912 -- one extra branch for the L2 pop-under-lock guard
         self,
@@ -18374,8 +18386,7 @@ class Worker:
         # failed leaves collective device state nobody can describe, and poisons
         # the worker. Reporting a task failure as a cleanup failure would
         # permanently poison a worker whose cleanup was fine.
-        cursor: _RunFinalizationCursor | None = None
-        outer_error: BaseException | None = None
+        cleanup = _RunCleanup(_after_step)
         try:
             resources = handle._resources
             orch = self._orch
@@ -18395,10 +18406,11 @@ class Worker:
                 self._publish_abandoned_run(handle, native_error)
                 return native_error
             try:
-                self._stop_run_ccu_domains(resources, native_error)
+                if native_error is not None:
+                    self._stop_run_ccu_domains(resources, native_error)
             except BaseException:
-                # This is a release barrier, not an independent cursor action:
-                # every peer window and run keepalive survives until close retries it.
+                # Every peer window and run keepalive survives until close
+                # retries the CCU stop barrier.
                 assert native_error is not None
                 handle._cache_finalization_error(native_error)
                 self._publish_abandoned_run(handle, native_error)
@@ -18407,21 +18419,16 @@ class Worker:
             # Another run may reclaim a shared window as soon as this flag is visible.
             resources.domains_fenced = True
 
-            cursor = self._run_cleanup_cursor(resources, run_id, orch, native_error, l2_draining)
-            cursor.drain(_after_step)
+            self._cleanup_run(cleanup, resources, run_id, orch, native_error, l2_draining)
         except BaseException as exc:  # noqa: BLE001
-            # Any escape outside a committed cursor edge has ambiguous cleanup
-            # ownership. Native teardown is its only safe reclamation boundary.
-            outer_error = exc
-            if cursor is not None:
-                cursor.remember_boundary_error(exc)
-                cursor.incomplete = True
+            # An interrupted operation can have side effects and cannot be replayed.
+            cleanup.remember_boundary_error(exc)
 
-        cleanup_error = None if cursor is None else cursor.cleanup_error
-        deferred_error = None if cursor is None else cursor.deferred_error
-        deferred_interrupt = None if cursor is None else cursor.deferred_interrupt
-        boundary_error = outer_error if cursor is None else cursor.boundary_error
-        incomplete = cursor is None or cursor.incomplete or not cursor.exhausted
+        cleanup_error = cleanup.cleanup_error
+        deferred_error = cleanup.deferred_error
+        deferred_interrupt = cleanup.deferred_interrupt
+        boundary_error = cleanup.boundary_error
+        incomplete = cleanup.incomplete
         abandonment_error: RuntimeError | None = None
         if incomplete:
             abandonment_error = RuntimeError(
