@@ -110,7 +110,7 @@ Tensor make_device_tensor() {
 
 TEST(BufferAbi, StructSizesAreFrozen) {
     EXPECT_EQ(sizeof(CanonicalIdentity), 32u);
-    EXPECT_EQ(sizeof(Tensor), 168u);
+    EXPECT_EQ(sizeof(Tensor), 200u);
     EXPECT_EQ(sizeof(BufferDescriptor), 88u);
 }
 
@@ -118,6 +118,45 @@ TEST(BufferAbi, ConstantsAreFrozen) {
     EXPECT_EQ(BUFFER_DESCRIPTOR_MAGIC, 0x5342);
     EXPECT_EQ(OWNER_INSTANCE_ID_BYTES, 8u);
     EXPECT_EQ(DESC_MAX_BYTES, 32u);
+}
+
+TEST(BufferAbi, SixtyFourBitStridesValidateAndComputeOverlap) {
+    constexpr uint64_t kPages = 300000ULL;
+    constexpr uint64_t kSourceStride = kPages * 64ULL * 288ULL;  // 5,529,600,000 > UINT32_MAX
+    static_assert(kSourceStride > UINT32_MAX);
+
+    Tensor full = make_device_tensor();
+    full.buffer.nbytes = 5ULL * kSourceStride;
+    full.byte_offset = 0;
+    full.dtype = DataType::UINT8;
+    full.ndims = 5;
+    full.shapes[0] = 5;
+    full.shapes[1] = static_cast<uint32_t>(kPages);
+    full.shapes[2] = 64;
+    full.shapes[3] = 1;
+    full.shapes[4] = 288;
+    full.strides[0] = kSourceStride;
+    full.strides[1] = 64ULL * 288ULL;
+    full.strides[2] = 288ULL;
+    full.strides[3] = 288ULL;
+    full.strides[4] = 1ULL;
+    EXPECT_NO_THROW(validate_tensor(full));
+    EXPECT_EQ(tensor_extent_bytes(full), 5ULL * kSourceStride);
+
+    Tensor slice0 = full;
+    slice0.shapes[0] = 1;
+    slice0.byte_offset = 0;
+    Tensor slice2 = full;
+    slice2.shapes[0] = 1;
+    slice2.byte_offset = 2ULL * kSourceStride;
+    EXPECT_NO_THROW(validate_tensor(slice0));
+    EXPECT_NO_THROW(validate_tensor(slice2));
+    EXPECT_EQ(tensor_overlap(tensor_footprint(slice0), tensor_footprint(slice2)), TensorOverlap::NONE);
+    EXPECT_EQ(tensor_overlap(tensor_footprint(full), tensor_footprint(slice2)), TensorOverlap::COVERED);
+
+    Tensor overflow = full;
+    overflow.strides[0] = UINT64_MAX;
+    EXPECT_THROW(validate_tensor(overflow), std::invalid_argument);
 }
 
 TEST(BufferAbi, EnumValuesAreFrozen) {

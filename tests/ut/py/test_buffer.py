@@ -164,8 +164,9 @@ def test_tensor_index_rejects_invalid_or_unrepresentable_views():
         _ = x[::-1]
     with pytest.raises(ValueError, match="step"):
         _ = x[::0]
+    assert x[:: 1 << 30].strides == (4 << 30, 1)
     with pytest.raises(ValueError, match="stride"):
-        _ = x[:: 1 << 30]
+        _ = x[:: 1 << 62]
 
 
 def test_tensor_constructor_consumes_iterables_once_and_preserves_legacy_descriptor_form():
@@ -596,15 +597,23 @@ def test_default_strides_are_row_major():
     assert buffer.tensor(shapes=(24,), dtype=DataType.FLOAT32).strides == (1,)
 
 
-def test_a_contiguous_stride_that_does_not_fit_uint32_is_refused():
-    # A stride is a u32 wire field. Wrapping a suffix product into one silently yields a SMALL stride,
-    # whose extent then fits inside a large enough backing -- so validate_tensor's bound check would
-    # admit a view that really spans past it. The overflow has to be the refusal.
-    buffer = wrap_device_malloc(0x1000, 1 << 34, mint_owner_instance_id(), 1, "L3")
-    with pytest.raises(ValueError, match="stride does not fit in uint32"):
-        buffer.tensor(shapes=(2, 65537, 65537), dtype=DataType.UINT8)
-    # The trailing product is the element count, never stored as a stride, so it may exceed u32.
-    assert buffer.tensor(shapes=(2, 1 << 31), dtype=DataType.UINT8).strides == (1 << 31, 1)
+def test_contiguous_and_sliced_64bit_strides_beyond_4gib():
+    # Strides are u64 wire fields, so contiguous views whose outer stride exceeds 2^32 - 1
+    # (e.g. a packed uint8 KV cache pool with >4 GiB per source slice) are represented exactly.
+    pages = 300_000
+    source_stride = pages * 64 * 288  # 5,529,600,000 > UINT32_MAX
+    assert source_stride > (1 << 32) - 1
+    buffer = wrap_device_malloc(0x1000, 5 * source_stride, mint_owner_instance_id(), 1, "L3")
+    full = buffer.tensor(shapes=(5, pages, 64, 1, 288), dtype=DataType.UINT8)
+    assert full.strides == (source_stride, 64 * 288, 288, 288, 1)
+    assert full[2].byte_offset == 2 * source_stride
+    assert full[2].shapes == (pages, 64, 1, 288)
+    assert full[::2].strides == (2 * source_stride, 64 * 288, 288, 288, 1)
+
+    # A suffix product that does not fit in u64 still fails fast instead of wrapping.
+    huge_buffer = wrap_device_malloc(0x1000, (1 << 63), mint_owner_instance_id(), 2, "L3")
+    with pytest.raises(ValueError, match="stride does not fit in uint64"):
+        huge_buffer.tensor(shapes=(2, 1 << 31, 1 << 31, 1 << 3), dtype=DataType.UINT8)
 
 
 def test_shapes_accepts_any_iterable():
@@ -1526,7 +1535,7 @@ def test_mailbox_rejects_unknown_transfer_instead_of_defaulting():
 
     descriptor = _descriptor_with_path_id(0)
     raw = bytearray(encode_blob([descriptor.tensor((2,), DataType.FLOAT32)]))
-    raw[8 + 165] = 255  # Invocation transfer; offset independent of the decoder.
+    raw[8 + 197] = 255  # Invocation transfer; offset independent of the decoder.
     blob = ctypes.create_string_buffer(bytes(raw))
     with pytest.raises(ValueError, match="unknown tensor transfer"):
         read_args_from_blob(ctypes.addressof(blob), len(blob))

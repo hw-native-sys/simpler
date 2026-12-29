@@ -535,7 +535,7 @@ std::vector<uint8_t> encode_tensor(const Tensor &tensor) {
     for (uint32_t i = 0; i < tensor.ndims; ++i)
         put_u32(out, tensor.shapes[i]);
     for (uint32_t i = 0; i < tensor.ndims; ++i)
-        put_u32(out, tensor.strides[i]);
+        put_u64(out, tensor.strides[i]);
     put_u32(out, static_cast<uint32_t>(tensor.dtype));
     return out;
 }
@@ -572,7 +572,7 @@ Tensor decode_tensor(const uint8_t *data, size_t size, size_t &offset) {
     for (uint32_t i = 0; i < ndims; ++i)
         tensor.shapes[i] = get_u32(data, size, offset);
     for (uint32_t i = 0; i < ndims; ++i)
-        tensor.strides[i] = get_u32(data, size, offset);
+        tensor.strides[i] = get_u64(data, size, offset);
     uint32_t dtype = get_u32(data, size, offset);
     ensure(valid_dtype(dtype), "remote_wire: unknown tensor dtype");
     tensor.dtype = static_cast<DataType>(dtype);

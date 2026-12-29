@@ -1224,14 +1224,14 @@ TEST_F(TrbRuntimeTempBufferTest, HostBindingStagesOnlyTheDenseSingletonViewAndPr
     Runtime runtime = make_runtime();
     std::vector<uint8_t> storage(127, 0x37);
     const uint32_t shape[] = {64, 1};
-    const uint32_t gapped_strides[] = {2, 64};
+    const uint64_t gapped_strides[] = {2, 64};
     ChipStorageTaskArgs gapped;
     gapped.add_tensor(make_tensor_strided(storage.data(), shape, gapped_strides, 2, DataType::UINT8));
     EXPECT_EQ(bind_runtime(runtime, api_, gapped), PTO_RUNTIME_ERR_UNSUPPORTED);
     EXPECT_EQ(fake_.device_malloc_count, 0);
     EXPECT_FALSE(runtime.has_pending_outputs());
 
-    const uint32_t dense_strides[] = {1, 64};
+    const uint64_t dense_strides[] = {1, 64};
     ChipStorageTaskArgs dense;
     dense.add_tensor(make_tensor_strided(storage.data(), shape, dense_strides, 2, DataType::UINT8));
     ASSERT_EQ(bind_runtime(runtime, api_, dense), 0);
@@ -1250,7 +1250,7 @@ TEST_F(TrbRuntimeTempBufferTest, HostBindingStagesOnlyTheDenseSingletonViewAndPr
 TEST_F(TrbRuntimeTempBufferTest, RejectsUnsupportedHostLayoutBeforeReadingEarlierArguments) {
     Runtime runtime = make_runtime();
     const uint32_t shape[] = {2, 2};
-    const uint32_t strides[] = {3, 1};
+    const uint64_t strides[] = {3, 1};
     // A preflight that reaches the earlier input's bytes faults immediately.
     const ChipTensor first = make_tensor_external(reinterpret_cast<void *>(1), shape, 2, DataType::UINT8);
     for (bool offset_view : {false, true}) {
@@ -1279,7 +1279,7 @@ TEST_F(TrbRuntimeTempBufferTest, AcceptsStridedDeviceViewWithOffsetWithoutTensor
     Runtime runtime = make_runtime();
     std::vector<uint8_t> storage(6, 0x37);
     const uint32_t shape[] = {2, 2};
-    const uint32_t strides[] = {3, 1};
+    const uint64_t strides[] = {3, 1};
     ChipTensor tensor = make_tensor_strided(
         storage.data(), shape, strides, 2, DataType::UINT8, AddressSpace::DEVICE, TensorTransfer::NONE
     );

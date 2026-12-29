@@ -26,7 +26,7 @@ struct NativeArguments {
     }
     [[gnu::noinline]] void tensor(
         uint32_t index, const ChipTaskArgs &root, uint32_t window, uint64_t offset, DataType dtype,
-        std::initializer_list<uint32_t> shape, std::initializer_list<uint32_t> stride, TensorArgType tag
+        std::initializer_list<uint32_t> shape, std::initializer_list<uint64_t> stride, TensorArgType tag
     ) {
         if (index >= tensors.size() || window >= uint32_t(root.tensor_count()) || shape.size() != stride.size() ||
             !shape.size() || shape.size() > 5)
@@ -35,7 +35,7 @@ struct NativeArguments {
         uint64_t extent = 1;
         auto step = stride.begin();
         for (auto dimension : shape) {
-            if (!dimension || !*step || uint64_t(dimension - 1) * *step > UINT64_MAX - extent)
+            if (!dimension || !*step || uint64_t(dimension - 1) > (UINT64_MAX - extent) / *step)
                 throw std::invalid_argument("invalid native Tensor shape or stride");
             extent += uint64_t(dimension - 1) * *step++;
         }

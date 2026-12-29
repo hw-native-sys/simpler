@@ -62,7 +62,7 @@ namespace simpler::hbg {
  * Layout: cache line 1 holds hot-path fields (buffer, owner_task_id,
  * start_offset, version, ndims, dtype, flags, shapes); cache line 2 holds
  * stride + cached extent_elem. The fields themselves live in TensorData, which is
- * the same set packed to 96 bytes for the Graph image; Tensor adds only the
+ * the same set packed to 112 bytes for the Graph image; Tensor adds only the
  * alignment that puts the hot set in one line.
  *
  * Construction:
@@ -80,7 +80,7 @@ namespace simpler::hbg {
  *
  * Adds 64-byte alignment and nothing else: the hot set then occupies exactly one
  * cache line, so every field a dispatch reads comes in a single fetch. The alignment
- * is also what rounds 96 up to 128, which is where the second line's spare 32 bytes
+ * is also what rounds 112 up to 128, which is where the second line's spare 16 bytes
  * come from — they are padding, not a field, and no reader may rely on their content.
  *
  * Declaring a data member here would end the standard layout the device copy requires:
@@ -168,7 +168,8 @@ struct alignas(64) Tensor : TensorData {
         uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(in_ndims) - 1; i >= 0; --i) {
             shapes[i] = in_shapes[i];
-            strides[i] = static_cast<uint32_t>(s);
+            strides[i] = s;
+            always_assert(in_shapes[i] == 0 || s <= UINT64_MAX / in_shapes[i]);
             s *= in_shapes[i];
         }
         extent_elem_cache = s;
@@ -288,11 +289,12 @@ struct alignas(64) Tensor : TensorData {
         // stride forward before patching the sliced dim.
         for (uint32_t i = 0; i < ndims; i++)
             result.strides[i] = strides[i];
-        const uint32_t old_stride_d = strides[dim];
-        result.start_offset += static_cast<uint64_t>(start) * static_cast<uint64_t>(old_stride_d);
+        const uint64_t old_stride_d = strides[dim];
+        result.start_offset += static_cast<uint64_t>(start) * old_stride_d;
         const uint32_t new_len = (end - start + step - 1) / step;
         result.shapes[dim] = new_len;
-        result.strides[dim] = static_cast<uint32_t>(static_cast<uint64_t>(old_stride_d) * step);
+        always_assert(old_stride_d <= UINT64_MAX / step);
+        result.strides[dim] = old_stride_d * step;
         result.manual_dep = in_manual_dep;
         result.refresh_derived();
         result.assert_in_buffer_bounds();
@@ -320,7 +322,8 @@ struct alignas(64) Tensor : TensorData {
         uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(new_ndims) - 1; i >= 0; --i) {
             result.shapes[i] = new_shapes[i];
-            result.strides[i] = static_cast<uint32_t>(s);
+            result.strides[i] = s;
+            always_assert(new_shapes[i] == 0 || s <= UINT64_MAX / new_shapes[i]);
             s *= new_shapes[i];
         }
         result.is_contiguous = true;
@@ -438,9 +441,13 @@ private:
         uint64_t expected{1};
         bool contiguous{true};
 
-        __attribute__((always_inline)) void include(uint32_t size, uint32_t stride) {
+        __attribute__((always_inline)) void include(uint32_t size, uint64_t stride) {
             if (!tensor_stride_is_contiguous(size, stride, expected)) contiguous = false;
-            if (size != 0) extent += static_cast<uint64_t>(size - 1) * stride;
+            if (size != 0) {
+                const uint64_t span = tensor_mul_sat(static_cast<uint64_t>(size - 1), stride);
+                always_assert(span <= UINT64_MAX - extent);
+                extent += span;
+            }
             expected *= size;
         }
     };
@@ -472,7 +479,7 @@ private:
         AddressSpace address_space
     );
     friend inline Tensor make_tensor_strided(
-        void *addr, const uint32_t shapes[], const uint32_t strides[], uint32_t ndims, DataType dtype, bool manual_dep,
+        void *addr, const uint32_t shapes[], const uint64_t strides[], uint32_t ndims, DataType dtype, bool manual_dep,
         int32_t version, AddressSpace address_space
     );
 };
@@ -509,7 +516,7 @@ inline Tensor make_tensor_external(
 // buffer.size is the element extent in bytes.
 // =============================================================================
 inline Tensor make_tensor_strided(
-    void *addr, const uint32_t shapes[], const uint32_t strides[], uint32_t ndims, DataType dtype = DataType::FLOAT32,
+    void *addr, const uint32_t shapes[], const uint64_t strides[], uint32_t ndims, DataType dtype = DataType::FLOAT32,
     bool manual_dep = false, int32_t version = 0, AddressSpace address_space = AddressSpace::DEVICE
 ) {
     always_assert(ndims > 0 && ndims <= MAX_TENSOR_DIMS);
@@ -527,7 +534,9 @@ inline Tensor make_tensor_strided(
         t.strides[i] = strides[i];
     }
     t.refresh_derived();  // extent_elem_cache + is_contiguous from shapes/strides
-    t.buffer.size = t.extent_elem_cache * get_element_size(dtype);
+    const uint64_t elem_size = get_element_size(dtype);
+    always_assert(elem_size == 0 || t.extent_elem_cache <= UINT64_MAX / elem_size);
+    t.buffer.size = t.extent_elem_cache * elem_size;
     return t;
 }
 

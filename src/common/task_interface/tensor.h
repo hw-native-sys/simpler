@@ -33,7 +33,7 @@
 // part of the wire/host-facing ChipTensor definition.
 
 /**
- * ChipTensor — a task argument as it arrives at the chip runtime (72 B).
+ * ChipTensor — a task argument as it arrives at the chip runtime (96 B).
  *
  * Names a resolved buffer, a strided view of it, and the requested transfer. A caller
  * knows where the memory is and what shape it is read in; it has no basis for
@@ -62,9 +62,10 @@
 struct ChipTensor {
     PTOBufferHandle buffer;             // Underlying memory buffer (addr in bytes, size in bytes)
     uint64_t start_offset;              // 1D ELEMENT offset of the view origin into `buffer`
+    uint64_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0
     uint32_t shapes[MAX_TENSOR_DIMS];   // View shape per dimension (elements)
-    uint32_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0
     uint32_t ndims;                     // Number of dimensions used
+    uint8_t _pad[4];                    // Explicit alignment padding before trailing flags
     DataType dtype;                     // Data type of tensor elements
     // Internal invocation carrier: changing location requires checking the request too.
     // The bind preflight rejects invalid pairs; transfer is not part of buffer identity.
@@ -90,12 +91,14 @@ struct ChipTensor {
     /// 1 + Σ (shapes[i]-1) · strides[i]. Computed, not cached: a runtime that reads
     /// this per task caches it on its own Tensor.
     [[nodiscard]] uint64_t extent_elem() const {
-        uint64_t last = 0;
+        uint64_t extent = 1;
         for (uint32_t i = 0; i < ndims; i++) {
             if (shapes[i] == 0) continue;
-            last += static_cast<uint64_t>(shapes[i] - 1) * static_cast<uint64_t>(strides[i]);
+            const uint64_t span = tensor_mul_sat(static_cast<uint64_t>(shapes[i] - 1), strides[i]);
+            always_assert(span <= UINT64_MAX - extent);
+            extent += span;
         }
-        return last + 1;
+        return extent;
     }
 
     /// PyTorch-style contiguity: only dimensions of size > 1 must have row-major strides.
@@ -136,10 +139,11 @@ struct ChipTensor {
         transfer = in_transfer;
         tag = TensorArgType::INPUT;
         start_offset = 0;
-        uint32_t s = 1;
+        uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(in_ndims) - 1; i >= 0; --i) {
             shapes[i] = in_shapes[i];
             strides[i] = s;
+            always_assert(in_shapes[i] == 0 || s <= UINT64_MAX / in_shapes[i]);
             s *= in_shapes[i];
         }
     }
@@ -183,9 +187,9 @@ static_assert(
     std::is_trivially_copyable_v<ChipTensor> && std::is_standard_layout_v<ChipTensor>,
     "ChipTensor crosses the runtime.so ABI as raw bytes"
 );
-static_assert(sizeof(ChipTensor) == 72, "ChipTensor is the 72-byte L2 argument ABI");
-static_assert(offsetof(ChipTensor, tag) == 71, "ChipTensor invocation direction is runtime ABI");
-static_assert(offsetof(ChipTensor, transfer) == 70, "ChipTensor transfer is runtime ABI");
+static_assert(sizeof(ChipTensor) == 96, "ChipTensor is the 96-byte L2 argument ABI");
+static_assert(offsetof(ChipTensor, tag) == 95, "ChipTensor invocation direction is runtime ABI");
+static_assert(offsetof(ChipTensor, transfer) == 94, "ChipTensor transfer is runtime ABI");
 
 // =============================================================================
 // ChipTensor factories — the controlled construction entries. Host-side consumers
@@ -212,7 +216,7 @@ inline ChipTensor make_tensor_external(
 /// `strides[]` are element strides and may be non-row-major, as from a transpose /
 /// permute / step-sliced wire Tensor. buffer.size is the element extent in bytes.
 inline ChipTensor make_tensor_strided(
-    void *addr, const uint32_t shapes[], const uint32_t strides[], uint32_t ndims, DataType dtype,
+    void *addr, const uint32_t shapes[], const uint64_t strides[], uint32_t ndims, DataType dtype,
     AddressSpace address_space, TensorTransfer transfer
 ) {
     always_assert(ndims > 0 && ndims <= MAX_TENSOR_DIMS);
@@ -227,7 +231,10 @@ inline ChipTensor make_tensor_strided(
         t.shapes[i] = shapes[i];
         t.strides[i] = strides[i];
     }
-    t.buffer.size = t.extent_elem() * get_element_size(dtype);
+    const uint64_t extent = t.extent_elem();
+    const uint64_t elem_size = get_element_size(dtype);
+    always_assert(elem_size == 0 || extent <= UINT64_MAX / elem_size);
+    t.buffer.size = extent * elem_size;
     return t;
 }
 
@@ -240,7 +247,7 @@ inline ChipTensor make_tensor_external(
 }
 
 inline ChipTensor make_tensor_strided(
-    void *addr, const uint32_t shapes[], const uint32_t strides[], uint32_t ndims, DataType dtype = DataType::FLOAT32,
+    void *addr, const uint32_t shapes[], const uint64_t strides[], uint32_t ndims, DataType dtype = DataType::FLOAT32,
     AddressSpace space = AddressSpace::HOST
 ) {
     return make_tensor_strided(addr, shapes, strides, ndims, dtype, space, legacy_tensor_transfer(space));

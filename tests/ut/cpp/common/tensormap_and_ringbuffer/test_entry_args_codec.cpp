@@ -631,4 +631,30 @@ TEST_F(EntryArgsCodec, DirectDecodeMatchesFromBoundarySemantics) {
     }
 }
 
+TEST_F(EntryArgsCodec, Accepts64BitStridesAndRejectsShapeStrideMulOverflow) {
+    constexpr uint64_t kPages = 300000ULL;
+    constexpr uint64_t kSourceStride = kPages * 64ULL * 288ULL;  // 5,529,600,000 > UINT32_MAX
+    const uint32_t shapes[] = {5, static_cast<uint32_t>(kPages), 64, 1, 288};
+    ChipTensor large =
+        make_tensor_external(reinterpret_cast<void *>(0x100000), shapes, 5, DataType::UINT8, AddressSpace::DEVICE);
+    ASSERT_EQ(large.strides[0], kSourceStride);
+
+    std::vector<unsigned char> packet(entry_payload_bytes(1, 0));
+    std::memcpy(packet.data(), &large, sizeof(large));
+    EntryArgsStorage out{};
+    const EntryCallableIdentity id{1, 1, 1, 0};
+    ASSERT_TRUE(consume_entry_payload(packet.data(), packet.size(), id, &out));
+    EXPECT_EQ(out.tensor_count(), 1);
+    EXPECT_TRUE(out.tensor(0).is_contiguous);
+    EXPECT_EQ(out.tensor(0).strides[0], kSourceStride);
+    EXPECT_EQ(out.tensor(0).extent_elem_cache, 5ULL * kSourceStride);
+
+    ChipTensor overflow = large;
+    overflow.strides[0] = UINT64_MAX;
+    std::memcpy(packet.data(), &overflow, sizeof(overflow));
+    EntryArgsStorage bad_out{};
+    EXPECT_FALSE(consume_entry_payload(packet.data(), packet.size(), id, &bad_out));
+    EXPECT_EQ(bad_out.tensor_count(), 0);
+}
+
 }  // namespace

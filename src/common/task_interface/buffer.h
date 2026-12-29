@@ -254,9 +254,9 @@ inline constexpr int MAX_WIRE_TENSOR_DIMS = 8;
 struct Tensor {
     BufferDescriptor buffer;
     uint64_t byte_offset;
+    uint64_t strides[MAX_WIRE_TENSOR_DIMS];
     uint32_t ndims;
     uint32_t shapes[MAX_WIRE_TENSOR_DIMS];
-    uint32_t strides[MAX_WIRE_TENSOR_DIMS];
     DataType dtype;
     uint8_t _pad[3];
 };
@@ -500,7 +500,7 @@ struct TensorFootprint {
     uint64_t byte_offset{0};
     uint64_t backing_nbytes{0};
     uint32_t shapes[MAX_WIRE_TENSOR_DIMS]{};
-    uint32_t strides[MAX_WIRE_TENSOR_DIMS]{};  // in elements, as on Tensor
+    uint64_t strides[MAX_WIRE_TENSOR_DIMS]{};  // in elements, as on Tensor
     uint32_t ndims{0};
     DataType dtype{};
 
@@ -582,16 +582,14 @@ inline TensorOverlap tensor_overlap(const TensorFootprint &probe, const TensorFo
     // the backing up leaves A[0] larger than the truth, which only loosens the bounds check below —
     // A[0] is never used as anything but an upper bound, so it can produce neither a false NONE nor
     // a false COVERED.
-    uint32_t ref_shapes[MAX_WIRE_TENSOR_DIMS] = {};
+    uint64_t ref_shapes[MAX_WIRE_TENSOR_DIMS] = {};
     for (uint32_t i = 1; i < ndims; ++i) {
         ref_shapes[i] = probe.strides[i - 1] / probe.strides[i];
     }
     const uint64_t numel_storage = probe.backing_nbytes / elem;
-    const uint32_t stride0 = probe.strides[0];
+    const uint64_t stride0 = probe.strides[0];
     if (numel_storage % stride0 != 0) return TensorOverlap::PARTIAL;
-    const uint64_t ref_shape0 = numel_storage / stride0;
-    if (ref_shape0 > UINT32_MAX) return TensorOverlap::PARTIAL;
-    ref_shapes[0] = static_cast<uint32_t>(ref_shape0);
+    ref_shapes[0] = numel_storage / stride0;
 
     // Decompose each origin into per-axis coordinates. `strides[i] == prod(A[i+1..])`, so dividing
     // the remainder by strides[i] yields axis i directly. A non-zero final remainder means the
@@ -634,10 +632,10 @@ inline bool tensors_overlap(const Tensor &a, const Tensor &b) {
 }
 
 static_assert(std::is_trivially_copyable_v<Tensor> && std::is_standard_layout_v<Tensor>);
-static_assert(sizeof(Tensor) == 168, "Tensor is wire ABI");
+static_assert(sizeof(Tensor) == 200, "Tensor is wire ABI");
 static_assert(offsetof(Tensor, buffer) == 0);
 static_assert(offsetof(Tensor, byte_offset) == 88);
-static_assert(offsetof(Tensor, ndims) == 96);
-static_assert(offsetof(Tensor, shapes) == 100);
-static_assert(offsetof(Tensor, strides) == 132);
-static_assert(offsetof(Tensor, dtype) == 164);
+static_assert(offsetof(Tensor, strides) == 96);
+static_assert(offsetof(Tensor, ndims) == 160);
+static_assert(offsetof(Tensor, shapes) == 164);
+static_assert(offsetof(Tensor, dtype) == 196);

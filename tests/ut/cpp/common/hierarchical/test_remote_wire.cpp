@@ -193,6 +193,33 @@ TEST(RemoteWire, TensorRecordPreservesAllHostAxes) {
     EXPECT_EQ(tensor_extent_bytes(view), 256u);
 }
 
+TEST(RemoteWire, TensorRecordPreserves64BitStrides) {
+    constexpr uint64_t kPages = 300000ULL;
+    constexpr uint64_t kSourceStride = kPages * 64ULL * 288ULL;  // 5,529,600,000 > UINT32_MAX
+    Tensor arg = remote_arg_tensor();
+    arg.dtype = DataType::UINT8;
+    arg.ndims = 5;
+    arg.buffer.nbytes = 5ULL * kSourceStride;
+    arg.shapes[0] = 5;
+    arg.shapes[1] = static_cast<uint32_t>(kPages);
+    arg.shapes[2] = 64;
+    arg.shapes[3] = 1;
+    arg.shapes[4] = 288;
+    arg.strides[0] = kSourceStride;
+    arg.strides[1] = 64ULL * 288ULL;
+    arg.strides[2] = 288ULL;
+    arg.strides[3] = 288ULL;
+    arg.strides[4] = 1ULL;
+    const auto encoded = remote_l3::encode_tensor(arg);
+    size_t offset = 0;
+    const auto view = remote_l3::decode_tensor(encoded.data(), encoded.size(), offset);
+    EXPECT_EQ(offset, encoded.size());
+    ASSERT_EQ(view.ndims, 5u);
+    EXPECT_EQ(view.strides[0], kSourceStride);
+    EXPECT_EQ(view.strides[1], 64ULL * 288ULL);
+    EXPECT_EQ(tensor_extent_bytes(view), 5ULL * kSourceStride);
+}
+
 TEST(RemoteWire, TaskPayloadRejectsAnArgWithALocalBacking) {
     remote_l3::TaskPayloadWire payload;
     payload.callable_digest.fill(0xAB);

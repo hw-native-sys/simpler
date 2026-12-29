@@ -69,17 +69,15 @@ inline bool validate_entry_tensor(const ChipTensor &input, uint64_t &extent_out)
         extent_out = empty_tensor_extent(input);
         return true;
     }
-    static_assert(
-        sizeof(input.shapes[0]) <= sizeof(uint32_t) && sizeof(input.strides[0]) <= sizeof(uint32_t),
-        "uint64_t product of 32-bit shape and stride cannot overflow"
-    );
     uint64_t elements = 1;
     uint64_t extent = 1;
     for (uint32_t i = 0; i < input.ndims; ++i) {
         if (SIMPLER_TMR_UNLIKELY(input.strides[i] == 0)) return false;
         if (SIMPLER_TMR_UNLIKELY(u64_mul_overflow(elements, static_cast<uint64_t>(input.shapes[i]), &elements)))
             return false;
-        const uint64_t term = static_cast<uint64_t>(input.shapes[i] - 1) * static_cast<uint64_t>(input.strides[i]);
+        uint64_t term = 0;
+        if (SIMPLER_TMR_UNLIKELY(u64_mul_overflow(static_cast<uint64_t>(input.shapes[i] - 1), input.strides[i], &term)))
+            return false;
         if (SIMPLER_TMR_UNLIKELY(u64_add_overflow(extent, term, &extent))) return false;
     }
     uint64_t total_bytes = 0;
@@ -103,7 +101,7 @@ inline void fill_runtime_tensor_from_validated(const ChipTensor &input, uint64_t
         offsetof(RuntimeTensor, extent_elem_cache) == 64 &&
             offsetof(RuntimeTensor, strides) + sizeof(out.strides) == offsetof(RuntimeTensor, _pad_cl2) &&
             offsetof(RuntimeTensor, _pad_cl2) + sizeof(out._pad_cl2) == sizeof(RuntimeTensor) &&
-            sizeof(out._pad_cl2) == 36,
+            sizeof(out._pad_cl2) == 16,
         "fill_runtime_tensor_from_validated must stay aligned with RuntimeTensor fields"
     );
     using OwnerTaskId = decltype(out.owner_task_id);

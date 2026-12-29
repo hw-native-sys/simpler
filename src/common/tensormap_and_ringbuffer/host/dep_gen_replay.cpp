@@ -443,13 +443,13 @@ struct EdgeAnnot {
     uint32_t consumer_ndims;
     uint32_t consumer_shape[MAX_TENSOR_DIMS];
     uint64_t consumer_start_offset;  // 1D element offset
-    uint32_t consumer_strides[MAX_TENSOR_DIMS];
+    uint64_t consumer_strides[MAX_TENSOR_DIMS];
     // Producer side (the slice the producer wrote, from the tensormap entry).
     // Only populated when source == TENSORMAP.
     uint32_t producer_ndims;
     uint32_t producer_shape[MAX_TENSOR_DIMS];
     uint64_t producer_start_offset;
-    uint32_t producer_strides[MAX_TENSOR_DIMS];
+    uint64_t producer_strides[MAX_TENSOR_DIMS];
 };
 
 // One entry in the tensors[] table: the underlying storage, keyed by
@@ -477,7 +477,7 @@ struct TaskArgEntry {
     uint32_t ndims;
     uint32_t shape[MAX_TENSOR_DIMS];
     uint64_t start_offset;  // 1D element offset
-    uint32_t strides[MAX_TENSOR_DIMS];
+    uint64_t strides[MAX_TENSOR_DIMS];
 };
 
 // Every table the replay grows is charged. The aliases exist so the allocator
@@ -582,7 +582,8 @@ void fill_producer(EdgeAnnot &e, const ChipTensorMapEntry &entry) {
 // JSON writer
 // ---------------------------------------------------------------------------
 
-void write_uint_array(std::ofstream &out, const uint32_t *data, uint32_t n) {
+template <typename T>
+void write_uint_array(std::ofstream &out, const T *data, uint32_t n) {
     out << '[';
     for (uint32_t i = 0; i < n; i++) {
         if (i > 0) out << ',';
@@ -602,7 +603,7 @@ bool write_deps_json(
     }
     // Strided tensor representation. tensors[].buffer_numel is the underlying
     // storage element count; tasks[].args[] and edges[] carry per-slice
-    // geometry as (start_offset uint64, strides[] uint32 — runtime invariant
+    // geometry as (start_offset uint64, strides[] uint64 — runtime invariant
     // forbids zero / negative strides, see runtime/tensor.h).
     // "runtime" names the TaskId layout every id below carries. A task id encodes
     // whichever layout its runtime uses and nothing in the value says which, so a
@@ -998,7 +999,7 @@ int emit_deps_json_body(
         // Register tasks[] entry (with per-arg slot info) and any unseen
         // tensors[] entries up-front. ChipTensors are registered from the
         // consumer-side blob so raw_shapes / dtype are populated (the
-        // producer-side ChipTensorMapEntry drops raw_shapes to fit in two
+        // producer-side ChipTensorMapEntry drops raw_shapes to fit in three
         // cache lines).
         TaskTableEntry task_entry{{},        false, false,
                                   {0, 0, 0}, 0u,    ChargedVec<TaskArgEntry>(ChargedAlloc<TaskArgEntry>(&charger))};

@@ -16,21 +16,21 @@
 #include "data_type.h"
 
 // In a size-one dimension the only valid index is zero, so any positive stride is dense.
-inline bool tensor_stride_is_contiguous(uint32_t size, uint32_t stride, uint64_t expected) {
+inline bool tensor_stride_is_contiguous(uint32_t size, uint64_t stride, uint64_t expected) {
     return stride == expected || (size == 1 && stride != 0);
 }
 
 // Copy the active view strides and return the element extent. For a dense, zero-offset
 // view with every dimension larger than one, cache line 1 fully determines the layout.
 template <typename Tensor>
-inline uint64_t copy_tensor_view_strides(const Tensor &source, uint32_t *strides) {
+inline uint64_t copy_tensor_view_strides(const Tensor &source, uint64_t *strides) {
     if (source.is_contiguous && source.start_offset == 0 &&
         std::all_of(source.shapes, source.shapes + source.ndims, [](uint32_t size) {
             return size > 1;
         })) {
         uint64_t extent = 1;
         for (int32_t i = static_cast<int32_t>(source.ndims) - 1; i >= 0; --i) {
-            strides[i] = static_cast<uint32_t>(extent);
+            strides[i] = extent;
             extent *= source.shapes[i];
         }
         return extent;
@@ -40,7 +40,7 @@ inline uint64_t copy_tensor_view_strides(const Tensor &source, uint32_t *strides
     return source.extent_elem_cache;
 }
 
-// Saturating u64 arithmetic for tensor offsets and extents. Shapes and strides are u32;
+// Saturating u64 arithmetic for tensor offsets and extents. Shapes are u32 and strides are u64;
 // their products and sums can exceed a representable byte extent.
 inline uint64_t tensor_mul_sat(uint64_t a, uint64_t b) {
 #if defined(__clang__) || defined(__GNUC__)
@@ -68,14 +68,12 @@ inline constexpr uint64_t TENSOR_EXTENT_UNREPRESENTABLE = UINT64_MAX;
 // Callers that have not yet validated the view must not trust the result for anything but a bound.
 template <size_t Capacity>
 inline uint64_t view_extent_bytes(
-    const uint32_t (&shapes)[Capacity], const uint32_t (&strides)[Capacity], uint32_t ndims, DataType dtype
+    const uint32_t (&shapes)[Capacity], const uint64_t (&strides)[Capacity], uint32_t ndims, DataType dtype
 ) {
     uint64_t last_elem = 0;
     for (uint32_t i = 0; i < ndims && i < Capacity; ++i) {
         if (shapes[i] == 0) continue;
-        last_elem = tensor_add_sat(
-            last_elem, tensor_mul_sat(static_cast<uint64_t>(shapes[i] - 1), static_cast<uint64_t>(strides[i]))
-        );
+        last_elem = tensor_add_sat(last_elem, tensor_mul_sat(static_cast<uint64_t>(shapes[i] - 1), strides[i]));
     }
     return tensor_mul_sat(tensor_add_sat(last_elem, 1), get_element_size(dtype));
 }

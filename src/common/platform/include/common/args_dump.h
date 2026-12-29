@@ -100,33 +100,32 @@ constexpr uint8_t ARGS_DUMP_MAX_FUNC_IDS = 3;
 struct alignas(64) ArgsDumpRecord {
     // === Cache line 1 (64B) ===
     TaskId task_id;                             // Identity, in the minting runtime's layout
-    uint8_t role;                               // ArgsDumpRole (formal callable signature)
-    uint8_t stage;                              // ArgsDumpStage (before/after execution)
-    uint8_t ndims;                              // Number of dimensions
-    uint32_t arg_index;                         // Position in the callable signature
-    uint8_t dtype;                              // DataType raw enum value
-    uint8_t truncated;                          // 1 if payload was truncated (tensor > arena capacity)
-    uint8_t is_contiguous;                      // 1 when source view is already PyTorch-contiguous
-    uint8_t pad0_align;                         // Explicit alignment before 64-bit payload offsets
     uint64_t payload_offset;                    // Monotonic byte offset into thread arena
     uint64_t payload_size;                      // Bytes actually copied (may be < full tensor bytes)
     uint64_t scalar_value;                      // Valid when kind == ArgsDumpKind::SCALAR
+    uint64_t start_offset;                      // 1D ELEMENT offset of the view origin
+    uint32_t arg_index;                         // Position in the callable signature
+    uint16_t func_ids[ARGS_DUMP_MAX_FUNC_IDS];  // active subtask kernel ids (task's mix set); 0xFFFF unknown
+    uint8_t role;                               // ArgsDumpRole (formal callable signature)
+    uint8_t stage;                              // ArgsDumpStage (before/after execution)
+    uint8_t ndims;                              // Number of dimensions
+    uint8_t dtype;                              // DataType raw enum value
+    uint8_t truncated;                          // 1 if payload was truncated (tensor > arena capacity)
+    uint8_t is_contiguous;                      // 1 when source view is already PyTorch-contiguous
     uint8_t kind;                               // ArgsDumpKind
     uint8_t flags;                              // ARGS_DUMP_RECORD_FLAG_*
-    uint16_t func_ids[ARGS_DUMP_MAX_FUNC_IDS];  // active subtask kernel ids (task's mix set); 0xFFFF unknown
     uint8_t func_count;                         // number of valid entries in func_ids
-    uint8_t pad0[7];                            // keep cache line 1 = 64B (6 + 1 + 7 = 14)
+    uint8_t pad0[5];                            // keep cache line 1 = 64B (40 + 4 + 6 + 9 + 5 = 64)
 
     // === Cache line 2 (64B) — strided view descriptor ===
-    // start_offset placed first for 8B alignment without padding gaps; total = 8 + 20 + 20 = 48B.
-    uint64_t start_offset;                     // 1D ELEMENT offset of the view origin
-    uint32_t strides[PLATFORM_DUMP_MAX_DIMS];  // Element stride per dimension (strictly > 0, type-enforced)
+    // strides[5] (40B) + shapes[5] (20B) = 60B; padded to 64B.
+    uint64_t strides[PLATFORM_DUMP_MAX_DIMS];  // Element stride per dimension (strictly > 0, type-enforced)
     uint32_t shapes[PLATFORM_DUMP_MAX_DIMS];   // Current view shape
 } __attribute__((aligned(64)));
 
 static_assert(sizeof(ArgsDumpRecord) == 128, "ArgsDumpRecord must be 128 bytes (2 cache lines)");
 static_assert(
-    offsetof(ArgsDumpRecord, start_offset) == 64, "ArgsDumpRecord::start_offset must start at cache-line 2 (offset 64)"
+    offsetof(ArgsDumpRecord, strides) == 64, "ArgsDumpRecord::strides must start at cache-line 2 (offset 64)"
 );
 
 // =============================================================================
@@ -330,8 +329,8 @@ struct ArgsDumpInfo {
     uint8_t capture_payload;
     uint8_t pad[5];
     uint64_t start_offset;                     // 1D ELEMENT offset of the view origin
+    uint64_t strides[PLATFORM_DUMP_MAX_DIMS];  // Element stride per dimension (strictly > 0, type-enforced)
     uint32_t shapes[PLATFORM_DUMP_MAX_DIMS];   // Current view shape
-    uint32_t strides[PLATFORM_DUMP_MAX_DIMS];  // Element stride per dimension (strictly > 0, type-enforced)
 };
 
 // =============================================================================

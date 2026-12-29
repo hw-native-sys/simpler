@@ -323,8 +323,8 @@ public:
 // The last three bytes of a Tensor slot hold the transfer, tag and one reserved byte.
 inline constexpr size_t TASK_ARG_TRANSFER_OFFSET = offsetof(Tensor, _pad);
 inline constexpr size_t TASK_ARG_TAG_OFFSET = TASK_ARG_TRANSFER_OFFSET + 1;
-static_assert(TASK_ARG_TRANSFER_OFFSET == 165, "mailbox transfer offset is wire ABI");
-static_assert(TASK_ARG_TAG_OFFSET == 166, "mailbox direction offset is wire ABI");
+static_assert(TASK_ARG_TRANSFER_OFFSET == 197, "mailbox transfer offset is wire ABI");
+static_assert(TASK_ARG_TAG_OFFSET == 198, "mailbox direction offset is wire ABI");
 
 // ============================================================================
 // TaskArgsView — zero-copy view over a wire blob

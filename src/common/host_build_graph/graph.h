@@ -25,7 +25,7 @@ inline constexpr int32_t SUB_TASK_MAX_NUM = 1024;
 // of them are pointer-free, fixed-width and position-independent: a reference is an offset
 // from its owning header, never an address.
 //
-// A tensor travels as simpler::hbg::TensorData, the 96-byte base simpler::hbg::Tensor
+// A tensor travels as simpler::hbg::TensorData, the 112-byte base simpler::hbg::Tensor
 // derives from -- see its declaration for why the image cannot hold the aligned form.
 
 // Where one sub-task scalar slot takes its value from: the Graph's own

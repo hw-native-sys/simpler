@@ -537,7 +537,7 @@ def decode_tensor(reader: _Reader) -> Tensor:
     if ndims == 0 or ndims > MAX_WIRE_TENSOR_DIMS:
         raise ValueError("remote_wire: tensor ndims out of range")
     shapes = tuple(reader.u32() for _ in range(ndims))
-    strides = tuple(reader.u32() for _ in range(ndims))
+    strides = tuple(reader.u64() for _ in range(ndims))
     dtype = DataType(reader.u32())
     descriptor = BufferDescriptor(
         identity=CanonicalIdentity(owner_instance_id, buffer_id, generation),

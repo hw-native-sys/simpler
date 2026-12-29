@@ -89,8 +89,8 @@ def test_chip_mailbox_uses_inline_args(platform):
 def test_wse_chip_mailbox_reserves_one_blob_per_request_frame():
     grant = 2
     size, capacity, offsets = worker_mod._chip_mailbox_layout(grant, "wsesim")
-    # Two int32 counts, 168-byte Tensor descriptors and uint64 scalar values.
-    assert capacity == 8 + 168 * limits.MAX_TENSOR_ARGS + 8 * limits.MAX_SCALAR_ARGS
+    # Two int32 counts, 200-byte Tensor descriptors and uint64 scalar values.
+    assert capacity == 8 + 200 * limits.MAX_TENSOR_ARGS + 8 * limits.MAX_SCALAR_ARGS
     assert len(offsets) == worker_mod.MAILBOX_REQUEST_FRAMES
     assert list(offsets) == [mailbox_size(grant) + i * capacity for i in range(len(offsets))]
     assert offsets[-1] + capacity == size
