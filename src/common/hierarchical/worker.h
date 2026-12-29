@@ -96,11 +96,11 @@ public:
     // caller owns no waitable child.
     void add_worker(
         WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false, MailboxLayout layout = {}
+        bool local_chip = false, MailboxLayout layout = {}
     );
     void add_next_level_worker(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false
+        bool local_chip = false
     );
 
     void add_remote_l3_mpi(

@@ -83,7 +83,6 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     WorkerType,
     _CallArgumentSnapshot,
     _chip_mailbox_layout,
-    _ChipRun,
     _ChipRunCancelledBeforeLaunch,
     _CompletionCallbackThread,
     _decode_buffer_descriptor_wire,
@@ -98,7 +97,6 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _mailbox_store_i32,
     _mailbox_store_u64,
     _MpiDirectTransportHub,
-    _publish_staged_and_wait_activate,
     _read_control_copy_request,
     _read_group_member,
     _region_vmm_granularity,
@@ -350,6 +348,7 @@ from .task_interface import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     MAILBOX_ARGS_CAPACITY,
     MAILBOX_ERROR_DEFERRED,
+    MAILBOX_ERROR_EXECUTION_UNCONFIRMED,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
@@ -417,9 +416,6 @@ from .worker_chip_orch_comm import (
 from .worker_level import WorkerLevel
 from .worker_level import span_prefix as _span_prefix
 from .worker_spec import WorkerSpec, WorkerTopology
-
-_native_mailbox_load_i32 = _mailbox_load_i32
-_native_mailbox_store_i32 = _mailbox_store_i32
 
 # Upper bound on how long the parent waits for every chip's bootstrap mailbox
 # to leave IDLE.  Well above a realistic HCCL init (seconds) but short enough
@@ -602,7 +598,6 @@ _TASK_FAILED = 10
 _ACTIVATE = 11
 _PREPARE_READY = 12
 _TASK_ENDED = 13
-_ACTIVE_PREPARE_READY = 14
 _CANCEL_STAGED = 15
 
 
@@ -633,7 +628,6 @@ def _assert_mailbox_wire_constants() -> None:
         "TASK_FAILED": _TASK_FAILED,
         "ACTIVATE": _ACTIVATE,
         "PREPARE_READY": _PREPARE_READY,
-        "ACTIVE_PREPARE_READY": _ACTIVE_PREPARE_READY,
     }
     dispositions = {
         "NONE": _DISPOSITION_NONE,
@@ -4010,7 +4004,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         ]
         frame_addrs = [mailbox_addr + (1 + index) * MAILBOX_FRAME_SIZE for index in range(MAILBOX_REQUEST_FRAMES)]
         state_addr0, state_addr1 = (addr + _OFF_STATE for addr in frame_addrs)
-        ready_states = (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE)
+        ready_states = (_TASK_READY, _PREPARE_READY)
         _, args_capacity, args_offsets = _chip_mailbox_layout(granted_sets, chip_platform)
         args_addrs = [mailbox_addr + offset for offset in args_offsets]
         entry_bufs = [
@@ -4038,7 +4032,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             activated: bool
             digest: bytes
             input_pack_offset: int | None
-            prepare_front: bool = False
             chip_run: Any = None
             launched_published: bool = False
             ended_published: bool = False
@@ -4094,9 +4087,24 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     f"dispatch_id={item.dispatch_id} outcome={code}",
                 )
 
+        def write_result(staged: _StagedRun, code: int, message: str) -> int:
+            # Ordinary failure lets the parent retire the lease. Without a native
+            # last-use proof it must retain the run's mappings and windows instead.
+            # CCU teardown has its own all-peer stop and reclamation protocol.
+            if (
+                code
+                and not ccu_terminal_requested
+                and not staged.uses_ccu
+                and staged.chip_run is not None
+                and staged.chip_run._owner_recovery_required
+            ):
+                code = MAILBOX_ERROR_EXECUTION_UNCONFIRMED
+            _write_entry_error(staged.entry_buf, code, message)
+            return code
+
         def fail_run(staged: _StagedRun, message: str) -> None:
-            _write_entry_error(staged.entry_buf, 1, message)
-            publish_terminal(staged, 1)
+            code = write_result(staged, 1, message)
+            publish_terminal(staged, code)
 
         def release_request_frame(frame_index: int, entry_addr: int, frame_generation: int) -> None:
             """Say the payload is copied, which hands this frame back to the parent.
@@ -4223,14 +4231,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     cid=int(cid),
                     config=staged_config,
                     provenance=staged_provenance,
-                    activated=frame_state in (_TASK_READY, _ACTIVATE),
+                    activated=frame_state == _TASK_READY,
                     digest=digest,
                     input_pack_offset=(
                         _mailbox_load_i32(entry_addr + _OFF_ENTRY_INPUT_PACK_OFFSET)
                         if chip_platform == "a5" and chip_runtime == "host_build_graph"
                         else None
                     ),
-                    prepare_front=frame_state == _ACTIVE_PREPARE_READY,
                 )
                 staged.pending_args = args  # type: ignore[attr-defined]
             except Exception as e:  # noqa: BLE001
@@ -4255,7 +4262,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 )
             return staged
 
-        def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
+        def submit_run(staged: _StagedRun) -> None:
             run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
             # The bytes were decoded into the wire TaskArgs while the frame was still held; those
             # tensors resolve to local bases (map-once, cached by canonical identity) and rebuild
@@ -4308,8 +4315,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 )
                 staged.pending_args = None  # type: ignore[attr-defined]
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
-                if getattr(staged, "prepare_front", False):
-                    staged.chip_run._prepare_front()
             except Exception as error:
                 if settle_before_launch(staged, error):
                     return
@@ -4326,8 +4331,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 raise RuntimeError(f"chip run lane returned invalid preparation disposition {disposition}")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_PREPARATION_DISPOSITION, disposition)
             staged.published_disposition = disposition
-            if defer_staged_publish:
-                return
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
             if staged.activated:
                 activate_run(staged)
@@ -4527,7 +4530,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # Only failure or a nonempty hook message replaces that initial pair.
             # Finish all writes before the terminal store hands the entry back.
             if code or msg:
-                _write_entry_error(staged.entry_buf, code, msg)
+                code = write_result(staged, code, msg)
             # What this endpoint can hold, measured after this run released its
             # own resources. Published here for the same reason and under the
             # same ordering as the rc: the parent reads it only once it owns the
@@ -4753,23 +4756,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
                 if len(new_runs) > 1:
                     new_runs.sort(key=lambda run: run.identity.dispatch_id)
-                fast_cohort_wait = (
-                    len(new_runs) == 1
-                    and not staged_runs
-                    and new_runs[0].prepare_front
-                    and not new_runs[0].activated
-                    and _mailbox_load_i32 is _native_mailbox_load_i32
-                    and _mailbox_store_i32 is _native_mailbox_store_i32
-                )
-                broke_on_fast_activate = False
                 for staged in new_runs:
                     if ccu_terminal_requested:
                         fail_run(staged, shutdown_message)
                         continue
-                    defer_publish = fast_cohort_wait
                     try:
                         with _worker_scope("chip.submit_request", staged):
-                            submit_run(staged, defer_staged_publish=defer_publish)
+                            submit_run(staged)
                     except Exception as e:  # noqa: BLE001
                         message = _format_exc(f"chip_process dev={device_id}: chip run submit", e)
                         if staged.uses_ccu:
@@ -4781,43 +4774,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         if staged.cancelled_before_launch:
                             continue
                         staged_runs[staged.index] = staged
-                        if defer_publish:
-                            if staged.published_disposition != _NATIVE_PREPARED or not isinstance(
-                                staged.chip_run, _ChipRun
-                            ):
-                                _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
-                                continue
-                            direct_activate = staged.ccu_binding is None
-                            try:
-                                with _worker_scope("chip.wait_and_activate", staged):
-                                    outcome = _publish_staged_and_wait_activate(
-                                        staged.chip_run,
-                                        mailbox_addr,
-                                        state_addr,
-                                        shutdown_addr,
-                                        staged.entry_addr,
-                                        staged.identity,
-                                        direct_activate,
-                                    )
-                            except Exception as e:  # noqa: BLE001
-                                staged.activated = True
-                                if (
-                                    direct_activate
-                                    and import_registry.host_mappings is not None
-                                    and not staged.chip_run._owner_recovery_required
-                                ):
-                                    import_registry.host_mappings.release(staged.identity)
-                                shutdown_message = _format_exc(f"chip_process dev={device_id}: native activation", e)
-                                broke_on_fast_activate = True
-                                break
-                            if outcome == 2:
-                                staged.activated = True
-                                staged.native_activated = True
-                            elif outcome == 1 and not activate_pending_runs():
-                                broke_on_fast_activate = True
-                                break
-                if broke_on_fast_activate:
-                    break
 
                 if ccu_terminal_requested:
                     break

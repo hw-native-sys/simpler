@@ -62,11 +62,14 @@ A task with an unsatisfied dependency requests result delivery for its run.
 This lets the producer release its dependent task even when a staged
 successor keeps the endpoint busy after physical END.
 
-Early activation of staged work requires all preceding submissions to close and all
-their dispatches to reach acceptance without error. The scheduler offers
-the authorized prefix to the endpoints. A CHIP task must report native
-preparation. A nested orchestration callback can start after validation
-to construct its own child tasks.
+Early activation of a successor requires all preceding submissions to
+close and all their dispatches to reach acceptance without a known error.
+For an [eligible local chip task](comm-domain.md#declaring-domains-for-early-enqueue)
+the scheduler can grant permission in the initial `TASK_READY` frames.
+For work already staged with `prepare_only`, the scheduler offers the
+authorized prefix to the endpoints. A CHIP task must report native
+preparation for early `ACTIVATE`. A nested orchestration callback can
+start after validation to construct its own child tasks.
 See [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
 
 The idle Scheduler waits for commands, completions or a change to the
@@ -138,7 +141,8 @@ else:
 For [successive Groups on the same chips](orchestrator.md#group-ordering-within-a-run),
 each busy target must have accepted the preceding Group into its native
 queue and have room to stage the next member. Targets that already finished
-can use their active lanes. A Group in a later run needs a free staged
+can use their active lanes. Both receive `TASK_READY` so each L2 can
+enqueue after its own preparation. A Group in a later run needs a free staged
 lane and request frame on every target.
 
 In the active run, a blocked FIFO head reserves every target against new
@@ -190,9 +194,10 @@ Only a real edge conveys failure or retains the producer. The same-chip
 `worker_done` receives a `WorkerCompletion` with slot, member index,
 outcome and error. Calls from outside the Scheduler post a member event.
 Scheduler-driven endpoint progress handles the member immediately. A
-synchronous rejection during local Group publication can therefore stop
-the remaining dispatches before the next member is sent. An endpoint that
-already owns a frame must still return its terminal result.
+synchronous local chip rejection stops the dispatch pass before the
+next Group member or individual call is sent. This also protects tasks
+whose cancellation is pending until the callback closes submission.
+An endpoint that already owns a frame must still return its terminal result.
 
 The Scheduler records each member once. The first failure cancels peers
 and queues an early failure notice if members remain outstanding.

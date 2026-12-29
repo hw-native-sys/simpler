@@ -54,6 +54,17 @@ bool Orchestrator::off_scheduler() const {
 namespace {
 constexpr size_t kReclaimBatch = 16;
 
+std::string failure_message(const std::exception_ptr &error, const char *fallback) {
+    if (error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception &e) {
+            return e.what();
+        } catch (...) {}
+    }
+    return fallback;
+}
+
 // Keep a synchronous publication failure even if the user callback catches it.
 void record_build_error(RunState &run, std::exception_ptr error) {
     std::lock_guard<std::mutex> lk(run.completion_mu);
@@ -1013,7 +1024,7 @@ void Orchestrator::finish_submission(const std::shared_ptr<RunState> &run) {
             run->phase.compare_exchange_strong(expected, RunPhase::PREPARED, std::memory_order_acq_rel);
         }
     }
-    if (cancel_pending) cancel_unstarted_run(run, "parent dispatch failed (peer error 108)");
+    if (cancel_pending) cancel_unstarted_run(run, failure_message(run->first_error, "run cancelled"));
     run->completion_cv.notify_all();
     {
         // Before the wake, not after: the scheduler's wake is a generation
@@ -1038,14 +1049,7 @@ void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
             fail_run_submission(run_id, error);
         });
     auto run = get_run(run_id);
-    std::string message = "graph construction failed";
-    if (error) {
-        try {
-            std::rethrow_exception(error);
-        } catch (const std::exception &e) {
-            message = e.what();
-        } catch (...) {}
-    }
+    const auto message = failure_message(error, "graph construction failed");
     if (error) record_run_error(run_id, std::move(error));
     Scope abandoned_scopes;
     {
@@ -1083,9 +1087,12 @@ void Orchestrator::request_parent_cancel(RunId run_id) {
         return scheduler_->invoke([&] {
             request_parent_cancel(run_id);
         });
+    cancel_run(run_id, "parent dispatch failed (peer error 108)");
+}
+
+void Orchestrator::cancel_run(RunId run_id, const std::string &message) {
     auto run = find_run(run_id);
     if (!run) return;
-    const std::string message = "parent dispatch failed (peer error 108)";
     bool cancel_pending = false;
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
@@ -1561,6 +1568,18 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
         if (index == 1 && first != runs_.end() && !successor.ordered_chips.empty() && manager_ &&
             first->second->ordered_chips == successor.ordered_chips &&
             first->second->ordered_mpi_domain == successor.ordered_mpi_domain) {
+            // Each local chip queues behind its accepted predecessor regardless
+            // of how the caller partitioned the targets into submissions.
+            if (!successor.ordered_mpi_domain) {
+                const auto can_queue_locally = [&](int32_t id) {
+                    const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+                    if (!worker) return false;
+                    const auto &caps = worker->caps();
+                    return caps.is_local_chip() && caps.supports_frame_staging && caps.max_inflight_tasks >= 2;
+                };
+                if (std::all_of(successor.ordered_chips.begin(), successor.ordered_chips.end(), can_queue_locally))
+                    return true;
+            }
             const auto native_staged = [&](int32_t id) {
                 auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
                 return worker && worker->native_staged(successor.id);
@@ -1886,6 +1905,25 @@ size_t Orchestrator::begin_run_waiter_count_for_test() const {
 
 void Orchestrator::report_task_error(TaskSlot slot, const std::string &message) {
     TaskSlotState &task = slot_state(slot);
+    // A local chip can already be communicating when a peer fails to prepare.
+    // Stop the callback and queued work before another dispatch can join it.
+    if (manager_ && task.worker_type == WorkerType::NEXT_LEVEL && !task.target_worker_ids.empty() &&
+        std::all_of(task.target_worker_ids.begin(), task.target_worker_ids.end(), [this](int32_t id) {
+            const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+            return worker && worker->caps().is_local_chip();
+        })) {
+        auto run = find_run(task.run_id);
+        if (!run || run->parent_cancel_requested.load(std::memory_order_acquire)) return;
+        try {
+            cancel_run(task.run_id, message);
+        } catch (...) {
+            // Never unwind through a member completion. An interrupted sweep
+            // cannot prove which references are safe to retire.
+            if (scheduler_) scheduler_->stop_dispatch_from_progress();
+            abandon_from_progress(task.run_id, std::current_exception());
+        }
+        return;
+    }
     record_run_error(task.run_id, std::make_exception_ptr(std::runtime_error(message)));
 }
 
